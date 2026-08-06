@@ -352,6 +352,7 @@ fn visit_selected_inputs(
 /// register. Keeping this as an input-selection rule avoids merging the two
 /// SSA values, so a later write to the I32 value cannot clobber a live I64
 /// source.
+#[inline]
 pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<ValueId, CompileError> {
     let ty = superblock
         .value(value)
