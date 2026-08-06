@@ -167,6 +167,7 @@ impl SuperBlockBuilder {
             block,
             properties: OpProperties::NONE,
             statepoint: None,
+            immediate_cache: [None; IMMEDIATE_CACHE_SLOTS],
             marker: PhantomData,
         })
     }
@@ -239,7 +240,17 @@ pub struct BlockBuilder<'a, State> {
     pub(crate) block: BlockId,
     properties: OpProperties,
     statepoint: Option<SourceId>,
+    immediate_cache: [Option<ImmediateCacheEntry>; IMMEDIATE_CACHE_SLOTS],
     marker: PhantomData<State>,
+}
+
+const IMMEDIATE_CACHE_SLOTS: usize = 8;
+
+#[derive(Copy, Clone)]
+struct ImmediateCacheEntry {
+    value: ValueId,
+    ty: Type,
+    bits: u64,
 }
 
 impl<'a> BlockBuilder<'a, Open> {
@@ -416,7 +427,7 @@ impl<'a> BlockBuilder<'a, Open> {
         let binary = || operands.first().copied().zip(operands.get(1).copied());
 
         if opcode == Opcode::Immediate
-            && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
+            && let Some(value) = self.cached_immediate(result_type, aux)
         {
             return Ok(Some(value));
         }
@@ -601,6 +612,24 @@ impl<'a> BlockBuilder<'a, Open> {
             }
         }
         None
+    }
+
+    fn cached_immediate(&mut self, ty: Type, bits: u64) -> Option<ValueId> {
+        let index = immediate_cache_index(ty, bits);
+        if let Some(entry) = self.immediate_cache[index]
+            && entry.ty == ty
+            && entry.bits == bits
+        {
+            return Some(entry.value);
+        }
+        let value = self.find_expression(Opcode::Immediate, &[], ty, bits)?;
+        self.immediate_cache[index] = Some(ImmediateCacheEntry { value, ty, bits });
+        Some(value)
+    }
+
+    fn record_immediate(&mut self, value: ValueId, ty: Type, bits: u64) {
+        self.immediate_cache[immediate_cache_index(ty, bits)] =
+            Some(ImmediateCacheEntry { value, ty, bits });
     }
 
     /// Returns the bits carried by an immediate SSA value.
@@ -888,6 +917,11 @@ impl<'a> BlockBuilder<'a, Open> {
                 .values
                 .push(Value::instruction(inst, index as u16, ty))?;
         }
+        if opcode == Opcode::Immediate && result_count == 1 {
+            let value = ValueId::from_index(result_start as usize)
+                .unwrap_or_else(|| unreachable!("appended immediate must have a result"));
+            self.record_immediate(value, result_types[0], aux);
+        }
         for &value in operands {
             self.owner.superblock.retain_value(value);
         }
@@ -942,6 +976,10 @@ impl<'a> BlockBuilder<'a, Open> {
         self.owner.blocks[self.block.index()] = BlockState::Sealed;
         Ok(ClosedBlock(self.block))
     }
+}
+
+const fn immediate_cache_index(ty: Type, bits: u64) -> usize {
+    ((bits as usize) ^ ((bits >> 32) as usize) ^ ty as usize) & (IMMEDIATE_CACHE_SLOTS - 1)
 }
 
 const fn canonical_result_opcode(opcode: Opcode) -> bool {
@@ -1323,6 +1361,31 @@ mod immediate_tests {
             .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn immediate_cache_collisions_keep_existing_canonical_values() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+
+        let first = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+        let _collision = block
+            .immediate(source, Type::I64, IMMEDIATE_CACHE_SLOTS as u64)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+        let repeated = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+
+        assert_eq!(first, repeated);
     }
 
     #[test]
