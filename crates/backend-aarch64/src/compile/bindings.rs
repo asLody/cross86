@@ -11,6 +11,7 @@ use crate::shared::abi::JIT_ABI;
 pub(super) struct ContextBindings;
 
 impl StateBindings for ContextBindings {
+    #[inline]
     fn fixed_gprs(&self) -> RegisterSet<GprClass> {
         JIT_ABI
             .guest
@@ -24,6 +25,7 @@ impl StateBindings for ContextBindings {
             })
     }
 
+    #[inline]
     fn fixed_vectors(&self) -> RegisterSet<VectorClass> {
         JIT_ABI
             .guest
@@ -37,6 +39,7 @@ impl StateBindings for ContextBindings {
             })
     }
 
+    #[inline]
     fn flags(&self) -> NativeFlags {
         NativeFlags::new(
             Gpr::new(JIT_ABI.flags.pf).unwrap_or_else(|| unreachable!("PF register must be valid")),
@@ -45,6 +48,7 @@ impl StateBindings for ContextBindings {
         .unwrap_or_else(|| unreachable!("native flag registers must be distinct"))
     }
 
+    #[inline]
     fn gpr(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<Gpr>> {
         if let StateSlot::Gpr(index) = slot
             && ty.is_integer()
@@ -77,6 +81,7 @@ impl StateBindings for ContextBindings {
         state_offset(offset).map(StateBinding::Memory)
     }
 
+    #[inline]
     fn vector(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<VectorRegister>> {
         if let StateSlot::Vector(index) = slot
             && index < 16
@@ -99,6 +104,7 @@ impl StateBindings for ContextBindings {
         state_offset(offset).map(StateBinding::Memory)
     }
 
+    #[inline]
     fn vector_constant(&self, kind: VectorConstantKind) -> Option<StateOffset> {
         let offset = match kind {
             VectorConstantKind::ByteBitWeights => GuestContextLayout::BYTE_BIT_WEIGHTS,
