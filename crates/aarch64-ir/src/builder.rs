@@ -384,6 +384,7 @@ impl<'a> BlockBuilder<'a, Open> {
         self.validate_append(opcode, Some(source), &operands, &result_types)?;
 
         if R == 1
+            && canonical_result_opcode(opcode)
             && let Some(value) =
                 self.canonical_result(opcode, source, &operands, result_types[0], aux)?
         {
@@ -410,6 +411,7 @@ impl<'a> BlockBuilder<'a, Open> {
         result_type: Type,
         aux: u64,
     ) -> Result<Option<ValueId>, BuildError> {
+        debug_assert!(canonical_result_opcode(opcode));
         let unary = || operands.first().copied();
         let binary = || operands.first().copied().zip(operands.get(1).copied());
 
@@ -940,6 +942,28 @@ impl<'a> BlockBuilder<'a, Open> {
         self.owner.blocks[self.block.index()] = BlockState::Sealed;
         Ok(ClosedBlock(self.block))
     }
+}
+
+const fn canonical_result_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Immediate
+            | Opcode::VectorExtend
+            | Opcode::Copy
+            | Opcode::ZeroExtend
+            | Opcode::SignExtend
+            | Opcode::Truncate
+            | Opcode::IntToAddress
+            | Opcode::Add
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::And
+            | Opcode::Select
+            | Opcode::Not
+            | Opcode::Neg
+    )
 }
 
 fn retain_terminator_values(superblock: &mut SuperBlock, kind: TerminatorKind) {
