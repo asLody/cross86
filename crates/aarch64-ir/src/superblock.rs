@@ -363,6 +363,7 @@ impl Instruction {
     }
 
     #[must_use]
+    #[inline]
     pub const fn properties(self) -> OpProperties {
         let properties = self.opcode.properties();
         if matches!(self.opcode, Opcode::Icmp)
