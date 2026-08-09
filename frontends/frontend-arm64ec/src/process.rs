@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
@@ -22,6 +23,7 @@ pub struct Process {
     pub cpuid: CpuidTable,
     pub processor_info: ProcessorInfo,
     pub exception_dispatcher: usize,
+    terminating: AtomicBool,
     threads: Mutex<Vec<ThreadRecord>>,
 }
 
@@ -66,6 +68,7 @@ pub fn initialize() -> &'static Process {
             cpuid,
             processor_info,
             exception_dispatcher,
+            terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }
     })
@@ -78,7 +81,8 @@ pub fn get() -> Option<&'static Process> {
 impl Process {
     pub fn register_thread(&self, id: usize, state: *mut core::ffi::c_void) -> bool {
         let mut threads = self.threads.lock();
-        if threads.iter().any(|thread| thread.id == id) {
+        if self.terminating.load(Ordering::Acquire) || threads.iter().any(|thread| thread.id == id)
+        {
             return false;
         }
         threads.push(ThreadRecord {
@@ -98,6 +102,16 @@ impl Process {
         }
         threads.swap_remove(index);
         ThreadRemoval::Removed
+    }
+
+    pub fn begin_termination(&self) {
+        let _threads = self.threads.lock();
+        self.terminating.store(true, Ordering::Release);
+    }
+
+    pub fn finish_termination(&self) {
+        self.begin_termination();
+        self.engine.invalidate_all();
     }
 }
 

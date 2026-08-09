@@ -40,7 +40,17 @@ pub extern "system" fn ProcessInit() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn ProcessTerm(_handle: *mut c_void, _after: i32, _status: i32) {}
+pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i32) {
+    let Some(process) = process::get() else {
+        return;
+    };
+    let _guard = memory_events::process_guard();
+    if after == 0 {
+        process.begin_termination();
+    } else {
+        process.finish_termination();
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ThreadInit() -> i32 {

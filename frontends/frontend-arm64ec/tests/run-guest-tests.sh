@@ -61,6 +61,7 @@ install -m 0644 \
 "$cc" "$guest/ymm-seh.c" "$guest/ymm-seh.S" -O2 -mavx2 -o "$out/ymm-seh.exe" -lntdll
 "$cc" "$guest/suspend.c" -O2 -o "$out/suspend.exe"
 "$cc" "$guest/terminate.c" -O2 -o "$out/terminate.exe"
+"$cc" "$guest/process-term.c" -O2 -o "$out/process-term.exe"
 "$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
 "$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
 
@@ -93,6 +94,7 @@ for item in \
   ymm-seh:53 \
   suspend:49 \
   terminate:50 \
+  process-term:64 \
   suspend-flags:51 \
   processor:52
 do
