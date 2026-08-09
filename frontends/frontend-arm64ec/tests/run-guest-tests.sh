@@ -48,6 +48,7 @@ install -m 0644 \
 "$cc" "$guest/tf-smc.c" -O2 -o "$out/tf-smc.exe"
 "$cc" "$guest/smc-module.c" "$guest/smc-module.S" -O2 -o "$out/smc-module.exe"
 "$cc" "$guest/smc-native.c" -O2 -o "$out/smc-native.exe"
+"$cc" "$guest/read-file-smc.c" -O2 -o "$out/read-file-smc.exe"
 "$cc" "$guest/cross-process-smc.c" -O2 -o "$out/cross-process-smc.exe"
 "$cc" "$guest/module-reload-dll.c" -O2 -shared -DRESULT=0x11 \
   -Wl,--image-base,0x180000000 -Wl,--disable-dynamicbase -o "$out/reload-a.dll"
@@ -83,6 +84,7 @@ for item in \
   tf-smc:62 \
   smc-module:46 \
   smc-native:47 \
+  read-file-smc:63 \
   cross-process-smc:54 \
   module-reload:58 \
   callback:55 \

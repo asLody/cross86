@@ -13,6 +13,7 @@ pub enum EventKind {
     Allocate,
     Free,
     Protect,
+    ReadFile,
     Unmap,
 }
 

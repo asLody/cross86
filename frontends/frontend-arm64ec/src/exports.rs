@@ -298,11 +298,23 @@ pub extern "system" fn BTCpu64NotifyMemoryDirty(address: *mut c_void, size: usiz
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpu64NotifyReadFile(
     _handle: *mut c_void,
-    _address: *mut c_void,
-    _size: usize,
-    _after: i32,
-    _status: i32,
+    address: *mut c_void,
+    size: usize,
+    after: i32,
+    status: i32,
 ) {
+    if after == 0 {
+        let pending = range(address, size);
+        if memory_events::begin(EventKind::ReadFile, pending) {
+            invalidate_range(pending);
+        }
+        return;
+    }
+
+    let pending = memory_events::finish(EventKind::ReadFile);
+    if status >= 0 {
+        invalidate_range(pending.flatten().or_else(|| range(address, size)));
+    }
 }
 
 #[unsafe(no_mangle)]
