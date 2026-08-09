@@ -10,11 +10,19 @@ impl LiftCtx<'_, '_> {
     ) -> Result<(), LiftError> {
         self.require_operands(2)?;
         let dst = self.register_view(0)?;
+        let previous = self.state.read_gpr(self.block, self.source, dst)?;
         let input = self.read_operand(1, dst.ty())?;
-        let value = match op {
+        let scanned = match op {
             BitScanSem::Forward => self.block.bit_scan_forward(self.source, input, dst.ty())?,
             BitScanSem::Reverse => self.block.bit_scan_reverse(self.source, input, dst.ty())?,
         };
+        let zero = self.block.immediate(self.source, dst.ty(), 0)?;
+        let empty = self.icmp(input, zero, aarch64_ir::NzcvCondition::Equal)?;
+        // AMD specifies, and Intel hardware implements, an unchanged
+        // destination for a zero source. Real library code relies on it.
+        let value = self
+            .block
+            .select(self.source, empty, previous, scanned, dst.ty())?;
         self.state.write_gpr(self.block, self.source, dst, value)?;
         self.logic_flags(input, dst.ty())
     }
