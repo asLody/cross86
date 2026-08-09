@@ -30,6 +30,14 @@ pub(super) enum AtomicOp {
 }
 
 impl LowerCtx<'_, '_, '_> {
+    fn copy_inputs(&mut self, inputs: &[(Gpr, ValueId)]) -> Result<(), CompileError> {
+        let mut copies = ParallelCopy::new();
+        for &(destination, source) in inputs {
+            copies.push(self.emitter, Location::Gpr(destination), source)?;
+        }
+        copies.emit(self.emitter)
+    }
+
     fn selected_memory_operand(
         &self,
         base: ValueId,
@@ -1438,10 +1446,11 @@ impl LowerCtx<'_, '_, '_> {
         let single = immediate(self.emitter.superblock, count) == Some(1);
 
         let (address_out, address_spill) = self.output_or_scratch(next_address)?;
-        self.copy_to(address_out, address, address_width)?;
         let (value_out, value_spill) = self.output_or_scratch(result)?;
         if !single || matches!(access.size(), AccessSize::Byte | AccessSize::Word) {
-            self.copy_to(value_out, previous, value_width)?;
+            self.copy_inputs(&[(address_out, address), (value_out, previous)])?;
+        } else {
+            self.copy_inputs(&[(address_out, address)])?;
         }
 
         if access.order() == MemoryOrder::Barriered {
@@ -1549,21 +1558,8 @@ impl LowerCtx<'_, '_, '_> {
         let value_width = width(self.value_type(value)?)?;
 
         let (address_out, address_spill) = self.output_or_scratch(next_address)?;
-        let checkpoint = self.scratch.checkpoint();
-        let address_in = self.input(address, address_width)?;
-        emit_move(
-            &mut self.emitter.writer,
-            address_width,
-            address_out,
-            address_in,
-        )?;
-        self.scratch.restore(checkpoint);
-
         let (count_out, count_spill) = self.output_or_scratch(next_count)?;
-        let checkpoint = self.scratch.checkpoint();
-        let count_in = self.input(count, address_width)?;
-        emit_move(&mut self.emitter.writer, address_width, count_out, count_in)?;
-        self.scratch.restore(checkpoint);
+        self.copy_inputs(&[(address_out, address), (count_out, count)])?;
 
         if immediate(self.emitter.superblock, count) == Some(1) {
             let step_reg = self.element_step(step, access.size())?;
@@ -1681,9 +1677,11 @@ impl LowerCtx<'_, '_, '_> {
         let (destination_reg, destination_spill) = self.output_or_scratch(next_destination)?;
         let (source_reg, source_spill) = self.output_or_scratch(next_source)?;
         let (count_reg, count_spill) = self.output_or_scratch(next_count)?;
-        self.copy_to(destination_reg, destination, address_width)?;
-        self.copy_to(source_reg, source, address_width)?;
-        self.copy_to(count_reg, count, address_width)?;
+        self.copy_inputs(&[
+            (destination_reg, destination),
+            (source_reg, source),
+            (count_reg, count),
+        ])?;
 
         if immediate(self.emitter.superblock, count) == Some(1) {
             let loop_scratch = self.scratch.checkpoint();
@@ -1824,9 +1822,8 @@ impl LowerCtx<'_, '_, '_> {
         let value_width = width(self.value_type(value)?)?;
 
         let (address_out, address_spill) = self.output_or_scratch(next_address)?;
-        self.copy_to(address_out, address, address_width)?;
         let (count_out, count_spill) = self.output_or_scratch(next_count)?;
-        self.copy_to(count_out, count, address_width)?;
+        self.copy_inputs(&[(address_out, address), (count_out, count)])?;
 
         if access.order() == MemoryOrder::Barriered {
             jit!(self.writer(); dmb 0x9_i64)?;
@@ -1839,6 +1836,18 @@ impl LowerCtx<'_, '_, '_> {
 
         let step = self.element_step(step, access.size())?;
         let value = self.input(value, value_width)?;
+        let value = if [
+            self.emitter.config.flags().pf(),
+            self.emitter.config.flags().af(),
+        ]
+        .contains(&value)
+        {
+            let preserved = self.scratch.take()?;
+            emit_move(&mut self.emitter.writer, value_width, preserved, value)?;
+            preserved
+        } else {
+            value
+        };
         let loaded = self.scratch.take()?;
         let saved_flags = self.vector_scratch.take()?;
         let flag_snapshot = self.save_native_flags(saved_flags, loaded)?;
@@ -1944,11 +1953,13 @@ impl LowerCtx<'_, '_, '_> {
         }
 
         let (source_out, source_spill) = self.output_or_scratch(next_source)?;
-        self.copy_to(source_out, source, address_width)?;
         let (destination_out, destination_spill) = self.output_or_scratch(next_destination)?;
-        self.copy_to(destination_out, destination, address_width)?;
         let (count_out, count_spill) = self.output_or_scratch(next_count)?;
-        self.copy_to(count_out, count, address_width)?;
+        self.copy_inputs(&[
+            (source_out, source),
+            (destination_out, destination),
+            (count_out, count),
+        ])?;
 
         if access.order() == MemoryOrder::Barriered {
             jit!(self.writer(); dmb 0x9_i64)?;
