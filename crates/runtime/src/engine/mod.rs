@@ -404,53 +404,66 @@ where
         budget: BlockBudget,
         strategy: ResolveStrategy,
     ) -> Result<BlockOrigin, EngineError<B::Error>> {
-        let _cache_read = self.cache.read_guard();
-        let code_validation =
-            self.smc_tracker
-                .as_ref()
-                .map_or(crate::backend::CodeValidation::None, |tracker| {
-                    let mut tracker = tracker.lock();
-                    tracker
-                        .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
-                    if tracker.requires_code_validation(request.guest_rip) {
-                        crate::backend::CodeValidation::Entry
-                    } else {
-                        crate::backend::CodeValidation::None
-                    }
-                });
-        self.reuse_smc_code(key, code_validation);
+        loop {
+            let cache_generation = self.cache.generation();
+            let code_validation =
+                self.smc_tracker
+                    .as_ref()
+                    .map_or(crate::backend::CodeValidation::None, |tracker| {
+                        let mut tracker = tracker.lock();
+                        tracker.prepare_code_read(
+                            request.guest_rip,
+                            request.guest_rip.saturating_add(1),
+                        );
+                        if tracker.requires_code_validation(request.guest_rip) {
+                            crate::backend::CodeValidation::Entry
+                        } else {
+                            crate::backend::CodeValidation::None
+                        }
+                    });
+            self.reuse_smc_code(key, code_validation);
 
-        let cached_entry = match strategy {
-            ResolveStrategy::ExactResume => self.cache.lookup(key),
-            ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
-        };
-        if let Some(entry) = cached_entry {
-            return Ok(BlockOrigin::Cached(entry));
-        }
-        let guest_mode = key.domain.guest_mode;
-
-        let outcome = self.compile_and_publish_unit(
-            request.guest_rip,
-            guest_mode,
-            context,
-            budget,
-            code_validation,
-        )?;
-        let primary_block = match outcome {
-            UnitPublishOutcome::KeptExisting { existing_primary } => {
-                let entry = match strategy {
+            {
+                let _cache_read = self.cache.read_guard();
+                if self.cache.generation() != cache_generation {
+                    continue;
+                }
+                let cached_entry = match strategy {
                     ResolveStrategy::ExactResume => self.cache.lookup(key),
                     ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
                 };
-                let entry = entry.unwrap_or(CachedEntrypoint {
-                    block: existing_primary,
-                    unit_guest_start: existing_primary.guest_start,
-                });
-                return Ok(BlockOrigin::Cached(entry));
+                if let Some(entry) = cached_entry {
+                    return Ok(BlockOrigin::Cached(entry));
+                }
             }
-            UnitPublishOutcome::Inserted { primary_block } => primary_block,
-        };
-        Ok(BlockOrigin::Compiled(primary_block))
+
+            let outcome = self.compile_and_publish_unit(
+                request.guest_rip,
+                key.domain.guest_mode,
+                context,
+                budget,
+                code_validation,
+                cache_generation,
+            )?;
+            let primary_block = match outcome {
+                UnitPublishOutcome::Invalidated => continue,
+                UnitPublishOutcome::KeptExisting { existing_primary } => {
+                    let entry = match strategy {
+                        ResolveStrategy::ExactResume => self.cache.lookup(key),
+                        ResolveStrategy::DirectLinkTarget => {
+                            self.cache.lookup_direct_link_target(key)
+                        }
+                    };
+                    let entry = entry.unwrap_or(CachedEntrypoint {
+                        block: existing_primary,
+                        unit_guest_start: existing_primary.guest_start,
+                    });
+                    return Ok(BlockOrigin::Cached(entry));
+                }
+                UnitPublishOutcome::Inserted { primary_block } => primary_block,
+            };
+            return Ok(BlockOrigin::Compiled(primary_block));
+        }
     }
 }
 

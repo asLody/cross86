@@ -398,25 +398,32 @@ where
             let context = self.refresh_translation_context(guest_context);
             let request = CompileRequest::new(guest_context.rip).with_guest_mode(guest_mode);
             let engine = self.engine;
-            let (block_origin, block) = {
-                // Keep resolution and L1 publication in one cache snapshot.
-                // Invalidation must either precede both operations or clear
-                // the entry after both have completed.
+            let block_origin = match self.resolve_block_in(request, context) {
+                Ok(block_origin) => block_origin,
+                Err(error) => {
+                    return compile_error_result(&engine.backend, guest_context, error);
+                }
+            };
+            let block = block_origin.into_block();
+            {
+                // Keep only the cache lookup and L1 publication in one
+                // invalidation snapshot. Compilation must not hold this guard:
+                // it allocates and can re-enter Windows memory notifications.
                 let _cache_read = engine.cache.read_guard();
-                let block_origin = match self.resolve_block_in(request, context) {
-                    Ok(block_origin) => block_origin,
-                    Err(error) => {
-                        return compile_error_result(&engine.backend, guest_context, error);
-                    }
+                let key = CacheKey {
+                    guest_rip: request.guest_rip,
+                    domain: engine.domain_for_context(guest_mode, context),
                 };
-                let block = block_origin.into_block();
-                if self.can_link_transfer(guest_context, guest_mode) {
+                let current = engine
+                    .cache
+                    .lookup(key)
+                    .is_some_and(|entry| entry.block == block);
+                if current && self.can_link_transfer(guest_context, guest_mode) {
                     let _ = self.update_fast_cache_entry(block);
                 } else {
                     self.clear_fast_transfer_caches();
                 }
-                (block_origin, block)
-            };
+            }
 
             self.prepare_guest_context(guest_context);
             guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;

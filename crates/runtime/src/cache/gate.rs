@@ -8,6 +8,7 @@ pub(super) struct CacheInvalidationLock {
     // waits for active readers to leave before mutating cache indexes in place.
     invalidating: AtomicUsize,
     readers: AtomicUsize,
+    generation: AtomicUsize,
 }
 
 impl CacheInvalidationLock {
@@ -15,6 +16,12 @@ impl CacheInvalidationLock {
     #[inline]
     pub(super) fn read(&self) -> CacheReadGuard<'_> {
         self.read_until(|| true)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(super) fn generation(&self) -> usize {
+        self.generation.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -72,6 +79,9 @@ pub(super) struct CacheInvalidationGuard<'a> {
 impl Drop for CacheInvalidationGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        self.invalidation_lock
+            .generation
+            .fetch_add(1, Ordering::Release);
         self.invalidation_lock
             .invalidating
             .store(0, Ordering::Release);

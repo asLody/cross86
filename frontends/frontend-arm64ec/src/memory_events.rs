@@ -1,12 +1,7 @@
 use alloc::vec::Vec;
-use core::hint::spin_loop;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::abi::{current_cpu_area, current_teb};
-use crate::{process, thread};
-
-static OWNER: AtomicUsize = AtomicUsize::new(0);
-static DEPTH: AtomicU32 = AtomicU32::new(0);
+use crate::abi::current_cpu_area;
+use crate::thread;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EventKind {
@@ -31,65 +26,70 @@ struct PendingEvent {
 
 pub struct ThreadEvents {
     pending: Vec<PendingEvent>,
+    suppression_depth: u32,
 }
 
 impl ThreadEvents {
     pub fn new() -> Self {
         Self {
             pending: Vec::with_capacity(2),
+            suppression_depth: 0,
+        }
+    }
+
+    fn begin(&mut self, kind: EventKind, range: Option<MemoryRange>) {
+        self.pending.push(PendingEvent { kind, range });
+    }
+
+    fn finish(&mut self, kind: EventKind) -> Option<Option<MemoryRange>> {
+        self.pending
+            .pop()
+            .filter(|pending| pending.kind == kind)
+            .map(|pending| pending.range)
+    }
+}
+
+pub struct Suppression {
+    events: *mut ThreadEvents,
+}
+
+impl Drop for Suppression {
+    fn drop(&mut self) {
+        if let Some(events) = unsafe { self.events.as_mut() } {
+            debug_assert!(events.suppression_depth != 0);
+            events.suppression_depth -= 1;
         }
     }
 }
 
-pub struct Guard {
-    owner: usize,
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        release(self.owner);
+pub fn suppress() -> Suppression {
+    let events = current_events().map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    if let Some(events) = unsafe { events.as_mut() } {
+        events.suppression_depth += 1;
     }
+    Suppression { events }
 }
 
-pub fn scoped() -> Option<Guard> {
-    ready().then(acquire)
-}
-
-pub fn process_guard() -> Guard {
-    acquire()
+pub fn is_suppressed() -> bool {
+    current_events().is_some_and(|events| events.suppression_depth != 0)
 }
 
 pub fn begin(kind: EventKind, range: Option<MemoryRange>) -> bool {
-    if !ready() {
-        return false;
-    }
-    let guard = acquire();
     let Some(events) = current_events() else {
         return false;
     };
-    events.pending.push(PendingEvent { kind, range });
-    core::mem::forget(guard);
+    if events.suppression_depth != 0 {
+        return false;
+    }
+    events.begin(kind, range);
     true
 }
 
 pub fn finish(kind: EventKind) -> Option<Option<MemoryRange>> {
-    let owner = owner_id();
-    if OWNER.load(Ordering::Acquire) != owner {
-        return None;
-    }
-    let pending = current_events().and_then(|events| events.pending.pop());
-    release(owner);
-    pending
-        .filter(|pending| pending.kind == kind)
-        .map(|pending| pending.range)
-}
-
-fn ready() -> bool {
-    if process::get().is_none() {
-        return false;
-    }
-    let cpu_area = current_cpu_area();
-    unsafe { thread::events_from_cpu_area(cpu_area) }.is_some()
+    let events = current_events()?;
+    (events.suppression_depth == 0)
+        .then(|| events.finish(kind))
+        .flatten()
 }
 
 fn current_events() -> Option<&'static mut ThreadEvents> {
@@ -97,34 +97,27 @@ fn current_events() -> Option<&'static mut ThreadEvents> {
     unsafe { thread::events_from_cpu_area(cpu_area) }
 }
 
-fn acquire() -> Guard {
-    let owner = owner_id();
-    if OWNER.load(Ordering::Acquire) == owner {
-        DEPTH.fetch_add(1, Ordering::Relaxed);
-        return Guard { owner };
-    }
-    loop {
-        if OWNER
-            .compare_exchange_weak(0, owner, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            DEPTH.store(1, Ordering::Relaxed);
-            return Guard { owner };
-        }
-        spin_loop();
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::{EventKind, MemoryRange, ThreadEvents};
 
-fn release(owner: usize) {
-    if OWNER.load(Ordering::Relaxed) != owner {
-        return;
-    }
-    if DEPTH.fetch_sub(1, Ordering::Relaxed) == 1 {
-        OWNER.store(0, Ordering::Release);
-    }
-}
+    #[test]
+    fn nested_events_pair_in_thread_order() {
+        let outer = MemoryRange {
+            start: 0x1000,
+            end: 0x2000,
+        };
+        let inner = MemoryRange {
+            start: 0x3000,
+            end: 0x4000,
+        };
+        let mut events = ThreadEvents::new();
 
-fn owner_id() -> usize {
-    let owner = current_teb() as usize;
-    owner.max(1)
+        events.begin(EventKind::Protect, Some(outer));
+        events.begin(EventKind::Allocate, Some(inner));
+
+        assert_eq!(events.finish(EventKind::Allocate), Some(Some(inner)));
+        assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
+        assert_eq!(events.finish(EventKind::Protect), None);
+    }
 }

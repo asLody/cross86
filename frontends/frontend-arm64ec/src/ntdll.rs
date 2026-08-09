@@ -7,6 +7,7 @@ use runtime::memory::{MemoryPerms, SmcPlatform};
 use spin::Once;
 
 use crate::abi::{Arm64EcContext, current_peb};
+use crate::memory_events;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -284,6 +285,7 @@ pub fn export(name: &[u8]) -> Option<usize> {
 }
 
 pub fn allocate(size: usize, protection: u32) -> Result<*mut c_void, i32> {
+    let _notifications = memory_events::suppress();
     let mut address = ptr::null_mut();
     let mut region_size = size;
     let status = unsafe {
@@ -300,6 +302,7 @@ pub fn allocate(size: usize, protection: u32) -> Result<*mut c_void, i32> {
 }
 
 pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
+    let _notifications = memory_events::suppress();
     let mut address = ptr::null_mut();
     let mut region_size = size;
     let parameter = MemoryExtendedParameter {
@@ -321,6 +324,7 @@ pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
 }
 
 pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32, i32> {
+    let _notifications = memory_events::suppress();
     let mut address = address;
     let mut region_size = size;
     let mut old = 0;
@@ -337,6 +341,7 @@ pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32
 }
 
 pub fn free(address: *mut c_void) -> bool {
+    let _notifications = memory_events::suppress();
     let mut address = address;
     let mut size = 0;
     unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) >= 0 }
@@ -479,6 +484,7 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
 }
 
 fn flush_instruction_cache(address: usize, size: usize) {
+    let _notifications = memory_events::suppress();
     if unsafe { !WineSyscallDispatcher.is_null() } {
         unsafe {
             NtFlushInstructionCacheWine(CURRENT_PROCESS, address as *const c_void, size);

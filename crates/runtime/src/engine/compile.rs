@@ -75,6 +75,8 @@ pub(super) enum UnitPublishOutcome {
     Inserted { primary_block: CompiledBlock },
     /// The cache kept an existing preferred unit for this primary RIP.
     KeptExisting { existing_primary: CompiledBlock },
+    /// Guest code changed while this unit was being compiled.
+    Invalidated,
 }
 
 impl<B, F> Engine<B, F>
@@ -202,57 +204,69 @@ where
             guest_rip: request.guest_rip,
             domain,
         };
-        let _cache_read = self.cache.read_guard();
-        if let Some(ref tracker) = self.smc_tracker {
-            tracker
-                .lock()
-                .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
-        }
-        if let Some(entry) = self.cache.lookup(key) {
-            return Ok(BlockOrigin::Cached(entry));
-        }
-
-        let request = request
-            .with_single_instruction()
-            .with_guest_mode(guest_mode);
-        let source = CompilationSource {
-            inner: &self.frontend,
-            executable_range_cache: SpinMutex::new(None),
-            smc_tracker: self.smc_tracker.as_ref(),
-            protect_code_reads: true,
-        };
-        let compiled = self
-            .backend
-            .compile_in(request, &source, context)
-            .map_err(EngineError::Backend)?;
-        let published = self.publish_output(request.guest_rip, &compiled)?;
-        let primary_block = published.unit.primary_block();
-        let primary_entry_addr = primary_block.entry_addr();
-        let mut compiled = Some(compiled);
-        let (publish_result, _) = self.cache.publish_unit_with(
-            domain,
-            published.unit,
-            |unit| self.retire_cached_unit(unit),
-            |unit| {
-                self.backend.on_ephemeral_block_published(
-                    compiled
-                        .take()
-                        .unwrap_or_else(|| unreachable!("instruction output is published once")),
-                    primary_entry_addr,
-                );
-                if let Some(ref tracker) = self.smc_tracker {
-                    tracker.lock().register_block(
-                        &self.frontend,
-                        primary_entry_addr,
-                        unit.covered_ranges(),
-                    );
+        loop {
+            let generation = self.cache.generation();
+            if let Some(ref tracker) = self.smc_tracker {
+                tracker
+                    .lock()
+                    .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
+            }
+            {
+                let _cache_read = self.cache.read_guard();
+                if self.cache.generation() != generation {
+                    continue;
                 }
-            },
-        );
-        if publish_result.inserted {
-            Ok(BlockOrigin::Compiled(primary_block))
-        } else {
-            Ok(BlockOrigin::Cached(publish_result.primary))
+                if let Some(entry) = self.cache.lookup(key) {
+                    return Ok(BlockOrigin::Cached(entry));
+                }
+            }
+
+            let request = request
+                .with_single_instruction()
+                .with_guest_mode(guest_mode);
+            let source = CompilationSource {
+                inner: &self.frontend,
+                executable_range_cache: SpinMutex::new(None),
+                smc_tracker: self.smc_tracker.as_ref(),
+                protect_code_reads: true,
+            };
+            let compiled = self
+                .backend
+                .compile_in(request, &source, context)
+                .map_err(EngineError::Backend)?;
+            let published = self.publish_output(request.guest_rip, &compiled)?;
+            let primary_block = published.unit.primary_block();
+            let primary_entry_addr = primary_block.entry_addr();
+            let mut compiled = Some(compiled);
+            let _cache_read = self.cache.read_guard();
+            if self.cache.generation() != generation {
+                continue;
+            }
+            let (publish_result, _) = self.cache.publish_unit_with(
+                domain,
+                published.unit,
+                |unit| self.retire_cached_unit(unit),
+                |unit| {
+                    self.backend.on_ephemeral_block_published(
+                        compiled.take().unwrap_or_else(|| {
+                            unreachable!("instruction output is published once")
+                        }),
+                        primary_entry_addr,
+                    );
+                    if let Some(ref tracker) = self.smc_tracker {
+                        tracker.lock().register_block(
+                            &self.frontend,
+                            primary_entry_addr,
+                            unit.covered_ranges(),
+                        );
+                    }
+                },
+            );
+            return if publish_result.inserted {
+                Ok(BlockOrigin::Compiled(primary_block))
+            } else {
+                Ok(BlockOrigin::Cached(publish_result.primary))
+            };
         }
     }
 
@@ -261,7 +275,6 @@ where
         request: CompileRequest,
         context: TranslationContext,
     ) -> Result<BlockOrigin, EngineError<B::Error>> {
-        let _cache_read = self.cache.read_guard();
         let guest_mode = self.effective_guest_mode(request);
         let request = request
             .with_single_instruction()
@@ -295,6 +308,7 @@ where
         context: TranslationContext,
         budget: BlockBudget,
         code_validation: crate::backend::CodeValidation,
+        cache_generation: usize,
     ) -> Result<UnitPublishOutcome, EngineError<B::Error>> {
         let domain = self.domain_for_context(guest_mode, context);
         let compile_request = self.budget_request(
@@ -317,6 +331,10 @@ where
         let published = self.publish_output(compile_rip, &compiled)?;
         let primary_block = published.unit.primary_block();
         let primary_entry_addr = primary_block.entry_addr();
+        let _cache_read = self.cache.read_guard();
+        if self.cache.generation() != cache_generation {
+            return Ok(UnitPublishOutcome::Invalidated);
+        }
         let (publish_result, _retired_units) = self.cache.publish_unit_with(
             domain,
             published.unit,

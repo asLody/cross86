@@ -156,6 +156,12 @@ impl BlockCache {
     }
 
     #[must_use]
+    #[inline]
+    pub(crate) fn generation(&self) -> usize {
+        self.invalidation_lock.generation()
+    }
+
+    #[must_use]
     pub(crate) fn link_snapshot(&self) -> LinkSnapshot<'_> {
         LinkSnapshot {
             cache: self,

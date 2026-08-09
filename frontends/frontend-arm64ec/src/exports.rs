@@ -44,7 +44,6 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
     let Some(process) = process::get() else {
         return;
     };
-    let _guard = memory_events::process_guard();
     if after == 0 {
         process.begin_termination();
     } else {
@@ -54,7 +53,6 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ThreadInit() -> i32 {
-    let _process_guard = memory_events::process_guard();
     let cpu_area = unsafe { current_cpu_area().as_mut() };
     let Some(cpu_area) = cpu_area else {
         return STATUS_UNSUCCESSFUL;
@@ -141,7 +139,6 @@ fn terminate_thread(thread_handle: *mut c_void) -> i32 {
     let Some(cpu_area) = (unsafe { cpu_area_from_teb(info.teb) }) else {
         return STATUS_UNSUCCESSFUL;
     };
-    let _process_guard = memory_events::process_guard();
     let state = cpu_area.emulator_data[1];
     let Some(process) = process::get() else {
         return STATUS_SUCCESS;
@@ -270,7 +267,9 @@ pub extern "system" fn NotifyMapViewOfSection(
     _allocation_type: u32,
     _protection: u32,
 ) -> i32 {
-    let _guard = memory_events::scoped();
+    if memory_events::is_suppressed() {
+        return STATUS_SUCCESS;
+    }
     invalidate_range(range(address, size).or_else(|| allocation_range(address)));
     STATUS_SUCCESS
 }
@@ -289,19 +288,25 @@ pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32
 
 #[unsafe(no_mangle)]
 pub extern "system" fn FlushInstructionCacheHeavy(address: *const c_void, size: usize) {
-    let _guard = memory_events::scoped();
+    if memory_events::is_suppressed() {
+        return;
+    }
     invalidate_code(address, size);
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpu64FlushInstructionCache(address: *const c_void, size: usize) {
-    let _guard = memory_events::scoped();
+    if memory_events::is_suppressed() {
+        return;
+    }
     invalidate_code(address, size);
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpu64NotifyMemoryDirty(address: *mut c_void, size: usize) {
-    let _guard = memory_events::scoped();
+    if memory_events::is_suppressed() {
+        return;
+    }
     invalidate_code(address, size);
 }
 
