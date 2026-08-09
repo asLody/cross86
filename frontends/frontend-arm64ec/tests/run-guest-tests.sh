@@ -63,6 +63,9 @@ install -m 0644 \
 "$cc" "$guest/terminate.c" -O2 -o "$out/terminate.exe"
 "$cc" "$guest/process-term.c" -O2 -o "$out/process-term.exe"
 "$cc" "$guest/rep-fault.c" "$guest/rep-fault.S" -O2 -o "$out/rep-fault.exe"
+"$cc" "$guest/thread-callback.c" -O2 -o "$out/thread-callback.exe"
+"$cc" "$guest/nested-recovery.c" "$guest/nested-recovery.S" -O2 \
+  -o "$out/nested-recovery.exe"
 "$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
 "$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
 
@@ -97,6 +100,8 @@ for item in \
   terminate:50 \
   process-term:64 \
   rep-fault:65 \
+  thread-callback:66 \
+  nested-recovery:67 \
   suspend-flags:51 \
   processor:52
 do
