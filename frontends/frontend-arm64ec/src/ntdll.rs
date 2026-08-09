@@ -1,0 +1,701 @@
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use runtime::code::CodeHeapPlatform;
+use runtime::memory::{MemoryPerms, SmcPlatform};
+
+use crate::abi::Arm64EcContext;
+
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_RELEASE: u32 = 0x8000;
+pub const PAGE_NOACCESS: u32 = 0x01;
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+const CURRENT_PROCESS: *mut c_void = usize::MAX as *mut c_void;
+const CURRENT_THREAD: *mut c_void = (usize::MAX - 1) as *mut c_void;
+const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
+const THREAD_BASIC_INFORMATION_CLASS: u32 = 0;
+const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0;
+const PROCESS_FEX_HARDWARE_TSO: u32 = 2000;
+const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
+const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
+const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
+
+static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+#[unsafe(no_mangle)]
+pub static mut WineSyscallDispatcher: *const c_void = ptr::null();
+
+#[unsafe(no_mangle)]
+pub static mut WineNtContinueSyscallId: u64 = 0;
+
+#[unsafe(no_mangle)]
+pub static mut WineNtAllocateVirtualMemorySyscallId: u64 = 0;
+
+#[unsafe(no_mangle)]
+pub static mut WineNtProtectVirtualMemorySyscallId: u64 = 0;
+
+#[unsafe(no_mangle)]
+pub static mut WineNtFlushInstructionCacheSyscallId: u64 = 0;
+
+#[repr(C)]
+struct ExportDirectory {
+    characteristics: u32,
+    time_date_stamp: u32,
+    major_version: u16,
+    minor_version: u16,
+    name: u32,
+    base: u32,
+    number_of_functions: u32,
+    number_of_names: u32,
+    address_of_functions: u32,
+    address_of_names: u32,
+    address_of_name_ordinals: u32,
+}
+
+#[repr(C)]
+struct ListEntry {
+    next: *const ListEntry,
+    previous: *const ListEntry,
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    capacity: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MemoryBasicInformation {
+    pub base_address: *mut c_void,
+    pub allocation_base: *mut c_void,
+    pub allocation_protection: u32,
+    pub partition_id: u16,
+    _padding0: u16,
+    pub region_size: usize,
+    pub state: u32,
+    pub protection: u32,
+    pub kind: u32,
+    _padding1: u32,
+}
+
+#[repr(C)]
+struct MemoryExtendedParameter {
+    kind: u64,
+    value: u64,
+}
+
+#[repr(C)]
+struct ObjectBasicInformation {
+    attributes: u32,
+    granted_access: u32,
+    handle_count: u32,
+    pointer_count: u32,
+    paged_pool_usage: u32,
+    non_paged_pool_usage: u32,
+    reserved: [u32; 3],
+    name_information_length: u32,
+    type_information_length: u32,
+    security_descriptor_length: u32,
+    create_time: i64,
+}
+
+#[repr(C)]
+struct ClientId {
+    process: *mut c_void,
+    thread: *mut c_void,
+}
+
+#[repr(C)]
+struct ThreadBasicInformation {
+    exit_status: i32,
+    teb: *mut c_void,
+    client_id: ClientId,
+    affinity_mask: usize,
+    priority: i32,
+    base_priority: i32,
+}
+
+pub struct ThreadInfo {
+    pub teb: *mut c_void,
+    pub id: usize,
+}
+
+pub struct OwnedHandle(*mut c_void);
+
+impl OwnedHandle {
+    pub fn raw(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            NtClose(self.0);
+        }
+    }
+}
+
+pub fn initialize(module: *mut c_void) -> bool {
+    let Some(exports) = export_directory(module) else {
+        return false;
+    };
+    if let Some(dispatcher) = export_address(module, exports, b"__wine_syscall_dispatcher") {
+        unsafe {
+            WineSyscallDispatcher = dispatcher.cast::<*const c_void>().read();
+        }
+    }
+
+    let Some(continue_id) = syscall_id(module, exports, b"NtContinue") else {
+        return false;
+    };
+    let Some(allocate_id) = syscall_id(module, exports, b"NtAllocateVirtualMemory") else {
+        return false;
+    };
+    let Some(protect_id) = syscall_id(module, exports, b"NtProtectVirtualMemory") else {
+        return false;
+    };
+    let Some(flush_id) = syscall_id(module, exports, b"NtFlushInstructionCache") else {
+        return false;
+    };
+    unsafe {
+        WineNtContinueSyscallId = continue_id as u64;
+        WineNtAllocateVirtualMemorySyscallId = allocate_id as u64;
+        WineNtProtectVirtualMemorySyscallId = protect_id as u64;
+        WineNtFlushInstructionCacheSyscallId = flush_id as u64;
+    }
+    true
+}
+
+pub fn handle_has_access(handle: *mut c_void, required: u32) -> bool {
+    let mut info = core::mem::MaybeUninit::<ObjectBasicInformation>::uninit();
+    let status = unsafe {
+        NtQueryObject(
+            handle,
+            OBJECT_BASIC_INFORMATION_CLASS,
+            info.as_mut_ptr().cast(),
+            core::mem::size_of::<ObjectBasicInformation>(),
+            ptr::null_mut(),
+        )
+    };
+    status == 0 && unsafe { info.assume_init() }.granted_access & required == required
+}
+
+pub fn duplicate_handle(handle: *mut c_void, access: u32) -> Result<OwnedHandle, i32> {
+    let mut duplicate = usize::MAX as *mut c_void;
+    let status = unsafe {
+        NtDuplicateObject(
+            CURRENT_PROCESS,
+            handle,
+            CURRENT_PROCESS,
+            &mut duplicate,
+            access,
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        Err(status)
+    } else if duplicate == usize::MAX as *mut c_void {
+        Err(STATUS_UNSUCCESSFUL)
+    } else {
+        Ok(OwnedHandle(duplicate))
+    }
+}
+
+pub fn thread_info(handle: *mut c_void) -> Result<ThreadInfo, i32> {
+    let mut info = core::mem::MaybeUninit::<ThreadBasicInformation>::uninit();
+    let status = unsafe {
+        NtQueryInformationThread(
+            handle,
+            THREAD_BASIC_INFORMATION_CLASS,
+            info.as_mut_ptr().cast(),
+            core::mem::size_of::<ThreadBasicInformation>(),
+            ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(status);
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(ThreadInfo {
+        teb: info.teb,
+        id: info.client_id.thread as usize,
+    })
+}
+
+pub fn current_thread_info() -> Result<ThreadInfo, i32> {
+    thread_info(CURRENT_THREAD)
+}
+
+pub fn suspend_thread(handle: *mut c_void) -> i32 {
+    unsafe { NtSuspendThread(handle, ptr::null_mut()) }
+}
+
+pub fn wait_for_suspended_context(handle: *mut c_void) -> i32 {
+    let mut context = core::mem::MaybeUninit::<Arm64EcContext>::zeroed();
+    unsafe { NtGetContextThread(handle, context.as_mut_ptr()) }
+}
+
+pub fn module() -> *mut c_void {
+    let peb = unsafe { cross86_peb() }.cast::<u8>();
+    if peb.is_null() {
+        return ptr::null_mut();
+    }
+    let loader = unsafe { peb.add(0x18).cast::<*const u8>().read() };
+    if loader.is_null() {
+        return ptr::null_mut();
+    }
+    let head = unsafe { loader.add(0x10).cast::<ListEntry>() };
+    let mut link = unsafe { (*head).next };
+    for _ in 0..64 {
+        if link.is_null() || core::ptr::eq(link, head) {
+            break;
+        }
+        let entry = link.cast::<u8>();
+        let name = unsafe { &*entry.add(0x58).cast::<UnicodeString>() };
+        if unicode_name_eq(name, b"ntdll.dll") {
+            return unsafe { entry.add(0x30).cast::<*mut c_void>().read() };
+        }
+        link = unsafe { (*link).next };
+    }
+    ptr::null_mut()
+}
+
+pub fn export(name: &[u8]) -> Option<usize> {
+    let module = module();
+    let exports = export_directory(module)?;
+    Some(export_address(module, exports, name)? as usize)
+}
+
+pub fn allocate(size: usize, protection: u32) -> Result<*mut c_void, i32> {
+    let mut address = ptr::null_mut();
+    let mut region_size = size;
+    let status = unsafe {
+        NtAllocateVirtualMemoryNative(
+            CURRENT_PROCESS,
+            &mut address,
+            0,
+            &mut region_size,
+            MEM_COMMIT | MEM_RESERVE,
+            protection,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(address) }
+}
+
+pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
+    let mut address = ptr::null_mut();
+    let mut region_size = size;
+    let parameter = MemoryExtendedParameter {
+        kind: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
+        value: MEM_EXTENDED_PARAMETER_EC_CODE,
+    };
+    let status = unsafe {
+        NtAllocateVirtualMemoryEx(
+            CURRENT_PROCESS,
+            &mut address,
+            &mut region_size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+            &parameter,
+            1,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(address) }
+}
+
+pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32, i32> {
+    let mut address = address;
+    let mut region_size = size;
+    let mut old = 0;
+    let status = unsafe {
+        NtProtectVirtualMemoryNative(
+            CURRENT_PROCESS,
+            &mut address,
+            &mut region_size,
+            protection,
+            &mut old,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(old) }
+}
+
+pub fn free(address: *mut c_void) -> bool {
+    let mut address = address;
+    let mut size = 0;
+    unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) >= 0 }
+}
+
+pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
+    let mut info = core::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            CURRENT_PROCESS,
+            address as *const c_void,
+            MEMORY_BASIC_INFORMATION_CLASS,
+            info.as_mut_ptr().cast(),
+            core::mem::size_of::<MemoryBasicInformation>(),
+            ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        Err(status)
+    } else {
+        Ok(unsafe { info.assume_init() })
+    }
+}
+
+#[inline]
+pub fn process_pending_cross_process_work() {
+    unsafe {
+        ProcessPendingCrossProcessEmulatorWork();
+    }
+}
+
+pub fn enable_hardware_tso() -> bool {
+    let enabled: i32 = 1;
+    unsafe {
+        NtSetInformationProcess(
+            CURRENT_PROCESS,
+            PROCESS_FEX_HARDWARE_TSO,
+            (&raw const enabled).cast(),
+            size_of::<i32>() as u32,
+        ) == 0
+    }
+}
+
+pub fn read_memory(address: u64, destination: &mut [u8]) -> Result<(), i32> {
+    let mut read = 0;
+    let status = unsafe {
+        NtReadVirtualMemory(
+            CURRENT_PROCESS,
+            address as *const c_void,
+            destination.as_mut_ptr().cast(),
+            destination.len(),
+            &mut read,
+        )
+    };
+    if status < 0 || read != destination.len() {
+        Err(if status < 0 { status } else { -1 })
+    } else {
+        Ok(())
+    }
+}
+
+pub fn write_memory(address: u64, source: &[u8]) -> Result<(), i32> {
+    let mut written = 0;
+    let status = unsafe {
+        NtWriteVirtualMemory(
+            CURRENT_PROCESS,
+            address as *mut c_void,
+            source.as_ptr().cast(),
+            source.len(),
+            &mut written,
+        )
+    };
+    if status < 0 || written != source.len() {
+        Err(if status < 0 { status } else { -1 })
+    } else {
+        Ok(())
+    }
+}
+
+pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
+    let first = query(address).ok()?;
+    let allocation = first.allocation_base as usize;
+    if allocation == 0 {
+        return None;
+    }
+    let mut cursor = allocation;
+    for _ in 0..65_536 {
+        let info = query(cursor).ok()?;
+        if info.allocation_base as usize != allocation || info.region_size == 0 {
+            break;
+        }
+        let next = (info.base_address as usize).checked_add(info.region_size)?;
+        if next <= cursor {
+            return None;
+        }
+        cursor = next;
+    }
+    (cursor > allocation).then_some((allocation as u64, cursor as u64))
+}
+
+pub unsafe fn heap_alloc(size: usize) -> *mut c_void {
+    unsafe { RtlAllocateHeap(process_heap(), 0, size) }
+}
+
+pub unsafe fn heap_free(memory: *mut c_void) {
+    unsafe {
+        RtlFreeHeap(process_heap(), 0, memory);
+    }
+}
+
+pub fn terminate_process(status: i32) -> ! {
+    unsafe {
+        NtTerminateProcess(CURRENT_PROCESS, status);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[must_use]
+pub fn code_heap_platform() -> CodeHeapPlatform {
+    CodeHeapPlatform {
+        page_size: || 4096,
+        map_exec_region: |size| allocate_ec_code(size).ok().map(|address| address as usize),
+        unmap_exec_region: |address, _| free(address as *mut c_void),
+        protect_guard_page: |address, size| {
+            let _ = protect(address as *mut c_void, size, PAGE_NOACCESS);
+        },
+        begin_write_window: || {},
+        end_write_window: || {},
+        sync_instruction_visibility: |address, size| unsafe {
+            NtFlushInstructionCacheNative(CURRENT_PROCESS, address as *const c_void, size);
+        },
+    }
+}
+
+#[must_use]
+pub fn smc_platform() -> SmcPlatform {
+    SmcPlatform {
+        page_size: || 4096,
+        protect_page: |address, size, perms| {
+            let protection = if perms.contains(MemoryPerms::EXEC) {
+                PAGE_EXECUTE_READ
+            } else {
+                PAGE_READONLY
+            };
+            protect(address as *mut c_void, size, protection).is_ok()
+        },
+        restore_page: |address, size, perms| {
+            let protection = if perms.contains(MemoryPerms::EXEC) {
+                PAGE_EXECUTE_READWRITE
+            } else {
+                PAGE_READWRITE
+            };
+            protect(address as *mut c_void, size, protection).is_ok()
+        },
+    }
+}
+
+fn process_heap() -> *mut c_void {
+    let cached = PROCESS_HEAP.load(Ordering::Acquire);
+    if !cached.is_null() {
+        return cached;
+    }
+    let heap = unsafe { cross86_process_heap() };
+    let _ =
+        PROCESS_HEAP.compare_exchange(ptr::null_mut(), heap, Ordering::Release, Ordering::Acquire);
+    PROCESS_HEAP.load(Ordering::Acquire)
+}
+
+fn export_directory(module: *mut c_void) -> Option<&'static ExportDirectory> {
+    let mut size = 0_u32;
+    let exports = unsafe { RtlImageDirectoryEntryToData(module, 1, 0, &mut size) };
+    if exports.is_null() || (size as usize) < core::mem::size_of::<ExportDirectory>() {
+        return None;
+    }
+    unsafe { exports.cast::<ExportDirectory>().as_ref() }
+}
+
+fn syscall_id(module: *mut c_void, exports: &ExportDirectory, target: &[u8]) -> Option<u32> {
+    let base = module as usize;
+    let names = (base + exports.address_of_names as usize) as *const u32;
+    let functions = (base + exports.address_of_functions as usize) as *const u32;
+    let ordinals = (base + exports.address_of_name_ordinals as usize) as *const u16;
+    let mut target_rva = None;
+
+    for index in 0..exports.number_of_names as usize {
+        let name = unsafe { (base + names.add(index).read() as usize) as *const u8 };
+        if c_name_eq(name, target) {
+            let ordinal = unsafe { ordinals.add(index).read() as usize };
+            target_rva = Some(unsafe { functions.add(ordinal).read() });
+            break;
+        }
+    }
+
+    let target_rva = target_rva?;
+    let mut id = 0_u32;
+    for index in 0..exports.number_of_names as usize {
+        let name = unsafe { (base + names.add(index).read() as usize) as *const u8 };
+        if !is_syscall_name(name) {
+            continue;
+        }
+        let ordinal = unsafe { ordinals.add(index).read() as usize };
+        if unsafe { functions.add(ordinal).read() } < target_rva {
+            id = id.checked_add(1)?;
+        }
+    }
+    Some(id)
+}
+
+fn export_address(
+    module: *mut c_void,
+    exports: &ExportDirectory,
+    target: &[u8],
+) -> Option<*mut c_void> {
+    let base = module as usize;
+    let names = (base + exports.address_of_names as usize) as *const u32;
+    let functions = (base + exports.address_of_functions as usize) as *const u32;
+    let ordinals = (base + exports.address_of_name_ordinals as usize) as *const u16;
+    for index in 0..exports.number_of_names as usize {
+        let name = unsafe { (base + names.add(index).read() as usize) as *const u8 };
+        if c_name_eq(name, target) {
+            let ordinal = unsafe { ordinals.add(index).read() as usize };
+            let rva = unsafe { functions.add(ordinal).read() };
+            return Some((base + rva as usize) as *mut c_void);
+        }
+    }
+    None
+}
+
+fn unicode_name_eq(name: &UnicodeString, expected: &[u8]) -> bool {
+    if name.buffer.is_null() || name.length as usize != expected.len() * size_of::<u16>() {
+        return false;
+    }
+    for (index, expected) in expected.iter().copied().enumerate() {
+        let actual = unsafe { name.buffer.add(index).read() };
+        let actual = if (b'A' as u16..=b'Z' as u16).contains(&actual) {
+            actual + u16::from(b'a' - b'A')
+        } else {
+            actual
+        };
+        if actual != u16::from(expected.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_syscall_name(name: *const u8) -> bool {
+    unsafe {
+        name.read() == b'N' && name.add(1).read() == b't' && !c_name_eq(name, b"NtGetTickCount")
+    }
+}
+
+fn c_name_eq(name: *const u8, expected: &[u8]) -> bool {
+    for (index, expected) in expected.iter().copied().enumerate() {
+        if unsafe { name.add(index).read() } != expected {
+            return false;
+        }
+    }
+    unsafe { name.add(expected.len()).read() == 0 }
+}
+
+unsafe extern "system" {
+    fn RtlImageDirectoryEntryToData(
+        module: *mut c_void,
+        mapped_as_image: u8,
+        directory: u16,
+        size: *mut u32,
+    ) -> *mut c_void;
+    fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
+    fn RtlFreeHeap(heap: *mut c_void, flags: u32, memory: *mut c_void) -> u8;
+    fn NtFreeVirtualMemory(
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        free_type: u32,
+    ) -> i32;
+    fn NtAllocateVirtualMemoryEx(
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        allocation_type: u32,
+        protection: u32,
+        parameters: *const MemoryExtendedParameter,
+        parameter_count: u32,
+    ) -> i32;
+    fn NtQueryVirtualMemory(
+        process: *mut c_void,
+        address: *const c_void,
+        information_class: u32,
+        information: *mut c_void,
+        information_size: usize,
+        return_size: *mut usize,
+    ) -> i32;
+    fn ProcessPendingCrossProcessEmulatorWork();
+    fn NtSetInformationProcess(
+        process: *mut c_void,
+        information_class: u32,
+        information: *const c_void,
+        information_size: u32,
+    ) -> i32;
+    fn NtReadVirtualMemory(
+        process: *mut c_void,
+        address: *const c_void,
+        destination: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+    fn NtWriteVirtualMemory(
+        process: *mut c_void,
+        address: *mut c_void,
+        source: *const c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn NtTerminateProcess(process: *mut c_void, status: i32) -> i32;
+    fn NtClose(handle: *mut c_void) -> i32;
+    fn NtQueryObject(
+        handle: *mut c_void,
+        information_class: u32,
+        information: *mut c_void,
+        information_size: usize,
+        return_size: *mut usize,
+    ) -> i32;
+    fn NtDuplicateObject(
+        source_process: *mut c_void,
+        source_handle: *mut c_void,
+        target_process: *mut c_void,
+        target_handle: *mut *mut c_void,
+        desired_access: u32,
+        attributes: u32,
+        options: u32,
+    ) -> i32;
+    fn NtQueryInformationThread(
+        thread: *mut c_void,
+        information_class: u32,
+        information: *mut c_void,
+        information_size: usize,
+        return_size: *mut usize,
+    ) -> i32;
+    fn NtSuspendThread(thread: *mut c_void, previous_count: *mut u32) -> i32;
+    fn NtGetContextThread(thread: *mut c_void, context: *mut Arm64EcContext) -> i32;
+}
+
+unsafe extern "C" {
+    fn cross86_peb() -> *mut c_void;
+    fn cross86_process_heap() -> *mut c_void;
+    fn NtAllocateVirtualMemoryNative(
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        zero_bits: usize,
+        size: *mut usize,
+        allocation_type: u32,
+        protection: u32,
+    ) -> i32;
+    fn NtProtectVirtualMemoryNative(
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        new_protection: u32,
+        old_protection: *mut u32,
+    ) -> i32;
+    fn NtFlushInstructionCacheNative(
+        process: *mut c_void,
+        address: *const c_void,
+        size: usize,
+    ) -> i32;
+}

@@ -1,0 +1,485 @@
+use super::*;
+use crate::backend::{EnvironmentId, GuestMode};
+use crate::block::HostBlockId;
+use alloc::vec;
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+#[test]
+fn cache_invalidation_lock_waits_for_active_readers() {
+    let lock = Arc::new(CacheInvalidationLock::default());
+    let reader_ready = Arc::new(Barrier::new(2));
+    let release_reader = Arc::new(AtomicBool::new(false));
+    let writer_entered = Arc::new(AtomicBool::new(false));
+
+    let reader = {
+        let lock = Arc::clone(&lock);
+        let reader_ready = Arc::clone(&reader_ready);
+        let release_reader = Arc::clone(&release_reader);
+        thread::spawn(move || {
+            let _read = lock.read();
+            reader_ready.wait();
+            while !release_reader.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+        })
+    };
+    reader_ready.wait();
+
+    let writer = {
+        let lock = Arc::clone(&lock);
+        let writer_entered = Arc::clone(&writer_entered);
+        thread::spawn(move || {
+            let _invalidation = lock.invalidation();
+            writer_entered.store(true, Ordering::Release);
+        })
+    };
+
+    thread::sleep(Duration::from_millis(10));
+    assert!(!writer_entered.load(Ordering::Acquire));
+    release_reader.store(true, Ordering::Release);
+    reader.join().unwrap();
+    writer.join().unwrap();
+    assert!(writer_entered.load(Ordering::Acquire));
+}
+
+#[test]
+fn cache_invalidation_lock_blocks_new_readers_during_invalidation() {
+    let lock = Arc::new(CacheInvalidationLock::default());
+    let invalidation = lock.invalidation();
+    let reader_entered = Arc::new(AtomicBool::new(false));
+
+    let reader = {
+        let lock = Arc::clone(&lock);
+        let reader_entered = Arc::clone(&reader_entered);
+        thread::spawn(move || {
+            let _read = lock.read();
+            reader_entered.store(true, Ordering::Release);
+        })
+    };
+
+    thread::sleep(Duration::from_millis(10));
+    assert!(!reader_entered.load(Ordering::Acquire));
+    drop(invalidation);
+    reader.join().unwrap();
+    assert!(reader_entered.load(Ordering::Acquire));
+}
+
+fn sample_key(guest_rip: u64) -> CacheKey {
+    CacheKey {
+        guest_rip,
+        domain: CacheDomain::new(
+            EnvironmentId::from_tag(*b"TEST"),
+            GuestMode::X86_64,
+            0x10,
+            0x20,
+        ),
+    }
+}
+
+fn sample_block(id: u64, guest_start: u64, guest_end: u64) -> CompiledBlock {
+    let non_zero = NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN);
+    CompiledBlock {
+        guest_start,
+        guest_end,
+        code_start: HostBlockId::new(non_zero),
+        entry: HostBlockId::new(non_zero),
+        code_len_bytes: 4,
+        instruction_count: 1,
+        chained_entry_offset: 0,
+        direct_link_valid: false,
+        cache_entry_valid: true,
+        cache_entry_offset: 0,
+        cut_at_budget: false,
+    }
+}
+
+fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit {
+    let mut entries = Vec::with_capacity(1 + others.len());
+    entries.push(primary);
+    entries.extend_from_slice(others);
+    CompiledUnit::new(primary, entries.into_boxed_slice())
+}
+
+fn cached_unit(domain: CacheDomain, unit: CompiledUnit) -> CachedUnit {
+    CachedUnit { domain, unit }
+}
+
+#[test]
+fn compiled_unit_primary_entries_are_guest_rip_sorted() {
+    let primary = sample_block(1, 0x5000, 0x5010);
+    let lower_internal = sample_block(2, 0x4000, 0x4010);
+    let upper_internal = sample_block(3, 0x6000, 0x6010);
+    let unit = sample_unit(primary, &[upper_internal, lower_internal]);
+
+    assert_eq!(
+        unit.primary_guest_rips().collect::<Vec<_>>(),
+        vec![0x5000],
+        "runtime primary entries must exclude internal block entries"
+    );
+    assert_eq!(unit.entry_blocks()[0], primary);
+    assert_eq!(unit.find_entry(0x4000), None);
+    assert_eq!(unit.find_entry(0x5001), None);
+}
+
+#[test]
+fn publish_and_lookup_round_trip() {
+    let cache = BlockCache::default();
+    let primary = sample_block(1, 0x1000, 0x1002);
+    let unit = sample_unit(primary, &[]);
+
+    assert!(cache.lookup(sample_key(0x1000)).is_none());
+    let (published, retired) = cache.publish_unit(sample_key(0x1000).domain, unit);
+    assert!(published.inserted);
+    assert!(retired.is_empty());
+    assert_eq!(
+        cache.lookup(sample_key(0x1000)),
+        Some(CachedEntrypoint {
+            block: primary,
+            unit_guest_start: 0x1000,
+        })
+    );
+}
+
+#[test]
+fn units_with_same_guest_start_are_separated_by_domain() {
+    let cache = BlockCache::default();
+    let x64_domain = sample_key(0x1000).domain;
+    let x86_domain = CacheDomain::new(
+        x64_domain.environment,
+        GuestMode::X86,
+        x64_domain.backend_profile,
+        x64_domain.guest_profile,
+    );
+    let x64_primary = sample_block(1, 0x1000, 0x1002);
+    let x86_primary = sample_block(2, 0x1000, 0x1002);
+    let x64_unit = sample_unit(x64_primary, &[]);
+    let x86_unit = sample_unit(x86_primary, &[]);
+
+    let (_, x64_retired) = cache.publish_unit(x64_domain, x64_unit.clone());
+    let (_, x86_retired) = cache.publish_unit(x86_domain, x86_unit.clone());
+    assert!(x64_retired.is_empty());
+    assert!(x86_retired.is_empty());
+    assert_eq!(
+        cache.lookup(sample_key(0x1000)).map(|entry| entry.block),
+        Some(x64_primary)
+    );
+    assert_eq!(
+        cache
+            .lookup(CacheKey {
+                guest_rip: 0x1000,
+                domain: x86_domain,
+            })
+            .map(|entry| entry.block),
+        Some(x86_primary)
+    );
+
+    assert_eq!(
+        cache.remove_unit_for_entry(CacheKey {
+            guest_rip: 0x1000,
+            domain: x86_domain,
+        }),
+        Some(cached_unit(x86_domain, x86_unit))
+    );
+    assert_eq!(
+        cache.lookup(sample_key(0x1000)).map(|entry| entry.block),
+        Some(x64_primary)
+    );
+    assert!(
+        cache
+            .lookup(CacheKey {
+                guest_rip: 0x1000,
+                domain: x86_domain,
+            })
+            .is_none()
+    );
+}
+
+#[test]
+fn publish_unit_keeps_existing_when_new_unit_is_not_preferred() {
+    let cache = BlockCache::default();
+    let primary = sample_block(1, 0x2000, 0x2010);
+    let unit = sample_unit(primary, &[]);
+    let _ = cache.publish_unit(sample_key(0x2000).domain, unit.clone());
+
+    let shorter = sample_block(2, 0x2000, 0x2002);
+    let (published, retired) =
+        cache.publish_unit(sample_key(0x2000).domain, sample_unit(shorter, &[]));
+
+    assert!(!published.inserted);
+    assert!(retired.is_empty());
+    assert_eq!(published.primary.block, primary);
+}
+
+#[test]
+fn publish_unit_keeps_standalone_entry_when_covering_alias_is_internal() {
+    let cache = BlockCache::default();
+    let tiny = sample_block(1, 0x3004, 0x3006);
+    let tiny_unit = sample_unit(tiny, &[]);
+    let _ = cache.publish_unit(sample_key(0x3004).domain, tiny_unit.clone());
+
+    let primary = sample_block(2, 0x3000, 0x3010);
+    let internal = sample_block(3, 0x3004, 0x3010);
+    let (_, retired) =
+        cache.publish_unit(sample_key(0x3000).domain, sample_unit(primary, &[internal]));
+
+    assert!(retired.is_empty());
+    assert_eq!(
+        cache.lookup(sample_key(0x3004)),
+        Some(CachedEntrypoint {
+            block: tiny,
+            unit_guest_start: 0x3004,
+        })
+    );
+
+    let removed = cache.remove_unit_for_entry(sample_key(0x3000));
+    assert_eq!(
+        removed,
+        Some(cached_unit(
+            sample_key(0x3000).domain,
+            sample_unit(primary, &[internal])
+        ))
+    );
+    assert_eq!(
+        cache.lookup(sample_key(0x3004)),
+        Some(CachedEntrypoint {
+            block: tiny,
+            unit_guest_start: 0x3004,
+        })
+    );
+}
+
+#[test]
+fn publish_unit_does_not_retire_earlier_covering_unit_for_later_interior_alias() {
+    let cache = BlockCache::default();
+    let covering_primary = sample_block(1, 0x3000, 0x3008);
+    let covering_internal = sample_block(2, 0x3004, 0x3008);
+    let covering_unit = sample_unit(covering_primary, &[covering_internal]);
+    let _ = cache.publish_unit(sample_key(0x3000).domain, covering_unit.clone());
+
+    let interior_primary = sample_block(3, 0x3004, 0x3010);
+    let (published, retired) = cache.publish_unit(
+        sample_key(0x3004).domain,
+        sample_unit(interior_primary, &[]),
+    );
+
+    assert!(published.inserted);
+    assert!(retired.is_empty());
+    assert_eq!(
+        cache.lookup(sample_key(0x3000)),
+        Some(CachedEntrypoint {
+            block: covering_primary,
+            unit_guest_start: 0x3000,
+        })
+    );
+    assert_eq!(
+        cache.lookup(sample_key(0x3004)),
+        Some(CachedEntrypoint {
+            block: interior_primary,
+            unit_guest_start: 0x3004,
+        })
+    );
+}
+
+#[test]
+fn lookup_rejects_covering_internal_aliases_for_exact_resume() {
+    let cache = BlockCache::default();
+
+    let large_primary = sample_block(1, 0x533a10, 0x537ce7);
+    let _ = cache.publish_unit(sample_key(0x533a10).domain, sample_unit(large_primary, &[]));
+
+    assert_eq!(cache.lookup(sample_key(0x537c19)), None);
+}
+
+#[test]
+fn covering_primary_for_rip_finds_primary_without_published_entrypoint() {
+    let cache = BlockCache::default();
+    let domain = sample_key(0x533a10).domain;
+
+    let large_primary = sample_block(1, 0x533a10, 0x537ce7);
+    let _ = cache.publish_unit(domain, sample_unit(large_primary, &[]));
+
+    assert_eq!(
+        cache.covering_primary_for_rip(domain, 0x537c19),
+        Some(large_primary)
+    );
+    assert_eq!(cache.covering_primary_for_rip(domain, 0x537ce7), None);
+    assert_eq!(
+        cache.covering_primary_for_rip(
+            CacheDomain::new(
+                domain.environment,
+                GuestMode::X86,
+                domain.backend_profile,
+                domain.guest_profile
+            ),
+            0x537c19,
+        ),
+        None
+    );
+}
+
+#[test]
+fn covering_primary_for_rip_rejects_holes_between_precise_ranges() {
+    let cache = BlockCache::default();
+    let domain = sample_key(0x1000).domain;
+
+    let primary = sample_block(1, 0x1000, 0x1014);
+    let unit = CompiledUnit::new_with_ranges(
+        primary,
+        alloc::vec![primary].into_boxed_slice(),
+        alloc::vec![
+            crate::block::GuestRange {
+                start: 0x1000,
+                end: 0x1004,
+            },
+            crate::block::GuestRange {
+                start: 0x1010,
+                end: 0x1014,
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    let _ = cache.publish_unit(domain, unit);
+
+    assert_eq!(
+        cache.covering_primary_for_rip(domain, 0x1002),
+        Some(primary)
+    );
+    assert_eq!(cache.covering_primary_for_rip(domain, 0x1008), None);
+    assert_eq!(cache.find_covering_unit_start(domain, 0x1012), Some(0x1000));
+}
+
+#[test]
+fn lookup_rejects_exact_internal_entrypoint() {
+    let cache = BlockCache::default();
+
+    let primary = sample_block(1, 0x53691f, 0x53e660);
+    let internal = sample_block(2, 0x5373fc, 0x53e660);
+    let _ = cache.publish_unit(
+        sample_key(0x53691f).domain,
+        sample_unit(primary, &[internal]),
+    );
+
+    assert!(
+        cache.lookup(sample_key(0x5373fc)).is_none(),
+        "internal internal labels must not be exact-cache entries"
+    );
+}
+#[test]
+fn remove_unit_for_internal_entry_misses_primary_cache() {
+    let cache = BlockCache::default();
+    let primary = sample_block(1, 0x4000, 0x4010);
+    let internal = sample_block(2, 0x4004, 0x4010);
+    let unit = sample_unit(primary, &[internal]);
+    let _ = cache.publish_unit(sample_key(0x4000).domain, unit.clone());
+
+    let removed = cache.remove_unit_for_entry(sample_key(0x4004));
+    assert_eq!(removed, None);
+    assert_eq!(
+        cache.lookup(sample_key(0x4000)),
+        Some(CachedEntrypoint {
+            block: primary,
+            unit_guest_start: 0x4000,
+        })
+    );
+    assert!(cache.lookup(sample_key(0x4004)).is_none());
+}
+
+#[test]
+fn invalidate_guest_range_removes_intersecting_units_once() {
+    let cache = BlockCache::default();
+    let unit_a = sample_unit(sample_block(1, 0x5000, 0x5010), &[]);
+    let unit_b = sample_unit(sample_block(2, 0x6000, 0x6020), &[]);
+    let _ = cache.publish_unit(sample_key(0x5000).domain, unit_a.clone());
+    let _ = cache.publish_unit(sample_key(0x6000).domain, unit_b.clone());
+
+    let mut retired = Vec::new();
+    assert_eq!(
+        cache.invalidate_guest_range_with(0x5ff0, 0x6050, |unit| retired.push(unit)),
+        1
+    );
+    assert_eq!(
+        retired,
+        vec![cached_unit(sample_key(0x6000).domain, unit_b)]
+    );
+    assert!(cache.lookup(sample_key(0x5000)).is_some());
+    assert!(cache.lookup(sample_key(0x6000)).is_none());
+}
+
+#[test]
+fn invalidate_guest_range_uses_precise_covered_ranges() {
+    let cache = BlockCache::default();
+    let primary = sample_block(1, 0x9000, 0x9010);
+    let unit = CompiledUnit::new_with_ranges(
+        primary,
+        alloc::vec![primary].into_boxed_slice(),
+        alloc::vec![
+            crate::block::GuestRange {
+                start: 0x9000,
+                end: 0x9010,
+            },
+            crate::block::GuestRange {
+                start: 0x20000,
+                end: 0x20010,
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    let _ = cache.publish_unit(sample_key(0x9000).domain, unit.clone());
+
+    let mut retired = Vec::new();
+    assert_eq!(
+        cache.invalidate_guest_range_with(0x20000, 0x20010, |unit| retired.push(unit)),
+        1
+    );
+    assert_eq!(retired, vec![cached_unit(sample_key(0x9000).domain, unit)]);
+    assert!(cache.lookup(sample_key(0x9000)).is_none());
+}
+
+#[test]
+fn invalidate_guest_range_does_not_depend_on_primary_start_order() {
+    let cache = BlockCache::default();
+    let primary = sample_block(1, 0x30000, 0x30010);
+    let unit = CompiledUnit::new_with_ranges(
+        primary,
+        alloc::vec![primary].into_boxed_slice(),
+        alloc::vec![crate::block::GuestRange {
+            start: 0x10000,
+            end: 0x10010,
+        }]
+        .into_boxed_slice(),
+    );
+    let _ = cache.publish_unit(sample_key(0x30000).domain, unit.clone());
+
+    let mut retired = Vec::new();
+    assert_eq!(
+        cache.invalidate_guest_range_with(0x10000, 0x10010, |unit| retired.push(unit)),
+        1
+    );
+    assert_eq!(retired, vec![cached_unit(sample_key(0x30000).domain, unit)]);
+}
+
+#[test]
+fn invalidate_all_clears_units() {
+    let cache = BlockCache::default();
+    let unit_a = sample_unit(sample_block(1, 0x7000, 0x7002), &[]);
+    let unit_b = sample_unit(sample_block(2, 0x8000, 0x8002), &[]);
+    let _ = cache.publish_unit(sample_key(0x7000).domain, unit_a.clone());
+    let _ = cache.publish_unit(sample_key(0x8000).domain, unit_b.clone());
+
+    let mut retired = Vec::new();
+    assert_eq!(cache.invalidate_all_with(|unit| retired.push(unit)), 2);
+    retired.sort_unstable_by_key(|cached| cached.unit.primary_block().guest_start);
+    assert_eq!(
+        retired,
+        vec![
+            cached_unit(sample_key(0x7000).domain, unit_a),
+            cached_unit(sample_key(0x8000).domain, unit_b),
+        ]
+    );
+    assert!(cache.lookup(sample_key(0x7000)).is_none());
+    assert!(cache.lookup(sample_key(0x8000)).is_none());
+}

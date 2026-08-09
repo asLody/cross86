@@ -1,0 +1,23 @@
+[package]
+name = "frontend-arm64ec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+backend-aarch64 = { path = "../../crates/backend-aarch64" }
+runtime = { path = "../../crates/runtime" }
+spin = { version = "0.10.0", default-features = false, features = [
+    "mutex",
+    "once",
+    "spin_mutex",
+] }
+
+[lints]
+workspace = true

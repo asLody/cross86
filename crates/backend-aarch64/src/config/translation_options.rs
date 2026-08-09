@@ -1,0 +1,314 @@
+macro_rules! define_reflective_enum {
+    (
+        $(#[$enum_meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident = $value:expr
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$enum_meta])*
+        $vis enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant = $value,
+            )+
+        }
+
+        impl $name {
+            #[must_use]
+            #[inline]
+            pub const fn reflect_name(self) -> &'static str {
+                match self {
+                    $( Self::$variant => stringify!($variant), )+
+                }
+            }
+
+            /// Look up a variant by name (case-insensitive).
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                $(
+                    if name.eq_ignore_ascii_case(stringify!($variant)) {
+                        return Some(Self::$variant);
+                    }
+                )+
+                None
+            }
+        }
+    };
+}
+
+define_reflective_enum! {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum TsoMode {
+        Barriered = 0,
+        AcqRel = 1,
+        Relaxed = 2,
+    }
+}
+
+define_reflective_enum! {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum PauseMode {
+        Ignore = 0,
+        Yield = 1,
+        Wfi = 2,
+        SevlWfe = 3,
+    }
+}
+
+define_reflective_enum! {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum VectorTsoMode {
+        Relaxed = 0,
+        MatchTso = 1,
+    }
+}
+
+define_reflective_enum! {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum FpAccuracy {
+        Exact = 0,
+        Fast = 1,
+    }
+}
+
+define_reflective_enum! {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum SoftwareInterruptAbi {
+        Linux = 0,
+        Windows = 1,
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TscRatio {
+    pub multiplier: u64,
+    pub shift: u8,
+}
+
+impl TscRatio {
+    pub const IDENTITY: Self = Self {
+        multiplier: 1,
+        shift: 0,
+    };
+
+    #[must_use]
+    #[inline]
+    pub const fn is_identity(self) -> bool {
+        self.multiplier == 1 && self.shift == 0
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TscClock {
+    pub counter_hz: u32,
+    pub guest_hz: u32,
+    pub cpuid_denominator: u32,
+    pub cpuid_numerator: u32,
+    pub counter_to_guest: TscRatio,
+    pub guest_to_counter: TscRatio,
+    pub aux: u32,
+}
+
+impl TscClock {
+    pub const DEFAULT_GUEST_HZ: u32 = 1_000_000_000;
+
+    #[must_use]
+    #[inline]
+    pub const fn raw() -> Self {
+        Self {
+            counter_hz: 0,
+            guest_hz: 0,
+            cpuid_denominator: 1,
+            cpuid_numerator: 1,
+            counter_to_guest: TscRatio::IDENTITY,
+            guest_to_counter: TscRatio::IDENTITY,
+            aux: 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn calibrated(counter_hz: u32, guest_hz: u32) -> Self {
+        if counter_hz == 0 || guest_hz == 0 {
+            return Self::raw();
+        }
+        Self::from_cpuid_ratio(counter_hz, counter_hz, guest_hz)
+    }
+
+    #[must_use]
+    pub fn from_cpuid_ratio(counter_hz: u32, denominator: u32, numerator: u32) -> Self {
+        if counter_hz == 0 || denominator == 0 || numerator == 0 {
+            return Self::raw();
+        }
+
+        let divisor = gcd_u32(denominator, numerator);
+        let cpuid_denominator = denominator / divisor;
+        let cpuid_numerator = numerator / divisor;
+        let guest_hz = ((counter_hz as u128 * cpuid_numerator as u128) / cpuid_denominator as u128)
+            .min(u32::MAX as u128) as u32;
+
+        Self {
+            counter_hz,
+            guest_hz,
+            cpuid_denominator,
+            cpuid_numerator,
+            counter_to_guest: fixed_ratio(cpuid_numerator, cpuid_denominator),
+            guest_to_counter: fixed_ratio(cpuid_denominator, cpuid_numerator),
+            aux: 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_aux(mut self, aux: u32) -> Self {
+        self.aux = aux;
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_cpuid_leaf(self) -> bool {
+        self.counter_hz != 0 && self.cpuid_denominator != 0 && self.cpuid_numerator != 0
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TranslationOptions {
+    pub tso_mode: TsoMode,
+    /// Vector memory ops need their own switch so experiments can decouple
+    /// bulk SSE memory traffic from scalar memory ordering. The correctness
+    /// default still follows x86 TSO: vector stores inside a critical section
+    /// must become visible before the scalar unlock/release store.
+    pub vector_tso_mode: VectorTsoMode,
+    /// Floating-point compatibility level. Exact preserves guest-visible
+    /// MXCSR behavior; Fast permits host-native handling of uncommon modes.
+    pub fp_accuracy: FpAccuracy,
+    pub pause_mode: PauseMode,
+    /// Mapping between the ARM generic timer counter and the guest-visible x86
+    /// TSC. Loader frontends should calibrate this from CNTFRQ_EL0 so RDTSC and
+    /// CPUID leaf 0x15 describe the same clock.
+    pub tsc: TscClock,
+    /// Diagnostic mode: make RDTSC/RDTSCP deterministic so loader startup
+    /// traces can be compared across translation modes without random seed
+    /// drift from timestamp reads.
+    pub fixed_tsc: bool,
+    /// Diagnostic mode: preserve x86 MOVAPS/VMOVAPS alignment faults. Normal
+    /// translation follows common DBT practice and assumes aligned SIMD memory
+    /// operands are actually aligned, avoiding a branch-heavy check in hot
+    /// memcpy/memset loops.
+    pub strict_simd_alignment: bool,
+    /// The runtime provides a guard page below each call/return stack, so the
+    /// generated push path can recover stack exhaustion through the host fault
+    /// handler instead of checking its lower bound on every guest call.
+    pub callret_guard_pages: bool,
+    /// Emit cooperative interrupt polls at externally visible entries and
+    /// control-flow backedges.
+    pub interrupt_polling: bool,
+    /// Operating-system ABI assigned to legacy software-interrupt syscall
+    /// entry points such as Linux `int 0x80` and Windows `int 0x2e`.
+    pub software_interrupt_abi: SoftwareInterruptAbi,
+}
+
+macro_rules! impl_option_scalars {
+    ($type:ident { $( $field:ident ),+ $(,)? }) => {
+        impl $type {
+            #[inline]
+            pub fn each_scalar<F>(&self, mut visit: F)
+            where
+                F: FnMut(&'static str, &'static str),
+            {
+                $(
+                    visit(stringify!($field), self.$field.reflect_name());
+                )+
+            }
+        }
+    };
+}
+
+impl_option_scalars!(TranslationOptions {
+    tso_mode,
+    vector_tso_mode,
+    pause_mode,
+    fp_accuracy,
+    software_interrupt_abi
+});
+
+impl TranslationOptions {
+    #[must_use]
+    #[inline]
+    pub const fn default() -> Self {
+        Self {
+            // x86 guests assume total store ordering; AcqRel is the default
+            // correctness baseline. Relaxed is opt-in via CROSS86_TSO_MODE.
+            tso_mode: TsoMode::AcqRel,
+            vector_tso_mode: VectorTsoMode::MatchTso,
+            fp_accuracy: FpAccuracy::Fast,
+            pause_mode: PauseMode::Ignore,
+            tsc: TscClock::raw(),
+            fixed_tsc: false,
+            strict_simd_alignment: false,
+            callret_guard_pages: false,
+            interrupt_polling: false,
+            software_interrupt_abi: SoftwareInterruptAbi::Linux,
+        }
+    }
+}
+
+#[inline]
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let next = a % b;
+        a = b;
+        b = next;
+    }
+    a.max(1)
+}
+
+fn fixed_ratio(numerator: u32, denominator: u32) -> TscRatio {
+    if numerator == denominator {
+        return TscRatio::IDENTITY;
+    }
+    for shift in (0..=32_u8).rev() {
+        let rounded =
+            (((numerator as u128) << shift) + (denominator as u128 / 2)) / denominator as u128;
+        if rounded != 0 && rounded <= i64::MAX as u128 {
+            return TscRatio {
+                multiplier: rounded as u64,
+                shift,
+            };
+        }
+    }
+    TscRatio::IDENTITY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_vector_memory_order_matches_scalar_tso() {
+        assert_eq!(
+            TranslationOptions::default().vector_tso_mode,
+            VectorTsoMode::MatchTso
+        );
+    }
+
+    #[test]
+    fn tsc_clock_calibration_reports_reduced_cpuid_ratio() {
+        let tsc = TscClock::calibrated(24_000_000, TscClock::DEFAULT_GUEST_HZ);
+        assert_eq!(tsc.counter_hz, 24_000_000);
+        assert_eq!(tsc.guest_hz, TscClock::DEFAULT_GUEST_HZ);
+        assert_eq!(tsc.cpuid_denominator, 3);
+        assert_eq!(tsc.cpuid_numerator, 125);
+        assert!(!tsc.counter_to_guest.is_identity());
+        assert!(!tsc.guest_to_counter.is_identity());
+    }
+}

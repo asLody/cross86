@@ -1,0 +1,932 @@
+use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use syn::{Error, Expr, Result};
+
+#[derive(Debug, Clone)]
+pub enum Operand {
+    XReg(TokenStream),
+    WReg(TokenStream),
+    BReg(TokenStream),
+    VReg {
+        expr: TokenStream,
+        arr: Option<VecArr>,
+        lane: Option<TokenStream>,
+    },
+    VectorRegisterList(Vec<VectorRegister>),
+    SReg(TokenStream),
+    DReg(TokenStream),
+    QReg(TokenStream),
+    Imm(TokenStream),
+    SysReg(u32),
+    Cond(u8),
+    Mem(MemOp),
+    Shift(ShiftKind, TokenStream),
+    Extend(ExtendKind),
+    Sp,
+    Xzr,
+    Wzr,
+    BarrierOpt(u8),
+    CacheOp(CacheOp),
+    Label(LabelRef),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum CacheOp {
+    Cvac,
+    Civac,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemOp {
+    pub base: Box<Operand>,
+    pub offset: MemOffset,
+    pub mode: AddrMode,
+}
+
+#[derive(Debug, Clone)]
+pub enum MemOffset {
+    None,
+    Imm(TokenStream),
+    Reg(Box<Operand>, Option<MemRegMode>),
+}
+
+#[derive(Debug, Clone)]
+pub enum MemRegMode {
+    Shift(ShiftKind, TokenStream),
+    Extend(ExtendKind),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AddrMode {
+    Offset,
+    PreIndex,
+    PostIndex,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ShiftKind {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ExtendKind {
+    Uxtb,
+    Uxth,
+    Uxtw,
+    Uxtx,
+    Sxtb,
+    Sxth,
+    Sxtw,
+    Sxtx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecArr {
+    B8,
+    B16,
+    H4,
+    H8,
+    S2,
+    S4,
+    D1,
+    D2,
+}
+
+#[derive(Debug, Clone)]
+pub struct VectorRegister {
+    pub expr: TokenStream,
+    pub arr: VecArr,
+}
+
+#[derive(Debug, Clone)]
+pub enum LabelRef {
+    Forward(String),
+    Backward(String),
+}
+
+#[derive(Debug)]
+pub struct Instruction {
+    pub mnemonic: String,
+    pub cond: Option<u8>,
+    pub operands: Vec<Operand>,
+}
+
+#[derive(Debug)]
+pub enum Statement {
+    Inst(Instruction),
+    Label(String),
+}
+
+pub enum Writer {
+    Ident(proc_macro2::Ident),
+    Expr(Expr),
+}
+
+pub struct ParsedBlock {
+    pub writer: Writer,
+    pub stmts: Vec<Statement>,
+}
+
+impl VecArr {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "b8" => Some(Self::B8),
+            "b16" => Some(Self::B16),
+            "h4" => Some(Self::H4),
+            "h8" => Some(Self::H8),
+            "s2" => Some(Self::S2),
+            "s4" => Some(Self::S4),
+            "d1" => Some(Self::D1),
+            "d2" => Some(Self::D2),
+            "b" => Some(Self::B8),
+            "h" => Some(Self::H4),
+            "s" => Some(Self::S2),
+            "d" => Some(Self::D1),
+            _ => None,
+        }
+    }
+    pub fn q(&self) -> u32 {
+        match self {
+            Self::B16 | Self::H8 | Self::S4 | Self::D2 => 1,
+            _ => 0,
+        }
+    }
+    pub fn size(&self) -> u32 {
+        match self {
+            Self::B8 | Self::B16 => 0,
+            Self::H4 | Self::H8 => 1,
+            Self::S2 | Self::S4 => 2,
+            Self::D1 | Self::D2 => 3,
+        }
+    }
+}
+
+pub fn parse_cond(s: &str) -> Option<u8> {
+    match s {
+        "eq" => Some(0),
+        "ne" => Some(1),
+        "cs" | "hs" => Some(2),
+        "cc" | "lo" => Some(3),
+        "mi" => Some(4),
+        "pl" => Some(5),
+        "vs" => Some(6),
+        "vc" => Some(7),
+        "hi" => Some(8),
+        "ls" => Some(9),
+        "ge" => Some(10),
+        "lt" => Some(11),
+        "gt" => Some(12),
+        "le" => Some(13),
+        "al" => Some(14),
+        _ => None,
+    }
+}
+
+fn parse_bare_reg(s: &str) -> Option<Operand> {
+    let (prefix, num_str) = if s.len() >= 2 {
+        (s.as_bytes()[0], &s[1..])
+    } else {
+        return None;
+    };
+    let num: u8 = num_str.parse().ok()?;
+    if num > 31 {
+        return None;
+    }
+    let ts: TokenStream = quote::quote!(#num);
+    match prefix {
+        b'x' | b'X' => Some(Operand::XReg(ts)),
+        b'w' | b'W' => Some(Operand::WReg(ts)),
+        b'v' | b'V' => Some(Operand::VReg {
+            expr: ts,
+            arr: None,
+            lane: None,
+        }),
+        b's' => Some(Operand::SReg(ts)),
+        b'd' => Some(Operand::DReg(ts)),
+        b'q' => Some(Operand::QReg(ts)),
+        b'b' => Some(Operand::BReg(ts)),
+        _ => None,
+    }
+}
+
+pub fn parse_sysreg(s: &str) -> Option<u32> {
+    if !s.starts_with("S") && !s.starts_with("s") {
+        return None;
+    }
+    let parts: Vec<&str> = s[1..].split('_').collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let vals: Vec<u32> = parts
+        .iter()
+        .filter_map(|p| {
+            let p = p
+                .strip_prefix('C')
+                .or_else(|| p.strip_prefix('c'))
+                .unwrap_or(p);
+            p.parse().ok()
+        })
+        .collect();
+    if vals.len() != 5 {
+        return None;
+    }
+    let (op0, op1, crn, crm, op2) = (vals[0], vals[1], vals[2], vals[3], vals[4]);
+    Some((op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2)
+}
+
+pub fn parse_barrier(s: &str) -> Option<u8> {
+    match s {
+        "ish" => Some(0xB),
+        "ishld" => Some(0x9),
+        "ishst" => Some(0xA),
+        "osh" => Some(0x3),
+        "oshld" => Some(0x1),
+        "oshst" => Some(0x2),
+        "nsh" => Some(0x7),
+        "nshld" => Some(0x5),
+        "nshst" => Some(0x6),
+        "sy" => Some(0xF),
+        "ld" => Some(0xD),
+        "st" => Some(0xE),
+        _ => None,
+    }
+}
+
+pub fn parse_block(input: TokenStream) -> Result<ParsedBlock> {
+    let mut iter = input.into_iter().peekable();
+    let mut writer = TokenStream::new();
+    while let Some(token) = iter.peek() {
+        if matches!(token, TokenTree::Punct(punct) if punct.as_char() == ';') {
+            break;
+        }
+        writer.extend([iter.next().unwrap_or_else(|| unreachable!())]);
+    }
+    if writer.is_empty() {
+        return Err(Error::new(Span::call_site(), "expected writer expression"));
+    }
+    let writer = match writer.clone().into_iter().collect::<Vec<_>>().as_slice() {
+        [TokenTree::Ident(ident)] => Writer::Ident(ident.clone()),
+        _ => Writer::Expr(syn::parse2(writer)?),
+    };
+    let mut stmts = Vec::new();
+    while let Some(tok) = iter.peek() {
+        if matches!(tok, TokenTree::Punct(p) if p.as_char() == ';') {
+            iter.next();
+            if iter.peek().is_none() {
+                break;
+            }
+            let stmt = parse_statement(&mut iter)?;
+            stmts.push(stmt);
+        } else {
+            iter.next();
+        }
+    }
+    Ok(ParsedBlock { writer, stmts })
+}
+
+fn parse_statement(
+    iter: &mut std::iter::Peekable<proc_macro2::token_stream::IntoIter>,
+) -> Result<Statement> {
+    let mut tokens: Vec<TokenTree> = Vec::new();
+    while let Some(tok) = iter.peek() {
+        if matches!(tok, TokenTree::Punct(p) if p.as_char() == ';') {
+            break;
+        }
+        tokens.push(iter.next().expect("peeked"));
+    }
+    if tokens.is_empty() {
+        return Err(Error::new(Span::call_site(), "empty statement"));
+    }
+    if tokens.len() >= 2
+        && let TokenTree::Punct(p) = &tokens[tokens.len() - 1]
+        && p.as_char() == ':'
+        && let TokenTree::Ident(id) = &tokens[tokens.len() - 2]
+    {
+        return Ok(Statement::Label(id.to_string()));
+    }
+    let mut titer = tokens.into_iter().peekable();
+    let inst = parse_instruction(&mut titer)?;
+    Ok(Statement::Inst(inst))
+}
+
+fn parse_instruction(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<Instruction> {
+    let mnem_tok = iter
+        .next()
+        .ok_or_else(|| Error::new(Span::call_site(), "expected mnemonic"))?;
+    let mnem_str = match &mnem_tok {
+        TokenTree::Ident(id) => id.to_string(),
+        _ => return Err(Error::new(Span::call_site(), "expected mnemonic ident")),
+    };
+    let mut cond = None;
+    let mnemonic;
+    if let Some(TokenTree::Punct(p)) = iter.peek() {
+        if p.as_char() == '.' {
+            iter.next();
+            let cond_tok = iter
+                .next()
+                .ok_or_else(|| Error::new(Span::call_site(), "expected condition"))?;
+            if let TokenTree::Ident(id) = &cond_tok {
+                cond = parse_cond(&id.to_string());
+            }
+            mnemonic = mnem_str;
+        } else {
+            mnemonic = mnem_str;
+        }
+    } else {
+        mnemonic = mnem_str;
+    }
+    let mut operands = Vec::new();
+    while iter.peek().is_some() {
+        let op = parse_operand(iter)?;
+        operands.push(op);
+        if let Some(TokenTree::Punct(p)) = iter.peek()
+            && p.as_char() == ','
+        {
+            iter.next();
+        }
+    }
+    let len = operands.len();
+    if len >= 2 {
+        let is_post_index = matches!(&operands[len - 2], Operand::Mem(m) if matches!(m.mode, AddrMode::Offset) && matches!(m.offset, MemOffset::None));
+        if is_post_index
+            && let Operand::Imm(imm) = operands.pop().unwrap()
+            && let Some(Operand::Mem(mem)) = operands.last_mut()
+        {
+            mem.mode = AddrMode::PostIndex;
+            mem.offset = MemOffset::Imm(imm);
+        }
+    }
+    Ok(Instruction {
+        mnemonic,
+        cond,
+        operands,
+    })
+}
+
+fn parse_operand(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<Operand> {
+    match iter.peek() {
+        Some(TokenTree::Ident(id)) => {
+            let name = id.to_string();
+            match name.as_str() {
+                "X" | "x" => {
+                    iter.next();
+                    Ok(Operand::XReg(take_group(iter)?))
+                }
+                "W" | "w" => {
+                    iter.next();
+                    Ok(Operand::WReg(take_group(iter)?))
+                }
+                "B" => {
+                    iter.next();
+                    if let Some(TokenTree::Group(_)) = iter.peek() {
+                        let expr = take_group(iter)?;
+                        if let Some(TokenTree::Punct(p)) = iter.peek() {
+                            if p.as_char() == '.' {
+                                iter.next();
+                                let mut arr = None;
+                                let mut lane = None;
+                                if let Some(TokenTree::Ident(id)) = iter.peek() {
+                                    let s = id.to_string();
+                                    arr = VecArr::from_str(&s);
+                                    if arr.is_some() {
+                                        iter.next();
+                                    }
+                                }
+                                if let Some(TokenTree::Group(g)) = iter.peek()
+                                    && g.delimiter() == Delimiter::Bracket
+                                {
+                                    let g = iter.next().expect("peeked");
+                                    if let TokenTree::Group(grp) = g {
+                                        lane = Some(grp.stream());
+                                    }
+                                }
+                                Ok(Operand::VReg { expr, arr, lane })
+                            } else {
+                                Ok(Operand::BReg(expr))
+                            }
+                        } else {
+                            Ok(Operand::BReg(expr))
+                        }
+                    } else {
+                        Err(Error::new(Span::call_site(), "expected (expr) after B"))
+                    }
+                }
+                "H" => {
+                    iter.next();
+                    if let Some(TokenTree::Group(_)) = iter.peek() {
+                        let expr = take_group(iter)?;
+                        if let Some(TokenTree::Punct(p)) = iter.peek()
+                            && p.as_char() == '.'
+                        {
+                            iter.next();
+                            let mut arr = None;
+                            if let Some(TokenTree::Ident(id)) = iter.peek() {
+                                let s = id.to_string();
+                                arr = VecArr::from_str(&s);
+                                if arr.is_some() {
+                                    iter.next();
+                                }
+                            }
+                            let mut lane = None;
+                            if let Some(TokenTree::Group(g)) = iter.peek()
+                                && g.delimiter() == Delimiter::Bracket
+                            {
+                                let g = iter.next().expect("peeked");
+                                if let TokenTree::Group(grp) = g {
+                                    lane = Some(grp.stream());
+                                }
+                            }
+                            return Ok(Operand::VReg { expr, arr, lane });
+                        }
+                        Ok(Operand::VReg {
+                            expr,
+                            arr: None,
+                            lane: None,
+                        })
+                    } else {
+                        Err(Error::new(Span::call_site(), "expected (expr) after H"))
+                    }
+                }
+                "V" | "v" => {
+                    iter.next();
+                    parse_vreg(iter)
+                }
+                "S" => {
+                    let s = id.to_string();
+                    if let Some(sr) = parse_sysreg(&s) {
+                        iter.next();
+                        return Ok(Operand::SysReg(sr));
+                    }
+                    iter.next();
+                    let expr = take_group(iter)?;
+                    if let Some(TokenTree::Punct(p)) = iter.peek()
+                        && p.as_char() == '.'
+                    {
+                        iter.next();
+                        let mut arr = None;
+                        if let Some(TokenTree::Ident(id)) = iter.peek() {
+                            let s = id.to_string();
+                            arr = VecArr::from_str(&s);
+                            if arr.is_some() {
+                                iter.next();
+                            }
+                        }
+                        let mut lane = None;
+                        if let Some(TokenTree::Group(g)) = iter.peek()
+                            && g.delimiter() == Delimiter::Bracket
+                        {
+                            let g = iter.next().expect("peeked");
+                            if let TokenTree::Group(grp) = g {
+                                lane = Some(grp.stream());
+                            }
+                        }
+                        return Ok(Operand::VReg { expr, arr, lane });
+                    }
+                    Ok(Operand::SReg(expr))
+                }
+                "D" | "d" => {
+                    iter.next();
+                    Ok(Operand::DReg(take_group(iter)?))
+                }
+                "Q" | "q" => {
+                    iter.next();
+                    Ok(Operand::QReg(take_group(iter)?))
+                }
+                "sp" | "SP" => {
+                    iter.next();
+                    Ok(Operand::Sp)
+                }
+                "xzr" | "XZR" => {
+                    iter.next();
+                    Ok(Operand::Xzr)
+                }
+                "wzr" | "WZR" => {
+                    iter.next();
+                    Ok(Operand::Wzr)
+                }
+                "x30" => {
+                    iter.next();
+                    Ok(Operand::XReg(quote::quote!(30u8)))
+                }
+                "lsl" | "LSL" => {
+                    iter.next();
+                    Ok(Operand::Shift(ShiftKind::Lsl, parse_shift_amount(iter)?))
+                }
+                "lsr" | "LSR" => {
+                    iter.next();
+                    Ok(Operand::Shift(ShiftKind::Lsr, parse_shift_amount(iter)?))
+                }
+                "asr" | "ASR" => {
+                    iter.next();
+                    Ok(Operand::Shift(ShiftKind::Asr, parse_shift_amount(iter)?))
+                }
+                "ror" | "ROR" => {
+                    iter.next();
+                    Ok(Operand::Shift(ShiftKind::Ror, parse_shift_amount(iter)?))
+                }
+                "uxtb" | "UXTB" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Uxtb))
+                }
+                "uxth" | "UXTH" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Uxth))
+                }
+                "uxtw" | "UXTW" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Uxtw))
+                }
+                "uxtx" | "UXTX" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Uxtx))
+                }
+                "sxtb" | "SXTB" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Sxtb))
+                }
+                "sxth" | "SXTH" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Sxth))
+                }
+                "sxtw" | "SXTW" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Sxtw))
+                }
+                "sxtx" | "SXTX" => {
+                    iter.next();
+                    Ok(Operand::Extend(ExtendKind::Sxtx))
+                }
+                _ => {
+                    if let Some(reg) = parse_bare_reg(&name) {
+                        iter.next();
+                        return Ok(reg);
+                    }
+                    if let Some(sr) = parse_sysreg(&name) {
+                        iter.next();
+                        return Ok(Operand::SysReg(sr));
+                    }
+                    if let Some(c) = parse_cond(&name) {
+                        iter.next();
+                        return Ok(Operand::Cond(c));
+                    }
+                    if let Some(b) = parse_barrier(&name) {
+                        iter.next();
+                        return Ok(Operand::BarrierOpt(b));
+                    }
+                    let cache_op = match name.as_str() {
+                        "cvac" => Some(CacheOp::Cvac),
+                        "civac" => Some(CacheOp::Civac),
+                        _ => None,
+                    };
+                    if let Some(operation) = cache_op {
+                        iter.next();
+                        return Ok(Operand::CacheOp(operation));
+                    }
+                    let id_clone = id.clone();
+                    iter.next();
+                    if let Some(TokenTree::Group(g)) = iter.peek()
+                        && g.delimiter() == Delimiter::Parenthesis
+                    {
+                        let g = iter.next().expect("peeked");
+                        if let TokenTree::Group(grp) = g {
+                            let inner = grp.stream();
+                            let id_str = id_clone.to_string();
+                            if id_str == "Cond" {
+                                return Ok(Operand::Imm(inner));
+                            }
+                            return Ok(Operand::Imm(quote::quote!(#id_clone(#inner))));
+                        }
+                    }
+                    if let Some(TokenTree::Punct(p)) = iter.peek()
+                        && p.as_char() == ':'
+                    {
+                        let rest = collect_expr(iter)?;
+                        return Ok(Operand::Imm(quote::quote!(#id_clone #rest)));
+                    }
+                    Ok(Operand::Imm(quote::quote!(#id_clone)))
+                }
+            }
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '#' => {
+            iter.next();
+            let expr = collect_expr(iter)?;
+            Ok(Operand::Imm(expr))
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '<' => {
+            iter.next();
+            let name = take_ident(iter)?;
+            Ok(Operand::Label(LabelRef::Backward(name)))
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '>' => {
+            iter.next();
+            let name = take_ident(iter)?;
+            Ok(Operand::Label(LabelRef::Forward(name)))
+        }
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => {
+            let g = iter.next().expect("peeked");
+            if let TokenTree::Group(grp) = g {
+                parse_mem_operand(grp.stream(), iter)
+            } else {
+                unreachable!()
+            }
+        }
+        Some(TokenTree::Literal(_)) => {
+            let lit = iter.next().expect("peeked");
+            Ok(Operand::Imm(lit.into()))
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '-' => {
+            let _neg = iter.next().expect("peeked");
+            let rest = collect_expr(iter)?;
+            Ok(Operand::Imm(quote::quote!(- #rest)))
+        }
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+            let g = iter.next().expect("peeked");
+            if let TokenTree::Group(grp) = g {
+                let inner = grp.stream();
+                Ok(Operand::Imm(quote::quote!((#inner))))
+            } else {
+                unreachable!()
+            }
+        }
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
+            let g = iter.next().expect("peeked");
+            if let TokenTree::Group(grp) = g {
+                parse_vector_list(grp.stream())
+            } else {
+                unreachable!()
+            }
+        }
+        _ => Err(Error::new(Span::call_site(), "unexpected operand token")),
+    }
+}
+
+fn parse_vector_list(tokens: TokenStream) -> Result<Operand> {
+    let mut iter = tokens
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    let mut registers = Vec::new();
+
+    while iter.peek().is_some() {
+        let operand = parse_operand(&mut iter)?;
+        let Operand::VReg {
+            expr,
+            arr: Some(arr),
+            lane: None,
+        } = operand
+        else {
+            return Err(Error::new(
+                Span::call_site(),
+                "vector register list expects V(n).arr entries",
+            ));
+        };
+        registers.push(VectorRegister { expr, arr });
+        if registers.len() > 4 {
+            return Err(Error::new(
+                Span::call_site(),
+                "vector register list supports at most four registers",
+            ));
+        }
+
+        match iter.next() {
+            None => break,
+            Some(TokenTree::Punct(punct)) if punct.as_char() == ',' => {
+                if iter.peek().is_none() {
+                    return Err(Error::new(
+                        Span::call_site(),
+                        "trailing comma in vector register list",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(Error::new(
+                    Span::call_site(),
+                    "expected comma between vector registers",
+                ));
+            }
+        }
+    }
+
+    if registers.is_empty() {
+        return Err(Error::new(
+            Span::call_site(),
+            "vector register list cannot be empty",
+        ));
+    }
+    Ok(Operand::VectorRegisterList(registers))
+}
+
+fn take_group(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<TokenStream> {
+    match iter.next() {
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => Ok(g.stream()),
+        _ => Err(Error::new(Span::call_site(), "expected (expr)")),
+    }
+}
+
+fn take_ident(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<String> {
+    match iter.next() {
+        Some(TokenTree::Ident(id)) => Ok(id.to_string()),
+        _ => Err(Error::new(Span::call_site(), "expected ident")),
+    }
+}
+
+fn collect_expr(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<TokenStream> {
+    let mut tokens = Vec::new();
+    while let Some(tok) = iter.peek() {
+        match tok {
+            TokenTree::Punct(p) if p.as_char() == ',' || p.as_char() == ';' => break,
+            TokenTree::Punct(p) if p.as_char() == ']' => break,
+            TokenTree::Punct(p) if p.as_char() == '!' => break,
+            _ => tokens.push(iter.next().expect("peeked")),
+        }
+    }
+    Ok(tokens.into_iter().collect())
+}
+
+fn parse_shift_amount(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<TokenStream> {
+    if let Some(TokenTree::Punct(p)) = iter.peek()
+        && p.as_char() == '#'
+    {
+        iter.next();
+    }
+    collect_expr(iter)
+}
+
+fn parse_vreg(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<Operand> {
+    let expr = take_group(iter)?;
+    let mut arr = None;
+    let mut lane = None;
+    if let Some(TokenTree::Punct(p)) = iter.peek()
+        && p.as_char() == '.'
+    {
+        iter.next();
+        if let Some(TokenTree::Ident(id)) = iter.peek() {
+            let s = id.to_string();
+            arr = VecArr::from_str(&s);
+            if arr.is_some() {
+                iter.next();
+            }
+        }
+    }
+    if let Some(TokenTree::Group(g)) = iter.peek()
+        && g.delimiter() == Delimiter::Bracket
+    {
+        let g = iter.next().expect("peeked");
+        if let TokenTree::Group(grp) = g {
+            lane = Some(grp.stream());
+        }
+    }
+    Ok(Operand::VReg { expr, arr, lane })
+}
+
+fn parse_mem_operand(
+    inner: TokenStream,
+    outer: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<Operand> {
+    let inner_tokens: Vec<TokenTree> = inner.into_iter().collect();
+    let mut inner_iter = inner_tokens.into_iter().peekable();
+    let base = parse_operand(&mut inner_iter)?;
+    let mut offset = MemOffset::None;
+    if let Some(TokenTree::Punct(p)) = inner_iter.peek()
+        && p.as_char() == ','
+    {
+        inner_iter.next();
+        if let Some(TokenTree::Punct(p)) = inner_iter.peek() {
+            if p.as_char() == '#' {
+                inner_iter.next();
+                let imm = collect_expr_vec(&mut inner_iter)?;
+                offset = MemOffset::Imm(imm);
+            } else if p.as_char() == '-' {
+                inner_iter.next();
+                let imm = collect_expr_vec(&mut inner_iter)?;
+                offset = MemOffset::Imm(quote::quote!(- #imm));
+            } else {
+                let reg = parse_operand(&mut inner_iter)?;
+                offset = MemOffset::Reg(Box::new(reg), parse_mem_reg_shift(&mut inner_iter)?);
+            }
+        } else if let Some(TokenTree::Literal(_)) = inner_iter.peek() {
+            let imm = collect_expr_vec(&mut inner_iter)?;
+            offset = MemOffset::Imm(imm);
+        } else if let Some(TokenTree::Group(g)) = inner_iter.peek() {
+            if g.delimiter() == Delimiter::Parenthesis {
+                let g = inner_iter.next().expect("peeked");
+                if let TokenTree::Group(grp) = g {
+                    let inner = grp.stream();
+                    offset = MemOffset::Imm(quote::quote!((#inner)));
+                }
+            } else {
+                let reg = parse_operand(&mut inner_iter)?;
+                offset = MemOffset::Reg(Box::new(reg), parse_mem_reg_shift(&mut inner_iter)?);
+            }
+        } else {
+            let reg = parse_operand(&mut inner_iter)?;
+            offset = MemOffset::Reg(Box::new(reg), parse_mem_reg_shift(&mut inner_iter)?);
+        }
+    }
+    if inner_iter.peek().is_some() {
+        return Err(Error::new(
+            Span::call_site(),
+            "unexpected memory operand token",
+        ));
+    }
+    let mut mode = AddrMode::Offset;
+    if let Some(TokenTree::Punct(p)) = outer.peek()
+        && p.as_char() == '!'
+    {
+        outer.next();
+        mode = AddrMode::PreIndex;
+    }
+    Ok(Operand::Mem(MemOp {
+        base: Box::new(base),
+        offset,
+        mode,
+    }))
+}
+
+fn parse_mem_reg_shift(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<Option<MemRegMode>> {
+    if let Some(TokenTree::Punct(p)) = iter.peek()
+        && p.as_char() == ','
+    {
+        iter.next();
+        let shift_op = parse_operand(iter)?;
+        if let Operand::Shift(kind, amt) = shift_op {
+            return Ok(Some(MemRegMode::Shift(kind, amt)));
+        }
+        if let Operand::Extend(kind) = shift_op {
+            return Ok(Some(MemRegMode::Extend(kind)));
+        }
+        return Err(Error::new(
+            Span::call_site(),
+            "expected memory register offset shift or extend",
+        ));
+    }
+    Ok(None)
+}
+
+fn collect_expr_vec(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<TokenStream> {
+    let mut tokens = Vec::new();
+    for tok in iter {
+        tokens.push(tok);
+    }
+    Ok(tokens.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::quote;
+
+    use super::{Operand, Statement, parse_block, parse_sysreg};
+
+    #[test]
+    fn parse_sysreg_packs_fields_for_mrs_msr() {
+        assert_eq!(parse_sysreg("S3_3_C4_C4_0"), Some(0xDA20));
+        assert_eq!(parse_sysreg("S3_3_C4_C4_1"), Some(0xDA21));
+        assert_eq!(parse_sysreg("S3_3_C4_C2_0"), Some(0xDA10));
+    }
+
+    #[test]
+    fn parses_vector_register_lists_as_one_operand() {
+        let block = parse_block(quote!(
+            writer;
+            tbl V(0).b16, { V(1).b16, V(2).b16, V(3).b16, V(4).b16 }, V(5).b16
+        ))
+        .unwrap();
+        let Statement::Inst(instruction) = &block.stmts[0] else {
+            panic!("expected instruction");
+        };
+        let Operand::VectorRegisterList(registers) = &instruction.operands[1] else {
+            panic!("expected vector register list");
+        };
+        assert_eq!(registers.len(), 4);
+    }
+
+    #[test]
+    fn rejects_malformed_vector_register_lists() {
+        assert!(parse_block(quote!(writer; tbl V(0).b16, {}, V(1).b16)).is_err());
+        assert!(
+            parse_block(quote!(
+                writer;
+                tbl V(0).b16,
+                    { V(1).b16, V(2).b16, V(3).b16, V(4).b16, V(5).b16 },
+                    V(6).b16
+            ))
+            .is_err()
+        );
+        assert!(parse_block(quote!(writer; tbl V(0).b16, { X(1) }, V(2).b16)).is_err());
+    }
+}

@@ -1,0 +1,724 @@
+use alloc::vec::Vec;
+
+use aarch64_ir::{ExitReason, FlagArithmetic, FlagMask, MemoryAccess, ShiftType, StateSlot, Type};
+
+use super::source_map::CompiledSourceMap;
+use crate::Gpr;
+
+/// Native code and runtime metadata produced for one superblock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompiledCode {
+    pub(super) words: Vec<u32>,
+    pub(super) storage: CodeBufferState,
+    pub(super) code_word_offset: usize,
+    pub(super) body_word_offset: usize,
+    pub(super) spill_bytes: u32,
+    pub(super) entry_nzcv_live: bool,
+    pub(super) block_entries: Vec<CompiledBlockEntry>,
+    pub(super) exits: Vec<CompiledExit>,
+    pub(super) faults: Vec<CompiledFault>,
+    pub(super) tso_patches: Vec<CompiledTsoPatch>,
+    pub(super) statepoints: Vec<CompiledStatepoint>,
+    pub(super) recovery_values: Vec<CompiledRecoveryValue>,
+    pub(super) flag_recipes: Vec<CompiledFlags>,
+    pub(super) recovery_immediates: Vec<RecoveryImmediate>,
+    pub(super) source_map: CompiledSourceMap,
+    pub(super) timing: Option<CodegenTiming>,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CodegenTiming {
+    pub schedule: u64,
+    pub allocation: u64,
+    pub emission: u64,
+    pub retained_instructions: u64,
+}
+
+impl CompiledCode {
+    #[must_use]
+    pub fn words(&self) -> &[u32] {
+        &self.words[self.code_word_offset + self.body_word_offset..]
+    }
+
+    #[must_use]
+    pub const fn spill_bytes(&self) -> u32 {
+        self.spill_bytes
+    }
+
+    #[must_use]
+    pub const fn entry_nzcv_live(&self) -> bool {
+        self.entry_nzcv_live
+    }
+
+    #[must_use]
+    pub fn block_entries(&self) -> &[CompiledBlockEntry] {
+        &self.block_entries
+    }
+
+    #[must_use]
+    pub fn exits(&self) -> &[CompiledExit] {
+        &self.exits
+    }
+
+    #[must_use]
+    pub fn faults(&self) -> &[CompiledFault] {
+        &self.faults
+    }
+
+    #[must_use]
+    pub fn tso_patches(&self) -> &[CompiledTsoPatch] {
+        &self.tso_patches
+    }
+
+    #[must_use]
+    pub fn statepoints(&self) -> &[CompiledStatepoint] {
+        &self.statepoints
+    }
+
+    #[must_use]
+    pub fn recovery_values(&self) -> &[CompiledRecoveryValue] {
+        &self.recovery_values
+    }
+
+    #[must_use]
+    pub fn flag_recipes(&self) -> &[CompiledFlags] {
+        &self.flag_recipes
+    }
+
+    #[must_use]
+    pub fn recovery_immediates(&self) -> &[RecoveryImmediate] {
+        &self.recovery_immediates
+    }
+
+    #[must_use]
+    pub fn source_map(&self) -> &CompiledSourceMap {
+        &self.source_map
+    }
+
+    #[must_use]
+    pub const fn timing(&self) -> Option<CodegenTiming> {
+        self.timing
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> CompiledCodeParts {
+        CompiledCodeParts {
+            words: self.words,
+            storage: self.storage,
+            code_word_offset: self.code_word_offset,
+            body_word_offset: self.body_word_offset,
+            spill_bytes: self.spill_bytes,
+            entry_nzcv_live: self.entry_nzcv_live,
+            block_entries: self.block_entries,
+            exits: self.exits,
+            faults: self.faults,
+            tso_patches: self.tso_patches,
+            statepoints: self.statepoints,
+            recovery_values: self.recovery_values,
+            flag_recipes: self.flag_recipes,
+            recovery_immediates: self.recovery_immediates,
+            source_map: self.source_map,
+        }
+    }
+}
+
+/// Owned code-generation result used by runtime ABI adapters.
+pub struct CompiledCodeParts {
+    pub words: Vec<u32>,
+    pub storage: CodeBufferState,
+    pub code_word_offset: usize,
+    pub body_word_offset: usize,
+    pub spill_bytes: u32,
+    pub entry_nzcv_live: bool,
+    pub block_entries: Vec<CompiledBlockEntry>,
+    pub exits: Vec<CompiledExit>,
+    pub faults: Vec<CompiledFault>,
+    pub tso_patches: Vec<CompiledTsoPatch>,
+    pub statepoints: Vec<CompiledStatepoint>,
+    pub recovery_values: Vec<CompiledRecoveryValue>,
+    pub flag_recipes: Vec<CompiledFlags>,
+    pub recovery_immediates: Vec<RecoveryImmediate>,
+    pub source_map: CompiledSourceMap,
+}
+
+/// Initialized storage retained behind a truncated machine-code vector.
+///
+/// Emission writes into a pre-sized buffer and then exposes only the generated
+/// prefix. Since machine words are `Copy`, the truncated suffix remains valid
+/// initialized storage and can be restored when the buffer returns to its
+/// pool. The allocation identity prevents cloned or reallocated vectors from
+/// claiming storage initialized by another allocation.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CodeBufferState {
+    initialized_words: usize,
+    allocation: usize,
+}
+
+impl CodeBufferState {
+    fn new(words: &[u32]) -> Self {
+        Self {
+            initialized_words: words.len(),
+            allocation: words.as_ptr() as usize,
+        }
+    }
+
+    pub fn update(&mut self, words: &[u32]) {
+        let allocation = words.as_ptr() as usize;
+        if self.allocation == allocation {
+            self.initialized_words = self.initialized_words.max(words.len());
+        } else {
+            self.initialized_words = words.len();
+            self.allocation = allocation;
+        }
+    }
+
+    pub fn reusable_len(self, words: &[u32], capacity: usize) -> usize {
+        if self.allocation == words.as_ptr() as usize
+            && self.initialized_words > words.len()
+            && self.initialized_words <= capacity
+        {
+            self.initialized_words
+        } else {
+            words.len()
+        }
+    }
+}
+
+/// A guest basic block whose live-ins occupy canonical state registers.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledBlockEntry {
+    guest_ip: u64,
+    word_offset: u32,
+}
+
+impl CompiledBlockEntry {
+    #[must_use]
+    pub const fn new(guest_ip: u64, word_offset: u32) -> Self {
+        Self {
+            guest_ip,
+            word_offset,
+        }
+    }
+
+    #[must_use]
+    pub const fn guest_ip(self) -> u64 {
+        self.guest_ip
+    }
+
+    #[must_use]
+    pub const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+}
+
+/// Precise guest instruction boundary in generated code.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledStatepoint {
+    pub(super) guest_ip: u64,
+    pub(super) word_offset: u32,
+    flags: CompiledFlagRef,
+}
+
+impl CompiledStatepoint {
+    pub(super) fn new(
+        word_offset: u32,
+        guest_ip: u64,
+        flags: CompiledFlags,
+        recipes: &mut Vec<CompiledFlags>,
+    ) -> Result<Self, ()> {
+        let flags = match flags {
+            CompiledFlags::Native { carry_inverted } => CompiledFlagRef::native(carry_inverted),
+            recipe => {
+                let index = match recipes.iter().position(|&candidate| candidate == recipe) {
+                    Some(index) => index,
+                    None => {
+                        recipes.push(recipe);
+                        recipes.len() - 1
+                    }
+                };
+                let index = u32::try_from(index).map_err(|_| ())?;
+                let flags = CompiledFlagRef::recipe(index).ok_or(())?;
+                flags
+            }
+        };
+        Ok(Self {
+            guest_ip,
+            word_offset,
+            flags,
+        })
+    }
+
+    #[must_use]
+    pub const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+
+    #[must_use]
+    pub const fn guest_ip(self) -> u64 {
+        self.guest_ip
+    }
+
+    #[must_use]
+    pub fn flags(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
+        self.flags.resolve(recipes)
+    }
+
+    #[must_use]
+    pub const fn flag_ref(self) -> CompiledFlagRef {
+        self.flags
+    }
+}
+
+/// Allocated guest state value associated with one precise statepoint.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledRecoveryValue {
+    word_offset: u32,
+    slot: StateSlot,
+    value: RecoveryScalar,
+}
+
+impl CompiledRecoveryValue {
+    #[must_use]
+    pub const fn new(word_offset: u32, slot: StateSlot, value: RecoveryScalar) -> Self {
+        Self {
+            word_offset,
+            slot,
+            value,
+        }
+    }
+
+    #[must_use]
+    pub const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+
+    #[must_use]
+    pub const fn slot(self) -> StateSlot {
+        self.slot
+    }
+
+    #[must_use]
+    pub const fn value(self) -> RecoveryScalar {
+        self.value
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct CompiledFlagRef(u32);
+
+impl CompiledFlagRef {
+    const NATIVE: u32 = 1 << 31;
+    const CARRY_INVERTED: u32 = 1 << 30;
+    const RECIPE_MASK: u32 = Self::CARRY_INVERTED - 1;
+
+    const fn native(carry_inverted: bool) -> Self {
+        Self(
+            Self::NATIVE
+                | if carry_inverted {
+                    Self::CARRY_INVERTED
+                } else {
+                    0
+                },
+        )
+    }
+
+    const fn recipe(index: u32) -> Option<Self> {
+        if index <= Self::RECIPE_MASK {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn resolve(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
+        if self.0 & Self::NATIVE != 0 {
+            return Some(CompiledFlags::Native {
+                carry_inverted: self.0 & Self::CARRY_INVERTED != 0,
+            });
+        }
+        recipes.get((self.0 & Self::RECIPE_MASK) as usize).copied()
+    }
+}
+
+/// Scalar source read from a signal frame or the compiled spill area.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct RecoveryScalar(u64);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryImmediate {
+    value: u64,
+    ty: Type,
+}
+
+impl RecoveryScalar {
+    const KIND_SHIFT: u32 = 62;
+    const KIND_MASK: u64 = 3 << Self::KIND_SHIFT;
+    const REGISTER: u64 = 0 << Self::KIND_SHIFT;
+    const SPILL: u64 = 1 << Self::KIND_SHIFT;
+    const IMMEDIATE: u64 = 2 << Self::KIND_SHIFT;
+    const GUEST_GPR: u64 = 3 << Self::KIND_SHIFT;
+    const PAYLOAD_MASK: u64 = (1 << Self::KIND_SHIFT) - 1;
+
+    pub(super) const fn register(register: Gpr, lsb: u8, bits: u8) -> Self {
+        Self(Self::REGISTER | register.index() as u64 | (lsb as u64) << 8 | (bits as u64) << 16)
+    }
+
+    pub(super) const fn spill(offset: u32, lsb: u8, bits: u8) -> Self {
+        Self(Self::SPILL | offset as u64 | (lsb as u64) << 32 | (bits as u64) << 40)
+    }
+
+    pub(super) fn immediate(
+        value: u64,
+        ty: Type,
+        immediates: &mut Vec<RecoveryImmediate>,
+    ) -> Result<Self, ()> {
+        let index = match immediates
+            .iter()
+            .position(|&candidate| candidate == RecoveryImmediate { value, ty })
+        {
+            Some(index) => index,
+            None => {
+                immediates.push(RecoveryImmediate { value, ty });
+                immediates.len() - 1
+            }
+        };
+        let index = u64::try_from(index).map_err(|_| ())?;
+        if index > Self::PAYLOAD_MASK {
+            return Err(());
+        }
+        Ok(Self(Self::IMMEDIATE | index))
+    }
+
+    pub const fn guest_gpr(index: u8) -> Self {
+        Self(Self::GUEST_GPR | index as u64)
+    }
+
+    #[must_use]
+    pub fn as_register(self) -> Option<(Gpr, u8, u8)> {
+        (self.0 & Self::KIND_MASK == Self::REGISTER).then(|| {
+            let register = Gpr::new((self.0 & 0x1f) as u8)
+                .unwrap_or_else(|| unreachable!("encoded recovery register is valid"));
+            (register, (self.0 >> 8) as u8, (self.0 >> 16) as u8)
+        })
+    }
+
+    #[must_use]
+    pub const fn as_spill(self) -> Option<(u32, u8, u8)> {
+        if self.0 & Self::KIND_MASK == Self::SPILL {
+            Some((self.0 as u32, (self.0 >> 32) as u8, (self.0 >> 40) as u8))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn as_immediate(self, immediates: &[RecoveryImmediate]) -> Option<(u64, Type)> {
+        if self.0 & Self::KIND_MASK != Self::IMMEDIATE {
+            return None;
+        }
+        let immediate = immediates.get((self.0 & Self::PAYLOAD_MASK) as usize)?;
+        Some((immediate.value, immediate.ty))
+    }
+
+    #[must_use]
+    pub const fn as_guest_gpr(self) -> Option<u8> {
+        if self.0 & Self::KIND_MASK == Self::GUEST_GPR {
+            Some(self.0 as u8)
+        } else {
+            None
+        }
+    }
+}
+
+/// Cold-path arithmetic flag computation for one precise statepoint.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CompiledFlags {
+    Native {
+        carry_inverted: bool,
+    },
+    Arithmetic {
+        operation: FlagArithmetic,
+        result: RecoveryScalar,
+        rhs: RecoveryScalar,
+        bits: u8,
+        preserve: FlagMask,
+        native_carry_inverted: bool,
+    },
+    Neg {
+        result: RecoveryScalar,
+        bits: u8,
+    },
+    Logic {
+        value: RecoveryScalar,
+        bits: u8,
+    },
+    SignedMultiply {
+        lhs: RecoveryScalar,
+        rhs: RecoveryScalar,
+        bits: u8,
+    },
+    UnsignedMultiply {
+        high: RecoveryScalar,
+    },
+    Shift {
+        input: RecoveryScalar,
+        result: RecoveryScalar,
+        count: RecoveryScalar,
+        bits: u8,
+        shift: ShiftType,
+        native_carry_inverted: bool,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledExit {
+    pub(super) word_offset: u32,
+    pub(super) patch_words: u8,
+    pub(super) guest_ip: Option<u64>,
+    pub(super) reason: ExitReason,
+    pub(super) target: CompiledExitTarget,
+    pub(super) return_address: Option<Gpr>,
+}
+
+impl CompiledExit {
+    #[must_use]
+    pub const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+
+    #[must_use]
+    pub const fn patch_words(self) -> u8 {
+        self.patch_words
+    }
+
+    #[must_use]
+    pub const fn guest_ip(self) -> Option<u64> {
+        self.guest_ip
+    }
+
+    #[must_use]
+    pub const fn reason(self) -> ExitReason {
+        self.reason
+    }
+
+    #[must_use]
+    pub const fn target(self) -> CompiledExitTarget {
+        self.target
+    }
+
+    #[must_use]
+    pub const fn return_address(self) -> Option<Gpr> {
+        self.return_address
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CompiledExitTarget {
+    None,
+    Guest(u64),
+    Register(Gpr),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledFault {
+    pub(super) word_offset: u32,
+    pub(super) guest_ip: u64,
+    pub(super) kind: CompiledFaultKind,
+}
+
+impl CompiledFault {
+    #[must_use]
+    pub const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+
+    #[must_use]
+    pub const fn guest_ip(self) -> u64 {
+        self.guest_ip
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> CompiledFaultKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
+        match self.kind {
+            CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
+            CompiledFaultKind::FloatingPoint | CompiledFaultKind::Trap(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn memory(self) -> Option<(MemoryAccessKind, MemoryAccess)> {
+        match self.kind {
+            CompiledFaultKind::Memory(memory) => Some((memory.operation(), memory.access())),
+            CompiledFaultKind::FloatingPoint | CompiledFaultKind::Trap(_) => None,
+        }
+    }
+}
+
+/// Native arithmetic flags saved before a multi-step faultable instruction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct CompiledFlagSnapshot(u8);
+
+impl CompiledFlagSnapshot {
+    const REGISTER_MASK: u8 = 0x1f;
+
+    pub(super) const fn new(register: u8) -> Option<Self> {
+        if register > Self::REGISTER_MASK {
+            return None;
+        }
+        Some(Self(register))
+    }
+
+    #[must_use]
+    pub const fn register(self) -> u8 {
+        self.0 & Self::REGISTER_MASK
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CompiledFaultKind {
+    Memory(CompiledMemoryFault),
+    FloatingPoint,
+    Trap(aarch64_ir::TrapKind),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledMemoryFault {
+    access: MemoryAccess,
+    attributes: u8,
+}
+
+impl CompiledMemoryFault {
+    const STORE: u8 = 1;
+    const SNAPSHOT_PRESENT: u8 = 2;
+    const SNAPSHOT_SHIFT: u32 = 2;
+
+    pub(super) const fn new(
+        operation: MemoryAccessKind,
+        access: MemoryAccess,
+        flag_snapshot: Option<CompiledFlagSnapshot>,
+    ) -> Self {
+        let mut attributes = match operation {
+            MemoryAccessKind::Load => 0,
+            MemoryAccessKind::Store => Self::STORE,
+        };
+        if let Some(snapshot) = flag_snapshot {
+            attributes |= Self::SNAPSHOT_PRESENT | snapshot.register() << Self::SNAPSHOT_SHIFT;
+        }
+        Self { access, attributes }
+    }
+
+    #[must_use]
+    pub const fn operation(self) -> MemoryAccessKind {
+        if self.attributes & Self::STORE == 0 {
+            MemoryAccessKind::Load
+        } else {
+            MemoryAccessKind::Store
+        }
+    }
+
+    #[must_use]
+    pub const fn access(self) -> MemoryAccess {
+        self.access
+    }
+
+    #[must_use]
+    pub const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
+        if self.attributes & Self::SNAPSHOT_PRESENT == 0 {
+            return None;
+        }
+        CompiledFlagSnapshot::new(self.attributes >> Self::SNAPSHOT_SHIFT)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MemoryAccessKind {
+    Load,
+    Store,
+}
+
+/// Runtime rewrite required when an acquire/release access is not naturally aligned.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CompiledTsoPatch {
+    Load {
+        fault_word_offset: u32,
+        barrier_word_offset: u32,
+        relaxed_word: u32,
+    },
+    Store {
+        fault_word_offset: u32,
+        resume_word_offset: u32,
+        relaxed_word: u32,
+    },
+}
+
+impl CompiledTsoPatch {
+    #[must_use]
+    pub const fn fault_word_offset(self) -> u32 {
+        match self {
+            Self::Load {
+                fault_word_offset, ..
+            }
+            | Self::Store {
+                fault_word_offset, ..
+            } => fault_word_offset,
+        }
+    }
+}
+
+pub(super) struct Emission {
+    pub(super) words: usize,
+    pub(super) entry_nzcv_live: bool,
+    pub(super) block_entries: Vec<CompiledBlockEntry>,
+    pub(super) exits: Vec<CompiledExit>,
+    pub(super) faults: Vec<CompiledFault>,
+    pub(super) tso_patches: Vec<CompiledTsoPatch>,
+    pub(super) statepoints: Vec<CompiledStatepoint>,
+    pub(super) recovery_values: Vec<CompiledRecoveryValue>,
+    pub(super) flag_recipes: Vec<CompiledFlags>,
+    pub(super) recovery_immediates: Vec<RecoveryImmediate>,
+    pub(super) source_map: CompiledSourceMap,
+}
+
+impl Emission {
+    pub(super) fn into_code(
+        self,
+        mut words: Vec<u32>,
+        code_word_offset: usize,
+        body_word_offset: usize,
+        spill_bytes: u32,
+        timing: Option<CodegenTiming>,
+    ) -> CompiledCode {
+        let storage = CodeBufferState::new(&words);
+        words.truncate(
+            code_word_offset
+                .saturating_add(body_word_offset)
+                .saturating_add(self.words),
+        );
+        CompiledCode {
+            words,
+            storage,
+            code_word_offset,
+            body_word_offset,
+            spill_bytes,
+            entry_nzcv_live: self.entry_nzcv_live,
+            block_entries: self.block_entries,
+            exits: self.exits,
+            faults: self.faults,
+            tso_patches: self.tso_patches,
+            statepoints: self.statepoints,
+            recovery_values: self.recovery_values,
+            flag_recipes: self.flag_recipes,
+            recovery_immediates: self.recovery_immediates,
+            source_map: self.source_map,
+            timing,
+        }
+    }
+}

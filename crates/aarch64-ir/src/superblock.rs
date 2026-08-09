@@ -1,0 +1,900 @@
+use alloc::vec::Vec;
+use core::num::NonZeroU32;
+
+use crate::recovery::RecoveryRange;
+use crate::state::StateWriteRange;
+use crate::{
+    AccessSize, Arena, ArenaId, BlockId, GuestMode, GuestSource, IcmpControl, InstId, MemoryAccess,
+    MemoryId, OpProperties, Opcode, RecoveryFlags, RecoverySource, RecoveryValue, SourceId,
+    StateWrite, Type, ValueId, VectorBinaryOp,
+};
+
+/// One control-flow edge.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Edge {
+    block: BlockId,
+}
+
+impl Edge {
+    #[must_use]
+    pub(crate) const fn new(block: BlockId) -> Self {
+        Self { block }
+    }
+
+    #[must_use]
+    pub const fn block(self) -> BlockId {
+        self.block
+    }
+}
+
+/// Reason translated execution leaves a superblock.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TrapKind {
+    DivideError,
+    Breakpoint,
+    Debug,
+    BoundRange,
+    Overflow,
+    InvalidOpcode,
+    GeneralProtection { error_code: u16 },
+}
+
+impl TrapKind {
+    const GENERAL_PROTECTION: u64 = 1 << 16;
+
+    #[must_use]
+    pub const fn encode(self) -> u64 {
+        match self {
+            Self::DivideError => 0,
+            Self::Breakpoint => 1,
+            Self::Debug => 2,
+            Self::BoundRange => 3,
+            Self::Overflow => 4,
+            Self::InvalidOpcode => 5,
+            Self::GeneralProtection { error_code } => Self::GENERAL_PROTECTION | error_code as u64,
+        }
+    }
+
+    #[must_use]
+    pub const fn decode(encoded: u64) -> Option<Self> {
+        Some(match encoded {
+            0 => Self::DivideError,
+            1 => Self::Breakpoint,
+            2 => Self::Debug,
+            3 => Self::BoundRange,
+            4 => Self::Overflow,
+            5 => Self::InvalidOpcode,
+            Self::GENERAL_PROTECTION..=0x1_ffff => Self::GeneralProtection {
+                error_code: encoded as u16,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// Reason translated execution leaves a superblock.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ExitReason {
+    Direct,
+    /// Guest state changed how the next instruction must be executed.
+    ///
+    /// Unlike a direct transfer, this edge must return to the frontend instead
+    /// of linking to translated code so execution policy can be resampled.
+    StateChange,
+    Indirect,
+    Call,
+    Return,
+    Syscall(SyscallAbi),
+    Cpuid,
+    Xgetbv,
+    Xsave,
+    Xrstor,
+    StateSave(LegacyStateFormat),
+    StateRestore(LegacyStateFormat),
+    EnvironmentCall(u8),
+    IntegerDivide {
+        size: AccessSize,
+        signedness: crate::Signedness,
+    },
+    Trap(TrapKind),
+    Halt,
+}
+
+/// Architectural layout used by legacy x87/SSE state transfer instructions.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LegacyStateFormat {
+    Fx,
+    X87Word,
+    X87Dword,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SyscallAbi {
+    X86,
+    X86_64,
+}
+
+/// Target associated with a superblock exit.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ExitTarget {
+    None,
+    Guest(u64),
+    Value(ValueId),
+}
+
+/// Destination of one conditional branch arm.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BranchTarget {
+    Block(Edge),
+    Exit {
+        reason: ExitReason,
+        target: ExitTarget,
+    },
+}
+
+/// Condition consumed by a block terminator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BranchCondition {
+    /// Branch when a scalar condition value is non-zero.
+    Value(ValueId),
+    /// Branch from an integer comparison emitted at the terminator.
+    Compare {
+        lhs: ValueId,
+        rhs: ValueId,
+        condition: crate::NzcvCondition,
+    },
+    /// Branch directly from the current AArch64 NZCV state.
+    Nzcv(crate::NzcvCondition),
+    /// Compile-time branch condition.
+    Constant(bool),
+}
+
+impl From<ValueId> for BranchCondition {
+    fn from(value: ValueId) -> Self {
+        Self::Value(value)
+    }
+}
+
+impl BranchTarget {
+    #[must_use]
+    pub const fn edge(self) -> Option<Edge> {
+        match self {
+            Self::Block(edge) => Some(edge),
+            Self::Exit { .. } => None,
+        }
+    }
+}
+
+/// Terminal operation of an IR block.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TerminatorKind {
+    Jump(Edge),
+    Branch {
+        condition: BranchCondition,
+        taken: BranchTarget,
+        skipped: BranchTarget,
+    },
+    Call {
+        target: ExitTarget,
+        return_address: ValueId,
+    },
+    Exit {
+        reason: ExitReason,
+        target: ExitTarget,
+    },
+}
+
+/// Block terminator with its precise guest source.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Terminator {
+    source: Option<SourceId>,
+    kind: TerminatorKind,
+    exit_carry_inverted: bool,
+}
+
+impl Terminator {
+    #[must_use]
+    pub(crate) const fn new(source: Option<SourceId>, kind: TerminatorKind) -> Self {
+        Self {
+            source,
+            kind,
+            exit_carry_inverted: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn source(self) -> Option<SourceId> {
+        self.source
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> TerminatorKind {
+        self.kind
+    }
+
+    /// Whether an out-of-line exit edge must restore canonical x86 CF polarity.
+    #[must_use]
+    pub const fn exit_carry_inverted(self) -> bool {
+        self.exit_carry_inverted
+    }
+
+    pub(crate) fn invert_exit_carry(&mut self) {
+        self.exit_carry_inverted = !self.exit_carry_inverted;
+    }
+
+    pub(crate) fn kind_mut(&mut self) -> &mut TerminatorKind {
+        &mut self.kind
+    }
+}
+
+/// One basic block in superblock order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Block {
+    pub(crate) first_inst: u32,
+    pub(crate) inst_count: u32,
+    pub(crate) entry_source: Option<SourceId>,
+    pub(crate) terminator: Option<Terminator>,
+}
+
+impl Block {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            first_inst: 0,
+            inst_count: 0,
+            entry_source: None,
+            terminator: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn instruction_count(&self) -> u32 {
+        self.inst_count
+    }
+
+    #[must_use]
+    pub const fn entry_source(&self) -> Option<SourceId> {
+        self.entry_source
+    }
+
+    #[must_use]
+    pub const fn terminator(&self) -> Option<Terminator> {
+        self.terminator
+    }
+}
+
+/// Compact semantic operation header.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct Instruction {
+    opcode: Opcode,
+    operand_count: u8,
+    result_count: u8,
+    operand_start: u32,
+    result_start: u32,
+    source: Option<SourceId>,
+    inline_operands: [ValueId; 2],
+    aux: u64,
+}
+
+impl Instruction {
+    const INLINE_OPERANDS: u32 = u32::MAX;
+    const EMPTY_VALUE: ValueId = ValueId::from_raw(NonZeroU32::MIN);
+
+    #[must_use]
+    pub(crate) fn new(
+        opcode: Opcode,
+        operands: &[ValueId],
+        result_count: u8,
+        operand_start: u32,
+        result_start: u32,
+        source: Option<SourceId>,
+        aux: u64,
+    ) -> Self {
+        let inline = operands.len() <= 2;
+        Self {
+            opcode,
+            operand_count: operands.len() as u8,
+            result_count,
+            operand_start: if inline {
+                Self::INLINE_OPERANDS
+            } else {
+                operand_start
+            },
+            result_start,
+            source,
+            inline_operands: if inline {
+                [
+                    operands.first().copied().unwrap_or(Self::EMPTY_VALUE),
+                    operands.get(1).copied().unwrap_or(Self::EMPTY_VALUE),
+                ]
+            } else {
+                [Self::EMPTY_VALUE; 2]
+            },
+            aux,
+        }
+    }
+
+    #[must_use]
+    pub const fn opcode(self) -> Opcode {
+        self.opcode
+    }
+
+    #[must_use]
+    pub const fn properties(self) -> OpProperties {
+        let properties = self.opcode.properties();
+        if matches!(self.opcode, Opcode::Icmp)
+            && let Some(control) = IcmpControl::decode(self.aux)
+            && !control.preserve_nzcv()
+        {
+            return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
+        }
+        if matches!(self.opcode, Opcode::VectorBinary) {
+            if let Some(operation) = VectorBinaryOp::decode(self.aux) {
+                if operation.kind().is_commutative() {
+                    return properties.union(OpProperties::COMMUTATIVE);
+                }
+            }
+        }
+        properties
+    }
+
+    #[must_use]
+    pub const fn operand_count(self) -> u8 {
+        self.operand_count
+    }
+
+    #[must_use]
+    pub const fn result_count(self) -> u8 {
+        self.result_count
+    }
+
+    #[must_use]
+    pub const fn source(self) -> Option<SourceId> {
+        self.source
+    }
+
+    #[must_use]
+    pub const fn aux(self) -> u64 {
+        self.aux
+    }
+
+    #[must_use]
+    fn operands<'a>(&'a self, external: &'a [ValueId]) -> Option<&'a [ValueId]> {
+        let count = self.operand_count as usize;
+        if self.operand_start == Self::INLINE_OPERANDS {
+            return self.inline_operands.get(..count);
+        }
+        slice(external, self.operand_start, self.operand_count as u16)
+    }
+
+    #[must_use]
+    pub(crate) const fn result_start(self) -> u32 {
+        self.result_start
+    }
+
+    pub(crate) fn replace_opcode(&mut self, opcode: Opcode, aux: u64) {
+        self.rewrite(opcode, self.operand_count, aux);
+    }
+
+    pub(crate) fn rewrite(&mut self, opcode: Opcode, operand_count: u8, aux: u64) {
+        debug_assert_eq!(
+            opcode.signature().results(),
+            self.opcode.signature().results()
+        );
+        debug_assert!(opcode.signature().accepts(operand_count, self.result_count));
+        self.opcode = opcode;
+        self.operand_count = operand_count;
+        self.aux = aux;
+    }
+
+    pub(crate) fn remove(&mut self) {
+        self.opcode = Opcode::Nop;
+        self.operand_count = 0;
+        self.aux = 0;
+    }
+}
+
+/// Definition of an SSA value.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ValueDef {
+    Instruction { inst: InstId, result: u16 },
+    Alias { value: ValueId },
+}
+
+/// Compact SSA value record.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct Value {
+    owner: NonZeroU32,
+    metadata: u16,
+    uses: u16,
+}
+
+impl Value {
+    const RESULT_MASK: u16 = 0xff;
+    const TYPE_SHIFT: u32 = 8;
+    const TYPE_MASK: u16 = 0xf << Self::TYPE_SHIFT;
+    const STATE_BOUND: u16 = 1 << 12;
+    const ALIAS: u16 = 1 << 13;
+
+    #[must_use]
+    pub(crate) const fn instruction(inst: InstId, result: u16, ty: Type) -> Self {
+        assert!(result <= Self::RESULT_MASK);
+        Self {
+            owner: inst.raw(),
+            metadata: result | ((ty as u16) << Self::TYPE_SHIFT),
+            uses: 0,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn alias(value: ValueId, ty: Type) -> Self {
+        Self {
+            owner: value.raw(),
+            metadata: ((ty as u16) << Self::TYPE_SHIFT) | Self::ALIAS,
+            uses: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn ty(self) -> Type {
+        match (self.metadata & Self::TYPE_MASK) >> Self::TYPE_SHIFT {
+            0 => Type::I8,
+            1 => Type::I16,
+            2 => Type::I32,
+            3 => Type::I64,
+            4 => Type::F32,
+            5 => Type::F64,
+            6 => Type::F80,
+            7 => Type::V128,
+            8 => Type::Flags,
+            9 => Type::Address32,
+            10 => Type::Address64,
+            _ => unreachable!("value type encoding is valid"),
+        }
+    }
+
+    #[must_use]
+    pub const fn definition(self) -> ValueDef {
+        if self.metadata & Self::ALIAS != 0 {
+            ValueDef::Alias {
+                value: ValueId::from_raw(self.owner),
+            }
+        } else {
+            ValueDef::Instruction {
+                inst: InstId::from_raw(self.owner),
+                result: self.metadata & Self::RESULT_MASK,
+            }
+        }
+    }
+
+    pub(crate) const fn is_state_bound(self) -> bool {
+        self.metadata & Self::STATE_BOUND != 0
+    }
+
+    pub(crate) fn mark_state_bound(&mut self) {
+        self.metadata |= Self::STATE_BOUND;
+    }
+
+    #[must_use]
+    pub const fn use_count(self) -> u16 {
+        self.uses
+    }
+
+    fn retain(&mut self) {
+        self.uses = self
+            .uses
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("SSA value use count overflow"));
+    }
+
+    fn release(&mut self) {
+        self.uses = self
+            .uses
+            .checked_sub(1)
+            .unwrap_or_else(|| panic!("SSA value use count underflow"));
+    }
+}
+
+/// Complete, allocation-compact semantic superblock.
+#[derive(Clone, Debug)]
+pub struct SuperBlock {
+    pub(crate) mode: GuestMode,
+    pub(crate) blocks: Arena<Block, BlockId>,
+    pub(crate) instructions: Arena<Instruction, InstId>,
+    pub(crate) recoveries: Vec<Option<RecoveryFlags>>,
+    pub(crate) recovery_ranges: Vec<RecoveryRange>,
+    pub(crate) recovery_values: Vec<RecoveryValue>,
+    pub(crate) exit_state_ranges: Vec<StateWriteRange>,
+    pub(crate) exit_state_writes: Vec<StateWrite>,
+    pub(crate) values: Arena<Value, ValueId>,
+    pub(crate) sources: Arena<GuestSource, SourceId>,
+    pub(crate) memory: Arena<MemoryAccess, MemoryId>,
+    pub(crate) operands: Vec<ValueId>,
+    pub(crate) entry: BlockId,
+    pub(crate) primary: BlockId,
+}
+
+impl SuperBlock {
+    /// Hands every arena buffer back for the next compilation to reuse.
+    pub fn recycle(self, pool: &crate::BufferPool) {
+        pool.give_ir_blocks(self.blocks.into_buffer());
+        pool.give_ir_instructions(self.instructions.into_buffer());
+        pool.give_ir_recoveries(self.recoveries);
+        pool.give_ir_recovery_ranges(self.recovery_ranges);
+        pool.give_ir_recovery_values(self.recovery_values);
+        pool.give_ir_exit_state_ranges(self.exit_state_ranges);
+        pool.give_ir_exit_state_writes(self.exit_state_writes);
+        pool.give_ir_values(self.values.into_buffer());
+        pool.give_ir_sources(self.sources.into_buffer());
+        pool.give_ir_memory(self.memory.into_buffer());
+        pool.give_values(self.operands);
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> GuestMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn entry(&self) -> BlockId {
+        self.entry
+    }
+
+    /// Returns the primary guest block.
+    #[must_use]
+    pub const fn primary_block(&self) -> BlockId {
+        self.primary
+    }
+
+    /// Returns whether `block` starts an independent CFG component.
+    ///
+    /// Other decoded guest entries reconstruct state from the entry ABI and
+    /// therefore form separate roots of the control-flow forest.
+    #[must_use]
+    pub fn is_cfg_root(&self, block: BlockId) -> bool {
+        block == self.entry
+            || (block != self.primary && self.block(block).and_then(Block::entry_source).is_some())
+    }
+
+    /// Iterates the roots of the control-flow forest, primary component first.
+    pub fn cfg_roots(&self) -> impl Iterator<Item = BlockId> + '_ {
+        core::iter::once(self.entry).chain(
+            self.blocks()
+                .map(|(block, _)| block)
+                .filter(|&block| block != self.entry && self.is_cfg_root(block)),
+        )
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = (BlockId, &Block)> {
+        self.blocks.iter_enumerated()
+    }
+
+    #[must_use]
+    pub fn block(&self, id: BlockId) -> Option<&Block> {
+        self.blocks.get(id)
+    }
+
+    #[must_use]
+    pub fn exit_state(&self, block: BlockId) -> &[StateWrite] {
+        let Some(range) = self.exit_state_ranges.get(block.index()).copied() else {
+            return &[];
+        };
+        let Some((start, end)) = range.indices() else {
+            return &[];
+        };
+        self.exit_state_writes.get(start..end).unwrap_or(&[])
+    }
+
+    pub fn instructions(&self) -> impl Iterator<Item = (InstId, &Instruction)> {
+        self.instructions.iter_enumerated()
+    }
+
+    /// Dense instruction storage for consumers operating on verified IR.
+    #[must_use]
+    pub fn instruction_slice(&self) -> &[Instruction] {
+        self.instructions.as_slice()
+    }
+
+    #[must_use]
+    pub fn instruction_count(&self) -> usize {
+        self.instructions.len()
+    }
+
+    #[must_use]
+    pub fn block_instructions(&self, block: BlockId) -> Option<impl Iterator<Item = InstId>> {
+        self.block_instruction_range(block).map(|range| {
+            range.map(|index| {
+                let Some(inst) = InstId::from_index(index) else {
+                    unreachable!("verified instruction ranges are representable");
+                };
+                inst
+            })
+        })
+    }
+
+    pub fn block_instruction_range(&self, block: BlockId) -> Option<core::ops::Range<usize>> {
+        let block = self.blocks.get(block)?;
+        let start = block.first_inst as usize;
+        let end = start.checked_add(block.inst_count as usize)?;
+        (end <= self.instructions.len()).then_some(start..end)
+    }
+
+    /// Dense instruction span for a verified block, together with its first ID index.
+    #[must_use]
+    pub fn block_instruction_slice(&self, block: BlockId) -> Option<(usize, &[Instruction])> {
+        let range = self.block_instruction_range(block)?;
+        Some((range.start, &self.instructions.as_slice()[range]))
+    }
+
+    #[must_use]
+    pub fn instruction(&self, id: InstId) -> Option<&Instruction> {
+        self.instructions.get(id)
+    }
+
+    /// Arithmetic flags visible when `id` raises a precise exception.
+    #[must_use]
+    pub fn recovery_flags(&self, id: InstId) -> Option<RecoveryFlags> {
+        let source = self.recovery_source(id)?;
+        self.source_recovery(source)
+    }
+
+    /// Guest state values visible when `id` raises a precise exception.
+    #[must_use]
+    pub fn recovery_values(&self, id: InstId) -> &[RecoveryValue] {
+        self.recovery_source(id)
+            .map_or(&[], |source| self.source_recovery_values(source))
+    }
+
+    #[must_use]
+    pub(crate) fn recovery_source(&self, id: InstId) -> Option<SourceId> {
+        let instruction = self.instructions.get(id)?;
+        instruction
+            .properties()
+            .contains(OpProperties::MAY_FAULT)
+            .then(|| instruction.source())
+            .flatten()
+    }
+
+    #[must_use]
+    pub(crate) fn source_recovery(&self, source: SourceId) -> Option<RecoveryFlags> {
+        self.recoveries.get(source.index()).copied().flatten()
+    }
+
+    #[must_use]
+    pub(crate) fn source_recovery_values(&self, source: SourceId) -> &[RecoveryValue] {
+        let Some(range) = self.recovery_ranges.get(source.index()).copied() else {
+            return &[];
+        };
+        let Some((start, end)) = range.indices() else {
+            return &[];
+        };
+        self.recovery_values.get(start..end).unwrap_or(&[])
+    }
+
+    #[must_use]
+    pub fn value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Dense SSA value storage for consumers operating on verified IR.
+    #[must_use]
+    pub fn value_slice(&self) -> &[Value] {
+        self.values.as_slice()
+    }
+
+    #[must_use]
+    pub fn value(&self, id: ValueId) -> Option<&Value> {
+        self.values.get(id)
+    }
+
+    /// Resolves a zero-code typed alias to its defining SSA value.
+    #[must_use]
+    pub fn resolve_alias(&self, mut value: ValueId) -> Option<ValueId> {
+        loop {
+            match self.value(value)?.definition() {
+                ValueDef::Alias { value: source } => value = source,
+                ValueDef::Instruction { .. } => return Some(value),
+            }
+        }
+    }
+
+    /// Returns the instruction that ultimately defines an SSA value.
+    #[must_use]
+    pub fn defining_instruction(&self, value: ValueId) -> Option<(InstId, u16)> {
+        let value = self.resolve_alias(value)?;
+        match self.value(value)?.definition() {
+            ValueDef::Instruction { inst, result } => Some((inst, result)),
+            ValueDef::Alias { .. } => unreachable!("aliases were resolved"),
+        }
+    }
+
+    #[must_use]
+    pub fn is_state_bound(&self, id: ValueId) -> bool {
+        self.values
+            .get(id)
+            .is_some_and(|value| value.is_state_bound())
+    }
+
+    #[must_use]
+    pub fn use_count(&self, id: ValueId) -> Option<u16> {
+        self.values.get(id).map(|value| value.use_count())
+    }
+
+    #[must_use]
+    pub fn source(&self, id: SourceId) -> Option<&GuestSource> {
+        self.sources.get(id)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
+    }
+
+    #[must_use]
+    pub fn memory_access(&self, id: MemoryId) -> Option<&MemoryAccess> {
+        self.memory.get(id)
+    }
+
+    #[must_use]
+    pub fn operands(&self, inst: InstId) -> Option<&[ValueId]> {
+        let instruction = self.instructions.get(inst)?;
+        instruction.operands(&self.operands)
+    }
+
+    pub(crate) fn retain_value(&mut self, value: ValueId) {
+        let mut value = value;
+        loop {
+            let record = self
+                .values
+                .get_mut(value)
+                .unwrap_or_else(|| panic!("retained SSA value must exist"));
+            record.retain();
+            let ValueDef::Alias { value: source } = record.definition() else {
+                break;
+            };
+            value = source;
+        }
+    }
+
+    pub(crate) fn release_value(&mut self, value: ValueId) {
+        let mut value = value;
+        loop {
+            let record = self
+                .values
+                .get_mut(value)
+                .unwrap_or_else(|| panic!("released SSA value must exist"));
+            record.release();
+            let ValueDef::Alias { value: source } = record.definition() else {
+                break;
+            };
+            value = source;
+        }
+    }
+
+    pub(crate) fn remove_instruction(&mut self, inst: InstId) {
+        let Some(instruction) = self.instructions.get(inst).copied() else {
+            return;
+        };
+        if instruction.opcode() == Opcode::Nop {
+            return;
+        }
+        for index in 0..instruction.operand_count as usize {
+            let value = if instruction.operand_start == Instruction::INLINE_OPERANDS {
+                instruction.inline_operands[index]
+            } else {
+                self.operands[instruction.operand_start as usize + index]
+            };
+            self.release_value(value);
+        }
+        if let Some(flags) = self.recovery_flags(inst) {
+            for value in flags.values().into_iter().flatten() {
+                self.release_value(value);
+            }
+        }
+        let recovery_count = self.recovery_values(inst).len();
+        for index in 0..recovery_count {
+            if let RecoverySource::Value(value) = self.recovery_values(inst)[index].source() {
+                self.release_value(value);
+            }
+        }
+        self.instructions[inst].remove();
+    }
+
+    #[must_use]
+    pub fn results(&self, inst: InstId) -> Option<&[Value]> {
+        let instruction = self.instructions.get(inst)?;
+        let start = instruction.result_start as usize;
+        let end = start.checked_add(instruction.result_count as usize)?;
+        self.values.as_slice().get(start..end)
+    }
+
+    /// Returns the identifier of one instruction result.
+    #[must_use]
+    pub fn result_id(&self, inst: InstId, result: u16) -> Option<ValueId> {
+        let instruction = self.instructions.get(inst)?;
+        if result >= u16::from(instruction.result_count) {
+            return None;
+        }
+        let index = (instruction.result_start as usize).checked_add(result as usize)?;
+        if index >= self.values.len() {
+            return None;
+        }
+        ValueId::from_index(index)
+    }
+
+    /// Iterates the identifiers of all results produced by an instruction.
+    pub fn result_ids(&self, inst: InstId) -> Option<impl ExactSizeIterator<Item = ValueId>> {
+        let instruction = self.instructions.get(inst)?;
+        let start = instruction.result_start as usize;
+        let end = start.checked_add(instruction.result_count as usize)?;
+        if end > self.values.len() {
+            return None;
+        }
+        Some((start..end).map(|index| {
+            ValueId::from_index(index)
+                .unwrap_or_else(|| unreachable!("verified result indices are representable"))
+        }))
+    }
+}
+
+fn slice<T>(values: &[T], start: u32, len: u16) -> Option<&[T]> {
+    let start = start as usize;
+    let end = start.checked_add(len as usize)?;
+    values.get(start..end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SuperBlockBuilder;
+    use core::mem::size_of;
+
+    #[test]
+    fn hot_records_stay_compact() {
+        assert_eq!(size_of::<Instruction>(), 32);
+        assert_eq!(size_of::<Value>(), 8);
+    }
+
+    #[test]
+    fn instruction_results_keep_their_ssa_ids() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let value = block
+            .immediate(source, Type::I64, 7)
+            .unwrap_or_else(|error| panic!("value must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Value(value))
+            .unwrap_or_else(|error| panic!("entry must seal: {error:?}"));
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let ValueDef::Instruction { inst, result: 0 } = superblock
+            .value(value)
+            .unwrap_or_else(|| panic!("value must exist"))
+            .definition()
+        else {
+            panic!("immediate must be an instruction result");
+        };
+
+        assert_eq!(superblock.result_id(inst, 0), Some(value));
+        assert_eq!(superblock.result_id(inst, 1), None);
+        let results = superblock
+            .result_ids(inst)
+            .unwrap_or_else(|| panic!("instruction must have results"))
+            .collect::<Vec<_>>();
+        assert_eq!(results.as_slice(), &[value]);
+    }
+}

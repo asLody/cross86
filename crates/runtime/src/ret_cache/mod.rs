@@ -1,0 +1,80 @@
+mod return_target;
+
+use core::sync::atomic::{AtomicU64, Ordering};
+pub use return_target::{RET_CACHE_SIZE, ReturnTargetCache, target_cache_index};
+
+pub const RET_CACHE_INDEX_SHIFT: u32 = 1;
+pub const RET_CACHE_INDEX_BITS: u32 = RET_CACHE_SIZE.trailing_zeros();
+pub const RET_CACHE_ENTRY_SHIFT: u32 = core::mem::size_of::<RetCacheEntry>().trailing_zeros();
+
+const _: () = {
+    assert!(RET_CACHE_SIZE.is_power_of_two());
+    assert!(core::mem::size_of::<RetCacheEntry>().is_power_of_two());
+};
+
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub struct RetCacheEntry {
+    pub host_chained_entry: u64,
+    pub guest_rip: u64,
+}
+
+#[repr(C)]
+pub(crate) struct AtomicRetCacheEntry {
+    host_chained_entry: AtomicU64,
+    guest_rip: AtomicU64,
+}
+
+impl AtomicRetCacheEntry {
+    #[inline]
+    pub(crate) fn publish(&self, guest_rip: u64, host_chained_entry: u64) {
+        if self.guest_rip.load(Ordering::Acquire) == guest_rip
+            && self.host_chained_entry.load(Ordering::Relaxed) == host_chained_entry
+        {
+            return;
+        }
+        self.host_chained_entry
+            .store(host_chained_entry, Ordering::Relaxed);
+        self.guest_rip.store(guest_rip, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn tag(&self) -> u64 {
+        self.guest_rip.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self, guest_rip: u64) {
+        if self.guest_rip.load(Ordering::Acquire) == guest_rip {
+            self.guest_rip.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&self) {
+        self.guest_rip.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> RetCacheEntry {
+        RetCacheEntry {
+            guest_rip: self.guest_rip.load(Ordering::Acquire),
+            host_chained_entry: self.host_chained_entry.load(Ordering::Relaxed),
+        }
+    }
+}
+
+const _: () =
+    assert!(core::mem::size_of::<AtomicRetCacheEntry>() == core::mem::size_of::<RetCacheEntry>());
+
+impl RetCacheEntry {
+    #[must_use]
+    #[inline]
+    pub const fn new(guest_rip: u64, host_chained_entry: u64) -> Self {
+        Self {
+            guest_rip,
+            host_chained_entry,
+        }
+    }
+}

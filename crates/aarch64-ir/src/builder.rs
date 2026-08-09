@@ -1,0 +1,1287 @@
+use alloc::{vec, vec::Vec};
+use core::marker::PhantomData;
+use core::ops::Index;
+
+use crate::pool::BufferPool;
+use crate::recovery::RecoveryRange;
+#[cfg(debug_assertions)]
+use crate::verify;
+use crate::{
+    Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, GuestMode,
+    GuestSource, IcmpControl, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
+    NzcvCondition, OpProperties, OpSignature, Opcode, RecoveryFlags, RecoverySource, RecoveryValue,
+    Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef,
+    ValueId, VerifyError,
+};
+
+/// Marker for a block that still accepts instructions.
+pub struct Open;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum BlockState {
+    Fresh,
+    Open,
+    Sealed,
+}
+
+/// Superblock construction entry point.
+pub struct SuperBlockBuilder {
+    superblock: SuperBlock,
+    blocks: Vec<BlockState>,
+}
+
+impl SuperBlockBuilder {
+    pub fn new(mode: GuestMode) -> Result<Self, BuildError> {
+        Self::with_capacity(mode, 0)
+    }
+
+    /// Builds with room for roughly `guest_instructions` worth of IR.
+    ///
+    /// The ratios are the shape one lifted guest instruction tends to take;
+    /// they only decide how much is reserved, never what is built.
+    pub fn with_capacity(mode: GuestMode, guest_instructions: usize) -> Result<Self, BuildError> {
+        Self::pooled(mode, guest_instructions, None)
+    }
+
+    /// Builds with room for roughly `guest_instructions` worth of IR, taking
+    /// the arena buffers from `pool` when one is supplied.
+    ///
+    /// The superblock's buffers are allocated and freed once per compiled
+    /// unit, and a unit is only a few guest instructions, so recycling them
+    /// matters as much as recycling the analysis buffers downstream.
+    pub fn pooled(
+        mode: GuestMode,
+        guest_instructions: usize,
+        pool: Option<&BufferPool>,
+    ) -> Result<Self, BuildError> {
+        let mut blocks = match pool {
+            Some(pool) => Arena::from_buffer(pool.take_ir_blocks(), 8),
+            None => Arena::with_capacity(8),
+        };
+        let entry = blocks.push(Block::new())?;
+        let (
+            instructions,
+            mut recoveries,
+            mut recovery_ranges,
+            mut recovery_values,
+            mut exit_state_ranges,
+            mut exit_state_writes,
+            values,
+            sources,
+            memory,
+            operands,
+        ) = match pool {
+            Some(pool) => (
+                Arena::from_buffer(pool.take_ir_instructions(), guest_instructions * 8),
+                pool.take_ir_recoveries(),
+                pool.take_ir_recovery_ranges(),
+                pool.take_ir_recovery_values(),
+                pool.take_ir_exit_state_ranges(),
+                pool.take_ir_exit_state_writes(),
+                Arena::from_buffer(pool.take_ir_values(), guest_instructions * 10),
+                Arena::from_buffer(pool.take_ir_sources(), guest_instructions),
+                Arena::from_buffer(pool.take_ir_memory(), guest_instructions),
+                take_reserved(pool.take_values(), guest_instructions * 12),
+            ),
+            None => (
+                Arena::with_capacity(guest_instructions * 8),
+                Vec::with_capacity(guest_instructions),
+                Vec::with_capacity(guest_instructions),
+                Vec::with_capacity(guest_instructions * 2),
+                Vec::with_capacity(8),
+                Vec::with_capacity(guest_instructions),
+                Arena::with_capacity(guest_instructions * 10),
+                Arena::with_capacity(guest_instructions),
+                Arena::with_capacity(guest_instructions),
+                Vec::with_capacity(guest_instructions * 12),
+            ),
+        };
+        recoveries.clear();
+        recovery_ranges.clear();
+        recovery_values.clear();
+        exit_state_ranges.clear();
+        exit_state_ranges.push(Default::default());
+        exit_state_writes.clear();
+        Ok(Self {
+            superblock: SuperBlock {
+                mode,
+                blocks,
+                instructions,
+                recoveries,
+                recovery_ranges,
+                recovery_values,
+                exit_state_ranges,
+                exit_state_writes,
+                values,
+                sources,
+                memory,
+                operands,
+                entry,
+                primary: entry,
+            },
+            blocks: vec![BlockState::Fresh],
+        })
+    }
+
+    #[must_use]
+    pub const fn entry(&self) -> BlockId {
+        self.superblock.entry
+    }
+
+    pub fn set_primary_block(&mut self, block: BlockId) -> Result<(), BuildError> {
+        self.require_block(block)?;
+        self.superblock.primary = block;
+        Ok(())
+    }
+
+    pub fn create_block(&mut self) -> Result<BlockId, BuildError> {
+        let block = self.superblock.blocks.push(Block::new())?;
+        self.superblock.exit_state_ranges.push(Default::default());
+        self.blocks.push(BlockState::Fresh);
+        Ok(block)
+    }
+
+    pub fn add_source(&mut self, source: GuestSource) -> Result<SourceId, BuildError> {
+        let id = self.superblock.sources.push(source)?;
+        self.superblock.recoveries.push(None);
+        self.superblock.recovery_ranges.push(Default::default());
+        Ok(id)
+    }
+
+    pub fn add_memory(&mut self, access: MemoryAccess) -> Result<MemoryId, BuildError> {
+        self.superblock.memory.push(access).map_err(Into::into)
+    }
+
+    pub fn block(&mut self, block: BlockId) -> Result<BlockBuilder<'_, Open>, BuildError> {
+        self.require_block(block)?;
+        let state = &mut self.blocks[block.index()];
+        if *state != BlockState::Fresh {
+            return Err(BuildError::BlockAlreadyOpened(block));
+        }
+        *state = BlockState::Open;
+
+        let record = &mut self.superblock.blocks[block];
+        record.first_inst = list_start(self.superblock.instructions.len())?;
+        Ok(BlockBuilder {
+            owner: self,
+            block,
+            properties: OpProperties::NONE,
+            statepoint: None,
+            marker: PhantomData,
+        })
+    }
+
+    /// Finishes the superblock, verifying it when debug assertions are on.
+    ///
+    /// Verification is a compiler self-check over IR the lifter just built, not
+    /// a guest-correctness check: a failure means a backend bug, and nothing
+    /// downstream can recover from it at runtime. Running it on every JIT
+    /// compile costs a significant share of compile time, so it is gated the
+    /// same way as the `debug_assert!(verify(..))` checks in the optimizer.
+    pub fn finish(self) -> Result<SuperBlock, BuildError> {
+        let superblock = self.finish_unchecked()?;
+        #[cfg(debug_assertions)]
+        verify(&superblock).map_err(BuildError::Verification)?;
+        Ok(superblock)
+    }
+
+    pub(crate) fn finish_unchecked(self) -> Result<SuperBlock, BuildError> {
+        if let Some(index) = self
+            .blocks
+            .iter()
+            .position(|state| *state != BlockState::Sealed)
+        {
+            let Some(block) = BlockId::from_index(index) else {
+                unreachable!("builder block indices are representable");
+            };
+            return Err(BuildError::UnsealedBlock(block));
+        }
+        Ok(self.superblock)
+    }
+
+    pub fn set_block_entry_source(
+        &mut self,
+        block: BlockId,
+        source: SourceId,
+    ) -> Result<(), BuildError> {
+        self.require_block(block)?;
+        if self.superblock.sources.get(source).is_none() {
+            return Err(BuildError::InvalidSource(source));
+        }
+        self.superblock.blocks[block].entry_source = Some(source);
+        Ok(())
+    }
+
+    fn require_block(&self, block: BlockId) -> Result<(), BuildError> {
+        if self.superblock.blocks.get(block).is_none() {
+            Err(BuildError::InvalidBlock(block))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn require_value(&self, value: ValueId) -> Result<(), BuildError> {
+        if self.superblock.values.get(value).is_none() {
+            Err(BuildError::InvalidValue(value))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn value_type(&self, value: ValueId) -> Option<Type> {
+        self.superblock.values.get(value).map(|value| value.ty())
+    }
+}
+
+/// Builder whose type records whether a block still accepts operations.
+pub struct BlockBuilder<'a, State> {
+    pub(crate) owner: &'a mut SuperBlockBuilder,
+    pub(crate) block: BlockId,
+    properties: OpProperties,
+    statepoint: Option<SourceId>,
+    marker: PhantomData<State>,
+}
+
+impl<'a> BlockBuilder<'a, Open> {
+    #[must_use]
+    pub fn value_type(&self, value: ValueId) -> Option<Type> {
+        self.owner.value_type(value)
+    }
+
+    pub fn add_memory(&mut self, access: MemoryAccess) -> Result<MemoryId, BuildError> {
+        self.owner.add_memory(access)
+    }
+
+    pub fn add_source(&mut self, source: GuestSource) -> Result<SourceId, BuildError> {
+        self.owner.add_source(source)
+    }
+
+    pub fn set_entry_source(&mut self, source: SourceId) -> Result<(), BuildError> {
+        self.owner.set_block_entry_source(self.block, source)
+    }
+
+    pub fn mark_state_bound(&mut self, value: ValueId) -> Result<(), BuildError> {
+        self.owner.require_value(value)?;
+        self.owner.superblock.values[value].mark_state_bound();
+        Ok(())
+    }
+
+    /// Creates a typed register view without adding an executable IR operation.
+    ///
+    /// AArch64 reads of W registers select the low 32 bits and zero the upper
+    /// half of the corresponding X register. Integer subregister reads and
+    /// 32-to-64-bit guest register writes therefore share one physical SSA
+    /// value; only their logical type differs.
+    pub fn register_view(&mut self, value: ValueId, ty: Type) -> Result<ValueId, BuildError> {
+        self.owner.require_value(value)?;
+        let source_ty = self
+            .owner
+            .value_type(value)
+            .ok_or(BuildError::InvalidValue(value))?;
+        let source_bits = source_ty
+            .bit_width()
+            .ok_or(BuildError::OpcodeTypes(Opcode::Truncate))?;
+        let result_bits = ty
+            .bit_width()
+            .ok_or(BuildError::OpcodeTypes(Opcode::Truncate))?;
+        if (!source_ty.is_integer() && !source_ty.is_address())
+            || (!ty.is_integer() && !ty.is_address())
+            || (result_bits > source_bits && source_bits > 32)
+        {
+            return Err(BuildError::OpcodeTypes(Opcode::Truncate));
+        }
+        self.owner
+            .superblock
+            .values
+            .push(Value::alias(value, ty))
+            .map_err(BuildError::Arena)
+    }
+
+    /// Returns whether an integer value already has the canonical AArch64
+    /// zero-extended register representation of its type.
+    #[must_use]
+    pub fn is_zero_extended(&self, value: ValueId) -> bool {
+        is_zero_extended(&self.owner.superblock, value)
+    }
+
+    /// Selects the AArch64 addressing form while the guest memory operation is built.
+    #[must_use]
+    pub fn select_memory(
+        &self,
+        address: ValueId,
+        access: MemoryAccess,
+    ) -> (ValueId, ValueId, MemoryOffset) {
+        select_memory(&self.owner.superblock, address, access)
+    }
+
+    pub fn edge(&mut self, block: BlockId) -> Result<Edge, BuildError> {
+        self.owner.require_block(block)?;
+        Ok(Edge::new(block))
+    }
+
+    /// Associates fault recovery metadata with operations appended from
+    /// `source` until [`Self::clear_statepoint`] is called.
+    pub fn set_statepoint(
+        &mut self,
+        source: SourceId,
+        flags: RecoveryFlags,
+        values: impl IntoIterator<Item = RecoveryValue>,
+    ) -> Result<(), BuildError> {
+        if self.owner.superblock.sources.get(source).is_none() {
+            return Err(BuildError::InvalidSource(source));
+        }
+        let Some(recovery) = self
+            .owner
+            .superblock
+            .recoveries
+            .get(source.index())
+            .copied()
+        else {
+            return Err(BuildError::InvalidSource(source));
+        };
+        if let Some(current) = recovery {
+            if current != flags
+                || !self
+                    .owner
+                    .superblock
+                    .source_recovery_values(source)
+                    .iter()
+                    .copied()
+                    .eq(values)
+            {
+                return Err(BuildError::InvalidSource(source));
+            }
+        } else {
+            let start = self.owner.superblock.recovery_values.len();
+            for recovery in values {
+                if let RecoverySource::Value(value) = recovery.source() {
+                    self.owner.require_value(value)?;
+                }
+                self.owner.superblock.recovery_values.push(recovery);
+            }
+            let len = self.owner.superblock.recovery_values.len() - start;
+            self.owner.superblock.recovery_ranges[source.index()] = RecoveryRange::new(start, len)
+                .ok_or(BuildError::Arena(ArenaError::CapacityExceeded))?;
+            self.owner.superblock.recoveries[source.index()] = Some(flags);
+        }
+        self.statepoint = Some(source);
+        Ok(())
+    }
+
+    pub fn clear_statepoint(&mut self) {
+        self.statepoint = None;
+    }
+
+    pub(crate) fn append_fixed<const O: usize, const R: usize>(
+        &mut self,
+        opcode: Opcode,
+        source: SourceId,
+        operands: [ValueId; O],
+        result_types: [Type; R],
+        aux: u64,
+    ) -> Result<Results<R>, BuildError> {
+        #[cfg(debug_assertions)]
+        self.validate_append(opcode, Some(source), &operands, &result_types)?;
+
+        if R == 1
+            && let Some(value) =
+                self.canonical_result(opcode, source, &operands, result_types[0], aux)?
+        {
+            return Ok(Results(core::array::from_fn(|_| value)));
+        }
+        let results = self.append_ir(opcode, Some(source), &operands, &result_types, aux)?;
+        let mut values = [None; R];
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = results.get(index);
+        }
+        Ok(Results(values.map(|value| {
+            let Some(value) = value else {
+                unreachable!("fixed result count was prevalidated");
+            };
+            value
+        })))
+    }
+
+    fn canonical_result(
+        &mut self,
+        opcode: Opcode,
+        source: SourceId,
+        operands: &[ValueId],
+        result_type: Type,
+        aux: u64,
+    ) -> Result<Option<ValueId>, BuildError> {
+        let unary = || operands.first().copied();
+        let binary = || operands.first().copied().zip(operands.get(1).copied());
+
+        if opcode == Opcode::VectorExtend
+            && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
+        {
+            return Ok(Some(value));
+        }
+
+        if matches!(opcode, Opcode::Copy)
+            && let Some(input) = unary()
+            && self.value_type(input) == Some(result_type)
+        {
+            return Ok(Some(input));
+        }
+
+        if matches!(
+            opcode,
+            Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Truncate
+        ) && let Some(input) = unary()
+        {
+            let input_type = self
+                .value_type(input)
+                .ok_or(BuildError::InvalidValue(input))?;
+            if input_type == result_type {
+                return Ok(Some(input));
+            }
+            if opcode == Opcode::Truncate && result_type == Type::I32 {
+                return self.register_view(input, result_type).map(Some);
+            }
+            if opcode == Opcode::ZeroExtend
+                && let Some(input_bits) = input_type.bit_width()
+                && input_bits <= 32
+                && result_type
+                    .bit_width()
+                    .is_some_and(|result_bits| result_bits > input_bits)
+                && self.is_zero_extended(input)
+            {
+                return self.register_view(input, result_type).map(Some);
+            }
+            if opcode == Opcode::Truncate
+                && let Some((inner, inst)) = self.defining_instruction(input)
+                && matches!(inner, Opcode::ZeroExtend | Opcode::SignExtend)
+                && let Some(original) = self
+                    .owner
+                    .superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                    .copied()
+                && self.value_type(original) == Some(result_type)
+            {
+                return Ok(Some(original));
+            }
+            if let Some(value) = self.immediate_value(input) {
+                let value = match opcode {
+                    Opcode::ZeroExtend | Opcode::Truncate => truncate_to(value, result_type),
+                    Opcode::SignExtend => sign_extend_from(value, input_type, result_type),
+                    _ => unreachable!(),
+                };
+                return self.append_immediate(source, result_type, value).map(Some);
+            }
+        }
+
+        if opcode == Opcode::IntToAddress
+            && let Some(input) = unary()
+            && self.value_type(input).and_then(Type::bit_width) == result_type.bit_width()
+        {
+            return self.register_view(input, result_type).map(Some);
+        }
+
+        if let Some((lhs, rhs)) = binary() {
+            let lhs_constant = self.immediate_value(lhs);
+            let rhs_constant = self.immediate_value(rhs);
+            let mut zero = || self.append_zero(source, result_type).map(Some);
+            match opcode {
+                Opcode::Add | Opcode::Or | Opcode::Xor if rhs_constant == Some(0) => {
+                    return Ok(Some(lhs));
+                }
+                Opcode::Add | Opcode::Or | Opcode::Xor if lhs_constant == Some(0) => {
+                    return Ok(Some(rhs));
+                }
+                Opcode::Sub if rhs_constant == Some(0) => return Ok(Some(lhs)),
+                Opcode::Mul if rhs_constant == Some(1) => return Ok(Some(lhs)),
+                Opcode::Mul if lhs_constant == Some(1) => return Ok(Some(rhs)),
+                Opcode::Mul if lhs_constant == Some(0) || rhs_constant == Some(0) => {
+                    return zero();
+                }
+                Opcode::And if rhs_constant == all_ones(result_type) => return Ok(Some(lhs)),
+                Opcode::And if lhs_constant == all_ones(result_type) => return Ok(Some(rhs)),
+                Opcode::And if lhs_constant == Some(0) || rhs_constant == Some(0) => {
+                    return zero();
+                }
+                Opcode::And | Opcode::Or if lhs == rhs => return Ok(Some(lhs)),
+                Opcode::Sub | Opcode::Xor if lhs == rhs => return zero(),
+                _ => {}
+            }
+        }
+
+        if opcode == Opcode::Select
+            && let [condition, taken, skipped] = operands
+        {
+            if taken == skipped {
+                return Ok(Some(*taken));
+            }
+            match self.canonical_condition(*condition) {
+                crate::BranchCondition::Constant(condition) => {
+                    return Ok(Some(if condition { *taken } else { *skipped }));
+                }
+                crate::BranchCondition::Compare {
+                    lhs,
+                    rhs,
+                    condition,
+                } => {
+                    return self
+                        .append(
+                            Opcode::SelectCmp,
+                            Some(source),
+                            &[lhs, rhs, *taken, *skipped],
+                            &[result_type],
+                            condition as u64,
+                        )?
+                        .get(0)
+                        .ok_or(BuildError::OpcodeArity(Opcode::SelectCmp))
+                        .map(Some);
+                }
+                crate::BranchCondition::Nzcv(condition) => {
+                    return self
+                        .append(
+                            Opcode::SelectNzcv,
+                            Some(source),
+                            &[*taken, *skipped],
+                            &[result_type],
+                            condition as u64,
+                        )?
+                        .get(0)
+                        .ok_or(BuildError::OpcodeArity(Opcode::SelectNzcv))
+                        .map(Some);
+                }
+                crate::BranchCondition::Value(_) => {}
+            }
+        }
+
+        if matches!(opcode, Opcode::Not | Opcode::Neg)
+            && let Some(input) = unary()
+            && let Some(inner) = self.defining_instruction(input)
+            && inner.0 == opcode
+            && let Some(original) = self
+                .owner
+                .superblock
+                .operands(inner.1)
+                .and_then(|values| values.first())
+                .copied()
+        {
+            return Ok(Some(original));
+        }
+
+        Ok(None)
+    }
+
+    fn find_expression(
+        &self,
+        opcode: Opcode,
+        operands: &[ValueId],
+        result_type: Type,
+        aux: u64,
+    ) -> Option<ValueId> {
+        let block = self.owner.superblock.block(self.block)?;
+        for index in (block.first_inst as usize..self.owner.superblock.instructions.len()).rev() {
+            let inst = InstId::from_index(index)?;
+            let instruction = self.owner.superblock.instruction(inst)?;
+            if instruction.opcode() != opcode
+                || instruction.aux() != aux
+                || instruction.result_count() != 1
+                || self.owner.superblock.operands(inst)? != operands
+            {
+                continue;
+            }
+            let result = self.owner.superblock.result_id(inst, 0)?;
+            if self.value_type(result) == Some(result_type) {
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    /// Returns the bits carried by an immediate SSA value.
+    #[must_use]
+    pub fn immediate_value(&self, value: ValueId) -> Option<u64> {
+        let (opcode, inst) = self.defining_instruction(value)?;
+        (opcode == Opcode::Immediate).then(|| self.owner.superblock.instructions[inst].aux())
+    }
+
+    fn defining_instruction(&self, value: ValueId) -> Option<(Opcode, InstId)> {
+        let ValueDef::Instruction { inst, result: 0 } =
+            self.owner.superblock.value(value)?.definition()
+        else {
+            return None;
+        };
+        Some((self.owner.superblock.instruction(inst)?.opcode(), inst))
+    }
+
+    fn canonical_condition(&self, value: ValueId) -> crate::BranchCondition {
+        let Some((opcode, inst)) = self.defining_instruction(value) else {
+            return crate::BranchCondition::Value(value);
+        };
+        match opcode {
+            Opcode::Immediate => crate::BranchCondition::Constant(
+                self.owner.superblock.instructions[inst].aux() != 0,
+            ),
+            Opcode::Icmp => {
+                let Some(condition) =
+                    IcmpControl::decode(self.owner.superblock.instructions[inst].aux())
+                        .map(IcmpControl::condition)
+                else {
+                    return crate::BranchCondition::Value(value);
+                };
+                let Some([lhs, rhs]) = self.owner.superblock.operands(inst) else {
+                    return crate::BranchCondition::Value(value);
+                };
+                crate::BranchCondition::Compare {
+                    lhs: *lhs,
+                    rhs: *rhs,
+                    condition,
+                }
+            }
+            Opcode::NzcvSelect => self
+                .pstate_condition(inst)
+                .map(crate::BranchCondition::Nzcv)
+                .unwrap_or(crate::BranchCondition::Value(value)),
+            _ => crate::BranchCondition::Value(value),
+        }
+    }
+
+    fn pstate_condition(&self, producer: InstId) -> Option<NzcvCondition> {
+        let block = self.owner.superblock.block(self.block)?;
+        let start = block.first_inst as usize;
+        let end = self.owner.superblock.instructions.len();
+        if producer.index() < start || producer.index() >= end {
+            return None;
+        }
+
+        let mut condition =
+            NzcvCondition::decode(self.owner.superblock.instruction(producer)?.aux())?;
+        for index in producer.index() + 1..end {
+            let inst = InstId::from_index(index)?;
+            let instruction = self.owner.superblock.instruction(inst)?;
+            if instruction.opcode() == Opcode::CarryInvert {
+                condition = match condition {
+                    NzcvCondition::CarrySet => NzcvCondition::CarryClear,
+                    NzcvCondition::CarryClear => NzcvCondition::CarrySet,
+                    NzcvCondition::Higher | NzcvCondition::LowerOrSame => return None,
+                    condition => condition,
+                };
+            } else if instruction
+                .properties()
+                .contains(OpProperties::CLOBBERS_NZCV)
+            {
+                return None;
+            }
+        }
+        Some(condition)
+    }
+
+    fn append_immediate(
+        &mut self,
+        source: SourceId,
+        ty: Type,
+        value: u64,
+    ) -> Result<ValueId, BuildError> {
+        self.append(Opcode::Immediate, Some(source), &[], &[ty], value)?
+            .get(0)
+            .ok_or(BuildError::OpcodeArity(Opcode::Immediate))
+    }
+
+    fn append_zero(&mut self, source: SourceId, ty: Type) -> Result<ValueId, BuildError> {
+        if ty == Type::V128 {
+            return self
+                .append(Opcode::VectorZero, Some(source), &[], &[ty], 0)?
+                .get(0)
+                .ok_or(BuildError::OpcodeArity(Opcode::VectorZero));
+        }
+        self.append_immediate(source, ty, 0)
+    }
+
+    pub fn jump(self, source: Option<SourceId>, edge: Edge) -> Result<ClosedBlock, BuildError> {
+        self.seal(source, TerminatorKind::Jump(edge))
+    }
+
+    pub fn branch(
+        self,
+        source: Option<SourceId>,
+        condition: impl Into<crate::BranchCondition>,
+        taken: Edge,
+        skipped: Edge,
+    ) -> Result<ClosedBlock, BuildError> {
+        self.branch_targets(
+            source,
+            condition,
+            crate::BranchTarget::Block(taken),
+            crate::BranchTarget::Block(skipped),
+        )
+    }
+
+    pub fn branch_targets(
+        self,
+        source: Option<SourceId>,
+        condition: impl Into<crate::BranchCondition>,
+        taken: crate::BranchTarget,
+        skipped: crate::BranchTarget,
+    ) -> Result<ClosedBlock, BuildError> {
+        let condition = match condition.into() {
+            crate::BranchCondition::Value(value) => self.canonical_condition(value),
+            condition => condition,
+        };
+        if let crate::BranchCondition::Value(condition) = condition {
+            let Some(value) = self.owner.superblock.values.get(condition) else {
+                return Err(BuildError::InvalidValue(condition));
+            };
+            if value.ty() != Type::I32 {
+                return Err(BuildError::BranchConditionType);
+            }
+        }
+        self.seal(
+            source,
+            TerminatorKind::Branch {
+                condition,
+                taken,
+                skipped,
+            },
+        )
+    }
+
+    pub fn exit(
+        self,
+        source: Option<SourceId>,
+        reason: ExitReason,
+        target: ExitTarget,
+    ) -> Result<ClosedBlock, BuildError> {
+        self.seal(source, TerminatorKind::Exit { reason, target })
+    }
+
+    pub fn call(
+        self,
+        source: Option<SourceId>,
+        target: ExitTarget,
+        return_address: ValueId,
+    ) -> Result<ClosedBlock, BuildError> {
+        if self.owner.superblock.values.get(return_address).is_none() {
+            return Err(BuildError::InvalidValue(return_address));
+        }
+        self.seal(
+            source,
+            TerminatorKind::Call {
+                target,
+                return_address,
+            },
+        )
+    }
+
+    fn append(
+        &mut self,
+        opcode: Opcode,
+        source: Option<SourceId>,
+        operands: &[ValueId],
+        result_types: &[Type],
+        aux: u64,
+    ) -> Result<AppendedValues, BuildError> {
+        self.validate_append(opcode, source, operands, result_types)?;
+        self.append_ir(opcode, source, operands, result_types, aux)
+    }
+
+    fn validate_append(
+        &self,
+        opcode: Opcode,
+        source: Option<SourceId>,
+        operands: &[ValueId],
+        result_types: &[Type],
+    ) -> Result<OpSignature, BuildError> {
+        if let Some(source) = source
+            && self.owner.superblock.sources.get(source).is_none()
+        {
+            return Err(BuildError::InvalidSource(source));
+        }
+        let operand_count = u8::try_from(operands.len()).map_err(|_| BuildError::ListTooLong)?;
+        let result_count = u8::try_from(result_types.len()).map_err(|_| BuildError::ListTooLong)?;
+        let signature = opcode.signature();
+        if !signature.accepts(operand_count, result_count) {
+            return Err(BuildError::OpcodeArity(opcode));
+        }
+        for &value in operands {
+            self.owner.require_value(value)?;
+        }
+        if let Some(types) = signature.type_scheme()
+            && !types.matches(
+                |index| {
+                    operands
+                        .get(index)
+                        .and_then(|&value| self.owner.value_type(value))
+                },
+                |index| result_types.get(index).copied(),
+            )
+        {
+            return Err(BuildError::OpcodeTypes(opcode));
+        }
+
+        Ok(signature)
+    }
+
+    #[inline(always)]
+    fn append_ir(
+        &mut self,
+        opcode: Opcode,
+        source: Option<SourceId>,
+        operands: &[ValueId],
+        result_types: &[Type],
+        aux: u64,
+    ) -> Result<AppendedValues, BuildError> {
+        let result_count = result_types.len() as u8;
+        let operand_start = list_start(self.owner.superblock.operands.len())?;
+        let result_start = list_start(self.owner.superblock.values.len())?;
+        let inst = self
+            .owner
+            .superblock
+            .instructions
+            .next_id()
+            .ok_or(BuildError::Arena(ArenaError::CapacityExceeded))?;
+        if self
+            .owner
+            .superblock
+            .values
+            .len()
+            .checked_add(result_types.len())
+            .is_none_or(|len| len > u32::MAX as usize)
+        {
+            return Err(BuildError::Arena(ArenaError::CapacityExceeded));
+        }
+
+        if operands.len() > 2 {
+            self.owner.superblock.operands.extend_from_slice(operands);
+        }
+        let inserted = self.owner.superblock.instructions.push(Instruction::new(
+            opcode,
+            operands,
+            result_count,
+            operand_start,
+            result_start,
+            source,
+            aux,
+        ))?;
+        debug_assert_eq!(inserted, inst);
+        if opcode.properties().intersects(OpProperties::MAY_FAULT) {
+            let Some(statepoint_source) = self.statepoint else {
+                return Err(BuildError::MissingStatepoint(inst));
+            };
+            if source != Some(statepoint_source) {
+                return Err(BuildError::InvalidInstruction(inst));
+            }
+        }
+        for (index, &ty) in result_types.iter().enumerate() {
+            self.owner
+                .superblock
+                .values
+                .push(Value::instruction(inst, index as u16, ty))?;
+        }
+        for &value in operands {
+            self.owner.superblock.retain_value(value);
+        }
+        if let Some(flags) = self.owner.superblock.recovery_flags(inst) {
+            for value in flags.values().into_iter().flatten() {
+                self.owner.superblock.retain_value(value);
+            }
+        }
+        let recovery_count = self.owner.superblock.recovery_values(inst).len();
+        for index in 0..recovery_count {
+            if let RecoverySource::Value(value) =
+                self.owner.superblock.recovery_values(inst)[index].source()
+            {
+                self.owner.superblock.retain_value(value);
+            }
+        }
+        if opcode == Opcode::WriteState
+            && let Some(&value) = operands.first()
+        {
+            self.owner
+                .superblock
+                .values
+                .get_mut(value)
+                .unwrap_or_else(|| unreachable!("operands were validated above"))
+                .mark_state_bound();
+        }
+        self.owner.superblock.blocks[self.block].inst_count += 1;
+        self.properties = self.properties.union(opcode.properties());
+
+        Ok(AppendedValues {
+            first: if result_count == 0 {
+                None
+            } else {
+                ValueId::from_index(result_start as usize)
+            },
+            len: result_count,
+        })
+    }
+
+    fn seal(
+        self,
+        source: Option<SourceId>,
+        kind: TerminatorKind,
+    ) -> Result<ClosedBlock, BuildError> {
+        if let Some(source) = source
+            && self.owner.superblock.sources.get(source).is_none()
+        {
+            return Err(BuildError::InvalidSource(source));
+        }
+        retain_terminator_values(&mut self.owner.superblock, kind);
+        self.owner.superblock.blocks[self.block].terminator = Some(Terminator::new(source, kind));
+        self.owner.blocks[self.block.index()] = BlockState::Sealed;
+        Ok(ClosedBlock(self.block))
+    }
+}
+
+fn retain_terminator_values(superblock: &mut SuperBlock, kind: TerminatorKind) {
+    match kind {
+        TerminatorKind::Jump(_) => {}
+        TerminatorKind::Branch {
+            condition,
+            taken,
+            skipped,
+        } => {
+            match condition {
+                crate::BranchCondition::Value(value) => superblock.retain_value(value),
+                crate::BranchCondition::Compare { lhs, rhs, .. } => {
+                    superblock.retain_value(lhs);
+                    superblock.retain_value(rhs);
+                }
+                crate::BranchCondition::Nzcv(_) | crate::BranchCondition::Constant(_) => {}
+            }
+            retain_target_value(superblock, taken);
+            retain_target_value(superblock, skipped);
+        }
+        TerminatorKind::Call {
+            target,
+            return_address,
+        } => {
+            retain_exit_value(superblock, target);
+            superblock.retain_value(return_address);
+        }
+        TerminatorKind::Exit { target, .. } => retain_exit_value(superblock, target),
+    }
+}
+
+fn retain_target_value(superblock: &mut SuperBlock, target: crate::BranchTarget) {
+    if let crate::BranchTarget::Exit { target, .. } = target {
+        retain_exit_value(superblock, target);
+    }
+}
+
+fn retain_exit_value(superblock: &mut SuperBlock, target: ExitTarget) {
+    if let ExitTarget::Value(value) = target {
+        superblock.retain_value(value);
+    }
+}
+
+fn select_memory(
+    superblock: &SuperBlock,
+    address: ValueId,
+    access: MemoryAccess,
+) -> (ValueId, ValueId, MemoryOffset) {
+    let fallback = || (address, address, MemoryOffset::Base);
+    let Some(ty) = superblock.value(address).map(|value| value.ty()) else {
+        return fallback();
+    };
+    let address = storage_value(superblock, address);
+    let fallback = || (address, address, MemoryOffset::Base);
+    if superblock.is_state_bound(address) || !matches!(ty, Type::I64 | Type::Address64) {
+        return fallback();
+    }
+
+    let Some(record) = superblock.value(address) else {
+        return fallback();
+    };
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return fallback();
+    };
+    let Some(instruction) = superblock.instruction(inst) else {
+        return fallback();
+    };
+    if !matches!(
+        instruction.opcode(),
+        Opcode::Add | Opcode::AddShift | Opcode::AddressAdd
+    ) {
+        return fallback();
+    }
+    let Some([lhs, rhs]) = superblock.operands(inst) else {
+        return fallback();
+    };
+    let shift = match instruction.opcode() {
+        Opcode::Add | Opcode::AddressAdd => None,
+        Opcode::AddShift => Shift::decode(instruction.aux()),
+        _ => unreachable!(),
+    };
+
+    if let Some(mut displacement) = immediate(superblock, *rhs) {
+        if let Some(shift) = shift {
+            let amount = u32::from(shift.amount());
+            displacement = match shift.ty() {
+                ShiftType::Lsl => displacement.wrapping_shl(amount),
+                ShiftType::Lsr => ((displacement as u64) >> amount) as i64,
+                ShiftType::Asr => displacement >> amount,
+                ShiftType::Ror => (displacement as u64).rotate_right(amount) as i64,
+            };
+        }
+        if let Some(offset) = memory_offset(displacement, access.size().bytes()) {
+            let base = storage_value(superblock, *lhs);
+            return (base, base, offset);
+        }
+        return fallback();
+    }
+
+    let shift = match shift {
+        None => 0,
+        Some(shift) if shift.ty() == ShiftType::Lsl => shift.amount(),
+        Some(_) => return fallback(),
+    };
+    let access_shift = access.size().bytes().trailing_zeros() as u8;
+    if shift != 0 && shift != access_shift {
+        return fallback();
+    }
+    (
+        storage_value(superblock, *lhs),
+        storage_value(superblock, *rhs),
+        MemoryOffset::Register { scaled: shift != 0 },
+    )
+}
+
+fn memory_offset(displacement: i64, bytes: u16) -> Option<MemoryOffset> {
+    let bytes = i64::from(bytes);
+    if displacement >= 0 && displacement % bytes == 0 {
+        let scaled = displacement / bytes;
+        if scaled <= 4_095 {
+            return Some(MemoryOffset::Scaled(scaled as u16));
+        }
+    }
+    i16::try_from(displacement)
+        .ok()
+        .filter(|offset| (-256..=255).contains(offset))
+        .map(MemoryOffset::Unscaled)
+}
+
+fn immediate(superblock: &SuperBlock, value: ValueId) -> Option<i64> {
+    let record = superblock.value(value)?;
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return None;
+    };
+    let instruction = superblock.instruction(inst)?;
+    if instruction.opcode() != Opcode::Immediate {
+        return None;
+    }
+    let bits = record.ty().bit_width()?;
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    };
+    Some((instruction.aux() & mask) as i64)
+}
+
+fn storage_value(superblock: &SuperBlock, mut value: ValueId) -> ValueId {
+    while let Some(next) = storage_alias(superblock, value) {
+        value = next;
+    }
+    value
+}
+
+fn storage_alias(superblock: &SuperBlock, value: ValueId) -> Option<ValueId> {
+    let record = superblock.value(value)?;
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return None;
+    };
+    let instruction = superblock.instruction(inst)?;
+    let input = superblock.operands(inst)?.first().copied()?;
+    match instruction.opcode() {
+        Opcode::Copy | Opcode::IntToAddress => Some(input),
+        Opcode::Truncate if record.ty() == Type::I32 => Some(input),
+        _ => None,
+    }
+}
+
+fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
+    let Some(bits) = superblock
+        .value(value)
+        .and_then(|record| record.ty().bit_width())
+    else {
+        return false;
+    };
+    if bits > 32 {
+        return false;
+    }
+
+    loop {
+        let Some(record) = superblock.value(value) else {
+            return false;
+        };
+        let inst = match record.definition() {
+            ValueDef::Alias { value: source } => {
+                value = source;
+                continue;
+            }
+            ValueDef::Instruction { inst, result: 0 } => inst,
+            ValueDef::Instruction { .. } => return false,
+        };
+        let Some(instruction) = superblock.instruction(inst) else {
+            return false;
+        };
+
+        let value_bits = match record.ty().bit_width() {
+            Some(value_bits) => value_bits,
+            None => return false,
+        };
+        match instruction.opcode() {
+            Opcode::LoadMem | Opcode::Extract | Opcode::Truncate if value_bits <= bits => {
+                return true;
+            }
+            Opcode::ZeroExtend => {
+                return superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                    .and_then(|&input| superblock.value(input))
+                    .and_then(|input| input.ty().bit_width())
+                    .is_some_and(|input_bits| input_bits <= bits);
+            }
+            Opcode::Copy => {
+                let Some(input) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                    .copied()
+                else {
+                    return false;
+                };
+                value = input;
+                continue;
+            }
+            _ => {}
+        }
+        if bits < 32 {
+            return false;
+        }
+        if record.ty() != Type::I32 {
+            return false;
+        }
+        match instruction.opcode() {
+            Opcode::Copy | Opcode::Truncate if record.ty() == Type::I32 => {
+                let Some(input) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                    .copied()
+                else {
+                    return false;
+                };
+                value = input;
+            }
+            Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState => return false,
+            _ => return true,
+        }
+    }
+}
+
+fn truncate_to(value: u64, ty: Type) -> u64 {
+    match ty.bit_width() {
+        Some(bits) if bits < 64 => value & ((1_u64 << bits) - 1),
+        Some(_) => value,
+        None => value,
+    }
+}
+
+fn sign_extend_from(value: u64, from: Type, to: Type) -> u64 {
+    let Some(bits) = from.bit_width() else {
+        return truncate_to(value, to);
+    };
+    let extended = if bits < 64 {
+        let shift = 64 - bits;
+        ((value << shift) as i64 >> shift) as u64
+    } else {
+        value
+    };
+    truncate_to(extended, to)
+}
+
+fn all_ones(ty: Type) -> Option<u64> {
+    ty.bit_width().map(|bits| {
+        if bits < 64 {
+            (1_u64 << bits) - 1
+        } else {
+            u64::MAX
+        }
+    })
+}
+
+/// Handle returned after a block has been closed with a terminator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ClosedBlock(BlockId);
+
+impl ClosedBlock {
+    #[must_use]
+    pub const fn id(&self) -> BlockId {
+        self.0
+    }
+}
+
+/// Fixed result set returned by generated operation builders.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Results<const N: usize>([ValueId; N]);
+
+impl<const N: usize> Results<N> {
+    #[must_use]
+    pub const fn into_array(self) -> [ValueId; N] {
+        self.0
+    }
+}
+
+impl<const N: usize> Index<usize> for Results<N> {
+    type Output = ValueId;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct AppendedValues {
+    first: Option<ValueId>,
+    len: u8,
+}
+
+impl AppendedValues {
+    fn get(self, index: usize) -> Option<ValueId> {
+        if index >= self.len as usize {
+            return None;
+        }
+        ValueId::from_index(self.first?.index().checked_add(index)?)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BuildError {
+    Arena(ArenaError),
+    BlockAlreadyOpened(BlockId),
+    BranchConditionType,
+    InvalidBlock(BlockId),
+    InvalidInstruction(InstId),
+    MissingStatepoint(InstId),
+    InvalidSource(SourceId),
+    InvalidValue(ValueId),
+    ListTooLong,
+    OpcodeArity(Opcode),
+    OpcodeTypes(Opcode),
+    StorageOverflow,
+    UnsealedBlock(BlockId),
+    Verification(VerifyError),
+}
+
+impl From<ArenaError> for BuildError {
+    fn from(value: ArenaError) -> Self {
+        Self::Arena(value)
+    }
+}
+
+fn list_start(len: usize) -> Result<u32, BuildError> {
+    u32::try_from(len).map_err(|_| BuildError::StorageOverflow)
+}
+
+fn take_reserved<T>(mut buffer: Vec<T>, capacity: usize) -> Vec<T> {
+    buffer.clear();
+    buffer.reserve(capacity);
+    buffer
+}

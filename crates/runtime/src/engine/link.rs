@@ -1,0 +1,247 @@
+use crate::backend::{Backend, Frontend, FrontendThread, GuestMode};
+use crate::block::{
+    CompiledBlock, EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitRecord, ExitTag,
+    JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN, JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
+};
+use crate::cache::CacheKey;
+use crate::context::GuestContext;
+use crate::engine::EngineThread;
+use crate::fault::{SynchronousFault, TrapVector};
+
+#[derive(Copy, Clone)]
+struct LinkTarget {
+    block: CompiledBlock,
+    link_entry: u64,
+    cache_entry: u64,
+    entry: u64,
+}
+
+impl LinkTarget {
+    #[must_use]
+    #[inline]
+    fn from_block(block: CompiledBlock, direct_call: bool) -> Option<Self> {
+        if !block.is_direct_link_target() {
+            return None;
+        }
+        let link_entry = block.chained_entry_addr();
+        let cache_entry =
+            if block.cache_entry_valid && block.contains_host_offset(block.cache_entry_offset) {
+                block.cache_entry_addr()
+            } else {
+                0
+            };
+        let entry = if direct_call { link_entry } else { cache_entry };
+        (entry != 0).then_some(Self {
+            block,
+            link_entry,
+            cache_entry,
+            entry,
+        })
+    }
+}
+
+#[inline]
+fn link_site_addr(record_ptr: *mut ()) -> Option<u64> {
+    let raw = record_ptr as u64;
+    (raw & JIT_LINK_EXIT_PTR_TAG != 0).then_some(raw & !JIT_LINK_EXIT_PTR_TAG)
+}
+
+#[inline]
+fn cached_exit_tag(record_ptr: *mut ()) -> Option<ExitTag> {
+    match record_ptr as u64 {
+        JIT_MISS_INDIRECT_TOKEN => Some(ExitTag::Indirect),
+        JIT_MISS_CALL_TOKEN => Some(ExitTag::Call),
+        JIT_MISS_RETURN_TOKEN => Some(ExitTag::Ret),
+        _ => None,
+    }
+}
+
+pub(super) extern "C" fn jit_miss_resolve<B, F, T>(
+    thread_ptr: *mut (),
+    guest_context: *mut GuestContext,
+    record_ptr: *mut (),
+) -> u64
+where
+    B: Backend,
+    F: Frontend,
+    T: FrontendThread,
+{
+    if thread_ptr.is_null() || guest_context.is_null() {
+        return 0;
+    }
+
+    let guest_context = unsafe { &mut *guest_context };
+    if guest_context.runtime.jit_runtime_context != thread_ptr as u64 {
+        return 0;
+    }
+    guest_context.runtime.jit_miss_link_site = 0;
+    let thread = unsafe { &mut *thread_ptr.cast::<EngineThread<'_, B, F, T>>() };
+    let link_site = link_site_addr(record_ptr);
+    if let Some(site_addr) = link_site {
+        let Some(exit) = thread.engine.backend.link_exit(site_addr) else {
+            return 0;
+        };
+        set_link_exit_record(guest_context, exit.target_rip, exit.exit_rip, exit.exit_tag);
+        guest_context.runtime.jit_miss_link_site = site_addr;
+    } else if let Some(exit_tag) = cached_exit_tag(record_ptr) {
+        let target_rip = guest_context.rip;
+        guest_context.runtime.exit = ExitRecord {
+            tag: exit_tag as u8,
+            flags: EXIT_RECORD_VALID,
+            reserved: 0,
+            rip: target_rip,
+            arg0: 0,
+            arg1: 0,
+        };
+    } else if !record_ptr.is_null() {
+        return 0;
+    }
+
+    let Some(exit_tag) = guest_context.runtime.exit.exit_tag() else {
+        return 0;
+    };
+    if matches!(
+        exit_tag,
+        ExitTag::Syscall
+            | ExitTag::Cpuid
+            | ExitTag::Xgetbv
+            | ExitTag::Xsave
+            | ExitTag::Xrstor
+            | ExitTag::StateSave
+            | ExitTag::StateRestore
+            | ExitTag::EnvironmentCall
+            | ExitTag::IntegerDivide
+            | ExitTag::WriteFault
+            | ExitTag::Trap
+    ) {
+        return 0;
+    }
+    let target_rip = if guest_context.runtime.exit.next_rip_in_arg0() {
+        guest_context.runtime.exit.arg0
+    } else {
+        guest_context.runtime.exit.rip
+    };
+    if cached_exit_tag(record_ptr).is_some() {
+        thread.ret_cache.note_miss(target_rip);
+        guest_context.runtime.ret_cache_ptr = thread.ret_cache.as_ptr() as u64;
+        guest_context.runtime.ret_cache_mask = thread.ret_cache.scaled_mask();
+    }
+    let target_guest_mode = thread.guest_mode_for_context(guest_context);
+    if target_guest_mode == GuestMode::X86_64 && !is_canonical_x86_64(target_rip) {
+        let source_rip = guest_context.runtime.exit.rip;
+        guest_context.rip = source_rip;
+        guest_context.runtime.exit = ExitRecord {
+            tag: ExitTag::Trap as u8,
+            flags: EXIT_RECORD_VALID,
+            reserved: 0,
+            rip: source_rip,
+            arg0: 0,
+            arg1: target_rip,
+        };
+        guest_context.runtime.fault = SynchronousFault::exception(TrapVector::Gp);
+        return 0;
+    }
+    guest_context.rip = target_rip;
+    thread.callret_stack_ptr = guest_context.runtime.callret_stack_ptr;
+    let target_budget = thread.engine.config.block_budget;
+    let target_context = thread.refresh_translation_context(guest_context);
+    let target_domain = thread
+        .engine
+        .domain_for_context(target_guest_mode, target_context);
+    if !thread.can_link_transfer(guest_context, target_guest_mode) {
+        return 0;
+    }
+    if thread
+        .resolve_direct_link_target_in(target_rip, target_guest_mode, target_context, target_budget)
+        .is_none()
+    {
+        return 0;
+    };
+    let snapshot = thread.engine.cache.link_snapshot();
+    let key = CacheKey {
+        guest_rip: target_rip,
+        domain: target_domain,
+    };
+    let Some(link_entry) = snapshot.lookup_direct_link_target(key) else {
+        return 0;
+    };
+    let Some(link) = LinkTarget::from_block(link_entry.block, exit_tag == ExitTag::Call) else {
+        return 0;
+    };
+    let link_site = guest_context.runtime.jit_miss_link_site;
+    if link_site != 0 {
+        thread
+            .engine
+            .backend
+            .patch_direct_call_site(link_site, link.link_entry, link.cache_entry);
+        guest_context.runtime.jit_miss_link_site = 0;
+    }
+    let _ = thread.update_fast_cache_entry(link.block);
+    thread.prepare_guest_context(guest_context);
+    guest_context.runtime.exit.arg1 = 0;
+    link.entry
+}
+
+#[inline]
+const fn is_canonical_x86_64(address: u64) -> bool {
+    let upper = address >> 48;
+    upper == ((address >> 47) & 1) * 0xffff
+}
+
+pub(super) extern "C" fn jit_miss_restore<B, F, T>(
+    thread_ptr: *mut (),
+    guest_context: *mut GuestContext,
+    record_ptr: *mut (),
+) -> u64
+where
+    B: Backend,
+    F: Frontend,
+    T: FrontendThread,
+{
+    if thread_ptr.is_null() || guest_context.is_null() {
+        return 0;
+    }
+
+    let guest_context = unsafe { &mut *guest_context };
+    if guest_context.runtime.jit_runtime_context != thread_ptr as u64 {
+        return 0;
+    }
+    let thread = unsafe { &mut *thread_ptr.cast::<EngineThread<'_, B, F, T>>() };
+    if let Some(site_addr) = link_site_addr(record_ptr) {
+        if let Some(exit) = thread.engine.backend.link_exit(site_addr) {
+            set_link_exit_record(guest_context, exit.target_rip, exit.exit_rip, exit.exit_tag);
+            guest_context.runtime.jit_miss_link_site = site_addr;
+        }
+    }
+    0
+}
+
+#[inline]
+fn set_link_exit_record(
+    guest_context: &mut GuestContext,
+    target_rip: u64,
+    exit_rip: u64,
+    exit_tag: ExitTag,
+) {
+    guest_context.runtime.exit = ExitRecord {
+        tag: exit_tag as u8,
+        flags: EXIT_RECORD_VALID | EXIT_NEXT_RIP_IN_ARG0,
+        reserved: 0,
+        rip: exit_rip,
+        arg0: target_rip,
+        arg1: 0,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_canonical_x86_64;
+
+    #[test]
+    fn x86_64_targets_require_canonical_sign_extension() {
+        assert!(is_canonical_x86_64(0x0000_7fff_ffff_ffff));
+        assert!(is_canonical_x86_64(0xffff_8000_0000_0000));
+        assert!(!is_canonical_x86_64(0x0000_8000_0000_0000));
+        assert!(!is_canonical_x86_64(0xffff_7fff_ffff_ffff));
+    }
+}

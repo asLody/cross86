@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/aarch64-asm",
+  "crates/aarch64-asm-macro",
+  "crates/aarch64-codegen",
+  "crates/aarch64-ir",
+  "crates/aarch64-ir-macros",
+  "crates/x86-lifter",
+  "crates/backend-aarch64",
+  "crates/diffuzz",
+  "crates/gvisor-runner",
+  "crates/inspect",
+  "crates/isa-tests",
+  "crates/runtime",
+  "crates/opscan",
+  "crates/translation-replay",
+  "crates/translation-trace",
+  "frontends/frontend-arm64ec",
+  "frontends/frontend-linux",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+
+[workspace.dependencies]
+aarch64-asm = { path = "crates/aarch64-asm" }
+bitflags = "2.6"
+iced-x86 = { version = "1.21.0", default-features = false }
+aarch64-ir = { path = "crates/aarch64-ir" }
+aarch64-ir-macros = { path = "crates/aarch64-ir-macros" }
+x86-lifter = { path = "crates/x86-lifter" }
+
+[profile.dev]
+panic = "abort"
+debug = 1
+
+# Talc performs a full free-list integrity scan around every allocation when
+# dependency debug assertions are enabled. Keep project assertions on while
+# avoiding quadratic host allocation cost in debug loader runs.
+[profile.dev.package.talc]
+debug-assertions = false
+
+# Decoder/encoder table dispatch is prohibitively slow at opt-level 0 and
+# dominates every debug fuzz or inspect iteration. Keep project crates fully
+# debuggable while compiling this pure dependency at a usable speed.
+[profile.dev.package.iced-x86]
+opt-level = 2
+
+[profile.test]
+panic = "unwind"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+
+[profile.release-dev]
+inherits = "release"
+codegen-units = 8
+incremental = true
+lto = "fat"

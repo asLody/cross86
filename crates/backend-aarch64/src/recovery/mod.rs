@@ -1,0 +1,383 @@
+//! Signal-safe recovery of guest state at precise JIT fault boundaries.
+
+mod flags;
+mod state;
+
+use alloc::boxed::Box;
+
+use aarch64_codegen::{
+    CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlagSnapshot, CompiledFlags,
+    CompiledRecoveryValue, CompiledSourceMap, CompiledStatepoint, MemoryAccessKind,
+    RecoveryImmediate, RecoveryScalar,
+};
+use runtime::context::GuestContext;
+
+pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError};
+
+pub(crate) struct RecoveryMetadata {
+    pub code_len_bytes: u32,
+    pub body_word_offset: u32,
+    pub frame_bytes: u32,
+    pub return_byte_offset: u32,
+    pub guest_start: u64,
+    pub guest_end: u64,
+    pub instruction_count: u16,
+    pub faults: alloc::vec::Vec<CompiledFault>,
+    pub statepoints: alloc::vec::Vec<CompiledStatepoint>,
+    pub recovery_values: alloc::vec::Vec<CompiledRecoveryValue>,
+    pub flag_recipes: alloc::vec::Vec<CompiledFlags>,
+    pub recovery_immediates: alloc::vec::Vec<RecoveryImmediate>,
+    pub source_map: CompiledSourceMap,
+}
+
+#[derive(Debug)]
+pub(crate) struct RecoveryBlock {
+    host_start: u64,
+    host_end: u64,
+    body_start: u64,
+    frame_bytes: u32,
+    host_return: u64,
+    guest_start: u64,
+    guest_end: u64,
+    instruction_count: u16,
+    faults: Box<[RecoveryFault]>,
+    statepoints: Box<[RecoveryStatepoint]>,
+    recovery_values: Box<[CompiledRecoveryValue]>,
+    flag_recipes: Box<[CompiledFlags]>,
+    recovery_immediates: Box<[RecoveryImmediate]>,
+    source_map: CompiledSourceMap,
+}
+
+impl RecoveryBlock {
+    pub(crate) fn new(entry: u64, metadata: RecoveryMetadata) -> Option<Self> {
+        if metadata.source_map.is_empty() || metadata.code_len_bytes == 0 {
+            return None;
+        }
+        let host_end = entry.checked_add(u64::from(metadata.code_len_bytes))?;
+        let body_start = entry.checked_add(u64::from(metadata.body_word_offset) * 4)?;
+        let host_return = entry.checked_add(u64::from(metadata.return_byte_offset))?;
+        if body_start >= host_end || host_return < body_start || host_return >= host_end {
+            return None;
+        }
+        let guest_start = metadata.guest_start;
+        let faults = metadata
+            .faults
+            .into_iter()
+            .map(|fault| RecoveryFault::new(guest_start, fault))
+            .collect::<Option<alloc::vec::Vec<_>>>()?;
+        let statepoints = metadata
+            .statepoints
+            .into_iter()
+            .map(|point| RecoveryStatepoint::new(guest_start, point))
+            .collect::<Option<alloc::vec::Vec<_>>>()?;
+        Some(Self {
+            host_start: entry,
+            host_end,
+            body_start,
+            frame_bytes: metadata.frame_bytes,
+            host_return,
+            guest_start,
+            guest_end: metadata.guest_end,
+            instruction_count: metadata.instruction_count,
+            faults: faults.into_boxed_slice(),
+            statepoints: statepoints.into_boxed_slice(),
+            recovery_values: metadata.recovery_values.into_boxed_slice(),
+            flag_recipes: metadata.flag_recipes.into_boxed_slice(),
+            recovery_immediates: metadata.recovery_immediates.into_boxed_slice(),
+            source_map: metadata.source_map,
+        })
+    }
+
+    pub(crate) const fn host_start(&self) -> u64 {
+        self.host_start
+    }
+
+    pub(crate) const fn host_end(&self) -> u64 {
+        self.host_end
+    }
+
+    pub(crate) const fn contains(&self, host_pc: u64) -> bool {
+        host_pc >= self.host_start && host_pc < self.host_end
+    }
+
+    pub(crate) fn lookup(&self, host_pc: u64) -> Option<(RecoveryFault, RecoveryStatepoint)> {
+        let byte_offset = host_pc.checked_sub(self.body_start)?;
+        if byte_offset & 3 != 0 {
+            return None;
+        }
+        let word_offset = u32::try_from(byte_offset / 4).ok()?;
+        let index = self
+            .faults
+            .partition_point(|fault| fault.word_offset() < word_offset);
+        let fault = *self.faults.get(index)?;
+        (fault.word_offset() == word_offset)
+            .then(|| self.statepoint(fault).map(|point| (fault, point)))?
+    }
+
+    pub(crate) fn statepoint(&self, fault: RecoveryFault) -> Option<RecoveryStatepoint> {
+        let index = self
+            .statepoints
+            .partition_point(|point| point.word_offset() <= fault.word_offset())
+            .checked_sub(1)?;
+        let point = self.statepoints[index];
+        (point.guest_ip(self.guest_start) == fault.guest_ip(self.guest_start)).then_some(point)
+    }
+
+    fn recovery_values(&self, point: RecoveryStatepoint) -> &[CompiledRecoveryValue] {
+        let start = self
+            .recovery_values
+            .partition_point(|value| value.word_offset() < point.word_offset());
+        let end = self
+            .recovery_values
+            .partition_point(|value| value.word_offset() <= point.word_offset());
+        &self.recovery_values[start..end]
+    }
+
+    pub(crate) fn recover<S: MachineState>(
+        &self,
+        fault: RecoveryFault,
+        point: RecoveryStatepoint,
+        machine: &S,
+        context: &mut GuestContext,
+    ) -> Result<FaultSite, RecoveryError> {
+        let flags = point
+            .flags(&self.flag_recipes)
+            .ok_or(RecoveryError::InvalidMetadata)?;
+        RecoveryReader {
+            machine,
+            immediates: &self.recovery_immediates,
+        }
+        .apply(
+            flags,
+            fault.flag_snapshot(),
+            self.recovery_values(point),
+            context,
+        )?;
+        context.rip = point.guest_ip(self.guest_start);
+        if fault.kind() == CompiledFaultKind::FloatingPoint {
+            let fpsr = machine.fpsr().ok_or(RecoveryError::MissingFpsr)?;
+            context.mxcsr |= runtime::context::mxcsr_status_from_fpsr(fpsr);
+        }
+        Ok(self.site(fault))
+    }
+
+    pub(crate) fn recover_signal<S: MachineState>(
+        &self,
+        host_pc: u64,
+        machine: &S,
+        context: &mut GuestContext,
+    ) -> Result<Option<u32>, RecoveryError> {
+        if host_pc < self.body_start || host_pc >= self.host_return {
+            return Ok(None);
+        }
+        let byte_offset = host_pc
+            .checked_sub(self.host_start)
+            .ok_or(RecoveryError::InvalidMetadata)?;
+        if byte_offset & 3 != 0 {
+            return Ok(None);
+        }
+        let word_offset =
+            u32::try_from(byte_offset / 4).map_err(|_| RecoveryError::InvalidMetadata)?;
+        let Some(source) = self.source_map.lookup(word_offset) else {
+            return Ok(None);
+        };
+        let body_word_offset = u32::try_from(
+            self.body_start
+                .checked_sub(self.host_start)
+                .ok_or(RecoveryError::InvalidMetadata)?
+                / 4,
+        )
+        .map_err(|_| RecoveryError::InvalidMetadata)?;
+        let body_offset = word_offset.saturating_sub(body_word_offset);
+        let point = self
+            .statepoints
+            .partition_point(|point| point.word_offset() <= body_offset)
+            .checked_sub(1)
+            .and_then(|index| self.statepoints.get(index).copied());
+        let flags = point
+            .and_then(|point| point.flags(&self.flag_recipes))
+            .unwrap_or(CompiledFlags::Native {
+                carry_inverted: false,
+            });
+        let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
+        RecoveryReader {
+            machine,
+            immediates: &self.recovery_immediates,
+        }
+        .apply(flags, None, recovery_values, context)?;
+        context.rip = source.guest_ip();
+        Ok(Some(self.frame_bytes))
+    }
+
+    pub(crate) fn site(&self, fault: RecoveryFault) -> FaultSite {
+        let kind = match fault.kind() {
+            CompiledFaultKind::Memory(memory) => FaultKind::Memory {
+                bytes: memory.access().size().bytes(),
+                write: memory.operation() == MemoryAccessKind::Store,
+            },
+            CompiledFaultKind::FloatingPoint => FaultKind::FloatingPoint,
+            CompiledFaultKind::Trap(kind) => FaultKind::Trap(trap_fault(kind)),
+        };
+        FaultSite {
+            guest_ip: fault.guest_ip(self.guest_start),
+            host_return: self.host_return,
+            kind,
+            block_start: self.guest_start,
+            block_end: self.guest_end,
+            instruction_count: self.instruction_count,
+        }
+    }
+}
+
+fn trap_fault(kind: aarch64_ir::TrapKind) -> runtime::fault::SynchronousFault {
+    use aarch64_ir::TrapKind;
+    use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
+
+    match kind {
+        TrapKind::DivideError => SynchronousFault::exception(TrapVector::De),
+        TrapKind::Breakpoint => SynchronousFault::exception(TrapVector::Bp),
+        TrapKind::Debug => {
+            SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugBreakpoint, 0)
+        }
+        TrapKind::BoundRange => SynchronousFault::exception(TrapVector::Br),
+        TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
+        TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
+        TrapKind::GeneralProtection { error_code } => {
+            SynchronousFault::exception_with_code(TrapVector::Gp, error_code)
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecoveryFault {
+    word_offset: u32,
+    guest: GuestOffset,
+    kind: CompiledFaultKind,
+}
+
+impl RecoveryFault {
+    fn new(guest_start: u64, fault: CompiledFault) -> Option<Self> {
+        Some(Self {
+            word_offset: fault.word_offset(),
+            guest: GuestOffset::new(guest_start, fault.guest_ip())?,
+            kind: fault.kind(),
+        })
+    }
+
+    const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+
+    fn guest_ip(self, guest_start: u64) -> u64 {
+        self.guest.resolve(guest_start)
+    }
+
+    const fn kind(self) -> CompiledFaultKind {
+        self.kind
+    }
+
+    const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
+        match self.kind {
+            CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
+            CompiledFaultKind::FloatingPoint | CompiledFaultKind::Trap(_) => None,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<RecoveryFault>() <= 16);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecoveryStatepoint {
+    word_offset: u32,
+    guest: GuestOffset,
+    flags: CompiledFlagRef,
+}
+
+impl RecoveryStatepoint {
+    fn new(guest_start: u64, point: CompiledStatepoint) -> Option<Self> {
+        Some(Self {
+            word_offset: point.word_offset(),
+            guest: GuestOffset::new(guest_start, point.guest_ip())?,
+            flags: point.flag_ref(),
+        })
+    }
+
+    const fn word_offset(self) -> u32 {
+        self.word_offset
+    }
+
+    fn guest_ip(self, guest_start: u64) -> u64 {
+        self.guest.resolve(guest_start)
+    }
+
+    fn flags(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
+        self.flags.resolve(recipes)
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<RecoveryStatepoint>() == 12);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+struct GuestOffset(u32);
+
+impl GuestOffset {
+    fn new(base: u64, guest_ip: u64) -> Option<Self> {
+        Some(Self(u32::try_from(guest_ip.checked_sub(base)?).ok()?))
+    }
+
+    fn resolve(self, base: u64) -> u64 {
+        base.checked_add(u64::from(self.0))
+            .unwrap_or_else(|| unreachable!("validated guest offset must reconstruct"))
+    }
+}
+
+struct RecoveryReader<'a, S> {
+    machine: &'a S,
+    immediates: &'a [RecoveryImmediate],
+}
+
+impl<S: MachineState> RecoveryReader<'_, S> {
+    fn scalar(&self, value: RecoveryScalar) -> Result<u64, RecoveryError> {
+        if let Some((value, _)) = value.as_immediate(self.immediates) {
+            return Ok(value);
+        }
+        let (value, lsb, bits) = if let Some((register, lsb, bits)) = value.as_register() {
+            (
+                self.machine
+                    .gpr(register.index())
+                    .ok_or(RecoveryError::MissingGpr(register.index()))?,
+                lsb,
+                bits,
+            )
+        } else if let Some((offset, lsb, bits)) = value.as_spill() {
+            let address = self
+                .machine
+                .stack_pointer()
+                .and_then(|base| base.checked_add(u64::from(offset)))
+                .ok_or(RecoveryError::MissingSpill(offset))?;
+            (
+                self.machine
+                    .memory_u64(address)
+                    .ok_or(RecoveryError::MissingSpill(offset))?,
+                lsb,
+                bits,
+            )
+        } else {
+            return Err(RecoveryError::InvalidMetadata);
+        };
+        extract(value, lsb, bits).ok_or(RecoveryError::InvalidMetadata)
+    }
+}
+
+fn extract(value: u64, lsb: u8, bits: u8) -> Option<u64> {
+    if bits == 0 || bits > 64 || lsb >= 64 || u16::from(lsb) + u16::from(bits) > 64 {
+        return None;
+    }
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    };
+    Some((value >> lsb) & mask)
+}

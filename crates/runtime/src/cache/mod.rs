@@ -1,0 +1,720 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+use core::cmp::Ordering;
+
+use hashbrown::HashMap;
+use spin::RwLock;
+
+use crate::backend::CacheDomain;
+use crate::block::{CompiledBlock, CompiledUnit, GuestRange};
+use crate::sync::SpinMutex;
+
+mod gate;
+
+use gate::{CacheInvalidationLock, CacheReadGuard};
+
+const DEFAULT_SHARD_COUNT: usize = 64;
+const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
+const COVER_PAGE_SHIFT: u32 = 12;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
+pub struct CacheKey {
+    pub guest_rip: u64,
+    pub domain: CacheDomain,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CacheConfig {
+    pub shard_count: usize,
+}
+
+impl Default for CacheConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            shard_count: DEFAULT_SHARD_COUNT,
+        }
+    }
+}
+
+impl CacheConfig {
+    #[must_use]
+    #[inline]
+    pub(crate) const fn effective_shard_count(self) -> usize {
+        effective_shard_count(self.shard_count)
+    }
+}
+
+impl CacheKey {
+    #[must_use]
+    #[inline]
+    pub(crate) const fn shard_hash(self) -> usize {
+        key_hash(self)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CachedEntrypoint {
+    pub block: CompiledBlock,
+    pub unit_guest_start: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedUnit {
+    pub domain: CacheDomain,
+    pub unit: CompiledUnit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UnitRecord {
+    unit: CompiledUnit,
+    domain: CacheDomain,
+    entry_keys: Box<[CacheKey]>,
+}
+
+impl UnitRecord {
+    #[must_use]
+    #[inline]
+    fn cached(&self) -> CachedUnit {
+        CachedUnit {
+            domain: self.domain,
+            unit: self.unit.clone(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct CoverRecord {
+    start: u64,
+    end: u64,
+    domain: CacheDomain,
+    unit_guest_start: u64,
+    primary: CompiledBlock,
+}
+
+#[derive(Debug, Default)]
+struct CacheShard {
+    entries: HashMap<CacheKey, Vec<CachedEntrypoint>>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PublishUnitResult {
+    pub primary: CachedEntrypoint,
+    pub inserted: bool,
+}
+
+#[derive(Debug)]
+pub struct BlockCache {
+    invalidation_lock: CacheInvalidationLock,
+    publish_lock: SpinMutex<()>,
+    shards: Vec<RwLock<CacheShard>>,
+    shard_mask: usize,
+    units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
+    cover_pages: SpinMutex<HashMap<u64, Vec<CoverRecord>>>,
+}
+
+pub(crate) struct LinkSnapshot<'a> {
+    cache: &'a BlockCache,
+    _guard: CacheReadGuard<'a>,
+}
+
+impl LinkSnapshot<'_> {
+    #[must_use]
+    #[inline]
+    pub(crate) fn lookup_direct_link_target(&self, key: CacheKey) -> Option<CachedEntrypoint> {
+        self.cache.lookup_direct_link_target(key)
+    }
+}
+
+impl BlockCache {
+    #[must_use]
+    #[inline]
+    pub fn new(config: CacheConfig) -> Self {
+        let shard_count = config.effective_shard_count();
+        let shards = (0..shard_count)
+            .map(|_| RwLock::new(CacheShard::default()))
+            .collect();
+        Self {
+            invalidation_lock: CacheInvalidationLock::default(),
+            publish_lock: SpinMutex::new(()),
+            shards,
+            shard_mask: shard_count - 1,
+            units: SpinMutex::new(HashMap::new()),
+            cover_pages: SpinMutex::new(HashMap::new()),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn read_guard(&self) -> CacheReadGuard<'_> {
+        self.invalidation_lock.read()
+    }
+
+    #[must_use]
+    pub(crate) fn link_snapshot(&self) -> LinkSnapshot<'_> {
+        LinkSnapshot {
+            cache: self,
+            _guard: self.invalidation_lock.read(),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn lookup(&self, key: CacheKey) -> Option<CachedEntrypoint> {
+        let shard = self.shards[self.shard_index(key)].read();
+        shard
+            .entries
+            .get(&key)
+            .and_then(|entries| preferred_lookup_entry(key, entries))
+    }
+
+    #[must_use]
+    pub fn lookup_direct_link_target(&self, key: CacheKey) -> Option<CachedEntrypoint> {
+        let shard = self.shards[self.shard_index(key)].read();
+        shard
+            .entries
+            .get(&key)
+            .and_then(|entries| preferred_direct_link_entry(key, entries))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn publish_unit(
+        &self,
+        domain: CacheDomain,
+        unit: CompiledUnit,
+    ) -> (PublishUnitResult, Vec<CachedUnit>) {
+        self.publish_unit_with(domain, unit, |_| {}, |_| {})
+    }
+
+    pub(crate) fn publish_unit_with(
+        &self,
+        domain: CacheDomain,
+        unit: CompiledUnit,
+        mut on_retire: impl FnMut(&CachedUnit),
+        mut before_visible: impl FnMut(&CompiledUnit),
+    ) -> (PublishUnitResult, Vec<CachedUnit>) {
+        let _publish = self.publish_lock.lock();
+        let primary_key = CacheKey {
+            guest_rip: unit.guest_start(),
+            domain,
+        };
+
+        let mut units = self.units.lock();
+        if let Some(existing_primary) = self.lookup_locked(primary_key)
+            && existing_primary.unit_guest_start == unit.guest_start()
+        {
+            let existing_unit_key = CacheKey {
+                guest_rip: existing_primary.unit_guest_start,
+                domain,
+            };
+            if let Some(existing_unit) = units.get(&existing_unit_key) {
+                if !unit.is_preferred_over(&existing_unit.unit) {
+                    return (
+                        PublishUnitResult {
+                            primary: existing_primary,
+                            inserted: false,
+                        },
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+
+        let new_unit_guest_start = unit.guest_start();
+        let new_unit_key = primary_key;
+        let unit_entries = unit.primary_entries();
+        let single_new_entry = (unit_entries.len() == 1).then_some(unit_entries[0]);
+        let new_entries = if single_new_entry.is_some() {
+            Vec::new()
+        } else {
+            unit_entries.to_vec()
+        };
+        let mut retired_starts = Vec::<CacheKey>::new();
+        if units.contains_key(&new_unit_key) {
+            retired_starts.push(new_unit_key);
+        }
+
+        let consider_new_entry = |new_entry: CompiledBlock, retired_keys: &mut Vec<CacheKey>| {
+            let key = CacheKey {
+                guest_rip: new_entry.guest_start,
+                domain,
+            };
+            let shard = self.shards[self.shard_index(key)].read();
+            let Some(entries) = shard.entries.get(&key) else {
+                return;
+            };
+            for existing in entries {
+                let existing_unit_key = CacheKey {
+                    guest_rip: existing.unit_guest_start,
+                    domain,
+                };
+                if existing_unit_key == new_unit_key || retired_keys.contains(&existing_unit_key) {
+                    continue;
+                }
+                let existing_is_standalone = units
+                    .get(&existing_unit_key)
+                    .is_some_and(|record| record.unit.primary_entries().len() == 1);
+                if existing_is_standalone
+                    && new_unit_guest_start <= existing.unit_guest_start
+                    && new_entry.is_preferred_entry_over(existing.block)
+                {
+                    retired_keys.push(existing_unit_key);
+                }
+            }
+        };
+        if let Some(entry) = single_new_entry {
+            consider_new_entry(entry, &mut retired_starts);
+        } else {
+            for &entry in &new_entries {
+                consider_new_entry(entry, &mut retired_starts);
+            }
+        }
+
+        let mut retired_units = Vec::new();
+        for unit_key in retired_starts {
+            if let Some(retired) = self.remove_unit_locked(&mut units, unit_key) {
+                retired_units.push(retired);
+            }
+        }
+        let entry_keys: Box<[CacheKey]> = if let Some(entry) = single_new_entry {
+            Box::new([CacheKey {
+                guest_rip: entry.guest_start,
+                domain,
+            }])
+        } else {
+            new_entries
+                .iter()
+                .map(|entry| CacheKey {
+                    guest_rip: entry.guest_start,
+                    domain,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        };
+
+        let primary = CachedEntrypoint {
+            block: unit.primary_block(),
+            unit_guest_start: unit.guest_start(),
+        };
+        let unit_guest_start = unit.guest_start();
+        let unit_key = primary_key;
+        let entries = new_entries;
+        drop(units);
+
+        before_visible(&unit);
+
+        for retired in &retired_units {
+            on_retire(retired);
+        }
+
+        let mut units = self.units.lock();
+        units.insert(
+            unit_key,
+            UnitRecord {
+                unit,
+                domain,
+                entry_keys,
+            },
+        );
+        let Some(record) = units.get(&unit_key) else {
+            unreachable!("published unit record must exist");
+        };
+        self.insert_cover_records_for_unit(domain, &record.unit);
+        drop(units);
+
+        let publish_entry = |entry: CompiledBlock| {
+            let key = CacheKey {
+                guest_rip: entry.guest_start,
+                domain,
+            };
+            let mut shard = self.shards[self.shard_index(key)].write();
+            shard
+                .entries
+                .entry(key)
+                .or_default()
+                .push(CachedEntrypoint {
+                    block: entry,
+                    unit_guest_start,
+                });
+        };
+        if let Some(entry) = single_new_entry {
+            publish_entry(entry);
+        } else {
+            for entry in entries {
+                publish_entry(entry);
+            }
+        }
+
+        (
+            PublishUnitResult {
+                primary,
+                inserted: true,
+            },
+            retired_units,
+        )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn remove_unit_for_entry(&self, key: CacheKey) -> Option<CachedUnit> {
+        let _publish = self.publish_lock.lock();
+        let entry = self.lookup_locked(key)?;
+        let mut units = self.units.lock();
+        self.remove_unit_locked(
+            &mut units,
+            CacheKey {
+                guest_rip: entry.unit_guest_start,
+                domain: key.domain,
+            },
+        )
+    }
+
+    pub fn invalidate_all_with(&self, mut on_removed: impl FnMut(CachedUnit)) -> usize {
+        let _invalidation = self.invalidation_lock.invalidation();
+        let _publish = self.publish_lock.lock();
+
+        let retired_units = {
+            let mut units = self.units.lock();
+            let retired = units.values().map(UnitRecord::cached).collect::<Vec<_>>();
+            units.clear();
+            retired
+        };
+
+        for shard in &self.shards {
+            shard.write().entries.clear();
+        }
+        self.cover_pages.lock().clear();
+        for unit in &retired_units {
+            on_removed(unit.clone());
+        }
+        retired_units.len()
+    }
+
+    pub fn invalidate_guest_range_with(
+        &self,
+        start: u64,
+        end: u64,
+        on_removed: impl FnMut(CachedUnit),
+    ) -> usize {
+        self.invalidate_guest_range_and_then(start, end, on_removed, || {})
+    }
+
+    pub fn invalidate_guest_range_and_then(
+        &self,
+        start: u64,
+        end: u64,
+        on_removed: impl FnMut(CachedUnit),
+        after_removed: impl FnOnce(),
+    ) -> usize {
+        if start >= end {
+            after_removed();
+            return 0;
+        }
+        self.invalidate_selected_guest_ranges_and_then(
+            || alloc::vec![GuestRange { start, end }],
+            on_removed,
+            after_removed,
+        )
+    }
+
+    pub fn invalidate_selected_guest_ranges_and_then(
+        &self,
+        select_ranges: impl FnOnce() -> Vec<GuestRange>,
+        mut on_removed: impl FnMut(CachedUnit),
+        after_removed: impl FnOnce(),
+    ) -> usize {
+        let (retired, ()) =
+            self.detach_selected_guest_ranges(select_ranges, |_| {}, |_, _| after_removed());
+        let removed = retired.len();
+        for unit in retired {
+            on_removed(unit);
+        }
+        removed
+    }
+
+    pub(crate) fn detach_selected_guest_ranges<R>(
+        &self,
+        select_ranges: impl FnOnce() -> Vec<GuestRange>,
+        mut on_detached: impl FnMut(&CompiledUnit),
+        after_detached: impl FnOnce(&[GuestRange], &[CachedUnit]) -> R,
+    ) -> (Vec<CachedUnit>, R) {
+        let _invalidation = self.invalidation_lock.invalidation();
+        let _publish = self.publish_lock.lock();
+        let ranges = select_ranges();
+        if ranges.is_empty() {
+            let retired = Vec::new();
+            let result = after_detached(&ranges, &retired);
+            return (retired, result);
+        }
+
+        let retired_keys = self.unit_keys_intersecting_ranges(&ranges);
+        let mut units = self.units.lock();
+
+        let mut retired_units = Vec::new();
+        for unit_key in retired_keys {
+            if let Some(unit) = self.remove_unit_locked(&mut units, unit_key) {
+                retired_units.push(unit);
+            }
+        }
+        drop(units);
+
+        // Cache entries are no longer visible after `remove_unit_locked`.
+        // Let callers disconnect non-cache fast paths before running side
+        // effects such as making a self-modifying-code page writable again.
+        for unit in &retired_units {
+            on_detached(&unit.unit);
+        }
+        let result = after_detached(&ranges, &retired_units);
+        (retired_units, result)
+    }
+
+    #[must_use]
+    #[inline]
+    fn shard_index(&self, key: CacheKey) -> usize {
+        key.shard_hash() & self.shard_mask
+    }
+
+    #[must_use]
+    #[inline]
+    fn lookup_locked(&self, key: CacheKey) -> Option<CachedEntrypoint> {
+        let shard = self.shards[self.shard_index(key)].read();
+        shard
+            .entries
+            .get(&key)
+            .and_then(|entries| preferred_lookup_entry(key, entries))
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub fn find_covering_unit_start(&self, domain: CacheDomain, guest_rip: u64) -> Option<u64> {
+        self.find_covering_record(domain, guest_rip)
+            .map(|record| record.unit_guest_start)
+    }
+
+    #[cfg(test)]
+    fn covering_primary_for_rip(
+        &self,
+        domain: CacheDomain,
+        guest_rip: u64,
+    ) -> Option<CompiledBlock> {
+        self.find_covering_record(domain, guest_rip)
+            .map(|record| record.primary)
+    }
+
+    fn remove_unit_locked(
+        &self,
+        units: &mut HashMap<CacheKey, UnitRecord>,
+        unit_key: CacheKey,
+    ) -> Option<CachedUnit> {
+        let record = units.remove(&unit_key)?;
+        self.remove_cover_records_for_unit(record.domain, &record.unit);
+        for key in &*record.entry_keys {
+            let mut shard = self.shards[self.shard_index(*key)].write();
+            let mut remove_key = false;
+            if let Some(entries) = shard.entries.get_mut(key) {
+                entries.retain(|entry| entry.unit_guest_start != unit_key.guest_rip);
+                remove_key = entries.is_empty();
+            }
+            if remove_key {
+                shard.entries.remove(key);
+            }
+        }
+        Some(record.cached())
+    }
+
+    fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {
+        let cover_pages = self.cover_pages.lock();
+        let mut keys = Vec::new();
+        for range in ranges {
+            if range.end <= range.start {
+                continue;
+            }
+            let first_page = cover_page(range.start);
+            let last_page = cover_page(range.end.saturating_sub(1));
+            for page in first_page..=last_page {
+                let Some(records) = cover_pages.get(&page) else {
+                    continue;
+                };
+                for record in records {
+                    if record.end <= range.start || record.start >= range.end {
+                        continue;
+                    }
+                    keys.push(CacheKey {
+                        guest_rip: record.unit_guest_start,
+                        domain: record.domain,
+                    });
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    #[cfg(test)]
+    fn find_covering_record(&self, domain: CacheDomain, guest_rip: u64) -> Option<CoverRecord> {
+        let cover_pages = self.cover_pages.lock();
+        let records = cover_pages.get(&cover_page(guest_rip))?;
+        records
+            .iter()
+            .copied()
+            .filter(|record| {
+                record.domain == domain && guest_rip >= record.start && guest_rip < record.end
+            })
+            .max_by(compare_cover_records)
+    }
+
+    fn insert_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
+        let unit_guest_start = unit.guest_start();
+        let primary = unit.primary_block();
+        let mut cover_pages = self.cover_pages.lock();
+        for range in unit.covered_ranges() {
+            if range.end <= range.start {
+                continue;
+            }
+            let first_page = cover_page(range.start);
+            let last_page = cover_page(range.end.saturating_sub(1));
+            let record = CoverRecord {
+                start: range.start,
+                end: range.end,
+                domain,
+                unit_guest_start,
+                primary,
+            };
+            for page in first_page..=last_page {
+                cover_pages.entry(page).or_default().push(record);
+            }
+        }
+    }
+
+    fn remove_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
+        let unit_guest_start = unit.guest_start();
+        let mut cover_pages = self.cover_pages.lock();
+        let mut empty_pages = Vec::new();
+        for range in unit.covered_ranges() {
+            if range.end <= range.start {
+                continue;
+            }
+            let first_page = cover_page(range.start);
+            let last_page = cover_page(range.end.saturating_sub(1));
+            for page in first_page..=last_page {
+                let Some(records) = cover_pages.get_mut(&page) else {
+                    continue;
+                };
+                records.retain(|record| {
+                    record.domain != domain || record.unit_guest_start != unit_guest_start
+                });
+                if records.is_empty() {
+                    empty_pages.push(page);
+                }
+            }
+        }
+        empty_pages.sort_unstable();
+        empty_pages.dedup();
+        for page in empty_pages {
+            cover_pages.remove(&page);
+        }
+    }
+}
+
+#[must_use]
+#[inline]
+const fn cover_page(guest_rip: u64) -> u64 {
+    guest_rip / COVER_PAGE_SIZE
+}
+
+#[must_use]
+#[cfg(test)]
+fn compare_cover_records(a: &CoverRecord, b: &CoverRecord) -> Ordering {
+    if a.primary.is_preferred_entry_over(b.primary) {
+        Ordering::Greater
+    } else if b.primary.is_preferred_entry_over(a.primary) {
+        Ordering::Less
+    } else {
+        a.unit_guest_start.cmp(&b.unit_guest_start)
+    }
+}
+
+#[must_use]
+#[inline]
+fn preferred_lookup_entry(key: CacheKey, entries: &[CachedEntrypoint]) -> Option<CachedEntrypoint> {
+    let mut best = None;
+    for &candidate in entries {
+        if candidate.block.guest_start != key.guest_rip {
+            continue;
+        }
+        if best
+            .map(|current: CachedEntrypoint| candidate.block.is_preferred_entry_over(current.block))
+            .unwrap_or(true)
+        {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+#[must_use]
+#[inline]
+fn preferred_direct_link_entry(
+    key: CacheKey,
+    entries: &[CachedEntrypoint],
+) -> Option<CachedEntrypoint> {
+    let mut best = None;
+    for &candidate in entries {
+        if candidate.block.guest_start != key.guest_rip || !candidate.block.is_direct_link_target()
+        {
+            continue;
+        }
+        if best
+            .map(|current: CachedEntrypoint| candidate.block.is_preferred_entry_over(current.block))
+            .unwrap_or(true)
+        {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+impl Default for BlockCache {
+    #[inline]
+    fn default() -> Self {
+        Self::new(CacheConfig::default())
+    }
+}
+
+#[must_use]
+#[inline]
+const fn effective_shard_count(requested: usize) -> usize {
+    if requested <= 1 {
+        return 1;
+    }
+
+    let mut value = requested.next_power_of_two();
+    if value > (1 << 16) {
+        value = 1 << 16;
+    }
+    value
+}
+
+#[must_use]
+#[inline]
+const fn key_hash(key: CacheKey) -> usize {
+    let mut hash = key.guest_rip
+        ^ key.domain.backend_profile.rotate_left(7)
+        ^ key.domain.guest_profile.rotate_left(31)
+        ^ ((key.domain.environment.value() as u64) << 3)
+        ^ ((key.domain.guest_mode as u64) << 11)
+        ^ ((key.domain.extent as u64) << 19);
+    hash ^= hash >> 17;
+    hash ^= hash >> 33;
+    hash as usize
+}
+
+#[cfg(test)]
+mod tests;

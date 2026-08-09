@@ -1,0 +1,20 @@
+[package]
+name = "opscan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "opscan"
+path = "src/main.rs"
+
+[dependencies]
+backend-aarch64 = { path = "../backend-aarch64" }
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "nasm", "no_std"] }
+object = { version = "0.38.1", default-features = false, features = ["read", "pe"] }
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true

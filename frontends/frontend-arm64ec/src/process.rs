@@ -1,0 +1,115 @@
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
+use backend_aarch64::{
+    Aarch64Backend, SoftwareInterruptAbi, TranslationOptions, TscClock, TsoMode,
+};
+use runtime::code::{CodeHeap, CodeHeapConfig};
+use runtime::{Engine, EngineConfig};
+use spin::{Mutex, Once};
+
+use crate::cpu::{ProcessorInfo, host_features};
+use crate::memory::Arm64EcFrontend;
+use crate::ntdll;
+
+pub type Backend = Arc<Aarch64Backend>;
+pub type ProcessEngine = Engine<Backend, Arm64EcFrontend>;
+
+pub struct Process {
+    pub backend: Backend,
+    pub engine: ProcessEngine,
+    pub cpuid: CpuidTable,
+    pub processor_info: ProcessorInfo,
+    pub exception_dispatcher: usize,
+    threads: Mutex<Vec<ThreadRecord>>,
+}
+
+#[derive(Copy, Clone)]
+struct ThreadRecord {
+    id: usize,
+    state: usize,
+}
+
+pub enum ThreadRemoval {
+    Missing,
+    Removed,
+    StateMismatch,
+}
+
+static PROCESS: Once<Process> = Once::new();
+
+pub fn initialize() -> &'static Process {
+    PROCESS.call_once(|| {
+        let features = host_features();
+        let platform = ntdll::code_heap_platform();
+        let backend = Arc::new(Aarch64Backend::new(
+            features,
+            translation_options(),
+            platform,
+        ));
+        let code_heap = CodeHeap::new(CodeHeapConfig::default(), platform);
+        let mut engine = Engine::new(
+            Arc::clone(&backend),
+            Arm64EcFrontend,
+            EngineConfig::default().with_smc_platform(ntdll::smc_platform()),
+            code_heap,
+        );
+        engine.set_cpuid_helper(cross86_cpuid_helper);
+        let cpuid = CpuidTable::new(features, 1, TscClock::raw());
+        let processor_info = ProcessorInfo::from_cpuid(&cpuid);
+        Process {
+            backend,
+            engine,
+            cpuid,
+            processor_info,
+            exception_dispatcher: crate::call_checker::native_ntdll_export(
+                b"KiUserExceptionDispatcher",
+            )
+            .unwrap_or(0),
+            threads: Mutex::new(Vec::new()),
+        }
+    })
+}
+
+pub fn get() -> Option<&'static Process> {
+    PROCESS.get()
+}
+
+impl Process {
+    pub fn register_thread(&self, id: usize, state: *mut core::ffi::c_void) -> bool {
+        let mut threads = self.threads.lock();
+        if threads.iter().any(|thread| thread.id == id) {
+            return false;
+        }
+        threads.push(ThreadRecord {
+            id,
+            state: state as usize,
+        });
+        true
+    }
+
+    pub fn remove_thread(&self, id: usize, state: *mut core::ffi::c_void) -> ThreadRemoval {
+        let mut threads = self.threads.lock();
+        let Some(index) = threads.iter().position(|thread| thread.id == id) else {
+            return ThreadRemoval::Missing;
+        };
+        if threads[index].state != state as usize {
+            return ThreadRemoval::StateMismatch;
+        }
+        threads.swap_remove(index);
+        ThreadRemoval::Removed
+    }
+}
+
+fn translation_options() -> TranslationOptions {
+    let mut options = TranslationOptions {
+        interrupt_polling: true,
+        software_interrupt_abi: SoftwareInterruptAbi::Windows,
+        ..TranslationOptions::default()
+    };
+    if ntdll::enable_hardware_tso() {
+        options.tso_mode = TsoMode::Relaxed;
+    }
+    options
+}

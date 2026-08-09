@@ -1,0 +1,98 @@
+use crate::config::{HostFeatures, RegisterConstraints, TranslationOptions};
+use crate::exception::ExceptionTable;
+use crate::link::LinkIndex;
+use aarch64_codegen::{BufferPool, CodeBufferState};
+use alloc::vec::Vec;
+use runtime::code::CodeHeapPlatform;
+use runtime::sync::{SpinMutex, SpinMutexGuard};
+
+const COMPILATION_BUFFER_COUNT: usize = 16;
+
+#[derive(Debug, Default)]
+pub(crate) struct CompilationBuffers {
+    pub(crate) codegen: BufferPool,
+    pub(crate) ir: aarch64_ir::BufferPool,
+    pub(crate) decode_window: Vec<u8>,
+    pub(crate) decoded_instructions: Vec<iced_x86::Instruction>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendContext {
+    host_features: HostFeatures,
+    translation_options: TranslationOptions,
+    register_constraints: RegisterConstraints,
+    links: LinkIndex,
+    exceptions: ExceptionTable,
+    /// A compilation owns one complete buffer set from decode through IR
+    /// recycling. Parallel compilations use separate sets instead of losing
+    /// reuse whenever one global pool is busy.
+    compilation_buffers: [SpinMutex<CompilationBuffers>; COMPILATION_BUFFER_COUNT],
+}
+
+impl BackendContext {
+    pub(crate) fn compilation_buffers(&self) -> Option<SpinMutexGuard<'_, CompilationBuffers>> {
+        self.compilation_buffers
+            .iter()
+            .find_map(SpinMutex::try_lock)
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn recycle_code(&self, mut code: Vec<u32>, storage: CodeBufferState) {
+        let reusable_len = storage.reusable_len(&code, code.capacity());
+        if reusable_len > code.len() {
+            // SAFETY: CodeBufferState only returns a larger length when it was
+            // captured from this allocation while that suffix held initialized
+            // u32 values. Truncation does not invalidate a Copy value.
+            unsafe { code.set_len(reusable_len) };
+        }
+        if let Some(buffers) = self.compilation_buffers() {
+            buffers.codegen.recycle_code(code);
+        }
+    }
+
+    pub(crate) fn new(
+        host_features: HostFeatures,
+        translation_options: TranslationOptions,
+        code_heap_platform: CodeHeapPlatform,
+    ) -> Self {
+        Self {
+            host_features,
+            translation_options,
+            register_constraints: RegisterConstraints::NONE,
+            links: LinkIndex::new(code_heap_platform),
+            compilation_buffers: core::array::from_fn(|_| {
+                SpinMutex::new(CompilationBuffers::default())
+            }),
+            exceptions: ExceptionTable::new(code_heap_platform),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn host_features(&self) -> HostFeatures {
+        self.host_features
+    }
+
+    #[inline]
+    pub(crate) const fn translation_options(&self) -> TranslationOptions {
+        self.translation_options
+    }
+
+    #[inline]
+    pub(crate) const fn register_constraints(&self) -> RegisterConstraints {
+        self.register_constraints
+    }
+
+    pub(crate) fn set_register_constraints(&mut self, constraints: RegisterConstraints) {
+        self.register_constraints = constraints;
+    }
+
+    #[inline]
+    pub(crate) const fn exceptions(&self) -> &ExceptionTable {
+        &self.exceptions
+    }
+
+    #[inline]
+    pub(crate) const fn links(&self) -> &LinkIndex {
+        &self.links
+    }
+}

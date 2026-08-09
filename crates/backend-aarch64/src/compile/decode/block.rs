@@ -1,0 +1,463 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use iced_x86::{
+    Code, Decoder, DecoderError, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
+    OpAccess,
+};
+use runtime::compile::CodeSource;
+use runtime::frontend::GuestMode;
+use runtime::memory::FrontendMemoryError;
+
+use crate::shared::error::BackendError;
+
+const MAX_INSTRUCTION_BYTES: usize = 15;
+const MAX_BLOCK_BYTES: usize = 4096;
+const INITIAL_DECODE_BYTES: usize = 64;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum DecodeStop {
+    Control,
+    Boundary,
+    ExternalFallthrough,
+    Budget,
+    EndOfRange,
+}
+
+pub(super) struct DecodedBlock {
+    instructions: Range<usize>,
+    start: u64,
+    end: u64,
+    stop: DecodeStop,
+    code: Option<Box<[u8]>>,
+}
+
+impl DecodedBlock {
+    pub(super) const fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub(super) const fn end(&self) -> u64 {
+        self.end
+    }
+
+    pub(super) fn stop(&self) -> DecodeStop {
+        self.stop
+    }
+
+    pub(super) fn code(&self) -> Option<&[u8]> {
+        self.code.as_deref()
+    }
+
+    pub(super) fn instructions<'a>(&self, arena: &'a [Instruction]) -> &'a [Instruction] {
+        &arena[self.instructions.clone()]
+    }
+
+    pub(super) fn contains(&self, guest_rip: u64) -> bool {
+        guest_rip > self.start && guest_rip < self.end
+    }
+
+    pub(super) fn instruction<'a>(
+        &self,
+        instructions: &'a [Instruction],
+        guest_rip: u64,
+    ) -> Option<&'a Instruction> {
+        self.instructions(instructions)
+            .binary_search_by_key(&guest_rip, Instruction::ip)
+            .ok()
+            .map(|index| &self.instructions(instructions)[index])
+    }
+
+    pub(super) fn is_supported(&self, instructions: &[Instruction]) -> bool {
+        self.instructions(instructions)
+            .iter()
+            .all(x86_lifter::supports_instruction)
+    }
+
+    pub(super) fn split(&mut self, instructions: &[Instruction], guest_rip: u64) -> Option<Self> {
+        let index = self
+            .instructions(instructions)
+            .iter()
+            .position(|instruction| instruction.ip() == guest_rip)?;
+        if index == 0 {
+            return None;
+        }
+        let instruction_start = self.instructions.start + index;
+        let instructions = instruction_start..self.instructions.end;
+        self.instructions.end = instruction_start;
+        let end = self.end;
+        self.end = guest_rip;
+        let stop = self.stop;
+        self.stop = DecodeStop::Boundary;
+        let code = self.code.as_mut().map(|code| {
+            let offset = usize::try_from(guest_rip - self.start)
+                .unwrap_or_else(|_| unreachable!("decoded block offsets fit usize"));
+            let tail = code[offset..].to_vec().into_boxed_slice();
+            *code = code[..offset].to_vec().into_boxed_slice();
+            tail
+        });
+        Some(Self {
+            instructions,
+            start: guest_rip,
+            end,
+            stop,
+            code,
+        })
+    }
+}
+
+pub(super) struct BlockDecoder<'source, 'buffer> {
+    source: &'source dyn CodeSource,
+    bitness: u32,
+    window_start: u64,
+    window: &'buffer mut Vec<u8>,
+}
+
+impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
+    pub(super) fn new(
+        source: &'source dyn CodeSource,
+        mode: GuestMode,
+        window: &'buffer mut Vec<u8>,
+    ) -> Self {
+        let bitness = match mode {
+            GuestMode::X86_64 => 64,
+            GuestMode::X86 => 32,
+        };
+        Self {
+            source,
+            bitness,
+            window_start: 0,
+            window,
+        }
+    }
+
+    pub(super) fn decode(
+        &mut self,
+        guest_rip: u64,
+        instruction_limit: usize,
+        next_boundary: u64,
+        validate_code: bool,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<DecodedBlock, BackendError> {
+        let range = self
+            .source
+            .query_executable_range(guest_rip)
+            .map_err(|error| BackendError::Frontend {
+                rip: guest_rip,
+                error,
+            })?;
+        if !range.contains(guest_rip) || range.end <= range.start {
+            return Err(BackendError::ExecutableRange {
+                rip: guest_rip,
+                start: range.start,
+                end: range.end,
+            });
+        }
+
+        let available = usize::try_from(range.end - guest_rip).unwrap_or(usize::MAX);
+        let requested = instruction_limit
+            .saturating_mul(MAX_INSTRUCTION_BYTES)
+            .min(MAX_BLOCK_BYTES);
+        let byte_budget = available.min(requested);
+        let instruction_start = instructions.len();
+        let mut stop = None;
+        let mut decode_rip = guest_rip;
+        let mut chunk_budget = INITIAL_DECODE_BYTES;
+        let mut decoder_has_more = false;
+        let mut code = validate_code.then(Vec::new);
+
+        while stop.is_none() && instructions.len() - instruction_start < instruction_limit {
+            let consumed =
+                usize::try_from(decode_rip - guest_rip).map_err(|_| BackendError::CodeTooLarge)?;
+            if consumed >= byte_budget {
+                stop = Some(if byte_budget < available {
+                    DecodeStop::Budget
+                } else {
+                    DecodeStop::EndOfRange
+                });
+                break;
+            }
+
+            let budget = (byte_budget - consumed).min(chunk_budget);
+            let remaining = available - consumed;
+            let byte_count =
+                remaining.min(budget.saturating_add(MAX_INSTRUCTION_BYTES.saturating_sub(1)));
+            self.fill_window(decode_rip, range.end, byte_count)?;
+            let offset = usize::try_from(decode_rip - self.window_start)
+                .map_err(|_| BackendError::CodeTooLarge)?;
+            let bytes = &self.window[offset..offset + byte_count];
+            let mut decoder =
+                Decoder::with_ip(self.bitness, bytes, decode_rip, DecoderOptions::AMD);
+
+            while decoder.can_decode()
+                && decoder.position() < budget
+                && instructions.len() - instruction_start < instruction_limit
+            {
+                if instructions.len() != instruction_start && decoder.ip() >= next_boundary {
+                    stop = Some(DecodeStop::Boundary);
+                    break;
+                }
+
+                let instruction_offset = decoder.position();
+                let candidate = decode_instruction(&mut decoder, bytes, self.bitness);
+                let supported = candidate
+                    .as_ref()
+                    .is_ok_and(|instruction| x86_lifter::supports_instruction(instruction));
+                if !supported && instructions.len() != instruction_start {
+                    // Commit the compilable prefix and leave its fallthrough external.
+                    // The following bytes may change before execution reaches them.
+                    stop = Some(DecodeStop::ExternalFallthrough);
+                    break;
+                }
+                let instruction = match candidate {
+                    Err(BackendError::Decode {
+                        rip,
+                        error: DecoderError::NoMoreBytes,
+                    }) => {
+                        let error = self
+                            .source
+                            .query_executable_range(range.end)
+                            .err()
+                            .unwrap_or(FrontendMemoryError::Fault);
+                        return Err(BackendError::InstructionFetch {
+                            rip,
+                            fault_address: range.end,
+                            error,
+                        });
+                    }
+                    candidate => candidate?,
+                };
+                if instruction.next_ip() > next_boundary {
+                    stop = Some(DecodeStop::Boundary);
+                    break;
+                }
+                if instructions.len() != instruction_start
+                    && x86_lifter::starts_block(instruction.code())
+                {
+                    stop = Some(DecodeStop::ExternalFallthrough);
+                    break;
+                }
+
+                let control = instruction.flow_control() != FlowControl::Next;
+                let semantic = x86_lifter::ends_block(&instruction);
+                if let Some(code) = &mut code {
+                    code.extend_from_slice(&bytes[instruction_offset..decoder.position()]);
+                }
+                let writes_memory = validate_code && writes_memory(&instruction);
+                instructions.push(instruction);
+                if control || semantic || writes_memory {
+                    stop = Some(if control {
+                        DecodeStop::Control
+                    } else {
+                        DecodeStop::ExternalFallthrough
+                    });
+                    break;
+                }
+            }
+
+            decode_rip = decoder.ip();
+            decoder_has_more = decoder.can_decode() || decode_rip < range.end;
+            chunk_budget = chunk_budget.saturating_mul(2);
+        }
+
+        if instructions.len() == instruction_start {
+            return Err(BackendError::EmptyBlock);
+        }
+        let stop = stop.unwrap_or_else(|| {
+            if instructions.len() - instruction_start == instruction_limit && decoder_has_more {
+                DecodeStop::Budget
+            } else {
+                DecodeStop::EndOfRange
+            }
+        });
+
+        Ok(DecodedBlock {
+            instructions: instruction_start..instructions.len(),
+            start: guest_rip,
+            end: instructions
+                .last()
+                .map(Instruction::next_ip)
+                .unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
+            stop,
+            code: code.map(Vec::into_boxed_slice),
+        })
+    }
+
+    fn fill_window(
+        &mut self,
+        guest_rip: u64,
+        range_end: u64,
+        required: usize,
+    ) -> Result<(), BackendError> {
+        let required_end = guest_rip
+            .checked_add(u64::try_from(required).map_err(|_| BackendError::CodeTooLarge)?)
+            .ok_or(BackendError::CodeTooLarge)?;
+        let window_end = self
+            .window_start
+            .saturating_add(u64::try_from(self.window.len()).unwrap_or(u64::MAX));
+        if guest_rip >= self.window_start && required_end <= window_end {
+            return Ok(());
+        }
+
+        let available = usize::try_from(range_end - guest_rip).unwrap_or(usize::MAX);
+        let len = available.min(required);
+        self.window.resize(len, 0);
+        self.source
+            .read_code(guest_rip, self.window)
+            .map_err(|error| BackendError::ReadCode {
+                rip: guest_rip,
+                bytes: len,
+                error,
+            })?;
+        self.window_start = guest_rip;
+        Ok(())
+    }
+}
+
+fn writes_memory(instruction: &Instruction) -> bool {
+    InstructionInfoFactory::new()
+        .info(instruction)
+        .used_memory()
+        .iter()
+        .any(|memory| {
+            matches!(
+                memory.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            )
+        })
+}
+
+fn decode_instruction(
+    decoder: &mut Decoder<'_>,
+    bytes: &[u8],
+    bitness: u32,
+) -> Result<Instruction, BackendError> {
+    let position = decoder.position();
+    let ip = decoder.ip();
+    let instruction = if let Some(&id) = bytes
+        .get(position..position.saturating_add(3))
+        .filter(|bytes| bytes.starts_with(&[0x0f, 0x3f]))
+        .and_then(|bytes| bytes.get(2))
+    {
+        let mut instruction = Instruction::default();
+        instruction.set_code(Code::Ud2);
+        instruction.set_len(3);
+        instruction.set_ip(decoder.ip());
+        instruction.set_immediate8(id);
+        decoder
+            .set_position(position + 3)
+            .unwrap_or_else(|_| unreachable!("vDSO marker was read from decoder input"));
+        decoder.set_ip(instruction.next_ip());
+        instruction
+    } else {
+        decoder.decode()
+    };
+    if instruction.is_invalid() {
+        if decoder.last_error() == iced_x86::DecoderError::InvalidInstruction
+            && has_lock_prefix(&bytes[position..], bitness)
+        {
+            let mut unchecked = Decoder::with_ip(
+                bitness,
+                &bytes[position..],
+                ip,
+                DecoderOptions::AMD | DecoderOptions::NO_INVALID_CHECK,
+            );
+            let underlying = unchecked.decode();
+            if !underlying.is_invalid() {
+                let len = underlying.len();
+                decoder
+                    .set_position(position + len)
+                    .unwrap_or_else(|_| unreachable!("unchecked decode used the same input"));
+                decoder.set_ip(ip + len as u64);
+
+                let mut trap = Instruction::default();
+                trap.set_code(Code::Ud0);
+                trap.set_len(len);
+                trap.set_ip(ip);
+                return Ok(trap);
+            }
+        }
+        match decoder.last_error() {
+            DecoderError::InvalidInstruction => {
+                let error = if has_maximum_prefixes(&bytes[position..], bitness) {
+                    BackendError::InstructionTooLong {
+                        rip: instruction.ip(),
+                    }
+                } else {
+                    BackendError::InvalidOpcode {
+                        rip: instruction.ip(),
+                    }
+                };
+                Err(error)
+            }
+            error => Err(BackendError::Decode {
+                rip: instruction.ip(),
+                error,
+            }),
+        }
+    } else {
+        Ok(instruction)
+    }
+}
+
+fn has_lock_prefix(bytes: &[u8], bitness: u32) -> bool {
+    bytes
+        .iter()
+        .copied()
+        .take(MAX_INSTRUCTION_BYTES)
+        .find_map(|byte| match byte {
+            0xf0 => Some(true),
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf2 | 0xf3 => None,
+            0x40..=0x4f if bitness == 64 => None,
+            _ => Some(false),
+        })
+        .unwrap_or(false)
+}
+
+fn has_maximum_prefixes(bytes: &[u8], bitness: u32) -> bool {
+    bytes
+        .get(..MAX_INSTRUCTION_BYTES)
+        .is_some_and(|bytes| bytes.iter().all(|&byte| is_prefix(byte, bitness)))
+}
+
+const fn is_prefix(byte: u8, bitness: u32) -> bool {
+    matches!(
+        byte,
+        0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3
+    ) || (bitness == 64 && matches!(byte, 0x40..=0x4F))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_lock_decodes_as_invalid_opcode_trap() {
+        let bytes = [0xf0, 0x48, 0x01, 0xd8]; // lock add rax,rbx
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let instruction = decode_instruction(&mut decoder, &bytes, 64).unwrap();
+
+        assert_eq!(instruction.code(), Code::Ud0);
+        assert_eq!(instruction.ip(), 0x1000);
+        assert_eq!(instruction.len(), bytes.len());
+        assert_eq!(decoder.position(), bytes.len());
+    }
+
+    #[test]
+    fn truncated_instruction_remains_a_decode_error() {
+        let bytes = [0x0f, 0x0c];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+
+        assert!(matches!(
+            decode_instruction(&mut decoder, &bytes, 64),
+            Err(BackendError::Decode {
+                error: iced_x86::DecoderError::NoMoreBytes,
+                ..
+            })
+        ));
+    }
+}

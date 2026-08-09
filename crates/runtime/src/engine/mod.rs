@@ -1,0 +1,458 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use crate::backend::{
+    Backend, CacheDomain, CompileRequest, Frontend, GuestMode, TranslationContext,
+};
+use crate::block::{BlockBudget, CompiledBlock, ExitRecord};
+use crate::cache::{BlockCache, CacheKey, CachedEntrypoint};
+use crate::callret::{CallRetStack, CallRetStackHandle};
+use crate::code_heap::{CodeHeap, CodeHeapError};
+use crate::context::GuestContext;
+use crate::fault::SynchronousFault;
+use crate::helpers::HelperTable;
+use crate::ret_cache::ReturnTargetCache;
+use crate::smc::{PendingCodeWrite, SmcTracker};
+use crate::sync::SpinMutex;
+use core::fmt;
+
+mod compile;
+mod config;
+mod execute;
+mod invalidation;
+mod link;
+
+#[cfg(test)]
+use compile::CompilationSource;
+use compile::UnitPublishOutcome;
+pub use config::EngineConfig;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SmcFaultResult {
+    pub(crate) invalidated: usize,
+}
+
+impl SmcFaultResult {
+    #[must_use]
+    pub const fn invalidated(self) -> usize {
+        self.invalidated
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ResolveStrategy {
+    ExactResume,
+    DirectLinkTarget,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BlockOrigin {
+    Cached(CachedEntrypoint),
+    Compiled(CompiledBlock),
+}
+
+impl BlockOrigin {
+    #[must_use]
+    #[inline]
+    pub const fn into_block(self) -> CompiledBlock {
+        match self {
+            Self::Cached(entry) => entry.block,
+            Self::Compiled(block) => block,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionResult {
+    pub block_origin: BlockOrigin,
+    pub block: CompiledBlock,
+    pub host_exit_raw: u64,
+    pub exit_record: ExitRecord,
+    pub synchronous_fault: Option<SynchronousFault>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EngineError<E> {
+    InvalidBlockRange,
+    Backend(E),
+    CodeHeapPublish(CodeHeapError),
+    HostExitProtocolViolation {
+        raw: u64,
+    },
+    MissingExitRecord {
+        guest_start: u64,
+        guest_end: u64,
+        entry: u64,
+        context_rip: u64,
+        host_exit_raw: u64,
+        record: ExitRecord,
+        code: [u8; 32],
+        code_len: u8,
+    },
+    InvalidExitTag {
+        raw: u8,
+    },
+    MissingSynchronousFault,
+    UntrackedCodeChange {
+        guest_rip: u64,
+    },
+}
+
+impl<E> fmt::Display for EngineError<E>
+where
+    E: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBlockRange => write!(f, "invalid compiled block range"),
+            Self::Backend(error) => write!(f, "backend error: {error}"),
+            Self::CodeHeapPublish(error) => write!(f, "code heap publish failed: {error:?}"),
+            Self::HostExitProtocolViolation { raw } => {
+                write!(f, "host exit protocol violation: raw={raw:#x}")
+            }
+            Self::MissingExitRecord {
+                guest_start,
+                guest_end,
+                entry,
+                context_rip,
+                host_exit_raw,
+                record,
+                code,
+                code_len,
+            } => {
+                write!(
+                    f,
+                    "missing exit record: guest={guest_start:#x}..{guest_end:#x} \
+                     entry={entry:#x} context_rip={context_rip:#x} \
+                     host_exit={host_exit_raw:#x} record={record:?} code="
+                )?;
+                for byte in &code[..usize::from(*code_len)] {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+            Self::InvalidExitTag { raw } => write!(f, "invalid exit tag: raw={raw:#x}"),
+            Self::MissingSynchronousFault => write!(f, "missing synchronous fault payload"),
+            Self::UntrackedCodeChange { guest_rip } => {
+                write!(
+                    f,
+                    "code validation failed at untracked address {guest_rip:#x}"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Engine<B, F> {
+    cache: BlockCache,
+    code_heap: CodeHeap,
+    shared_code_entry: u64,
+    backend: B,
+    frontend: F,
+    config: EngineConfig,
+    smc_tracker: Option<SpinMutex<SmcTracker>>,
+    reusable_code: SpinMutex<invalidation::ReusableCode>,
+    ret_caches: SpinMutex<Vec<usize>>,
+    callret_stacks: SpinMutex<Vec<CallRetStackHandle>>,
+    helpers: HelperTable,
+}
+
+#[derive(Debug)]
+pub struct EngineThread<'a, B, F, T> {
+    engine: &'a Engine<B, F>,
+    frontend_thread: T,
+    ret_cache: Box<ReturnTargetCache>,
+    callret_stack: CallRetStack,
+    callret_stack_base: u64,
+    callret_stack_guard_start: u64,
+    callret_stack_end: u64,
+    callret_stack_ptr: u64,
+    translation_context: TranslationContext,
+    pending_code_write: PendingCodeWrite,
+}
+
+impl<B, F> Engine<B, F> {
+    #[must_use]
+    #[inline]
+    pub fn new(backend: B, frontend: F, config: EngineConfig, code_heap: CodeHeap) -> Self
+    where
+        B: Backend,
+    {
+        let shared_code_entry = if backend.shared_code().is_empty() {
+            0
+        } else {
+            code_heap
+                .publish(backend.shared_code())
+                .unwrap_or_else(|error| panic!("failed to publish backend shared code: {error:?}"))
+                .entry
+                .get()
+        };
+        let smc_tracker = config
+            .smc_platform
+            .map(|p| SpinMutex::new(SmcTracker::new(p)));
+        Self {
+            cache: BlockCache::new(config.cache),
+            code_heap,
+            shared_code_entry,
+            backend,
+            frontend,
+            config,
+            smc_tracker,
+            reusable_code: SpinMutex::new(invalidation::ReusableCode::default()),
+            ret_caches: SpinMutex::new(Vec::new()),
+            callret_stacks: SpinMutex::new(Vec::new()),
+            helpers: HelperTable::default(),
+        }
+    }
+
+    pub fn publish_auxiliary_code(&self, words: &[u32]) -> Result<u64, CodeHeapError> {
+        let entry = self.code_heap.publish(words)?;
+        Ok(entry.entry.get())
+    }
+
+    #[inline]
+    pub fn set_cpuid_helper(&mut self, helper: unsafe extern "C" fn(*mut GuestContext, u64)) {
+        self.helpers.cpuid = helper;
+    }
+
+    #[inline]
+    pub fn set_environment_call_handler(
+        &mut self,
+        helper: unsafe extern "C" fn(*mut GuestContext, u64),
+    ) {
+        self.helpers.environment_call = helper;
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn cpuid_helper_addr(&self) -> usize {
+        self.helpers.cpuid as usize
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn is_cached(&self, guest_rip: u64) -> bool {
+        self.cache
+            .lookup(CacheKey {
+                guest_rip,
+                domain: self.config.domain,
+            })
+            .is_some()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn new_thread<T>(&self, frontend_thread: T) -> EngineThread<'_, B, F, T> {
+        self.new_thread_with_callret(frontend_thread, CallRetStack::heap())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn new_thread_with_callret<T>(
+        &self,
+        frontend_thread: T,
+        callret_stack: CallRetStack,
+    ) -> EngineThread<'_, B, F, T> {
+        let layout = callret_stack.layout();
+        assert!(layout.base != 0 && layout.base <= layout.end);
+        assert!(layout.guard_start == 0 || layout.guard_start < layout.base);
+        self.register_callret_stack(&callret_stack);
+        let ret_cache = ReturnTargetCache::new_boxed();
+        self.register_ret_cache(&ret_cache);
+        EngineThread {
+            engine: self,
+            frontend_thread,
+            ret_cache,
+            callret_stack,
+            callret_stack_base: layout.base,
+            callret_stack_guard_start: layout.guard_start,
+            callret_stack_end: layout.end,
+            callret_stack_ptr: layout.end,
+            translation_context: TranslationContext::BASELINE,
+            pending_code_write: PendingCodeWrite::default(),
+        }
+    }
+
+    #[inline]
+    fn register_ret_cache(&self, cache: &ReturnTargetCache) {
+        self.ret_caches
+            .lock()
+            .push(core::ptr::from_ref(cache) as usize);
+    }
+
+    #[inline]
+    fn unregister_ret_cache(&self, cache: &ReturnTargetCache) {
+        let address = core::ptr::from_ref(cache) as usize;
+        self.ret_caches.lock().retain(|&entry| entry != address);
+    }
+
+    #[inline]
+    fn invalidate_ret_cache_entry(&self, guest_rip: u64) {
+        for &address in self.ret_caches.lock().iter() {
+            let cache = unsafe { &*(address as *const ReturnTargetCache) };
+            cache.invalidate(guest_rip);
+        }
+    }
+
+    #[inline]
+    fn clear_ret_caches(&self) {
+        for &address in self.ret_caches.lock().iter() {
+            let cache = unsafe { &*(address as *const ReturnTargetCache) };
+            cache.clear();
+        }
+    }
+
+    #[inline]
+    fn register_callret_stack(&self, stack: &CallRetStack) {
+        self.callret_stacks.lock().push(stack.invalidation_handle());
+    }
+
+    #[inline]
+    fn invalidate_callret_stacks(&self) {
+        self.callret_stacks
+            .lock()
+            .retain(|stack| stack.invalidate());
+    }
+}
+
+impl<B, F, T> Drop for EngineThread<'_, B, F, T> {
+    fn drop(&mut self) {
+        self.engine.unregister_ret_cache(&self.ret_cache);
+    }
+}
+
+impl<B: Backend, F> Engine<B, F> {
+    #[must_use]
+    #[inline]
+    fn effective_guest_mode(&self, request: CompileRequest) -> GuestMode {
+        if self.config.domain.guest_mode == GuestMode::X86_64 {
+            request.guest_mode
+        } else {
+            self.config.domain.guest_mode
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    fn domain_for_guest_mode(&self, guest_mode: GuestMode) -> CacheDomain {
+        CacheDomain {
+            guest_mode,
+            ..self.config.domain
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    fn domain_for_context(
+        &self,
+        guest_mode: GuestMode,
+        context: TranslationContext,
+    ) -> CacheDomain {
+        let mut domain = self.domain_for_guest_mode(guest_mode);
+        domain.backend_profile ^= context.value().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        domain
+    }
+
+    #[must_use]
+    #[inline]
+    fn key_for_request(&self, request: CompileRequest) -> CacheKey {
+        CacheKey {
+            guest_rip: request.guest_rip,
+            domain: self.domain_for_guest_mode(self.effective_guest_mode(request)),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    fn budget_request(&self, request: CompileRequest, budget: BlockBudget) -> CompileRequest {
+        let guest_mode = self.effective_guest_mode(request);
+        request.with_budget(budget).with_guest_mode(guest_mode)
+    }
+}
+
+impl<B, F> Engine<B, F>
+where
+    B: Backend,
+    F: Frontend,
+{
+    pub fn resolve_block(
+        &self,
+        request: CompileRequest,
+    ) -> Result<BlockOrigin, EngineError<B::Error>> {
+        let key = self.key_for_request(request);
+        let budget = self.config.block_budget;
+        self.resolve_block_for_budget(
+            request,
+            key,
+            TranslationContext::BASELINE,
+            budget,
+            ResolveStrategy::ExactResume,
+        )
+    }
+
+    fn resolve_block_for_budget(
+        &self,
+        request: CompileRequest,
+        key: CacheKey,
+        context: TranslationContext,
+        budget: BlockBudget,
+        strategy: ResolveStrategy,
+    ) -> Result<BlockOrigin, EngineError<B::Error>> {
+        let _cache_read = self.cache.read_guard();
+        let code_validation =
+            self.smc_tracker
+                .as_ref()
+                .map_or(crate::backend::CodeValidation::None, |tracker| {
+                    let mut tracker = tracker.lock();
+                    tracker
+                        .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
+                    if tracker.requires_code_validation(request.guest_rip) {
+                        crate::backend::CodeValidation::Entry
+                    } else {
+                        crate::backend::CodeValidation::None
+                    }
+                });
+        self.reuse_smc_code(key, code_validation);
+
+        let cached_entry = match strategy {
+            ResolveStrategy::ExactResume => self.cache.lookup(key),
+            ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+        };
+        if let Some(entry) = cached_entry {
+            return Ok(BlockOrigin::Cached(entry));
+        }
+        let guest_mode = key.domain.guest_mode;
+
+        let outcome = self.compile_and_publish_unit(
+            request.guest_rip,
+            guest_mode,
+            context,
+            budget,
+            code_validation,
+        )?;
+        let primary_block = match outcome {
+            UnitPublishOutcome::KeptExisting { existing_primary } => {
+                let entry = match strategy {
+                    ResolveStrategy::ExactResume => self.cache.lookup(key),
+                    ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+                };
+                let entry = entry.unwrap_or(CachedEntrypoint {
+                    block: existing_primary,
+                    unit_guest_start: existing_primary.guest_start,
+                });
+                return Ok(BlockOrigin::Cached(entry));
+            }
+            UnitPublishOutcome::Inserted { primary_block } => primary_block,
+        };
+        Ok(BlockOrigin::Compiled(primary_block))
+    }
+}
+
+#[cfg(test)]
+mod tests;

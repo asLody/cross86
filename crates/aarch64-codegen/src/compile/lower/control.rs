@@ -1,0 +1,678 @@
+use alloc::{vec, vec::Vec};
+
+use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
+use aarch64_ir::{
+    BlockId, BranchTarget, Edge, ExitReason, ExitTarget, NzcvCondition, Opcode, Terminator,
+    TerminatorKind,
+};
+
+use crate::{Gpr, GprClass, RegisterSet};
+
+use super::super::allocation::Location;
+use super::super::condition::Cond;
+use super::super::output::CompiledBlockEntry;
+use super::super::selection::{BitSlice, constant_compare, zero_test};
+use super::super::{CompileError, CompiledExit, CompiledExitTarget, LoweringSite, StateBindings};
+use super::Emitter;
+use super::copies::ParallelCopy;
+use super::flags;
+use super::integer::{Scratch, emit_spill_load};
+use super::state;
+
+pub(super) struct ControlOutput {
+    pub(super) exits: Vec<CompiledExit>,
+    pub(super) block_entries: Vec<CompiledBlockEntry>,
+}
+
+pub(super) fn emit<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+) -> Result<ControlOutput, CompileError> {
+    ControlEmitter::new(emitter, bindings).emit_all()
+}
+
+struct ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
+    emitter: &'a mut Emitter<'ir, 'code>,
+    bindings: &'bindings B,
+    block_offsets: Vec<Option<usize>>,
+    poll_offsets: Vec<Option<usize>>,
+    exit_stub_offsets: Vec<Option<usize>>,
+    exit_stubs: Vec<ExitStub>,
+    fixups: Vec<Fixup>,
+    exits: Vec<CompiledExit>,
+}
+
+impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
+    fn new(emitter: &'a mut Emitter<'ir, 'code>, bindings: &'bindings B) -> Self {
+        Self {
+            block_offsets: vec![None; emitter.superblock.blocks().count()],
+            poll_offsets: vec![None; emitter.superblock.blocks().count()],
+            exit_stub_offsets: Vec::new(),
+            exit_stubs: Vec::new(),
+            fixups: Vec::new(),
+            exits: Vec::new(),
+            emitter,
+            bindings,
+        }
+    }
+
+    fn emit_all(mut self) -> Result<ControlOutput, CompileError> {
+        self.emit_blocks()?;
+        self.emit_exit_stubs()?;
+        let block_entries = self.emit_runtime_entries()?;
+        self.resolve_fixups()?;
+        Ok(ControlOutput {
+            exits: self.exits,
+            block_entries,
+        })
+    }
+
+    fn emit_runtime_entries(&mut self) -> Result<Vec<CompiledBlockEntry>, CompileError> {
+        let mut entries = Vec::new();
+        let primary = self.emitter.superblock.primary_block();
+        let block_count = self.emitter.layout.blocks().len();
+        for index in 0..block_count {
+            let block = self.emitter.layout.blocks()[index];
+            if block == primary {
+                continue;
+            }
+            let Some(source) = self
+                .emitter
+                .superblock
+                .block(block)
+                .and_then(aarch64_ir::Block::entry_source)
+            else {
+                continue;
+            };
+            let guest_ip = self
+                .emitter
+                .superblock
+                .source(source)
+                .map(aarch64_ir::GuestSource::ip)
+                .ok_or(CompileError::InvalidBlock(block))?;
+            let word_offset = self
+                .poll_offsets
+                .get(block.index())
+                .copied()
+                .flatten()
+                .or_else(|| self.block_offsets.get(block.index()).copied().flatten())
+                .and_then(|offset| u32::try_from(offset).ok())
+                .ok_or(CompileError::CodeTooLarge)?;
+            entries.push(CompiledBlockEntry::new(guest_ip, word_offset));
+        }
+        Ok(entries)
+    }
+
+    fn emit_blocks(&mut self) -> Result<(), CompileError> {
+        let block_count = self.emitter.layout.blocks().len();
+        for layout_index in 0..block_count {
+            let block = self.emitter.layout.blocks()[layout_index];
+            self.emitter.prepare_block(block)?;
+            let polled = self.emit_interrupt_poll(block)?;
+            if polled {
+                self.poll_offsets[block.index()] = self.block_offsets[block.index()];
+            }
+            self.block_offsets[block.index()] = Some(self.emitter.writer.pos());
+            super::emit_block_instructions(
+                self.emitter,
+                self.bindings,
+                block,
+                usize::from(polled),
+            )?;
+            let next = self.emitter.layout.blocks().get(layout_index + 1).copied();
+            self.emit_terminator(block, next)?;
+        }
+        Ok(())
+    }
+
+    fn emit_interrupt_poll(&mut self, block: BlockId) -> Result<bool, CompileError> {
+        let first = self
+            .emitter
+            .layout
+            .instructions(block)
+            .and_then(|mut instructions| instructions.next())
+            .and_then(|(position, inst)| {
+                self.emitter
+                    .superblock
+                    .instruction(inst)
+                    .copied()
+                    .map(|instruction| (position, inst, instruction))
+            });
+        let Some((position, inst, instruction)) = first else {
+            return Ok(false);
+        };
+        if instruction.opcode() != Opcode::InterruptPoll {
+            return Ok(false);
+        }
+        self.block_offsets[block.index()] = Some(self.emitter.writer.pos());
+        super::emit_instruction(self.emitter, self.bindings, position, inst, instruction)?;
+        Ok(true)
+    }
+
+    fn emit_terminator(
+        &mut self,
+        block: BlockId,
+        next: Option<BlockId>,
+    ) -> Result<(), CompileError> {
+        let terminator = self
+            .emitter
+            .superblock
+            .block(block)
+            .and_then(|record| record.terminator())
+            .ok_or(CompileError::InvalidBlock(block))?;
+        self.emitter.enter_terminator();
+        self.emitter.mark_source(terminator.source())?;
+        let result = match terminator.kind() {
+            TerminatorKind::Jump(edge) => self.emit_edge(edge, next),
+            TerminatorKind::Branch {
+                condition,
+                taken,
+                skipped,
+            } => self.emit_branch(block, terminator, condition, taken, skipped, next),
+            TerminatorKind::Call {
+                target,
+                return_address,
+            } => self.emit_exit(terminator, ExitReason::Call, target, Some(return_address)),
+            TerminatorKind::Exit { reason, target } => {
+                self.emit_exit(terminator, reason, target, None)
+            }
+        };
+        result.map_err(|error| error.at(LoweringSite::Terminator(block)))
+    }
+
+    fn emit_edge(&mut self, edge: Edge, next: Option<BlockId>) -> Result<(), CompileError> {
+        if next != Some(edge.block()) || self.has_interrupt_poll(edge.block()) {
+            self.reserve(Branch::Always, self.edge_label(edge.block()))?;
+        }
+        Ok(())
+    }
+
+    fn emit_branch(
+        &mut self,
+        block: BlockId,
+        terminator: Terminator,
+        condition: aarch64_ir::BranchCondition,
+        taken: BranchTarget,
+        skipped: BranchTarget,
+        next: Option<BlockId>,
+    ) -> Result<(), CompileError> {
+        let branch = match condition {
+            aarch64_ir::BranchCondition::Value(value) => Branch::NonZero(
+                self.branch_test(BitSlice::direct(self.emitter.superblock, value)?)?,
+            ),
+            aarch64_ir::BranchCondition::Constant(value) => {
+                return self.emit_constant_target(
+                    terminator,
+                    if value { taken } else { skipped },
+                    next,
+                );
+            }
+            aarch64_ir::BranchCondition::Compare {
+                lhs,
+                rhs,
+                condition,
+            } => {
+                if let Some(value) = constant_compare(self.emitter.superblock, lhs, rhs, condition)
+                {
+                    return self.emit_constant_target(
+                        terminator,
+                        if value { taken } else { skipped },
+                        next,
+                    );
+                }
+                self.emit_compare_branch(lhs, rhs, condition)?
+            }
+            aarch64_ir::BranchCondition::Nzcv(condition) => {
+                Branch::Conditional(Cond::from_nzcv(condition))
+            }
+        };
+        match (taken, skipped) {
+            (BranchTarget::Block(taken), BranchTarget::Block(skipped)) => {
+                self.emit_block_branch(branch, taken, skipped, next)
+            }
+            _ => self.emit_exit_branch(block, terminator, branch, taken, skipped, next),
+        }
+    }
+
+    fn emit_compare_branch(
+        &mut self,
+        lhs: aarch64_ir::ValueId,
+        rhs: aarch64_ir::ValueId,
+        condition: NzcvCondition,
+    ) -> Result<Branch, CompileError> {
+        if let Some(slice) = zero_test(self.emitter.superblock, lhs, rhs, condition)? {
+            let test = self.branch_test(slice)?;
+            return Ok(match condition {
+                NzcvCondition::Equal => Branch::Zero(test),
+                NzcvCondition::NotEqual => Branch::NonZero(test),
+                _ => unreachable!("only equality conditions form a zero test"),
+            });
+        }
+
+        let scratch = Scratch::new(self.emitter.config.gprs.scratch);
+        flags::emit_compare(self.emitter, scratch, lhs, rhs)?;
+        Ok(Branch::Conditional(Cond::from_nzcv(condition)))
+    }
+
+    fn emit_block_branch(
+        &mut self,
+        branch: Branch,
+        taken: Edge,
+        skipped: Edge,
+        next: Option<BlockId>,
+    ) -> Result<(), CompileError> {
+        let (branch, target, fallthrough) = if next == Some(taken.block()) {
+            (branch.inverted(), skipped, taken)
+        } else {
+            (branch, taken, skipped)
+        };
+        self.reserve(branch, self.edge_label(target.block()))?;
+        self.emit_edge(fallthrough, next)
+    }
+
+    fn edge_label(&self, block: BlockId) -> Label {
+        if self
+            .poll_offsets
+            .get(block.index())
+            .is_some_and(Option::is_some)
+        {
+            Label::Poll(block)
+        } else {
+            Label::Block(block)
+        }
+    }
+
+    fn has_interrupt_poll(&self, block: BlockId) -> bool {
+        self.emitter
+            .layout
+            .instructions(block)
+            .and_then(|mut instructions| instructions.next())
+            .and_then(|(_, inst)| self.emitter.superblock.instruction(inst))
+            .is_some_and(|instruction| instruction.opcode() == Opcode::InterruptPoll)
+    }
+
+    fn emit_constant_target(
+        &mut self,
+        terminator: Terminator,
+        target: BranchTarget,
+        next: Option<BlockId>,
+    ) -> Result<(), CompileError> {
+        match target {
+            BranchTarget::Block(edge) => self.emit_edge(edge, next),
+            BranchTarget::Exit { reason, target } => {
+                self.emit_exit(terminator, reason, target, None)
+            }
+        }
+    }
+
+    fn emit_exit_branch(
+        &mut self,
+        block: BlockId,
+        terminator: Terminator,
+        branch: Branch,
+        taken: BranchTarget,
+        skipped: BranchTarget,
+        next: Option<BlockId>,
+    ) -> Result<(), CompileError> {
+        match (taken, skipped) {
+            (BranchTarget::Exit { reason, target }, BranchTarget::Block(edge)) => {
+                let label = self.exit_label(block, terminator, reason, target);
+                self.reserve(branch, label)?;
+                self.emit_edge(edge, next)
+            }
+            (BranchTarget::Block(edge), BranchTarget::Exit { reason, target }) => {
+                let label = self.exit_label(block, terminator, reason, target);
+                self.reserve(branch.inverted(), label)?;
+                self.emit_edge(edge, next)
+            }
+            (
+                BranchTarget::Exit {
+                    reason: taken_reason,
+                    target: taken_target,
+                },
+                BranchTarget::Exit {
+                    reason: skipped_reason,
+                    target: skipped_target,
+                },
+            ) => {
+                let taken = self.exit_label(block, terminator, taken_reason, taken_target);
+                let skipped = self.exit_label(block, terminator, skipped_reason, skipped_target);
+                self.reserve(branch, taken)?;
+                self.reserve(Branch::Always, skipped)
+            }
+            (BranchTarget::Block(_), BranchTarget::Block(_)) => unreachable!(),
+        }
+    }
+
+    fn exit_label(
+        &mut self,
+        source: BlockId,
+        terminator: Terminator,
+        reason: ExitReason,
+        target: ExitTarget,
+    ) -> Label {
+        let id = ExitStubId(self.exit_stubs.len());
+        self.exit_stubs.push(ExitStub {
+            source,
+            terminator,
+            reason,
+            target,
+        });
+        Label::ExitStub(id)
+    }
+
+    fn branch_test(&mut self, slice: BitSlice) -> Result<BranchTest, CompileError> {
+        let value = slice.value();
+        let ty = self
+            .emitter
+            .superblock
+            .value(value)
+            .map(|record| record.ty())
+            .ok_or(CompileError::InvalidValue(value))?;
+        let register = match self.emitter.location(value) {
+            Some(Location::Gpr(register)) => register,
+            Some(Location::Spill(slot)) => {
+                let mut scratch = self.emitter.config.gprs.scratch;
+                let register = scratch
+                    .take_first()
+                    .ok_or_else(CompileError::insufficient_scratch)?;
+                emit_spill_load(
+                    &mut self.emitter.writer,
+                    self.emitter.config.spill_offset,
+                    register,
+                    slot,
+                )?;
+                register
+            }
+            Some(Location::Vector(_)) => return Err(CompileError::UnsupportedType(ty)),
+            None => return Err(CompileError::InvalidValue(value)),
+        };
+        let value_bits = ty.bit_width().unwrap_or(32) as u8;
+        let direct =
+            slice.lsb() == 0 && (slice.bits() == value_bits || matches!(slice.bits(), 32 | 64));
+        let mask = (!0_u64 >> (64 - slice.bits())) << slice.lsb();
+        Ok(BranchTest {
+            register,
+            wide: if direct {
+                slice.bits() > 32
+            } else {
+                slice.end() > 32
+            },
+            mask: (!direct).then_some(mask),
+        })
+    }
+
+    fn emit_exit(
+        &mut self,
+        terminator: Terminator,
+        reason: aarch64_ir::ExitReason,
+        target: ExitTarget,
+        return_address: Option<aarch64_ir::ValueId>,
+    ) -> Result<(), CompileError> {
+        let mut copies = ParallelCopy::new();
+        let (target, target_register) = match target {
+            ExitTarget::None => (CompiledExitTarget::None, None),
+            ExitTarget::Guest(rip) => (CompiledExitTarget::Guest(rip), None),
+            ExitTarget::Value(value) => {
+                let stored = self.emitter.storage(value);
+                let register = match self.emitter.location(stored) {
+                    Some(Location::Gpr(register)) if !copies.writes_gpr(register) => register,
+                    Some(Location::Gpr(_) | Location::Spill(_) | Location::Vector(_)) | None => {
+                        let register = self.emitter.config.result;
+                        copies.push(self.emitter, Location::Gpr(register), value)?;
+                        register
+                    }
+                };
+                (CompiledExitTarget::Register(register), Some(register))
+            }
+        };
+        let return_address = return_address
+            .map(|value| self.call_return_register(&mut copies, value, target_register))
+            .transpose()?;
+        let copy_scratch = self.exit_scratch(&copies, target_register)?;
+        copies.emit_with_gpr_scratch(self.emitter, copy_scratch)?;
+
+        let word_offset =
+            u32::try_from(self.emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+        jit!(&mut self.emitter.writer; ret)?;
+        let patch_words = match (reason, target) {
+            (aarch64_ir::ExitReason::Indirect, CompiledExitTarget::Register(_)) => {
+                self.emitter.config.indirect_exit_patch_words
+            }
+            (aarch64_ir::ExitReason::Call, CompiledExitTarget::Register(_)) => {
+                self.emitter.config.call_exit_patch_words
+            }
+            _ => 1,
+        };
+        for _ in 1..patch_words {
+            self.emitter.writer.emit_word(enc::nop())?;
+        }
+        let guest_ip = terminator
+            .source()
+            .and_then(|source| self.emitter.superblock.source(source))
+            .map(|source| source.ip());
+        self.exits.push(CompiledExit {
+            word_offset,
+            patch_words,
+            guest_ip,
+            reason,
+            target,
+            return_address,
+        });
+        Ok(())
+    }
+
+    fn call_return_register(
+        &self,
+        copies: &mut ParallelCopy,
+        value: aarch64_ir::ValueId,
+        target: Option<Gpr>,
+    ) -> Result<Gpr, CompileError> {
+        let stored = self.emitter.storage(value);
+        let reserved = target.map_or(RegisterSet::EMPTY, |target| RegisterSet::EMPTY.with(target));
+        if let Some(Location::Gpr(register)) = self.emitter.location(stored)
+            && !reserved.contains(register)
+            && !copies.writes_gpr(register)
+        {
+            return Ok(register);
+        }
+
+        let sources = copies.gpr_sources();
+        let result = self.emitter.config.result;
+        let register = if !reserved.contains(result)
+            && !sources.contains(result)
+            && !copies.writes_gpr(result)
+        {
+            result
+        } else {
+            let mut candidates = self
+                .emitter
+                .config
+                .gprs
+                .allocatable
+                .difference(reserved.union(sources));
+            loop {
+                let register = candidates
+                    .take_first()
+                    .ok_or_else(CompileError::insufficient_scratch)?;
+                if !copies.writes_gpr(register) {
+                    break register;
+                }
+            }
+        };
+        copies.push(self.emitter, Location::Gpr(register), value)?;
+        Ok(register)
+    }
+
+    fn exit_scratch(
+        &self,
+        copies: &ParallelCopy,
+        target: Option<Gpr>,
+    ) -> Result<RegisterSet<GprClass>, CompileError> {
+        let mut protected = copies.gpr_sources();
+        if let Some(target) = target {
+            protected = protected.with(target);
+        }
+        Ok(self
+            .emitter
+            .config
+            .gprs
+            .scratch
+            .union(self.emitter.config.gprs.allocatable.difference(protected)))
+    }
+
+    fn emit_exit_stubs(&mut self) -> Result<(), CompileError> {
+        let stubs = core::mem::take(&mut self.exit_stubs);
+        self.exit_stub_offsets.resize(stubs.len(), None);
+        for (index, stub) in stubs.into_iter().enumerate() {
+            self.emitter.enter_block(stub.source);
+            self.exit_stub_offsets[index] = Some(self.emitter.writer.pos());
+            state::write_exit_state(self.emitter, self.bindings, stub.source)?;
+            if stub.terminator.exit_carry_inverted() {
+                flags::emit_carry_invert(self.emitter)?;
+            }
+            self.emit_exit(stub.terminator, stub.reason, stub.target, None)
+                .map_err(|error| error.at(LoweringSite::Terminator(stub.source)))?;
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, branch: Branch, target: Label) -> Result<(), CompileError> {
+        let (from, kind) = match branch {
+            Branch::Always => {
+                let from = self.emitter.writer.pos();
+                self.emitter.writer.emit_word(enc::b(0))?;
+                (from, BranchRelocKind::B26)
+            }
+            Branch::NonZero(test) => {
+                test.emit(&mut self.emitter.writer)?;
+                let from = self.emitter.writer.pos();
+                match test.mask {
+                    Some(_) => {
+                        self.emitter
+                            .writer
+                            .emit_word(enc::b_cond(Cond::Ne as u32, 0))?;
+                        (from, BranchRelocKind::BCond19)
+                    }
+                    None => {
+                        self.emitter.writer.emit_word(enc::cbnz(
+                            u32::from(test.wide),
+                            u32::from(test.register.index()),
+                            0,
+                        ))?;
+                        (from, BranchRelocKind::Cbz19)
+                    }
+                }
+            }
+            Branch::Zero(test) => {
+                test.emit(&mut self.emitter.writer)?;
+                let from = self.emitter.writer.pos();
+                match test.mask {
+                    Some(_) => {
+                        self.emitter
+                            .writer
+                            .emit_word(enc::b_cond(Cond::Eq as u32, 0))?;
+                        (from, BranchRelocKind::BCond19)
+                    }
+                    None => {
+                        self.emitter.writer.emit_word(enc::cbz(
+                            u32::from(test.wide),
+                            u32::from(test.register.index()),
+                            0,
+                        ))?;
+                        (from, BranchRelocKind::Cbz19)
+                    }
+                }
+            }
+            Branch::Conditional(condition) => {
+                let from = self.emitter.writer.pos();
+                self.emitter
+                    .writer
+                    .emit_word(enc::b_cond(u32::from(condition as u8), 0))?;
+                (from, BranchRelocKind::BCond19)
+            }
+        };
+        self.fixups.push(Fixup { from, target, kind });
+        Ok(())
+    }
+
+    fn resolve_fixups(&mut self) -> Result<(), CompileError> {
+        let fixups = core::mem::take(&mut self.fixups);
+        for fixup in fixups {
+            let target = match fixup.target {
+                Label::Block(block) => self.block_offsets.get(block.index()).copied().flatten(),
+                Label::Poll(block) => self.poll_offsets.get(block.index()).copied().flatten(),
+                Label::ExitStub(id) => self.exit_stub_offsets.get(id.0).copied().flatten(),
+            }
+            .ok_or(CompileError::InvalidBlock(self.emitter.superblock.entry()))?;
+            patch_relocation(&mut self.emitter.writer, fixup.from, target, fixup.kind)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Copy, Clone)]
+struct ExitStub {
+    source: BlockId,
+    terminator: Terminator,
+    reason: ExitReason,
+    target: ExitTarget,
+}
+
+#[derive(Copy, Clone)]
+struct ExitStubId(usize);
+
+#[derive(Copy, Clone)]
+struct Fixup {
+    from: usize,
+    target: Label,
+    kind: BranchRelocKind,
+}
+
+#[derive(Copy, Clone)]
+enum Label {
+    Block(BlockId),
+    Poll(BlockId),
+    ExitStub(ExitStubId),
+}
+
+#[derive(Copy, Clone)]
+enum Branch {
+    Always,
+    NonZero(BranchTest),
+    Zero(BranchTest),
+    Conditional(Cond),
+}
+
+#[derive(Copy, Clone)]
+struct BranchTest {
+    register: Gpr,
+    wide: bool,
+    mask: Option<u64>,
+}
+
+impl BranchTest {
+    fn emit(self, writer: &mut aarch64_asm::CodeWriter<'_>) -> Result<(), CompileError> {
+        let Some(mask) = self.mask else {
+            return Ok(());
+        };
+        let mask = mask as i64;
+        if self.wide {
+            jit!(writer; tst X(self.register.index()), mask)?;
+        } else {
+            jit!(writer; tst W(self.register.index()), mask)?;
+        }
+        Ok(())
+    }
+}
+
+impl Branch {
+    fn inverted(self) -> Self {
+        match self {
+            Self::Always => unreachable!("unconditional branches cannot be inverted"),
+            Self::NonZero(register) => Self::Zero(register),
+            Self::Zero(register) => Self::NonZero(register),
+            Self::Conditional(condition) => Self::Conditional(condition.inverted()),
+        }
+    }
+}

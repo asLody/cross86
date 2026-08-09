@@ -1,0 +1,36 @@
+[package]
+name = "frontend-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+autolib = false
+autobins = false
+
+[[bin]]
+name = "loader-linux"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[test]]
+name = "frontend-linux-tests"
+path = "src/main.rs"
+
+[dependencies]
+backend-aarch64 = { path = "../../crates/backend-aarch64" }
+bitflags.workspace = true
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "nasm", "no_std"] }
+runtime = { path = "../../crates/runtime" }
+translation-trace = { path = "../../crates/translation-trace" }
+object = { version = "0.38.1", default-features = false, features = ["read_core", "elf"] }
+lock_api = { version = "0.4", default-features = false }
+rawsys-linux = { version = "1.0.1", default-features = false, features = ["aarch64"] }
+talc = { version = "4.4.3", default-features = false, features = ["lock_api"] }
+
+[dev-dependencies]
+aarch64-asm.workspace = true
+
+[lints]
+workspace = true

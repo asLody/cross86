@@ -1,0 +1,139 @@
+use alloc::alloc::{Layout, alloc, dealloc};
+use core::ptr::NonNull;
+
+use runtime::context::GuestContext;
+use runtime::execution::{ExitRecord, ExitTag, LegacyStateFormat};
+use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
+use runtime::helpers::{
+    XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, restore_legacy_state, save_legacy_state,
+    xsave_area_size,
+};
+
+use crate::ntdll;
+
+pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
+    let Some(tag) = exit.exit_tag() else {
+        return false;
+    };
+    let address = exit.arg1;
+    let (size, alignment, write, legacy) = match tag {
+        ExitTag::Xsave => (xsave_area_size(context), XSAVE_AREA_ALIGNMENT, true, None),
+        ExitTag::Xrstor => (xsave_area_size(context), XSAVE_AREA_ALIGNMENT, false, None),
+        ExitTag::StateSave | ExitTag::StateRestore => {
+            let Some(format) = LegacyStateFormat::decode(exit.reserved) else {
+                return false;
+            };
+            (
+                format.size() as u64,
+                if format == LegacyStateFormat::Fx {
+                    16
+                } else {
+                    1
+                },
+                tag == ExitTag::StateSave,
+                Some(format),
+            )
+        }
+        _ => return false,
+    };
+
+    if address & (alignment - 1) != 0 {
+        set_fault(
+            context,
+            exit.rip,
+            SynchronousFault::exception(TrapVector::Gp),
+        );
+        return true;
+    }
+    let Ok(size) = usize::try_from(size) else {
+        set_memory_fault(context, exit.rip, address, write);
+        return true;
+    };
+    let Some(mut buffer) = StateBuffer::new(size) else {
+        set_memory_fault(context, exit.rip, address, write);
+        return true;
+    };
+    if ntdll::read_memory(address, buffer.as_mut()).is_err() {
+        set_memory_fault(context, exit.rip, address, write);
+        return true;
+    }
+
+    context.runtime.fault = SynchronousFault::default();
+    if write {
+        let original = context.clone();
+        unsafe {
+            if let Some(format) = legacy {
+                save_legacy_state(context, buffer.address(), format, 16);
+            } else {
+                cross86_xsave(context, buffer.address());
+            }
+        }
+        if ntdll::write_memory(address, buffer.as_ref()).is_err() {
+            *context = original;
+            set_memory_fault(context, exit.rip, address, true);
+            return true;
+        }
+    } else {
+        unsafe {
+            if let Some(format) = legacy {
+                restore_legacy_state(context, buffer.address(), format, 16);
+            } else {
+                cross86_xrstor(context, buffer.address());
+            }
+        }
+    }
+
+    if context.runtime.fault.is_generated() {
+        context.rip = exit.rip;
+        context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, exit.rip);
+    }
+    true
+}
+
+fn set_memory_fault(context: &mut GuestContext, rip: u64, address: u64, write: bool) {
+    let error_code = 1 | (u16::from(write) << 1) | (1 << 2);
+    context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, rip);
+    context.runtime.exit.arg0 = address;
+    context.runtime.fault =
+        SynchronousFault::with_cause(TrapVector::Pf, ExceptionCause::MemoryProtection, error_code);
+    context.rip = rip;
+}
+
+fn set_fault(context: &mut GuestContext, rip: u64, fault: SynchronousFault) {
+    context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, rip);
+    context.runtime.fault = fault;
+    context.rip = rip;
+}
+
+struct StateBuffer {
+    pointer: NonNull<u8>,
+    layout: Layout,
+}
+
+impl StateBuffer {
+    fn new(size: usize) -> Option<Self> {
+        let layout = Layout::from_size_align(size.max(1), XSAVE_AREA_ALIGNMENT as usize).ok()?;
+        let pointer = NonNull::new(unsafe { alloc(layout) })?;
+        Some(Self { pointer, layout })
+    }
+
+    fn address(&mut self) -> u64 {
+        self.pointer.as_ptr() as u64
+    }
+
+    fn as_ref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.pointer.as_ptr(), self.layout.size()) }
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl Drop for StateBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            dealloc(self.pointer.as_ptr(), self.layout);
+        }
+    }
+}

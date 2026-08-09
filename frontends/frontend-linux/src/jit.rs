@@ -1,0 +1,222 @@
+use core::arch::asm;
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use runtime::code::CodeHeapPlatform;
+
+use runtime::memory::{MemoryPerms, SmcPlatform};
+
+use crate::{abi, hostcalls};
+
+#[must_use]
+pub fn linux_code_heap_platform() -> CodeHeapPlatform {
+    CodeHeapPlatform {
+        page_size,
+        map_exec_region,
+        unmap_exec_region,
+        protect_guard_page,
+        begin_write_window,
+        end_write_window,
+        sync_instruction_visibility,
+    }
+}
+
+#[must_use]
+pub fn linux_smc_platform() -> SmcPlatform {
+    SmcPlatform {
+        page_size,
+        protect_page: protect_smc_page,
+        restore_page: restore_smc_page,
+    }
+}
+
+fn page_size() -> usize {
+    hostcalls::page_size() as usize
+}
+
+fn map_exec_region(size_bytes: usize) -> Option<usize> {
+    hostcalls::mmap(
+        ptr::null_mut(),
+        size_bytes,
+        abi::PROT_READ | abi::PROT_WRITE | abi::PROT_EXEC,
+        abi::MAP_PRIVATE | abi::MAP_ANON,
+        -1,
+        0,
+    )
+    .ok()
+    .map(|ptr| ptr as usize)
+}
+
+fn unmap_exec_region(base_addr: usize, size_bytes: usize) -> bool {
+    hostcalls::munmap(base_addr as *mut c_void, size_bytes).is_ok()
+}
+
+fn protect_guard_page(addr: usize, len: usize) {
+    let _ = hostcalls::mprotect(addr as *mut c_void, len, abi::PROT_NONE);
+}
+
+fn protect_smc_page(addr: usize, len: usize, perms: MemoryPerms) -> bool {
+    hostcalls::mprotect(addr as *mut c_void, len, smc_mprotect_bits(perms, false)).is_ok()
+}
+
+fn restore_smc_page(addr: usize, len: usize, perms: MemoryPerms) -> bool {
+    hostcalls::mprotect(addr as *mut c_void, len, smc_mprotect_bits(perms, true)).is_ok()
+}
+
+fn smc_mprotect_bits(perms: MemoryPerms, include_write: bool) -> i32 {
+    let mut prot = 0;
+    if perms.contains(MemoryPerms::READ) {
+        prot |= abi::PROT_READ;
+    }
+    if include_write && perms.contains(MemoryPerms::WRITE) {
+        prot |= abi::PROT_WRITE;
+    }
+    if perms.contains(MemoryPerms::EXEC) {
+        prot |= abi::PROT_EXEC;
+    }
+    prot
+}
+
+fn begin_write_window() {}
+
+fn end_write_window() {}
+
+fn sync_instruction_visibility(addr: usize, len_bytes: usize) {
+    if len_bytes == 0 {
+        return;
+    }
+
+    sync_icache_range(addr, addr.saturating_add(len_bytes));
+}
+
+fn sync_icache_range(start_addr: usize, end_addr: usize) {
+    if end_addr <= start_addr {
+        return;
+    }
+
+    let geometry = cache_geometry();
+
+    // CTR_EL0.IDC: instruction fetch already observes data-cache contents at
+    // the point of unification, so the per-line clean loop is unnecessary.
+    // The dsb still orders the code stores before the icache invalidation.
+    if !geometry.idc {
+        let mut daddr = align_down(start_addr, geometry.dcache_line);
+        while daddr < end_addr {
+            unsafe {
+                // SAFETY: cache maintenance targets the freshly written executable range.
+                asm!("dc cvau, {addr}", addr = in(reg) daddr, options(nostack, preserves_flags));
+            }
+            daddr = daddr.saturating_add(geometry.dcache_line);
+        }
+    }
+    unsafe {
+        // SAFETY: completes/orders the code writes before icache invalidation.
+        asm!("dsb ish", options(nostack, preserves_flags));
+    }
+
+    // CTR_EL0.DIC: instruction fetch is fully coherent and the invalidate
+    // loop can be skipped as well; the trailing dsb+isb stay either way.
+    if !geometry.dic {
+        let mut iaddr = align_down(start_addr, geometry.icache_line);
+        while iaddr < end_addr {
+            unsafe {
+                // SAFETY: invalidates icache lines covering the published range.
+                asm!("ic ivau, {addr}", addr = in(reg) iaddr, options(nostack, preserves_flags));
+            }
+            iaddr = iaddr.saturating_add(geometry.icache_line);
+        }
+    }
+    unsafe {
+        // SAFETY: serializes visibility of freshly published instructions.
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CacheGeometry {
+    dcache_line: usize,
+    icache_line: usize,
+    idc: bool,
+    dic: bool,
+}
+
+fn cache_geometry() -> CacheGeometry {
+    const IDC_FLAG: u32 = 1 << 15;
+    const DIC_FLAG: u32 = 1 << 14;
+    static CACHE_GEOMETRY: AtomicU32 = AtomicU32::new(0);
+
+    let unpack = |packed: u32| CacheGeometry {
+        dcache_line: (packed >> 16) as usize,
+        icache_line: (packed & 0x3FFF) as usize,
+        idc: packed & IDC_FLAG != 0,
+        dic: packed & DIC_FLAG != 0,
+    };
+
+    let packed = CACHE_GEOMETRY.load(Ordering::Relaxed);
+    if packed != 0 {
+        return unpack(packed);
+    }
+
+    let ctr_el0: u64;
+    unsafe {
+        // SAFETY: read-only access to CTR_EL0.
+        asm!("mrs {out}, ctr_el0", out = out(reg) ctr_el0, options(nostack, preserves_flags));
+    }
+
+    let dcache_shift = ((ctr_el0 >> 16) & 0xF) as usize;
+    let icache_shift = (ctr_el0 & 0xF) as usize;
+    let mut packed = (((4u32) << dcache_shift) << 16) | ((4u32) << icache_shift);
+    if (ctr_el0 >> 28) & 1 != 0 {
+        packed |= IDC_FLAG;
+    }
+    if (ctr_el0 >> 29) & 1 != 0 {
+        packed |= DIC_FLAG;
+    }
+    CACHE_GEOMETRY.store(packed, Ordering::Relaxed);
+    unpack(packed)
+}
+
+fn align_down(addr: usize, line: usize) -> usize {
+    addr & !(line.saturating_sub(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtime::code::{CodeHeap, CodeHeapConfig};
+
+    #[test]
+    fn page_size_is_non_zero() {
+        let platform = linux_code_heap_platform();
+        assert!((platform.page_size)() >= 4096);
+    }
+
+    #[test]
+    fn exec_region_maps_and_unmaps() {
+        let platform = linux_code_heap_platform();
+        let size = (platform.page_size)() * 2;
+        let base = (platform.map_exec_region)(size)
+            .unwrap_or_else(|| panic!("exec region mapping failed"));
+
+        unsafe {
+            // SAFETY: base/size comes from a successful executable mapping above.
+            let bytes = core::slice::from_raw_parts_mut(base as *mut u8, size);
+            bytes[0] = 0xAA;
+            bytes[size - 1] = 0x55;
+        }
+
+        assert!((platform.unmap_exec_region)(base, size));
+    }
+
+    #[test]
+    fn code_heap_publishes_with_linux_platform() {
+        let heap = CodeHeap::new(CodeHeapConfig::default(), linux_code_heap_platform());
+        let entry = heap
+            .publish(&[0xD65F03C0])
+            .unwrap_or_else(|err| panic!("publish failed: {err:?}"));
+        assert_ne!(entry.entry.get(), 0);
+        assert_eq!(entry.len_bytes, 4);
+    }
+}

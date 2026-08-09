@@ -1,0 +1,23 @@
+[package]
+name = "translation-replay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "translation-replay"
+path = "src/main.rs"
+
+[dependencies]
+backend-aarch64 = { path = "../backend-aarch64" }
+clap = { version = "4", features = ["derive"] }
+diffuzz = { path = "../diffuzz" }
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "no_std"] }
+rand = "0.9"
+runtime = { path = "../runtime" }
+translation-trace = { path = "../translation-trace" }
+
+[lints]
+workspace = true

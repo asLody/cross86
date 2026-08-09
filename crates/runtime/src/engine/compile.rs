@@ -1,0 +1,346 @@
+use alloc::vec::Vec;
+use core::num::NonZeroU64;
+
+use crate::backend::{
+    Backend, CodeSource, CompileOutput, CompileRequest, ExecutableRange, ExecutionExtent, Frontend,
+    FrontendMemoryError, GuestMode, TranslationContext,
+};
+use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
+use crate::cache::CacheKey;
+use crate::engine::{BlockOrigin, Engine, EngineError};
+use crate::smc::SmcTracker;
+use crate::sync::SpinMutex;
+
+/// Frontend view handed to one compilation. Executable mappings are stable
+/// under the engine's compilation guard, so repeated block discovery can
+/// reuse the most recent mapping without consulting the code cache.
+pub(super) struct CompilationSource<'a, F> {
+    pub(super) inner: &'a F,
+    pub(super) executable_range_cache: SpinMutex<Option<ExecutableRange>>,
+    pub(super) smc_tracker: Option<&'a SpinMutex<SmcTracker>>,
+    pub(super) protect_code_reads: bool,
+}
+
+impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
+    #[inline]
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        if let Some(range) = *self.executable_range_cache.lock()
+            && range.contains(guest_rip)
+        {
+            return Ok(range);
+        }
+
+        let range = self.inner.query_executable_range(guest_rip)?;
+        *self.executable_range_cache.lock() = Some(range);
+        Ok(range)
+    }
+
+    #[inline]
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        if self.protect_code_reads
+            && !dst.is_empty()
+            && let Some(tracker) = self.smc_tracker
+        {
+            tracker
+                .lock()
+                .prepare_code_read(guest_rip, guest_rip.saturating_add(dst.len() as u64));
+        }
+        self.inner.read_code(guest_rip, dst)
+    }
+}
+
+#[inline]
+fn valid_entry_offset(offset: u32, code_len_bytes: u32) -> Option<u32> {
+    (offset < code_len_bytes).then_some(offset)
+}
+
+#[inline]
+fn valid_relative_entry_offset(offset: u32, base: u32, entry_span_bytes: u32) -> Option<u32> {
+    let relative = offset.checked_sub(base)?;
+    (relative < entry_span_bytes).then_some(relative)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PublishedUnit {
+    pub(super) unit: CompiledUnit,
+    len_bytes: u32,
+}
+
+/// The publication outcome of one freshly compiled unit.
+pub(super) enum UnitPublishOutcome {
+    /// The unit entered the cache and downstream consumers were notified.
+    Inserted { primary_block: CompiledBlock },
+    /// The cache kept an existing preferred unit for this primary RIP.
+    KeptExisting { existing_primary: CompiledBlock },
+}
+
+impl<B, F> Engine<B, F>
+where
+    B: Backend,
+    F: Frontend,
+{
+    pub(super) fn publish_output<T: CompileOutput>(
+        &self,
+        request_rip: u64,
+        output: &T,
+    ) -> Result<PublishedUnit, EngineError<B::Error>> {
+        let guest_start = output.guest_start();
+        let guest_end = output.guest_end();
+        if guest_start != request_rip || guest_end <= guest_start {
+            return Err(EngineError::InvalidBlockRange);
+        }
+
+        let published = self
+            .code_heap
+            .publish(output.code_words())
+            .map_err(EngineError::CodeHeapPublish)?;
+        let templates = output.entrypoints();
+        if templates.is_empty()
+            || templates[0].guest_rip != guest_start
+            || templates[0].dispatcher_offset != 0
+            || !templates[0].is_primary()
+        {
+            return Err(EngineError::InvalidBlockRange);
+        }
+        let primary_linked_offset =
+            valid_entry_offset(templates[0].linked_offset, published.len_bytes);
+        let primary_cache_offset =
+            valid_entry_offset(templates[0].cache_offset, published.len_bytes);
+        let code_start = HostBlockId::new(published.entry);
+        let block = CompiledBlock {
+            guest_start,
+            guest_end,
+            code_start,
+            entry: code_start,
+            code_len_bytes: published.len_bytes,
+            instruction_count: output.instruction_count(),
+            chained_entry_offset: primary_linked_offset.unwrap_or(0),
+            direct_link_valid: templates[0].allow_direct_link() && primary_linked_offset.is_some(),
+            cache_entry_valid: primary_cache_offset.is_some(),
+            cache_entry_offset: primary_cache_offset.unwrap_or(0),
+            cut_at_budget: output.cut_at_budget(),
+        };
+
+        let primary_entry_addr = published.entry.get();
+        let mut entries = Vec::new();
+        for template in templates
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|template| template.is_primary())
+        {
+            if template.guest_rip == guest_start
+                || entries
+                    .iter()
+                    .any(|entry: &CompiledBlock| entry.guest_start == template.guest_rip)
+            {
+                return Err(EngineError::InvalidBlockRange);
+            }
+            let Some(dispatcher_offset) =
+                valid_entry_offset(template.dispatcher_offset, published.len_bytes)
+            else {
+                return Err(EngineError::InvalidBlockRange);
+            };
+            let Some(entry_raw) =
+                NonZeroU64::new(primary_entry_addr.wrapping_add(dispatcher_offset as u64))
+            else {
+                return Err(EngineError::InvalidBlockRange);
+            };
+            let entry_span_bytes = published.len_bytes - dispatcher_offset;
+            let linked_offset = valid_relative_entry_offset(
+                template.linked_offset,
+                dispatcher_offset,
+                entry_span_bytes,
+            );
+            let cache_offset = valid_relative_entry_offset(
+                template.cache_offset,
+                dispatcher_offset,
+                entry_span_bytes,
+            );
+            if entries.is_empty() {
+                entries.push(block);
+            }
+            entries.push(CompiledBlock {
+                guest_start: template.guest_rip,
+                guest_end,
+                code_start,
+                entry: HostBlockId::new(entry_raw),
+                code_len_bytes: published.len_bytes,
+                instruction_count: output.instruction_count(),
+                chained_entry_offset: linked_offset.unwrap_or(0),
+                direct_link_valid: template.allow_direct_link() && linked_offset.is_some(),
+                cache_entry_valid: cache_offset.is_some(),
+                cache_entry_offset: cache_offset.unwrap_or(0),
+                cut_at_budget: output.cut_at_budget(),
+            });
+        }
+
+        Ok(PublishedUnit {
+            unit: CompiledUnit::from_primary_entries(
+                block,
+                entries,
+                output.covered_ranges(),
+                output.code_version().cloned(),
+            ),
+            len_bytes: published.len_bytes,
+        })
+    }
+
+    pub(super) fn resolve_instruction(
+        &self,
+        request: CompileRequest,
+        context: TranslationContext,
+    ) -> Result<BlockOrigin, EngineError<B::Error>> {
+        let guest_mode = self.effective_guest_mode(request);
+        let domain = self
+            .domain_for_context(guest_mode, context)
+            .with_extent(ExecutionExtent::Instruction);
+        let key = CacheKey {
+            guest_rip: request.guest_rip,
+            domain,
+        };
+        let _cache_read = self.cache.read_guard();
+        if let Some(ref tracker) = self.smc_tracker {
+            tracker
+                .lock()
+                .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
+        }
+        if let Some(entry) = self.cache.lookup(key) {
+            return Ok(BlockOrigin::Cached(entry));
+        }
+
+        let request = request
+            .with_single_instruction()
+            .with_guest_mode(guest_mode);
+        let source = CompilationSource {
+            inner: &self.frontend,
+            executable_range_cache: SpinMutex::new(None),
+            smc_tracker: self.smc_tracker.as_ref(),
+            protect_code_reads: true,
+        };
+        let compiled = self
+            .backend
+            .compile_in(request, &source, context)
+            .map_err(EngineError::Backend)?;
+        let published = self.publish_output(request.guest_rip, &compiled)?;
+        let primary_block = published.unit.primary_block();
+        let primary_entry_addr = primary_block.entry_addr();
+        let mut compiled = Some(compiled);
+        let (publish_result, _) = self.cache.publish_unit_with(
+            domain,
+            published.unit,
+            |unit| self.retire_cached_unit(unit),
+            |unit| {
+                self.backend.on_ephemeral_block_published(
+                    compiled
+                        .take()
+                        .unwrap_or_else(|| unreachable!("instruction output is published once")),
+                    primary_entry_addr,
+                );
+                if let Some(ref tracker) = self.smc_tracker {
+                    tracker.lock().register_block(
+                        &self.frontend,
+                        primary_entry_addr,
+                        unit.covered_ranges(),
+                    );
+                }
+            },
+        );
+        if publish_result.inserted {
+            Ok(BlockOrigin::Compiled(primary_block))
+        } else {
+            Ok(BlockOrigin::Cached(publish_result.primary))
+        }
+    }
+
+    pub(super) fn compile_ephemeral_instruction(
+        &self,
+        request: CompileRequest,
+        context: TranslationContext,
+    ) -> Result<BlockOrigin, EngineError<B::Error>> {
+        let _cache_read = self.cache.read_guard();
+        let guest_mode = self.effective_guest_mode(request);
+        let request = request
+            .with_single_instruction()
+            .with_guest_mode(guest_mode);
+        let source = CompilationSource {
+            inner: &self.frontend,
+            executable_range_cache: SpinMutex::new(None),
+            smc_tracker: self.smc_tracker.as_ref(),
+            protect_code_reads: false,
+        };
+        let compiled = self
+            .backend
+            .compile_in(request, &source, context)
+            .map_err(EngineError::Backend)?;
+        let published = self.publish_output(request.guest_rip, &compiled)?;
+        let block = published.unit.primary_block();
+        self.backend
+            .on_ephemeral_block_published(compiled, block.entry_addr());
+        Ok(BlockOrigin::Compiled(block))
+    }
+
+    /// Compiles `compile_rip` under `budget` and publishes the result: code
+    /// heap, block cache, retirement of displaced units, observers, backend
+    /// link tables, and SMC tracking. The cache may refuse the unit in favor
+    /// of an existing preferred one; the caller decides what that means for
+    /// its resolve.
+    pub(super) fn compile_and_publish_unit(
+        &self,
+        compile_rip: u64,
+        guest_mode: GuestMode,
+        context: TranslationContext,
+        budget: BlockBudget,
+        code_validation: crate::backend::CodeValidation,
+    ) -> Result<UnitPublishOutcome, EngineError<B::Error>> {
+        let domain = self.domain_for_context(guest_mode, context);
+        let compile_request = self.budget_request(
+            CompileRequest::new(compile_rip)
+                .with_guest_mode(guest_mode)
+                .with_code_validation(code_validation),
+            budget,
+        );
+        let source = CompilationSource {
+            inner: &self.frontend,
+            executable_range_cache: SpinMutex::new(None),
+            smc_tracker: self.smc_tracker.as_ref(),
+            protect_code_reads: true,
+        };
+        let mut compiled = self
+            .backend
+            .compile_in(compile_request, &source, context)
+            .map_err(EngineError::Backend)?;
+
+        let published = self.publish_output(compile_rip, &compiled)?;
+        let primary_block = published.unit.primary_block();
+        let primary_entry_addr = primary_block.entry_addr();
+        let (publish_result, _retired_units) = self.cache.publish_unit_with(
+            domain,
+            published.unit,
+            |unit| self.retire_cached_unit(unit),
+            |unit| {
+                self.backend
+                    .on_code_published(&mut compiled, primary_entry_addr);
+                if let Some(ref tracker) = self.smc_tracker {
+                    tracker.lock().register_block(
+                        &self.frontend,
+                        primary_block.entry_addr(),
+                        unit.covered_ranges(),
+                    );
+                }
+            },
+        );
+        if !publish_result.inserted {
+            return Ok(UnitPublishOutcome::KeptExisting {
+                existing_primary: publish_result.primary.block,
+            });
+        }
+
+        self.backend
+            .on_block_published(compiled, primary_entry_addr);
+        Ok(UnitPublishOutcome::Inserted { primary_block })
+    }
+}

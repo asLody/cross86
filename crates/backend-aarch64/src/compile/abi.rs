@@ -1,0 +1,1980 @@
+use alloc::vec::Vec;
+
+use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
+use aarch64_codegen::{
+    Aarch64Features, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
+    CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, RegisterBank, RegisterSet, VectorClass,
+};
+use aarch64_ir::{
+    ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
+};
+use iced_x86::FlowControl;
+use runtime::callret::CALLRET_STACK_ENTRY_SIZE;
+use runtime::code::{
+    CodeVersion, EntrypointTemplate, JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN,
+    JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
+};
+use runtime::compile::CompileRequest;
+use runtime::context::GuestContextLayout;
+use runtime::execution::{
+    EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitTag, IntegerDivide, LegacyStateFormat,
+    encode_host_exit,
+};
+use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
+use runtime::ret_cache::{RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_SHIFT};
+
+use crate::config::{FpAccuracy, HostFeatures, RegisterConstraints};
+use crate::link::PendingLink;
+use crate::shared::abi::JIT_ABI;
+use crate::shared::error::BackendError;
+
+use super::decode::DecodedSuperBlock;
+use super::output::Aarch64CompileOutput;
+use super::tso::TsoPatch;
+
+const STATE_BASE: u8 = JIT_ABI.state;
+const CODEGEN_RESULT: u8 = JIT_ABI.result;
+const CACHE_ADDR: u8 = JIT_ABI.cache;
+const ABI_SCRATCH: u8 = JIT_ABI.resolver;
+const TARGET_SCRATCH: u8 = JIT_ABI.target;
+const STUB_ARG: u8 = JIT_ABI.stub_arg;
+const CALLRET_SP: u8 = JIT_ABI.callret;
+const FLAG_PF: u8 = JIT_ABI.pf;
+const FLAG_AF: u8 = JIT_ABI.af;
+const CALLRET_STEP: i32 = (CALLRET_STACK_ENTRY_SIZE / 8) as i32;
+const HOST_CALLEE_GPRS: [u8; 12] = JIT_ABI.dispatch_saved;
+const HOST_CALLEE_VECTORS: [u8; 8] = JIT_ABI.dispatch_saved_vectors;
+const HOST_GPR_SAVE_SLOTS: i32 = HOST_CALLEE_GPRS.len() as i32;
+const HOST_VECTOR_SAVE_SLOTS: i32 = HOST_CALLEE_VECTORS.len() as i32 * 2;
+const HOST_FP_SAVE_SLOTS: i32 = 2;
+const HOST_FP_SAVE_SLOT: i32 = HOST_GPR_SAVE_SLOTS + HOST_VECTOR_SAVE_SLOTS;
+const HOST_FP_SAVE_OFFSET: i32 = HOST_FP_SAVE_SLOT * 8;
+const HOST_SAVE_SLOTS: i32 = HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS;
+const ABI_ARG0: u8 = 0;
+const ABI_ARG1: u8 = 1;
+const ABI_ARG2: u8 = 2;
+const ALLOCATABLE_GPRS: u32 = JIT_ABI.allocatable;
+const SCRATCH_GPRS: u32 = JIT_ABI.scratch;
+const INLINE_CACHE_PATCH_WORDS: u8 = 8;
+const INLINE_CALL_PATCH_WORDS: u8 = 12;
+const MAX_INLINE_PATCH_WORDS: usize = 32;
+// The tagged patch pointer precedes three miss instructions and the 12-byte record.
+
+const _: () = assert!(CALLRET_STACK_ENTRY_SIZE == 16);
+const _: () = assert!(GuestContextLayout::RET_CACHE_PTR % 8 == 0);
+const _: () = assert!(GuestContextLayout::RET_CACHE_MASK == GuestContextLayout::RET_CACHE_PTR + 8);
+const _: () = assert!(GuestContextLayout::RET_CACHE_PTR / 8 < 64);
+const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);
+const _: () = assert!(GuestContextLayout::XMM_BASE / 16 + 14 < 64);
+const _: () = assert!(HOST_SAVE_SLOTS % 2 == 0);
+
+struct PatchWords {
+    words: [u32; MAX_INLINE_PATCH_WORDS],
+    len: usize,
+}
+
+struct CallPatch<'a> {
+    exit: CompiledExit,
+    decoded: &'a DecodedSuperBlock,
+    frame: u32,
+    start: usize,
+    continuation: Option<usize>,
+    code_start: usize,
+}
+
+const LINK_VENEER_WORDS: usize = 4;
+
+impl PatchWords {
+    const fn new() -> Self {
+        Self {
+            words: [0; MAX_INLINE_PATCH_WORDS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, word: u32) -> bool {
+        let Some(slot) = self.words.get_mut(self.len) else {
+            return false;
+        };
+        *slot = word;
+        self.len += 1;
+        true
+    }
+
+    fn emit(
+        &mut self,
+        emit: impl FnOnce(&mut CodeWriter<'_>) -> Result<(), AssembleError>,
+    ) -> Result<(), BackendError> {
+        let mut writer = CodeWriter::new(&mut self.words[self.len..]);
+        emit(&mut writer).map_err(BackendError::AbiAssembly)?;
+        self.len += writer.pos();
+        Ok(())
+    }
+
+    fn set(&mut self, index: usize, word: u32) {
+        self.words[index] = word;
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        &self.words[..self.len]
+    }
+}
+
+pub(super) struct RuntimeAbi;
+
+pub(super) struct EntryGuard {
+    version: CodeVersion,
+    words: Vec<u32>,
+    mismatches: [(usize, u8); 2],
+}
+
+impl EntryGuard {
+    pub(super) fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    fn new(version: CodeVersion) -> Result<Self, BackendError> {
+        let [range] = version.ranges() else {
+            return Err(BackendError::InvalidCodeVersion);
+        };
+        if range.bytes().is_empty() {
+            return Err(BackendError::InvalidCodeVersion);
+        }
+
+        let mut storage = [0_u32; 64];
+        let mut writer = CodeWriter::new(&mut storage);
+        writer
+            .emit_mov_imm(ABI_SCRATCH, true, range.guest_start() as i64)
+            .map_err(BackendError::AbiAssembly)?;
+        jit!(writer
+            ; mov W(CODEGEN_RESULT), WZR
+            ; mov W(CACHE_ADDR), WZR
+        )
+        .map_err(BackendError::AbiAssembly)?;
+
+        let chunks = range.bytes().len() / 8;
+        if chunks != 0 {
+            writer
+                .emit_mov_imm(30, true, chunks as i64)
+                .map_err(BackendError::AbiAssembly)?;
+            let loop_head = writer.pos();
+            jit!(writer
+                ; ldr X(TARGET_SCRATCH), [X(ABI_SCRATCH)], #8_i64
+                ; crc32x W(CACHE_ADDR), W(CACHE_ADDR), X(TARGET_SCRATCH)
+                ; crc32cx W(CODEGEN_RESULT), W(CODEGEN_RESULT), X(TARGET_SCRATCH)
+                ; sub X(30), X(30), #1
+            )
+            .map_err(BackendError::AbiAssembly)?;
+            let branch = writer.pos();
+            writer
+                .emit_word(enc::cbnz(1, 30, branch19_delta(branch, loop_head)?))
+                .map_err(BackendError::AbiAssembly)?;
+        }
+
+        let remainder = range.bytes().len() & 7;
+        if remainder & 4 != 0 {
+            jit!(writer
+                ; ldr W(TARGET_SCRATCH), [X(ABI_SCRATCH)], #4_i64
+                ; crc32w W(CACHE_ADDR), W(CACHE_ADDR), W(TARGET_SCRATCH)
+                ; crc32cw W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TARGET_SCRATCH)
+            )
+            .map_err(BackendError::AbiAssembly)?;
+        }
+        if remainder & 2 != 0 {
+            jit!(writer
+                ; ldrh W(TARGET_SCRATCH), [X(ABI_SCRATCH)], #2_i64
+                ; crc32h W(CACHE_ADDR), W(CACHE_ADDR), W(TARGET_SCRATCH)
+                ; crc32ch W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TARGET_SCRATCH)
+            )
+            .map_err(BackendError::AbiAssembly)?;
+        }
+        if remainder & 1 != 0 {
+            jit!(writer
+                ; ldrb W(TARGET_SCRATCH), [X(ABI_SCRATCH)]
+                ; crc32b W(CACHE_ADDR), W(CACHE_ADDR), W(TARGET_SCRATCH)
+                ; crc32cb W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TARGET_SCRATCH)
+            )
+            .map_err(BackendError::AbiAssembly)?;
+        }
+
+        let expected_crc = crc32(range.bytes(), 0xedb8_8320);
+        writer
+            .emit_mov_imm(ABI_SCRATCH, false, i64::from(expected_crc))
+            .map_err(BackendError::AbiAssembly)?;
+        jit!(writer; eor W(CACHE_ADDR), W(CACHE_ADDR), W(ABI_SCRATCH))
+            .map_err(BackendError::AbiAssembly)?;
+        let crc_mismatch = writer.pos();
+        writer
+            .emit_word(enc::cbnz(0, CACHE_ADDR.into(), 0))
+            .map_err(BackendError::AbiAssembly)?;
+
+        let expected_crc_c = crc32(range.bytes(), 0x82f6_3b78);
+        writer
+            .emit_mov_imm(ABI_SCRATCH, false, i64::from(expected_crc_c))
+            .map_err(BackendError::AbiAssembly)?;
+        jit!(writer; eor W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(ABI_SCRATCH))
+            .map_err(BackendError::AbiAssembly)?;
+        let crc_c_mismatch = writer.pos();
+        writer
+            .emit_word(enc::cbnz(0, CODEGEN_RESULT.into(), 0))
+            .map_err(BackendError::AbiAssembly)?;
+
+        let len = writer.pos();
+        drop(writer);
+        Ok(Self {
+            version,
+            words: storage[..len].to_vec(),
+            mismatches: [(crc_mismatch, CACHE_ADDR), (crc_c_mismatch, CODEGEN_RESULT)],
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RuntimeStubs {
+    words: Vec<u32>,
+    dispatch_offset: u32,
+    link_offset: u32,
+    resolver_offset: u32,
+    indirect_miss_offset: u32,
+    call_miss_offset: u32,
+    return_miss_offset: u32,
+    return_offset: u32,
+    recovery_offset: u32,
+}
+
+impl RuntimeStubs {
+    pub(crate) fn new(features: HostFeatures) -> Self {
+        let afp = features.contains(HostFeatures::AFP);
+        let mut words = Vec::with_capacity(128);
+        let dispatch_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_dispatch_entry(&mut words, afp)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let miss_veneers = [
+            (JIT_MISS_INDIRECT_TOKEN, words.len()),
+            (JIT_MISS_CALL_TOKEN, words.len() + 2),
+            (JIT_MISS_RETURN_TOKEN, words.len() + 4),
+        ];
+        for (token, _) in miss_veneers {
+            words.push(enc::movz(1, STUB_ARG.into(), token as u32, 0));
+            words.push(enc::b(0));
+        }
+        let resolver = words.len();
+        let link_offset =
+            byte_offset(resolver).unwrap_or_else(|_| unreachable!("shared code is small"));
+        let resolver_offset =
+            byte_offset(resolver).unwrap_or_else(|_| unreachable!("shared code is small"));
+        for (_, veneer) in miss_veneers {
+            words[veneer + 1] = enc::b(
+                branch_delta(veneer + 1, resolver)
+                    .unwrap_or_else(|_| unreachable!("shared code is small")),
+            );
+        }
+        words.push(enc::orr_shifted(1, 30, 31, STUB_ARG.into(), 0, 0));
+        emit_guest_fp_leave(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        emit_guest_store(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let return_branches = emit_resolver_call(&mut words, afp)
+            .unwrap_or_else(|_| unreachable!("shared resolver branches are encodable"));
+        let return_word = words.len();
+        let return_offset =
+            byte_offset(return_word).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_guest_fp_leave(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        emit_guest_store(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let return_to_host = words.len();
+        words.push(enc::b(0));
+        let recovery_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_guest_fp_leave(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        let host_return = words.len();
+        emit_host_return(&mut words);
+        words[return_to_host] = enc::b(
+            branch_delta(return_to_host, host_return)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+        );
+        for (branch, register) in return_branches {
+            words[branch] = enc::cbz(
+                1,
+                register.into(),
+                branch19_delta(branch, host_return)
+                    .unwrap_or_else(|_| unreachable!("shared code is small")),
+            );
+        }
+        Self {
+            words,
+            dispatch_offset,
+            link_offset,
+            resolver_offset,
+            indirect_miss_offset: byte_offset(miss_veneers[0].1)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+            call_miss_offset: byte_offset(miss_veneers[1].1)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+            return_miss_offset: byte_offset(miss_veneers[2].1)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+            return_offset,
+            recovery_offset,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    #[inline]
+    pub(crate) const fn dispatch_entry(&self, base: u64) -> u64 {
+        base + self.dispatch_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn resolver_entry(&self, base: u64) -> u64 {
+        base + self.resolver_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn link_entry(&self, base: u64) -> u64 {
+        base + self.link_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn indirect_miss_entry(&self, base: u64) -> u64 {
+        base + self.indirect_miss_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn call_miss_entry(&self, base: u64) -> u64 {
+        base + self.call_miss_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn return_miss_entry(&self, base: u64) -> u64 {
+        base + self.return_miss_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn return_entry(&self, base: u64) -> u64 {
+        base + self.return_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn recovery_entry(&self, base: u64) -> u64 {
+        base + self.recovery_offset as u64
+    }
+}
+
+impl RuntimeAbi {
+    pub(super) fn entry_guard(version: CodeVersion) -> Result<EntryGuard, BackendError> {
+        EntryGuard::new(version)
+    }
+
+    pub(super) fn compile_config(
+        features: HostFeatures,
+        accuracy: FpAccuracy,
+        interrupt_polling: bool,
+        constraints: RegisterConstraints,
+    ) -> CompileConfig {
+        let gprs = RegisterBank::new(
+            register_set::<GprClass>(ALLOCATABLE_GPRS & !constraints.gprs()),
+            register_set::<GprClass>(SCRATCH_GPRS),
+        )
+        .unwrap_or_else(|| unreachable!("runtime GPR banks are disjoint"));
+        let vectors = RegisterBank::new(
+            register_set::<VectorClass>(JIT_ABI.vector_allocatable & !constraints.vectors()),
+            register_set::<VectorClass>(JIT_ABI.vector_scratch),
+        )
+        .unwrap_or_else(|| unreachable!("runtime vector banks are disjoint"));
+        let result = gpr(CODEGEN_RESULT);
+        let state_base = gpr(STATE_BASE);
+        let config = CompileConfig::new(gprs, vectors, result, state_base)
+            .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"));
+        let mut codegen_features = Aarch64Features::BASELINE;
+        if features.contains(HostFeatures::RCPC) {
+            codegen_features = codegen_features.union(Aarch64Features::RCPC);
+        }
+        if features.contains(HostFeatures::RCPC2) {
+            codegen_features = codegen_features.union(Aarch64Features::RCPC2);
+        }
+        if features.contains(HostFeatures::LSE) {
+            codegen_features = codegen_features.union(Aarch64Features::LSE);
+        }
+        if features.contains(HostFeatures::FRINTTS) {
+            codegen_features = codegen_features.union(Aarch64Features::FRINTTS);
+        }
+        if features.contains(HostFeatures::FLAGM) {
+            codegen_features = codegen_features.union(Aarch64Features::FLAGM);
+        }
+        if features.contains(HostFeatures::FLAGM2) {
+            codegen_features = codegen_features.union(Aarch64Features::FLAGM2);
+        }
+        if features.contains(HostFeatures::AFP) {
+            codegen_features = codegen_features.union(Aarch64Features::AFP);
+        }
+        if features.contains(HostFeatures::RPRES) {
+            codegen_features = codegen_features.union(Aarch64Features::RPRES);
+        }
+        if features.contains(HostFeatures::RDRAND) {
+            codegen_features = codegen_features.union(Aarch64Features::RNG);
+        }
+        if features.contains(HostFeatures::CACHE_MAINTENANCE) {
+            codegen_features = codegen_features.union(Aarch64Features::CACHE_MAINTENANCE);
+        }
+        if features.contains(HostFeatures::CRC32) {
+            codegen_features = codegen_features.union(Aarch64Features::CRC32);
+        }
+        if features.contains(HostFeatures::FP16) {
+            codegen_features = codegen_features.union(Aarch64Features::FP16);
+        }
+        if features.contains(HostFeatures::FCMA) {
+            codegen_features = codegen_features.union(Aarch64Features::FCMA);
+        }
+        let config = config
+            .with_features(codegen_features)
+            .with_indirect_exit_patch_words(INLINE_CACHE_PATCH_WORDS)
+            .with_call_exit_patch_words(INLINE_CALL_PATCH_WORDS);
+        let config = if accuracy == FpAccuracy::Exact {
+            config.with_fp_exception_mask(aarch64_codegen::StateOffset::new(
+                GuestContextLayout::MXCSR_UNMASKED_FPSR as u32,
+            ))
+        } else {
+            config
+        };
+        if interrupt_polling {
+            config.with_interrupt_poll(aarch64_codegen::InterruptPoll::new(
+                aarch64_codegen::StateOffset::new(GuestContextLayout::INTERRUPT_DOORBELL as u32),
+                0xcafe,
+            ))
+        } else {
+            config
+        }
+    }
+
+    pub(super) fn prologue_words(spill_bytes: u32) -> Option<usize> {
+        let frame = align_frame(spill_bytes).ok()?;
+        Some(3 + (frame as usize).div_ceil(4095))
+    }
+
+    pub(super) fn lower(
+        code: CompiledCode,
+        request: CompileRequest,
+        decoded: &DecodedSuperBlock,
+        guard: Option<EntryGuard>,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
+        let CompiledCodeParts {
+            mut words,
+            mut storage,
+            code_word_offset,
+            body_word_offset,
+            spill_bytes,
+            entry_nzcv_live,
+            block_entries,
+            exits,
+            faults,
+            tso_patches: pending_tso_patches,
+            statepoints,
+            recovery_values,
+            flag_recipes,
+            recovery_immediates,
+            mut source_map,
+        } = code.into_parts();
+        let spill_frame = align_frame(spill_bytes)?;
+        let exit_count = u16::try_from(exits.len()).unwrap_or(u16::MAX);
+        let frame = spill_frame;
+        let body_start = code_word_offset
+            .checked_add(body_word_offset)
+            .ok_or(BackendError::CodeTooLarge)?;
+        let prologue = emit_block_prologue(
+            &mut words[code_word_offset..body_start],
+            frame,
+            guard.as_ref(),
+        )?;
+        let _ = entry_nzcv_live;
+        let body_word_offset =
+            u32::try_from(body_word_offset).map_err(|_| BackendError::CodeTooLarge)?;
+        if !source_map.shift_words(body_word_offset) {
+            return Err(BackendError::CodeTooLarge);
+        }
+        let epilogue_offset = published_byte_offset(code_word_offset, words.len())?;
+        if !faults.is_empty() {
+            emit_frame_close(&mut words, frame);
+            emit_shared_tail(&mut words, GuestContextLayout::JIT_RECOVERY_ENTRY)?;
+        }
+
+        let mut pending_links = Vec::new();
+        // Within a unit, return tails differ only by the target register.
+        let mut return_stubs = [None; 32];
+        for exit in &exits {
+            let branch = body_start
+                .checked_add(exit.word_offset() as usize)
+                .ok_or(BackendError::CodeTooLarge)?;
+            if words.get(branch) != Some(&enc::ret(30)) {
+                return Err(BackendError::ExitSite {
+                    word_offset: exit.word_offset(),
+                });
+            }
+            if request.single_instruction {
+                let stub = words.len();
+                words[branch] = enc::b(branch_delta(branch, stub)?);
+                emit_runtime_exit(&mut words, *exit, decoded, frame)?;
+                continue;
+            }
+            if exit.reason() == ExitReason::Return
+                && try_emit_inline_ret(&mut words, *exit, decoded, frame, branch)?
+            {
+                continue;
+            }
+            if exit.reason() == ExitReason::Call
+                && matches!(exit.target(), CompiledExitTarget::Register(_))
+            {
+                let return_rip = decoded
+                    .next_ip(exit.guest_ip())
+                    .ok_or(BackendError::EmptyBlock)?;
+                let continuation = if return_rip == request.guest_rip {
+                    Some(body_start)
+                } else {
+                    block_entries
+                        .iter()
+                        .find(|entry| entry.guest_ip() == return_rip)
+                        .map(|entry| body_start + entry.word_offset() as usize)
+                };
+                if try_emit_inline_call(
+                    &mut words,
+                    &mut pending_links,
+                    CallPatch {
+                        exit: *exit,
+                        decoded,
+                        frame,
+                        start: branch,
+                        continuation,
+                        code_start: code_word_offset,
+                    },
+                )? {
+                    continue;
+                }
+            }
+            if exit.reason() == ExitReason::Indirect
+                && try_emit_inline_cached_exit(&mut words, *exit, decoded, frame, branch)?
+            {
+                continue;
+            }
+            if exit.reason() == ExitReason::Return {
+                let target = cache_target(*exit).ok_or(BackendError::ExitSite {
+                    word_offset: exit.word_offset(),
+                })?;
+                if let Some(stub) = return_stubs[target.index() as usize] {
+                    words[branch] = enc::b(branch_delta(branch, stub)?);
+                    continue;
+                }
+            }
+            let stub = words.len();
+            words[branch] = enc::b(branch_delta(branch, stub)?);
+            if exit.reason() == ExitReason::Call {
+                let return_rip = decoded
+                    .next_ip(exit.guest_ip())
+                    .ok_or(BackendError::EmptyBlock)?;
+                let continuation = if return_rip == request.guest_rip {
+                    Some(body_start)
+                } else {
+                    block_entries
+                        .iter()
+                        .find(|entry| entry.guest_ip() == return_rip)
+                        .map(|entry| body_start + entry.word_offset() as usize)
+                };
+                emit_call(
+                    &mut words,
+                    *exit,
+                    decoded,
+                    frame,
+                    continuation,
+                    &mut pending_links,
+                    code_word_offset,
+                )?;
+            } else if exit.reason() == ExitReason::Return {
+                emit_ret(&mut words, *exit, decoded, frame)?;
+                let target = cache_target(*exit)
+                    .unwrap_or_else(|| unreachable!("return exits always have a register target"));
+                return_stubs[target.index() as usize] = Some(stub);
+            } else if link_target(*exit).is_some() {
+                pending_links.push(emit_link_exit(
+                    &mut words,
+                    *exit,
+                    decoded,
+                    frame,
+                    branch,
+                    code_word_offset,
+                )?);
+            } else if cache_target(*exit).is_some() {
+                emit_cached_exit(&mut words, *exit, decoded, frame, body_start)?;
+            } else {
+                emit_runtime_exit(&mut words, *exit, decoded, frame)?;
+            }
+        }
+        let tso_patches = emit_tso_fallbacks(
+            &mut words,
+            body_start,
+            &pending_tso_patches,
+            code_word_offset,
+        )?;
+        if let Some(guard) = &guard {
+            let mismatch = words.len();
+            for &(relative, register) in &guard.mismatches {
+                let branch = code_word_offset
+                    .checked_add(3)
+                    .and_then(|start| start.checked_add(relative))
+                    .ok_or(BackendError::CodeTooLarge)?;
+                words[branch] = enc::cbnz(0, register.into(), branch19_delta(branch, mismatch)?);
+            }
+            emit_code_changed_exit(&mut words, request.guest_rip)?;
+        }
+        let mut entrypoints = Vec::with_capacity(block_entries.len() + 1);
+        entrypoints.push(EntrypointTemplate::primary_direct(
+            request.guest_rip,
+            0,
+            prologue,
+            prologue,
+        ));
+        for entry in block_entries {
+            let body = body_start
+                .checked_add(entry.word_offset() as usize)
+                .ok_or(BackendError::CodeTooLarge)?;
+            entrypoints.push(emit_runtime_entry(
+                &mut words,
+                entry.guest_ip(),
+                body,
+                frame,
+                code_word_offset,
+            )?);
+        }
+        storage.update(&words);
+        Ok(Aarch64CompileOutput {
+            code_words: words,
+            code_storage: storage,
+            code_word_offset,
+            guest_start: request.guest_rip,
+            guest_end: decoded.guest_end(),
+            instruction_count: u16::try_from(decoded.instruction_count()).unwrap_or(u16::MAX),
+            exit_count,
+            cut_at_budget: decoded.cut_at_budget(),
+            covered_ranges: decoded.covered_ranges().to_vec(),
+            epilogue_offset,
+            entrypoints,
+            body_word_offset,
+            frame_bytes: spill_frame,
+            faults,
+            tso_patches,
+            statepoints,
+            recovery_values,
+            flag_recipes,
+            recovery_immediates,
+            source_map,
+            pending_links,
+            code_version: guard.map(|guard| guard.version),
+        })
+    }
+}
+
+fn emit_block_prologue(
+    words: &mut [u32],
+    frame: u32,
+    guard: Option<&EntryGuard>,
+) -> Result<u32, BackendError> {
+    let linked = 3_usize;
+    let guard_words = guard.map_or(0, |guard| guard.words.len());
+    let frame_words = (frame as usize).div_ceil(4095);
+    if words.len() < linked + guard_words + frame_words {
+        return Err(BackendError::CodeTooLarge);
+    }
+    words[..linked].copy_from_slice(&dispatch_words(0, linked)?);
+    if let Some(guard) = guard {
+        words[linked..linked + guard_words].copy_from_slice(&guard.words);
+    }
+    let mut remaining = frame;
+    for word in &mut words[linked + guard_words..linked + guard_words + frame_words] {
+        let step = remaining.min(4095);
+        *word = enc::sub_imm(1, 31, 31, step, 0);
+        remaining -= step;
+    }
+    words[linked + guard_words + frame_words..].fill(enc::nop());
+    debug_assert_eq!(remaining, 0);
+    byte_offset(linked)
+}
+
+fn emit_runtime_entry(
+    words: &mut Vec<u32>,
+    guest_rip: u64,
+    body: usize,
+    frame: u32,
+    code_start: usize,
+) -> Result<EntrypointTemplate, BackendError> {
+    let dispatcher = words.len();
+    let linked = dispatcher
+        .checked_add(3)
+        .ok_or(BackendError::CodeTooLarge)?;
+    words.extend_from_slice(&dispatch_words(dispatcher, linked)?);
+    emit_frame_open(words, frame);
+    let branch = words.len();
+    words.push(enc::b(branch_delta(branch, body)?));
+    let dispatcher_offset = published_byte_offset(code_start, dispatcher)?;
+    let linked_offset = published_byte_offset(code_start, linked)?;
+    Ok(EntrypointTemplate::primary(
+        guest_rip,
+        dispatcher_offset,
+        linked_offset,
+        linked_offset,
+        true,
+    ))
+}
+
+fn dispatch_words(dispatcher: usize, linked: usize) -> Result<[u32; 3], BackendError> {
+    Ok([
+        enc::adr(STUB_ARG.into(), adr_delta(dispatcher, linked)?),
+        enc::ldr_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            ABI_ARG0.into(),
+            scaled_offset(GuestContextLayout::JIT_DISPATCH_ENTRY, 8)?,
+        ),
+        enc::br(ABI_SCRATCH.into()),
+    ])
+}
+
+fn emit_tso_fallbacks(
+    words: &mut Vec<u32>,
+    body_start: usize,
+    pending: &[CompiledTsoPatch],
+    code_start: usize,
+) -> Result<Vec<TsoPatch>, BackendError> {
+    let mut patches = Vec::with_capacity(pending.len());
+    for patch in pending {
+        match *patch {
+            CompiledTsoPatch::Load {
+                fault_word_offset,
+                barrier_word_offset,
+                relaxed_word,
+            } => {
+                let fault = add_word_offset(body_start, fault_word_offset)?;
+                let barrier = add_word_offset(body_start, barrier_word_offset)?;
+                let resume = barrier.checked_add(1).ok_or(BackendError::CodeTooLarge)?;
+                let fallback = words.len();
+                words.push(relaxed_word);
+                words.push(enc::dmb(0x9));
+                words.push(enc::b(branch_delta(fallback + 2, resume)?));
+                patches.push(TsoPatch::Load {
+                    fault_offset: published_byte_offset(code_start, fault)?,
+                    barrier_offset: published_byte_offset(code_start, barrier)?,
+                    fallback_offset: published_byte_offset(code_start, fallback)?,
+                    relaxed_word,
+                });
+            }
+            CompiledTsoPatch::Store {
+                fault_word_offset,
+                resume_word_offset,
+                relaxed_word,
+            } => {
+                let fault = add_word_offset(body_start, fault_word_offset)?;
+                let resume = add_word_offset(body_start, resume_word_offset)?;
+                let fallback = words.len();
+                words.push(enc::dmb(0xb));
+                words.push(relaxed_word);
+                words.push(enc::b(branch_delta(fallback + 2, resume)?));
+                patches.push(TsoPatch::Store {
+                    fault_offset: published_byte_offset(code_start, fault)?,
+                    fallback_offset: published_byte_offset(code_start, fallback)?,
+                    branch_word: enc::b(branch_delta(fault, fallback)?),
+                });
+            }
+        }
+    }
+    Ok(patches)
+}
+
+fn add_word_offset(base: usize, offset: u32) -> Result<usize, BackendError> {
+    base.checked_add(offset as usize)
+        .ok_or(BackendError::CodeTooLarge)
+}
+
+fn link_target(exit: CompiledExit) -> Option<u64> {
+    match (exit.reason(), exit.target()) {
+        (ExitReason::Direct | ExitReason::Call, CompiledExitTarget::Guest(target)) => Some(target),
+        _ => None,
+    }
+}
+
+fn cache_target(exit: CompiledExit) -> Option<Gpr> {
+    match (exit.reason(), exit.target()) {
+        (
+            ExitReason::Indirect | ExitReason::Call | ExitReason::Return,
+            CompiledExitTarget::Register(register),
+        ) => Some(register),
+        _ => None,
+    }
+}
+
+fn emit_link_exit(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    frame: u32,
+    branch: usize,
+    code_start: usize,
+) -> Result<PendingLink, BackendError> {
+    emit_exit_prefix(words, frame);
+    let patch = (frame == 0).then_some(branch);
+    emit_link(words, exit, decoded, patch, code_start)
+}
+
+fn emit_link(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    direct_patch: Option<usize>,
+    code_start: usize,
+) -> Result<PendingLink, BackendError> {
+    let patch = direct_patch.unwrap_or_else(|| {
+        let patch = words.len();
+        words.push(if exit.reason() == ExitReason::Call {
+            enc::bl(1)
+        } else {
+            enc::b(1)
+        });
+        patch
+    });
+    let fallback_word = *words.get(patch).ok_or(BackendError::CodeTooLarge)?;
+    let site = words.len();
+    emit_link_miss(words, site)?;
+    let veneer = emit_link_veneer(words, code_start)?;
+
+    Ok(PendingLink {
+        site_offset: published_byte_offset(code_start, site)?,
+        patch_offset: published_byte_offset(code_start, patch)?,
+        veneer_offset: published_byte_offset(code_start, veneer)?,
+        fallback_word,
+        target_rip: link_target(exit).unwrap_or_else(|| {
+            unreachable!("only statically targeted direct and call exits are linkable")
+        }),
+        exit_rip: exit.guest_ip().unwrap_or(decoded.guest_start()),
+        exit_tag: exit_tag(exit, decoded),
+    })
+}
+
+fn emit_cached_exit(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    frame: u32,
+    _body_start: usize,
+) -> Result<(), BackendError> {
+    emit_exit_prefix(words, frame);
+    emit_cache(words, exit, decoded)
+}
+
+fn try_emit_inline_cached_exit(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    _decoded: &DecodedSuperBlock,
+    frame: u32,
+    patch_start: usize,
+) -> Result<bool, BackendError> {
+    let patch_words = usize::from(exit.patch_words());
+    if patch_words <= 1 {
+        return Ok(false);
+    }
+    let patch_end = patch_start
+        .checked_add(patch_words)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if words.get(patch_start) != Some(&enc::ret(30))
+        || words
+            .get(patch_start + 1..patch_end)
+            .is_none_or(|padding| padding.iter().any(|word| *word != enc::nop()))
+    {
+        return Err(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        });
+    }
+
+    let target = cache_target(exit)
+        .unwrap_or_else(|| unreachable!("only dynamic indirect exits use cache patchpoints"));
+    let mut hot = PatchWords::new();
+    let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
+    if !emit_frame_close_patch(&mut hot, frame) || !hot.push(enc::br(ABI_SCRATCH.into())) {
+        return Ok(false);
+    }
+
+    let runtime = words.len();
+    emit_exit_prefix(words, frame);
+    emit_cache_miss(words, exit)?;
+
+    hot.set(
+        tag_miss,
+        enc::cbnz(
+            1,
+            CACHE_ADDR.into(),
+            branch19_delta(patch_start + tag_miss, runtime)?,
+        ),
+    );
+    let patch = words
+        .get_mut(patch_start..patch_end)
+        .ok_or(BackendError::CodeTooLarge)?;
+    patch.fill(enc::nop());
+    patch[..hot.len].copy_from_slice(hot.as_slice());
+    Ok(true)
+}
+
+fn try_emit_inline_ret(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    frame: u32,
+    patch_start: usize,
+) -> Result<bool, BackendError> {
+    let patch_words = usize::from(exit.patch_words());
+    if patch_words <= 1 {
+        return Ok(false);
+    }
+    let patch_end = patch_start
+        .checked_add(patch_words)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if words.get(patch_start) != Some(&enc::ret(30))
+        || words
+            .get(patch_start + 1..patch_end)
+            .is_none_or(|padding| padding.iter().any(|word| *word != enc::nop()))
+    {
+        return Err(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        });
+    }
+
+    let target = cache_target(exit).ok_or(BackendError::ExitSite {
+        word_offset: exit.word_offset(),
+    })?;
+    let mut hot = PatchWords::new();
+    if !emit_frame_close_patch(&mut hot, frame)
+        || !hot.push(enc::ldp_post(
+            1,
+            ABI_SCRATCH.into(),
+            TARGET_SCRATCH.into(),
+            CALLRET_SP.into(),
+            CALLRET_STEP,
+        ))
+        || !hot.push(enc::sub_shifted(
+            1,
+            ABI_SCRATCH.into(),
+            ABI_SCRATCH.into(),
+            target.index().into(),
+            0,
+            0,
+        ))
+    {
+        return Ok(false);
+    }
+    let mismatch = hot.len;
+    if !hot.push(enc::cbnz(1, ABI_SCRATCH.into(), 0)) || !hot.push(enc::br(TARGET_SCRATCH.into())) {
+        return Ok(false);
+    }
+
+    let fallback = words.len();
+    emit_cache(words, exit, decoded)?;
+    hot.set(
+        mismatch,
+        enc::cbnz(
+            1,
+            ABI_SCRATCH.into(),
+            branch19_delta(patch_start + mismatch, fallback)?,
+        ),
+    );
+    let patch = words
+        .get_mut(patch_start..patch_end)
+        .ok_or(BackendError::CodeTooLarge)?;
+    patch.fill(enc::nop());
+    patch[..hot.len].copy_from_slice(hot.as_slice());
+    Ok(true)
+}
+
+fn try_emit_inline_call(
+    words: &mut Vec<u32>,
+    links: &mut Vec<PendingLink>,
+    site: CallPatch<'_>,
+) -> Result<bool, BackendError> {
+    let CallPatch {
+        exit,
+        decoded,
+        frame,
+        start: patch_start,
+        continuation: local_continuation,
+        code_start,
+    } = site;
+    let patch_words = usize::from(exit.patch_words());
+    if patch_words <= 1 {
+        return Ok(false);
+    }
+    let patch_end = patch_start
+        .checked_add(patch_words)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if words.get(patch_start) != Some(&enc::ret(30))
+        || words
+            .get(patch_start + 1..patch_end)
+            .is_none_or(|padding| padding.iter().any(|word| *word != enc::nop()))
+    {
+        return Err(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        });
+    }
+
+    let target = cache_target(exit).ok_or(BackendError::ExitSite {
+        word_offset: exit.word_offset(),
+    })?;
+    let return_address = exit.return_address().ok_or(BackendError::ExitSite {
+        word_offset: exit.word_offset(),
+    })?;
+    let return_rip = decoded
+        .next_ip(exit.guest_ip())
+        .ok_or(BackendError::EmptyBlock)?;
+    let mut hot = PatchWords::new();
+    if !emit_frame_close_patch(&mut hot, frame) {
+        return Ok(false);
+    }
+    let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
+    if !hot.push(enc::str_uoff(
+        1,
+        target.index().into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::RIP, 8)?,
+    )) || !hot.push(enc::ldr_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
+    )) {
+        return Ok(false);
+    }
+    let call = hot.len;
+    if !hot.push(enc::adr(CACHE_ADDR.into(), 0))
+        || !hot.push(enc::stp_pre(
+            1,
+            return_address.index().into(),
+            CACHE_ADDR.into(),
+            CALLRET_SP.into(),
+            -CALLRET_STEP,
+        ))
+        || !hot.push(enc::blr(ABI_SCRATCH.into()))
+    {
+        return Ok(false);
+    }
+
+    let continuation = match local_continuation {
+        Some(target) if frame == 0 => target,
+        Some(target) => {
+            let continuation = words.len();
+            emit_frame_open(words, frame);
+            let branch = words.len();
+            words.push(enc::b(branch_delta(branch, target)?));
+            continuation
+        }
+        None => {
+            let continuation = words.len();
+            links.push(emit_continuation(words, return_rip, code_start)?);
+            continuation
+        }
+    };
+    hot.set(
+        tag_miss,
+        enc::cbz(
+            1,
+            CACHE_ADDR.into(),
+            branch19_delta(patch_start + tag_miss, patch_start + call)?,
+        ),
+    );
+    hot.set(
+        call,
+        enc::adr(
+            CACHE_ADDR.into(),
+            adr_delta(patch_start + call, continuation)?,
+        ),
+    );
+    let patch = words
+        .get_mut(patch_start..patch_end)
+        .ok_or(BackendError::CodeTooLarge)?;
+    patch.fill(enc::nop());
+    patch[..hot.len].copy_from_slice(hot.as_slice());
+    Ok(true)
+}
+
+fn emit_cache(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    _decoded: &DecodedSuperBlock,
+) -> Result<(), BackendError> {
+    emit_cache_lookup(
+        words,
+        cache_target(exit)
+            .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache")),
+    )?;
+    emit_cache_miss(words, exit)
+}
+
+fn emit_cache_miss(words: &mut Vec<u32>, exit: CompiledExit) -> Result<(), BackendError> {
+    let target = cache_target(exit)
+        .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
+    words.push(enc::str_uoff(
+        1,
+        target.index().into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::RIP, 8)?,
+    ));
+    let entry = match exit.reason() {
+        ExitReason::Indirect => GuestContextLayout::JIT_INDIRECT_MISS_ENTRY,
+        ExitReason::Call => GuestContextLayout::JIT_CALL_MISS_ENTRY,
+        ExitReason::Return => GuestContextLayout::JIT_RETURN_MISS_ENTRY,
+        _ => unreachable!("only dynamic transfer exits use target-cache miss entries"),
+    };
+    emit_shared_tail(words, entry)
+}
+
+fn emit_call(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    frame: u32,
+    local_continuation: Option<usize>,
+    links: &mut Vec<PendingLink>,
+    code_start: usize,
+) -> Result<(), BackendError> {
+    emit_exit_prefix(words, frame);
+    let return_address = exit.return_address().ok_or(BackendError::ExitSite {
+        word_offset: exit.word_offset(),
+    })?;
+    let return_rip = decoded
+        .next_ip(exit.guest_ip())
+        .ok_or(BackendError::EmptyBlock)?;
+    let return_adr = words.len();
+    words.push(enc::adr(TARGET_SCRATCH.into(), 0));
+    words.push(enc::stp_pre(
+        1,
+        return_address.index().into(),
+        TARGET_SCRATCH.into(),
+        CALLRET_SP.into(),
+        -CALLRET_STEP,
+    ));
+
+    match exit.target() {
+        CompiledExitTarget::Guest(_) => {
+            links.push(emit_link(words, exit, decoded, None, code_start)?);
+        }
+        CompiledExitTarget::Register(_) => emit_cache(words, exit, decoded)?,
+        CompiledExitTarget::None => {
+            return Err(BackendError::ExitSite {
+                word_offset: exit.word_offset(),
+            });
+        }
+    }
+
+    let continuation = match local_continuation {
+        Some(target) if frame == 0 => target,
+        Some(target) => {
+            let continuation = words.len();
+            emit_frame_open(words, frame);
+            let branch = words.len();
+            words.push(enc::b(branch_delta(branch, target)?));
+            continuation
+        }
+        None => words.len(),
+    };
+    words[return_adr] = enc::adr(TARGET_SCRATCH.into(), adr_delta(return_adr, continuation)?);
+    if local_continuation.is_none() {
+        links.push(emit_continuation(words, return_rip, code_start)?);
+    }
+    Ok(())
+}
+
+fn emit_ret(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    frame: u32,
+) -> Result<(), BackendError> {
+    emit_exit_prefix(words, frame);
+    let target = cache_target(exit).ok_or(BackendError::ExitSite {
+        word_offset: exit.word_offset(),
+    })?;
+    words.push(enc::ldp_post(
+        1,
+        ABI_SCRATCH.into(),
+        TARGET_SCRATCH.into(),
+        CALLRET_SP.into(),
+        CALLRET_STEP,
+    ));
+    words.push(enc::sub_shifted(
+        1,
+        ABI_SCRATCH.into(),
+        ABI_SCRATCH.into(),
+        target.index().into(),
+        0,
+        0,
+    ));
+    let mismatch = words.len();
+    words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
+    words.push(enc::br(TARGET_SCRATCH.into()));
+    let fallback = words.len();
+    words[mismatch] = enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+    ));
+    emit_cache(words, exit, decoded)
+}
+
+fn emit_continuation(
+    words: &mut Vec<u32>,
+    return_rip: u64,
+    code_start: usize,
+) -> Result<PendingLink, BackendError> {
+    let patch = words.len();
+    let fallback_word = enc::b(1);
+    words.push(fallback_word);
+    let site = words.len();
+    emit_link_miss(words, site)?;
+    let veneer = emit_link_veneer(words, code_start)?;
+    Ok(PendingLink {
+        site_offset: published_byte_offset(code_start, site)?,
+        patch_offset: published_byte_offset(code_start, patch)?,
+        veneer_offset: published_byte_offset(code_start, veneer)?,
+        fallback_word,
+        target_rip: return_rip,
+        exit_rip: return_rip,
+        exit_tag: ExitTag::Fallthrough,
+    })
+}
+
+fn emit_runtime_exit(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    frame: u32,
+) -> Result<(), BackendError> {
+    emit_exit_prefix(words, frame);
+    emit_exit_record(words, exit, decoded)?;
+    emit_shared_tail(words, GuestContextLayout::JIT_RETURN_ENTRY)
+}
+
+fn emit_code_changed_exit(words: &mut Vec<u32>, guest_rip: u64) -> Result<(), BackendError> {
+    emit_u64(words, TARGET_SCRATCH, guest_rip);
+    words.push(enc::str_uoff(
+        1,
+        TARGET_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
+    ));
+    let header = u32::from(ExitTag::CodeChanged as u8) | (u32::from(EXIT_RECORD_VALID) << 8);
+    emit_u64(words, ABI_SCRATCH, u64::from(header));
+    words.push(enc::str_uoff(
+        0,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_HEADER, 4)?,
+    ));
+    emit_shared_tail(words, GuestContextLayout::JIT_RETURN_ENTRY)
+}
+
+fn emit_exit_prefix(words: &mut Vec<u32>, frame: u32) {
+    emit_frame_close(words, frame);
+}
+
+fn emit_exit_record(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+) -> Result<(), BackendError> {
+    if let ExitReason::Trap(kind) = exit.reason() {
+        let fault = match kind {
+            TrapKind::DivideError => SynchronousFault::exception(TrapVector::De),
+            TrapKind::Breakpoint => SynchronousFault::exception(TrapVector::Bp),
+            TrapKind::Debug => {
+                SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugBreakpoint, 0)
+            }
+            TrapKind::BoundRange => SynchronousFault::exception(TrapVector::Br),
+            TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
+            TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
+            TrapKind::GeneralProtection { error_code } => {
+                SynchronousFault::exception_with_code(TrapVector::Gp, error_code)
+            }
+        };
+        emit_u64(words, ABI_SCRATCH, fault.to_raw());
+        words.push(enc::str_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::FAULT, 8)?,
+        ));
+    }
+    let divide = match exit.reason() {
+        ExitReason::IntegerDivide { size, signedness } => Some(
+            IntegerDivide::new(size.bytes(), signedness == Signedness::Signed)
+                .unwrap_or_else(|| unreachable!("IR division width is valid")),
+        ),
+        _ => None,
+    };
+    let environment_call_id = match exit.reason() {
+        ExitReason::EnvironmentCall(id) => Some(id),
+        _ => None,
+    };
+    let legacy_state_format = match exit.reason() {
+        ExitReason::StateSave(format) | ExitReason::StateRestore(format) => Some(match format {
+            IrLegacyStateFormat::Fx => LegacyStateFormat::Fx,
+            IrLegacyStateFormat::X87Word => LegacyStateFormat::X87Word,
+            IrLegacyStateFormat::X87Dword => LegacyStateFormat::X87Dword,
+        }),
+        _ => None,
+    };
+    let target = match exit.target() {
+        CompiledExitTarget::None => {
+            let target = exit.guest_ip().unwrap_or(decoded.guest_end());
+            emit_u64(words, TARGET_SCRATCH, target);
+            TARGET_SCRATCH
+        }
+        CompiledExitTarget::Guest(target) => {
+            emit_u64(words, TARGET_SCRATCH, target);
+            TARGET_SCRATCH
+        }
+        CompiledExitTarget::Register(register) => register.index(),
+    };
+    let has_continuation = matches!(
+        exit.reason(),
+        ExitReason::Cpuid
+            | ExitReason::Xgetbv
+            | ExitReason::Xsave
+            | ExitReason::Xrstor
+            | ExitReason::StateSave(_)
+            | ExitReason::StateRestore(_)
+            | ExitReason::EnvironmentCall(_)
+            | ExitReason::Syscall(SyscallAbi::X86)
+    ) || divide.is_some();
+    if has_continuation {
+        let source = exit.guest_ip().unwrap_or(decoded.guest_start());
+        emit_u64(words, ABI_SCRATCH, source);
+        words.push(enc::str_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
+        ));
+        let argument_in_arg1 = divide.is_some()
+            || matches!(
+                exit.reason(),
+                ExitReason::Xsave
+                    | ExitReason::Xrstor
+                    | ExitReason::StateSave(_)
+                    | ExitReason::StateRestore(_)
+            );
+        if argument_in_arg1 {
+            words.push(enc::str_uoff(
+                1,
+                u32::from(target),
+                STATE_BASE.into(),
+                scaled_offset(GuestContextLayout::EXIT_ARG1, 8)?,
+            ));
+            let continuation = decoded
+                .next_ip(exit.guest_ip())
+                .unwrap_or(decoded.guest_end());
+            emit_u64(words, TARGET_SCRATCH, continuation);
+        }
+        let continuation = if argument_in_arg1 {
+            TARGET_SCRATCH
+        } else {
+            target
+        };
+        words.push(enc::str_uoff(
+            1,
+            u32::from(continuation),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::EXIT_ARG0, 8)?,
+        ));
+    } else {
+        words.push(enc::str_uoff(
+            1,
+            u32::from(target),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
+        ));
+    }
+
+    let flags = EXIT_RECORD_VALID
+        | if has_continuation {
+            EXIT_NEXT_RIP_IN_ARG0
+        } else {
+            0
+        };
+    let detail = divide
+        .map(|operation| u32::from(operation.encode()))
+        .or_else(|| environment_call_id.map(u32::from))
+        .or_else(|| legacy_state_format.map(|format| u32::from(format as u16)))
+        .unwrap_or(0);
+    let header =
+        u32::from(exit_tag(exit, decoded) as u8) | (u32::from(flags) << 8) | (detail << 16);
+    emit_u64(words, ABI_SCRATCH, u64::from(header));
+    words.push(enc::str_uoff(
+        0,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_HEADER, 4)?,
+    ));
+    Ok(())
+}
+
+fn emit_cache_probe(words: &mut Vec<u32>, target: Gpr) -> Result<usize, BackendError> {
+    let start = words.len();
+    let mut patch = PatchWords::new();
+    let tag_miss = emit_cache_probe_patch(&mut patch, target)?;
+    words.extend_from_slice(patch.as_slice());
+    Ok(start + tag_miss)
+}
+
+fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, BackendError> {
+    if !words.push(enc::ldp_off(
+        1,
+        CACHE_ADDR.into(),
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        i32::try_from(GuestContextLayout::RET_CACHE_PTR / 8)
+            .map_err(|_| BackendError::CodeTooLarge)?,
+    )) {
+        return Err(BackendError::CodeTooLarge);
+    }
+    let cache_shift = i64::from(RET_CACHE_ENTRY_SHIFT - RET_CACHE_INDEX_SHIFT);
+    let hash = if target.index() == TARGET_SCRATCH {
+        CODEGEN_RESULT
+    } else {
+        TARGET_SCRATCH
+    };
+    words.emit(|writer| {
+        jit!(writer;
+            eor X(hash), X(target.index()), X(target.index()), lsr #16;
+            and X(ABI_SCRATCH), X(ABI_SCRATCH), X(hash), lsl #cache_shift;
+            add X(CACHE_ADDR), X(CACHE_ADDR), X(ABI_SCRATCH);
+            ldp X(ABI_SCRATCH), X(CACHE_ADDR), [X(CACHE_ADDR)];
+            eor X(CACHE_ADDR), X(CACHE_ADDR), X(target.index())
+        )
+    })?;
+    let tag_miss = words.len;
+    if !words.push(enc::cbnz(1, CACHE_ADDR.into(), 0)) {
+        return Err(BackendError::CodeTooLarge);
+    }
+    Ok(tag_miss)
+}
+
+fn emit_frame_close_patch(words: &mut PatchWords, mut frame: u32) -> bool {
+    while frame != 0 {
+        let step = frame.min(4095);
+        if !words.push(enc::add_imm(1, 31, 31, step, 0)) {
+            return false;
+        }
+        frame -= step;
+    }
+    true
+}
+
+fn patch_cache_miss(words: &mut [u32], branch: usize, target: usize) -> Result<(), BackendError> {
+    words[branch] = enc::cbnz(1, CACHE_ADDR.into(), branch19_delta(branch, target)?);
+    Ok(())
+}
+
+fn emit_cache_lookup(words: &mut Vec<u32>, target: Gpr) -> Result<(), BackendError> {
+    let miss = emit_cache_probe(words, target)?;
+    words.push(enc::br(ABI_SCRATCH.into()));
+    let target = words.len();
+    patch_cache_miss(words, miss, target)
+}
+
+fn emit_link_miss(words: &mut Vec<u32>, site: usize) -> Result<(), BackendError> {
+    let adr = words.len();
+    let tagged = adr_delta(adr, site)?
+        .checked_add(JIT_LINK_EXIT_PTR_TAG as i32)
+        .ok_or(BackendError::CodeTooLarge)?;
+    words.push(enc::adr(STUB_ARG.into(), tagged));
+    emit_shared_tail(words, GuestContextLayout::JIT_LINK_ENTRY)
+}
+
+fn emit_link_veneer(words: &mut Vec<u32>, code_start: usize) -> Result<usize, BackendError> {
+    let relative = words
+        .len()
+        .checked_sub(code_start)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if relative & 1 != 0 {
+        words.push(enc::nop());
+    }
+    let veneer = words.len();
+    words.reserve(LINK_VENEER_WORDS);
+    words.push(enc::ldr_literal(1, ABI_SCRATCH.into(), 2));
+    words.push(enc::br(ABI_SCRATCH.into()));
+    words.extend_from_slice(&[0, 0]);
+    Ok(veneer)
+}
+
+fn emit_shared_tail(words: &mut Vec<u32>, entry_offset: usize) -> Result<(), BackendError> {
+    words.push(enc::ldr_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(entry_offset, 8)?,
+    ));
+    words.push(enc::br(ABI_SCRATCH.into()));
+    Ok(())
+}
+
+fn emit_resolver_call(words: &mut Vec<u32>, afp: bool) -> Result<[(usize, u8); 2], BackendError> {
+    words.push(enc::orr_shifted(1, ABI_ARG2.into(), 31, 30, 0, 0));
+    words.push(enc::ldr_uoff(
+        1,
+        STUB_ARG.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_MISS_RESOLVER_FN, 8)?,
+    ));
+    let missing_resolver = words.len();
+    words.push(enc::cbz(1, STUB_ARG.into(), 0));
+    words.push(enc::stp_pre(1, STATE_BASE.into(), 30, 31, -2));
+    words.push(enc::orr_shifted(
+        1,
+        ABI_ARG1.into(),
+        31,
+        STATE_BASE.into(),
+        0,
+        0,
+    ));
+    words.push(enc::ldr_uoff(
+        1,
+        ABI_ARG0.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_RUNTIME_CONTEXT, 8)?,
+    ));
+    words.push(enc::blr(STUB_ARG.into()));
+    words.push(enc::orr_shifted(
+        1,
+        TARGET_SCRATCH.into(),
+        31,
+        ABI_ARG0.into(),
+        0,
+        0,
+    ));
+    words.push(enc::ldp_post(1, STATE_BASE.into(), 30, 31, 2));
+    emit_guest_load(words)?;
+    let unresolved = words.len();
+    words.push(enc::cbz(1, TARGET_SCRATCH.into(), 0));
+    emit_guest_fp_enter(words, afp)?;
+    words.push(enc::br(TARGET_SCRATCH.into()));
+    Ok([(missing_resolver, STUB_ARG), (unresolved, TARGET_SCRATCH)])
+}
+
+fn emit_host_return(words: &mut Vec<u32>) {
+    emit_host_restore(words);
+    emit_u64(words, ABI_ARG0, encode_host_exit());
+    words.push(enc::ret(30));
+}
+
+fn exit_tag(exit: CompiledExit, decoded: &DecodedSuperBlock) -> ExitTag {
+    match exit.reason() {
+        ExitReason::Direct => match decoded.flow_control(exit.guest_ip()) {
+            FlowControl::ConditionalBranch => ExitTag::CondBranch,
+            FlowControl::UnconditionalBranch => ExitTag::Branch,
+            _ => ExitTag::Fallthrough,
+        },
+        ExitReason::StateChange => ExitTag::StateChange,
+        ExitReason::Indirect => ExitTag::Indirect,
+        ExitReason::Call => ExitTag::Call,
+        ExitReason::Return => ExitTag::Ret,
+        ExitReason::Syscall(_) => ExitTag::Syscall,
+        ExitReason::Cpuid => ExitTag::Cpuid,
+        ExitReason::Xgetbv => ExitTag::Xgetbv,
+        ExitReason::Xsave => ExitTag::Xsave,
+        ExitReason::Xrstor => ExitTag::Xrstor,
+        ExitReason::StateSave(_) => ExitTag::StateSave,
+        ExitReason::StateRestore(_) => ExitTag::StateRestore,
+        ExitReason::EnvironmentCall(_) => ExitTag::EnvironmentCall,
+        ExitReason::IntegerDivide { .. } => ExitTag::IntegerDivide,
+        ExitReason::Trap(_) | ExitReason::Halt => ExitTag::Trap,
+    }
+}
+
+fn emit_frame_open(words: &mut Vec<u32>, frame: u32) {
+    emit_sp_adjust(words, frame, false);
+}
+
+fn emit_dispatch_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
+    words.push(enc::stp_pre(
+        1,
+        HOST_CALLEE_GPRS[0].into(),
+        HOST_CALLEE_GPRS[1].into(),
+        31,
+        -HOST_SAVE_SLOTS,
+    ));
+    for (pair, registers) in HOST_CALLEE_GPRS[2..].chunks_exact(2).enumerate() {
+        words.push(enc::stp_off(
+            1,
+            registers[0].into(),
+            registers[1].into(),
+            31,
+            i32::try_from((pair + 1) * 2)
+                .unwrap_or_else(|_| unreachable!("callee-save offset fits")),
+        ));
+    }
+    for (pair, registers) in HOST_CALLEE_VECTORS.chunks_exact(2).enumerate() {
+        words.push(enc::stp_simd_off(
+            2,
+            registers[0].into(),
+            registers[1].into(),
+            31,
+            HOST_GPR_SAVE_SLOTS / 2
+                + i32::try_from(pair * 2)
+                    .unwrap_or_else(|_| unreachable!("vector-save offset fits")),
+        ));
+    }
+    words.push(enc::orr_shifted(
+        1,
+        STATE_BASE.into(),
+        31,
+        ABI_ARG0.into(),
+        0,
+        0,
+    ));
+    words.push(enc::mrs(ABI_ARG0.into(), 0xda20));
+    words.push(enc::mrs(ABI_ARG1.into(), 0xda21));
+    words.push(enc::stp_off(
+        1,
+        ABI_ARG0.into(),
+        ABI_ARG1.into(),
+        31,
+        HOST_FP_SAVE_SLOT,
+    ));
+    emit_guest_load(words)?;
+    emit_guest_fp_enter(words, afp)?;
+    words.push(enc::br(STUB_ARG.into()));
+    Ok(())
+}
+
+fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
+        .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair load"));
+    for (pair, registers) in JIT_ABI.guest.chunks_exact(2).enumerate() {
+        words.push(enc::ldp_off(
+            1,
+            registers[0].into(),
+            registers[1].into(),
+            STATE_BASE.into(),
+            gpr_base
+                + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("guest GPR offset fits")),
+        ));
+    }
+    let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
+        .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair load"));
+    for (pair, registers) in JIT_ABI.guest_vectors.chunks_exact(2).enumerate() {
+        words.push(enc::ldp_simd_off(
+            2,
+            registers[0].into(),
+            registers[1].into(),
+            STATE_BASE.into(),
+            xmm_base + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("XMM offset fits")),
+        ));
+    }
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
+    words.push(enc::ldr_uoff(
+        0,
+        CODEGEN_RESULT.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
+    ));
+    append_jit(words, |writer| {
+        jit!(writer;
+            ubfx W(FLAG_AF), W(CODEGEN_RESULT), #4, #1;
+            lsl W(FLAG_AF), W(FLAG_AF), #4;
+            ubfx W(FLAG_PF), W(CODEGEN_RESULT), #2, #1;
+            eor W(FLAG_PF), W(FLAG_PF), #1;
+            ubfx W(CACHE_ADDR), W(CODEGEN_RESULT), #6, #2;
+            lsl W(CACHE_ADDR), W(CACHE_ADDR), #30;
+            ubfx W(ABI_SCRATCH), W(CODEGEN_RESULT), #11, #1;
+            bfi W(CACHE_ADDR), W(ABI_SCRATCH), #28, #1;
+            eor W(ABI_SCRATCH), W(CODEGEN_RESULT), #1;
+            bfi W(CACHE_ADDR), W(ABI_SCRATCH), #29, #1;
+            msr S3_3_C4_C2_0, X(CACHE_ADDR)
+        )
+    })?;
+    Ok(())
+}
+
+fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
+    let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
+        .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair store"));
+    for (pair, registers) in JIT_ABI.guest.chunks_exact(2).enumerate() {
+        words.push(enc::stp_off(
+            1,
+            registers[0].into(),
+            registers[1].into(),
+            STATE_BASE.into(),
+            gpr_base
+                + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("guest GPR offset fits")),
+        ));
+    }
+    let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
+        .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair store"));
+    for (pair, registers) in JIT_ABI.guest_vectors.chunks_exact(2).enumerate() {
+        words.push(enc::stp_simd_off(
+            2,
+            registers[0].into(),
+            registers[1].into(),
+            STATE_BASE.into(),
+            xmm_base + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("XMM offset fits")),
+        ));
+    }
+    words.push(enc::str_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
+    append_jit(words, |writer| {
+        jit!(writer;
+            mov W(CODEGEN_RESULT), WZR;
+            lsr W(ABI_SCRATCH), W(CACHE_ADDR), #28;
+            bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #11, #1;
+            lsr W(ABI_SCRATCH), W(ABI_SCRATCH), #1;
+            bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #0, #1;
+            eor W(CODEGEN_RESULT), W(CODEGEN_RESULT), #1;
+            lsr W(ABI_SCRATCH), W(ABI_SCRATCH), #1;
+            bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #6, #2;
+            eor W(ABI_SCRATCH), W(FLAG_PF), W(FLAG_PF), lsr #4;
+            eor W(ABI_SCRATCH), W(ABI_SCRATCH), W(ABI_SCRATCH), lsr #2;
+            eor W(ABI_SCRATCH), W(ABI_SCRATCH), W(ABI_SCRATCH), lsr #1;
+            and W(ABI_SCRATCH), W(ABI_SCRATCH), #1;
+            eor W(ABI_SCRATCH), W(ABI_SCRATCH), #1;
+            bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #2, #1;
+            eor W(ABI_SCRATCH), W(FLAG_AF), W(FLAG_PF);
+            ubfx W(ABI_SCRATCH), W(ABI_SCRATCH), #4, #1;
+            bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #4, #1
+        )
+    })?;
+    words.push(enc::str_uoff(
+        0,
+        CODEGEN_RESULT.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
+    ));
+    Ok(())
+}
+
+fn emit_host_restore(words: &mut Vec<u32>) {
+    for (pair, registers) in HOST_CALLEE_VECTORS.chunks_exact(2).enumerate() {
+        words.push(enc::ldp_simd_off(
+            2,
+            registers[0].into(),
+            registers[1].into(),
+            31,
+            HOST_GPR_SAVE_SLOTS / 2
+                + i32::try_from(pair * 2)
+                    .unwrap_or_else(|_| unreachable!("vector-restore offset fits")),
+        ));
+    }
+    for (pair, registers) in HOST_CALLEE_GPRS[2..].chunks_exact(2).enumerate() {
+        words.push(enc::ldp_off(
+            1,
+            registers[0].into(),
+            registers[1].into(),
+            31,
+            i32::try_from((pair + 1) * 2)
+                .unwrap_or_else(|_| unreachable!("callee-restore offset fits")),
+        ));
+    }
+    words.push(enc::ldp_post(
+        1,
+        HOST_CALLEE_GPRS[0].into(),
+        HOST_CALLEE_GPRS[1].into(),
+        31,
+        HOST_SAVE_SLOTS,
+    ));
+}
+
+fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
+    let mxcsr = GuestContextLayout::MXCSR as i64;
+    let fpcr = ABI_ARG0;
+    let control = ABI_ARG1;
+    let work = ABI_ARG2;
+    append_jit(words, |writer| {
+        jit!(writer;
+            mrs X(fpcr), S3_3_C4_C4_0;
+            ldr W(control), [X(STATE_BASE), #mxcsr];
+            ubfx W(work), W(control), #13, #2;
+            rbit W(work), W(work);
+            lsr W(work), W(work), #30;
+            bfi X(fpcr), X(work), #22, #2;
+            lsr W(work), W(control), #15;
+            bfi X(fpcr), X(work), #24, #1
+        )?;
+        if afp {
+            jit!(writer;
+                orr X(fpcr), X(fpcr), #0x6;
+                bfxil X(fpcr), X(control), #6, #1
+            )?;
+        }
+        jit!(writer; msr S3_3_C4_C4_0, X(fpcr))?;
+        // FPSR carries the sticky x86 MXCSR status between independently
+        // compiled blocks. This is required in every accuracy mode: fast mode
+        // relaxes synchronous exception delivery, not architecturally visible
+        // status accumulation.
+        jit!(writer;
+            and W(fpcr), W(control), #1;
+            ubfx W(work), W(control), #2, #4;
+            orr W(fpcr), W(fpcr), W(work), lsl #1;
+            ubfx W(work), W(control), #1, #1;
+            orr W(fpcr), W(fpcr), W(work), lsl #7;
+            msr S3_3_C4_C4_1, X(fpcr)
+        )
+    })
+}
+
+fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    let mxcsr = GuestContextLayout::MXCSR as i64;
+    let status = ABI_ARG0;
+    let flags = ABI_ARG1;
+    let current = ABI_ARG2;
+    append_jit(words, |writer| {
+        jit!(writer;
+            mrs X(status), S3_3_C4_C4_1;
+            and W(flags), W(status), #1;
+            ubfx W(current), W(status), #1, #4;
+            orr W(flags), W(flags), W(current), lsl #2;
+            ubfx W(current), W(status), #7, #1;
+            orr W(flags), W(flags), W(current), lsl #1;
+            ldr W(current), [X(STATE_BASE), #mxcsr];
+            orr W(current), W(current), W(flags);
+            str W(current), [X(STATE_BASE), #mxcsr];
+            ldp X(flags), X(current), [sp, #HOST_FP_SAVE_OFFSET];
+            msr S3_3_C4_C4_0, X(flags);
+            msr S3_3_C4_C4_1, X(current)
+        )
+    })
+}
+
+fn append_jit(
+    words: &mut Vec<u32>,
+    emit: impl FnOnce(&mut CodeWriter<'_>) -> Result<(), AssembleError>,
+) -> Result<(), BackendError> {
+    let mut buffer = [0_u32; 32];
+    let mut writer = CodeWriter::new(&mut buffer);
+    emit(&mut writer).map_err(BackendError::AbiAssembly)?;
+    let len = writer.pos();
+    words.extend_from_slice(&buffer[..len]);
+    Ok(())
+}
+
+fn emit_frame_close(words: &mut Vec<u32>, frame: u32) {
+    emit_sp_adjust(words, frame, true);
+}
+
+fn emit_sp_adjust(words: &mut Vec<u32>, mut bytes: u32, add: bool) {
+    while bytes != 0 {
+        let step = bytes.min(4095);
+        words.push(if add {
+            enc::add_imm(1, 31, 31, step, 0)
+        } else {
+            enc::sub_imm(1, 31, 31, step, 0)
+        });
+        bytes -= step;
+    }
+}
+
+fn emit_u64(words: &mut Vec<u32>, register: u8, value: u64) {
+    let mut emitted = false;
+    for shift in 0..4 {
+        let half = ((value >> (shift * 16)) & 0xffff) as u32;
+        if half == 0 && (emitted || value != 0) {
+            continue;
+        }
+        words.push(if emitted {
+            enc::movk(1, register.into(), half, shift)
+        } else {
+            emitted = true;
+            enc::movz(1, register.into(), half, shift)
+        });
+    }
+}
+
+fn align_frame(bytes: u32) -> Result<u32, BackendError> {
+    bytes
+        .checked_add(15)
+        .map(|bytes| bytes & !15)
+        .ok_or(BackendError::CodeTooLarge)
+}
+
+fn crc32(bytes: &[u8], polynomial: u32) -> u32 {
+    bytes.iter().fold(0, |crc, &byte| {
+        let mut crc = crc ^ u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (polynomial & 0_u32.wrapping_sub(crc & 1));
+        }
+        crc
+    })
+}
+
+fn branch_delta(source: usize, target: usize) -> Result<i32, BackendError> {
+    relative_word_delta(source, target, 26)
+}
+
+fn branch19_delta(source: usize, target: usize) -> Result<i32, BackendError> {
+    relative_word_delta(source, target, 19)
+}
+
+fn relative_word_delta(source: usize, target: usize, bits: u8) -> Result<i32, BackendError> {
+    let delta = isize::try_from(target)
+        .ok()
+        .and_then(|target| isize::try_from(source).ok().map(|source| target - source))
+        .and_then(|delta| i32::try_from(delta).ok())
+        .ok_or(BackendError::CodeTooLarge)?;
+    let limit = 1_i32 << (bits - 1);
+    if !(-limit..limit).contains(&delta) {
+        return Err(BackendError::CodeTooLarge);
+    }
+    Ok(delta)
+}
+
+fn adr_delta(source: usize, target: usize) -> Result<i32, BackendError> {
+    let words = relative_word_delta(source, target, 19)?;
+    words.checked_mul(4).ok_or(BackendError::CodeTooLarge)
+}
+
+fn scaled_offset(offset: usize, scale: u32) -> Result<u32, BackendError> {
+    let offset = u32::try_from(offset).map_err(|_| BackendError::CodeTooLarge)?;
+    if offset % scale != 0 || offset / scale > 4095 {
+        return Err(BackendError::StateLayout { offset });
+    }
+    Ok(offset / scale)
+}
+
+fn byte_offset(words: usize) -> Result<u32, BackendError> {
+    words
+        .checked_mul(4)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or(BackendError::CodeTooLarge)
+}
+
+fn published_byte_offset(code_start: usize, word: usize) -> Result<u32, BackendError> {
+    byte_offset(
+        word.checked_sub(code_start)
+            .ok_or(BackendError::CodeTooLarge)?,
+    )
+}
+
+fn gpr(index: u8) -> Gpr {
+    Gpr::new(index).unwrap_or_else(|| unreachable!("runtime ABI uses valid AArch64 registers"))
+}
+
+fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> {
+    RegisterSet::from_bits(bits)
+        .unwrap_or_else(|| unreachable!("runtime ABI register mask matches its class"))
+}

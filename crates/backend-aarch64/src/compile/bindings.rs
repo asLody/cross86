@@ -1,0 +1,324 @@
+use aarch64_codegen::{
+    Gpr, GprClass, HelperBinding, NativeFlags, RegisterSet, RuntimeCallBinding, StateBinding,
+    StateBindings, StateOffset, VectorClass, VectorRegister, WideDivideBinding, X87Helper,
+    X87StateBinding,
+};
+use aarch64_ir::{
+    AccessSize, Signedness, StateSlot, Type, VectorConstantKind, X87ComplexOp, X87PopCount,
+};
+use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
+use runtime::helpers::{HelperTableLayout, x87_sub};
+
+use crate::shared::abi::JIT_ABI;
+
+pub(super) struct ContextBindings;
+
+impl StateBindings for ContextBindings {
+    fn fixed_gprs(&self) -> RegisterSet<GprClass> {
+        JIT_ABI
+            .guest
+            .iter()
+            .fold(RegisterSet::EMPTY, |set, &index| {
+                set.with(
+                    Gpr::new(index)
+                        .unwrap_or_else(|| unreachable!("guest GPR binding must be valid")),
+                )
+            })
+    }
+
+    fn fixed_vectors(&self) -> RegisterSet<VectorClass> {
+        JIT_ABI
+            .guest_vectors
+            .iter()
+            .fold(RegisterSet::EMPTY, |set, &index| {
+                set.with(
+                    VectorRegister::new(index)
+                        .unwrap_or_else(|| unreachable!("guest vector binding must be valid")),
+                )
+            })
+    }
+
+    fn flags(&self) -> NativeFlags {
+        NativeFlags::new(
+            Gpr::new(JIT_ABI.pf).unwrap_or_else(|| unreachable!("PF register must be valid")),
+            Gpr::new(JIT_ABI.af).unwrap_or_else(|| unreachable!("AF register must be valid")),
+        )
+        .unwrap_or_else(|| unreachable!("native flag registers must be distinct"))
+    }
+
+    fn gpr(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<Gpr>> {
+        if let StateSlot::Gpr(index) = slot
+            && ty.is_integer()
+        {
+            return JIT_ABI
+                .guest
+                .get(usize::from(index))
+                .and_then(|&register| Gpr::new(register))
+                .map(StateBinding::Register);
+        }
+        let offset = match slot {
+            StateSlot::Mxcsr if ty == Type::I32 => GuestContextLayout::MXCSR,
+            StateSlot::X87Control if ty == Type::I16 => GuestContextLayout::FP_CONTROL,
+            StateSlot::DirectionFlag if ty == Type::I8 => GuestContextLayout::DF,
+            StateSlot::DirectionStep if ty == Type::I32 => GuestContextLayout::DF_STEP,
+            StateSlot::RflagsSystem if ty == Type::I64 => GuestContextLayout::RFLAGS_SYSTEM,
+            StateSlot::FsBase if ty.is_address() => GuestContextLayout::FS_BASE,
+            StateSlot::GsBase if ty.is_address() => GuestContextLayout::GS_BASE,
+            StateSlot::Es if ty == Type::I16 => GuestContextLayout::ES,
+            StateSlot::Cs if ty == Type::I16 => GuestContextLayout::CS,
+            StateSlot::Ss if ty == Type::I16 => GuestContextLayout::SS,
+            StateSlot::Ds if ty == Type::I16 => GuestContextLayout::DS,
+            StateSlot::Fs if ty == Type::I16 => GuestContextLayout::FS,
+            StateSlot::Gs if ty == Type::I16 => GuestContextLayout::GS,
+            StateSlot::SegmentBaseDirty if ty == Type::I8 => GuestContextLayout::SEGMENT_BASE_DIRTY,
+            StateSlot::InstructionPointer if ty.is_address() => GuestContextLayout::RIP,
+            _ => return None,
+        };
+        state_offset(offset).map(StateBinding::Memory)
+    }
+
+    fn vector(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<VectorRegister>> {
+        if let StateSlot::Vector(index) = slot
+            && index < 16
+            && ty == Type::V128
+        {
+            return JIT_ABI
+                .guest_vectors
+                .get(usize::from(index))
+                .and_then(|&register| VectorRegister::new(register))
+                .map(StateBinding::Register);
+        }
+        let offset = match slot {
+            StateSlot::YmmHigh(index) if index < 16 && ty == Type::V128 => {
+                GuestContextLayout::YMM_HI_BASE
+                    + usize::from(index) * GuestContextLayout::VECTOR_STRIDE
+            }
+            _ => return None,
+        };
+        state_offset(offset).map(StateBinding::Memory)
+    }
+
+    fn vector_constant(&self, kind: VectorConstantKind) -> Option<StateOffset> {
+        let offset = match kind {
+            VectorConstantKind::ByteBitWeights => GuestContextLayout::BYTE_BIT_WEIGHTS,
+            VectorConstantKind::ReverseDwords => GuestContextLayout::REVERSE_DWORD_INDICES,
+            VectorConstantKind::AesKeyGenSwizzle => GuestContextLayout::AES_KEYGEN_SWIZZLE,
+            VectorConstantKind::Sha1Round0 => GuestContextLayout::SHA1_ROUND_CONSTANTS,
+            VectorConstantKind::Sha1Round1 => GuestContextLayout::SHA1_ROUND_CONSTANTS + 16,
+            VectorConstantKind::Sha1Round2 => GuestContextLayout::SHA1_ROUND_CONSTANTS + 32,
+            VectorConstantKind::Sha1Round3 => GuestContextLayout::SHA1_ROUND_CONSTANTS + 48,
+            VectorConstantKind::Fp32EvenSignMask => GuestContextLayout::FP32_EVEN_SIGN_MASK,
+            VectorConstantKind::Fp64EvenSignMask => GuestContextLayout::FP64_EVEN_SIGN_MASK,
+        };
+        state_offset(offset)
+    }
+
+    fn x87(&self) -> Option<X87StateBinding> {
+        Some(X87StateBinding::new(
+            state_offset(GuestContextLayout::X87_STACK_BASE)?,
+            state_offset(GuestContextLayout::X87_TOP)?,
+            state_offset(GuestContextLayout::FP_STATUS)?,
+            state_offset(GuestContextLayout::FP_CONTROL)?,
+            state_offset(GuestContextLayout::X87_PRECISE_SIGNEXP)?,
+            state_offset(GuestContextLayout::X87_PRECISE_SIGNIF)?,
+        ))
+    }
+
+    fn x87_helper(&self, helper: X87Helper) -> Option<HelperBinding> {
+        let argument = match helper {
+            X87Helper::Complex(operation) => match operation {
+                X87ComplexOp::Sine => x87_sub::FSIN,
+                X87ComplexOp::Cosine => x87_sub::FCOS,
+                X87ComplexOp::SineCosine => x87_sub::FSINCOS,
+                X87ComplexOp::PartialTangent => x87_sub::FPTAN,
+                X87ComplexOp::PartialArctangent => x87_sub::FPATAN,
+                X87ComplexOp::Yl2x => x87_sub::FYL2X,
+                X87ComplexOp::Yl2xp1 => x87_sub::FYL2XP1,
+                X87ComplexOp::TwoToXMinusOne => x87_sub::F2XM1,
+                X87ComplexOp::Remainder => x87_sub::FPREM,
+                X87ComplexOp::Remainder1 => x87_sub::FPREM1,
+                X87ComplexOp::Scale => x87_sub::FSCALE,
+                X87ComplexOp::Extract => x87_sub::FXTRACT,
+                X87ComplexOp::Examine => x87_sub::FXAM,
+                X87ComplexOp::SquareRoot => x87_sub::FSQRT_SOFT,
+                X87ComplexOp::RoundToInteger => x87_sub::FRNDINT_SOFT,
+            },
+            X87Helper::InvalidResult => x87_sub::INVALID_RESULT_ST0,
+            X87Helper::InvalidExchange => x87_sub::FXCH_INVALID,
+            X87Helper::PushOverflow => x87_sub::INVALID_PUSH_RESULT_ST0,
+            X87Helper::EmptyCopyPush => x87_sub::INVALID_FLD_STI_EMPTY_RESULT_ST0,
+            X87Helper::InvalidStackStore => x87_sub::INVALID_RESULT_STI,
+            X87Helper::LoadExtended => x87_sub::FLD_M80,
+            X87Helper::LoadPackedBcd => x87_sub::FBLD,
+            X87Helper::LoadEnvironment {
+                field_size: AccessSize::Word,
+            } => x87_sub::FLDENV16,
+            X87Helper::LoadEnvironment {
+                field_size: AccessSize::Dword,
+            } => x87_sub::FLDENV,
+            X87Helper::LoadEnvironment { .. } => return None,
+            X87Helper::LoadInteger64 => x87_sub::FILD_M64_SOFT,
+            X87Helper::StoreExtended => x87_sub::FSTP_M80,
+            X87Helper::StorePackedBcd => x87_sub::FBSTP,
+            X87Helper::StoreEnvironment {
+                field_size: AccessSize::Word,
+            } => x87_sub::FNSTENV16,
+            X87Helper::StoreEnvironment {
+                field_size: AccessSize::Dword,
+            } => x87_sub::FNSTENV,
+            X87Helper::StoreEnvironment { .. } => return None,
+            X87Helper::StoreInteger => x87_sub::FIST_STORE_SOFT,
+            X87Helper::StoreFloat {
+                size: aarch64_ir::AccessSize::Dword,
+                pop_count: X87PopCount::None,
+            } => x87_sub::FST_STORE_M32_SOFT,
+            X87Helper::StoreFloat {
+                size: aarch64_ir::AccessSize::Dword,
+                pop_count: X87PopCount::One,
+            } => x87_sub::FSTP_STORE_M32_SOFT,
+            X87Helper::StoreFloat {
+                size: aarch64_ir::AccessSize::Qword,
+                pop_count: X87PopCount::None,
+            } => x87_sub::FST_STORE_M64_SOFT,
+            X87Helper::StoreFloat {
+                size: aarch64_ir::AccessSize::Qword,
+                pop_count: X87PopCount::One,
+            } => x87_sub::FSTP_STORE_M64_SOFT,
+            X87Helper::StoreFloat { .. } => return None,
+        };
+        let binding = HelperBinding::new(
+            state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
+            state_offset(HelperTableLayout::X87_OP)?,
+            argument,
+        );
+        Some(match helper {
+            X87Helper::Complex(_) => binding,
+            X87Helper::InvalidResult => {
+                binding.with_context_argument(1, state_offset(GuestContextLayout::EXIT_ARG1)?)
+            }
+            X87Helper::InvalidExchange => {
+                binding.with_context_argument(1, state_offset(GuestContextLayout::EXIT_ARG1)?)
+            }
+            X87Helper::PushOverflow => binding,
+            X87Helper::EmptyCopyPush => binding,
+            X87Helper::InvalidStackStore => {
+                binding.with_context_argument(1, state_offset(GuestContextLayout::EXIT_ARG1)?)
+            }
+            X87Helper::LoadExtended
+            | X87Helper::LoadPackedBcd
+            | X87Helper::LoadEnvironment { .. }
+            | X87Helper::StoreExtended
+            | X87Helper::StorePackedBcd
+            | X87Helper::StoreEnvironment { .. } => {
+                binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
+            }
+            X87Helper::LoadInteger64 => {
+                binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
+            }
+            X87Helper::StoreInteger => binding
+                .with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
+                .with_context_argument(1, state_offset(GuestContextLayout::EXIT_ARG1)?),
+            X87Helper::StoreFloat { .. } => {
+                binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
+            }
+        })
+    }
+
+    fn wide_divide(&self, signedness: Signedness) -> Option<WideDivideBinding> {
+        let entry = match signedness {
+            Signedness::Unsigned => HelperTableLayout::UDIV128,
+            Signedness::Signed => HelperTableLayout::IDIV128,
+        };
+        Some(WideDivideBinding::new(
+            state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
+            state_offset(entry)?,
+            state_offset(GuestContextLayout::gpr(GuestGpr::Rax))?,
+            state_offset(GuestContextLayout::gpr(GuestGpr::Rdx))?,
+        ))
+    }
+
+    fn segment_limit(&self) -> Option<RuntimeCallBinding> {
+        Some(RuntimeCallBinding::new(
+            state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
+            state_offset(HelperTableLayout::RUNTIME_CALL)?,
+            state_offset(GuestContextLayout::JIT_RUNTIME_CONTEXT)?,
+            state_offset(GuestContextLayout::JIT_SEGMENT_LIMIT_FN)?,
+        ))
+    }
+
+    fn random_state(&self) -> Option<StateOffset> {
+        state_offset(GuestContextLayout::RNG_STATE)
+    }
+}
+
+const _: () = assert!(GuestContextLayout::X87_TAG == GuestContextLayout::X87_TOP + 1);
+const _: () = assert!(GuestContextLayout::X87_PRECISE_VALID == GuestContextLayout::X87_TOP + 2);
+const _: () = assert!(GuestContextLayout::BYTE_BIT_WEIGHTS % 16 == 0);
+const _: () = assert!(GuestContextLayout::REVERSE_DWORD_INDICES % 16 == 0);
+const _: () = assert!(GuestContextLayout::AES_KEYGEN_SWIZZLE % 16 == 0);
+const _: () = assert!(GuestContextLayout::SHA1_ROUND_CONSTANTS % 16 == 0);
+
+fn state_offset(offset: usize) -> Option<StateOffset> {
+    u32::try_from(offset).ok().map(StateOffset::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pins_every_guest_gpr_to_a_unique_host_register() {
+        let mut seen = 0_u32;
+        for index in 0..16 {
+            let Some(StateBinding::Register(register)) =
+                ContextBindings.gpr(StateSlot::Gpr(index), Type::I64)
+            else {
+                panic!("guest GPR {index} must have a fixed register");
+            };
+            let bit = 1_u32 << register.index();
+            assert_eq!(seen & bit, 0, "host register must not be shared");
+            seen |= bit;
+        }
+    }
+
+    #[test]
+    fn pins_every_guest_vector_to_a_unique_host_register() {
+        let mut seen = 0_u32;
+        for index in 0..16 {
+            let Some(StateBinding::Register(register)) =
+                ContextBindings.vector(StateSlot::Vector(index), Type::V128)
+            else {
+                panic!("guest vector {index} must have a fixed register");
+            };
+            let bit = 1_u32 << register.index();
+            assert_eq!(seen & bit, 0, "host register must not be shared");
+            seen |= bit;
+        }
+    }
+
+    #[test]
+    fn binds_address_state_to_guest_context() {
+        for slot in [
+            StateSlot::FsBase,
+            StateSlot::GsBase,
+            StateSlot::InstructionPointer,
+        ] {
+            assert!(ContextBindings.gpr(slot, Type::Address32).is_some());
+            assert!(ContextBindings.gpr(slot, Type::Address64).is_some());
+            assert!(ContextBindings.gpr(slot, Type::I64).is_none());
+        }
+    }
+
+    #[test]
+    fn binds_x87_control_word_to_guest_context() {
+        assert_eq!(
+            ContextBindings.gpr(StateSlot::X87Control, Type::I16),
+            state_offset(GuestContextLayout::FP_CONTROL).map(StateBinding::Memory)
+        );
+        assert!(
+            ContextBindings
+                .gpr(StateSlot::X87Control, Type::I32)
+                .is_none()
+        );
+    }
+}

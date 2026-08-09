@@ -1,0 +1,381 @@
+mod abi;
+mod bindings;
+mod decode;
+mod input;
+pub(crate) mod output;
+pub(crate) mod tso;
+
+use aarch64_codegen::CounterScale;
+use aarch64_ir::{
+    BlockId, BranchCondition, BranchTarget, ExitTarget, SuperBlock, TerminatorKind, ValueId,
+};
+use alloc::vec;
+use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
+
+use crate::config::TsoMode;
+use crate::context::{BackendContext, CompilationBuffers};
+use crate::shared::error::BackendError;
+
+use self::abi::RuntimeAbi;
+pub(crate) use self::abi::RuntimeStubs;
+use self::bindings::ContextBindings;
+use self::decode::{DecodedSuperBlock, decode};
+use self::input::InputRecorder;
+use self::output::Aarch64CompileOutput;
+use crate::api::{CompileObserver, CompileRecord, CompileTiming};
+
+pub struct BlockCompiler<'ctx> {
+    context: &'ctx BackendContext,
+    observer: Option<&'ctx dyn CompileObserver>,
+}
+
+impl<'ctx> BlockCompiler<'ctx> {
+    #[inline]
+    pub(crate) const fn new(
+        context: &'ctx BackendContext,
+        observer: Option<&'ctx dyn CompileObserver>,
+    ) -> Self {
+        Self { context, observer }
+    }
+
+    pub fn compile(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
+        self.compile_in(request, source, TranslationContext::BASELINE)
+    }
+
+    pub fn compile_in(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
+        let timed = self
+            .observer
+            .is_some_and(|observer| observer.wants_timing());
+        let capture_input = self.observer.is_some_and(|observer| observer.wants_input());
+        let started = read_counter(timed);
+        let mut borrowed = self.context.compilation_buffers();
+        let mut private;
+        let buffers = match borrowed.as_deref_mut() {
+            Some(buffers) => buffers,
+            None => {
+                private = CompilationBuffers::default();
+                &mut private
+            }
+        };
+        let recorder = capture_input.then(|| InputRecorder::new(source));
+        let decode_frontend = recorder
+            .as_ref()
+            .map_or(source, |recorder| recorder as &dyn CodeSource);
+        let decoded = self.decode(request, decode_frontend, buffers)?;
+        let input = recorder.map(InputRecorder::into_events);
+        let decoded_at = read_counter(timed);
+        let (mut ir, lift_timing) =
+            self.lift_decoded(request, &decoded, source, &buffers.ir, timed)?;
+        let lifted_at = read_counter(timed);
+        aarch64_ir::optimize_pooled(&mut ir, &buffers.ir);
+        let optimized_at = read_counter(timed);
+        let guard = if request.code_validation == CodeValidation::Entry {
+            let version = decoded
+                .code_version()
+                .ok_or(BackendError::InvalidCodeVersion)?;
+            Some(RuntimeAbi::entry_guard(version)?)
+        } else {
+            None
+        };
+        let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
+        let compile_config = RuntimeAbi::compile_config(
+            self.context.host_features(),
+            self.context.translation_options().fp_accuracy,
+            self.context.translation_options().interrupt_polling,
+            self.context.register_constraints(),
+        )
+        .with_prologue_words(RuntimeAbi::prologue_words)
+        .with_prologue_extra_words(guard_words)
+        .with_counter_scale(self.counter_scale())
+        // Async host signals can interrupt any translated instruction. Keep
+        // the compact PC map available even when no diagnostic observer is
+        // attached so the signal path can reconstruct the guest boundary.
+        .with_source_map(true)
+        .with_timer(timed.then_some(read_host_counter as fn() -> u64));
+        let code =
+            aarch64_codegen::compile_with(&ir, &ContextBindings, compile_config, &buffers.codegen)
+                .map_err(|error| BackendError::Codegen {
+                    rip: request.guest_rip,
+                    error,
+                })?;
+        let codegen_timing = code.timing().unwrap_or_default();
+        let codegen_at = read_counter(timed);
+        let output = RuntimeAbi::lower(code, request, &decoded, guard)?;
+        let lowered_at = read_counter(timed);
+        if let Some(observer) = self.observer {
+            let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
+            observer.compiled(CompileRecord {
+                request,
+                context,
+                input: input.as_deref(),
+                host_features: self.context.host_features(),
+                translation_options: self.context.translation_options(),
+                register_constraints: self.context.register_constraints(),
+                ir: &ir,
+                output: &output,
+                cross_block_uses,
+                timing: timed.then(|| CompileTiming {
+                    decode: decoded_at.wrapping_sub(started),
+                    lift: lifted_at.wrapping_sub(decoded_at),
+                    lift_detail: [
+                        lift_timing.input,
+                        lift_timing.cfg,
+                        lift_timing.setup,
+                        lift_timing.body,
+                        lift_timing.dataflow,
+                        lift_timing.recovery,
+                        lift_timing.finish,
+                    ],
+                    lift_finish_detail: lift_timing.finish_detail,
+                    optimize: optimized_at.wrapping_sub(lifted_at),
+                    codegen: codegen_at.wrapping_sub(optimized_at),
+                    schedule: codegen_timing.schedule,
+                    allocation: codegen_timing.allocation,
+                    emission: codegen_timing.emission,
+                    retained_ir: codegen_timing.retained_instructions,
+                    abi: lowered_at.wrapping_sub(codegen_at),
+                }),
+            });
+        }
+        ir.recycle(&buffers.ir);
+        let mut instructions = decoded.into_instructions();
+        instructions.clear();
+        buffers.decoded_instructions = instructions;
+        Ok(output)
+    }
+
+    /// Lifts one production decode window without optimizing or emitting it.
+    ///
+    /// Compiler-facing tools use this to inspect the exact IR consumed by the
+    /// backend without maintaining a second decode path.
+    pub fn lift(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+    ) -> Result<SuperBlock, BackendError> {
+        let mut borrowed = self.context.compilation_buffers();
+        let mut private;
+        let buffers = match borrowed.as_deref_mut() {
+            Some(buffers) => buffers,
+            None => {
+                private = CompilationBuffers::default();
+                &mut private
+            }
+        };
+        let decoded = self.decode(request, source, buffers)?;
+        let ir = self
+            .lift_decoded(request, &decoded, source, &buffers.ir, false)
+            .map(|(ir, _)| ir);
+        let mut instructions = decoded.into_instructions();
+        instructions.clear();
+        buffers.decoded_instructions = instructions;
+        ir
+    }
+
+    fn decode(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        buffers: &mut CompilationBuffers,
+    ) -> Result<DecodedSuperBlock, BackendError> {
+        let instructions = core::mem::take(&mut buffers.decoded_instructions);
+        decode(request, source, &mut buffers.decode_window, instructions)
+    }
+
+    fn lift_decoded(
+        &self,
+        request: CompileRequest,
+        decoded: &DecodedSuperBlock,
+        source: &dyn CodeSource,
+        pool: &aarch64_ir::BufferPool,
+        timed: bool,
+    ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
+        let blocks = decoded.lift_blocks();
+        let options = self.context.translation_options();
+        x86_lifter::lift_pooled_timed(
+            guest_mode(request.guest_mode),
+            x86_lifter::LiftOptions {
+                memory_order: self.memory_order(),
+                processor_id: options.tsc.aux,
+                strict_simd_alignment: options.strict_simd_alignment,
+                interrupt_polling: options.interrupt_polling,
+                software_interrupt_abi: match options.software_interrupt_abi {
+                    crate::SoftwareInterruptAbi::Linux => x86_lifter::SoftwareInterruptAbi::Linux,
+                    crate::SoftwareInterruptAbi::Windows => {
+                        x86_lifter::SoftwareInterruptAbi::Windows
+                    }
+                },
+            },
+            &blocks,
+            pool,
+            timed.then_some(read_host_counter as fn() -> u64),
+        )
+        .map_err(|error| {
+            let code_start = error.ip().unwrap_or(request.guest_rip).saturating_sub(16);
+            let mut code = [0_u8; 32];
+            let code_len = if source.read_code(code_start, &mut code).is_ok() {
+                code.len() as u8
+            } else {
+                0
+            };
+            BackendError::Lift {
+                rip: request.guest_rip,
+                error,
+                code_start,
+                code,
+                code_len,
+            }
+        })
+    }
+
+    #[inline]
+    fn memory_order(&self) -> aarch64_ir::MemoryOrder {
+        match self.context.translation_options().tso_mode {
+            TsoMode::Barriered => aarch64_ir::MemoryOrder::Barriered,
+            TsoMode::AcqRel => aarch64_ir::MemoryOrder::AcqRel,
+            TsoMode::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
+        }
+    }
+
+    #[inline]
+    fn counter_scale(&self) -> CounterScale {
+        let scale = self.context.translation_options().tsc.counter_to_guest;
+        CounterScale::new(scale.multiplier, scale.shift)
+    }
+}
+
+#[inline]
+fn read_counter(enabled: bool) -> u64 {
+    if !enabled {
+        return 0;
+    }
+    read_host_counter()
+}
+
+fn cross_block_uses(ir: &SuperBlock) -> u64 {
+    let mut owners = vec![None; ir.instruction_count()];
+    for (block, _) in ir.blocks() {
+        let Some(instructions) = ir.block_instructions(block) else {
+            continue;
+        };
+        for inst in instructions {
+            owners[inst.index()] = Some(block);
+        }
+    }
+
+    let mut count = 0;
+    for (block, _) in ir.blocks() {
+        let Some(instructions) = ir.block_instructions(block) else {
+            continue;
+        };
+        for inst in instructions {
+            if let Some(operands) = ir.operands(inst) {
+                for &operand in operands {
+                    count += is_cross_block_use(ir, &owners, block, operand) as u64;
+                }
+            }
+            if let Some(recovery) = ir.recovery_flags(inst) {
+                recovery.visit_values(|value| {
+                    count += is_cross_block_use(ir, &owners, block, value) as u64;
+                });
+            }
+        }
+        let Some(terminator) = ir.block(block).and_then(|record| record.terminator()) else {
+            continue;
+        };
+        let mut count_value = |value| {
+            count += is_cross_block_use(ir, &owners, block, value) as u64;
+        };
+        match terminator.kind() {
+            TerminatorKind::Jump(_) => {}
+            TerminatorKind::Branch {
+                condition,
+                taken,
+                skipped,
+            } => {
+                match condition {
+                    BranchCondition::Value(value) => count_value(value),
+                    BranchCondition::Compare { lhs, rhs, .. } => {
+                        count_value(lhs);
+                        count_value(rhs);
+                    }
+                    BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => {}
+                }
+                for target in [taken, skipped] {
+                    if let BranchTarget::Exit {
+                        target: ExitTarget::Value(value),
+                        ..
+                    } = target
+                    {
+                        count_value(value);
+                    }
+                }
+            }
+            TerminatorKind::Call {
+                target,
+                return_address,
+            } => {
+                if let ExitTarget::Value(value) = target {
+                    count_value(value);
+                }
+                count_value(return_address);
+            }
+            TerminatorKind::Exit {
+                target: ExitTarget::Value(value),
+                ..
+            } => count_value(value),
+            TerminatorKind::Exit { .. } => {}
+        }
+    }
+    count
+}
+
+fn is_cross_block_use(
+    ir: &SuperBlock,
+    owners: &[Option<BlockId>],
+    block: BlockId,
+    value: ValueId,
+) -> bool {
+    ir.defining_instruction(value)
+        .and_then(|(inst, _)| owners.get(inst.index()).copied().flatten())
+        .is_some_and(|owner| owner != block)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn read_host_counter() -> u64 {
+    let value;
+    unsafe {
+        core::arch::asm!(
+            "mrs {value}, cntvct_el0",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+const fn read_host_counter() -> u64 {
+    0
+}
+
+fn guest_mode(mode: runtime::frontend::GuestMode) -> aarch64_ir::GuestMode {
+    match mode {
+        runtime::frontend::GuestMode::X86_64 => aarch64_ir::GuestMode::X86_64,
+        runtime::frontend::GuestMode::X86 => aarch64_ir::GuestMode::X86,
+    }
+}
+
+#[cfg(test)]
+mod tests;

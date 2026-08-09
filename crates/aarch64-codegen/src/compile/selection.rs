@@ -1,0 +1,649 @@
+use alloc::vec::Vec;
+
+use aarch64_ir::{
+    ArenaId, ElementSize, InstId, IntegerSize, MemoryAccess, NzcvCondition, Opcode, SuperBlock,
+    Type, ValueDef, ValueId, VectorLane,
+};
+
+use super::CompileError;
+
+pub(super) fn value_representatives(
+    superblock: &SuperBlock,
+    mut representatives: Vec<ValueId>,
+) -> Vec<ValueId> {
+    representatives.reserve(superblock.value_count());
+    for (index, record) in superblock.value_slice().iter().enumerate() {
+        let value = ValueId::from_index(index)
+            .unwrap_or_else(|| unreachable!("value indices are representable"));
+        let representative = match record.definition() {
+            ValueDef::Alias { value: source } => representatives[source.index()],
+            ValueDef::Instruction { .. } => value,
+        };
+        representatives.push(representative);
+    }
+    representatives
+}
+
+pub(super) fn is_scalar(ty: Type) -> bool {
+    ty.is_integer() || ty.is_address()
+}
+
+pub(super) const fn uses_vector_register(ty: Type) -> bool {
+    matches!(ty, Type::F32 | Type::F64 | Type::V128)
+}
+
+/// Visits the SSA values read by the selected AArch64 instruction.
+///
+/// Most operations read their IR operands directly. A few absorb integer
+/// views such as truncates and extracts; those operations read the backing
+/// value instead. Register allocation and lowering share this selection rule
+/// so an absorbed view cannot hide a live register dependency.
+pub(super) fn visit_inputs(
+    superblock: &SuperBlock,
+    representatives: &[ValueId],
+    inst: InstId,
+    mut visit: impl FnMut(ValueId, bool),
+) -> Result<(), CompileError> {
+    let instruction = superblock
+        .instruction(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    let operands = superblock
+        .operands(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    let late_uses = instruction.opcode().late_uses();
+    if !needs_operand_selection(instruction.opcode()) {
+        for (index, &value) in operands.iter().enumerate() {
+            let value = read_view(superblock, value)?;
+            let late = index < 16 && late_uses & (1_u16 << index) != 0;
+            visit(representatives[value.index()], late);
+        }
+        return Ok(());
+    }
+
+    visit_selected_inputs(
+        superblock,
+        representatives,
+        inst,
+        *instruction,
+        operands,
+        late_uses,
+        visit,
+    )
+}
+
+const fn needs_operand_selection(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::ShiftLeft
+            | Opcode::ShiftRight
+            | Opcode::ShiftRightSigned
+            | Opcode::RotateLeft
+            | Opcode::RotateRight
+            | Opcode::Mul
+            | Opcode::UnsignedMulWide
+            | Opcode::SignedMulWide
+            | Opcode::UnsignedDivide
+            | Opcode::SignedDivide
+            | Opcode::UnsignedDivideWide
+            | Opcode::AddNzcv
+            | Opcode::SubNzcv
+            | Opcode::TestNz
+            | Opcode::TestZ
+            | Opcode::ScalarToVector
+            | Opcode::VectorBroadcast
+            | Opcode::VectorInsertElement
+            | Opcode::ZeroExtend
+            | Opcode::SignExtend
+            | Opcode::ByteSwap
+            | Opcode::BitScanForward
+            | Opcode::BitScanReverse
+            | Opcode::CountLeadingZeros
+            | Opcode::CountTrailingZeros
+            | Opcode::PopulationCount
+    )
+}
+
+#[inline(never)]
+fn visit_selected_inputs(
+    superblock: &SuperBlock,
+    representatives: &[ValueId],
+    inst: InstId,
+    instruction: aarch64_ir::Instruction,
+    operands: &[ValueId],
+    late_uses: u16,
+    mut visit: impl FnMut(ValueId, bool),
+) -> Result<(), CompileError> {
+    let mut selected = |index: usize, value: ValueId| -> Result<(), CompileError> {
+        let value = read_view(superblock, value)?;
+        let late = index < 16 && late_uses & (1_u16 << index) != 0;
+        visit(representatives[value.index()], late);
+        Ok(())
+    };
+
+    match instruction.opcode() {
+        Opcode::ShiftLeft
+        | Opcode::ShiftRight
+        | Opcode::ShiftRightSigned
+        | Opcode::RotateLeft
+        | Opcode::RotateRight => {
+            let [input, count] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            selected(0, BitSlice::resolve(superblock, *input)?.value())?;
+            selected(1, *count)?;
+        }
+        Opcode::Mul
+        | Opcode::UnsignedMulWide
+        | Opcode::SignedMulWide
+        | Opcode::UnsignedDivide
+        | Opcode::SignedDivide
+        | Opcode::UnsignedDivideWide => {
+            let bits = superblock
+                .result_id(inst, 0)
+                .and_then(|value| superblock.value(value))
+                .map(|value| value.ty())
+                .and_then(Type::bit_width)
+                .and_then(|bits| u8::try_from(bits).ok())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            for (index, &value) in operands.iter().enumerate() {
+                selected(index, low_input(superblock, value, bits)?)?;
+            }
+        }
+        Opcode::AddNzcv | Opcode::SubNzcv | Opcode::TestNz | Opcode::TestZ => {
+            let bits = IntegerSize::decode(instruction.aux())
+                .map(IntegerSize::bits)
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            for (index, &value) in operands.iter().enumerate() {
+                selected(index, low_input(superblock, value, bits)?)?;
+            }
+        }
+        Opcode::ScalarToVector | Opcode::VectorBroadcast => {
+            let [input] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            let bits = ElementSize::decode(instruction.aux())
+                .map(|element| 8 << element.log2_bytes())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            selected(0, low_input(superblock, *input, bits)?)?;
+        }
+        Opcode::VectorInsertElement => {
+            let [base, input] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            let bits = VectorLane::decode(instruction.aux())
+                .map(|lane| 8 << lane.element().log2_bytes())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            selected(0, *base)?;
+            selected(1, low_input(superblock, *input, bits)?)?;
+        }
+        Opcode::ZeroExtend | Opcode::SignExtend => {
+            let [input] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            selected(0, BitSlice::resolve(superblock, *input)?.value())?;
+        }
+        Opcode::ByteSwap
+        | Opcode::BitScanForward
+        | Opcode::BitScanReverse
+        | Opcode::CountLeadingZeros
+        | Opcode::CountTrailingZeros
+        | Opcode::PopulationCount => {
+            let [input] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            let ty = superblock
+                .result_id(inst, 0)
+                .and_then(|value| superblock.value(value))
+                .map(|value| value.ty())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            selected(0, word_input(superblock, *input, ty)?)?;
+        }
+        _ => unreachable!("direct operands bypass selection"),
+    }
+    Ok(())
+}
+
+/// Selects the physical value that can provide a read-only scalar view.
+///
+/// AArch64 W-register reads naturally select the low 32 bits of an X
+/// register. Keeping this as an input-selection rule avoids merging the two
+/// SSA values, so a later write to the I32 value cannot clobber a live I64
+/// source.
+pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<ValueId, CompileError> {
+    let ty = superblock
+        .value(value)
+        .map(|record| record.ty())
+        .ok_or(CompileError::InvalidValue(value))?;
+    word_input(superblock, value, ty)
+}
+
+/// Returns the bit slice consumed by an equality comparison against zero.
+///
+/// Both allocation and branch lowering use this query so an absorbed extract
+/// keeps its backing register live through the terminator.
+pub(super) fn zero_test(
+    superblock: &SuperBlock,
+    lhs: ValueId,
+    rhs: ValueId,
+    condition: NzcvCondition,
+) -> Result<Option<BitSlice>, CompileError> {
+    let value = match condition {
+        NzcvCondition::Equal | NzcvCondition::NotEqual
+            if immediate_value(superblock, rhs) == Some(0) =>
+        {
+            immediate_value(superblock, lhs).is_none().then_some(lhs)
+        }
+        NzcvCondition::Equal | NzcvCondition::NotEqual
+            if immediate_value(superblock, lhs) == Some(0) =>
+        {
+            immediate_value(superblock, rhs).is_none().then_some(rhs)
+        }
+        _ => None,
+    };
+    value
+        .map(|value| BitSlice::resolve(superblock, value))
+        .transpose()
+}
+
+/// Evaluates equality conditions whose operands are both constants.
+pub(super) fn constant_compare(
+    superblock: &SuperBlock,
+    lhs: ValueId,
+    rhs: ValueId,
+    condition: NzcvCondition,
+) -> Option<bool> {
+    let lhs = immediate_value(superblock, lhs)?;
+    let rhs = immediate_value(superblock, rhs)?;
+    match condition {
+        NzcvCondition::Equal => Some(lhs == rhs),
+        NzcvCondition::NotEqual => Some(lhs != rhs),
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum AddressMode {
+    Base,
+    Scaled(u16),
+    Unscaled(i16),
+    Register { index: ValueId, scaled: bool },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct MemoryAddress {
+    base: ValueId,
+    mode: AddressMode,
+}
+
+impl MemoryAddress {
+    pub(super) const fn new(base: ValueId, mode: AddressMode) -> Self {
+        Self { base, mode }
+    }
+
+    pub(super) const fn base(self) -> ValueId {
+        self.base
+    }
+
+    pub(super) const fn mode(self) -> AddressMode {
+        self.mode
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct SelectedMemory {
+    access: MemoryAccess,
+    address: MemoryAddress,
+}
+
+impl SelectedMemory {
+    pub(super) const fn new(access: MemoryAccess, address: MemoryAddress) -> Self {
+        Self { access, address }
+    }
+
+    pub(super) const fn access(self) -> MemoryAccess {
+        self.access
+    }
+
+    pub(super) const fn address(self) -> MemoryAddress {
+        self.address
+    }
+}
+
+pub(super) fn immediate_value(superblock: &SuperBlock, value: ValueId) -> Option<i64> {
+    let bits = match superblock.value(value)?.ty() {
+        ty if ty.is_integer() || ty.is_address() => ty.bit_width()?,
+        _ => return None,
+    };
+    let value = superblock.resolve_alias(value)?;
+    let record = superblock.value(value)?;
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return None;
+    };
+    let instruction = superblock.instruction(inst)?;
+    if instruction.opcode() != Opcode::Immediate {
+        return None;
+    }
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    };
+    Some((instruction.aux() & mask) as i64)
+}
+
+/// Returns bits that are provably zero in the scalar value.
+///
+/// This is intentionally a demand query rather than a whole-function pass:
+/// instruction selection only asks for facts when they remove an AArch64
+/// instruction, and the short SSA chains involved do not justify another
+/// analysis table.
+pub(super) fn known_zero_bits(
+    superblock: &SuperBlock,
+    value: ValueId,
+) -> Result<u64, CompileError> {
+    Ok(known_bits(superblock, value, 0)?.zero)
+}
+
+pub(super) fn upper_bits_are_zero(
+    superblock: &SuperBlock,
+    value: ValueId,
+    bits: u8,
+) -> Result<bool, CompileError> {
+    let value_bits = value_bits(superblock, value)?;
+    if bits >= value_bits {
+        return Ok(true);
+    }
+    let upper = bit_mask(value_bits) & !bit_mask(bits);
+    Ok(known_zero_bits(superblock, value)? & upper == upper)
+}
+
+#[derive(Copy, Clone, Default)]
+struct KnownBits {
+    zero: u64,
+    one: u64,
+}
+
+fn known_bits(
+    superblock: &SuperBlock,
+    value: ValueId,
+    depth: u8,
+) -> Result<KnownBits, CompileError> {
+    let bits = value_bits(superblock, value)?;
+    let mask = bit_mask(bits);
+    if depth == 12 {
+        return Ok(KnownBits::default());
+    }
+    let record = superblock
+        .value(value)
+        .ok_or(CompileError::InvalidValue(value))?;
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return Ok(KnownBits::default());
+    };
+    let instruction = superblock
+        .instruction(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    if instruction.opcode() == Opcode::Immediate {
+        let one = instruction.aux() & mask;
+        return Ok(KnownBits {
+            zero: !one & mask,
+            one,
+        });
+    }
+
+    let operands = superblock
+        .operands(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    let unary = || {
+        operands
+            .first()
+            .copied()
+            .ok_or(CompileError::InvalidInstruction(inst))
+    };
+    let binary = || {
+        let [lhs, rhs] = operands else {
+            return Err(CompileError::InvalidInstruction(inst));
+        };
+        Ok((*lhs, *rhs))
+    };
+    let next = depth + 1;
+    let facts = match instruction.opcode() {
+        Opcode::Copy | Opcode::Truncate => known_bits(superblock, unary()?, next)?,
+        Opcode::NzcvSelect => KnownBits {
+            zero: mask & !1,
+            one: 0,
+        },
+        Opcode::ZeroExtend => {
+            let input = unary()?;
+            let input_bits = value_bits(superblock, input)?;
+            let mut facts = known_bits(superblock, input, next)?;
+            facts.zero |= mask & !bit_mask(input_bits);
+            facts
+        }
+        Opcode::And => {
+            let (lhs, rhs) = binary()?;
+            let lhs = known_bits(superblock, lhs, next)?;
+            let rhs = known_bits(superblock, rhs, next)?;
+            KnownBits {
+                zero: lhs.zero | rhs.zero,
+                one: lhs.one & rhs.one,
+            }
+        }
+        Opcode::Or => {
+            let (lhs, rhs) = binary()?;
+            let lhs = known_bits(superblock, lhs, next)?;
+            let rhs = known_bits(superblock, rhs, next)?;
+            KnownBits {
+                zero: lhs.zero & rhs.zero,
+                one: lhs.one | rhs.one,
+            }
+        }
+        Opcode::Xor => {
+            let (lhs, rhs) = binary()?;
+            let lhs = known_bits(superblock, lhs, next)?;
+            let rhs = known_bits(superblock, rhs, next)?;
+            KnownBits {
+                zero: (lhs.zero & rhs.zero) | (lhs.one & rhs.one),
+                one: (lhs.zero & rhs.one) | (lhs.one & rhs.zero),
+            }
+        }
+        Opcode::Not => {
+            let input = known_bits(superblock, unary()?, next)?;
+            KnownBits {
+                zero: input.one,
+                one: input.zero,
+            }
+        }
+        Opcode::ShiftLeft => {
+            let (input, count) = binary()?;
+            let Some(count) = immediate_value(superblock, count)
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|&count| count < u32::from(bits))
+            else {
+                return Ok(KnownBits::default());
+            };
+            let input = known_bits(superblock, input, next)?;
+            KnownBits {
+                zero: (input.zero << count) | bit_mask(count as u8),
+                one: input.one << count,
+            }
+        }
+        _ => KnownBits::default(),
+    };
+    Ok(KnownBits {
+        zero: facts.zero & mask,
+        one: facts.one & mask,
+    })
+}
+
+/// Proves that an I32 definition wrote its backing W register.
+pub(super) fn has_zero_upper(
+    superblock: &SuperBlock,
+    mut value: ValueId,
+) -> Result<bool, CompileError> {
+    loop {
+        let record = superblock
+            .value(value)
+            .ok_or(CompileError::InvalidValue(value))?;
+        if record.ty() != Type::I32 {
+            return Ok(false);
+        }
+        let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+            return Ok(false);
+        };
+        let instruction = superblock
+            .instruction(inst)
+            .ok_or(CompileError::InvalidInstruction(inst))?;
+        match instruction.opcode() {
+            Opcode::Copy | Opcode::Truncate => {
+                value = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                    .copied()
+                    .ok_or(CompileError::InvalidInstruction(inst))?;
+            }
+            Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState => {
+                return Ok(false);
+            }
+            _ => return Ok(true),
+        }
+    }
+}
+
+const fn bit_mask(bits: u8) -> u64 {
+    if bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    }
+}
+
+/// A contiguous range of bits carried by an SSA value.
+///
+/// Resolving this view lets instruction selection absorb representation-only
+/// extracts without introducing another IR or allocating their results.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct BitSlice {
+    value: ValueId,
+    lsb: u8,
+    bits: u8,
+}
+
+impl BitSlice {
+    pub(super) fn direct(superblock: &SuperBlock, value: ValueId) -> Result<Self, CompileError> {
+        Ok(Self {
+            value,
+            lsb: 0,
+            bits: value_bits(superblock, value)?,
+        })
+    }
+
+    pub(super) fn resolve(superblock: &SuperBlock, value: ValueId) -> Result<Self, CompileError> {
+        let mut slice = Self::direct(superblock, value)?;
+
+        loop {
+            let record = superblock
+                .value(slice.value)
+                .ok_or(CompileError::InvalidValue(slice.value))?;
+            let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+                break;
+            };
+            let instruction = superblock
+                .instruction(inst)
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            if !matches!(
+                instruction.opcode(),
+                Opcode::Copy
+                    | Opcode::Truncate
+                    | Opcode::Extract
+                    | Opcode::ZeroExtend
+                    | Opcode::SignExtend
+            ) {
+                break;
+            }
+            let input = superblock
+                .operands(inst)
+                .and_then(|values| values.first())
+                .copied()
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            let input_bits = value_bits(superblock, input)?;
+            let offset = match instruction.opcode() {
+                Opcode::Copy | Opcode::Truncate => 0,
+                Opcode::Extract => u8::try_from(
+                    instruction
+                        .aux()
+                        .checked_mul(8)
+                        .ok_or(CompileError::InvalidInstruction(inst))?,
+                )
+                .map_err(|_| CompileError::InvalidInstruction(inst))?,
+                Opcode::ZeroExtend | Opcode::SignExtend
+                    if u16::from(slice.lsb) + u16::from(slice.bits) <= u16::from(input_bits) =>
+                {
+                    0
+                }
+                _ => break,
+            };
+            let Some(lsb) = slice.lsb.checked_add(offset) else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            if u16::from(lsb) + u16::from(slice.bits) > u16::from(input_bits) {
+                return Err(CompileError::InvalidInstruction(inst));
+            }
+            slice.value = input;
+            slice.lsb = lsb;
+        }
+        Ok(slice)
+    }
+
+    pub(super) const fn value(self) -> ValueId {
+        self.value
+    }
+
+    pub(super) const fn lsb(self) -> u8 {
+        self.lsb
+    }
+
+    pub(super) const fn bits(self) -> u8 {
+        self.bits
+    }
+
+    pub(super) const fn end(self) -> u8 {
+        self.lsb + self.bits
+    }
+}
+
+pub(super) fn word_input(
+    superblock: &SuperBlock,
+    input: ValueId,
+    ty: Type,
+) -> Result<ValueId, CompileError> {
+    if !matches!(ty, Type::I32 | Type::Address32) {
+        return Ok(input);
+    }
+    low_input(superblock, input, 32)
+}
+
+pub(super) fn low_input(
+    superblock: &SuperBlock,
+    input: ValueId,
+    bits: u8,
+) -> Result<ValueId, CompileError> {
+    let slice = BitSlice::resolve(superblock, input)?;
+    Ok(if slice.lsb() == 0 && slice.bits() == bits {
+        slice.value()
+    } else {
+        input
+    })
+}
+
+fn value_bits(superblock: &SuperBlock, value: ValueId) -> Result<u8, CompileError> {
+    let ty = superblock
+        .value(value)
+        .map(|record| record.ty())
+        .ok_or(CompileError::InvalidValue(value))?;
+    if !ty.is_integer() && !ty.is_address() {
+        return Err(CompileError::UnsupportedType(ty));
+    }
+    ty.bit_width()
+        .and_then(|bits| u8::try_from(bits).ok())
+        .ok_or(CompileError::UnsupportedType(ty))
+}

@@ -1,0 +1,30 @@
+[package]
+name = "backend-aarch64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aarch64-asm.workspace = true
+aarch64-ir.workspace = true
+aarch64-codegen = { path = "../aarch64-codegen" }
+bitflags.workspace = true
+hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "nasm", "no_std"] }
+runtime = { path = "../runtime" }
+translation-trace = { path = "../translation-trace" }
+x86-lifter.workspace = true
+
+[build-dependencies]
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "no_std", "op_code_info"] }
+
+[dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

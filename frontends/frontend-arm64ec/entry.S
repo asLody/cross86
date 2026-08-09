@@ -1,0 +1,383 @@
+.text
+.p2align 4
+
+.equ DISPATCH_FRAME_SIZE, 0x460
+.equ ENTRY_FRAME_SIZE, 0x190
+
+.global cross86_run_host_block
+cross86_run_host_block:
+  stp x19, x20, [sp, #-224]!
+  stp x21, x22, [sp, #16]
+  stp x23, x24, [sp, #32]
+  stp x25, x26, [sp, #48]
+  stp x27, x28, [sp, #64]
+  stp x29, x30, [sp, #80]
+  stp q8, q9, [sp, #96]
+  stp q10, q11, [sp, #128]
+  stp q12, q13, [sp, #160]
+  stp q14, q15, [sp, #192]
+  mov x16, x0
+  mov x0, x1
+  blr x16
+  ldp q14, q15, [sp, #192]
+  ldp q12, q13, [sp, #160]
+  ldp q10, q11, [sp, #128]
+  ldp q8, q9, [sp, #96]
+  ldp x29, x30, [sp, #80]
+  ldp x27, x28, [sp, #64]
+  ldp x25, x26, [sp, #48]
+  ldp x23, x24, [sp, #32]
+  ldp x21, x22, [sp, #16]
+  ldp x19, x20, [sp], #224
+  ret
+
+.global DispatchJump
+DispatchJump:
+  str lr, [sp, #-8]!
+  b cross86_check_target
+
+.global RetToEntryThunk
+RetToEntryThunk:
+  mov x9, lr
+
+cross86_check_target:
+  ldr x16, [x18, #0x60]
+  ldr x16, [x16, #0x368]
+  lsr x17, x9, #15
+  and x17, x17, #0x1fffffffffff8
+  ldr x16, [x16, x17]
+  lsr x17, x9, #12
+  lsr x16, x16, x17
+  tbnz x16, #0, cross86_exit_to_ec
+  b cross86_arm64ec_enter
+
+.global ExitToX64
+ExitToX64:
+  str lr, [sp, #-8]!
+
+.global cross86_arm64ec_enter
+cross86_arm64ec_enter:
+  mov x12, sp
+  ldr x17, [x18, #0x1788]
+  mov w16, #1
+  strb w16, [x17]
+  ldr x16, [x17, #0x8]
+  mov sp, x16
+  sub sp, sp, #DISPATCH_FRAME_SIZE
+  sub sp, sp, #ENTRY_FRAME_SIZE
+
+  stp x8, x0, [sp, #0x00]
+  stp x1, x27, [sp, #0x10]
+  stp x12, x29, [sp, #0x20]
+  stp x25, x26, [sp, #0x30]
+  stp x2, x3, [sp, #0x40]
+  stp x4, x5, [sp, #0x50]
+  stp x19, x20, [sp, #0x60]
+  stp x21, x22, [sp, #0x70]
+  mrs x16, nzcv
+  str x16, [sp, #0x80]
+  stp q0, q1, [sp, #0x90]
+  stp q2, q3, [sp, #0xb0]
+  stp q4, q5, [sp, #0xd0]
+  stp q6, q7, [sp, #0xf0]
+  stp q8, q9, [sp, #0x110]
+  stp q10, q11, [sp, #0x130]
+  stp q12, q13, [sp, #0x150]
+  stp q14, q15, [sp, #0x170]
+
+  mov x0, x9
+  mov x1, sp
+  mov x2, x17
+  bl cross86_arm64ec_dispatch_live
+  mov x9, x0
+  mov x14, x1
+  b cross86_restore_frame
+
+.global BeginSimulation
+BeginSimulation:
+  ldr x17, [x18, #0x1788]
+  mov w16, #1
+  strb w16, [x17]
+  ldr x16, [x17, #0x8]
+  mov sp, x16
+  sub sp, sp, #DISPATCH_FRAME_SIZE
+  sub sp, sp, #ENTRY_FRAME_SIZE
+  ldr x0, [x17, #0x18]
+  mov x1, sp
+  mov x2, x17
+  bl cross86_arm64ec_dispatch_context
+  mov x9, x0
+  mov x14, x1
+  b cross86_restore_frame
+
+.global cross86_arm64ec_resume
+cross86_arm64ec_resume:
+  b BeginSimulation
+
+cross86_restore_frame:
+  mov x15, sp
+  ldr x16, [x15, #0x20]
+  ldp x8, x0, [x15, #0x00]
+  ldp x1, x27, [x15, #0x10]
+  ldr x29, [x15, #0x28]
+  ldp x25, x26, [x15, #0x30]
+  ldp x2, x3, [x15, #0x40]
+  ldp x4, x5, [x15, #0x50]
+  ldp x19, x20, [x15, #0x60]
+  ldp x21, x22, [x15, #0x70]
+  ldr x17, [x15, #0x80]
+  msr nzcv, x17
+  ldp q0, q1, [x15, #0x90]
+  ldp q2, q3, [x15, #0xb0]
+  ldp q4, q5, [x15, #0xd0]
+  ldp q6, q7, [x15, #0xf0]
+  ldp q8, q9, [x15, #0x110]
+  ldp q10, q11, [x15, #0x130]
+  ldp q12, q13, [x15, #0x150]
+  ldp q14, q15, [x15, #0x170]
+  ldr x17, [x18, #0x1788]
+  strb wzr, [x17]
+  ldr x17, [x17, #0x20]
+  ldr w17, [x17]
+  cbz w17, cross86_no_suspend
+.global ExitFunctionSuspendPoint
+ExitFunctionSuspendPoint:
+  brk #0xcafe
+cross86_no_suspend:
+  mov sp, x16
+  cbnz x14, cross86_native_target
+
+cross86_exit_to_ec:
+  mov x17, x9
+  mov w16, #0x200
+  movk w16, #0xd63f, lsl #16
+  ldursw x23, [x17, #-4]
+  cmp w23, w16
+  b.eq cross86_native_return
+  and x23, x23, #-4
+  add x17, x17, x23
+  mov x4, sp
+  tbz x4, #3, cross86_misaligned_return
+  ldr lr, [x4], #8
+  mov sp, x4
+
+cross86_native_return:
+  br x17
+
+cross86_misaligned_return:
+  adrp lr, X64ReturnInstr
+  ldr lr, [lr, :lo12:X64ReturnInstr]
+  br x17
+
+cross86_native_target:
+  br x9
+
+.global cross86_arm64ec_cpu_area
+cross86_arm64ec_cpu_area:
+  ldr x0, [x18, #0x1788]
+  ret
+
+.global cross86_teb
+cross86_teb:
+  mov x0, x18
+  ret
+
+.global cross86_process_heap
+cross86_process_heap:
+  ldr x0, [x18, #0x60]
+  ldr x0, [x0, #0x30]
+  ret
+
+.global cross86_peb
+cross86_peb:
+  ldr x0, [x18, #0x60]
+  ret
+
+.global cross86_fp_exception_support
+cross86_fp_exception_support:
+  mrs x1, fpcr
+  mov w2, #0x9f00
+  orr x2, x1, x2
+  msr fpcr, x2
+  isb
+  mrs x0, fpcr
+  msr fpcr, x1
+  and w0, w0, w2
+  cmp w0, w2
+  cset w0, eq
+  ret
+
+.global DllMainCRTStartup
+DllMainCRTStartup:
+  mov w0, #1
+  ret
+
+.global "#__CxxFrameHandler3"
+"#__CxxFrameHandler3":
+  mov w0, wzr
+  ret
+
+.global "#memcpy"
+"#memcpy":
+  mov x3, x0
+  cmp x2, #16
+  b.lo 2f
+1:
+  ldr q0, [x1], #16
+  str q0, [x3], #16
+  sub x2, x2, #16
+  cmp x2, #16
+  b.hs 1b
+2:
+  cbz x2, 4f
+3:
+  ldrb w4, [x1], #1
+  strb w4, [x3], #1
+  subs x2, x2, #1
+  b.ne 3b
+4:
+  ret
+
+.global "#memmove"
+"#memmove":
+  cmp x0, x1
+  b.ls "#memcpy"
+  add x3, x1, x2
+  cmp x0, x3
+  b.hs "#memcpy"
+  add x3, x0, x2
+  add x1, x1, x2
+  cmp x2, #16
+  b.lo 2f
+1:
+  sub x1, x1, #16
+  sub x3, x3, #16
+  ldr q0, [x1]
+  str q0, [x3]
+  sub x2, x2, #16
+  cmp x2, #16
+  b.hs 1b
+2:
+  cbz x2, 4f
+3:
+  ldrb w4, [x1, #-1]!
+  strb w4, [x3, #-1]!
+  subs x2, x2, #1
+  b.ne 3b
+4:
+  ret
+
+.global "#memset"
+"#memset":
+  mov x3, x0
+  dup v0.16b, w1
+  cmp x2, #16
+  b.lo 2f
+1:
+  str q0, [x3], #16
+  sub x2, x2, #16
+  cmp x2, #16
+  b.hs 1b
+2:
+  cbz x2, 4f
+3:
+  strb w1, [x3], #1
+  subs x2, x2, #1
+  b.ne 3b
+4:
+  ret
+
+.global "#memcmp"
+"#memcmp":
+  cbz x2, 3f
+1:
+  ldrb w3, [x0], #1
+  ldrb w4, [x1], #1
+  cmp w3, w4
+  b.ne 2f
+  subs x2, x2, #1
+  b.ne 1b
+3:
+  mov w0, wzr
+  ret
+2:
+  sub w0, w3, w4
+  ret
+
+.global "#strlen"
+"#strlen":
+  mov x1, x0
+1:
+  ldrb w2, [x1], #1
+  cbnz w2, 1b
+  sub x0, x1, x0
+  sub x0, x0, #1
+  ret
+
+.global "#strncmp"
+"#strncmp":
+  cbz x2, 3f
+1:
+  ldrb w3, [x0], #1
+  ldrb w4, [x1], #1
+  cmp w3, w4
+  b.ne 2f
+  cbz w3, 3f
+  subs x2, x2, #1
+  b.ne 1b
+3:
+  mov w0, wzr
+  ret
+2:
+  sub w0, w3, w4
+  ret
+
+.macro direct_syscall name, wine_id, windows_id
+.global \name
+\name:
+  adrp x16, WineSyscallDispatcher
+  ldr x16, [x16, :lo12:WineSyscallDispatcher]
+  cbz x16, 1f
+  mov x9, x30
+  adrp x8, \wine_id
+  ldr x8, [x8, :lo12:\wine_id]
+  blr x16
+  ret
+1:
+  svc #\windows_id
+  ret
+.endm
+
+direct_syscall NtContinueNative, WineNtContinueSyscallId, 0x43
+direct_syscall NtAllocateVirtualMemoryNative, WineNtAllocateVirtualMemorySyscallId, 0x18
+direct_syscall NtProtectVirtualMemoryNative, WineNtProtectVirtualMemorySyscallId, 0x50
+
+.global NtFlushInstructionCacheNative
+NtFlushInstructionCacheNative:
+  adrp x16, WineSyscallDispatcher
+  ldr x16, [x16, :lo12:WineSyscallDispatcher]
+  cbz x16, 1f
+  mov x9, x30
+  adrp x8, WineNtFlushInstructionCacheSyscallId
+  ldr x8, [x8, :lo12:WineNtFlushInstructionCacheSyscallId]
+  blr x16
+  ret
+1:
+  b NtFlushInstructionCache
+
+.global CheckCall
+CheckCall:
+  adrp x9, NtDllBase
+  ldr x9, [x9, :lo12:NtDllBase]
+  subs x16, x11, x9
+  b.lo cross86_check_call_end
+  adrp x17, NtDllRedirectionLUTSize
+  ldr w17, [x17, :lo12:NtDllRedirectionLUTSize]
+  cmp x16, x17
+  b.hs cross86_check_call_end
+  adrp x17, NtDllRedirectionLUT
+  ldr x17, [x17, :lo12:NtDllRedirectionLUT]
+  ldr w11, [x17, x16, lsl #2]
+  add x11, x11, x9
+cross86_check_call_end:
+  ret

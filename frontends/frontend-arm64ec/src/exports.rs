@@ -1,0 +1,359 @@
+use core::ffi::c_void;
+
+use crate::abi::{
+    CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES, CONTEXT_FLAGS,
+    CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_MXCSR_COPY, CONTEXT_SS, CONTEXT_STATUS_WORD,
+    CONTEXT_TAG_WORD, CpuArea, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, X64ReturnInstr,
+    cross86_arm64ec_cpu_area, cross86_arm64ec_enter, cross86_arm64ec_resume, cross86_teb,
+};
+use crate::cpu::SystemCpuInformation;
+use crate::memory_events::{self, EventKind, MemoryRange};
+use crate::process::ThreadRemoval;
+use crate::{call_checker, ntdll, process, thread};
+
+const EMULATOR_STACK_SIZE: usize = 0x40000;
+const TEB_CPU_AREA_OFFSET: usize = 0x1788;
+const STATUS_ACCESS_DENIED: i32 = 0xc000_0022_u32 as i32;
+const THREAD_TERMINATE: u32 = 0x0001;
+const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+const MEM_RESET: u32 = 0x0008_0000;
+const MEM_RESET_UNDO: u32 = 0x0100_0000;
+const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+#[unsafe(no_mangle)]
+pub extern "system" fn ProcessInit() -> i32 {
+    if let Err(status) = call_checker::install() {
+        return status;
+    }
+    let process = process::initialize();
+    if process.exception_dispatcher == 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    let Ok(page) = ntdll::allocate(0x1000, ntdll::PAGE_EXECUTE_READWRITE) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    unsafe {
+        page.cast::<u8>().write(0xc3);
+        X64ReturnInstr = page as usize;
+    }
+    STATUS_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ProcessTerm(_handle: *mut c_void, _after: i32, _status: i32) {}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ThreadInit() -> i32 {
+    let _process_guard = memory_events::process_guard();
+    let Some(process) = process::get() else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    let cpu_area = unsafe { cross86_arm64ec_cpu_area().as_mut() };
+    let Some(cpu_area) = cpu_area else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    if !cpu_area.emulator_data[1].is_null() {
+        return STATUS_SUCCESS;
+    }
+    let Ok(info) = ntdll::current_thread_info() else {
+        return STATUS_UNSUCCESSFUL;
+    };
+
+    let Ok(stack) = ntdll::allocate(EMULATOR_STACK_SIZE, ntdll::PAGE_READWRITE) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+
+    let state = thread::into_raw(thread::ThreadState::new());
+    if !process.register_thread(info.id, state) {
+        unsafe {
+            thread::drop_raw(state);
+        }
+        ntdll::free(stack);
+        return STATUS_UNSUCCESSFUL;
+    }
+    cpu_area.emulator_stack_limit = stack as u64;
+    cpu_area.emulator_stack_base = stack as u64 + EMULATOR_STACK_SIZE as u64;
+    let state = unsafe { &mut *state.cast::<thread::ThreadState>() };
+    cpu_area.emulator_data[0] = (&mut state.context as *mut runtime::context::GuestContext).cast();
+    cpu_area.emulator_data[1] = state as *mut thread::ThreadState as *mut c_void;
+    cpu_area.emulator_data[2] = cross86_arm64ec_enter as *const () as *mut c_void;
+    cpu_area.emulator_data[3] = cross86_arm64ec_resume as *const () as *mut c_void;
+    cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
+
+    if let Some(context) = unsafe { cpu_area.context_amd64.as_mut() } {
+        unsafe {
+            context.write_u32(CONTEXT_FLAGS, 0x0010_000f);
+            context.write_u32(CONTEXT_MXCSR, 0x1f80);
+            context.write_u16(CONTEXT_CS, 0x33);
+            context.write_u16(CONTEXT_DS, 0x2b);
+            context.write_u16(CONTEXT_ES, 0x2b);
+            context.write_u16(CONTEXT_FS, 0x53);
+            context.write_u16(CONTEXT_GS, 0x2b);
+            context.write_u16(CONTEXT_SS, 0x2b);
+            context.write_u32(CONTEXT_EFLAGS, 0x202);
+            context.write_u16(CONTEXT_CONTROL_WORD, 0x027f);
+            context.write_u16(CONTEXT_STATUS_WORD, 0);
+            context.write_u16(CONTEXT_TAG_WORD, 0);
+            context.write_u32(CONTEXT_MXCSR_COPY, 0x1f80);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) -> i32 {
+    if !ntdll::handle_has_access(thread_handle, THREAD_TERMINATE) {
+        return STATUS_ACCESS_DENIED;
+    }
+    let thread_handle = match ntdll::duplicate_handle(
+        thread_handle,
+        THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME,
+    ) {
+        Ok(handle) => handle,
+        Err(status) => return status,
+    };
+    let info = match ntdll::thread_info(thread_handle.raw()) {
+        Ok(info) => info,
+        Err(status) => return status,
+    };
+    if info.teb != unsafe { cross86_teb() } {
+        let status = ntdll::suspend_thread(thread_handle.raw());
+        if status < 0 {
+            return status;
+        }
+        let status = ntdll::wait_for_suspended_context(thread_handle.raw());
+        if status < 0 {
+            return status;
+        }
+    }
+
+    let Some(cpu_area) = (unsafe { cpu_area_from_teb(info.teb) }) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    let _process_guard = memory_events::process_guard();
+    let state = cpu_area.emulator_data[1];
+    let Some(process) = process::get() else {
+        return STATUS_SUCCESS;
+    };
+    match process.remove_thread(info.id, state) {
+        ThreadRemoval::Missing => return STATUS_SUCCESS,
+        ThreadRemoval::StateMismatch => return STATUS_UNSUCCESSFUL,
+        ThreadRemoval::Removed => {}
+    }
+
+    cpu_area.emulator_data[0] = core::ptr::null_mut();
+    cpu_area.emulator_data[1] = core::ptr::null_mut();
+    unsafe {
+        thread::drop_raw(state);
+    }
+    if cpu_area.emulator_stack_limit != 0 {
+        ntdll::free(cpu_area.emulator_stack_limit as *mut c_void);
+    }
+    cpu_area.emulator_stack_base = 0;
+    cpu_area.emulator_stack_limit = 0;
+    cpu_area.suspend_doorbell = core::ptr::null_mut();
+    STATUS_SUCCESS
+}
+
+unsafe fn cpu_area_from_teb(teb: *mut c_void) -> Option<&'static mut CpuArea> {
+    if teb.is_null() {
+        return None;
+    }
+    let area = unsafe {
+        teb.cast::<u8>()
+            .add(TEB_CPU_AREA_OFFSET)
+            .cast::<*mut CpuArea>()
+            .read()
+    };
+    if area.is_null() {
+        return None;
+    }
+    unsafe { area.as_mut() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ResetToConsistentState(
+    exception: *mut c_void,
+    _guest_context: *mut c_void,
+    native_context: *mut c_void,
+) -> i32 {
+    unsafe {
+        crate::exception::reset(
+            exception.cast::<crate::exception::ExceptionRecord>(),
+            native_context.cast::<crate::exception::Arm64Context>(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn NotifyMemoryAlloc(
+    address: *mut c_void,
+    size: usize,
+    allocation_type: u32,
+    protection: u32,
+    after: i32,
+    status: i32,
+) {
+    if after == 0 {
+        let _ = memory_events::begin(EventKind::Allocate, range(address, size));
+        return;
+    }
+    if let Some(pending) = memory_events::finish(EventKind::Allocate)
+        && status == STATUS_SUCCESS
+        && allocation_type & (MEM_RESET | MEM_RESET_UNDO) == 0
+        && protection & PAGE_EXECUTE_MASK != 0
+    {
+        invalidate_range(pending.or_else(|| range(address, size)));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn NotifyMemoryFree(
+    address: *mut c_void,
+    size: usize,
+    _free_type: u32,
+    after: i32,
+    status: i32,
+) {
+    if after == 0 {
+        let pending = if size == 0 {
+            allocation_range(address)
+        } else {
+            range(address, size)
+        };
+        let _ = memory_events::begin(EventKind::Free, pending);
+        return;
+    }
+    if let Some(Some(pending)) = memory_events::finish(EventKind::Free)
+        && status == STATUS_SUCCESS
+    {
+        invalidate_range(Some(pending));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn NotifyMemoryProtect(
+    address: *mut c_void,
+    size: usize,
+    _protection: u32,
+    after: i32,
+    status: i32,
+) {
+    if after == 0 {
+        let _ = memory_events::begin(EventKind::Protect, range(address, size));
+        return;
+    }
+    if let Some(pending) = memory_events::finish(EventKind::Protect)
+        && status == STATUS_SUCCESS
+    {
+        invalidate_range(pending.or_else(|| range(address, size)));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn NotifyMapViewOfSection(
+    _unknown1: *mut c_void,
+    address: *mut c_void,
+    _unknown2: *mut c_void,
+    size: usize,
+    _allocation_type: u32,
+    _protection: u32,
+) -> i32 {
+    let _guard = memory_events::scoped();
+    invalidate_range(range(address, size).or_else(|| allocation_range(address)));
+    STATUS_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32, _status: i32) {
+    if after == 0 {
+        let pending = allocation_range(address);
+        if memory_events::begin(EventKind::Unmap, pending) {
+            invalidate_range(pending);
+        }
+    } else {
+        let _ = memory_events::finish(EventKind::Unmap);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn FlushInstructionCacheHeavy(address: *const c_void, size: usize) {
+    let _guard = memory_events::scoped();
+    invalidate_code(address, size);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn BTCpu64FlushInstructionCache(address: *const c_void, size: usize) {
+    let _guard = memory_events::scoped();
+    invalidate_code(address, size);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn BTCpu64NotifyMemoryDirty(address: *mut c_void, size: usize) {
+    let _guard = memory_events::scoped();
+    invalidate_code(address, size);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn BTCpu64NotifyReadFile(
+    _handle: *mut c_void,
+    _address: *mut c_void,
+    _size: usize,
+    _after: i32,
+    _status: i32,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn BTCpu64IsProcessorFeaturePresent(feature: u32) -> u8 {
+    u8::from(process::get().is_some_and(|process| process.processor_info.is_present(feature)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UpdateProcessorInformation(info: *mut SystemCpuInformation) {
+    let Some(info) = (unsafe { info.as_mut() }) else {
+        return;
+    };
+    if let Some(process) = process::get() {
+        process.processor_info.update(info);
+    }
+}
+
+fn range(address: *mut c_void, size: usize) -> Option<MemoryRange> {
+    let start = address as u64;
+    let end = start.checked_add(size as u64)?;
+    (size != 0 && end > start).then_some(MemoryRange { start, end })
+}
+
+fn allocation_range(address: *mut c_void) -> Option<MemoryRange> {
+    let (start, end) = ntdll::allocation_range(address as usize)?;
+    Some(MemoryRange { start, end })
+}
+
+fn invalidate_range(range: Option<MemoryRange>) {
+    let Some(range) = range else {
+        return;
+    };
+    let Some(process) = process::get() else {
+        return;
+    };
+    process
+        .engine
+        .invalidate_guest_range(range.start, range.end);
+}
+
+fn invalidate_code(address: *const c_void, size: usize) {
+    let Some(process) = process::get() else {
+        return;
+    };
+    if address.is_null() {
+        process.engine.invalidate_all();
+        return;
+    }
+    let Some(range) = range(address.cast_mut(), size) else {
+        return;
+    };
+    process
+        .engine
+        .invalidate_guest_range(range.start, range.end);
+}

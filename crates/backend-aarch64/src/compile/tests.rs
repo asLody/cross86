@@ -1,0 +1,1124 @@
+use alloc::vec::Vec;
+
+use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
+use runtime::code::{BlockBudget, EntrypointAccess};
+use runtime::compile::CodeSource;
+use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
+use runtime::context::GuestContext;
+use runtime::execution::Backend;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use runtime::execution::{ExitTag, encode_host_exit};
+use runtime::memory::{ExecutableRange, FrontendMemoryError};
+
+use crate::shared::abi::JIT_ABI;
+use crate::{Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions};
+
+use super::tso::TsoPatch;
+
+struct Code<'a> {
+    rip: u64,
+    bytes: &'a [u8],
+}
+
+impl CodeSource for Code<'_> {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        let end = self.rip + self.bytes.len() as u64;
+        if (self.rip..end).contains(&guest_rip) {
+            Ok(ExecutableRange {
+                start: self.rip,
+                end,
+            })
+        } else {
+            Err(FrontendMemoryError::Unmapped)
+        }
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        let start =
+            usize::try_from(guest_rip - self.rip).map_err(|_| FrontendMemoryError::Fault)?;
+        let source = self
+            .bytes
+            .get(start..start.saturating_add(dst.len()))
+            .ok_or(FrontendMemoryError::Fault)?;
+        dst.copy_from_slice(source);
+        Ok(())
+    }
+}
+
+fn compile(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    compile_request(bytes, CompileRequest::new(0x1000))
+}
+
+fn compile_multiblock(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    compile_request(
+        bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: BlockBudget::DEFAULT.instruction_limit,
+            block_limit: u16::MAX,
+        }),
+    )
+}
+
+fn compile_request(bytes: &[u8], request: CompileRequest) -> super::output::Aarch64CompileOutput {
+    compile_with(
+        bytes,
+        request,
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    )
+}
+
+fn compile_with(
+    bytes: &[u8],
+    request: CompileRequest,
+    features: HostFeatures,
+    options: TranslationOptions,
+) -> super::output::Aarch64CompileOutput {
+    let rip = 0x1000;
+    let backend = Aarch64Backend::new(features, options, runtime::platform::native_platform());
+    backend
+        .compiler()
+        .compile(request, &Code { rip, bytes })
+        .unwrap_or_else(|error| panic!("production compilation failed: {error}"))
+}
+
+fn compile_error(bytes: &[u8]) -> crate::BackendError {
+    let rip = 0x1000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    backend
+        .compiler()
+        .compile(CompileRequest::new(rip), &Code { rip, bytes })
+        .expect_err("truncated instruction must not compile")
+}
+
+#[test]
+fn interrupt_poll_is_emitted_at_the_primary_entry() {
+    let output = compile_with(
+        &[0x90, 0xc3],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            interrupt_polling: true,
+            ..TranslationOptions::default()
+        },
+    );
+    let body = output.body_word_offset() as usize;
+    let words = output.code_words();
+
+    assert_eq!(words[body + 2], aarch64_asm::enc::brk(0xcafe));
+    assert_eq!(output.statepoints()[0].word_offset(), 0);
+    assert_eq!(output.statepoints()[0].guest_ip(), 0x1000);
+}
+
+#[test]
+fn interrupt_poll_is_emitted_at_an_internal_backedge_target() {
+    let output = compile_with(
+        &[
+            0xc7, 0x05, 0x9e, 0x39, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // mov [rip+], 1
+            0x83, 0x3d, 0xa7, 0x39, 0x00, 0x00, 0x00, // cmp [rip+], 0
+            0x75, 0x1d, // jne exit
+            0x66, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00,
+            0x00, // nop
+            0x48, 0xff, 0x05, 0x89, 0x39, 0x00, 0x00, // inc [rip+]
+            0x83, 0x3d, 0x8a, 0x39, 0x00, 0x00, 0x00, // cmp [rip+], 0
+            0x74, 0xf0, // je loop
+            0x31, 0xc0, // xor eax, eax
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 64,
+            block_limit: 16,
+        }),
+        HostFeatures::empty(),
+        TranslationOptions {
+            interrupt_polling: true,
+            ..TranslationOptions::default()
+        },
+    );
+    let polls = output
+        .code_words()
+        .iter()
+        .filter(|&&word| word == aarch64_asm::enc::brk(0xcafe))
+        .count();
+
+    assert_eq!(polls, 2);
+}
+
+#[test]
+fn reports_instruction_fetch_at_executable_boundary() {
+    for bytes in [
+        &[0x48, 0xb8][..], // mov rax, imm64
+        &[0x44, 0x0f][..], // incomplete REX-prefixed opcode
+    ] {
+        assert!(matches!(
+            compile_error(bytes),
+            crate::BackendError::InstructionFetch {
+                rip: 0x1000,
+                fault_address,
+                error: FrontendMemoryError::Unmapped,
+            } if fault_address == 0x1000 + bytes.len() as u64
+        ));
+    }
+}
+
+#[test]
+fn guarded_decode_stops_after_first_memory_write() {
+    let bytes = [
+        0xb8, 1, 0, 0, 0, // mov eax,1
+        0x89, 0x03, // mov [rbx],eax
+        0x83, 0xc0, 1, // add eax,1
+    ];
+    let output = compile_request(
+        &bytes,
+        CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+    );
+    let version = output
+        .code_version()
+        .unwrap_or_else(|| panic!("guarded compilation must retain its source version"));
+
+    assert_eq!(output.instruction_count, 2);
+    assert_eq!(version.ranges().len(), 1);
+    assert_eq!(version.ranges()[0].guest_start(), 0x1000);
+    assert_eq!(version.ranges()[0].bytes(), &bytes[..7]);
+    assert_eq!(output.entrypoints()[0].linked_offset, 12);
+    assert_eq!(output.entrypoints().len(), 1);
+}
+
+#[test]
+fn fast_vector_fp_avoids_exact_status_reconstruction() {
+    let bytes = [
+        0xc4, 0x41, 0x7d, 0x5b, 0xc9, // vcvtps2dq ymm9,ymm9
+        0xc5, 0xec, 0xc2, 0xd0, 0x02, // vcmpleps ymm2,ymm2,ymm0
+    ];
+    let request = CompileRequest::new(0x1000);
+    let fast = compile_with(
+        &bytes,
+        request,
+        HostFeatures::FRINTTS,
+        TranslationOptions::default(),
+    );
+    let exact = compile_with(
+        &bytes,
+        request,
+        HostFeatures::FRINTTS,
+        TranslationOptions {
+            fp_accuracy: FpAccuracy::Exact,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(fast.faults.is_empty());
+    assert!(!exact.faults.is_empty());
+    assert!(fast.code_words().len() * 3 < exact.code_words().len());
+    assert!(!fast.code_words().iter().any(|word| {
+        matches!(
+            word & !0x1f,
+            0xd53b_4200 // mrs Xn, NZCV
+                | 0xd51b_4200 // msr NZCV, Xn
+        )
+    }));
+}
+
+#[test]
+fn strict_simd_alignment_emits_general_protection_check() {
+    let bytes = [0x0f, 0x29, 0x45, 0x90]; // movaps [rbp - 0x70], xmm0
+    let request = CompileRequest::new(0x1000);
+    let relaxed = compile_with(
+        &bytes,
+        request,
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    let strict = compile_with(
+        &bytes,
+        request,
+        HostFeatures::empty(),
+        TranslationOptions {
+            strict_simd_alignment: true,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(
+        !relaxed
+            .faults
+            .iter()
+            .any(|fault| matches!(fault.kind(), CompiledFaultKind::Trap(_)))
+    );
+    assert!(
+        strict
+            .faults
+            .iter()
+            .any(|fault| matches!(fault.kind(), CompiledFaultKind::Trap(_)))
+    );
+}
+
+#[test]
+fn allocates_packed_flags_produced_by_x87_compare() {
+    let output = compile(&[
+        0xdf, 0xe9, // fucomip st(0), st(1)
+        0xc3, // ret
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn overwritten_carry_does_not_need_its_producer() {
+    // Each `bts` merges a fresh CF over the previous flags, so the first one's
+    // CF is dead. Scheduling drops the value behind it, and publishing the
+    // guest flags at the exit must not ask for it anyway.
+    let output = compile(&[
+        0x0f, 0xab, 0xc2, // bts edx, eax
+        0x0f, 0xab, 0xc1, // bts ecx, eax
+        0xc3, // ret
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn overwritten_carry_does_not_need_its_producer_for_recovery() {
+    // Same chain, but a faulting store captures the merged flags in a
+    // statepoint, so the recovery recipe walks the merge chain too.
+    let output = compile(&[
+        0x0f, 0xab, 0xc2, // bts edx, eax
+        0x0f, 0xab, 0xc1, // bts ecx, eax
+        0x89, 0x16, // mov [rsi], edx
+        0xc3, // ret
+    ]);
+
+    assert!(!output.statepoints.is_empty());
+}
+
+#[test]
+fn mxcsr_read_starts_a_new_compilation_unit() {
+    let output = compile(&[
+        0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+        0x0f, 0xae, 0x1c, 0x24, // stmxcsr [rsp]
+        0xc3, // ret
+    ]);
+
+    assert_eq!(output.instruction_count, 1);
+    assert_eq!(output.guest_end, 0x1003);
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .any(|link| link.target_rip == 0x1003)
+    );
+}
+
+#[test]
+fn conditional_backedge_stays_inside_the_superblock() {
+    let output = compile(&[
+        0x90, // nop
+        0x85, 0xc9, // test ecx, ecx
+        0x74, 0xfc, // je 0x1001
+    ]);
+
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .all(|link| link.target_rip != 0x1001)
+    );
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .any(|link| link.target_rip == 0x1005)
+    );
+}
+
+#[test]
+fn flags_phi_compiles_across_narrow_compare_backedge() {
+    let output = compile(&[
+        0x38, 0xd8, // cmp al, bl
+        0x74, 0x06, // je exit
+        0x73, 0x04, // join: jae exit
+        0x38, 0xd1, // cmp cl, dl
+        0x75, 0xfa, // jne join
+        0xc3, // exit: ret
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn unsupported_cold_frontier_remains_an_external_exit() {
+    let output = compile(&[
+        0x85, 0xc0, // test eax,eax
+        0x74, 0x01, // je 0x1005
+        0xc3, // ret
+        0x0f, 0xff, // invalid opcode
+        0xc3, // ret
+    ]);
+
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .any(|link| link.target_rip == 0x1005)
+    );
+}
+
+#[test]
+fn proven_call_continuation_uses_its_source_block() {
+    let output = compile_multiblock(&[
+        0x85, 0xc0, // test eax,eax
+        0x74, 0x05, // je 0x1009
+        0xe8, 0x17, 0x00, 0x00, 0x00, // call 0x1020
+        0xc3, // ret
+    ]);
+
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .all(|link| link.target_rip != 0x1009),
+        "a continuation inside the current unit must use its local host address"
+    );
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .all(|link| link.target_rip != output.guest_end())
+    );
+    assert_eq!(
+        CompileOutput::covered_ranges(&output),
+        &[runtime::memory::GuestRange {
+            start: 0x1000,
+            end: 0x100a,
+        }]
+    );
+    let call = output
+        .pending_links
+        .iter()
+        .find(|link| link.target_rip == 0x1020)
+        .unwrap_or_else(|| panic!("direct call must remain linkable"));
+
+    assert_eq!(call.exit_rip, 0x1004);
+}
+
+#[test]
+fn variable_shift_flags_compile_under_call_pressure() {
+    let output = compile(&[
+        0x48, 0x8b, 0x16, // mov rdx, [rsi]
+        0x83, 0xe1, 0x07, // and ecx, 7
+        0x4c, 0x63, 0xd8, // movsxd r11, eax
+        0xb8, 0xff, 0x00, 0x00, 0x00, // mov eax, 0xff
+        0xd3, 0xe0, // shl eax, cl
+        0x88, 0x0a, // mov [rdx], cl
+        0x48, 0x8b, 0x77, 0x08, // mov rsi, [rdi + 8]
+        0x4c, 0x8d, 0x4a, 0x01, // lea r9, [rdx + 1]
+        0x89, 0xc3, // mov ebx, eax
+        0x4c, 0x89, 0xda, // mov rdx, r11
+        0x4c, 0x89, 0xcf, // mov rdi, r9
+        0x4c, 0x89, 0x45, 0xd8, // mov [rbp - 0x28], r8
+        0x44, 0x89, 0x55, 0xe4, // mov [rbp - 0x1c], r10d
+        0x4c, 0x89, 0x5d, 0xe8, // mov [rbp - 0x18], r11
+        0xe8, 0x00, 0x00, 0x00, 0x00, // call next instruction
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn source_map_is_available_for_signal_recovery() {
+    let bytes = [0x48, 0x89, 0xd8, 0x48, 0x83, 0xc0, 1]; // mov rax, rbx; add rax, 1
+    let guest_ips = compile(&bytes)
+        .source_map()
+        .iter()
+        .map(|entry| entry.guest_ip())
+        .collect::<Vec<_>>();
+    assert_eq!(guest_ips, [0x1003]);
+}
+
+#[test]
+fn production_entry_compiles_locked_exchange_add() {
+    compile(&[
+        0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
+        0xf0, 0x41, 0x0f, 0xc1, 0x37, // lock xadd dword ptr [r15], esi
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_rep_movsq_with_dead_index_results() {
+    compile(&[
+        0xf3, 0x48, 0xa5, // rep movsq
+        0x48, 0x8d, 0x75, 0x88, // lea rsi,[rbp-0x78]
+        0x48, 0x89, 0xdf, // mov rdi,rbx
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_rep_stosq_with_dead_index_result() {
+    compile(&[
+        0xf3, 0x48, 0xab, // rep stosq
+        0x48, 0x8d, 0x7a, 0x08, // lea rdi,[rdx+8]
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_gather_with_dead_results() {
+    compile(&[
+        0xc4, 0xe2, 0xe5, 0x92, 0x0c, 0xd0, // vgatherdpd ymm1,[rax+xmm2*8],ymm3
+        0xc5, 0xf5, 0xef, 0xc9, // vpxor ymm1,ymm1,ymm1
+        0xc5, 0xe5, 0xef, 0xdb, // vpxor ymm3,ymm3,ymm3
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_mmx_packed_binary() {
+    compile(&[
+        0x0f, 0xfd, 0xc1, // paddw mm0,mm1
+        0x0f, 0xfd, 0x02, // paddw mm0,[rdx]
+        0x0f, 0x61, 0x02, // punpcklwd mm0,[rdx]
+        0x0f, 0x69, 0xc1, // punpckhwd mm0,mm1
+        0xf3, 0x0f, 0xd6, 0xc0, // movq2dq xmm0,mm0
+        0xf2, 0x0f, 0xd6, 0xc8, // movdq2q mm1,xmm0
+        0x0f, 0x6e, 0xc0, // movd mm0,eax
+        0x0f, 0x7e, 0xc0, // movd eax,mm0
+        0x0f, 0x6e, 0x02, // movd mm0,[rdx]
+        0x0f, 0x7e, 0x02, // movd [rdx],mm0
+        0x0f, 0x71, 0xe0, 0x04, // psraw mm0,4
+        0x0f, 0xef, 0xc1, // pxor mm0,mm1
+        0x0f, 0x67, 0xc1, // packuswb mm0,mm1
+        0x0f, 0x70, 0xc1, 0x1b, // pshufw mm0,mm1,0x1b
+        0x0f, 0xf6, 0xc1, // psadbw mm0,mm1
+        0x0f, 0xf6, 0x02, // psadbw mm0,[rdx]
+        0x0f, 0x3a, 0x0f, 0xc1, 0x07, // palignr mm0,mm1,7
+        0x0f, 0x3a, 0x0f, 0x02, 0x09, // palignr mm0,[rdx],9
+        0x0f, 0x38, 0x00, 0xc1, // pshufb mm0,mm1
+        0x0f, 0x38, 0x00, 0x02, // pshufb mm0,[rdx]
+        0x0f, 0x38, 0x04, 0xc1, // pmaddubsw mm0,mm1
+        0x0f, 0x38, 0x04, 0x02, // pmaddubsw mm0,[rdx]
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_alternating_fma() {
+    compile(&[
+        0xc4, 0xe2, 0x75, 0xa6, 0xc2, // vfmaddsub213ps ymm0,ymm1,ymm2
+        0xc4, 0xe2, 0xd9, 0xb7, 0xdd, // vfmsubadd231pd xmm3,xmm4,xmm5
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_vex_half_moves() {
+    compile(&[
+        0xc5, 0xe8, 0x16, 0xcb, // vmovlhps xmm1,xmm2,xmm3
+        0xc5, 0xe8, 0x12, 0xcb, // vmovhlps xmm1,xmm2,xmm3
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_implicit_masked_byte_store() {
+    compile(&[
+        0x66, 0x0f, 0xf7, 0xc1, // maskmovdqu xmm0,xmm1
+    ]);
+}
+
+#[test]
+fn rep_stos_fault_flags_survive_fixed_rdi_rebinding() {
+    let output = compile(&[
+        0x85, 0xff, // test edi,edi
+        0x48, 0x8d, 0xbb, 0x50, 0x0f, 0x00, 0x00, // lea rdi,[rbx+0xf50]
+        0xb9, 0x14, 0x00, 0x00, 0x00, // mov ecx,20
+        0xf3, 0x48, 0xab, // rep stosq
+    ]);
+    let statepoint = output
+        .statepoints()
+        .iter()
+        .find(|statepoint| statepoint.guest_ip() == 0x100e)
+        .copied()
+        .expect("rep stosq must have a precise statepoint");
+    let Some(CompiledFlags::Logic { value, bits: 32 }) = statepoint.flags(output.flag_recipes())
+    else {
+        panic!("test flags must remain a 32-bit logic formula");
+    };
+
+    assert!(
+        value
+            .as_register()
+            .is_none_or(|(register, _, _)| register.index() != JIT_ABI.guest[7]),
+        "the old RDI value must move before the fixed register is rebound",
+    );
+}
+
+#[test]
+fn production_entry_compiles_locked_decrement_and_flag_branch() {
+    compile(&[
+        0xf0, 0x48, 0xff, 0x08, // lock dec qword ptr [rax]
+        0x75, 0x00, // jne next instruction
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_one_operand_signed_multiply() {
+    compile(&[
+        0x48, 0xf7, 0xef, // imul rdi -> rdx:rax
+        0x48, 0x89, 0xd0, // mov rax,rdx
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_legacy_byte_shuffle() {
+    compile(&[
+        0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1
+        0x66, 0x0f, 0x7f, 0x02, // movdqa [rdx],xmm0
+    ]);
+}
+
+#[test]
+fn production_entry_compiles_exchange_and_flag_pressure_sequence() {
+    let bytes = [
+        0x87, 0x07, 0x48, 0x0f, 0xc9, 0x49, 0xb8, 0xa9, 0xe5, 0x2c, 0x09, 0x5a, 0xed, 0xdd, 0x16,
+        0x48, 0xc1, 0xe3, 0x0d, 0x48, 0x0f, 0xbe, 0xc5, 0x4c, 0x0f, 0x44, 0xe0, 0x49, 0x31, 0xd1,
+        0x48, 0xff, 0xca, 0x41, 0x0f, 0x94, 0xc3, 0x4c, 0x21, 0xc8, 0x49, 0x0f, 0xce, 0x49, 0x0f,
+        0xb6, 0xdf, 0x48, 0x0f, 0xbe, 0xd9, 0x4c, 0x31, 0xfa, 0x41, 0x0f, 0x90, 0xc7,
+    ];
+    for end in [2, 5, 15, 19, 23, 27, 30, 33, 37, 40, 43, 47, 51, 54, 58] {
+        let backend = Aarch64Backend::new(
+            HostFeatures::empty(),
+            TranslationOptions::default(),
+            runtime::platform::native_platform(),
+        );
+        let result = backend.compiler().compile(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &bytes[..end],
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "production compilation failed at byte {end}: {:?}",
+            result.err()
+        );
+    }
+}
+
+#[test]
+fn production_entry_compiles_adc_and_exchange_pressure_sequence() {
+    let bytes = [
+        0x83, 0xfd, 0x98, 0x4d, 0x0f, 0xb6, 0xf0, 0x49, 0xff, 0xc4, 0x48, 0x31, 0xc2, 0x48, 0x21,
+        0xc9, 0x4d, 0x0f, 0xb6, 0xe4, 0x49, 0x13, 0xc2, 0x49, 0xba, 0x6e, 0x82, 0xd7, 0x46, 0x84,
+        0xe1, 0x88, 0x55, 0x49, 0xff, 0xc1, 0x4d, 0x13, 0xc4, 0x48, 0x0f, 0xca, 0x4c, 0x09, 0xe8,
+        0x4c, 0x39, 0xfd, 0x49, 0x29, 0xc1, 0x49, 0x0f, 0xcb, 0x4d, 0x21, 0xd7, 0x48, 0x87, 0xeb,
+        0x41, 0x0f, 0x96, 0xc4, 0x48, 0x0f, 0x44, 0xcd, 0x4c, 0x8b, 0xd1,
+    ];
+    for end in [
+        3, 7, 10, 13, 16, 20, 23, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 64, 68, 71,
+    ] {
+        let backend = Aarch64Backend::new(
+            HostFeatures::empty(),
+            TranslationOptions::default(),
+            runtime::platform::native_platform(),
+        );
+        let result = backend.compiler().compile(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &bytes[..end],
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "production compilation failed at byte {end}: {:?}",
+            result.err()
+        );
+    }
+}
+
+#[test]
+fn production_entry_compiles_scalar_state() {
+    let output = compile(&[0x48, 0xc7, 0xc0, 42, 0, 0, 0]); // mov rax, 42
+
+    assert_eq!(output.guest_start(), 0x1000);
+    assert_eq!(output.guest_end(), 0x1007);
+    assert_eq!(output.instruction_count(), 1);
+    assert!(!output.code_words().is_empty());
+    assert_eq!(
+        output.primary_entrypoint().map(|entry| entry.access),
+        Some(EntrypointAccess::PrimaryDirect)
+    );
+}
+
+#[test]
+fn cache_line_maintenance_records_precise_fault_sites() {
+    let bytes = [
+        0x0f, 0xae, 0x38, // clflush [rax]
+        0x66, 0x0f, 0xae, 0x3b, // clflushopt [rbx]
+        0x66, 0x0f, 0xae, 0x31, // clwb [rcx]
+    ];
+    let backend = Aarch64Backend::new(
+        HostFeatures::CACHE_MAINTENANCE,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let output = backend
+        .compiler()
+        .compile(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &bytes,
+            },
+        )
+        .unwrap_or_else(|error| panic!("cache maintenance compilation failed: {error}"));
+
+    assert_eq!(
+        output
+            .faults
+            .iter()
+            .map(|fault| fault.guest_ip())
+            .collect::<Vec<_>>(),
+        [0x1000, 0x1003, 0x1007],
+    );
+}
+
+#[test]
+fn multiblock_compilation_has_one_runtime_entry() {
+    let output = compile_multiblock(&[
+        0x85, 0xc0, // test eax,eax
+        0x74, 0x06, // je 0x100a
+        0xbb, 1, 0, 0, 0,    // mov ebx,1
+        0xc3, // ret
+        0xbb, 2, 0, 0, 0,    // mov ebx,2
+        0xc3, // ret
+    ]);
+    let entries = CompileOutput::entrypoints(&output);
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].guest_rip, 0x1000);
+}
+
+#[test]
+fn unproven_call_continuation_remains_external() {
+    let output = compile_multiblock(&[
+        0xe8, 0x7b, 0, 0, 0,    // call 0x1080
+        0xcf, // inline payload that happens to decode as iretd
+    ]);
+    let entries = CompileOutput::entrypoints(&output);
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].guest_rip, 0x1000);
+    assert!(
+        output
+            .pending_links
+            .iter()
+            .any(|link| link.target_rip == 0x1005),
+        "an unproven continuation must resolve through a separate compilation"
+    );
+}
+
+#[test]
+fn static_transfers_publish_link_metadata() {
+    let output = compile(&[0xeb, 0x00]); // jmp 0x1002
+    let [site] = output.pending_links.as_slice() else {
+        panic!("direct branch must publish one link site");
+    };
+    assert_eq!(site.target_rip, 0x1002);
+    assert_eq!(site.exit_rip, 0x1000);
+    assert_eq!(site.exit_tag, runtime::execution::ExitTag::Branch);
+
+    let output = compile(&[0xe8, 0x00, 0x00, 0x00, 0x00]); // call 0x1005
+    let [callee, continuation] = output.pending_links.as_slice() else {
+        panic!("direct call must publish callee and continuation link sites");
+    };
+    assert_eq!(callee.target_rip, 0x1005);
+    assert_eq!(callee.exit_rip, 0x1000);
+    assert_eq!(callee.exit_tag, runtime::execution::ExitTag::Call);
+    assert_eq!(continuation.target_rip, 0x1005);
+    assert_eq!(continuation.exit_rip, 0x1005);
+    assert_eq!(
+        continuation.exit_tag,
+        runtime::execution::ExitTag::Fallthrough
+    );
+}
+
+#[test]
+fn indirect_call_publishes_its_continuation() {
+    let output = compile(&[0xff, 0xd0]); // call rax
+    let [continuation] = output.pending_links.as_slice() else {
+        panic!("indirect call must publish one continuation link site");
+    };
+
+    assert_eq!(continuation.target_rip, 0x1002);
+    assert_eq!(continuation.exit_rip, 0x1002);
+    assert_eq!(
+        continuation.exit_tag,
+        runtime::execution::ExitTag::Fallthrough
+    );
+}
+
+#[test]
+fn dynamic_transfers_have_no_static_links() {
+    for bytes in [&[0xff, 0xe0][..], &[0xc3][..]] {
+        let output = compile(bytes);
+
+        assert!(
+            output.pending_links.is_empty(),
+            "dynamic transfers must not publish static patch sites"
+        );
+        assert!(!output.code_words().is_empty());
+    }
+}
+
+#[test]
+fn production_entry_compiles_canonical_flags() {
+    let output = compile(&[0x48, 0x11, 0xd8]); // adc rax, rbx
+
+    assert_eq!(output.instruction_count(), 1);
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn production_entry_compiles_wide_unsigned_multiply_flags() {
+    let output = compile(&[0x48, 0xf7, 0xe0]); // mul rax
+
+    assert_eq!(output.instruction_count(), 1);
+}
+
+#[test]
+fn exit_flags_compile_after_partial_register_pressure() {
+    let output = compile(&[
+        0x66, 0xf7, 0xd0, // not ax
+        0x66, 0xf7, 0xd1, // not cx
+        0x66, 0xf7, 0xd2, // not dx
+        0x66, 0xf7, 0xd3, // not bx
+        0x66, 0xf7, 0xd5, // not bp
+        0x66, 0xf7, 0xd6, // not si
+        0x66, 0xf7, 0xd7, // not di
+        0x66, 0x41, 0xf7, 0xd1, // not r9w
+        0x66, 0x41, 0xff, 0xc8, // dec r8w
+        0xeb, 0xfe, // jmp $
+    ]);
+
+    assert_eq!(output.instruction_count(), 10);
+}
+
+#[test]
+fn compiles_libgcc_boolean_normalization_block() {
+    let bytes = [
+        0x89, 0xc2, // mov edx, eax
+        0x45, 0x31, 0xf6, // xor r14d, r14d
+        0x41, 0xba, 0x01, 0x00, 0x00, 0x00, // mov r10d, 1
+        0xf7, 0xd2, // not edx
+        0x80, 0xe2, 0xe6, // and dl, 0xe6
+        0x41, 0x0f, 0x94, 0xc6, // sete r14b
+        0xe9, 0xf9, 0xf9, 0xff, 0xff, // jmp rel32
+    ];
+    let output = compile(&bytes);
+    assert_eq!(output.instruction_count(), 7);
+}
+
+#[test]
+fn production_entry_preserves_fault_boundary() {
+    let output = compile(&[
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0x8b, 0x11, // mov edx,[rcx]
+    ]);
+
+    let [point] = output.statepoints.as_slice() else {
+        panic!("faulting load must publish one statepoint");
+    };
+    assert_eq!(point.guest_ip(), 0x1005);
+    assert_eq!(output.faults.len(), 1);
+    assert!(output.body_word_offset + point.word_offset() < output.code_words().len() as u32);
+}
+
+#[test]
+fn fault_state_uses_signal_context() {
+    let output = compile_multiblock(&[
+        0x85, 0xc0, // test eax,eax
+        0x74, 0x05, // je taken
+        0x83, 0xc1, 0x01, // add ecx,1
+        0xeb, 0x03, // jmp join
+        0x83, 0xc1, 0x01, // taken: add ecx,1
+        0x89, 0x0e, // join: mov [rsi],ecx
+        0x31, 0xc0, // xor eax,eax
+        0xc3, // ret
+    ]);
+    output
+        .statepoints
+        .iter()
+        .find(|point| point.guest_ip() == 0x100c)
+        .unwrap_or_else(|| panic!("faulting store must have a statepoint"));
+}
+
+#[test]
+fn acqrel_store_builds_cold_ordered_fallback() {
+    let output = compile(&[0x89, 0x11]); // mov [rcx],edx
+    let [
+        TsoPatch::Store {
+            fault_offset,
+            fallback_offset,
+            branch_word,
+        },
+    ] = output.tso_patches.as_slice()
+    else {
+        panic!("acqrel store must publish one adaptive TSO site");
+    };
+    let word = |offset: u32| (offset / 4) as usize;
+
+    assert_ne!(output.code_words()[word(*fault_offset)], *branch_word);
+    assert_eq!(
+        output.code_words()[word(*fallback_offset)],
+        aarch64_asm::enc::dmb(0xb)
+    );
+    assert_ne!(output.code_words()[word(*fallback_offset) + 1], 0);
+    assert_eq!(
+        output.code_words()[word(*fallback_offset) + 2] & 0xfc00_0000,
+        0x1400_0000
+    );
+}
+
+#[test]
+fn published_fault_recovers_canonical_guest_state() {
+    let mut output = compile(&[
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0x8b, 0x11, // mov edx,[rcx]
+    ]);
+    let entry = 0x20_0000;
+    let fault_pc = entry
+        + u64::from(output.body_word_offset + output.faults[0].word_offset()).saturating_mul(4);
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+
+    Backend::on_code_published(&backend, &mut output, entry);
+    assert!(
+        output.faults.is_empty(),
+        "publication must move fault metadata"
+    );
+    let site = backend
+        .fault_site(fault_pc)
+        .unwrap_or_else(|| panic!("fault PC must expose immutable site metadata"));
+    assert_eq!(site.guest_ip, 0x1005);
+    assert_eq!(site.block_start, 0x1000);
+    assert_eq!(site.block_end, 0x1007);
+
+    let mut context = GuestContext::default();
+    context.gpr[0] = u64::MAX;
+    let access = backend
+        .recover_fault(fault_pc, &PinnedMachineState, &mut context)
+        .unwrap_or_else(|error| panic!("fault state must recover: {error:?}"))
+        .unwrap_or_else(|| panic!("fault PC must be indexed"));
+
+    assert_eq!(access.guest_ip, 0x1005);
+    assert_eq!(
+        access.host_return,
+        entry + u64::from(output.epilogue_offset)
+    );
+    assert_eq!(
+        access.kind,
+        crate::FaultKind::Memory {
+            bytes: 4,
+            write: false,
+        }
+    );
+    assert_eq!(access.block_start, 0x1000);
+    assert_eq!(access.block_end, 0x1007);
+    assert_eq!(access.instruction_count, 2);
+    assert_eq!(context.rip, 0x1005);
+    assert_eq!(context.gpr[0], 7);
+    assert_eq!(
+        backend
+            .recover_fault(fault_pc + 4, &PinnedMachineState, &mut context)
+            .unwrap_or_else(|error| panic!("lookup must remain valid: {error:?}")),
+        None
+    );
+}
+
+struct PinnedMachineState;
+
+impl MachineState for PinnedMachineState {
+    fn gpr(&self, index: u8) -> Option<u64> {
+        Some(u64::from(index == JIT_ABI.guest[0]) * 7)
+    }
+
+    fn pstate(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn vector(&self, _index: u8) -> Option<[u8; 16]> {
+        Some([0; 16])
+    }
+}
+
+#[test]
+fn compiles_flag_backedge_with_pinned_gprs() {
+    let output = compile(&[
+        0x9f, // lahf
+        0x0f, 0x90, 0xc1, // seto cl
+        0x0f, 0x92, 0xc2, // setb dl
+        0x48, 0x89, 0x06, // mov [rsi], rax
+        0x88, 0x4e, 0x08, // mov [rsi+8], cl
+        0x88, 0x56, 0x09, // mov [rsi+9], dl
+        0x48, 0x8d, 0x76, 0x20, // lea rsi, [rsi+0x20]
+        0x48, 0x31, 0xc0, // xor rax, rax
+        0x41, 0xff, 0xcf, // dec r15d
+        0x0f, 0x85, 0xe0, 0xff, 0xff, 0xff, // jne to lahf
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn compiles_constant_carry_merged_with_deferred_flags() {
+    let output = compile(&[
+        0x48, 0x31, 0xc0, // xor rax, rax
+        0x48, 0x83, 0xe8, 0x01, // sub rax, 1
+        0xf9, // stc
+        0x9f, // lahf
+        0x0f, 0x90, 0xc1, // seto cl
+        0x0f, 0x92, 0xc2, // setb dl
+        0xc3, // ret
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn compiles_operand_prefixed_near_returns() {
+    assert!(!compile(&[0x66, 0xc3]).code_words().is_empty());
+    assert!(!compile(&[0x66, 0xc2, 0x10, 0x00]).code_words().is_empty());
+}
+
+#[test]
+fn compiles_selected_shift_flags_under_register_pressure() {
+    let output = compile(&[
+        0x4d, 0x89, 0xea, // mov r10, r13
+        0x4d, 0x89, 0xf3, // mov r11, r14
+        0x49, 0x89, 0xcd, // mov r13, rcx
+        0x89, 0xd1, // mov ecx, edx
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x48, 0xd3, 0xe0, // shl rax, cl
+        0x48, 0x89, 0xc2, // mov rdx, rax
+        0x4b, 0x8d, 0x44, 0x1d, 0x00, // lea rax, [r13+r11]
+        0x49, 0x8d, 0x04, 0xc2, // lea rax, [r10+rax*8]
+        0x48, 0x8b, 0x44, 0x02, 0x10, // mov rax, [rdx+rax+16]
+        0xeb, 0x00, // jmp done
+        0x48, 0x8b, 0x75, 0xc0, // mov rsi, [rbp-64]
+        0x48, 0x89, 0x06, // mov [rsi], rax
+        0x48, 0x83, 0xc4, 0x58, // add rsp, 88
+        0x4c, 0x89, 0xd8, // mov rax, r11
+        0x5b, // pop rbx
+        0x41, 0x5c, // pop r12
+        0x41, 0x5d, // pop r13
+        0x41, 0x5e, // pop r14
+        0x41, 0x5f, // pop r15
+        0x5d, // pop rbp
+        0xc3, // ret
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn production_entry_executes_runtime_abi() {
+    let output = compile_request(
+        &[0x48, 0xc7, 0xc0, 42, 0, 0, 0], // mov rax, 42
+        CompileRequest::new(0x1000).with_single_instruction(),
+    );
+    let bytes = core::mem::size_of_val(output.code_words());
+    let stubs = super::RuntimeStubs::new(HostFeatures::empty());
+    let stub_bytes = core::mem::size_of_val(stubs.words());
+    let memory = unsafe {
+        // SAFETY: the mapping is released before the test returns.
+        libc::mmap(
+            core::ptr::null_mut(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(memory, libc::MAP_FAILED);
+    let stub_memory = unsafe {
+        // SAFETY: the mapping is released before the test returns.
+        libc::mmap(
+            core::ptr::null_mut(),
+            stub_bytes,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(stub_memory, libc::MAP_FAILED);
+    unsafe {
+        // SAFETY: MAP_JIT permits writes while the per-thread write gate is disabled.
+        pthread_jit_write_protect_np(0);
+        core::ptr::copy_nonoverlapping(
+            output.code_words().as_ptr(),
+            memory.cast(),
+            output.code_words().len(),
+        );
+        core::ptr::copy_nonoverlapping(
+            stubs.words().as_ptr(),
+            stub_memory.cast(),
+            stubs.words().len(),
+        );
+        sys_icache_invalidate(memory.cast_const(), bytes);
+        sys_icache_invalidate(stub_memory.cast_const(), stub_bytes);
+        pthread_jit_write_protect_np(1);
+    }
+
+    let entry = unsafe {
+        // SAFETY: `memory` contains one complete AArch64 block using the runtime entry ABI.
+        core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*mut GuestContext) -> u64>(
+            memory,
+        )
+    };
+    let mut context = GuestContext::default();
+    let stub_base = stub_memory as u64;
+    context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
+    context.runtime.jit_resolver_entry = stubs.resolver_entry(stub_base);
+    context.runtime.jit_link_entry = stubs.link_entry(stub_base);
+    context.runtime.jit_return_entry = stubs.return_entry(stub_base);
+    let result = unsafe {
+        // SAFETY: the generated block receives a valid mutable guest context.
+        entry(&mut context)
+    };
+
+    assert_eq!(
+        result,
+        encode_host_exit(),
+        "generated code: {:08x?}",
+        output.code_words()
+    );
+    assert_eq!(context.gpr[0], 42);
+    assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
+    assert_eq!(context.runtime.exit.rip, 0x1007);
+    let unmap = unsafe {
+        // SAFETY: `memory` and `bytes` describe the mapping created above.
+        libc::munmap(memory, bytes)
+    };
+    assert_eq!(unmap, 0);
+    let unmap = unsafe {
+        // SAFETY: `stub_memory` and `stub_bytes` describe the mapping created above.
+        libc::munmap(stub_memory, stub_bytes)
+    };
+    assert_eq!(unmap, 0);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+unsafe extern "C" {
+    fn pthread_jit_write_protect_np(enabled: libc::c_int);
+    fn sys_icache_invalidate(start: *const libc::c_void, len: usize);
+}

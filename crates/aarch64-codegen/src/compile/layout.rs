@@ -1,0 +1,178 @@
+use alloc::vec::Vec;
+
+use aarch64_asm::mov_imm_word_count;
+use aarch64_ir::{ArenaId, BlockId, InstId, Opcode, SuperBlock};
+
+use super::CompileError;
+use super::scratch::BufferPool;
+
+/// Emission order and compact instruction ranges for one superblock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Layout {
+    blocks: Vec<BlockId>,
+    instructions: Vec<InstId>,
+    block_ranges: Vec<(u32, u32)>,
+}
+
+impl Layout {
+    /// Returns this layout's block order to the pool.
+    pub(super) fn recycle(self, pool: &BufferPool) {
+        pool.give_blocks(self.blocks);
+        pool.give_insts(self.instructions);
+        pool.give_block_ranges(self.block_ranges);
+    }
+
+    #[inline(never)]
+    pub(super) fn new(superblock: &SuperBlock, pool: &BufferPool) -> Result<Self, CompileError> {
+        let block_count = superblock.blocks().count();
+        let mut blocks = pool.take_blocks();
+        blocks.reserve(block_count);
+        blocks.extend(superblock.blocks().map(|(block, _)| block));
+        let mut instructions = pool.take_insts();
+        let mut block_ranges = pool.take_block_ranges();
+        block_ranges.resize(block_count, (0, 0));
+        for &block in &blocks {
+            let start =
+                u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            let (first, block_instructions) = superblock
+                .block_instruction_slice(block)
+                .ok_or(CompileError::InvalidBlock(block))?;
+            for (offset, instruction) in block_instructions.iter().enumerate() {
+                let keep = match instruction.opcode() {
+                    Opcode::Nop | Opcode::InvalidateFlags => false,
+                    Opcode::Immediate => {
+                        let inst =
+                            InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
+                        reusable_immediate(superblock, inst, instruction)
+                    }
+                    _ => true,
+                };
+                if keep {
+                    let inst =
+                        InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
+                    instructions.push(inst);
+                }
+            }
+            let end = u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            block_ranges[block.index()] = (start, end);
+        }
+
+        let layout = Self {
+            blocks,
+            instructions,
+            block_ranges,
+        };
+        Ok(layout)
+    }
+
+    pub(super) fn blocks(&self) -> &[BlockId] {
+        &self.blocks
+    }
+
+    pub(super) fn instruction_count(&self) -> usize {
+        self.instructions.len()
+    }
+
+    pub(super) fn instructions(
+        &self,
+        block: BlockId,
+    ) -> Option<impl DoubleEndedIterator<Item = (usize, InstId)> + ExactSizeIterator + '_> {
+        let (start, instructions) = self.instruction_slice(block)?;
+        Some(
+            instructions
+                .iter()
+                .copied()
+                .enumerate()
+                .map(move |(offset, inst)| (start + offset, inst)),
+        )
+    }
+
+    pub(super) fn instruction_slice(&self, block: BlockId) -> Option<(usize, &[InstId])> {
+        let &(start, end) = self.block_ranges.get(block.index())?;
+        let start = start as usize;
+        let end = end as usize;
+        let instructions = self.instructions.get(start..end)?;
+        Some((start, instructions))
+    }
+}
+
+fn reusable_immediate(
+    superblock: &SuperBlock,
+    inst: InstId,
+    instruction: &aarch64_ir::Instruction,
+) -> bool {
+    let Some(result) = superblock.result_id(inst, 0) else {
+        return false;
+    };
+    if superblock.use_count(result).unwrap_or(0) < 2 {
+        return false;
+    }
+    let Some(bits) = superblock
+        .value(result)
+        .and_then(|value| value.ty().bit_width())
+    else {
+        return false;
+    };
+    if !matches!(bits, 32 | 64) {
+        return false;
+    }
+    let value = if bits == 64 {
+        instruction.aux()
+    } else {
+        instruction.aux() & u64::from(u32::MAX)
+    };
+    mov_imm_word_count(bits == 64, value as i64).is_ok_and(|words| words >= 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aarch64_ir::{ExitReason, ExitTarget, GuestMode, GuestSource, SuperBlockBuilder, Type};
+
+    #[test]
+    fn preserves_frontend_block_order() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let entry = builder.entry();
+        let taken = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("taken block must build: {error:?}"));
+        let skipped = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("skipped block must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let condition = block
+            .immediate(source, Type::I32, 1)
+            .unwrap_or_else(|error| panic!("condition must build: {error:?}"));
+        let taken_edge = block
+            .edge(taken)
+            .unwrap_or_else(|error| panic!("taken edge must build: {error:?}"));
+        let skipped_edge = block
+            .edge(skipped)
+            .unwrap_or_else(|error| panic!("skipped edge must build: {error:?}"));
+        block
+            .branch(Some(source), condition, taken_edge, skipped_edge)
+            .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
+
+        for (block_id, target) in [(taken, 0x2000), (skipped, 0x3000)] {
+            builder
+                .block(block_id)
+                .unwrap_or_else(|error| panic!("exit must open: {error:?}"))
+                .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(target))
+                .unwrap_or_else(|error| panic!("exit must close: {error:?}"));
+        }
+
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let layout = Layout::new(&superblock, &BufferPool::default())
+            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+
+        assert_eq!(layout.blocks(), &[entry, taken, skipped]);
+    }
+}

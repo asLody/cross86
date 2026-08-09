@@ -1,0 +1,846 @@
+//! Replays recorded translation inputs and checks deterministic compiler output.
+
+mod compare;
+mod corpus;
+
+use std::fs;
+use std::io::{self, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use backend_aarch64::{
+    Aarch64Backend, CompileObserver, CompileRecord, FpAccuracy, HostFeatures, PauseMode,
+    RegisterConstraints, SoftwareInterruptAbi, TranslationOptions, TscClock, TscRatio, TsoMode,
+    VectorTsoMode,
+};
+use clap::Parser;
+use runtime::code::CodeHeapPlatform;
+use runtime::compile::{CodeSource, CompileRequest, TranslationContext};
+use runtime::frontend::{Frontend, GuestMode};
+use runtime::memory::{ExecutableRange, FrontendMemoryError};
+use translation_trace::{
+    BackendConfig, FRAME_HEADER_BYTES, FrameDecoder, FrontendEvent, MemoryError, Record,
+    TraceHeader, Unit, UnitMetrics, frame_size,
+};
+
+use crate::compare::Comparison;
+
+#[derive(Debug, Parser)]
+#[command(about = "Replay cross86 translation traces")]
+struct Args {
+    #[arg(required = true)]
+    traces: Vec<PathBuf>,
+
+    /// Replay only this per-process unit sequence number.
+    #[arg(long)]
+    unit: Option<u64>,
+
+    /// Replay only units compiled for this guest RIP.
+    #[arg(long, value_parser = parse_integer)]
+    rip: Option<u64>,
+
+    /// List matching units and their recorded IR/code sizes.
+    #[arg(long)]
+    list: bool,
+
+    /// Print aggregate guest/IR/code expansion metrics.
+    #[arg(long)]
+    summary: bool,
+
+    /// Print the largest matching units by generated body size.
+    #[arg(long, default_value_t = 0)]
+    top: usize,
+
+    /// Write replayed IR and AArch64 words to this file, or '-' for stdout.
+    #[arg(long)]
+    dump: Option<PathBuf>,
+
+    /// Compare every recorded unit and IR node with a FEX dump directory.
+    #[arg(long, value_name = "DIR")]
+    compare_fex: Option<PathBuf>,
+
+    /// Directory for exhaustive comparison tables.
+    #[arg(long, value_name = "DIR", default_value = "translation-comparison")]
+    report: PathBuf,
+
+    /// Recompile every unit without requiring recorded IR and code to remain identical.
+    #[arg(long)]
+    allow_output_changes: bool,
+
+    /// Export real instruction windows as diffuzz request files.
+    #[arg(long, value_name = "DIR")]
+    export_corpus: Option<PathBuf>,
+
+    /// Maximum guest instructions in an exported trace-guided window.
+    #[arg(long, default_value_t = 8)]
+    corpus_max_insts: usize,
+
+    /// Synthetic initial-state variants generated for each unique window.
+    #[arg(long, default_value_t = 4)]
+    corpus_variants: usize,
+
+    /// Include statically constrained synthetic-memory windows.
+    #[arg(long)]
+    corpus_memory: bool,
+
+    /// Include closed acyclic direct-control-flow windows.
+    #[arg(long)]
+    corpus_control: bool,
+
+    /// Export only windows whose synthesized request uses memory.
+    #[arg(long)]
+    corpus_require_memory: bool,
+
+    /// Export only windows whose synthesized request includes control flow.
+    #[arg(long)]
+    corpus_require_control: bool,
+
+    /// Stable seed used to synthesize trace-guided initial states.
+    #[arg(long, default_value_t = 0x6372_6f73_7338_3674)]
+    corpus_seed: u64,
+
+    /// Retain this many windows, prioritizing distinct instruction semantics.
+    #[arg(long)]
+    corpus_limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Captured {
+    ir: Vec<u8>,
+    code_words: Vec<u32>,
+    metrics: UnitMetrics,
+}
+
+#[derive(Debug, Default)]
+struct CaptureObserver {
+    captured: Mutex<Option<Captured>>,
+}
+
+impl CompileObserver for CaptureObserver {
+    fn compiled(&self, record: CompileRecord<'_>) {
+        let captured = Captured {
+            ir: format!("{}", record.ir.display_with_ids()).into_bytes(),
+            code_words: record.output.code_words().to_vec(),
+            metrics: UnitMetrics {
+                guest_instructions: record.output.instruction_count,
+                ir_instructions: u32::try_from(record.ir.instruction_count()).unwrap_or(u32::MAX),
+                ir_blocks: u16::try_from(record.ir.blocks().count()).unwrap_or(u16::MAX),
+                body_word_offset: record.output.body_word_offset(),
+                epilogue_byte_offset: record.output.epilogue_offset(),
+                exit_count: record.output.exit_count(),
+            },
+        };
+        if let Ok(mut slot) = self.captured.lock() {
+            *slot = Some(captured);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReplayFrontend {
+    state: Mutex<ReplayState>,
+}
+
+#[derive(Debug)]
+struct ReplayState {
+    events: Vec<FrontendEvent>,
+    cursor: usize,
+    error: Option<String>,
+}
+
+impl ReplayFrontend {
+    fn new(events: Vec<FrontendEvent>) -> Self {
+        Self {
+            state: Mutex::new(ReplayState {
+                events,
+                cursor: 0,
+                error: None,
+            }),
+        }
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "replay frontend lock poisoned".to_owned())?;
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        if state.cursor != state.events.len() {
+            return Err(format!(
+                "compiler consumed {} of {} frontend events",
+                state.cursor,
+                state.events.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn next_event(&self) -> Result<FrontendEvent, FrontendMemoryError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(FrontendMemoryError::Fault);
+        };
+        let cursor = state.cursor;
+        let Some(event) = state.events.get(cursor).cloned() else {
+            state.error.get_or_insert_with(|| {
+                format!("compiler requested frontend event {cursor} after trace end")
+            });
+            return Err(FrontendMemoryError::Fault);
+        };
+        state.cursor += 1;
+        Ok(event)
+    }
+
+    fn fail(&self, message: String) -> FrontendMemoryError {
+        if let Ok(mut state) = self.state.lock() {
+            state.error.get_or_insert(message);
+        }
+        FrontendMemoryError::Fault
+    }
+}
+
+impl CodeSource for ReplayFrontend {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        match self.next_event()? {
+            FrontendEvent::ExecutableRange {
+                guest_rip: expected,
+                result,
+            } if expected == guest_rip => result
+                .map(|range| ExecutableRange {
+                    start: range.start,
+                    end: range.end,
+                })
+                .map_err(frontend_error),
+            event => Err(self.fail(format!(
+                "expected executable-range query at {guest_rip:#x}, got {event:?}"
+            ))),
+        }
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        match self.next_event()? {
+            FrontendEvent::CodeRead {
+                guest_rip: expected,
+                result,
+            } if expected == guest_rip => match result {
+                Ok(bytes) if bytes.len() == dst.len() => {
+                    dst.copy_from_slice(&bytes);
+                    Ok(())
+                }
+                Ok(bytes) => Err(self.fail(format!(
+                    "code read at {guest_rip:#x} requested {} bytes, trace contains {}",
+                    dst.len(),
+                    bytes.len()
+                ))),
+                Err(error) => Err(frontend_error(error)),
+            },
+            event => Err(self.fail(format!(
+                "expected code read at {guest_rip:#x} for {} bytes, got {event:?}",
+                dst.len()
+            ))),
+        }
+    }
+}
+
+impl Frontend for ReplayFrontend {}
+
+fn frontend_error(error: MemoryError) -> FrontendMemoryError {
+    match error {
+        MemoryError::Unmapped => FrontendMemoryError::Unmapped,
+        MemoryError::NotExecutable => FrontendMemoryError::NotExecutable,
+        MemoryError::Fault => FrontendMemoryError::Fault,
+    }
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("translation-replay: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = Args::parse();
+    if let Some(root) = args.export_corpus.as_deref() {
+        return export_corpus(&args, root);
+    }
+    let mut dump = match args.dump.as_deref() {
+        Some(path) if path == Path::new("-") => Some(Dump::Stdout),
+        Some(path) => Some(Dump::File(fs::File::create(path).map_err(|error| {
+            format!("failed to create {}: {error}", path.display())
+        })?)),
+        None => None,
+    };
+    let mut total = 0_u64;
+    let mut analysis = Analysis::default();
+    let mut comparison = args
+        .compare_fex
+        .as_ref()
+        .map(|fex| Comparison::new(fex, &args.report))
+        .transpose()?;
+    for path in &args.traces {
+        let file = fs::File::open(path)
+            .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+        let mut reader = TraceReader::new(BufReader::new(file));
+        let mut header = None;
+        while let Some(record) = reader
+            .next_record()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            match record {
+                Record::Header(recorded) => header = Some(recorded),
+                Record::Unit(unit)
+                    if args.unit.is_none_or(|sequence| sequence == unit.sequence)
+                        && args
+                            .rip
+                            .is_none_or(|guest_rip| guest_rip == unit.request.guest_rip) =>
+                {
+                    let captured = replay_unit(
+                        path,
+                        header.as_ref(),
+                        &unit,
+                        dump.as_mut(),
+                        args.allow_output_changes,
+                    )?;
+                    let mut replayed = (*unit).clone();
+                    replayed.ir = captured.ir;
+                    replayed.metrics = captured.metrics;
+                    replayed.code_words = captured.code_words;
+                    analysis.add(header.as_ref(), &replayed);
+                    if let Some(comparison) = comparison.as_mut() {
+                        comparison.add_cross(&replayed);
+                    }
+                    if args.list {
+                        println!(
+                            "pid={} program={} unit={} rip={:#x} guest={} ir={} blocks={} body_words={} code_words={}",
+                            header.as_ref().map_or(0, |header| header.process_id),
+                            header
+                                .as_ref()
+                                .map(|header| String::from_utf8_lossy(&header.program))
+                                .unwrap_or_default(),
+                            replayed.sequence,
+                            replayed.request.guest_rip,
+                            replayed.metrics.guest_instructions,
+                            replayed.metrics.ir_instructions,
+                            replayed.metrics.ir_blocks,
+                            code_layout(&replayed).1,
+                            replayed.code_words.len(),
+                        );
+                    }
+                    total += 1;
+                }
+                Record::Unit(_) => {}
+            }
+        }
+    }
+    if args.summary {
+        analysis.print_totals();
+    }
+    analysis.print_largest(args.top);
+    if let Some(comparison) = comparison {
+        comparison.finish()?;
+        println!(
+            "compared {total} cross86 translation units; report={}",
+            args.report.display()
+        );
+    } else {
+        println!("replayed {total} translation units");
+    }
+    Ok(())
+}
+
+fn export_corpus(args: &Args, root: &Path) -> Result<(), String> {
+    if args.list
+        || args.summary
+        || args.top != 0
+        || args.dump.is_some()
+        || args.compare_fex.is_some()
+        || args.allow_output_changes
+    {
+        return Err(
+            "--export-corpus cannot be combined with replay or reporting options".to_owned(),
+        );
+    }
+    for trace in &args.traces {
+        if !trace.is_file() {
+            return Err(format!("trace file does not exist: {}", trace.display()));
+        }
+    }
+
+    let mut exporter = corpus::CorpusExporter::create(
+        root,
+        corpus::CorpusExportOptions {
+            max_instructions: args.corpus_max_insts,
+            variants: args.corpus_variants,
+            allow_memory: args.corpus_memory,
+            allow_control: args.corpus_control,
+            require_memory: args.corpus_require_memory,
+            require_control: args.corpus_require_control,
+            seed: args.corpus_seed,
+            limit: args.corpus_limit,
+        },
+    )?;
+    for path in &args.traces {
+        let file = fs::File::open(path)
+            .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+        let mut reader = TraceReader::new(BufReader::new(file));
+        let mut header = None;
+        loop {
+            let Some(record) = reader
+                .next_record()
+                .map_err(|error| format!("{}: {error}", path.display()))?
+            else {
+                break;
+            };
+            match record {
+                Record::Header(recorded) => header = Some(recorded),
+                Record::Unit(unit)
+                    if args.unit.is_none_or(|sequence| sequence == unit.sequence)
+                        && args
+                            .rip
+                            .is_none_or(|guest_rip| guest_rip == unit.request.guest_rip) =>
+                {
+                    exporter.add(path, header.as_ref(), &unit)?;
+                }
+                Record::Unit(_) => {}
+            }
+        }
+    }
+    let stats = exporter.finish()?;
+    println!(
+        "exported {} requests from {} windows covering {} semantic features (units={}, duplicate_units={}, candidates={}, duplicate_windows={}, rejected={}, coverage_skipped={}, conflicting_units={}) to {}",
+        stats.requests,
+        stats.selected_windows,
+        stats.semantic_features,
+        stats.units,
+        stats.duplicate_units,
+        stats.candidate_windows,
+        stats.duplicate_windows,
+        stats.rejected_windows,
+        stats.coverage_skipped_windows,
+        stats.conflicting_units,
+        root.display(),
+    );
+    Ok(())
+}
+
+fn parse_integer(value: &str) -> Result<u64, String> {
+    value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map_or_else(
+            || {
+                value
+                    .parse()
+                    .map_err(|error| format!("invalid integer: {error}"))
+            },
+            |digits| {
+                u64::from_str_radix(digits, 16)
+                    .map_err(|error| format!("invalid hexadecimal integer: {error}"))
+            },
+        )
+}
+
+#[derive(Default)]
+struct Analysis {
+    units: Vec<UnitSize>,
+    guest_instructions: u64,
+    ir_instructions: u64,
+    prologue_words: u64,
+    body_words: u64,
+    glue_words: u64,
+    exits: u64,
+}
+
+impl Analysis {
+    fn add(&mut self, header: Option<&TraceHeader>, unit: &Unit) {
+        let (prologue_words, body_words, glue_words) = code_layout(unit);
+        self.guest_instructions += u64::from(unit.metrics.guest_instructions);
+        self.ir_instructions += u64::from(unit.metrics.ir_instructions);
+        self.prologue_words += prologue_words;
+        self.body_words += body_words;
+        self.glue_words += glue_words;
+        self.exits += u64::from(unit.metrics.exit_count);
+        self.units.push(UnitSize {
+            process_id: header.map_or(0, |header| header.process_id),
+            program: header
+                .map(|header| String::from_utf8_lossy(&header.program).into_owned())
+                .unwrap_or_default(),
+            sequence: unit.sequence,
+            guest_rip: unit.request.guest_rip,
+            guest_instructions: unit.metrics.guest_instructions,
+            ir_instructions: unit.metrics.ir_instructions,
+            prologue_words,
+            body_words,
+            glue_words,
+        });
+    }
+
+    fn print_totals(&self) {
+        let host_words = self.prologue_words + self.body_words + self.glue_words;
+        println!(
+            "summary units={} guest={} ir={} host_words={} prologue={} body={} glue={} exits={} ir/guest={:.3} host/guest={:.3}",
+            self.units.len(),
+            self.guest_instructions,
+            self.ir_instructions,
+            host_words,
+            self.prologue_words,
+            self.body_words,
+            self.glue_words,
+            self.exits,
+            ratio(self.ir_instructions, self.guest_instructions),
+            ratio(host_words, self.guest_instructions),
+        );
+    }
+
+    fn print_largest(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.units.sort_unstable_by(|lhs, rhs| {
+            rhs.body_words
+                .cmp(&lhs.body_words)
+                .then_with(|| rhs.host_words().cmp(&lhs.host_words()))
+        });
+        for unit in self.units.iter().take(count) {
+            println!(
+                "top pid={} program={} unit={} rip={:#x} guest={} ir={} prologue={} body={} glue={} body/guest={:.3}",
+                unit.process_id,
+                unit.program,
+                unit.sequence,
+                unit.guest_rip,
+                unit.guest_instructions,
+                unit.ir_instructions,
+                unit.prologue_words,
+                unit.body_words,
+                unit.glue_words,
+                ratio(unit.body_words, u64::from(unit.guest_instructions)),
+            );
+        }
+    }
+}
+
+struct UnitSize {
+    process_id: u32,
+    program: String,
+    sequence: u64,
+    guest_rip: u64,
+    guest_instructions: u16,
+    ir_instructions: u32,
+    prologue_words: u64,
+    body_words: u64,
+    glue_words: u64,
+}
+
+impl UnitSize {
+    fn host_words(&self) -> u64 {
+        self.prologue_words + self.body_words + self.glue_words
+    }
+}
+
+fn code_layout(unit: &Unit) -> (u64, u64, u64) {
+    let total = unit.code_words.len() as u64;
+    let prologue = u64::from(unit.metrics.body_word_offset).min(total);
+    let epilogue = u64::from(unit.metrics.epilogue_byte_offset / 4).clamp(prologue, total);
+    (
+        prologue,
+        epilogue.saturating_sub(prologue),
+        total.saturating_sub(epilogue),
+    )
+}
+
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
+struct TraceReader<R> {
+    input: R,
+    frame: Vec<u8>,
+}
+
+impl<R: io::Read> TraceReader<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input,
+            frame: Vec::new(),
+        }
+    }
+
+    fn next_record(&mut self) -> Result<Option<Record>, String> {
+        let mut header = [0_u8; FRAME_HEADER_BYTES];
+        match self.input.read_exact(&mut header[..1]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(format!("failed to read trace header: {error}")),
+        }
+        self.input
+            .read_exact(&mut header[1..])
+            .map_err(|error| format!("failed to read trace header: {error}"))?;
+        let frame_size = frame_size(&header).map_err(|error| error.to_string())?;
+        self.frame.resize(frame_size, 0);
+        self.frame[..FRAME_HEADER_BYTES].copy_from_slice(&header);
+        self.input
+            .read_exact(&mut self.frame[FRAME_HEADER_BYTES..])
+            .map_err(|error| format!("failed to read trace payload: {error}"))?;
+
+        let mut decoder = FrameDecoder::new(&self.frame);
+        let record = decoder
+            .next_record()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "trace frame contained no record".to_owned())?;
+        if decoder
+            .next_record()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("trace frame contained multiple records".to_owned());
+        }
+        Ok(Some(record))
+    }
+}
+
+fn replay_unit(
+    path: &Path,
+    header: Option<&TraceHeader>,
+    unit: &Unit,
+    dump: Option<&mut Dump>,
+    allow_output_changes: bool,
+) -> Result<Captured, String> {
+    let config = backend_config(unit.config)?;
+    let observer = Arc::new(CaptureObserver::default());
+    let backend = Aarch64Backend::new(
+        HostFeatures::from_bits_retain(unit.config.host_features),
+        config,
+        dummy_code_heap_platform(),
+    )
+    .with_register_constraints(RegisterConstraints::from_masks(
+        unit.config.reserved_gprs,
+        unit.config.reserved_vectors,
+    ))
+    .with_compile_observer(observer.clone());
+    let frontend = ReplayFrontend::new(unit.events.clone());
+    let request = compile_request(unit.request)?;
+    backend
+        .compiler()
+        .compile_in(
+            request,
+            &frontend,
+            TranslationContext::new(unit.request.context),
+        )
+        .map_err(|error| {
+            format!(
+                "{} pid={} unit={} rip={:#x}: compile failed: {error}",
+                path.display(),
+                header.map_or(0, |header| header.process_id),
+                unit.sequence,
+                unit.request.guest_rip
+            )
+        })?;
+    frontend.finish().map_err(|error| {
+        format!(
+            "{} pid={} unit={}: {error}",
+            path.display(),
+            header.map_or(0, |header| header.process_id),
+            unit.sequence
+        )
+    })?;
+    let captured = observer
+        .captured
+        .lock()
+        .map_err(|_| "capture observer lock poisoned".to_owned())?
+        .take()
+        .ok_or_else(|| "compiler produced no observer record".to_owned())?;
+
+    if !allow_output_changes && captured.ir != unit.ir {
+        return Err(format!(
+            "{} pid={} unit={} rip={:#x}: IR differs at byte {}",
+            path.display(),
+            header.map_or(0, |header| header.process_id),
+            unit.sequence,
+            unit.request.guest_rip,
+            first_difference(&unit.ir, &captured.ir)
+        ));
+    }
+    if !allow_output_changes && captured.metrics != unit.metrics {
+        return Err(format!(
+            "{} pid={} unit={} rip={:#x}: compile metrics differ: recorded={:?} replayed={:?}",
+            path.display(),
+            header.map_or(0, |header| header.process_id),
+            unit.sequence,
+            unit.request.guest_rip,
+            unit.metrics,
+            captured.metrics,
+        ));
+    }
+    if !allow_output_changes && captured.code_words != unit.code_words {
+        return Err(format!(
+            "{} pid={} unit={} rip={:#x}: host code differs at word {}",
+            path.display(),
+            header.map_or(0, |header| header.process_id),
+            unit.sequence,
+            unit.request.guest_rip,
+            first_difference(&unit.code_words, &captured.code_words)
+        ));
+    }
+    if let Some(dump) = dump {
+        dump.write_unit(path, header, unit, &captured.ir, &captured.code_words)?;
+    }
+    Ok(captured)
+}
+
+fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
+    Ok(TranslationOptions {
+        tso_mode: match config.tso_mode {
+            0 => TsoMode::Barriered,
+            1 => TsoMode::AcqRel,
+            2 => TsoMode::Relaxed,
+            value => return Err(format!("invalid TSO mode {value}")),
+        },
+        vector_tso_mode: match config.vector_tso_mode {
+            0 => VectorTsoMode::Relaxed,
+            1 => VectorTsoMode::MatchTso,
+            value => return Err(format!("invalid vector TSO mode {value}")),
+        },
+        fp_accuracy: match config.fp_accuracy {
+            0 => FpAccuracy::Exact,
+            1 => FpAccuracy::Fast,
+            value => return Err(format!("invalid FP accuracy {value}")),
+        },
+        pause_mode: match config.pause_mode {
+            0 => PauseMode::Ignore,
+            1 => PauseMode::Yield,
+            2 => PauseMode::Wfi,
+            3 => PauseMode::SevlWfe,
+            value => return Err(format!("invalid pause mode {value}")),
+        },
+        tsc: TscClock {
+            counter_hz: config.counter_hz,
+            guest_hz: config.guest_hz,
+            cpuid_denominator: config.cpuid_denominator,
+            cpuid_numerator: config.cpuid_numerator,
+            counter_to_guest: TscRatio {
+                multiplier: config.counter_to_guest_multiplier,
+                shift: config.counter_to_guest_shift,
+            },
+            guest_to_counter: TscRatio {
+                multiplier: config.guest_to_counter_multiplier,
+                shift: config.guest_to_counter_shift,
+            },
+            aux: config.tsc_aux,
+        },
+        fixed_tsc: config.fixed_tsc,
+        strict_simd_alignment: config.strict_simd_alignment,
+        callret_guard_pages: config.callret_guard_pages,
+        interrupt_polling: config.interrupt_polling,
+        software_interrupt_abi: match config.software_interrupt_abi {
+            0 => SoftwareInterruptAbi::Linux,
+            1 => SoftwareInterruptAbi::Windows,
+            value => return Err(format!("invalid software interrupt ABI {value}")),
+        },
+    })
+}
+
+fn compile_request(request: translation_trace::CompileRequest) -> Result<CompileRequest, String> {
+    let guest_mode = match request.guest_mode {
+        32 => GuestMode::X86,
+        64 => GuestMode::X86_64,
+        value => return Err(format!("invalid guest mode {value}")),
+    };
+    Ok(CompileRequest {
+        guest_rip: request.guest_rip,
+        instruction_limit: request.instruction_limit,
+        block_limit: request.block_limit,
+        guest_mode,
+        single_instruction: request.single_instruction,
+        record_source_map: request.record_source_map,
+        code_validation: if request.code_validation {
+            runtime::compile::CodeValidation::Entry
+        } else {
+            runtime::compile::CodeValidation::None
+        },
+    })
+}
+
+fn first_difference<T: PartialEq>(expected: &[T], actual: &[T]) -> usize {
+    expected
+        .iter()
+        .zip(actual)
+        .position(|(expected, actual)| expected != actual)
+        .unwrap_or_else(|| expected.len().min(actual.len()))
+}
+
+enum Dump {
+    Stdout,
+    File(fs::File),
+}
+
+impl Dump {
+    fn write_unit(
+        &mut self,
+        path: &Path,
+        trace_header: Option<&TraceHeader>,
+        unit: &Unit,
+        ir: &[u8],
+        code_words: &[u32],
+    ) -> Result<(), String> {
+        let header = format!(
+            "@@ file={} pid={} program={} unit={} rip={:#x} mode={} instruction_limit={} block_limit={}\n-- ir --\n",
+            path.display(),
+            trace_header.map_or(0, |header| header.process_id),
+            trace_header
+                .map(|header| String::from_utf8_lossy(&header.program))
+                .unwrap_or_default(),
+            unit.sequence,
+            unit.request.guest_rip,
+            unit.request.guest_mode,
+            unit.request.instruction_limit,
+            unit.request.block_limit,
+        );
+        let mut body = Vec::with_capacity(ir.len().saturating_add(code_words.len() * 20));
+        body.extend_from_slice(ir);
+        if !ir.ends_with(b"\n") {
+            body.push(b'\n');
+        }
+        body.extend_from_slice(b"-- code --\n");
+        for (offset, word) in code_words.iter().enumerate() {
+            writeln!(body, "{offset:08x}: {word:08x}")
+                .map_err(|error| format!("failed to format code: {error}"))?;
+        }
+        body.extend_from_slice(b"@@ end\n");
+
+        match self {
+            Self::Stdout => {
+                let stdout = io::stdout();
+                write_dump(&mut stdout.lock(), &header, &body)
+            }
+            Self::File(output) => write_dump(output, &header, &body),
+        }
+    }
+}
+
+fn write_dump(output: &mut dyn io::Write, header: &str, body: &[u8]) -> Result<(), String> {
+    output
+        .write_all(header.as_bytes())
+        .and_then(|()| output.write_all(body))
+        .map_err(|error| format!("failed to write replay dump: {error}"))
+}
+
+fn dummy_code_heap_platform() -> CodeHeapPlatform {
+    CodeHeapPlatform {
+        page_size: || 4096,
+        map_exec_region: |_| None,
+        unmap_exec_region: |_, _| false,
+        protect_guard_page: |_, _| {},
+        begin_write_window: || {},
+        end_write_window: || {},
+        sync_instruction_visibility: |_, _| {},
+    }
+}

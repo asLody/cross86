@@ -1,0 +1,27 @@
+features = (none)
+
+--------
+rdpid rcx
+rdpid r8
+hlt
+
+--------
+xabort 0x12
+
+--------
+db 0x66, 0xC7, 0xF8, 0x00, 0x00
+
+--------
+db 0xC7, 0xF8, 0x00, 0x00, 0x00, 0x00
+
+--------
+xend
+
+--------
+xtest
+
+--------
+rdpkru
+
+--------
+wrpkru

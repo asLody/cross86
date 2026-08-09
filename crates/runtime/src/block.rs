@@ -1,0 +1,674 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::num::NonZeroU64;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct HostBlockId(NonZeroU64);
+
+impl HostBlockId {
+    #[must_use]
+    #[inline]
+    pub const fn new(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn get(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl Default for HostBlockId {
+    #[inline]
+    fn default() -> Self {
+        Self(NonZeroU64::MIN)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+#[repr(u8)]
+pub enum ExitTag {
+    #[default]
+    Fallthrough = 0,
+    WindowEnd = 1,
+    InstructionBudget = 2,
+    Branch = 3,
+    CondBranch = 4,
+    Call = 5,
+    Ret = 6,
+    Trap = 7,
+    Indirect = 8,
+    /// Frontend debugger stop. This is not a guest exception: translated code
+    /// returned only so the frontend can report a host debugger stop at `rip`.
+    Debug = 9,
+    /// Backend encountered a guest syscall entry instruction. The frontend is
+    /// responsible for dispatching the system call. Guest GPRs are fully
+    /// flushed to `GuestContext` before this exit; the syscall number is in
+    /// `gpr[0]` (RAX). The active guest mode and `EXIT_NEXT_RIP_IN_ARG0`
+    /// distinguish the originating x86 syscall instruction form.
+    Syscall = 10,
+    /// Backend requests frontend CPUID emulation with EAX/ECX as inputs.
+    Cpuid = 11,
+    /// Backend requests frontend XGETBV emulation with ECX as the index.
+    Xgetbv = 12,
+    /// Backend requests exact integer division by `arg1`, described by `reserved`.
+    IntegerDivide = 13,
+    /// Backend requests an environment-defined operation. The operation identifier is in
+    /// `reserved`; its meaning belongs entirely to the active frontend.
+    EnvironmentCall = 14,
+    /// Backend requests XSAVE emulation at `arg1`.
+    Xsave = 15,
+    /// Backend requests XRSTOR emulation at `arg1`.
+    Xrstor = 16,
+    /// A translated guest store faulted. The frontend must classify it as
+    /// either a protected-code write or a guest-visible memory fault.
+    WriteFault = 17,
+    /// Guest state changed how the next instruction is executed. The frontend
+    /// must resample execution policy before resuming at `rip`.
+    StateChange = 18,
+    /// Guest bytes no longer match the source version compiled into this entry.
+    CodeChanged = 19,
+    /// Backend requests a legacy x87/SSE state image store at `arg1`.
+    StateSave = 20,
+    /// Backend requests a legacy x87/SSE state image load from `arg1`.
+    StateRestore = 21,
+}
+
+impl ExitTag {
+    #[must_use]
+    #[inline]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Fallthrough),
+            1 => Some(Self::WindowEnd),
+            2 => Some(Self::InstructionBudget),
+            3 => Some(Self::Branch),
+            4 => Some(Self::CondBranch),
+            5 => Some(Self::Call),
+            6 => Some(Self::Ret),
+            7 => Some(Self::Trap),
+            8 => Some(Self::Indirect),
+            9 => Some(Self::Debug),
+            10 => Some(Self::Syscall),
+            11 => Some(Self::Cpuid),
+            12 => Some(Self::Xgetbv),
+            13 => Some(Self::IntegerDivide),
+            14 => Some(Self::EnvironmentCall),
+            15 => Some(Self::Xsave),
+            16 => Some(Self::Xrstor),
+            17 => Some(Self::WriteFault),
+            18 => Some(Self::StateChange),
+            19 => Some(Self::CodeChanged),
+            20 => Some(Self::StateSave),
+            21 => Some(Self::StateRestore),
+            _ => None,
+        }
+    }
+}
+
+/// Runtime protocol encoding for legacy x87/SSE state image layouts.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum LegacyStateFormat {
+    Fx = 0,
+    X87Word = 1,
+    X87Dword = 2,
+}
+
+impl LegacyStateFormat {
+    #[must_use]
+    pub const fn decode(encoded: u16) -> Option<Self> {
+        match encoded {
+            0 => Some(Self::Fx),
+            1 => Some(Self::X87Word),
+            2 => Some(Self::X87Dword),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn size(self) -> u64 {
+        match self {
+            Self::Fx => 512,
+            Self::X87Word => 94,
+            Self::X87Dword => 108,
+        }
+    }
+}
+
+/// Compact runtime description of one x86 integer division operation.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct IntegerDivide(u16);
+
+impl IntegerDivide {
+    const SIGNED: u16 = 1 << 8;
+
+    #[must_use]
+    pub const fn new(bytes: u16, signed: bool) -> Option<Self> {
+        if !matches!(bytes, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        Some(Self(bytes | if signed { Self::SIGNED } else { 0 }))
+    }
+
+    #[must_use]
+    pub const fn decode(encoded: u16) -> Option<Self> {
+        let bytes = encoded & 0xff;
+        if encoded & !(Self::SIGNED | 0xff) != 0 {
+            return None;
+        }
+        Self::new(bytes, encoded & Self::SIGNED != 0)
+    }
+
+    #[must_use]
+    pub const fn encode(self) -> u16 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> u16 {
+        self.0 & 0xff
+    }
+
+    #[must_use]
+    pub const fn is_signed(self) -> bool {
+        self.0 & Self::SIGNED != 0
+    }
+}
+
+pub const EXIT_RECORD_VALID: u8 = 1_u8 << 0;
+pub const EXIT_NEXT_RIP_IN_ARG0: u8 = 1_u8 << 1;
+
+/// Direct-call far-thunk data: one mutable aligned host target.
+pub const JIT_CALL_THUNK_DATA_OFFSET: usize = 8;
+pub const JIT_CALL_THUNK_TARGET_OFFSET: usize = 0;
+pub const JIT_CALL_THUNK_DATA_SIZE: usize = 8;
+pub const JIT_LINK_EXIT_PTR_TAG: u64 = 1;
+pub const JIT_MISS_INDIRECT_TOKEN: u64 = 2;
+pub const JIT_MISS_CALL_TOKEN: u64 = 4;
+pub const JIT_MISS_RETURN_TOKEN: u64 = 6;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+#[repr(C)]
+pub struct ExitRecord {
+    pub tag: u8,
+    pub flags: u8,
+    pub reserved: u16,
+    pub rip: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+}
+
+impl ExitRecord {
+    #[must_use]
+    #[inline]
+    pub const fn with_tag_rip(tag: ExitTag, rip: u64) -> Self {
+        Self {
+            tag: tag as u8,
+            flags: EXIT_RECORD_VALID,
+            reserved: 0,
+            rip,
+            arg0: 0,
+            arg1: 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        (self.flags & EXIT_RECORD_VALID) != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn next_rip_in_arg0(self) -> bool {
+        (self.flags & EXIT_NEXT_RIP_IN_ARG0) != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn exit_tag(self) -> Option<ExitTag> {
+        ExitTag::from_raw(self.tag)
+    }
+}
+
+pub const HOST_EXIT_RECORD_WRITTEN: u64 = 1_u64 << 63;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_divide_descriptor_rejects_unknown_bits_and_widths() {
+        for bytes in [1, 2, 4, 8] {
+            for signed in [false, true] {
+                let operation = IntegerDivide::new(bytes, signed)
+                    .unwrap_or_else(|| panic!("{bytes}-byte division must encode"));
+                assert_eq!(IntegerDivide::decode(operation.encode()), Some(operation));
+                assert_eq!(operation.bytes(), bytes);
+                assert_eq!(operation.is_signed(), signed);
+            }
+        }
+        assert_eq!(IntegerDivide::new(3, false), None);
+        assert_eq!(IntegerDivide::decode(0x0208), None);
+    }
+}
+
+#[must_use]
+#[inline]
+pub const fn encode_host_exit() -> u64 {
+    HOST_EXIT_RECORD_WRITTEN
+}
+
+#[must_use]
+#[inline]
+pub const fn decode_host_exit(raw: u64) -> bool {
+    (raw & HOST_EXIT_RECORD_WRITTEN) != 0
+}
+
+/// Maximum decoded shape compiled into one superblock.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct BlockBudget {
+    pub instruction_limit: u16,
+    pub block_limit: u16,
+}
+
+impl BlockBudget {
+    pub const DEFAULT: Self = Self {
+        instruction_limit: 256,
+        block_limit: 64,
+    };
+
+    pub const SINGLE: Self = Self {
+        instruction_limit: 1,
+        block_limit: 1,
+    };
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub struct GuestRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl GuestRange {
+    #[must_use]
+    #[inline]
+    pub const fn contains(self, guest_rip: u64) -> bool {
+        guest_rip >= self.start && guest_rip < self.end
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn intersects(self, start: u64, end: u64) -> bool {
+        start < self.end && self.start < end
+    }
+}
+
+/// Exact guest bytes represented by one cached translation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeRange {
+    guest_start: u64,
+    bytes: Box<[u8]>,
+}
+
+impl CodeRange {
+    #[must_use]
+    #[inline]
+    pub fn new(guest_start: u64, bytes: Box<[u8]>) -> Self {
+        Self { guest_start, bytes }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn guest_start(&self) -> u64 {
+        self.guest_start
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Source version validated by a cached translation before execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeVersion {
+    ranges: Box<[CodeRange]>,
+}
+
+impl CodeVersion {
+    #[must_use]
+    #[inline]
+    pub fn new(ranges: Box<[CodeRange]>) -> Self {
+        Self { ranges }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn ranges(&self) -> &[CodeRange] {
+        &self.ranges
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub struct CompiledBlock {
+    pub guest_start: u64,
+    pub guest_end: u64,
+    /// Start of the complete code allocation containing this entry.
+    pub code_start: HostBlockId,
+    pub entry: HostBlockId,
+    /// Size of the complete code allocation starting at `code_start`.
+    pub code_len_bytes: u32,
+    pub instruction_count: u16,
+    pub chained_entry_offset: u32,
+    /// Whether external direct branches/calls may enter `chained_entry_offset`.
+    pub direct_link_valid: bool,
+    /// Safe cache target used by RET/page-cache fast paths.
+    pub cache_entry_valid: bool,
+    pub cache_entry_offset: u32,
+    /// The decode budget cut this unit short; a complete competitor at the
+    /// same entry is preferred over it at publish time.
+    pub cut_at_budget: bool,
+}
+
+impl CompiledBlock {
+    #[must_use]
+    #[inline]
+    pub const fn guest_len(self) -> u64 {
+        self.guest_end.saturating_sub(self.guest_start)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_preferred_entry_over(self, other: Self) -> bool {
+        let self_len = self.guest_len();
+        let other_len = other.guest_len();
+        if self_len != other_len {
+            return self_len > other_len;
+        }
+
+        if self.instruction_count != other.instruction_count {
+            return self.instruction_count > other.instruction_count;
+        }
+
+        !self.cut_at_budget && other.cut_at_budget
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn entry_addr(self) -> u64 {
+        self.entry.get().get()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains_host_pc(self, host_pc: u64) -> bool {
+        let host_start = self.code_start.get().get();
+        let host_end = host_start.wrapping_add(self.code_len_bytes as u64);
+        host_pc >= host_start && host_pc < host_end
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains_host_offset(self, offset: u32) -> bool {
+        match self.entry_addr().checked_add(offset as u64) {
+            Some(host_pc) => self.contains_host_pc(host_pc),
+            None => false,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn cache_entry_addr(self) -> u64 {
+        self.entry_addr()
+            .wrapping_add(self.cache_entry_offset as u64)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn chained_entry_addr(self) -> u64 {
+        self.entry_addr()
+            .wrapping_add(self.chained_entry_offset as u64)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_direct_link_target(self) -> bool {
+        self.direct_link_valid && self.contains_host_offset(self.chained_entry_offset)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct CompiledUnit {
+    pub primary: CompiledBlock,
+    entries: UnitEntries,
+    primary_entry_count: usize,
+    covered_ranges: CoveredRanges,
+    code_version: Option<CodeVersion>,
+}
+
+impl CompiledUnit {
+    #[must_use]
+    #[inline]
+    pub fn new(primary: CompiledBlock, entries: Box<[CompiledBlock]>) -> Self {
+        Self {
+            primary,
+            entries: UnitEntries::from_box(primary, entries),
+            primary_entry_count: 1,
+            covered_ranges: CoveredRanges::primary(primary),
+            code_version: None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn new_with_ranges(
+        primary: CompiledBlock,
+        entries: Box<[CompiledBlock]>,
+        covered_ranges: Box<[GuestRange]>,
+    ) -> Self {
+        Self {
+            primary,
+            entries: UnitEntries::from_box(primary, entries),
+            primary_entry_count: 1,
+            covered_ranges: CoveredRanges::from_box(primary, covered_ranges),
+            code_version: None,
+        }
+    }
+
+    /// Creates a unit whose `entries` have all passed the backend's primary
+    /// entry ABI checks and may therefore participate in exact lookup.
+    #[must_use]
+    #[inline]
+    pub fn from_primary_entries(
+        primary: CompiledBlock,
+        entries: Vec<CompiledBlock>,
+        covered_ranges: &[GuestRange],
+        code_version: Option<CodeVersion>,
+    ) -> Self {
+        let entries = UnitEntries::from_primary_entries(primary, entries);
+        let primary_entry_count = entries.as_slice(&primary).len();
+        Self {
+            primary,
+            entries,
+            primary_entry_count,
+            covered_ranges: CoveredRanges::from_slice(primary, covered_ranges),
+            code_version,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn code_version(&self) -> Option<&CodeVersion> {
+        self.code_version.as_ref()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn guest_start(&self) -> u64 {
+        self.primary.guest_start
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn guest_end(&self) -> u64 {
+        self.primary.guest_end
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn primary_block(&self) -> CompiledBlock {
+        self.primary
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn entry_blocks(&self) -> &[CompiledBlock] {
+        self.entries.as_slice(&self.primary)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn primary_entries(&self) -> &[CompiledBlock] {
+        &self.entry_blocks()[..self.primary_entry_count]
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn find_entry(&self, guest_rip: u64) -> Option<CompiledBlock> {
+        let entries = self.primary_entries();
+        entries
+            .binary_search_by_key(&guest_rip, |entry| entry.guest_start)
+            .ok()
+            .map(|index| entries[index])
+    }
+
+    #[inline]
+    pub fn primary_guest_rips(&self) -> impl Iterator<Item = u64> + '_ {
+        self.primary_entries().iter().map(|entry| entry.guest_start)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn covered_ranges(&self) -> &[GuestRange] {
+        self.covered_ranges.as_slice()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn covers_rip(&self, guest_rip: u64) -> bool {
+        self.covered_ranges()
+            .iter()
+            .copied()
+            .any(|range| range.contains(guest_rip))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn intersects_guest_range(&self, start: u64, end: u64) -> bool {
+        self.covered_ranges()
+            .iter()
+            .copied()
+            .any(|range| range.intersects(start, end))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_preferred_over(&self, other: &Self) -> bool {
+        if self.entry_blocks().len() != other.entry_blocks().len() {
+            return self.entry_blocks().len() > other.entry_blocks().len();
+        }
+        self.primary.is_preferred_entry_over(other.primary)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UnitEntries {
+    PrimaryOnly,
+    Multiple(Box<[CompiledBlock]>),
+}
+
+impl UnitEntries {
+    fn from_box(primary: CompiledBlock, entries: Box<[CompiledBlock]>) -> Self {
+        if entries.len() == 1 && entries[0] == primary {
+            return Self::PrimaryOnly;
+        }
+        let mut entries = entries.into_vec();
+        if entries.first() != Some(&primary) {
+            entries.insert(0, primary);
+        }
+        Self::Multiple(entries.into_boxed_slice())
+    }
+
+    fn from_primary_entries(primary: CompiledBlock, mut entries: Vec<CompiledBlock>) -> Self {
+        if entries.is_empty() {
+            return Self::PrimaryOnly;
+        }
+        if entries.iter().all(|entry| *entry != primary) {
+            entries.push(primary);
+        }
+        entries.sort_unstable_by_key(|entry| entry.guest_start);
+        Self::Multiple(entries.into_boxed_slice())
+    }
+
+    fn as_slice<'a>(&'a self, primary: &'a CompiledBlock) -> &'a [CompiledBlock] {
+        match self {
+            Self::PrimaryOnly => core::slice::from_ref(primary),
+            Self::Multiple(entries) => entries,
+        }
+    }
+}
+
+impl Default for UnitEntries {
+    fn default() -> Self {
+        Self::PrimaryOnly
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CoveredRanges {
+    One(GuestRange),
+    Multiple(Box<[GuestRange]>),
+}
+
+impl CoveredRanges {
+    fn primary(primary: CompiledBlock) -> Self {
+        Self::One(GuestRange {
+            start: primary.guest_start,
+            end: primary.guest_end,
+        })
+    }
+
+    fn from_box(primary: CompiledBlock, ranges: Box<[GuestRange]>) -> Self {
+        match &*ranges {
+            [] => Self::primary(primary),
+            [range] => Self::One(*range),
+            _ => Self::Multiple(ranges),
+        }
+    }
+
+    fn from_slice(primary: CompiledBlock, ranges: &[GuestRange]) -> Self {
+        match ranges {
+            [] => Self::primary(primary),
+            [range] => Self::One(*range),
+            _ => Self::Multiple(ranges.to_vec().into_boxed_slice()),
+        }
+    }
+
+    fn as_slice(&self) -> &[GuestRange] {
+        match self {
+            Self::One(range) => core::slice::from_ref(range),
+            Self::Multiple(ranges) => ranges,
+        }
+    }
+}
+
+impl Default for CoveredRanges {
+    fn default() -> Self {
+        Self::One(GuestRange::default())
+    }
+}

@@ -1,0 +1,643 @@
+use aarch64_ir::{
+    GuestMode, RecoveryValue, SourceId, StateSlot, Type, ValueId, VectorConstantKind,
+};
+use iced_x86::Register;
+
+use crate::LiftError;
+use crate::gpr::{GprView, GprWrite};
+use crate::lift::flags::FlagState;
+use crate::vector::VectorView;
+
+use super::BlockBuilder;
+
+#[derive(Copy, Clone)]
+pub(super) struct GuestStateLayout {
+    gpr_ty: Type,
+    address_ty: Type,
+}
+
+impl GuestStateLayout {
+    pub(super) const fn new(mode: GuestMode) -> Self {
+        let (gpr_ty, address_ty) = match mode {
+            GuestMode::X86 => (Type::I32, Type::Address32),
+            GuestMode::X86_64 => (Type::I64, Type::Address64),
+        };
+        Self { gpr_ty, address_ty }
+    }
+
+    const fn type_of(self, slot: StateSlot) -> Type {
+        match slot {
+            StateSlot::Gpr(_) => self.gpr_ty,
+            StateSlot::Vector(_) | StateSlot::YmmHigh(_) => Type::V128,
+            StateSlot::Flags => Type::Flags,
+            StateSlot::Mxcsr => Type::I32,
+            StateSlot::X87Control
+            | StateSlot::Es
+            | StateSlot::Cs
+            | StateSlot::Ss
+            | StateSlot::Ds
+            | StateSlot::Fs
+            | StateSlot::Gs => Type::I16,
+            StateSlot::FsBase | StateSlot::GsBase | StateSlot::InstructionPointer => {
+                self.address_ty
+            }
+            StateSlot::SegmentBaseDirty | StateSlot::DirectionFlag => Type::I8,
+            StateSlot::DirectionStep => Type::I32,
+            StateSlot::RflagsSystem => Type::I64,
+        }
+    }
+}
+
+pub(super) struct GuestState {
+    layout: GuestStateLayout,
+    source: Option<SourceId>,
+    dirty: u64,
+    pending: [Option<ValueId>; StateSlot::COUNT],
+    gprs: [Option<ValueId>; 16],
+    value_homes: [Option<(ValueId, u8)>; 32],
+    subregisters: [[Option<ValueId>; 4]; 16],
+    vectors: [Option<ValueId>; 16],
+    ymm_high: [Option<ValueId>; 16],
+    zero_vector: Option<ValueId>,
+    vector_constants: [Option<ValueId>; VectorConstantKind::COUNT],
+    flags: FlagState,
+    mxcsr: Option<ValueId>,
+    x87_control: Option<ValueId>,
+    fs_base: Option<ValueId>,
+    gs_base: Option<ValueId>,
+    direction_flag: Option<ValueId>,
+    direction_step: Option<ValueId>,
+    rflags_system: Option<ValueId>,
+}
+
+impl GuestState {
+    pub(super) const fn new(layout: GuestStateLayout) -> Self {
+        Self {
+            layout,
+            source: None,
+            dirty: 0,
+            pending: [None; StateSlot::COUNT],
+            gprs: [None; 16],
+            value_homes: [None; 32],
+            subregisters: [[None; 4]; 16],
+            vectors: [None; 16],
+            ymm_high: [None; 16],
+            zero_vector: None,
+            vector_constants: [None; VectorConstantKind::COUNT],
+            flags: FlagState::new(),
+            mxcsr: None,
+            x87_control: None,
+            fs_base: None,
+            gs_base: None,
+            direction_flag: None,
+            direction_step: None,
+            rflags_system: None,
+        }
+    }
+
+    pub(super) fn begin_instruction(&mut self, source: SourceId) {
+        self.source = Some(source);
+    }
+
+    pub(super) const fn flags_mut(&mut self) -> &mut FlagState {
+        &mut self.flags
+    }
+
+    fn write_state(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        slot: StateSlot,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        self.source.ok_or(LiftError::StateInvariant(slot))?;
+        block.mark_state_bound(value)?;
+        self.dirty |= 1_u64 << slot.index();
+        self.pending[slot.index()] = Some(value);
+        Ok(())
+    }
+
+    pub(super) fn flush(&mut self, block: &mut BlockBuilder<'_>) -> Result<(), LiftError> {
+        self.flush_mask(block, self.dirty)
+    }
+
+    pub(super) fn set_statepoint(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+    ) -> Result<(), LiftError> {
+        let mut aliases: Option<[Option<u8>; 16]> = None;
+        let mut dirty = self.dirty;
+        while dirty != 0 {
+            let index = dirty.trailing_zeros() as usize;
+            let bit = 1_u64 << index;
+            dirty &= !bit;
+            if index < 16
+                && let Some(source) = self.clean_gpr_alias(index)
+            {
+                aliases.get_or_insert([None; 16])[index] = Some(source);
+            } else {
+                self.flush_slot(block, index)?;
+            }
+        }
+        let flags = self.flags.recovery();
+        if let Some(aliases) = aliases {
+            let values = aliases
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, source)| {
+                    source.map(|source| {
+                        RecoveryValue::from_state(
+                            StateSlot::Gpr(index as u8),
+                            StateSlot::Gpr(source),
+                        )
+                    })
+                });
+            block.set_statepoint(source, flags, values)?;
+        } else {
+            block.set_statepoint(source, flags, core::iter::empty())?;
+        }
+        Ok(())
+    }
+
+    fn clean_gpr_alias(&mut self, index: usize) -> Option<u8> {
+        let value = self.pending[index]?;
+        let source = self.value_home(value)?;
+        let valid = usize::from(source) != index
+            && self.dirty & (1_u64 << source) == 0
+            && self.gprs[usize::from(source)] == Some(value);
+        if valid {
+            Some(source)
+        } else {
+            self.forget_home(value);
+            None
+        }
+    }
+
+    fn flush_mask(&mut self, block: &mut BlockBuilder<'_>, mut mask: u64) -> Result<(), LiftError> {
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= !(1_u64 << index);
+            self.flush_slot(block, index)?;
+        }
+        Ok(())
+    }
+
+    fn flush_slot(&mut self, block: &mut BlockBuilder<'_>, index: usize) -> Result<(), LiftError> {
+        let source = self
+            .source
+            .ok_or(LiftError::StateInvariant(StateSlot::InstructionPointer))?;
+        self.dirty &= !(1_u64 << index);
+        let value = self.pending[index]
+            .take()
+            .unwrap_or_else(|| unreachable!("dirty state has a pending value"));
+        let slot = StateSlot::from_index(index)
+            .unwrap_or_else(|| unreachable!("pending state index is valid"));
+        block.write_state(source, value, slot)?;
+        if let StateSlot::Gpr(index) = slot {
+            self.remember_home(value, index);
+        }
+        Ok(())
+    }
+
+    fn read_state(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        slot: StateSlot,
+    ) -> Result<ValueId, LiftError> {
+        let source = self.source.ok_or(LiftError::StateInvariant(slot))?;
+        let value = block.read_state(source, self.layout.type_of(slot), slot)?;
+        Ok(value)
+    }
+
+    pub(super) fn read_gpr(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        view: GprView,
+    ) -> Result<ValueId, LiftError> {
+        let full = self.full_gpr(block, source, view)?;
+        if view.ty() == view.state_ty() {
+            return Ok(full);
+        }
+        let Some(subregister) = view.subregister() else {
+            return Err(LiftError::StateInvariant(StateSlot::Gpr(view.index())));
+        };
+        if let Some(value) = self.subregisters[usize::from(view.index())][subregister] {
+            return Ok(value);
+        }
+        let value = if view.high_byte() {
+            block.extract(source, full, view.ty(), 1)?
+        } else {
+            block.register_view(full, view.ty())?
+        };
+        self.subregisters[usize::from(view.index())][subregister] = Some(value);
+        Ok(value)
+    }
+
+    pub(super) fn write_gpr(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        view: GprView,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        let value = match view.write() {
+            GprWrite::Replace => value,
+            GprWrite::ZeroExtend if block.is_zero_extended(value) => {
+                block.register_view(value, view.state_ty())?
+            }
+            GprWrite::ZeroExtend => block.zero_extend(source, value, view.state_ty())?,
+            GprWrite::Insert(index) => {
+                let full = self.full_gpr(block, source, view)?;
+                block.insert(source, full, value, view.state_ty(), index)?
+            }
+        };
+        self.commit_gpr(block, view, value)
+    }
+
+    pub(super) fn write_gpr_if(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        view: GprView,
+        condition: ValueId,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        let previous = self.full_gpr(block, source, view)?;
+        let written = match view.write() {
+            GprWrite::Replace => value,
+            GprWrite::ZeroExtend if block.is_zero_extended(value) => {
+                block.register_view(value, view.state_ty())?
+            }
+            GprWrite::ZeroExtend => block.zero_extend(source, value, view.state_ty())?,
+            GprWrite::Insert(index) => {
+                block.insert(source, previous, value, view.state_ty(), index)?
+            }
+        };
+        let value = block.select(source, condition, written, previous, view.state_ty())?;
+        self.commit_gpr(block, view, value)
+    }
+
+    fn commit_gpr(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        view: GprView,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        self.subregisters[usize::from(view.index())] = [None; 4];
+        let index = view.index() as usize;
+        self.gprs[index] = Some(value);
+        self.write_state(block, StateSlot::Gpr(view.index()), value)
+    }
+
+    fn value_home(&self, value: ValueId) -> Option<u8> {
+        self.value_homes[value.index() & (self.value_homes.len() - 1)]
+            .filter(|&(candidate, _)| candidate == value)
+            .map(|(_, home)| home)
+    }
+
+    fn remember_home(&mut self, value: ValueId, home: u8) {
+        let index = value.index() & (self.value_homes.len() - 1);
+        self.value_homes[index] = Some((value, home));
+    }
+
+    fn forget_home(&mut self, value: ValueId) {
+        let index = value.index() & (self.value_homes.len() - 1);
+        if self.value_homes[index].is_some_and(|(candidate, _)| candidate == value) {
+            self.value_homes[index] = None;
+        }
+    }
+
+    fn full_gpr(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        _source: SourceId,
+        view: GprView,
+    ) -> Result<ValueId, LiftError> {
+        let index = view.index() as usize;
+        if let Some(value) = self.gprs[index] {
+            return Ok(value);
+        }
+        let value = self.read_state(block, StateSlot::Gpr(view.index()))?;
+        self.gprs[index] = Some(value);
+        self.remember_home(value, view.index());
+        Ok(value)
+    }
+
+    pub(super) fn read_vector(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        view: VectorView,
+    ) -> Result<ValueId, LiftError> {
+        let index = view.index() as usize;
+        if let Some(value) = self.vectors[index] {
+            return Ok(value);
+        }
+        let value = self.read_state(block, StateSlot::Vector(view.index()))?;
+        self.vectors[index] = Some(value);
+        Ok(value)
+    }
+
+    pub(super) fn write_vector(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        view: VectorView,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        let index = view.index() as usize;
+        self.vectors[index] = Some(value);
+        self.write_state(block, StateSlot::Vector(view.index()), value)
+    }
+
+    pub(super) fn write_ymm_high(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        view: VectorView,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        let index = view.index() as usize;
+        self.ymm_high[index] = Some(value);
+        self.write_state(block, StateSlot::YmmHigh(view.index()), value)
+    }
+
+    pub(super) fn read_ymm_high(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        view: VectorView,
+    ) -> Result<ValueId, LiftError> {
+        let index = view.index() as usize;
+        if let Some(value) = self.ymm_high[index] {
+            return Ok(value);
+        }
+        let value = self.read_state(block, StateSlot::YmmHigh(view.index()))?;
+        self.ymm_high[index] = Some(value);
+        Ok(value)
+    }
+
+    pub(super) fn zero_ymm_high(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        view: VectorView,
+    ) -> Result<(), LiftError> {
+        let zero = self.zero_vector(block, source)?;
+        let index = view.index() as usize;
+        self.ymm_high[index] = Some(zero);
+        self.write_state(block, StateSlot::YmmHigh(view.index()), zero)
+    }
+
+    pub(super) fn zero_vector(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+    ) -> Result<ValueId, LiftError> {
+        Ok(match self.zero_vector {
+            Some(zero) => zero,
+            None => {
+                let zero = block.vector_zero(source, Type::V128)?;
+                self.zero_vector = Some(zero);
+                zero
+            }
+        })
+    }
+
+    pub(super) fn vector_constant(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        kind: VectorConstantKind,
+    ) -> Result<ValueId, LiftError> {
+        let slot = &mut self.vector_constants[kind.index()];
+        Ok(match *slot {
+            Some(value) => value,
+            None => {
+                let value = block.vector_constant(source, kind)?;
+                *slot = Some(value);
+                value
+            }
+        })
+    }
+
+    pub(super) fn clear_ymm_highs(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        count: usize,
+    ) -> Result<(), LiftError> {
+        let zero = self.zero_vector(block, source)?;
+        for index in 0..count {
+            self.ymm_high[index] = Some(zero);
+            self.write_state(block, StateSlot::YmmHigh(index as u8), zero)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_vectors(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        count: usize,
+    ) -> Result<(), LiftError> {
+        let zero = self.zero_vector(block, source)?;
+        for index in 0..count {
+            self.vectors[index] = Some(zero);
+            self.ymm_high[index] = Some(zero);
+            self.write_state(block, StateSlot::Vector(index as u8), zero)?;
+            self.write_state(block, StateSlot::YmmHigh(index as u8), zero)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn x87_control(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+    ) -> Result<ValueId, LiftError> {
+        if let Some(control) = self.x87_control {
+            return Ok(control);
+        }
+        let control = self.read_state(block, StateSlot::X87Control)?;
+        self.x87_control = Some(control);
+        Ok(control)
+    }
+
+    pub(super) fn mxcsr(&mut self, block: &mut BlockBuilder<'_>) -> Result<ValueId, LiftError> {
+        if let Some(mxcsr) = self.mxcsr {
+            return Ok(mxcsr);
+        }
+        let mxcsr = self.read_state(block, StateSlot::Mxcsr)?;
+        self.mxcsr = Some(mxcsr);
+        Ok(mxcsr)
+    }
+
+    pub(super) fn direction_step(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+    ) -> Result<ValueId, LiftError> {
+        if let Some(step) = self.direction_step {
+            return Ok(step);
+        }
+        let step = self.read_state(block, StateSlot::DirectionStep)?;
+        self.direction_step = Some(step);
+        Ok(step)
+    }
+
+    pub(super) fn direction_flag(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+    ) -> Result<ValueId, LiftError> {
+        if let Some(direction) = self.direction_flag {
+            return Ok(direction);
+        }
+        let direction = self.read_state(block, StateSlot::DirectionFlag)?;
+        self.direction_flag = Some(direction);
+        Ok(direction)
+    }
+
+    pub(super) fn rflags_system(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+    ) -> Result<ValueId, LiftError> {
+        if let Some(system) = self.rflags_system {
+            return Ok(system);
+        }
+        let system = self.read_state(block, StateSlot::RflagsSystem)?;
+        self.rflags_system = Some(system);
+        Ok(system)
+    }
+
+    pub(super) fn segment_base(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        _source: SourceId,
+        slot: StateSlot,
+        ty: Type,
+    ) -> Result<ValueId, LiftError> {
+        let cached = match slot {
+            StateSlot::FsBase => self.fs_base,
+            StateSlot::GsBase => self.gs_base,
+            _ => return Err(LiftError::StateInvariant(slot)),
+        };
+        if let Some(value) = cached {
+            return Ok(value);
+        }
+        if ty != self.layout.address_ty {
+            return Err(LiftError::StateInvariant(slot));
+        }
+        let value = self.read_state(block, slot)?;
+        match slot {
+            StateSlot::FsBase => self.fs_base = Some(value),
+            StateSlot::GsBase => self.gs_base = Some(value),
+            _ => unreachable!("segment slot was checked above"),
+        }
+        Ok(value)
+    }
+
+    pub(super) fn set_x87_control(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        control: ValueId,
+    ) -> Result<(), LiftError> {
+        self.x87_control = Some(control);
+        self.write_state(block, StateSlot::X87Control, control)
+    }
+
+    pub(super) fn set_segment_base(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        slot: StateSlot,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        match slot {
+            StateSlot::FsBase => self.fs_base = Some(value),
+            StateSlot::GsBase => self.gs_base = Some(value),
+            _ => return Err(LiftError::StateInvariant(slot)),
+        }
+        self.write_state(block, slot, value)
+    }
+
+    pub(super) fn segment_selector(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        slot: StateSlot,
+    ) -> Result<ValueId, LiftError> {
+        if !is_segment_selector(slot) {
+            return Err(LiftError::StateInvariant(slot));
+        }
+        self.read_state(block, slot)
+    }
+
+    pub(super) fn set_segment_selector(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        slot: StateSlot,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        if !is_segment_selector(slot) {
+            return Err(LiftError::StateInvariant(slot));
+        }
+        self.write_state(block, slot, value)
+    }
+
+    pub(super) fn set_segment_base_dirty(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        self.write_state(block, StateSlot::SegmentBaseDirty, value)
+    }
+
+    pub(super) fn set_mxcsr(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        mxcsr: ValueId,
+    ) -> Result<(), LiftError> {
+        self.mxcsr = Some(mxcsr);
+        self.write_state(block, StateSlot::Mxcsr, mxcsr)
+    }
+
+    pub(super) fn set_direction(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        direction: ValueId,
+        step: ValueId,
+    ) -> Result<(), LiftError> {
+        self.direction_flag = Some(direction);
+        self.direction_step = Some(step);
+        self.write_state(block, StateSlot::DirectionFlag, direction)?;
+        self.write_state(block, StateSlot::DirectionStep, step)?;
+        Ok(())
+    }
+
+    pub(super) fn set_rflags_system(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        self.rflags_system = Some(value);
+        self.write_state(block, StateSlot::RflagsSystem, value)
+    }
+}
+
+const fn is_segment_selector(slot: StateSlot) -> bool {
+    matches!(
+        slot,
+        StateSlot::Es
+            | StateSlot::Cs
+            | StateSlot::Ss
+            | StateSlot::Ds
+            | StateSlot::Fs
+            | StateSlot::Gs
+    )
+}
+
+pub(super) const fn segment_slot(register: Register) -> Option<StateSlot> {
+    match register {
+        Register::ES => Some(StateSlot::Es),
+        Register::CS => Some(StateSlot::Cs),
+        Register::SS => Some(StateSlot::Ss),
+        Register::DS => Some(StateSlot::Ds),
+        Register::FS => Some(StateSlot::Fs),
+        Register::GS => Some(StateSlot::Gs),
+        _ => None,
+    }
+}

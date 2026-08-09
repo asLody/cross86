@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+toolchain="${LLVM_MINGW_ROOT:-$HOME/opt/llvm-mingw-20260616-ucrt-ubuntu-22.04-aarch64}"
+wine_root="${WINE_ARM64EC_ROOT:-$HOME/opt/wine-arm64ec}"
+prefix="${WINEPREFIX:-$HOME/.wine-arm64ec}"
+profile="${PROFILE:-release-dev}"
+cc="$toolchain/bin/x86_64-w64-mingw32-clang"
+ec_cc="$toolchain/bin/arm64ec-w64-mingw32-clang"
+wine="$wine_root/lib/wine/aarch64-unix/wine"
+wineserver="$wine_root/bin/wineserver"
+guest="$root/frontends/frontend-arm64ec/tests/guest"
+out="$(mktemp -d "${TMPDIR:-/tmp}/cross86-arm64ec-tests.XXXXXX")"
+
+cleanup() {
+  "$wineserver" -k >/dev/null 2>&1 || true
+  rm -rf "$out"
+}
+trap cleanup EXIT
+
+if [[ ! -x "$cc" || ! -x "$wine" || ! -x "$wineserver" ]]; then
+  echo "missing llvm-mingw or ARM64EC Wine toolchain" >&2
+  exit 2
+fi
+
+PROFILE="$profile" \
+  CARGO_PROFILE_FLAG="--profile $profile" \
+  "$root/frontends/frontend-arm64ec/build-arm64ec.sh" >/dev/null
+
+install -m 0644 \
+  "$root/target/arm64ec-pc-windows-msvc/$profile/libarm64ecfex.dll" \
+  "$prefix/drive_c/windows/system32/libarm64ecfex.dll"
+
+"$cc" "$guest/hello.c" -O2 -o "$out/hello.exe"
+"$cc" "$guest/hello.c" -O2 -c -o "$out/hybrid-entry-x64.o"
+"$ec_cc" "$out/hybrid-entry-x64.o" -o "$out/hybrid-entry.exe"
+"$cc" "$guest/hybrid-x64.c" -O2 -c -o "$out/hybrid-call-x64.o"
+"$ec_cc" "$guest/hybrid-main.c" "$out/hybrid-call-x64.o" -O2 -o "$out/hybrid-call.exe"
+"$cc" "$guest/seh.c" -O2 -fms-extensions -o "$out/seh.exe"
+"$cc" "$guest/vectored.c" -O2 -o "$out/vectored.exe"
+"$cc" "$guest/div.c" "$guest/div.S" -O2 -fms-extensions -o "$out/div.exe"
+"$cc" "$guest/syscall.c" "$guest/syscall.S" -O2 -o "$out/syscall.exe"
+"$cc" "$guest/smc.c" -O2 -o "$out/smc.exe"
+"$cc" "$guest/smc-inline.c" -O2 -o "$out/smc-inline.exe"
+"$cc" "$guest/smc-module.c" "$guest/smc-module.S" -O2 -o "$out/smc-module.exe"
+"$cc" "$guest/smc-native.c" -O2 -o "$out/smc-native.exe"
+"$cc" "$guest/cross-process-smc.c" -O2 -o "$out/cross-process-smc.exe"
+"$cc" "$guest/module-reload-dll.c" -O2 -shared -DRESULT=0x11 \
+  -Wl,--image-base,0x180000000 -Wl,--disable-dynamicbase -o "$out/reload-a.dll"
+"$cc" "$guest/module-reload-dll.c" -O2 -shared -DRESULT=0x22 \
+  -Wl,--image-base,0x180000000 -Wl,--disable-dynamicbase -o "$out/reload-b.dll"
+"$cc" "$guest/module-reload.c" -O2 -o "$out/module-reload.exe"
+"$cc" "$guest/callback.c" -O2 -o "$out/callback.exe"
+"$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
+"$cc" "$guest/xstate.c" "$guest/xstate.S" -O2 -o "$out/xstate.exe"
+"$cc" "$guest/ymm-seh.c" "$guest/ymm-seh.S" -O2 -mavx2 -o "$out/ymm-seh.exe" -lntdll
+"$cc" "$guest/suspend.c" -O2 -o "$out/suspend.exe"
+"$cc" "$guest/terminate.c" -O2 -o "$out/terminate.exe"
+"$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
+"$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
+
+export WINEPREFIX="$prefix"
+export WINESERVER="$wineserver"
+export WINEDEBUG="${WINEDEBUG:--all}"
+
+failed=0
+for item in \
+  hello:37 \
+  hybrid-entry:37 \
+  hybrid-call:57 \
+  seh:41 \
+  vectored:59 \
+  div:42 \
+  syscall:43 \
+  smc:44 \
+  smc-inline:45 \
+  smc-module:46 \
+  smc-native:47 \
+  cross-process-smc:54 \
+  module-reload:58 \
+  callback:55 \
+  misaligned-call:56 \
+  xstate:48 \
+  ymm-seh:53 \
+  suspend:49 \
+  terminate:50 \
+  suspend-flags:51 \
+  processor:52
+do
+  name="${item%:*}"
+  expected="${item#*:}"
+  args=()
+  if [[ "$name" == syscall ]]; then
+    args=(0x5a)
+  fi
+
+  set +e
+  timeout 30s "$wine" "$out/$name.exe" "${args[@]}" \
+    >"$out/$name.stdout" 2>"$out/$name.stderr"
+  status=$?
+  set -e
+  printf '%-14s status=%-3s expected=%s\n' "$name" "$status" "$expected"
+  if [[ "$status" -ne "$expected" ]]; then
+    failed=1
+    sed -n '1,80p' "$out/$name.stdout" >&2
+    sed -n '1,80p' "$out/$name.stderr" >&2
+  fi
+done
+
+exit "$failed"

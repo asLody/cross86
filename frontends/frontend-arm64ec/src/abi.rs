@@ -1,0 +1,261 @@
+use core::ffi::c_void;
+use core::mem::{offset_of, size_of};
+
+pub const STATUS_SUCCESS: i32 = 0;
+pub const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
+
+pub const CONTEXT_FLAGS: usize = 0x30;
+pub const CONTEXT_MXCSR: usize = 0x34;
+pub const CONTEXT_CS: usize = 0x38;
+pub const CONTEXT_DS: usize = 0x3a;
+pub const CONTEXT_ES: usize = 0x3c;
+pub const CONTEXT_FS: usize = 0x3e;
+pub const CONTEXT_GS: usize = 0x40;
+pub const CONTEXT_SS: usize = 0x42;
+pub const CONTEXT_EFLAGS: usize = 0x44;
+pub const CONTEXT_GPRS: [usize; 16] = [
+    0x78, 0x80, 0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0,
+];
+pub const CONTEXT_RIP: usize = 0xf8;
+pub const CONTEXT_CONTROL_WORD: usize = 0x100;
+pub const CONTEXT_STATUS_WORD: usize = 0x102;
+pub const CONTEXT_TAG_WORD: usize = 0x104;
+pub const CONTEXT_MXCSR_COPY: usize = 0x118;
+pub const CONTEXT_FLOAT_REGISTERS: usize = 0x120;
+pub const CONTEXT_XMM: usize = 0x1a0;
+
+#[repr(C)]
+pub struct CpuArea {
+    pub in_simulation: u8,
+    pub in_syscall_callback: u8,
+    _pad0: [u8; 6],
+    pub emulator_stack_base: u64,
+    pub emulator_stack_limit: u64,
+    pub context_amd64: *mut Arm64EcContext,
+    pub suspend_doorbell: *mut u32,
+    pub loading_module: u64,
+    pub emulator_data: [*mut c_void; 4],
+    pub emulator_data_inline: u64,
+}
+
+#[repr(C, align(16))]
+pub struct Arm64EcContext {
+    bytes: [u8; 0x4d0],
+}
+
+impl Arm64EcContext {
+    #[inline]
+    pub unsafe fn read_u16(&self, offset: usize) -> u16 {
+        unsafe {
+            self.bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<u16>()
+                .read_unaligned()
+        }
+    }
+
+    #[inline]
+    pub unsafe fn read_u32(&self, offset: usize) -> u32 {
+        unsafe {
+            self.bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .read_unaligned()
+        }
+    }
+
+    #[inline]
+    pub unsafe fn read_u64(&self, offset: usize) -> u64 {
+        unsafe {
+            self.bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<u64>()
+                .read_unaligned()
+        }
+    }
+
+    #[inline]
+    pub unsafe fn write_u16(&mut self, offset: usize, value: u16) {
+        unsafe {
+            self.bytes
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u16>()
+                .write_unaligned(value);
+        }
+    }
+
+    #[inline]
+    pub unsafe fn write_u32(&mut self, offset: usize, value: u32) {
+        unsafe {
+            self.bytes
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .write_unaligned(value);
+        }
+    }
+
+    #[inline]
+    pub unsafe fn read_xmm(&self, index: usize) -> [u8; 16] {
+        let mut value = [0_u8; 16];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.bytes.as_ptr().add(CONTEXT_XMM + index * 16),
+                value.as_mut_ptr(),
+                value.len(),
+            );
+        }
+        value
+    }
+}
+
+#[repr(C, align(16))]
+pub struct EntryFrame {
+    pub gpr: [u64; 16],
+    pub pstate: u64,
+    _reserved: u64,
+    pub xmm: [[u8; 16]; 16],
+}
+
+#[repr(C)]
+pub struct DispatchTarget {
+    pub address: u64,
+    pub native: u64,
+}
+
+impl DispatchTarget {
+    #[inline]
+    pub const fn arm64ec(address: u64) -> Self {
+        Self { address, native: 0 }
+    }
+
+    #[inline]
+    pub const fn native(address: u64) -> Self {
+        Self { address, native: 1 }
+    }
+}
+
+#[must_use]
+pub fn is_ec_code(address: u64) -> bool {
+    ec_bitmap().is_some_and(|bitmap| bitmap_word(bitmap, address >> 18) & page_bit(address) != 0)
+}
+
+#[must_use]
+pub fn x64_code_range(address: u64, start: u64, end: u64) -> Option<(u64, u64)> {
+    if address < start || address >= end {
+        return None;
+    }
+    let bitmap = ec_bitmap()?;
+    let page = address >> 12;
+    let first_page = start >> 12;
+    let last_page = end.checked_sub(1)? >> 12;
+    if bitmap_word(bitmap, page >> 6) & (1_u64 << (page & 63)) != 0 {
+        return None;
+    }
+
+    let previous_ec = previous_set_bit(bitmap, first_page, page);
+    let next_ec = next_set_bit(bitmap, page, last_page);
+    let code_start = previous_ec
+        .and_then(|page| page.checked_add(1))
+        .and_then(|page| page.checked_shl(12))
+        .unwrap_or(start)
+        .max(start);
+    let code_end = next_ec
+        .and_then(|page| page.checked_shl(12))
+        .unwrap_or(end)
+        .min(end);
+    (code_start < code_end).then_some((code_start, code_end))
+}
+
+fn previous_set_bit(bitmap: *const u64, first_page: u64, page: u64) -> Option<u64> {
+    let first_word = first_page >> 6;
+    let mut word_index = page >> 6;
+    let bit = page & 63;
+    let mut word = bitmap_word(bitmap, word_index) & lower_bits(bit);
+    loop {
+        if word_index == first_word {
+            word &= !lower_bits(first_page & 63);
+        }
+        if word != 0 {
+            return Some((word_index << 6) | u64::from(63 - word.leading_zeros()));
+        }
+        if word_index == first_word {
+            return None;
+        }
+        word_index -= 1;
+        word = bitmap_word(bitmap, word_index);
+    }
+}
+
+fn next_set_bit(bitmap: *const u64, page: u64, last_page: u64) -> Option<u64> {
+    let last_word = last_page >> 6;
+    let mut word_index = page >> 6;
+    let mut word = bitmap_word(bitmap, word_index) & !lower_bits(page & 63);
+    loop {
+        if word_index == last_word {
+            word &= lower_bits((last_page & 63) + 1);
+        }
+        if word != 0 {
+            return Some((word_index << 6) | u64::from(word.trailing_zeros()));
+        }
+        if word_index == last_word {
+            return None;
+        }
+        word_index += 1;
+        word = bitmap_word(bitmap, word_index);
+    }
+}
+
+fn ec_bitmap() -> Option<*const u64> {
+    let peb = unsafe { cross86_peb().cast::<u8>() };
+    if peb.is_null() {
+        return None;
+    }
+    let bitmap = unsafe { peb.add(0x368).cast::<*const u64>().read() };
+    (!bitmap.is_null()).then_some(bitmap)
+}
+
+fn bitmap_word(bitmap: *const u64, index: u64) -> u64 {
+    let Ok(index) = usize::try_from(index) else {
+        return 0;
+    };
+    unsafe { bitmap.add(index).read() }
+}
+
+const fn page_bit(address: u64) -> u64 {
+    1_u64 << ((address >> 12) & 63)
+}
+
+const fn lower_bits(count: u64) -> u64 {
+    if count == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << count) - 1
+    }
+}
+
+const _: () = {
+    assert!(size_of::<CpuArea>() == 0x58);
+    assert!(offset_of!(CpuArea, emulator_stack_base) == 0x08);
+    assert!(offset_of!(CpuArea, context_amd64) == 0x18);
+    assert!(offset_of!(CpuArea, emulator_data) == 0x30);
+    assert!(size_of::<EntryFrame>() == 0x190);
+    assert!(size_of::<DispatchTarget>() == 0x10);
+    assert!(offset_of!(EntryFrame, pstate) == 0x80);
+    assert!(offset_of!(EntryFrame, xmm) == 0x90);
+};
+
+unsafe extern "C" {
+    pub fn cross86_arm64ec_cpu_area() -> *mut CpuArea;
+    pub fn cross86_arm64ec_enter();
+    pub fn cross86_arm64ec_resume();
+    pub fn cross86_peb() -> *mut c_void;
+    pub fn cross86_teb() -> *mut c_void;
+}
+
+#[unsafe(no_mangle)]
+pub static mut X64ReturnInstr: usize = 0;

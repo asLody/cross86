@@ -1,0 +1,16 @@
+/target
+/target-orb/
+/.target-orb/
+/.target-orb-tests/
+/tmp/
+/0x*
+**/*.rs.bk
+__pycache__/
+*.py[cod]
+.DS_Store
+.idea/
+/.codegraph/
+/AGENT_HANDOFF.md
+/doc/
+x86-runner.txt
+arm64-runner.txt

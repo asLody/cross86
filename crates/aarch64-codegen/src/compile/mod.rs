@@ -1,0 +1,916 @@
+mod allocation;
+mod condition;
+mod layout;
+mod lower;
+mod output;
+mod scratch;
+mod selection;
+mod source_map;
+
+use alloc::vec;
+
+use aarch64_asm::AssembleError;
+use aarch64_ir::{
+    BlockId, InstId, Opcode, Signedness, StateSlot, SuperBlock, Type, ValueDef, ValueId,
+    VectorConstantKind, X87ComplexOp, X87PopCount,
+};
+
+use crate::{Gpr, GprClass, RegisterClass, RegisterSet, VectorClass, VectorRegister};
+
+use self::allocation::Allocation;
+use self::layout::Layout;
+pub use self::output::{
+    CodeBufferState, CodegenTiming, CompiledCode, CompiledCodeParts, CompiledExit,
+    CompiledExitTarget, CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlagSnapshot,
+    CompiledFlags, CompiledMemoryFault, CompiledRecoveryValue, CompiledStatepoint,
+    CompiledTsoPatch, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
+};
+pub use self::source_map::{CompiledSourceMap, CompiledSourceMapEntry};
+
+pub use self::allocation::{AllocationError, SpillSlot};
+pub use self::scratch::BufferPool;
+
+/// Registers available to one physical register class.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RegisterBank<C> {
+    pub(super) allocatable: RegisterSet<C>,
+    pub(super) scratch: RegisterSet<C>,
+}
+
+impl<C: RegisterClass> RegisterBank<C> {
+    #[must_use]
+    pub const fn new(allocatable: RegisterSet<C>, scratch: RegisterSet<C>) -> Option<Self> {
+        if allocatable.bits() & scratch.bits() == 0 {
+            Some(Self {
+                allocatable,
+                scratch,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Byte offset of a guest-state value from the configured state base.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(transparent)]
+pub struct StateOffset(u32);
+
+impl StateOffset {
+    #[must_use]
+    pub const fn new(offset: u32) -> Self {
+        Self(offset)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Runtime interrupt poll emitted at selected translated control-flow boundaries.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct InterruptPoll {
+    doorbell: StateOffset,
+    trap: u16,
+}
+
+impl InterruptPoll {
+    #[must_use]
+    pub const fn new(doorbell: StateOffset, trap: u16) -> Self {
+        Self { doorbell, trap }
+    }
+
+    #[must_use]
+    pub const fn doorbell(self) -> StateOffset {
+        self.doorbell
+    }
+
+    #[must_use]
+    pub const fn trap(self) -> u16 {
+        self.trap
+    }
+}
+
+/// Memory layout required by stateful x87 stack operations.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct X87StateBinding {
+    stack: StateOffset,
+    metadata: StateOffset,
+    status: StateOffset,
+    control: StateOffset,
+    precise_signexp: StateOffset,
+    precise_signif: StateOffset,
+}
+
+impl X87StateBinding {
+    #[must_use]
+    pub const fn new(
+        stack: StateOffset,
+        metadata: StateOffset,
+        status: StateOffset,
+        control: StateOffset,
+        precise_signexp: StateOffset,
+        precise_signif: StateOffset,
+    ) -> Self {
+        Self {
+            stack,
+            metadata,
+            status,
+            control,
+            precise_signexp,
+            precise_signif,
+        }
+    }
+
+    #[must_use]
+    pub const fn stack(self) -> StateOffset {
+        self.stack
+    }
+
+    #[must_use]
+    pub const fn metadata(self) -> StateOffset {
+        self.metadata
+    }
+
+    #[must_use]
+    pub const fn status(self) -> StateOffset {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn control(self) -> StateOffset {
+        self.control
+    }
+
+    #[must_use]
+    pub const fn precise_signexp(self) -> StateOffset {
+        self.precise_signexp
+    }
+
+    #[must_use]
+    pub const fn precise_signif(self) -> StateOffset {
+        self.precise_signif
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct HelperBinding {
+    table: StateOffset,
+    entry: StateOffset,
+    argument: u64,
+    context_arguments: [Option<StateOffset>; 2],
+}
+
+/// Runtime target and context storage used by a 128-by-64 integer divide helper.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WideDivideBinding {
+    table: StateOffset,
+    entry: StateOffset,
+    low: StateOffset,
+    high: StateOffset,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeCallBinding {
+    table: StateOffset,
+    gate: StateOffset,
+    context: StateOffset,
+    entry: StateOffset,
+}
+
+impl RuntimeCallBinding {
+    #[must_use]
+    pub const fn new(
+        table: StateOffset,
+        gate: StateOffset,
+        context: StateOffset,
+        entry: StateOffset,
+    ) -> Self {
+        Self {
+            table,
+            gate,
+            context,
+            entry,
+        }
+    }
+
+    #[must_use]
+    pub const fn table(self) -> StateOffset {
+        self.table
+    }
+
+    #[must_use]
+    pub const fn gate(self) -> StateOffset {
+        self.gate
+    }
+
+    #[must_use]
+    pub const fn context(self) -> StateOffset {
+        self.context
+    }
+
+    #[must_use]
+    pub const fn entry(self) -> StateOffset {
+        self.entry
+    }
+}
+
+impl WideDivideBinding {
+    #[must_use]
+    pub const fn new(
+        table: StateOffset,
+        entry: StateOffset,
+        low: StateOffset,
+        high: StateOffset,
+    ) -> Self {
+        Self {
+            table,
+            entry,
+            low,
+            high,
+        }
+    }
+
+    #[must_use]
+    pub const fn table(self) -> StateOffset {
+        self.table
+    }
+
+    #[must_use]
+    pub const fn entry(self) -> StateOffset {
+        self.entry
+    }
+
+    #[must_use]
+    pub const fn low(self) -> StateOffset {
+        self.low
+    }
+
+    #[must_use]
+    pub const fn high(self) -> StateOffset {
+        self.high
+    }
+}
+
+impl HelperBinding {
+    #[must_use]
+    pub const fn new(table: StateOffset, entry: StateOffset, argument: u64) -> Self {
+        Self {
+            table,
+            entry,
+            argument,
+            context_arguments: [None; 2],
+        }
+    }
+
+    #[must_use]
+    pub const fn with_context_argument(mut self, index: usize, slot: StateOffset) -> Self {
+        assert!(index < self.context_arguments.len());
+        self.context_arguments[index] = Some(slot);
+        self
+    }
+
+    #[must_use]
+    pub const fn table(self) -> StateOffset {
+        self.table
+    }
+
+    #[must_use]
+    pub const fn entry(self) -> StateOffset {
+        self.entry
+    }
+
+    #[must_use]
+    pub const fn argument(self) -> u64 {
+        self.argument
+    }
+
+    #[must_use]
+    pub const fn context_argument(self, index: usize) -> Option<StateOffset> {
+        self.context_arguments[index]
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum X87Helper {
+    Complex(X87ComplexOp),
+    InvalidResult,
+    InvalidExchange,
+    PushOverflow,
+    EmptyCopyPush,
+    InvalidStackStore,
+    LoadExtended,
+    LoadPackedBcd,
+    LoadEnvironment {
+        field_size: aarch64_ir::AccessSize,
+    },
+    LoadInteger64,
+    StoreExtended,
+    StorePackedBcd,
+    StoreEnvironment {
+        field_size: aarch64_ir::AccessSize,
+    },
+    StoreInteger,
+    StoreFloat {
+        size: aarch64_ir::AccessSize,
+        pop_count: X87PopCount,
+    },
+}
+
+/// Storage assigned to one guest-state value at compilation boundaries.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StateBinding<R> {
+    Register(R),
+    Memory(StateOffset),
+}
+
+/// Native auxiliary flag state kept live across compiled-code transfers.
+///
+/// NZCV remains exclusively in PSTATE. PF and AF retain their raw producer
+/// bytes in distinct fixed registers.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct NativeFlags {
+    pf: Gpr,
+    af: Gpr,
+}
+
+impl NativeFlags {
+    #[must_use]
+    pub const fn new(pf: Gpr, af: Gpr) -> Option<Self> {
+        if pf.index() == af.index() {
+            None
+        } else {
+            Some(Self { pf, af })
+        }
+    }
+
+    #[must_use]
+    pub const fn pf(self) -> Gpr {
+        self.pf
+    }
+
+    #[must_use]
+    pub const fn af(self) -> Gpr {
+        self.af
+    }
+}
+
+/// Compile-time guest-state layout.
+///
+/// Register bindings remain live across compiled code. Memory bindings are loaded on first use
+/// and published only at exits, so internal code uses the normal SSA register allocator.
+pub trait StateBindings {
+    fn fixed_gprs(&self) -> RegisterSet<GprClass>;
+
+    fn fixed_vectors(&self) -> RegisterSet<VectorClass>;
+
+    fn flags(&self) -> NativeFlags;
+
+    fn gpr(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<Gpr>>;
+
+    fn vector(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<VectorRegister>>;
+
+    fn vector_constant(&self, _kind: VectorConstantKind) -> Option<StateOffset> {
+        None
+    }
+
+    fn x87(&self) -> Option<X87StateBinding> {
+        None
+    }
+
+    fn x87_helper(&self, _helper: X87Helper) -> Option<HelperBinding> {
+        None
+    }
+
+    fn wide_divide(&self, _signedness: Signedness) -> Option<WideDivideBinding> {
+        None
+    }
+
+    fn segment_limit(&self) -> Option<RuntimeCallBinding> {
+        None
+    }
+
+    fn random_state(&self) -> Option<StateOffset> {
+        None
+    }
+}
+
+/// Register assignment, state layout, and AArch64 ISA features for one compilation.
+#[derive(Copy, Clone, Debug)]
+pub struct CompileConfig {
+    gprs: RegisterBank<GprClass>,
+    vectors: RegisterBank<VectorClass>,
+    result: Gpr,
+    state_base: Gpr,
+    spill_offset: u32,
+    features: Aarch64Features,
+    counter_scale: CounterScale,
+    source_map: bool,
+    timer: Option<fn() -> u64>,
+    fp_exception_mask: Option<StateOffset>,
+    interrupt_poll: Option<InterruptPoll>,
+    indirect_exit_patch_words: u8,
+    call_exit_patch_words: u8,
+    prologue_words: Option<fn(u32) -> Option<usize>>,
+    prologue_extra_words: usize,
+    native_flags: Option<NativeFlags>,
+}
+
+/// Fixed-point conversion from the host architectural counter to guest ticks.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CounterScale {
+    multiplier: u64,
+    shift: u8,
+}
+
+impl CounterScale {
+    pub const IDENTITY: Self = Self::new(1, 0);
+
+    #[must_use]
+    pub const fn new(multiplier: u64, shift: u8) -> Self {
+        assert!(multiplier != 0, "counter multiplier must be non-zero");
+        assert!(shift < 64, "counter shift must fit a 128-bit extract");
+        Self { multiplier, shift }
+    }
+
+    #[must_use]
+    const fn is_identity(self) -> bool {
+        self.multiplier == 1 && self.shift == 0
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct Aarch64Features(u16);
+
+impl Aarch64Features {
+    pub const BASELINE: Self = Self(0);
+    pub const RCPC: Self = Self(1 << 0);
+    pub const RCPC2: Self = Self(1 << 1);
+    pub const LSE: Self = Self(1 << 2);
+    pub const FRINTTS: Self = Self(1 << 3);
+    pub const AFP: Self = Self(1 << 4);
+    pub const FLAGM: Self = Self(1 << 5);
+    pub const FLAGM2: Self = Self(1 << 6);
+    pub const RNG: Self = Self(1 << 7);
+    pub const CACHE_MAINTENANCE: Self = Self(1 << 8);
+    pub const CRC32: Self = Self(1 << 9);
+    pub const RPRES: Self = Self(1 << 10);
+    pub const FP16: Self = Self(1 << 11);
+    pub const FCMA: Self = Self(1 << 12);
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl CompileConfig {
+    #[must_use]
+    pub const fn new(
+        gprs: RegisterBank<GprClass>,
+        vectors: RegisterBank<VectorClass>,
+        result: Gpr,
+        state_base: Gpr,
+    ) -> Option<Self> {
+        if !gprs.scratch.contains(result)
+            || result.index() == state_base.index()
+            || gprs.allocatable.contains(state_base)
+            || gprs.scratch.contains(state_base)
+        {
+            None
+        } else {
+            Some(Self {
+                gprs,
+                vectors,
+                result,
+                state_base,
+                spill_offset: 0,
+                features: Aarch64Features::BASELINE,
+                counter_scale: CounterScale::IDENTITY,
+                source_map: false,
+                timer: None,
+                fp_exception_mask: None,
+                interrupt_poll: None,
+                indirect_exit_patch_words: 1,
+                call_exit_patch_words: 1,
+                prologue_words: None,
+                prologue_extra_words: 0,
+                native_flags: None,
+            })
+        }
+    }
+
+    #[must_use]
+    pub const fn with_features(mut self, features: Aarch64Features) -> Self {
+        self.features = features;
+        self
+    }
+
+    fn bind_state<B: StateBindings>(
+        mut self,
+        bindings: &B,
+        reserve_result: bool,
+    ) -> Result<Self, CompileError> {
+        let native_flags = bindings.flags();
+        let fixed_gprs = bindings
+            .fixed_gprs()
+            .with(native_flags.pf())
+            .with(native_flags.af());
+        let mut unavailable_gprs = self.gprs.scratch.with(self.state_base);
+        if reserve_result {
+            unavailable_gprs.insert(self.result);
+        }
+        let fixed_vectors = bindings.fixed_vectors();
+        if fixed_gprs.bits() & unavailable_gprs.bits() != 0
+            || fixed_vectors.bits() & self.vectors.scratch.bits() != 0
+        {
+            return Err(CompileError::InvalidStateRegisters);
+        }
+        self.gprs.allocatable = self.gprs.allocatable.difference(fixed_gprs);
+        self.vectors.allocatable = self.vectors.allocatable.difference(fixed_vectors);
+        self.native_flags = Some(native_flags);
+        Ok(self)
+    }
+
+    fn flags(self) -> NativeFlags {
+        self.native_flags
+            .unwrap_or_else(|| unreachable!("state bindings must be applied before lowering"))
+    }
+
+    #[must_use]
+    pub const fn with_counter_scale(mut self, scale: CounterScale) -> Self {
+        self.counter_scale = scale;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_spill_offset(mut self, offset: u32) -> Self {
+        self.spill_offset = offset;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_source_map(mut self, enabled: bool) -> Self {
+        self.source_map = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_timer(mut self, timer: Option<fn() -> u64>) -> Self {
+        self.timer = timer;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fp_exception_mask(mut self, offset: StateOffset) -> Self {
+        self.fp_exception_mask = Some(offset);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_interrupt_poll(mut self, poll: InterruptPoll) -> Self {
+        self.interrupt_poll = Some(poll);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_indirect_exit_patch_words(mut self, words: u8) -> Self {
+        assert!(
+            words != 0,
+            "an exit patchpoint must contain at least one word"
+        );
+        self.indirect_exit_patch_words = words;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_call_exit_patch_words(mut self, words: u8) -> Self {
+        assert!(
+            words != 0,
+            "an exit patchpoint must contain at least one word"
+        );
+        self.call_exit_patch_words = words;
+        self
+    }
+
+    /// Reserves the exact ABI prologue size after register allocation has
+    /// determined the spill frame. The backend fills this prefix in place.
+    #[must_use]
+    pub const fn with_prologue_words(mut self, words: fn(u32) -> Option<usize>) -> Self {
+        self.prologue_words = Some(words);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_prologue_extra_words(mut self, words: usize) -> Self {
+        self.prologue_extra_words = words;
+        self
+    }
+
+    fn required_prologue_words(self, spill_bytes: u32) -> Result<usize, CompileError> {
+        self.prologue_words
+            .map_or(Some(0), |words| words(spill_bytes))
+            .and_then(|words| words.checked_add(self.prologue_extra_words))
+            .ok_or(CompileError::CodeTooLarge)
+    }
+
+    fn with_spill_frame(mut self, spill_bytes: u32) -> Result<Self, CompileError> {
+        let frame_words = self
+            .required_prologue_words(spill_bytes)?
+            .checked_sub(self.required_prologue_words(0)?)
+            .ok_or(CompileError::CodeTooLarge)?;
+        let frame_words = u8::try_from(frame_words).map_err(|_| CompileError::CodeTooLarge)?;
+        for words in [
+            &mut self.indirect_exit_patch_words,
+            &mut self.call_exit_patch_words,
+        ] {
+            if *words > 1 {
+                *words = words
+                    .checked_add(frame_words)
+                    .ok_or(CompileError::CodeTooLarge)?;
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum LoweringSite {
+    Instruction { inst: InstId, opcode: Opcode },
+    Terminator(BlockId),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CompileError {
+    CodeTooLarge,
+    InvalidBlock(BlockId),
+    InvalidValue(ValueId),
+    InvalidValueAt {
+        value: ValueId,
+        site: LoweringSite,
+    },
+    InvalidInstruction(InstId),
+    DeadValue(ValueId),
+    MissingLocation {
+        value: ValueId,
+        storage: ValueId,
+        block: Option<BlockId>,
+        site: Option<LoweringSite>,
+        definition: Option<ValueDef>,
+        ty: Option<Type>,
+        opcode: Option<Opcode>,
+        scheduled: bool,
+    },
+    CyclicValue(ValueId),
+    UnsupportedFlags(ValueId),
+    UnsupportedType(Type),
+    UnsupportedOpcode(Opcode),
+    MissingHostFeature(Aarch64Features),
+    InvalidStateRegisters,
+    MissingX87StateBinding,
+    MissingStateBinding {
+        slot: StateSlot,
+        ty: Type,
+    },
+    StateOffsetOutOfRange {
+        offset: StateOffset,
+        ty: Type,
+    },
+    InsufficientScratch {
+        site: Option<LoweringSite>,
+    },
+    SpillFrameTooLarge(SpillSlot),
+    Allocation(AllocationError),
+    Assemble(AssembleError),
+}
+
+impl CompileError {
+    pub(crate) const fn insufficient_scratch() -> Self {
+        Self::InsufficientScratch { site: None }
+    }
+
+    pub(crate) fn at(self, site: LoweringSite) -> Self {
+        match self {
+            Self::InvalidValue(value) => Self::InvalidValueAt { value, site },
+            Self::MissingLocation {
+                value,
+                storage,
+                block,
+                site: None,
+                definition,
+                ty,
+                opcode,
+                scheduled,
+            } => Self::MissingLocation {
+                value,
+                storage,
+                block,
+                site: Some(site),
+                definition,
+                ty,
+                opcode,
+                scheduled,
+            },
+            Self::InsufficientScratch { site: None } => {
+                Self::InsufficientScratch { site: Some(site) }
+            }
+            error => error,
+        }
+    }
+}
+
+impl From<AllocationError> for CompileError {
+    fn from(value: AllocationError) -> Self {
+        Self::Allocation(value)
+    }
+}
+
+impl From<AssembleError> for CompileError {
+    fn from(value: AssembleError) -> Self {
+        Self::Assemble(value)
+    }
+}
+
+/// Compiles one live scalar SSA value directly to AArch64 instructions.
+pub fn compile_value<B: StateBindings>(
+    superblock: &SuperBlock,
+    bindings: &B,
+    root: ValueId,
+    config: CompileConfig,
+) -> Result<CompiledCode, CompileError> {
+    let config = config.bind_state(bindings, false)?;
+    let pool = BufferPool::default();
+    let layout = Layout::new(superblock, &pool)?;
+    let mut allocation = Allocation::for_value(superblock, &layout, bindings, root, config)?;
+    allocation.allocate(superblock, &layout, config)?;
+    let retained = allocation.retained_count();
+    let maximum_spill_bytes = u32::try_from(superblock.value_count())
+        .ok()
+        .and_then(|count| count.checked_mul(16))
+        .ok_or(CompileError::CodeTooLarge)?;
+    let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
+    let capacity = reserved_body_word_offset
+        .saturating_add(retained.saturating_mul(16))
+        .saturating_add(8)
+        .max(1);
+    let mut words = vec![0; capacity];
+    let emission = lower::Emitter::new(
+        superblock,
+        &layout,
+        &mut allocation,
+        config,
+        &mut words[reserved_body_word_offset..],
+        lower::AllocationMode::Ready,
+    )
+    .compile_value(bindings, root)?;
+    let spill_bytes = allocation.spill_bytes();
+    let body_word_offset = config.required_prologue_words(spill_bytes)?;
+    let code_word_offset = reserved_body_word_offset
+        .checked_sub(body_word_offset)
+        .ok_or(CompileError::CodeTooLarge)?;
+    Ok(emission.into_code(words, code_word_offset, body_word_offset, spill_bytes, None))
+}
+
+/// Compiles a complete SSA superblock directly to AArch64 instructions.
+pub fn compile<B: StateBindings>(
+    superblock: &SuperBlock,
+    bindings: &B,
+    config: CompileConfig,
+) -> Result<CompiledCode, CompileError> {
+    compile_with(superblock, bindings, config, &BufferPool::default())
+}
+
+/// Compiles a superblock, recycling analysis buffers through `scratch`.
+pub fn compile_with<B: StateBindings>(
+    superblock: &SuperBlock,
+    bindings: &B,
+    config: CompileConfig,
+    pool: &BufferPool,
+) -> Result<CompiledCode, CompileError> {
+    let config = config.bind_state(bindings, true)?;
+    let started = read_counter(config.timer);
+    let layout = Layout::new(superblock, pool)?;
+    let scheduled_at = read_counter(config.timer);
+    let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
+    let allocated_at = read_counter(config.timer);
+    let retained = allocation.retained_count();
+    let maximum_spill_bytes = u32::try_from(superblock.value_count())
+        .ok()
+        .and_then(|count| count.checked_mul(16))
+        .ok_or(CompileError::CodeTooLarge)?;
+    let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
+    let x87_words = superblock
+        .instruction_slice()
+        .iter()
+        .map(|instruction| match instruction.opcode() {
+            Opcode::X87Push
+            | Opcode::X87PushConstant
+            | Opcode::X87CopyPush
+            | Opcode::X87LoadInteger => 48,
+            Opcode::X87BinaryValue | Opcode::X87BinaryInteger | Opcode::X87StoreStack => 64,
+            Opcode::X87CompareStack
+            | Opcode::X87CompareValue
+            | Opcode::X87CompareInteger
+            | Opcode::X87StoreMemory
+            | Opcode::X87StoreInteger
+            | Opcode::X87Unary
+            | Opcode::X87Test => 48,
+            Opcode::X87ConditionalMove => 64,
+            Opcode::X87Stack
+                if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {
+                    operation.action() == aarch64_ir::X87StackAction::Exchange
+                        && operation.index() != aarch64_ir::X87StackIndex::TOP
+                }) =>
+            {
+                64
+            }
+            Opcode::X87SetCondition
+            | Opcode::X87Stack
+            | Opcode::X87ClearTags
+            | Opcode::X87ReadStack
+            | Opcode::X87ReadStatus
+            | Opcode::X87WriteControl
+            | Opcode::X87ClearExceptions
+            | Opcode::X87Initialize
+            | Opcode::X87Complex => 16,
+            _ => 0,
+        })
+        .sum::<usize>();
+    let capacity = reserved_body_word_offset
+        .saturating_add(
+            retained
+                .saturating_mul(16)
+                .saturating_add(superblock.value_count().saturating_mul(8))
+                .saturating_add(layout.blocks().len().saturating_mul(8))
+                .saturating_add(x87_words)
+                .saturating_add(16),
+        )
+        .max(1);
+    let mut words = pool.take_code(capacity);
+    let fast_config = config.with_spill_frame(0)?;
+    let emission = lower::Emitter::new(
+        superblock,
+        &layout,
+        &mut allocation,
+        fast_config,
+        &mut words[reserved_body_word_offset..capacity],
+        lower::AllocationMode::BlockLocal,
+    )
+    .compile_superblock(bindings)?;
+    let spill_bytes = allocation.spill_bytes();
+    let (emission, allocation, config) = if spill_bytes == 0 {
+        (emission, allocation, fast_config)
+    } else {
+        drop(emission);
+        allocation.recycle(pool);
+        let mut allocation =
+            Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
+        allocation.allocate(superblock, &layout, config)?;
+        let spill_bytes = allocation.spill_bytes();
+        let config = config.with_spill_frame(spill_bytes)?;
+        let emission = lower::Emitter::new(
+            superblock,
+            &layout,
+            &mut allocation,
+            config,
+            &mut words[reserved_body_word_offset..capacity],
+            lower::AllocationMode::Ready,
+        )
+        .compile_superblock(bindings)?;
+        (emission, allocation, config)
+    };
+    let emitted_at = read_counter(config.timer);
+    let spill_bytes = allocation.spill_bytes();
+    let body_word_offset = config.required_prologue_words(spill_bytes)?;
+    let code_word_offset = reserved_body_word_offset
+        .checked_sub(body_word_offset)
+        .ok_or(CompileError::CodeTooLarge)?;
+    let timing = config.timer.map(|_| CodegenTiming {
+        schedule: scheduled_at.wrapping_sub(started),
+        allocation: allocated_at.wrapping_sub(scheduled_at),
+        emission: emitted_at.wrapping_sub(allocated_at),
+        retained_instructions: retained as u64,
+    });
+    let code = emission.into_code(
+        words,
+        code_word_offset,
+        body_word_offset,
+        spill_bytes,
+        timing,
+    );
+    allocation.recycle(pool);
+    layout.recycle(pool);
+    Ok(code)
+}
+
+#[inline]
+fn read_counter(timer: Option<fn() -> u64>) -> u64 {
+    timer.map_or(0, |timer| timer())
+}

@@ -1,0 +1,704 @@
+use crate::{
+    ArenaId, BlockId, BranchTarget, FlagMask, InstId, IntegerSize, NzcvCondition, Opcode,
+    ParityControl, RecoveryFlags, RmifControl, SuperBlock, TerminatorKind, ValueDef, ValueId,
+    op::AuxValue, pool::BufferPool,
+};
+
+use super::visit_successors;
+
+const NZCV: FlagMask = FlagMask::CF
+    .union(FlagMask::ZF)
+    .union(FlagMask::SF)
+    .union(FlagMask::OF);
+
+#[derive(Copy, Clone)]
+struct FlagInfo {
+    read: FlagMask,
+    write: FlagMask,
+    replacement: Option<Opcode>,
+    removable: bool,
+    special: bool,
+}
+
+impl FlagInfo {
+    const EMPTY: Self = Self {
+        read: FlagMask::NONE,
+        write: FlagMask::NONE,
+        replacement: None,
+        removable: false,
+        special: false,
+    };
+
+    const fn read(read: FlagMask) -> Self {
+        Self {
+            read,
+            ..Self::EMPTY
+        }
+    }
+
+    const fn write(write: FlagMask) -> Self {
+        Self {
+            write,
+            removable: true,
+            ..Self::EMPTY
+        }
+    }
+
+    const fn replace(write: FlagMask, replacement: Opcode) -> Self {
+        Self {
+            write,
+            replacement: Some(replacement),
+            ..Self::EMPTY
+        }
+    }
+
+    const fn special() -> Self {
+        Self {
+            special: true,
+            ..Self::EMPTY
+        }
+    }
+}
+
+impl Default for FlagInfo {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Eliminates architectural flag writes with no reachable reader.
+///
+/// Each block summarizes the flags required on entry. A reverse scan computes
+/// the summary, and a predecessor worklist propagates changes through loops.
+pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward: bool) {
+    let block_count = superblock.blocks().count();
+    let mut live_in = pool.take_flag_masks();
+    live_in.resize(block_count, FlagMask::ARITHMETIC);
+    let mut has_parity = false;
+    let mut predecessor_graph = None;
+    let mut removed = None;
+
+    if forward {
+        let mut unused = [];
+        for index in (0..block_count).rev() {
+            let block = BlockId::from_index(index)
+                .unwrap_or_else(|| unreachable!("block indices are representable"));
+            let required = live_out(superblock, block, &live_in);
+            live_in[index] =
+                scan_block::<false>(superblock, block, required, &mut unused, &mut has_parity);
+        }
+    } else {
+        let mut dead = pool.take_flags();
+        dead.resize(superblock.instruction_count(), false);
+        let (predecessor_offsets, predecessors) = build_predecessors(superblock, pool);
+        let mut queued = pool.take_flags();
+        queued.resize(block_count, true);
+        let mut worklist = pool.take_blocks();
+        worklist.extend((0..block_count).filter_map(BlockId::from_index));
+
+        while let Some(block) = worklist.pop() {
+            queued[block.index()] = false;
+            let required = live_out(superblock, block, &live_in);
+            let required =
+                scan_block::<true>(superblock, block, required, &mut dead, &mut has_parity);
+            if required == live_in[block.index()] {
+                continue;
+            }
+            live_in[block.index()] = required;
+            let start = predecessor_offsets[block.index()] as usize;
+            let end = predecessor_offsets[block.index() + 1] as usize;
+            for &predecessor in &predecessors[start..end] {
+                if !queued[predecessor.index()] {
+                    queued[predecessor.index()] = true;
+                    worklist.push(predecessor);
+                }
+            }
+        }
+        pool.give_flags(queued);
+        pool.give_blocks(worklist);
+        predecessor_graph = Some((predecessor_offsets, predecessors));
+        removed = Some(dead);
+    }
+
+    sink_exit_carry_inverts(superblock, &live_in);
+    use_native_multiply_recovery(superblock);
+    fold_branches(superblock, &live_in);
+    if has_parity {
+        let (predecessor_offsets, predecessors) =
+            predecessor_graph.get_or_insert_with(|| build_predecessors(superblock, pool));
+        optimize_parity(superblock, predecessor_offsets, predecessors, pool);
+    }
+    if let Some(dead) = removed {
+        pool.give_flags(dead);
+    }
+    pool.give_flag_masks(live_in);
+    if let Some((predecessor_offsets, predecessors)) = predecessor_graph {
+        pool.give_indices(predecessor_offsets);
+        pool.give_blocks(predecessors);
+    }
+}
+
+fn build_predecessors(
+    superblock: &SuperBlock,
+    pool: &BufferPool,
+) -> (alloc::vec::Vec<u32>, alloc::vec::Vec<BlockId>) {
+    let block_count = superblock.blocks().count();
+    let mut predecessor_offsets = pool.take_indices();
+    predecessor_offsets.resize(block_count.saturating_add(1), 0);
+    for (_, data) in superblock.blocks() {
+        let Some(terminator) = data.terminator() else {
+            continue;
+        };
+        visit_successors(terminator.kind(), |successor| {
+            predecessor_offsets[successor.index() + 1] += 1;
+        });
+    }
+    for index in 1..predecessor_offsets.len() {
+        predecessor_offsets[index] += predecessor_offsets[index - 1];
+    }
+
+    let mut predecessors = pool.take_blocks();
+    let edge_count = predecessor_offsets.last().copied().unwrap_or(0) as usize;
+    if edge_count != 0 {
+        let first = BlockId::from_index(0)
+            .unwrap_or_else(|| unreachable!("a CFG edge requires at least one block"));
+        predecessors.resize(edge_count, first);
+    }
+    let mut cursors = pool.take_indices();
+    cursors.extend_from_slice(&predecessor_offsets[..block_count]);
+    for (block, data) in superblock.blocks() {
+        let Some(terminator) = data.terminator() else {
+            continue;
+        };
+        visit_successors(terminator.kind(), |successor| {
+            let cursor = &mut cursors[successor.index()];
+            predecessors[*cursor as usize] = block;
+            *cursor += 1;
+        });
+    }
+    pool.give_indices(cursors);
+    (predecessor_offsets, predecessors)
+}
+
+fn scan_block<const REVISIT: bool>(
+    superblock: &mut SuperBlock,
+    block: BlockId,
+    mut required: FlagMask,
+    dead: &mut [bool],
+    has_parity: &mut bool,
+) -> FlagMask {
+    let Some(range) = superblock.block_instruction_range(block) else {
+        return required;
+    };
+
+    for index in range.rev() {
+        let inst = InstId::from_index(index)
+            .unwrap_or_else(|| unreachable!("instruction indices are representable"));
+        if REVISIT && dead[index] {
+            continue;
+        }
+
+        if let Some(flags) = superblock.recovery_flags(inst) {
+            required = required.union(flags.native_mask());
+        }
+        let instruction = superblock.instructions[inst];
+        let effects = classify(instruction.opcode(), instruction.aux());
+        let removable_value = instruction.properties().contains(crate::OpProperties::PURE)
+            || instruction.opcode() == Opcode::ReadState;
+        let unused_write = effects.write.intersect(required).is_empty();
+        let removable_flags = unused_write && (effects.removable || effects.replacement.is_some());
+        let result_is_dead =
+            (removable_value || removable_flags) && results_unused(superblock, inst);
+        if removable_value && result_is_dead {
+            if REVISIT {
+                dead[index] = true;
+            }
+            superblock.remove_instruction(inst);
+            continue;
+        }
+
+        if unused_write {
+            if removable_flags && result_is_dead {
+                superblock.remove_instruction(inst);
+                if REVISIT {
+                    dead[index] = true;
+                }
+                continue;
+            } else if let Some(replacement) = effects.replacement {
+                superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
+            }
+        }
+
+        if superblock.instructions[inst].opcode() == Opcode::TestNz
+            && IntegerSize::decode(instruction.aux()).is_some_and(|size| size.bits() < 32)
+            && required
+                .intersect(FlagMask::SF.union(FlagMask::CF))
+                .is_empty()
+        {
+            superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
+        }
+
+        *has_parity |= superblock.instructions[inst].opcode() == Opcode::Parity;
+
+        if superblock.instructions[inst].opcode() == Opcode::Icmp
+            && required.intersect(NZCV).is_empty()
+            && let Some(control) = crate::IcmpControl::decode(instruction.aux())
+        {
+            superblock.instructions[inst]
+                .replace_opcode(Opcode::Icmp, control.discard_nzcv().encode());
+        }
+
+        required = required.without(effects.write).union(effects.read);
+    }
+    required
+}
+
+fn sink_exit_carry_inverts(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+    for index in 0..superblock.blocks().count() {
+        let block = BlockId::from_index(index)
+            .unwrap_or_else(|| unreachable!("block indices are representable"));
+        let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
+            continue;
+        };
+        let TerminatorKind::Branch {
+            condition,
+            taken,
+            skipped,
+        } = terminator.kind()
+        else {
+            continue;
+        };
+        if !matches!(taken, BranchTarget::Exit { .. })
+            && !matches!(skipped, BranchTarget::Exit { .. })
+        {
+            continue;
+        }
+        let internal_flags =
+            internal_target_flags(taken, live_in).union(internal_target_flags(skipped, live_in));
+        if internal_flags.contains(FlagMask::CF)
+            || matches!(
+                condition,
+                crate::BranchCondition::Nzcv(condition)
+                    if condition.flag_mask().contains(FlagMask::CF)
+            )
+        {
+            continue;
+        }
+
+        let Some(range) = superblock.block_instruction_range(block) else {
+            continue;
+        };
+        let candidate = range.rev().find_map(|index| {
+            let inst = InstId::from_index(index)?;
+            let instruction = superblock.instruction(inst)?;
+            let effects = classify(instruction.opcode(), instruction.aux());
+            (!effects
+                .read
+                .union(effects.write)
+                .intersect(FlagMask::CF)
+                .is_empty())
+            .then_some((inst, instruction.opcode()))
+        });
+        let Some((inst, Opcode::CarryInvert)) = candidate else {
+            continue;
+        };
+
+        superblock.remove_instruction(inst);
+        let Some(terminator) = superblock
+            .blocks
+            .get_mut(block)
+            .and_then(|record| record.terminator.as_mut())
+        else {
+            continue;
+        };
+        terminator.invert_exit_carry();
+    }
+}
+
+fn internal_target_flags(target: BranchTarget, live_in: &[FlagMask]) -> FlagMask {
+    match target {
+        BranchTarget::Block(edge) => live_in[edge.block().index()],
+        BranchTarget::Exit { .. } => FlagMask::NONE,
+    }
+}
+
+fn use_native_multiply_recovery(superblock: &mut SuperBlock) {
+    for index in 0..superblock.recoveries.len() {
+        let word = match superblock.recoveries[index] {
+            Some(
+                RecoveryFlags::SignedMultiply { word, .. }
+                | RecoveryFlags::UnsignedMultiply { word, .. },
+            ) => word,
+            _ => continue,
+        };
+        let hot = superblock
+            .defining_instruction(word)
+            .and_then(|(inst, _)| superblock.instruction(inst))
+            .is_some();
+        if hot {
+            superblock.recoveries[index] = Some(RecoveryFlags::Native {
+                carry_inverted: true,
+            });
+        }
+    }
+}
+
+/// Removes byte-parity reduction after PF has already been normalized to 0/1.
+///
+/// The block state is initialized conservatively so backedges retain the full
+/// reduction. Forward acyclic paths can propagate the cheaper Boolean form.
+fn optimize_parity(
+    superblock: &mut SuperBlock,
+    predecessor_offsets: &[u32],
+    predecessors: &[BlockId],
+    pool: &BufferPool,
+) {
+    let block_count = superblock.blocks().count();
+    let mut full = pool.take_flags();
+    full.resize(block_count, true);
+
+    for index in 0..block_count {
+        let Some(block) = BlockId::from_index(index) else {
+            continue;
+        };
+        let start = predecessor_offsets[index] as usize;
+        let end = predecessor_offsets[index + 1] as usize;
+        let mut has_full_byte = start == end
+            || predecessors[start..end]
+                .iter()
+                .any(|predecessor| full[predecessor.index()]);
+
+        let Some(range) = superblock.block_instruction_range(block) else {
+            continue;
+        };
+        for instruction_index in range {
+            let Some(inst) = InstId::from_index(instruction_index) else {
+                continue;
+            };
+            let Some(instruction) = superblock.instruction(inst).copied() else {
+                continue;
+            };
+            match instruction.opcode() {
+                Opcode::StorePf => {
+                    has_full_byte = superblock
+                        .operands(inst)
+                        .and_then(|operands| operands.first())
+                        .and_then(|&value| superblock.defining_instruction(value))
+                        .and_then(|(inst, _)| superblock.instruction(inst))
+                        .is_none_or(|producer| producer.opcode() != Opcode::NzcvSelect);
+                }
+                Opcode::Parity if !has_full_byte => {
+                    let Some(control) = ParityControl::decode(instruction.aux()) else {
+                        continue;
+                    };
+                    superblock.instructions[inst]
+                        .replace_opcode(Opcode::Parity, control.with_boolean_input().encode());
+                }
+                _ => {}
+            }
+        }
+        full[index] = has_full_byte;
+    }
+
+    pool.give_flags(full);
+}
+
+fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+    for index in 0..superblock.blocks().count() {
+        let block = BlockId::from_index(index)
+            .unwrap_or_else(|| unreachable!("block indices are representable"));
+        let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
+            continue;
+        };
+        let TerminatorKind::Branch {
+            condition: crate::BranchCondition::Nzcv(condition),
+            taken,
+            skipped,
+        } = terminator.kind()
+        else {
+            continue;
+        };
+        let flags_out = target_flags(taken, live_in).union(target_flags(skipped, live_in));
+        if !flags_out.intersect(NZCV).is_empty() {
+            continue;
+        }
+
+        let Some(range) = superblock.block_instruction_range(block) else {
+            continue;
+        };
+        let producer = range.rev().find_map(|index| {
+            let inst = InstId::from_index(index)?;
+            let opcode = superblock.instruction(inst)?.opcode();
+            (!matches!(
+                opcode,
+                Opcode::Nop | Opcode::WriteState | Opcode::StorePf | Opcode::StoreAf
+            ))
+            .then_some(inst)
+        });
+        let Some(producer) = producer else {
+            continue;
+        };
+        let Some(instruction) = superblock.instruction(producer) else {
+            continue;
+        };
+        if instruction.opcode() == Opcode::AxFlag {
+            let Some(condition) = fp_condition(condition) else {
+                continue;
+            };
+            let Some(terminator) = superblock
+                .blocks
+                .get_mut(block)
+                .and_then(|record| record.terminator.as_mut())
+            else {
+                continue;
+            };
+            let TerminatorKind::Branch {
+                condition: branch_condition,
+                ..
+            } = terminator.kind_mut()
+            else {
+                continue;
+            };
+            *branch_condition = crate::BranchCondition::Nzcv(condition);
+            superblock.remove_instruction(producer);
+            continue;
+        }
+        if !matches!(instruction.opcode(), Opcode::SubWithFlags | Opcode::SubNzcv)
+            || !matches!(condition, NzcvCondition::Equal | NzcvCondition::NotEqual)
+        {
+            continue;
+        }
+        let Some([lhs, rhs]) = superblock.operands(producer) else {
+            continue;
+        };
+        let (lhs, rhs) = (*lhs, *rhs);
+        if !is_zero(superblock, rhs) {
+            continue;
+        }
+        if instruction.result_count() != 0 && !results_unused(superblock, producer) {
+            continue;
+        }
+
+        superblock.retain_value(lhs);
+        superblock.retain_value(rhs);
+        let Some(terminator) = superblock
+            .blocks
+            .get_mut(block)
+            .and_then(|record| record.terminator.as_mut())
+        else {
+            continue;
+        };
+        let TerminatorKind::Branch {
+            condition: branch_condition,
+            ..
+        } = terminator.kind_mut()
+        else {
+            continue;
+        };
+        *branch_condition = crate::BranchCondition::Compare {
+            lhs,
+            rhs,
+            condition,
+        };
+        superblock.remove_instruction(producer);
+    }
+}
+
+const fn fp_condition(condition: NzcvCondition) -> Option<NzcvCondition> {
+    match condition {
+        NzcvCondition::CarrySet => Some(NzcvCondition::GreaterOrEqual),
+        NzcvCondition::Higher => Some(NzcvCondition::Greater),
+        NzcvCondition::CarryClear => Some(NzcvCondition::Less),
+        NzcvCondition::LowerOrSame | NzcvCondition::LessOrEqual => Some(NzcvCondition::LessOrEqual),
+        _ => None,
+    }
+}
+
+fn is_zero(superblock: &SuperBlock, value: ValueId) -> bool {
+    let Some(record) = superblock.value(value) else {
+        return false;
+    };
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return false;
+    };
+    superblock.instruction(inst).is_some_and(|instruction| {
+        instruction.opcode() == Opcode::Immediate && instruction.aux() == 0
+    })
+}
+
+fn live_out(superblock: &SuperBlock, block: BlockId, live_in: &[FlagMask]) -> FlagMask {
+    let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
+        return FlagMask::ARITHMETIC;
+    };
+    match terminator.kind() {
+        TerminatorKind::Jump(edge) => live_in[edge.block().index()],
+        TerminatorKind::Branch {
+            condition,
+            taken,
+            skipped,
+        } => {
+            let required = target_flags(taken, live_in).union(target_flags(skipped, live_in));
+            match condition {
+                crate::BranchCondition::Nzcv(condition) => required.union(condition.flag_mask()),
+                crate::BranchCondition::Value(_)
+                | crate::BranchCondition::Compare { .. }
+                | crate::BranchCondition::Constant(_) => required,
+            }
+        }
+        TerminatorKind::Call { .. } | TerminatorKind::Exit { .. } => FlagMask::ARITHMETIC,
+    }
+}
+
+fn target_flags(target: BranchTarget, live_in: &[FlagMask]) -> FlagMask {
+    match target {
+        BranchTarget::Block(edge) => live_in[edge.block().index()],
+        BranchTarget::Exit { .. } => FlagMask::ARITHMETIC,
+    }
+}
+
+fn results_unused(superblock: &SuperBlock, inst: InstId) -> bool {
+    superblock
+        .results(inst)
+        .is_some_and(|results| results.iter().all(|result| result.use_count() == 0))
+}
+
+const FLAG_INFO: [FlagInfo; Opcode::COUNT] = {
+    let mut table = [FlagInfo::EMPTY; Opcode::COUNT];
+    let mut index = 0;
+    while index < Opcode::COUNT {
+        let opcode = Opcode::ALL[index];
+        table[opcode as usize] = classify_const(opcode);
+        index += 1;
+    }
+    table
+};
+
+const fn classify_const(opcode: Opcode) -> FlagInfo {
+    match opcode {
+        Opcode::AddWithFlags => FlagInfo::replace(NZCV, Opcode::Add),
+        Opcode::SubWithFlags => FlagInfo::replace(NZCV, Opcode::Sub),
+        Opcode::AndWithFlags => FlagInfo::replace(NZCV, Opcode::And),
+        Opcode::AdcWithFlags => FlagInfo {
+            read: FlagMask::CF,
+            write: NZCV,
+            replacement: Some(Opcode::Adc),
+            removable: false,
+            special: false,
+        },
+        Opcode::SbbWithFlags => FlagInfo {
+            read: FlagMask::CF,
+            write: NZCV,
+            replacement: Some(Opcode::Sbb),
+            removable: false,
+            special: false,
+        },
+        Opcode::AddNzcv
+        | Opcode::SubNzcv
+        | Opcode::TestNz
+        | Opcode::TestZ
+        | Opcode::FpCompare
+        | Opcode::StoreNzcv => FlagInfo::write(NZCV),
+        Opcode::AdcNzcv | Opcode::SbbNzcv => FlagInfo {
+            read: FlagMask::CF,
+            write: NZCV,
+            removable: true,
+            replacement: None,
+            special: false,
+        },
+        Opcode::NarrowAdc | Opcode::NarrowSbb => FlagInfo {
+            read: FlagMask::CF,
+            write: FlagMask::ARITHMETIC,
+            replacement: None,
+            removable: false,
+            special: false,
+        },
+        Opcode::Adc | Opcode::Sbb => FlagInfo::read(FlagMask::CF),
+        Opcode::ShiftFlags => FlagInfo {
+            read: FlagMask::CF
+                .union(FlagMask::ZF)
+                .union(FlagMask::SF)
+                .union(FlagMask::OF)
+                .union(FlagMask::PF),
+            write: FlagMask::CF
+                .union(FlagMask::ZF)
+                .union(FlagMask::SF)
+                .union(FlagMask::OF)
+                .union(FlagMask::PF),
+            replacement: None,
+            removable: true,
+            special: false,
+        },
+        Opcode::RotateFlags => FlagInfo {
+            read: FlagMask::CF.union(FlagMask::OF),
+            write: FlagMask::CF.union(FlagMask::OF),
+            replacement: None,
+            removable: true,
+            special: false,
+        },
+        Opcode::LoadNzcv => FlagInfo::read(NZCV),
+        Opcode::LoadPf => FlagInfo::read(FlagMask::PF),
+        Opcode::LoadAf => FlagInfo::read(FlagMask::AF),
+        Opcode::StorePf => FlagInfo::write(FlagMask::PF),
+        Opcode::StoreAf => FlagInfo::write(FlagMask::AF),
+        Opcode::CarryInvert => FlagInfo {
+            read: FlagMask::CF,
+            write: FlagMask::CF,
+            removable: true,
+            replacement: None,
+            special: false,
+        },
+        Opcode::SetSmallNzv => {
+            FlagInfo::write(FlagMask::SF.union(FlagMask::ZF).union(FlagMask::OF))
+        }
+        Opcode::AxFlag => FlagInfo {
+            read: FlagMask::CF.union(FlagMask::ZF).union(FlagMask::OF),
+            write: NZCV,
+            removable: true,
+            replacement: None,
+            special: false,
+        },
+        Opcode::NzcvSelect
+        | Opcode::SelectNzcv
+        | Opcode::RmifNzcv
+        | Opcode::InvalidateFlags
+        | Opcode::WriteRflags => FlagInfo::special(),
+        _ => FlagInfo::EMPTY,
+    }
+}
+
+fn classify(opcode: Opcode, aux: u64) -> FlagInfo {
+    let info = FLAG_INFO[opcode as usize];
+    if !info.special {
+        return info;
+    }
+
+    match opcode {
+        Opcode::NzcvSelect | Opcode::SelectNzcv => NzcvCondition::decode(aux)
+            .map(|condition| FlagInfo::read(condition.flag_mask()))
+            .unwrap_or_default(),
+        Opcode::RmifNzcv => RmifControl::decode(aux)
+            .map(|control| FlagInfo::write(rmif_mask(control.mask())))
+            .unwrap_or_default(),
+        Opcode::InvalidateFlags | Opcode::WriteRflags => FlagMask::decode(aux)
+            .map(FlagInfo::write)
+            .unwrap_or_default(),
+        _ => FlagInfo::EMPTY,
+    }
+}
+
+const fn rmif_mask(mask: u8) -> FlagMask {
+    let mut flags = FlagMask::NONE;
+    if mask & 0b0001 != 0 {
+        flags = flags.union(FlagMask::OF);
+    }
+    if mask & 0b0010 != 0 {
+        flags = flags.union(FlagMask::CF);
+    }
+    if mask & 0b0100 != 0 {
+        flags = flags.union(FlagMask::ZF);
+    }
+    if mask & 0b1000 != 0 {
+        flags = flags.union(FlagMask::SF);
+    }
+    flags
+}

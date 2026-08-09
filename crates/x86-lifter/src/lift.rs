@@ -1,0 +1,285 @@
+mod cfg;
+mod context;
+mod control;
+mod edges;
+mod flags;
+mod input;
+mod instruction;
+mod operand;
+mod source;
+mod state;
+
+use alloc::{vec, vec::Vec};
+
+use aarch64_ir::BufferPool;
+use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuilder};
+
+use crate::LiftError;
+use crate::support::{is_terminator, requires_statepoint};
+
+use cfg::{Cfg, ExitValue, Transfer};
+use context::LiftCtx;
+use edges::{Destination, Terminator, resolve_flow};
+pub use input::DecodedBlock;
+use state::{GuestState, GuestStateLayout};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SoftwareInterruptAbi {
+    Linux = 0,
+    Windows = 1,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LiftOptions {
+    pub memory_order: MemoryOrder,
+    pub processor_id: u32,
+    pub strict_simd_alignment: bool,
+    pub interrupt_polling: bool,
+    pub software_interrupt_abi: SoftwareInterruptAbi,
+}
+
+pub(super) type BlockBuilder<'a> = aarch64_ir::BlockBuilder<'a, aarch64_ir::Open>;
+
+pub fn lift(
+    mode: GuestMode,
+    options: LiftOptions,
+    blocks: &[DecodedBlock<'_>],
+) -> Result<SuperBlock, LiftError> {
+    lift_pooled(mode, options, blocks, &BufferPool::default())
+}
+
+/// Lifts a decode window, taking SSA construction buffers from `pool`.
+pub fn lift_pooled(
+    mode: GuestMode,
+    options: LiftOptions,
+    blocks: &[DecodedBlock<'_>],
+    pool: &BufferPool,
+) -> Result<SuperBlock, LiftError> {
+    lift_pooled_timed(mode, options, blocks, pool, None).map(|(ir, _)| ir)
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct LiftTiming {
+    pub input: u64,
+    pub cfg: u64,
+    pub setup: u64,
+    pub body: u64,
+    pub dataflow: u64,
+    pub recovery: u64,
+    pub finish: u64,
+    pub finish_detail: [u64; 6],
+}
+
+pub fn lift_pooled_timed(
+    mode: GuestMode,
+    options: LiftOptions,
+    blocks: &[DecodedBlock<'_>],
+    pool: &BufferPool,
+    timer: Option<fn() -> u64>,
+) -> Result<(SuperBlock, LiftTiming), LiftError> {
+    let started = read_counter(timer);
+    let instruction_count = blocks.iter().try_fold(0usize, |count, block| {
+        count
+            .checked_add(block.instructions().len())
+            .ok_or(LiftError::EmptyBlock)
+    })?;
+    if instruction_count == 0 {
+        return Err(LiftError::EmptyBlock);
+    }
+    let input_at = read_counter(timer);
+    let cfg = Cfg::build(blocks, mode, options.software_interrupt_abi)?;
+    let mut interrupt_blocks = vec![false; blocks.len()];
+    if options.interrupt_polling {
+        if let Some(primary) = interrupt_blocks.first_mut() {
+            *primary = true;
+        }
+        for (index, block) in blocks.iter().enumerate() {
+            if block.is_entrypoint() {
+                interrupt_blocks[index] = true;
+            }
+        }
+        cfg.mark_backedge_targets(&mut interrupt_blocks)?;
+    }
+    let cfg_at = read_counter(timer);
+
+    let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
+    let state_layout = GuestStateLayout::new(mode);
+    let entry = builder.entry();
+    let mut body_blocks = Vec::with_capacity(blocks.len());
+    body_blocks.push(entry);
+    for _ in 1..blocks.len() {
+        body_blocks.push(builder.create_block()?);
+    }
+    builder.set_primary_block(entry)?;
+    let setup_at = read_counter(timer);
+
+    for block_index in 0..blocks.len() {
+        let input = blocks[block_index];
+        let instructions = input.instructions();
+        let last = instructions
+            .last()
+            .unwrap_or_else(|| unreachable!("decoded blocks were validated as non-empty"));
+        let body_len = if is_terminator(last) {
+            instructions.len() - 1
+        } else {
+            instructions.len()
+        };
+
+        let mut state = GuestState::new(state_layout);
+        let mut block = builder.block(body_blocks[block_index])?;
+        let mut expected_ip = instructions[0].ip();
+        let mut last_source = None;
+        for inst_index in 0..body_len {
+            let instruction = &instructions[inst_index];
+            let source = source::add(
+                &mut block,
+                instruction,
+                inst_index,
+                instructions.len(),
+                &mut expected_ip,
+            )?;
+            if inst_index == 0 && input.is_entrypoint() {
+                block.set_entry_source(source)?;
+            }
+            last_source = Some(source);
+            state.begin_instruction(source);
+            if inst_index == 0 && interrupt_blocks[block_index] {
+                state.set_statepoint(&mut block, source)?;
+                block.interrupt_poll(source)?;
+                block.clear_statepoint();
+            }
+            if requires_statepoint(instruction) {
+                state.set_statepoint(&mut block, source)?;
+            }
+            let mut ctx = LiftCtx::new(&mut block, &mut state, instruction, source, mode, options);
+            instruction::lift(&mut ctx)?;
+            block.clear_statepoint();
+        }
+
+        let source = if body_len == instructions.len() {
+            last_source.unwrap_or_else(|| unreachable!("decoded blocks are non-empty"))
+        } else {
+            let source = source::add(
+                &mut block,
+                last,
+                instructions.len() - 1,
+                instructions.len(),
+                &mut expected_ip,
+            )?;
+            if body_len == 0 && input.is_entrypoint() {
+                block.set_entry_source(source)?;
+            }
+            source
+        };
+        state.begin_instruction(source);
+        if body_len == 0 && interrupt_blocks[block_index] {
+            state.set_statepoint(&mut block, source)?;
+            block.interrupt_poll(source)?;
+            block.clear_statepoint();
+        }
+        if is_terminator(last) && requires_statepoint(last) {
+            state.set_statepoint(&mut block, source)?;
+        }
+        let flow = cfg.flow(block_index)?;
+        match resolve_flow(&body_blocks, flow) {
+            Terminator::Jump { target, transfer } => {
+                let (transfer_value, return_address) = if transfer == Transfer::Call {
+                    let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+                    let (target, return_address) = ctx.prepare_call()?;
+                    (target, Some(return_address))
+                } else if transfer == Transfer::None {
+                    (None, None)
+                } else {
+                    let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+                    (ctx.prepare_transfer(transfer)?, None)
+                };
+                state.flags_mut().finish(&mut block, source)?;
+                state.flush(&mut block)?;
+                block.clear_statepoint();
+                match target {
+                    Destination::Block(target) => {
+                        let edge = block.edge(target)?;
+                        block.jump(Some(source), edge)?;
+                    }
+                    Destination::Exit { reason, value } => {
+                        let target = exit_target(value, transfer_value)?;
+                        if reason == aarch64_ir::ExitReason::Call {
+                            block.call(
+                                Some(source),
+                                target,
+                                return_address.ok_or(LiftError::MissingTransferValue)?,
+                            )?;
+                        } else {
+                            block.exit(Some(source), reason, target)?;
+                        }
+                    }
+                }
+            }
+            Terminator::Branch { taken, skipped } => {
+                state.flags_mut().finish(&mut block, source)?;
+                let (condition, transfer_value) = {
+                    let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+                    ctx.branch_condition()?
+                };
+                state.flush(&mut block)?;
+                block.clear_statepoint();
+                let taken = branch_target(&mut block, taken, transfer_value)?;
+                let skipped = branch_target(&mut block, skipped, transfer_value)?;
+                block.branch_targets(Some(source), condition, taken, skipped)?;
+            }
+        }
+    }
+    let body_at = read_counter(timer);
+
+    let dataflow_at = read_counter(timer);
+
+    let recovery_at = read_counter(timer);
+
+    let ir = builder.finish()?;
+    let finished_at = read_counter(timer);
+    Ok((
+        ir,
+        LiftTiming {
+            input: input_at.wrapping_sub(started),
+            cfg: cfg_at.wrapping_sub(input_at),
+            setup: setup_at.wrapping_sub(cfg_at),
+            body: body_at.wrapping_sub(setup_at),
+            dataflow: dataflow_at.wrapping_sub(body_at),
+            recovery: recovery_at.wrapping_sub(dataflow_at),
+            finish: finished_at.wrapping_sub(recovery_at),
+            finish_detail: [0; 6],
+        },
+    ))
+}
+
+#[inline]
+fn read_counter(timer: Option<fn() -> u64>) -> u64 {
+    timer.map_or(0, |timer| timer())
+}
+
+fn exit_target(
+    value: ExitValue,
+    dynamic: Option<aarch64_ir::ValueId>,
+) -> Result<ExitTarget, LiftError> {
+    Ok(match value {
+        ExitValue::Guest(rip) => ExitTarget::Guest(rip),
+        ExitValue::Dynamic | ExitValue::Address => {
+            ExitTarget::Value(dynamic.ok_or(LiftError::MissingTransferValue)?)
+        }
+    })
+}
+
+fn branch_target(
+    block: &mut BlockBuilder<'_>,
+    destination: Destination,
+    dynamic: Option<aarch64_ir::ValueId>,
+) -> Result<aarch64_ir::BranchTarget, LiftError> {
+    Ok(match destination {
+        Destination::Block(target) => aarch64_ir::BranchTarget::Block(block.edge(target)?),
+        Destination::Exit { reason, value } => aarch64_ir::BranchTarget::Exit {
+            reason,
+            target: exit_target(value, dynamic)?,
+        },
+    })
+}

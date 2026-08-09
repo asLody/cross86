@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+HARNESS="$SCRIPT_DIR/harness-x86"
+if ! command -v orb >/dev/null 2>&1; then
+  echo "orb not found in PATH" >&2
+  exit 127
+fi
+if [ ! -x "$HARNESS" ]; then
+  echo "missing Linux x86 harness: $HARNESS" >&2
+  exit 1
+fi
+if [ "${1-}" = "--runtime" ]; then
+  printf '%s
+' qemu-user
+  exit 0
+fi
+exec orb bash -lc 'exec "$@"' orb "$HARNESS" "$@"

@@ -1,0 +1,60 @@
+use alloc::vec::Vec;
+
+use runtime::compile::CodeSource;
+use runtime::memory::{ExecutableRange, FrontendMemoryError};
+use runtime::sync::SpinMutex;
+use translation_trace::{AddressRange, FrontendEvent, MemoryError};
+
+pub(super) struct InputRecorder<'a> {
+    source: &'a dyn CodeSource,
+    events: SpinMutex<Vec<FrontendEvent>>,
+}
+
+impl<'a> InputRecorder<'a> {
+    pub(super) fn new(source: &'a dyn CodeSource) -> Self {
+        Self {
+            source,
+            events: SpinMutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn into_events(self) -> Vec<FrontendEvent> {
+        self.events.into_inner()
+    }
+}
+
+impl CodeSource for InputRecorder<'_> {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        let result = self.source.query_executable_range(guest_rip);
+        self.events.lock().push(FrontendEvent::ExecutableRange {
+            guest_rip,
+            result: result
+                .map(|range| AddressRange {
+                    start: range.start,
+                    end: range.end,
+                })
+                .map_err(memory_error),
+        });
+        result
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        let result = self.source.read_code(guest_rip, dst);
+        self.events.lock().push(FrontendEvent::CodeRead {
+            guest_rip,
+            result: result.map(|()| dst.to_vec()).map_err(memory_error),
+        });
+        result
+    }
+}
+
+const fn memory_error(error: FrontendMemoryError) -> MemoryError {
+    match error {
+        FrontendMemoryError::Unmapped => MemoryError::Unmapped,
+        FrontendMemoryError::NotExecutable => MemoryError::NotExecutable,
+        FrontendMemoryError::Fault => MemoryError::Fault,
+    }
+}

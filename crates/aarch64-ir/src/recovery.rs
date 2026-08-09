@@ -1,0 +1,177 @@
+use crate::{FlagMask, ShiftType, StateSlot, ValueId};
+
+/// Source used to reconstruct guest state after a fault.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RecoverySource {
+    Value(ValueId),
+    State(StateSlot),
+}
+
+/// Guest state value reconstructed after a fault.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryValue {
+    slot: StateSlot,
+    source: RecoverySource,
+}
+
+impl RecoveryValue {
+    #[must_use]
+    pub const fn new(slot: StateSlot, value: ValueId) -> Self {
+        Self {
+            slot,
+            source: RecoverySource::Value(value),
+        }
+    }
+
+    #[must_use]
+    pub const fn from_state(slot: StateSlot, source: StateSlot) -> Self {
+        Self {
+            slot,
+            source: RecoverySource::State(source),
+        }
+    }
+
+    #[must_use]
+    pub const fn slot(self) -> StateSlot {
+        self.slot
+    }
+
+    #[must_use]
+    pub const fn source(self) -> RecoverySource {
+        self.source
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryRange {
+    start: u32,
+    len: u16,
+}
+
+impl RecoveryRange {
+    pub(crate) fn new(start: usize, len: usize) -> Option<Self> {
+        Some(Self {
+            start: u32::try_from(start).ok()?,
+            len: u16::try_from(len).ok()?,
+        })
+    }
+
+    pub(crate) fn indices(self) -> Option<(usize, usize)> {
+        let start = self.start as usize;
+        Some((start, start.checked_add(self.len as usize)?))
+    }
+}
+
+/// Arithmetic operation used to reconstruct x86 flags after a host fault.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FlagArithmetic {
+    Add,
+    Sub,
+}
+
+/// Cold-path computation for the arithmetic flags visible at a statepoint.
+///
+/// Values referenced here are allocation uses, but this computation emits no
+/// host instructions. The signal path evaluates it only when a fault occurs.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryFlags {
+    Native {
+        carry_inverted: bool,
+    },
+    Arithmetic {
+        operation: FlagArithmetic,
+        result: ValueId,
+        rhs: ValueId,
+        bits: u8,
+        preserve: FlagMask,
+        native_carry_inverted: bool,
+    },
+    Neg {
+        result: ValueId,
+        bits: u8,
+    },
+    Logic {
+        value: ValueId,
+        bits: u8,
+    },
+    SignedMultiply {
+        word: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        bits: u8,
+    },
+    UnsignedMultiply {
+        word: ValueId,
+        high: ValueId,
+    },
+    Shift {
+        input: ValueId,
+        result: ValueId,
+        count: ValueId,
+        bits: u8,
+        shift: ShiftType,
+        native_carry_inverted: bool,
+    },
+}
+
+impl RecoveryFlags {
+    #[must_use]
+    pub const fn native_mask(self) -> FlagMask {
+        match self {
+            Self::Native { .. } => FlagMask::ARITHMETIC,
+            Self::Arithmetic { preserve, .. } => preserve,
+            Self::Neg { .. } => FlagMask::NONE,
+            Self::Logic { .. } => FlagMask::NONE,
+            // The remaining arithmetic flags are architecturally undefined.
+            Self::SignedMultiply { .. } | Self::UnsignedMultiply { .. } => FlagMask::NONE,
+            // A variable count of zero preserves every arithmetic flag. The
+            // optimizer moves this dependency before the shift producer.
+            Self::Shift { .. } => FlagMask::ARITHMETIC,
+        }
+    }
+
+    pub fn visit_values(self, mut visit: impl FnMut(ValueId)) {
+        match self {
+            Self::Native { .. } => {}
+            Self::Arithmetic { result, rhs, .. } => {
+                visit(result);
+                visit(rhs);
+            }
+            Self::Neg { result, .. } => visit(result),
+            Self::Logic { value, .. } => visit(value),
+            Self::SignedMultiply { lhs, rhs, .. } => {
+                visit(lhs);
+                visit(rhs);
+            }
+            Self::UnsignedMultiply { high, .. } => visit(high),
+            Self::Shift {
+                input,
+                result,
+                count,
+                ..
+            } => {
+                visit(input);
+                visit(result);
+                visit(count);
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn values(self) -> [Option<ValueId>; 3] {
+        match self {
+            Self::Native { .. } => [None, None, None],
+            Self::Arithmetic { result, rhs, .. } => [Some(result), Some(rhs), None],
+            Self::Neg { result, .. } => [Some(result), None, None],
+            Self::Logic { value, .. } => [Some(value), None, None],
+            Self::SignedMultiply { lhs, rhs, .. } => [Some(lhs), Some(rhs), None],
+            Self::UnsignedMultiply { high, .. } => [Some(high), None, None],
+            Self::Shift {
+                input,
+                result,
+                count,
+                ..
+            } => [Some(input), Some(result), Some(count)],
+        }
+    }
+}
