@@ -149,6 +149,7 @@ impl ThreadState {
                             | ExitTag::StateRestore
                             | ExitTag::EnvironmentCall
                             | ExitTag::IntegerDivide
+                            | ExitTag::WriteFault
                     )
                 )
             {

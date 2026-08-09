@@ -28,8 +28,9 @@ impl CodeSource for Arm64EcFrontend {
         if !is_executable(info.protection) {
             return Err(FrontendMemoryError::NotExecutable);
         }
-        let start = info.base_address as u64;
-        let end = start.saturating_add(info.region_size as u64);
+        // SMC write windows can split one allocation into adjacent regions
+        // whose protection differs even though an x86 instruction spans them.
+        let (start, end) = executable_allocation_range(info);
         let (start, end) =
             x64_code_range(guest_rip, start, end).ok_or(FrontendMemoryError::NotExecutable)?;
         Ok(ExecutableRange { start, end })
@@ -49,6 +50,49 @@ impl Frontend for Arm64EcFrontend {
         let info = query(guest_addr)?;
         Ok(protection(info.protection))
     }
+}
+
+fn executable_allocation_range(first: MemoryBasicInformation) -> (u64, u64) {
+    let allocation = first.allocation_base as u64;
+    let mut start = first.base_address as u64;
+    let mut end = start.saturating_add(first.region_size as u64);
+
+    for _ in 0..65_536 {
+        let Some(address) = start.checked_sub(1) else {
+            break;
+        };
+        let Ok(previous) = query(address) else {
+            break;
+        };
+        let previous_start = previous.base_address as u64;
+        let previous_end = previous_start.saturating_add(previous.region_size as u64);
+        if previous.allocation_base as u64 != allocation
+            || !is_executable(previous.protection)
+            || previous_end != start
+            || previous_start >= start
+        {
+            break;
+        }
+        start = previous_start;
+    }
+
+    for _ in 0..65_536 {
+        let Ok(next) = query(end) else {
+            break;
+        };
+        let next_start = next.base_address as u64;
+        let next_end = next_start.saturating_add(next.region_size as u64);
+        if next.allocation_base as u64 != allocation
+            || !is_executable(next.protection)
+            || next_start != end
+            || next_end <= end
+        {
+            break;
+        }
+        end = next_end;
+    }
+
+    (start, end)
 }
 
 fn read_process_memory(mut address: u64, mut dst: &mut [u8]) -> Result<(), FrontendMemoryError> {

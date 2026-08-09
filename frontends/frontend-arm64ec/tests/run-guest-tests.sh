@@ -39,10 +39,13 @@ install -m 0644 \
 "$ec_cc" "$guest/hybrid-main.c" "$out/hybrid-call-x64.o" -O2 -o "$out/hybrid-call.exe"
 "$cc" "$guest/seh.c" -O2 -fms-extensions -o "$out/seh.exe"
 "$cc" "$guest/vectored.c" -O2 -o "$out/vectored.exe"
+"$cc" "$guest/tf-stress.c" "$guest/tf-stress.S" -O2 -o "$out/tf-stress.exe"
 "$cc" "$guest/div.c" "$guest/div.S" -O2 -fms-extensions -o "$out/div.exe"
 "$cc" "$guest/syscall.c" "$guest/syscall.S" -O2 -o "$out/syscall.exe"
 "$cc" "$guest/smc.c" -O2 -o "$out/smc.exe"
 "$cc" "$guest/smc-inline.c" -O2 -o "$out/smc-inline.exe"
+"$cc" "$guest/smc-stress.c" -O2 -o "$out/smc-stress.exe"
+"$cc" "$guest/tf-smc.c" -O2 -o "$out/tf-smc.exe"
 "$cc" "$guest/smc-module.c" "$guest/smc-module.S" -O2 -o "$out/smc-module.exe"
 "$cc" "$guest/smc-native.c" -O2 -o "$out/smc-native.exe"
 "$cc" "$guest/cross-process-smc.c" -O2 -o "$out/cross-process-smc.exe"
@@ -71,10 +74,13 @@ for item in \
   hybrid-call:57 \
   seh:41 \
   vectored:59 \
+  tf-stress:60 \
   div:42 \
   syscall:43 \
   smc:44 \
   smc-inline:45 \
+  smc-stress:61 \
+  tf-smc:62 \
   smc-module:46 \
   smc-native:47 \
   cross-process-smc:54 \
