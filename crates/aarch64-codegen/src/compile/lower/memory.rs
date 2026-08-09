@@ -36,9 +36,10 @@ impl LowerCtx<'_, '_, '_> {
         word_offset: u32,
         kind: MemoryAccessKind,
         access: MemoryAccess,
+        flag_snapshot: Option<CompiledFlagSnapshot>,
         progress: &[(StateSlot, Gpr, Width)],
     ) -> Result<(), CompileError> {
-        self.record_memory(word_offset, kind, access)?;
+        self.record_memory_with_flags(word_offset, kind, access, flag_snapshot)?;
         let point = self
             .emitter
             .statepoints
@@ -1503,7 +1504,7 @@ impl LowerCtx<'_, '_, '_> {
 
         if single {
             let step = self.element_step(step, access.size())?;
-            self.load_string_element(access, size, address_out, value_out, value_width)?;
+            self.load_string_element(access, size, address_out, value_out, value_width, None)?;
             self.advance_address(address_out, address_width, step)?;
         } else {
             let count_out = self.scratch.take()?;
@@ -1516,7 +1517,18 @@ impl LowerCtx<'_, '_, '_> {
 
             let step = self.element_step(step, access.size())?;
             let loop_start = self.writer().pos();
-            self.load_string_element(access, size, address_out, value_out, value_width)?;
+            let progress = [
+                (StateSlot::Gpr(6), address_out, address_width),
+                (StateSlot::Gpr(1), count_out, address_width),
+            ];
+            self.load_string_element(
+                access,
+                size,
+                address_out,
+                value_out,
+                value_width,
+                Some(&progress),
+            )?;
             self.advance_address(address_out, address_width, step)?;
             match address_width {
                 Width::W32 => jit!(self.writer();
@@ -1555,6 +1567,7 @@ impl LowerCtx<'_, '_, '_> {
         address: Gpr,
         value: Gpr,
         value_width: Width,
+        progress: Option<&[(StateSlot, Gpr, Width)]>,
     ) -> Result<(), CompileError> {
         let loaded = if matches!(access.size(), AccessSize::Byte | AccessSize::Word) {
             self.scratch.take()?
@@ -1567,7 +1580,11 @@ impl LowerCtx<'_, '_, '_> {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
             MemoryOrder::AcqRel => self.acquire_load(access, size, address, loaded)?,
         };
-        self.record_memory(fault, MemoryAccessKind::Load, access)?;
+        if let Some(progress) = progress {
+            self.record_string_memory(fault, MemoryAccessKind::Load, access, None, progress)?;
+        } else {
+            self.record_memory(fault, MemoryAccessKind::Load, access)?;
+        }
 
         let bits = match access.size() {
             AccessSize::Byte => 8,
@@ -1672,7 +1689,11 @@ impl LowerCtx<'_, '_, '_> {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
             MemoryOrder::AcqRel => self.release_store(access, size, address, value.into())?,
         };
-        self.record_memory(fault, MemoryAccessKind::Store, access)?;
+        let progress = [
+            (StateSlot::Gpr(7), address_out, address_width),
+            (StateSlot::Gpr(1), count_out, address_width),
+        ];
+        self.record_string_memory(fault, MemoryAccessKind::Store, access, None, &progress)?;
         let writer = &mut self.emitter.writer;
         match address_width {
             Width::W32 => jit!(writer;
@@ -1902,7 +1923,17 @@ impl LowerCtx<'_, '_, '_> {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
             MemoryOrder::AcqRel => self.acquire_load(access, size, address, loaded)?,
         };
-        self.record_memory_with_flags(fault, MemoryAccessKind::Load, access, Some(flag_snapshot))?;
+        let progress = [
+            (StateSlot::Gpr(7), address_out, address_width),
+            (StateSlot::Gpr(1), count_out, address_width),
+        ];
+        self.record_string_memory(
+            fault,
+            MemoryAccessKind::Load,
+            access,
+            Some(flag_snapshot),
+            &progress,
+        )?;
 
         self.compare_string_element(size, value, loaded)?;
         self.advance_address(address_out, address_width, step)?;
@@ -2031,11 +2062,17 @@ impl LowerCtx<'_, '_, '_> {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
                 MemoryOrder::AcqRel => self.acquire_load(access, size, address, loaded)?,
             };
-            self.record_memory_with_flags(
+            let progress = [
+                (StateSlot::Gpr(6), source_out, address_width),
+                (StateSlot::Gpr(7), destination_out, address_width),
+                (StateSlot::Gpr(1), count_out, address_width),
+            ];
+            self.record_string_memory(
                 fault,
                 MemoryAccessKind::Load,
                 access,
                 Some(flag_snapshot),
+                &progress,
             )?;
             size.move_to_vector(self.writer(), value, loaded)?;
         }
@@ -2211,7 +2248,7 @@ impl LowerCtx<'_, '_, '_> {
             (StateSlot::Gpr(7), destination, address_width),
             (StateSlot::Gpr(1), count, address_width),
         ];
-        self.record_string_memory(load, MemoryAccessKind::Load, access, &progress)?;
+        self.record_string_memory(load, MemoryAccessKind::Load, access, None, &progress)?;
 
         let destination_address = HostAddress::Base(destination);
         let store = match access.order() {
@@ -2222,7 +2259,7 @@ impl LowerCtx<'_, '_, '_> {
                 self.release_store(access, size, destination_address, value.into())?
             }
         };
-        self.record_string_memory(store, MemoryAccessKind::Store, access, &progress)?;
+        self.record_string_memory(store, MemoryAccessKind::Store, access, None, &progress)?;
 
         let writer = self.writer();
         match (address_width, backward) {
