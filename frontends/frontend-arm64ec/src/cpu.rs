@@ -5,32 +5,8 @@ use backend_aarch64::HostFeatures;
 use backend_aarch64::cpuid::CpuidTable;
 
 const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
-
-const CPU_FEATURE_VME: u32 = 0x0000_0005;
-const CPU_FEATURE_TSC: u32 = 0x0000_0002;
-const CPU_FEATURE_CMOV: u32 = 0x0000_0008;
-const CPU_FEATURE_PGE: u32 = 0x0000_0014;
-const CPU_FEATURE_PSE: u32 = 0x0000_0024;
-const CPU_FEATURE_MTRR: u32 = 0x0000_0040;
-const CPU_FEATURE_CX8: u32 = 0x0000_0080;
-const CPU_FEATURE_MMX: u32 = 0x0000_0100;
-const CPU_FEATURE_X86: u32 = 0x0000_0200;
-const CPU_FEATURE_PAT: u32 = 0x0000_0400;
-const CPU_FEATURE_FXSR: u32 = 0x0000_0800;
-const CPU_FEATURE_SEP: u32 = 0x0000_1000;
-const CPU_FEATURE_SSE: u32 = 0x0000_2000;
-const CPU_FEATURE_SSSE3: u32 = 0x0000_8000;
-const CPU_FEATURE_SSE2: u32 = 0x0001_0000;
-const CPU_FEATURE_SSE3: u32 = 0x0008_0000;
-const CPU_FEATURE_CX128: u32 = 0x0010_0000;
-const CPU_FEATURE_PAE: u32 = 0x0020_0000;
-const CPU_FEATURE_DAZ: u32 = 0x0040_0000;
-const CPU_FEATURE_XSAVE: u32 = 0x0080_0000;
-const CPU_FEATURE_SSE41: u32 = 0x0100_0000;
-const CPU_FEATURE_SSE42: u32 = 0x0200_0000;
-const CPU_FEATURE_NX: u32 = 0x2000_0000;
-const CPU_FEATURE_AVX: u32 = 0x4000_0000;
-const CPU_FEATURE_AVX2: u32 = 0x8000_0000;
+const PROCESSOR_LEVEL: u16 = 21;
+const PROCESSOR_REVISION: u16 = 1;
 
 const KEY_READ: u32 = 0x0002_0019;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
@@ -49,9 +25,6 @@ pub struct SystemCpuInformation {
 }
 
 pub struct ProcessorInfo {
-    level: u16,
-    revision: u16,
-    feature_bits: u32,
     present_features: u64,
 }
 
@@ -60,35 +33,6 @@ impl ProcessorInfo {
         let leaf1 = cpuid.run(1, 0);
         let leaf7 = cpuid.run(7, 0);
         let extended = cpuid.run(0x8000_0001, 0);
-        let family = ((leaf1.eax >> 8) & 0xf) + ((leaf1.eax >> 20) & 0xff);
-        let revision = (leaf1.eax & 0x000f_0000) >> 4 | (leaf1.eax & 0xf0) << 4 | leaf1.eax & 0xf;
-
-        let mut feature_bits = CPU_FEATURE_VME
-            | CPU_FEATURE_TSC
-            | CPU_FEATURE_CMOV
-            | CPU_FEATURE_PGE
-            | CPU_FEATURE_PSE
-            | CPU_FEATURE_MTRR
-            | CPU_FEATURE_CX8
-            | CPU_FEATURE_MMX
-            | CPU_FEATURE_X86
-            | CPU_FEATURE_PAT
-            | CPU_FEATURE_FXSR
-            | CPU_FEATURE_SEP
-            | CPU_FEATURE_SSE
-            | CPU_FEATURE_SSSE3
-            | CPU_FEATURE_SSE2
-            | CPU_FEATURE_SSE3
-            | CPU_FEATURE_CX128
-            | CPU_FEATURE_PAE
-            | CPU_FEATURE_DAZ
-            | CPU_FEATURE_SSE41
-            | CPU_FEATURE_NX;
-        feature_bits |= bit(leaf1.ecx, 20) * CPU_FEATURE_SSE42;
-        feature_bits |= bit(leaf1.ecx, 27) * CPU_FEATURE_XSAVE;
-        feature_bits |= bit(leaf1.ecx, 28) * CPU_FEATURE_AVX;
-        feature_bits |= bit(leaf7.ebx, 5) * CPU_FEATURE_AVX2;
-
         let mut present_features = 0_u64;
         for feature in [2, 3, 6, 8, 9, 10, 11, 12, 13, 14, 23, 37] {
             present_features |= 1_u64 << feature;
@@ -105,28 +49,22 @@ impl ProcessorInfo {
         set_present(&mut present_features, 42, has(leaf7.ebx, 9));
         set_present(&mut present_features, 60, has(leaf7.ebx, 8));
 
-        Self {
-            level: family as u16,
-            revision: revision as u16,
-            feature_bits,
-            present_features,
-        }
+        Self { present_features }
     }
 
-    pub fn is_present(&self, feature: u32) -> bool {
+    pub const fn is_present(&self, feature: u32) -> bool {
         feature < u64::BITS && self.present_features & (1_u64 << feature) != 0
     }
 
     #[must_use]
     pub const fn avx2_available(&self) -> bool {
-        self.feature_bits & CPU_FEATURE_AVX2 != 0
+        self.is_present(40)
     }
 
     pub fn update(&self, info: &mut SystemCpuInformation) {
         info.architecture = PROCESSOR_ARCHITECTURE_AMD64;
-        info.level = self.level;
-        info.revision = self.revision;
-        info.feature_bits = self.feature_bits;
+        info.level = PROCESSOR_LEVEL;
+        info.revision = PROCESSOR_REVISION;
     }
 }
 
@@ -361,10 +299,6 @@ const fn field(register: u64, index: u32) -> u64 {
 
 const fn has(value: u32, bit: u32) -> bool {
     value & (1 << bit) != 0
-}
-
-const fn bit(value: u32, index: u32) -> u32 {
-    (value >> index) & 1
 }
 
 fn set_present(features: &mut u64, feature: u32, present: bool) {
