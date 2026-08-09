@@ -14,7 +14,7 @@ use crate::abi::{
     Arm64EcContext, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
     CONTEXT_FLOAT_REGISTERS, CONTEXT_FS, CONTEXT_GPRS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_RIP,
     CONTEXT_SS, CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea, DispatchTarget, EntryFrame,
-    cross86_arm64ec_cpu_area, cross86_teb, is_ec_code,
+    current_cpu_area, current_teb, is_ec_code,
 };
 use crate::exception;
 use crate::memory::Arm64EcFrontend;
@@ -44,13 +44,13 @@ pub struct Arm64EcThread;
 
 impl FrontendThread for Arm64EcThread {
     fn enter_translated_code(&self) {
-        if let Some(area) = unsafe { cross86_arm64ec_cpu_area().as_mut() } {
+        if let Some(area) = unsafe { current_cpu_area().as_mut() } {
             area.in_syscall_callback = 0;
         }
     }
 
     fn leave_translated_code(&self) {
-        if let Some(area) = unsafe { cross86_arm64ec_cpu_area().as_mut() } {
+        if let Some(area) = unsafe { current_cpu_area().as_mut() } {
             area.in_syscall_callback = 1;
         }
     }
@@ -301,7 +301,7 @@ impl ThreadState {
             self.context.gs = unsafe { context.read_u16(CONTEXT_GS) };
             self.context.ss = unsafe { context.read_u16(CONTEXT_SS) };
             self.context.fs_base = 0;
-            self.context.gs_base = unsafe { cross86_teb() as u64 };
+            self.context.gs_base = current_teb() as u64;
             self.context.segment_base_dirty = 0;
         }
 
@@ -357,7 +357,7 @@ fn initialize_guest_state(context: &mut GuestContext) {
     context.gs = 0x2b;
     context.ss = 0x2b;
     context.fs_base = 0;
-    context.gs_base = unsafe { cross86_teb() as u64 };
+    context.gs_base = current_teb() as u64;
     context.segment_base_dirty = 0;
 }
 
@@ -368,7 +368,7 @@ pub(crate) struct CallbackGuard {
 
 impl CallbackGuard {
     pub(crate) unsafe fn enter() -> Self {
-        let cpu_area = unsafe { cross86_arm64ec_cpu_area() };
+        let cpu_area = current_cpu_area();
         let previous = unsafe { cpu_area.as_ref().map_or(0, |area| area.in_syscall_callback) };
         if let Some(area) = unsafe { cpu_area.as_mut() } {
             area.in_syscall_callback = 1;

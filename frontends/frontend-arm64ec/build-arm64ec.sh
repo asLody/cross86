@@ -2,11 +2,12 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-toolchain="${LLVM_MINGW_ROOT:-$HOME/opt/llvm-mingw-20260616-ucrt-ubuntu-22.04-aarch64}"
+toolchain="${LLVM_MINGW_ROOT:?set LLVM_MINGW_ROOT to an LLVM-MinGW toolchain with ARM64X support}"
 profile="${PROFILE:-debug}"
 target="arm64ec-pc-windows-msvc"
 clang="$toolchain/bin/arm64ec-w64-mingw32-clang"
-dlltool="$toolchain/bin/arm64ec-w64-mingw32-dlltool"
+native_clang="$toolchain/bin/aarch64-w64-mingw32-clang"
+linker="$toolchain/bin/lld-link"
 builtins="$("$clang" --print-libgcc-file-name)"
 
 export CC_arm64ec_pc_windows_msvc="$clang"
@@ -20,27 +21,28 @@ cargo build \
   ${CARGO_PROFILE_FLAG:-}
 
 out="$root/target/$target/$profile"
+mkdir -p "$out"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/entry.S" -o "$out/arm64ec-entry.o"
+"$clang" -c -O2 "$root/frontends/frontend-arm64ec/exports-arm64ec.S" -o "$out/arm64ec-exports.o"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/load-config.S" -o "$out/arm64ec-load-config.o"
-"$dlltool" \
-  -d "$root/frontends/frontend-arm64ec/ntdll.def" \
-  -k \
-  -l "$out/ntdll-arm64ec.lib"
-"$clang" \
-  -shared \
-  -nostdlib \
-  -nostartfiles \
-  -nodefaultlibs \
-  -o "$out/libarm64ecfex.dll" \
+"$native_clang" -c -O2 "$root/frontends/frontend-arm64ec/native-load-config.S" -o "$out/arm64-load-config.o"
+"$linker" \
+  /machine:arm64x \
+  /dll \
+  /noentry \
+  /nodefaultlib \
+  "/out:$out/xtajit64se.dll" \
+  "/map:$out/xtajit64se.map" \
+  "$out/arm64-load-config.o" \
   "$out/arm64ec-entry.o" \
+  "$out/arm64ec-exports.o" \
   "$out/arm64ec-load-config.o" \
   "$out/frontend_arm64ec.lib" \
-  "$root/frontends/frontend-arm64ec/exports.def" \
-  "$out/ntdll-arm64ec.lib" \
-  -lntdll \
+  "$toolchain/arm64ec-w64-mingw32/lib/libntdll.a" \
   "$builtins"
 
 printf 'Wine builtin DLL\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0' \
-  | dd bs=32 count=1 seek=2 conv=notrunc of="$out/libarm64ecfex.dll" status=none
+  | dd bs=32 count=1 seek=2 conv=notrunc of="$out/xtajit64se.dll" status=none
+cp "$out/xtajit64se.dll" "$out/libarm64ecfex.dll"
 
-echo "$out/libarm64ecfex.dll"
+echo "$out/xtajit64se.dll"

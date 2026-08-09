@@ -4,7 +4,7 @@ use crate::abi::{
     CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES, CONTEXT_FLAGS,
     CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_MXCSR_COPY, CONTEXT_SS, CONTEXT_STATUS_WORD,
     CONTEXT_TAG_WORD, CpuArea, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, X64ReturnInstr,
-    cross86_arm64ec_cpu_area, cross86_arm64ec_enter, cross86_arm64ec_resume, cross86_teb,
+    cross86_arm64ec_enter, cross86_arm64ec_resume, current_cpu_area, current_teb,
 };
 use crate::cpu::SystemCpuInformation;
 use crate::memory_events::{self, EventKind, MemoryRange};
@@ -45,16 +45,13 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, _after: i32, _status: i
 #[unsafe(no_mangle)]
 pub extern "system" fn ThreadInit() -> i32 {
     let _process_guard = memory_events::process_guard();
-    let Some(process) = process::get() else {
-        return STATUS_UNSUCCESSFUL;
-    };
-    let cpu_area = unsafe { cross86_arm64ec_cpu_area().as_mut() };
+    let cpu_area = unsafe { current_cpu_area().as_mut() };
     let Some(cpu_area) = cpu_area else {
         return STATUS_UNSUCCESSFUL;
     };
-    if !cpu_area.emulator_data[1].is_null() {
-        return STATUS_SUCCESS;
-    }
+    let Some(process) = process::get() else {
+        return STATUS_UNSUCCESSFUL;
+    };
     let Ok(info) = ntdll::current_thread_info() else {
         return STATUS_UNSUCCESSFUL;
     };
@@ -101,7 +98,11 @@ pub extern "system" fn ThreadInit() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) -> i32 {
+pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) {
+    let _ = terminate_thread(thread_handle);
+}
+
+fn terminate_thread(thread_handle: *mut c_void) -> i32 {
     if !ntdll::handle_has_access(thread_handle, THREAD_TERMINATE) {
         return STATUS_ACCESS_DENIED;
     }
@@ -116,7 +117,7 @@ pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) -
         Ok(info) => info,
         Err(status) => return status,
     };
-    if info.teb != unsafe { cross86_teb() } {
+    if info.teb != current_teb() {
         let status = ntdll::suspend_thread(thread_handle.raw());
         if status < 0 {
             return status;
@@ -176,13 +177,13 @@ pub extern "system" fn ResetToConsistentState(
     exception: *mut c_void,
     _guest_context: *mut c_void,
     native_context: *mut c_void,
-) -> i32 {
-    unsafe {
+) {
+    let _ = unsafe {
         crate::exception::reset(
             exception.cast::<crate::exception::ExceptionRecord>(),
             native_context.cast::<crate::exception::Arm64Context>(),
         )
-    }
+    };
 }
 
 #[unsafe(no_mangle)]

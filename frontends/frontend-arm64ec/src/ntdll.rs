@@ -1,11 +1,12 @@
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use runtime::code::CodeHeapPlatform;
 use runtime::memory::{MemoryPerms, SmcPlatform};
+use spin::Once;
 
-use crate::abi::Arm64EcContext;
+use crate::abi::{Arm64EcContext, current_peb};
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -27,6 +28,8 @@ const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
 const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
 
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
+static PROCESS_PENDING_WORK: Once<Option<unsafe extern "system" fn()>> = Once::new();
 
 #[unsafe(no_mangle)]
 pub static mut WineSyscallDispatcher: *const c_void = ptr::null();
@@ -166,12 +169,16 @@ pub fn initialize(module: *mut c_void) -> bool {
     let Some(flush_id) = syscall_id(module, exports, b"NtFlushInstructionCache") else {
         return false;
     };
+    let Some(flush) = export_address(module, exports, b"NtFlushInstructionCache") else {
+        return false;
+    };
     unsafe {
         WineNtContinueSyscallId = continue_id as u64;
         WineNtAllocateVirtualMemorySyscallId = allocate_id as u64;
         WineNtProtectVirtualMemorySyscallId = protect_id as u64;
         WineNtFlushInstructionCacheSyscallId = flush_id as u64;
     }
+    NT_FLUSH_INSTRUCTION_CACHE.store(flush as usize, Ordering::Release);
     true
 }
 
@@ -246,7 +253,7 @@ pub fn wait_for_suspended_context(handle: *mut c_void) -> i32 {
 }
 
 pub fn module() -> *mut c_void {
-    let peb = unsafe { cross86_peb() }.cast::<u8>();
+    let peb = current_peb().cast::<u8>();
     if peb.is_null() {
         return ptr::null_mut();
     }
@@ -356,8 +363,15 @@ pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
 
 #[inline]
 pub fn process_pending_cross_process_work() {
-    unsafe {
-        ProcessPendingCrossProcessEmulatorWork();
+    let callback = PROCESS_PENDING_WORK.call_once(|| {
+        export(b"ProcessPendingCrossProcessEmulatorWork").map(|address| unsafe {
+            core::mem::transmute::<usize, unsafe extern "system" fn()>(address)
+        })
+    });
+    if let Some(callback) = *callback {
+        unsafe {
+            callback();
+        }
     }
 }
 
@@ -460,9 +474,23 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
         },
         begin_write_window: || {},
         end_write_window: || {},
-        sync_instruction_visibility: |address, size| unsafe {
-            NtFlushInstructionCacheNative(CURRENT_PROCESS, address as *const c_void, size);
-        },
+        sync_instruction_visibility: flush_instruction_cache,
+    }
+}
+
+fn flush_instruction_cache(address: usize, size: usize) {
+    if unsafe { !WineSyscallDispatcher.is_null() } {
+        unsafe {
+            NtFlushInstructionCacheWine(CURRENT_PROCESS, address as *const c_void, size);
+        }
+        return;
+    }
+    let target = NT_FLUSH_INSTRUCTION_CACHE.load(Ordering::Acquire);
+    assert!(target != 0, "ntdll instruction-cache flush is unavailable");
+    let flush: unsafe extern "system" fn(*mut c_void, *const c_void, usize) -> i32 =
+        unsafe { core::mem::transmute(target) };
+    unsafe {
+        flush(CURRENT_PROCESS, address as *const c_void, size);
     }
 }
 
@@ -494,7 +522,13 @@ fn process_heap() -> *mut c_void {
     if !cached.is_null() {
         return cached;
     }
-    let heap = unsafe { cross86_process_heap() };
+    let heap = unsafe {
+        current_peb()
+            .cast::<u8>()
+            .add(0x30)
+            .cast::<*mut c_void>()
+            .read()
+    };
     let _ =
         PROCESS_HEAP.compare_exchange(ptr::null_mut(), heap, Ordering::Release, Ordering::Acquire);
     PROCESS_HEAP.load(Ordering::Acquire)
@@ -625,7 +659,6 @@ unsafe extern "system" {
         information_size: usize,
         return_size: *mut usize,
     ) -> i32;
-    fn ProcessPendingCrossProcessEmulatorWork();
     fn NtSetInformationProcess(
         process: *mut c_void,
         information_class: u32,
@@ -676,8 +709,6 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
-    fn cross86_peb() -> *mut c_void;
-    fn cross86_process_heap() -> *mut c_void;
     fn NtAllocateVirtualMemoryNative(
         process: *mut c_void,
         address: *mut *mut c_void,
@@ -693,7 +724,7 @@ unsafe extern "C" {
         new_protection: u32,
         old_protection: *mut u32,
     ) -> i32;
-    fn NtFlushInstructionCacheNative(
+    fn NtFlushInstructionCacheWine(
         process: *mut c_void,
         address: *const c_void,
         size: usize,

@@ -1,3 +1,4 @@
+use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
@@ -211,12 +212,47 @@ fn next_set_bit(bitmap: *const u64, page: u64, last_page: u64) -> Option<u64> {
 }
 
 fn ec_bitmap() -> Option<*const u64> {
-    let peb = unsafe { cross86_peb().cast::<u8>() };
+    let peb = current_peb().cast::<u8>();
     if peb.is_null() {
         return None;
     }
     let bitmap = unsafe { peb.add(0x368).cast::<*const u64>().read() };
     (!bitmap.is_null()).then_some(bitmap)
+}
+
+#[inline(always)]
+pub fn current_teb() -> *mut c_void {
+    let teb: *mut c_void;
+    unsafe {
+        asm!(
+            "mov {teb}, x18",
+            teb = out(reg) teb,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    teb
+}
+
+#[inline(always)]
+pub fn current_peb() -> *mut c_void {
+    unsafe {
+        current_teb()
+            .cast::<u8>()
+            .add(0x60)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
+#[inline(always)]
+pub fn current_cpu_area() -> *mut CpuArea {
+    unsafe {
+        current_teb()
+            .cast::<u8>()
+            .add(0x1788)
+            .cast::<*mut CpuArea>()
+            .read()
+    }
 }
 
 fn bitmap_word(bitmap: *const u64, index: u64) -> u64 {
@@ -250,11 +286,8 @@ const _: () = {
 };
 
 unsafe extern "C" {
-    pub fn cross86_arm64ec_cpu_area() -> *mut CpuArea;
     pub fn cross86_arm64ec_enter();
     pub fn cross86_arm64ec_resume();
-    pub fn cross86_peb() -> *mut c_void;
-    pub fn cross86_teb() -> *mut c_void;
 }
 
 #[unsafe(no_mangle)]

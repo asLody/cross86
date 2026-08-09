@@ -2,9 +2,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-toolchain="${LLVM_MINGW_ROOT:-$HOME/opt/llvm-mingw-20260616-ucrt-ubuntu-22.04-aarch64}"
-wine_root="${WINE_ARM64EC_ROOT:-$HOME/opt/wine-arm64ec}"
-prefix="${WINEPREFIX:-$HOME/.wine-arm64ec}"
+toolchain="${LLVM_MINGW_ROOT:?set LLVM_MINGW_ROOT to the LLVM-MinGW installation}"
+wine_root="${WINE_ARM64EC_ROOT:?set WINE_ARM64EC_ROOT to the ARM64EC Wine installation}"
+prefix="${WINEPREFIX:?set WINEPREFIX to an isolated ARM64EC test prefix}"
 profile="${PROFILE:-release-dev}"
 cc="$toolchain/bin/x86_64-w64-mingw32-clang"
 ec_cc="$toolchain/bin/arm64ec-w64-mingw32-clang"

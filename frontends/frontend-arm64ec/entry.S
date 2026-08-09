@@ -4,8 +4,27 @@
 .equ DISPATCH_FRAME_SIZE, 0x460
 .equ ENTRY_FRAME_SIZE, 0x190
 
-.global cross86_run_host_block
-cross86_run_host_block:
+#ifdef __arm64ec__
+.macro native_func name
+.global "#\name"
+"#\name":
+.endm
+
+.macro native_branch name
+  b "#\name"
+.endm
+#else
+.macro native_func name
+.global \name
+\name:
+.endm
+
+.macro native_branch name
+  b \name
+.endm
+#endif
+
+native_func cross86_run_host_block
   stp x19, x20, [sp, #-224]!
   stp x21, x22, [sp, #16]
   stp x23, x24, [sp, #32]
@@ -172,29 +191,7 @@ cross86_misaligned_return:
 cross86_native_target:
   br x9
 
-.global cross86_arm64ec_cpu_area
-cross86_arm64ec_cpu_area:
-  ldr x0, [x18, #0x1788]
-  ret
-
-.global cross86_teb
-cross86_teb:
-  mov x0, x18
-  ret
-
-.global cross86_process_heap
-cross86_process_heap:
-  ldr x0, [x18, #0x60]
-  ldr x0, [x0, #0x30]
-  ret
-
-.global cross86_peb
-cross86_peb:
-  ldr x0, [x18, #0x60]
-  ret
-
-.global cross86_fp_exception_support
-cross86_fp_exception_support:
+native_func cross86_fp_exception_support
   mrs x1, fpcr
   mov w2, #0x9f00
   orr x2, x1, x2
@@ -212,13 +209,11 @@ DllMainCRTStartup:
   mov w0, #1
   ret
 
-.global "#__CxxFrameHandler3"
-"#__CxxFrameHandler3":
+native_func __CxxFrameHandler3
   mov w0, wzr
   ret
 
-.global "#memcpy"
-"#memcpy":
+native_func memcpy
   mov x3, x0
   cmp x2, #16
   b.lo 2f
@@ -238,13 +233,12 @@ DllMainCRTStartup:
 4:
   ret
 
-.global "#memmove"
-"#memmove":
+native_func memmove
   cmp x0, x1
-  b.ls "#memcpy"
+  b.ls 5f
   add x3, x1, x2
   cmp x0, x3
-  b.hs "#memcpy"
+  b.hs 5f
   add x3, x0, x2
   add x1, x1, x2
   cmp x2, #16
@@ -266,9 +260,10 @@ DllMainCRTStartup:
   b.ne 3b
 4:
   ret
+5:
+  native_branch memcpy
 
-.global "#memset"
-"#memset":
+native_func memset
   mov x3, x0
   dup v0.16b, w1
   cmp x2, #16
@@ -287,8 +282,7 @@ DllMainCRTStartup:
 4:
   ret
 
-.global "#memcmp"
-"#memcmp":
+native_func memcmp
   cbz x2, 3f
 1:
   ldrb w3, [x0], #1
@@ -304,8 +298,7 @@ DllMainCRTStartup:
   sub w0, w3, w4
   ret
 
-.global "#strlen"
-"#strlen":
+native_func strlen
   mov x1, x0
 1:
   ldrb w2, [x1], #1
@@ -314,8 +307,7 @@ DllMainCRTStartup:
   sub x0, x0, #1
   ret
 
-.global "#strncmp"
-"#strncmp":
+native_func strncmp
   cbz x2, 3f
 1:
   ldrb w3, [x0], #1
@@ -333,8 +325,7 @@ DllMainCRTStartup:
   ret
 
 .macro direct_syscall name, wine_id, windows_id
-.global \name
-\name:
+native_func \name
   adrp x16, WineSyscallDispatcher
   ldr x16, [x16, :lo12:WineSyscallDispatcher]
   cbz x16, 1f
@@ -352,18 +343,14 @@ direct_syscall NtContinueNative, WineNtContinueSyscallId, 0x43
 direct_syscall NtAllocateVirtualMemoryNative, WineNtAllocateVirtualMemorySyscallId, 0x18
 direct_syscall NtProtectVirtualMemoryNative, WineNtProtectVirtualMemorySyscallId, 0x50
 
-.global NtFlushInstructionCacheNative
-NtFlushInstructionCacheNative:
+native_func NtFlushInstructionCacheWine
   adrp x16, WineSyscallDispatcher
   ldr x16, [x16, :lo12:WineSyscallDispatcher]
-  cbz x16, 1f
   mov x9, x30
   adrp x8, WineNtFlushInstructionCacheSyscallId
   ldr x8, [x8, :lo12:WineNtFlushInstructionCacheSyscallId]
   blr x16
   ret
-1:
-  b NtFlushInstructionCache
 
 .global CheckCall
 CheckCall:

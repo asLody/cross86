@@ -87,7 +87,11 @@ pub fn native_ntdll_export(name: &[u8]) -> Option<usize> {
         return None;
     }
     let destination = unsafe { table.add(offset).read() };
-    (destination != 0).then(|| base + destination as usize)
+    Some(if destination == 0 {
+        source
+    } else {
+        base + destination as usize
+    })
 }
 
 fn build_redirections(module: *mut c_void, metadata: &Arm64EcMetadata) -> Result<(), i32> {

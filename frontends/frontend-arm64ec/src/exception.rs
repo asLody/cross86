@@ -8,7 +8,7 @@ use runtime::context::GuestContext;
 use runtime::execution::ExitTag;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
-use crate::abi::{CpuArea, cross86_arm64ec_cpu_area};
+use crate::abi::{CpuArea, current_cpu_area};
 use crate::process;
 use crate::thread::{self, CallbackGuard, ThreadState};
 
@@ -131,7 +131,7 @@ pub unsafe fn reset(exception: *mut ExceptionRecord, native_context: *mut Arm64C
     let Some(native) = (unsafe { native_context.as_mut() }) else {
         return STATUS_SUCCESS;
     };
-    let cpu_area = unsafe { cross86_arm64ec_cpu_area() };
+    let cpu_area = current_cpu_area();
     let Some(area) = (unsafe { cpu_area.as_mut() }) else {
         return STATUS_SUCCESS;
     };
@@ -317,7 +317,7 @@ pub fn prepare_syscall(state: &mut ThreadState) -> Option<u64> {
     record.exception_code = STATUS_EMULATION_SYSCALL;
     record.exception_address = state.context.rip as *mut c_void;
     let (fpcr, fpsr) = current_fp_state();
-    let area = unsafe { cross86_arm64ec_cpu_area().as_ref()? };
+    let area = unsafe { current_cpu_area().as_ref()? };
     let frame_address =
         unsafe { write_exception_frame(state, area.emulator_stack_base, record, fpcr, fpsr, 2)? };
     state.context.gpr[4] = frame_address;

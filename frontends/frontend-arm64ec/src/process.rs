@@ -58,15 +58,14 @@ pub fn initialize() -> &'static Process {
         engine.set_cpuid_helper(cross86_cpuid_helper);
         let cpuid = CpuidTable::new(features, 1, TscClock::raw());
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
+        let exception_dispatcher =
+            crate::call_checker::native_ntdll_export(b"KiUserExceptionDispatcher").unwrap_or(0);
         Process {
             backend,
             engine,
             cpuid,
             processor_info,
-            exception_dispatcher: crate::call_checker::native_ntdll_export(
-                b"KiUserExceptionDispatcher",
-            )
-            .unwrap_or(0),
+            exception_dispatcher,
             threads: Mutex::new(Vec::new()),
         }
     })

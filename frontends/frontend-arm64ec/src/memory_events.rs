@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::abi::{cross86_arm64ec_cpu_area, cross86_teb};
+use crate::abi::{current_cpu_area, current_teb};
 use crate::{process, thread};
 
 static OWNER: AtomicUsize = AtomicUsize::new(0);
@@ -87,12 +87,12 @@ fn ready() -> bool {
     if process::get().is_none() {
         return false;
     }
-    let cpu_area = unsafe { cross86_arm64ec_cpu_area() };
+    let cpu_area = current_cpu_area();
     unsafe { thread::events_from_cpu_area(cpu_area) }.is_some()
 }
 
 fn current_events() -> Option<&'static mut ThreadEvents> {
-    let cpu_area = unsafe { cross86_arm64ec_cpu_area() };
+    let cpu_area = current_cpu_area();
     unsafe { thread::events_from_cpu_area(cpu_area) }
 }
 
@@ -124,6 +124,6 @@ fn release(owner: usize) {
 }
 
 fn owner_id() -> usize {
-    let owner = unsafe { cross86_teb() as usize };
+    let owner = current_teb() as usize;
     owner.max(1)
 }
