@@ -121,9 +121,8 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(dst, spill)
     }
 
-    pub(super) fn read_random<B: StateBindings>(
+    pub(super) fn read_random(
         &mut self,
-        bindings: &B,
         value: ValueId,
         success: ValueId,
     ) -> Result<(), CompileError> {
@@ -150,20 +149,9 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish(success, success_spill);
         }
 
-        let state = bindings
-            .random_state()
-            .ok_or(CompileError::InvalidStateRegisters)?;
-        let offset = i64::from(state.get());
-        let base = self.emitter.config.state_base;
         jit!(self.writer();
-            ldr X(value.index()), [X(base.index()), #offset];
-            cmp X(value.index()), #0_i64;
-            csinc X(value.index()), X(value.index()), X(value.index()), ne;
-            eor X(value.index()), X(value.index()), X(value.index()), lsr #12;
-            eor X(value.index()), X(value.index()), X(value.index()), lsl #25;
-            eor X(value.index()), X(value.index()), X(value.index()), lsr #27;
-            str X(value.index()), [X(base.index()), #offset];
-            mov W(success.index()), #1_i64
+            mov X(value.index()), XZR;
+            mov W(success.index()), WZR
         )?;
         self.finish(value, value_spill)?;
         self.finish(success, success_spill)

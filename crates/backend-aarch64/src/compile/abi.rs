@@ -416,7 +416,7 @@ impl RuntimeAbi {
         if features.contains(HostFeatures::RPRES) {
             codegen_features = codegen_features.union(Aarch64Features::RPRES);
         }
-        if features.contains(HostFeatures::RDRAND) {
+        if features.contains(HostFeatures::NATIVE_RNG) {
             codegen_features = codegen_features.union(Aarch64Features::RNG);
         }
         if features.contains(HostFeatures::CACHE_MAINTENANCE) {

@@ -69,8 +69,11 @@ impl ProcessorInfo {
 }
 
 pub fn host_features() -> HostFeatures {
-    let mut features =
-        HostFeatures::AVX | HostFeatures::BMI1 | HostFeatures::BMI2 | HostFeatures::FMA3;
+    let mut features = HostFeatures::AVX
+        | HostFeatures::BMI1
+        | HostFeatures::BMI2
+        | HostFeatures::FMA3
+        | HostFeatures::RDRAND;
     let Some(registers) = HostRegisters::read() else {
         return features;
     };
@@ -97,7 +100,7 @@ pub fn host_features() -> HostFeatures {
         features |= HostFeatures::FLAGM2;
     }
     if field(registers.isar0, 15) >= 1 {
-        features |= HostFeatures::RDRAND;
+        features |= HostFeatures::NATIVE_RNG;
     }
     if field(registers.pfr0, 4) >= 1 {
         features |= HostFeatures::FP16;

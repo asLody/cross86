@@ -68,6 +68,7 @@ define_host_features! {
     FRINTTS          = 1 << 12;  // FEAT_FRINTTS (FRINT32Z etc.)
     FLOAT_EXCEPTIONS = 1 << 13;  // Host supports FP exception trapping via FPCR
     CACHE_MAINTENANCE = 1 << 17; // EL0 may execute DC CVAC/CIVAC
+    NATIVE_RNG        = 1 << 18; // FEAT_RNDR code generation
 
     // --- SVE features ---
     SVE128           = 1 << 14;  // FEAT_SVE2, VL >= 128
@@ -79,7 +80,7 @@ define_host_features! {
     PCLMULQDQ        = 1 << 21;  // FEAT_PMULL → x86 PCLMULQDQ
     CRC32            = 1 << 22;  // FEAT_CRC32 → x86 SSE4.2
     SHA              = 1 << 23;  // FEAT_SHA1+SHA2 → x86 SHA
-    RDRAND           = 1 << 24;  // FEAT_RNDR → x86 RDRAND/RDSEED
+    RDRAND           = 1 << 24;  // x86 RDRAND available to the guest
     AVX              = 1 << 25;  // x86 AVX/VEX lowering available on the current host profile
     SSE4A            = 1 << 26;  // x86 SSE4a
     THREE_DNOW       = 1 << 27;  // x86 3DNow!
@@ -90,4 +91,5 @@ define_host_features! {
     BMI2             = 1 << 32;  // x86 BMI2 scalar bit-manipulation
     FMA3             = 1 << 33;  // x86 FMA3 lowering available
     FP16             = 1 << 34;  // FEAT_FP16 vector arithmetic → x86 F16C
+    RDSEED           = 1 << 35;  // x86 RDSEED available to the guest
 }

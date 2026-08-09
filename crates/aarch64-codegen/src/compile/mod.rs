@@ -390,10 +390,6 @@ pub trait StateBindings {
     fn segment_limit(&self) -> Option<RuntimeCallBinding> {
         None
     }
-
-    fn random_state(&self) -> Option<StateOffset> {
-        None
-    }
 }
 
 /// Register assignment, state layout, and AArch64 ISA features for one compilation.

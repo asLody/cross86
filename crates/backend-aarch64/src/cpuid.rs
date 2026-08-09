@@ -438,7 +438,7 @@ impl CpuidTable {
                 | (1 << 9)  // ERMS
                 | (1 << 10) // INVPCID
                 | (1 << 13) // FPU_CS_DS_DEPR
-                | (self.has(HostFeatures::RDRAND) << 18) // RDSEED
+                | (self.has(HostFeatures::RDSEED) << 18) // RDSEED
                 | (1 << 19) // ADX
                 | (self.has(HostFeatures::SHA) << 29)
                 | (1 << 23) // CLFLUSHOPT
@@ -777,6 +777,21 @@ mod tests {
             let table = CpuidTable::new(features, 1, TscClock::raw());
             assert_eq!(table.run(1, 0).ecx & (1 << 29), 0);
         }
+    }
+
+    #[test]
+    fn random_features_are_advertised_independently() {
+        let table = CpuidTable::new(HostFeatures::RDRAND, 1, TscClock::raw());
+        assert_ne!(table.run(1, 0).ecx & (1 << 30), 0);
+        assert_eq!(table.run(7, 0).ebx & (1 << 18), 0);
+
+        let table = CpuidTable::new(HostFeatures::RDSEED, 1, TscClock::raw());
+        assert_eq!(table.run(1, 0).ecx & (1 << 30), 0);
+        assert_ne!(table.run(7, 0).ebx & (1 << 18), 0);
+
+        let table = CpuidTable::new(HostFeatures::NATIVE_RNG, 1, TscClock::raw());
+        assert_eq!(table.run(1, 0).ecx & (1 << 30), 0);
+        assert_eq!(table.run(7, 0).ebx & (1 << 18), 0);
     }
 
     #[test]

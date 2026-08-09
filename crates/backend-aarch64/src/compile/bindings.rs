@@ -245,10 +245,6 @@ impl StateBindings for ContextBindings {
             state_offset(GuestContextLayout::JIT_SEGMENT_LIMIT_FN)?,
         ))
     }
-
-    fn random_state(&self) -> Option<StateOffset> {
-        state_offset(GuestContextLayout::RNG_STATE)
-    }
 }
 
 const _: () = assert!(GuestContextLayout::X87_TAG == GuestContextLayout::X87_TOP + 1);
