@@ -66,6 +66,7 @@ install -m 0644 \
 "$cc" "$guest/thread-callback.c" -O2 -o "$out/thread-callback.exe"
 "$cc" "$guest/nested-recovery.c" "$guest/nested-recovery.S" -O2 \
   -o "$out/nested-recovery.exe"
+"$cc" "$guest/memory-remap.c" -O2 -o "$out/memory-remap.exe"
 "$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
 "$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
 
@@ -102,6 +103,7 @@ for item in \
   rep-fault:65 \
   thread-callback:66 \
   nested-recovery:67 \
+  memory-remap:68 \
   suspend-flags:51 \
   processor:52
 do
