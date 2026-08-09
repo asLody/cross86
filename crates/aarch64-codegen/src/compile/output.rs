@@ -220,6 +220,13 @@ pub struct CompiledStatepoint {
 }
 
 impl CompiledStatepoint {
+    pub(super) const fn at(self, word_offset: u32) -> Self {
+        Self {
+            word_offset,
+            ..self
+        }
+    }
+
     pub(super) fn new(
         word_offset: u32,
         guest_ip: u64,

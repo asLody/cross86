@@ -62,6 +62,7 @@ install -m 0644 \
 "$cc" "$guest/suspend.c" -O2 -o "$out/suspend.exe"
 "$cc" "$guest/terminate.c" -O2 -o "$out/terminate.exe"
 "$cc" "$guest/process-term.c" -O2 -o "$out/process-term.exe"
+"$cc" "$guest/rep-fault.c" "$guest/rep-fault.S" -O2 -o "$out/rep-fault.exe"
 "$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
 "$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
 
@@ -95,6 +96,7 @@ for item in \
   suspend:49 \
   terminate:50 \
   process-term:64 \
+  rep-fault:65 \
   suspend-flags:51 \
   processor:52
 do

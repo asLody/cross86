@@ -4,7 +4,8 @@ use core::num::NonZeroU32;
 use aarch64_ir::{
     AccessSize, Alignment, CacheLineAccess, CacheLineOp, CachePolicy, ElementSize, FaultMode,
     FenceKind, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand, MemoryOrder, PrefetchKind,
-    RestartMode, StringCompareAccess, StringRepeat, StringScanAccess, ValueId, VectorElementMemory,
+    RestartMode, StateSlot, StringCompareAccess, StringRepeat, StringScanAccess, ValueId,
+    VectorElementMemory,
 };
 
 use super::copies::ParallelCopy;
@@ -14,8 +15,8 @@ use super::{CompileError, LowerCtx};
 use crate::compile::SpillSlot;
 use crate::compile::allocation::Location;
 use crate::compile::output::{
-    CompiledFault, CompiledFaultKind, CompiledFlagSnapshot, CompiledMemoryFault, CompiledTsoPatch,
-    MemoryAccessKind,
+    CompiledFault, CompiledFaultKind, CompiledFlagSnapshot, CompiledMemoryFault,
+    CompiledRecoveryValue, CompiledTsoPatch, MemoryAccessKind, RecoveryScalar,
 };
 use crate::compile::selection::{AddressMode, MemoryAddress, SelectedMemory, uses_vector_register};
 use crate::{Aarch64Features, Gpr, VectorRegister};
@@ -30,6 +31,49 @@ pub(super) enum AtomicOp {
 }
 
 impl LowerCtx<'_, '_, '_> {
+    fn record_string_memory(
+        &mut self,
+        word_offset: u32,
+        kind: MemoryAccessKind,
+        access: MemoryAccess,
+        progress: &[(StateSlot, Gpr, Width)],
+    ) -> Result<(), CompileError> {
+        self.record_memory(word_offset, kind, access)?;
+        let point = self
+            .emitter
+            .statepoints
+            .last()
+            .copied()
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let inherited = self
+            .emitter
+            .recovery_values
+            .iter()
+            .copied()
+            .filter(|value| value.word_offset() == point.word_offset())
+            .collect::<alloc::vec::Vec<_>>();
+        self.emitter.statepoints.push(point.at(word_offset));
+        self.emitter.recovery_values.extend(
+            inherited
+                .into_iter()
+                .map(|value| CompiledRecoveryValue::new(word_offset, value.slot(), value.value())),
+        );
+        self.emitter
+            .recovery_values
+            .extend(progress.iter().map(|&(slot, register, width)| {
+                let bits = match width {
+                    Width::W32 => 32,
+                    Width::X64 => 64,
+                };
+                CompiledRecoveryValue::new(
+                    word_offset,
+                    slot,
+                    RecoveryScalar::register(register, 0, bits),
+                )
+            }));
+        Ok(())
+    }
+
     fn copy_inputs(&mut self, inputs: &[(Gpr, ValueId)]) -> Result<(), CompileError> {
         let mut copies = ParallelCopy::new();
         for &(destination, source) in inputs {
@@ -2162,7 +2206,12 @@ impl LowerCtx<'_, '_, '_> {
             }
             MemoryOrder::AcqRel => self.acquire_load(access, size, source_address, value)?,
         };
-        self.record_memory(load, MemoryAccessKind::Load, access)?;
+        let progress = [
+            (StateSlot::Gpr(6), source, address_width),
+            (StateSlot::Gpr(7), destination, address_width),
+            (StateSlot::Gpr(1), count, address_width),
+        ];
+        self.record_string_memory(load, MemoryAccessKind::Load, access, &progress)?;
 
         let destination_address = HostAddress::Base(destination);
         let store = match access.order() {
@@ -2173,7 +2222,7 @@ impl LowerCtx<'_, '_, '_> {
                 self.release_store(access, size, destination_address, value.into())?
             }
         };
-        self.record_memory(store, MemoryAccessKind::Store, access)?;
+        self.record_string_memory(store, MemoryAccessKind::Store, access, &progress)?;
 
         let writer = self.writer();
         match (address_width, backward) {
