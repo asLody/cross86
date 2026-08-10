@@ -13,8 +13,8 @@ use runtime::helpers::integer_divide;
 use crate::abi::{
     Arm64EcContext, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
     CONTEXT_FLOAT_REGISTERS, CONTEXT_FS, CONTEXT_GPRS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_RIP,
-    CONTEXT_SS, CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea, DispatchTarget, EntryFrame,
-    current_cpu_area, current_teb, is_ec_code,
+    CONTEXT_SS, CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CodeTarget, CpuArea, DispatchTarget,
+    EntryFrame, classify_code_target, current_cpu_area, current_teb, resolve_entry_target,
 };
 use crate::exception;
 use crate::memory::Arm64EcFrontend;
@@ -61,7 +61,10 @@ impl FrontendThread for Arm64EcThread {
         _default_mode: runtime::frontend::GuestMode,
         _target_mode: runtime::frontend::GuestMode,
     ) -> bool {
-        !is_ec_code(guest_context.rip)
+        matches!(
+            classify_code_target(guest_context.rip),
+            CodeTarget::X64(address) if address == guest_context.rip
+        )
     }
 }
 
@@ -87,7 +90,7 @@ impl ThreadState {
     }
 
     pub fn run_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        self.import_frame(target, frame);
+        self.import_frame(resolve_entry_target(target), frame);
         let target = self.run_until_native();
         self.export_frame(frame);
         target
@@ -110,9 +113,9 @@ impl ThreadState {
 
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
-            let target = self.context.rip;
-            if is_ec_code(target) {
-                return DispatchTarget::arm64ec(target);
+            match classify_code_target(self.context.rip) {
+                CodeTarget::Arm64Ec(address) => return DispatchTarget::arm64ec(address),
+                CodeTarget::X64(address) => self.context.rip = address,
             }
 
             let code_write_retry = self.runner.code_write_retry_pending();

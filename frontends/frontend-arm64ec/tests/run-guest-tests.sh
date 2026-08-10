@@ -37,6 +37,8 @@ install -m 0644 \
 "$ec_cc" "$out/hybrid-entry-x64.o" -o "$out/hybrid-entry.exe"
 "$cc" "$guest/hybrid-x64.c" -O2 -c -o "$out/hybrid-call-x64.o"
 "$ec_cc" "$guest/hybrid-main.c" "$out/hybrid-call-x64.o" -O2 -o "$out/hybrid-call.exe"
+"$ec_cc" "$guest/entry-alias.c" "$guest/entry-alias.S" "$out/hybrid-call-x64.o" \
+  -O2 -o "$out/entry-alias.exe"
 "$cc" "$guest/seh.c" -O2 -fms-extensions -o "$out/seh.exe"
 "$cc" "$guest/vectored.c" -O2 -o "$out/vectored.exe"
 "$cc" "$guest/tf-stress.c" "$guest/tf-stress.S" -O2 -o "$out/tf-stress.exe"
@@ -56,6 +58,8 @@ install -m 0644 \
   -Wl,--image-base,0x180000000 -Wl,--disable-dynamicbase -o "$out/reload-b.dll"
 "$cc" "$guest/module-reload.c" -O2 -o "$out/module-reload.exe"
 "$cc" "$guest/callback.c" -O2 -o "$out/callback.exe"
+"$cc" "$guest/callback.c" -O2 -Wl,--image-base,0x700000000000 \
+  -Wl,--disable-dynamicbase -o "$out/callback-alias.exe"
 "$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
 "$cc" "$guest/xstate.c" "$guest/xstate.S" -O2 -o "$out/xstate.exe"
 "$cc" "$guest/ymm-seh.c" "$guest/ymm-seh.S" -O2 -mavx2 -o "$out/ymm-seh.exe" -lntdll
@@ -70,6 +74,9 @@ install -m 0644 \
 "$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
 "$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
 "$cc" "$guest/random.c" "$guest/random.S" -O2 -mrdrnd -o "$out/random.exe"
+"$cc" "$guest/adx-chain.c" "$guest/adx-chain.S" -O2 -madx -mbmi2 -o "$out/adx-chain.exe"
+"$cc" "$guest/call-fault.c" "$guest/call-fault.S" -O2 -o "$out/call-fault.exe"
+"$cc" "$guest/sparse-code.c" -O2 -o "$out/sparse-code.exe"
 
 export WINEPREFIX="$prefix"
 export WINESERVER="$wineserver"
@@ -80,6 +87,7 @@ for item in \
   hello:37 \
   hybrid-entry:37 \
   hybrid-call:57 \
+  entry-alias:74 \
   seh:41 \
   vectored:59 \
   tf-stress:60 \
@@ -95,6 +103,7 @@ for item in \
   cross-process-smc:54 \
   module-reload:58 \
   callback:55 \
+  callback-alias:55 \
   misaligned-call:56 \
   xstate:48 \
   ymm-seh:53 \
@@ -107,7 +116,10 @@ for item in \
   memory-remap:68 \
   suspend-flags:51 \
   processor:52 \
-  random:69
+  random:69 \
+  adx-chain:71 \
+  call-fault:72 \
+  sparse-code:70
 do
   name="${item%:*}"
   expected="${item#*:}"

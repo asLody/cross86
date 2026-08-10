@@ -169,6 +169,18 @@ unsafe fn reset_inner(
         clear_suspend(area);
         return ResetAction::Continue;
     }
+    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && native.pc == ptr::addr_of!(cross86_dispatch_bitmap_load) as u64
+    {
+        native.pc = ptr::addr_of!(cross86_arm64ec_enter) as u64;
+        return ResetAction::Continue;
+    }
+    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && native.pc == ptr::addr_of!(cross86_bitmap_word_load) as u64
+    {
+        native.pc = ptr::addr_of!(cross86_bitmap_word_missing) as u64;
+        return ResetAction::Continue;
+    }
 
     let Some(process) = process::get() else {
         return ResetAction::Return(STATUS_SUCCESS);
@@ -333,8 +345,6 @@ fn record_for_fault(
     record.exception_address = guest.rip as *mut c_void;
     match kind {
         FaultKind::Memory { write, .. } => {
-            record.exception_code = EXCEPTION_ACCESS_VIOLATION;
-            record.exception_flags = 0;
             record.number_parameters = 2;
             record.exception_information[0] = if write {
                 EXCEPTION_WRITE_FAULT
@@ -446,6 +456,9 @@ unsafe fn write_exception_frame(
     fpsr: u32,
     guest_pc_delta: i64,
 ) -> Option<u64> {
+    if !is_canonical_x64(stack_top) {
+        return None;
+    }
     let stack_top = stack_top & !63;
     let frame_address = stack_top.checked_sub(size_of::<GuestExceptionFrame>() as u64)?;
     let frame = frame_address as *mut GuestExceptionFrame;
@@ -456,6 +469,12 @@ unsafe fn write_exception_frame(
         (*frame).record = record;
     }
     Some(frame_address)
+}
+
+#[inline]
+const fn is_canonical_x64(address: u64) -> bool {
+    let upper = address >> 48;
+    upper == 0 || upper == u16::MAX as u64
 }
 
 unsafe fn continue_native(context: &mut Arm64Context) -> i32 {
@@ -601,5 +620,9 @@ const _: () = {
 
 unsafe extern "C" {
     static ExitFunctionSuspendPoint: u8;
+    static cross86_arm64ec_enter: u8;
+    static cross86_bitmap_word_missing: u8;
+    static cross86_bitmap_word_load: u8;
+    static cross86_dispatch_bitmap_load: u8;
     fn NtContinueNative(context: *mut Arm64Context, alertable: u8) -> i32;
 }

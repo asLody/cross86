@@ -64,11 +64,25 @@ cross86_check_target:
   ldr x16, [x16, #0x368]
   lsr x17, x9, #15
   and x17, x17, #0x1fffffffffff8
+.global cross86_dispatch_bitmap_load
+cross86_dispatch_bitmap_load:
   ldr x16, [x16, x17]
   lsr x17, x9, #12
   lsr x16, x16, x17
   tbnz x16, #0, cross86_exit_to_ec
   b cross86_arm64ec_enter
+
+native_func cross86_ec_bitmap_word
+.global cross86_bitmap_word_load
+cross86_bitmap_word_load:
+  ldr x0, [x0, x1, lsl #3]
+  mov x1, #1
+  ret
+.global cross86_bitmap_word_missing
+cross86_bitmap_word_missing:
+  mov x0, xzr
+  mov x1, xzr
+  ret
 
 .global ExitToX64
 ExitToX64:

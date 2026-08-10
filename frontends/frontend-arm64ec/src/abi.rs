@@ -2,6 +2,8 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
+use crate::ntdll;
+
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
 
@@ -140,9 +142,29 @@ impl DispatchTarget {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CodeTarget {
+    X64(u64),
+    Arm64Ec(u64),
+}
+
 #[must_use]
-pub fn is_ec_code(address: u64) -> bool {
-    ec_bitmap().is_some_and(|bitmap| bitmap_word(bitmap, address >> 18) & page_bit(address) != 0)
+pub fn classify_code_target(address: u64) -> CodeTarget {
+    let Some(bitmap) = ec_bitmap() else {
+        return CodeTarget::X64(address);
+    };
+    match bitmap_word(bitmap, address >> 18) {
+        Some(word) if word & page_bit(address) != 0 => CodeTarget::Arm64Ec(address),
+        Some(_) | None => CodeTarget::X64(address),
+    }
+}
+
+#[must_use]
+pub fn resolve_entry_target(address: u64) -> u64 {
+    let Some(bitmap) = ec_bitmap() else {
+        return address;
+    };
+    x64_alias(address, bitmap).unwrap_or(address)
 }
 
 #[must_use]
@@ -154,7 +176,7 @@ pub fn x64_code_range(address: u64, start: u64, end: u64) -> Option<(u64, u64)> 
     let page = address >> 12;
     let first_page = start >> 12;
     let last_page = end.checked_sub(1)? >> 12;
-    if bitmap_word(bitmap, page >> 6) & (1_u64 << (page & 63)) != 0 {
+    if bitmap_word(bitmap, page >> 6).unwrap_or(0) & (1_u64 << (page & 63)) != 0 {
         return None;
     }
 
@@ -176,7 +198,7 @@ fn previous_set_bit(bitmap: *const u64, first_page: u64, page: u64) -> Option<u6
     let first_word = first_page >> 6;
     let mut word_index = page >> 6;
     let bit = page & 63;
-    let mut word = bitmap_word(bitmap, word_index) & lower_bits(bit);
+    let mut word = bitmap_word(bitmap, word_index).unwrap_or(0) & lower_bits(bit);
     loop {
         if word_index == first_word {
             word &= !lower_bits(first_page & 63);
@@ -188,14 +210,14 @@ fn previous_set_bit(bitmap: *const u64, first_page: u64, page: u64) -> Option<u6
             return None;
         }
         word_index -= 1;
-        word = bitmap_word(bitmap, word_index);
+        word = bitmap_word(bitmap, word_index).unwrap_or(0);
     }
 }
 
 fn next_set_bit(bitmap: *const u64, page: u64, last_page: u64) -> Option<u64> {
     let last_word = last_page >> 6;
     let mut word_index = page >> 6;
-    let mut word = bitmap_word(bitmap, word_index) & !lower_bits(page & 63);
+    let mut word = bitmap_word(bitmap, word_index).unwrap_or(0) & !lower_bits(page & 63);
     loop {
         if word_index == last_word {
             word &= lower_bits((last_page & 63) + 1);
@@ -207,7 +229,7 @@ fn next_set_bit(bitmap: *const u64, page: u64, last_page: u64) -> Option<u64> {
             return None;
         }
         word_index += 1;
-        word = bitmap_word(bitmap, word_index);
+        word = bitmap_word(bitmap, word_index).unwrap_or(0);
     }
 }
 
@@ -255,11 +277,26 @@ pub fn current_cpu_area() -> *mut CpuArea {
     }
 }
 
-fn bitmap_word(bitmap: *const u64, index: u64) -> u64 {
-    let Ok(index) = usize::try_from(index) else {
-        return 0;
-    };
-    unsafe { bitmap.add(index).read() }
+fn bitmap_word(bitmap: *const u64, index: u64) -> Option<u64> {
+    let word = unsafe { cross86_ec_bitmap_word(bitmap, index) };
+    (word.present != 0).then_some(word.bits)
+}
+
+fn x64_alias(address: u64, bitmap: *const u64) -> Option<u64> {
+    const ARM64X_ALIAS_OFFSET: u64 = 1 << 30;
+    const MEM_IMAGE: u32 = 0x0100_0000;
+
+    if ntdll::query(address as usize).is_ok_and(|info| info.state == ntdll::MEM_COMMIT) {
+        return None;
+    }
+    let source = address.checked_sub(ARM64X_ALIAS_OFFSET)?;
+    let is_x64_image = ntdll::query(source as usize).is_ok_and(|info| {
+        info.state == ntdll::MEM_COMMIT
+            && info.kind == MEM_IMAGE
+            && matches!(info.protection & 0xff, 0x10 | 0x20 | 0x40 | 0x80)
+    });
+    let word = bitmap_word(bitmap, source >> 18)?;
+    (is_x64_image && word & page_bit(source) == 0).then_some(source)
 }
 
 const fn page_bit(address: u64) -> u64 {
@@ -272,6 +309,16 @@ const fn lower_bits(count: u64) -> u64 {
     } else {
         (1_u64 << count) - 1
     }
+}
+
+unsafe extern "C" {
+    fn cross86_ec_bitmap_word(bitmap: *const u64, index: u64) -> BitmapWord;
+}
+
+#[repr(C)]
+struct BitmapWord {
+    bits: u64,
+    present: u64,
 }
 
 const _: () = {
