@@ -1,0 +1,4 @@
+sxe -c ".echo CROSS86_AV; r; kvn 40; u @pc-20 @pc+20; dq @sp L20; .dump /ma C:/cross86/dumps/rockstar-debug.dmp" av
+sxe -c ".echo CROSS86_FASTFAIL; r; kvn 40; u @pc-20 @pc+20; dq @sp L20; .dump /ma C:/cross86/dumps/rockstar-debug.dmp" 0xc0000409
+bu ntdll!NtTerminateProcess ".echo CROSS86_TERMINATE; r; kvn 40"
+g

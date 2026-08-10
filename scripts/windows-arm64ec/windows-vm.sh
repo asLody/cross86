@@ -88,6 +88,41 @@ map_image() {
     Write-Output (\$result.image + '=' + \$result.value)"
 }
 
+debug_rockstar() {
+  pid="$1"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || {
+    echo "invalid process id: $pid" >&2
+    exit 2
+  }
+  request_id="$(date +%s)-$$"
+  ps "\
+    Remove-Item -Force -ErrorAction SilentlyContinue '$remote_root\\debug-result.json'; \
+    @{ id = '$request_id'; action = 'attach'; pid = $pid } | ConvertTo-Json -Compress | Set-Content '$remote_root\\debug-request.json'; \
+    & schtasks.exe /run /tn Cross86Arm64xDebug | Out-Null; \
+    if (\$LASTEXITCODE -ne 0) { throw 'could not start Cross86Arm64xDebug' }; \
+    for (\$i = 0; \$i -lt 100 -and !(Test-Path '$remote_root\\debug-result.json'); \$i++) { Start-Sleep -Milliseconds 50 }; \
+    if (!(Test-Path '$remote_root\\debug-result.json')) { throw 'debug task timed out' }; \
+    \$result = Get-Content -Raw '$remote_root\\debug-result.json' | ConvertFrom-Json; \
+    if (\$result.id -ne '$request_id') { throw 'stale debug result' }; \
+    if (!\$result.ok) { throw \$result.error }; \
+    \$result | ConvertTo-Json -Compress"
+}
+
+debug_cleanup() {
+  request_id="$(date +%s)-$$"
+  ps "\
+    Remove-Item -Force -ErrorAction SilentlyContinue '$remote_root\\debug-result.json'; \
+    @{ id = '$request_id'; action = 'cleanup' } | ConvertTo-Json -Compress | Set-Content '$remote_root\\debug-request.json'; \
+    & schtasks.exe /run /tn Cross86Arm64xDebug | Out-Null; \
+    if (\$LASTEXITCODE -ne 0) { throw 'could not start Cross86Arm64xDebug' }; \
+    for (\$i = 0; \$i -lt 100 -and !(Test-Path '$remote_root\\debug-result.json'); \$i++) { Start-Sleep -Milliseconds 50 }; \
+    if (!(Test-Path '$remote_root\\debug-result.json')) { throw 'debug task timed out' }; \
+    \$result = Get-Content -Raw '$remote_root\\debug-result.json' | ConvertFrom-Json; \
+    if (\$result.id -ne '$request_id') { throw 'stale debug result' }; \
+    if (!\$result.ok) { throw \$result.error }; \
+    \$result | ConvertTo-Json -Compress"
+}
+
 usage() {
   cat <<EOF
 usage: $0 <command> [args]
@@ -108,6 +143,8 @@ environment:
   status                show mapping, DLL hashes, and recent dumps
   pull-dumps [dir]       copy Windows crash dumps to macOS
   clean-dumps            remove Windows crash dumps
+  debug-rockstar <pid>   attach the constrained elevated Rockstar debugger
+  debug-clean            stop Rockstar processes and the elevated debugger
 EOF
 }
 
@@ -118,6 +155,8 @@ case "$command" in
     ps "New-Item -ItemType Directory -Force '$remote_root' | Out-Null"
     push_file "$root/scripts/windows-arm64ec/windows-setup.ps1"
     push_file "$root/scripts/windows-arm64ec/windows-map.ps1"
+    push_file "$root/scripts/windows-arm64ec/windows-debug.ps1"
+    push_file "$root/scripts/windows-arm64ec/rockstar-debug.cdb"
     [[ -f "$local_dll" ]] || build
     push
     echo "Approve the single Windows administrator prompt."
@@ -174,6 +213,12 @@ case "$command" in
     ;;
   clean-dumps)
     ps "Remove-Item -Force -ErrorAction SilentlyContinue '$remote_root\\dumps\\*'"
+    ;;
+  debug-rockstar)
+    debug_rockstar "${1:?process id required}"
+    ;;
+  debug-clean)
+    debug_cleanup
     ;;
   *)
     usage
