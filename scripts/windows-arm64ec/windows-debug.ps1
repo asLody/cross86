@@ -19,7 +19,8 @@ try {
 
     if ($action -eq "cleanup") {
         $stopped = 0
-        Get-Process Launcher, LauncherPatcher, SocialClubHelper -ErrorAction SilentlyContinue |
+        Get-Process Launcher, LauncherPatcher, RockstarErrorHandler, SocialClubHelper `
+            -ErrorAction SilentlyContinue |
             ForEach-Object { Stop-Process -Id $_.Id -Force; $stopped++ }
         Get-Process cdb -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -eq $debugger } |
