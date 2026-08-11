@@ -267,6 +267,13 @@ impl SmcTracker {
         }
     }
 
+    pub fn code_write_fault_ranges(&self, fault_addr: u64) -> Vec<GuestRange> {
+        let page = fault_addr & !(self.page_size() - 1);
+        self.pages
+            .get(&page)
+            .map_or_else(Vec::new, PageRecord::invalidate_ranges)
+    }
+
     #[must_use]
     pub fn requires_code_validation(&self, guest_rip: u64) -> bool {
         let code_page = guest_rip & !(self.page_size() - 1);
@@ -351,6 +358,21 @@ impl SmcTracker {
             let _ = (self.platform.restore_page)(host, page_size as usize, perms);
         }
 
+        true
+    }
+
+    pub(crate) fn guard_code_page(&mut self, fault_addr: u64, invalidate: &[GuestRange]) -> bool {
+        let page = fault_addr & !(self.page_size() - 1);
+        let Some(rec) = self.pages.get_mut(&page) else {
+            return false;
+        };
+        if rec.perms.contains(MemoryPerms::WRITE) {
+            return false;
+        }
+
+        rec.state = CodePageState::Guarded;
+        rec.remember_dirty_ranges(invalidate);
+        self.index_code_ranges(page, invalidate);
         true
     }
 
@@ -491,6 +513,12 @@ impl PageRecord {
     #[cfg(test)]
     fn is_writing(&self) -> bool {
         self.state == CodePageState::Writing
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    fn is_guarded(&self) -> bool {
+        self.state == CodePageState::Guarded
     }
 
     #[must_use]
@@ -736,6 +764,39 @@ mod tests {
         );
         let rec = tracker.pages.get(&0x1000);
         assert!(rec.is_some_and(|r| !r.is_write_protected() && r.block_count() == 1));
+    }
+
+    #[test]
+    fn readonly_code_write_fault_enables_entry_validation() {
+        let mut tracker = SmcTracker::new(mock_platform());
+        register_range(
+            &mut tracker,
+            &TestFrontend {
+                perms: MemoryPerms::READ | MemoryPerms::EXEC,
+            },
+            0x1000,
+            0x1010,
+        );
+
+        assert!(tracker.write_fault_ranges(0x1008).is_empty());
+        let ranges = tracker.code_write_fault_ranges(0x1008);
+        assert_eq!(
+            ranges,
+            vec![GuestRange {
+                start: 0x1000,
+                end: 0x1010,
+            }]
+        );
+        assert!(tracker.guard_code_page(0x1008, &ranges));
+        assert!(
+            tracker
+                .pages
+                .get(&0x1000)
+                .is_some_and(PageRecord::is_guarded)
+        );
+
+        tracker.unregister_block(0x1000);
+        assert!(tracker.requires_code_validation(0x1000));
     }
 
     #[test]

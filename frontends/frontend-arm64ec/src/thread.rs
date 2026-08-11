@@ -39,7 +39,6 @@ const CONTEXT_AMD64_FLOATING_POINT: u32 = 0x0010_0008;
 const CONTEXT_AMD64_XSTATE: u32 = 0x0010_0040;
 const XSTATE_AVX: u32 = 2;
 const INTEGER_GPRS: [usize; 14] = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Arm64EcThread;
 
@@ -315,6 +314,13 @@ impl ThreadState {
                 if handled {
                     self.context.runtime.fault = runtime::fault::SynchronousFault::default();
                     return ControlFlow::Continue(());
+                }
+                {
+                    let _callbacks = unsafe { CallbackGuard::enter() };
+                    let _ = self
+                        .runner
+                        .shared()
+                        .guard_code_write_fault(result.exit_record.arg0);
                 }
                 self.context.runtime.exit =
                     ExitRecord::with_tag_rip(ExitTag::Trap, result.exit_record.rip);

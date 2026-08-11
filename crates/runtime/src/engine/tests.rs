@@ -169,6 +169,30 @@ impl Frontend for WritableFrontend {
 
 impl FrontendThread for WritableFrontend {}
 
+#[derive(Copy, Clone, Debug, Default)]
+struct ReadOnlyFrontend;
+
+impl CodeSource for ReadOnlyFrontend {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        TestFrontend.query_executable_range(guest_rip)
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        TestFrontend.read_code(guest_rip, dst)
+    }
+}
+
+impl Frontend for ReadOnlyFrontend {
+    fn query_memory_perms(&self, _guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
+        Ok(MemoryPerms::READ | MemoryPerms::EXEC)
+    }
+}
+
+impl FrontendThread for ReadOnlyFrontend {}
+
 #[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone, Debug)]
 struct SegmentBaseFrontend {
@@ -2124,6 +2148,34 @@ fn smc_untracked_fault_returns_none() {
         test_code_heap(),
     );
     assert!(engine.handle_smc_fault(0xDEAD_0000).is_none());
+}
+
+#[test]
+fn readonly_code_write_fault_invalidates_and_enables_validation() {
+    let engine: Engine<MockBackend, ReadOnlyFrontend> = Engine::new(
+        MockBackend::default(),
+        ReadOnlyFrontend,
+        smc_engine_config(),
+        test_code_heap(),
+    );
+    let code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+
+    let _ = engine
+        .resolve_block(request)
+        .unwrap_or_else(|err| panic!("initial resolve failed: {err:?}"));
+    assert!(engine.handle_smc_fault(request.guest_rip).is_none());
+
+    let invalidated = engine
+        .guard_code_write_fault(request.guest_rip)
+        .expect("translated readonly page should enable entry validation");
+    assert_eq!(invalidated.invalidated(), 1);
+
+    let second = engine
+        .resolve_block(request)
+        .unwrap_or_else(|err| panic!("guarded resolve failed: {err:?}"));
+    assert!(matches!(second, BlockOrigin::Compiled(_)));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]

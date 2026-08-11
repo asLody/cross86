@@ -210,27 +210,30 @@ where
 
     pub fn handle_smc_fault(&self, fault_addr: u64) -> Option<SmcFaultResult> {
         let tracker = self.smc_tracker.as_ref()?;
-        self.invalidate_smc_fault_and_then(fault_addr, |ranges| {
-            tracker.lock().open_write_page(fault_addr, ranges)
-        })
+        self.invalidate_smc_fault_and_then(
+            || tracker.lock().write_fault_ranges(fault_addr),
+            |ranges| tracker.lock().open_write_page(fault_addr, ranges),
+        )
+    }
+
+    pub fn guard_code_write_fault(&self, fault_addr: u64) -> Option<SmcFaultResult> {
+        let tracker = self.smc_tracker.as_ref()?;
+        self.invalidate_smc_fault_and_then(
+            || tracker.lock().code_write_fault_ranges(fault_addr),
+            |ranges| tracker.lock().guard_code_page(fault_addr, ranges),
+        )
     }
 
     fn invalidate_smc_fault_and_then(
         &self,
-        fault_addr: u64,
-        unprotect: impl FnOnce(&[crate::block::GuestRange]) -> bool,
+        select_ranges: impl FnOnce() -> Vec<crate::block::GuestRange>,
+        transition: impl FnOnce(&[crate::block::GuestRange]) -> bool,
     ) -> Option<SmcFaultResult> {
         let (retired, (handled, images)) = self.cache.detach_selected_guest_ranges(
-            || {
-                self.smc_tracker
-                    .as_ref()
-                    .map_or_else(alloc::vec::Vec::new, |tracker| {
-                        tracker.lock().write_fault_ranges(fault_addr)
-                    })
-            },
+            select_ranges,
             |unit| {
-                // This runs before `unprotect`, so a concurrent return cannot
-                // re-enter stale code after the guest page becomes writable.
+                // This runs before the page transition, so a concurrent return
+                // cannot re-enter stale code after its protection changes.
                 self.detach_cached_unit(unit);
             },
             |ranges, units| {
@@ -246,7 +249,7 @@ where
                 if !units.is_empty() {
                     self.invalidate_callret_stacks();
                 }
-                (unprotect(ranges), images)
+                (transition(ranges), images)
             },
         );
         let removed = retired.len();
