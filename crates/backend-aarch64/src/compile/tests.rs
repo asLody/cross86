@@ -373,7 +373,7 @@ fn unsupported_cold_frontier_remains_an_external_exit() {
 }
 
 #[test]
-fn proven_call_continuation_uses_its_source_block() {
+fn call_continuation_is_resolved_after_the_call_returns() {
     let output = compile_multiblock(&[
         0x85, 0xc0, // test eax,eax
         0x74, 0x05, // je 0x1009
@@ -385,20 +385,14 @@ fn proven_call_continuation_uses_its_source_block() {
         output
             .pending_links
             .iter()
-            .all(|link| link.target_rip != 0x1009),
-        "a continuation inside the current unit must use its local host address"
-    );
-    assert!(
-        output
-            .pending_links
-            .iter()
-            .all(|link| link.target_rip != output.guest_end())
+            .any(|link| link.target_rip == 0x1009),
+        "a call continuation must observe code changes made by the callee"
     );
     assert_eq!(
         CompileOutput::covered_ranges(&output),
         &[runtime::memory::GuestRange {
             start: 0x1000,
-            end: 0x100a,
+            end: 0x1009,
         }]
     );
     let call = output

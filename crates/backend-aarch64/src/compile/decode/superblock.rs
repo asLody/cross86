@@ -114,7 +114,6 @@ struct SuperBlockDecoder<'source, 'buffer> {
     pending: AddressSet,
     rejected: AddressSet,
     entrypoints: AddressSet,
-    call_returns: AddressSet,
     instruction_limit: usize,
     block_limit: usize,
     instruction_count: usize,
@@ -150,7 +149,6 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             pending,
             rejected: AddressSet::new(),
             entrypoints,
-            call_returns: AddressSet::new(),
             instruction_limit,
             block_limit,
             instruction_count: 0,
@@ -199,9 +197,6 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             }
 
             self.instruction_count += block.instructions(&self.instructions).len();
-            if self.call_returns.contains(guest_rip) {
-                self.entrypoints.insert(guest_rip);
-            }
             let index = self.insert(block);
             if self.blocks[index].stop() == DecodeStop::Budget {
                 self.cut_at_budget = true;
@@ -282,12 +277,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             return false;
         }
         match self.blocks[index].split(&self.instructions, guest_rip) {
-            Some(block) => {
-                if self.call_returns.contains(guest_rip) {
-                    self.entrypoints.insert(guest_rip);
-                }
-                self.blocks.insert(index + 1, block);
-            }
+            Some(block) => self.blocks.insert(index + 1, block),
             None => self.reject(guest_rip),
         }
         true
@@ -317,7 +307,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                     self.add_successor(next_ip, last.near_branch_target());
                 }
-                FlowControl::Call | FlowControl::IndirectCall => self.record_call_return(next_ip),
+                FlowControl::Call | FlowControl::IndirectCall => {}
                 _ => {}
             },
         }
@@ -341,18 +331,9 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         if !self.accepts_successor(source_end, target) {
             return;
         }
-        if self.call_returns.contains(target) {
-            self.add_successor(source_end, target);
-            return;
-        }
         if self.blocks.iter().any(|block| block.contains(target)) {
             self.pending.insert(target);
         }
-    }
-
-    fn record_call_return(&mut self, target: u64) {
-        self.call_returns.insert(target);
-        self.add_successor(target, target);
     }
 
     fn accepts_successor(&self, source_end: u64, target: u64) -> bool {
@@ -457,29 +438,30 @@ mod tests {
     }
 
     #[test]
-    fn call_continuation_is_compiled_as_an_entry_root() {
+    fn call_continuation_remains_external_until_return() {
         let decoded = decode_bytes(&[
             0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
             0x90, // nop
             0xc3, // ret
         ]);
 
-        assert_eq!(decoded.instruction_count, 3);
-        assert!(decoded.blocks.iter().any(|block| block.start() == 0x1005));
-        assert!(decoded.entrypoints.contains(0x1005));
+        assert_eq!(decoded.instruction_count, 1);
+        assert_eq!(decoded.blocks.len(), 1);
+        assert!(!decoded.entrypoints.contains(0x1005));
     }
 
     #[test]
-    fn call_return_is_decoded_when_reached_by_another_edge() {
+    fn call_continuation_with_a_supported_prefix_remains_external() {
         let decoded = decode_bytes(&[
-            0x75, 0x05, // jne 0x1007
-            0xe8, 0xf9, 0x0f, 0x00, 0x00, // call 0x2000
-            0xc3, // ret
+            0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
+            0xb0, 0x9a, // mov al,0x9a
+            0x95, // xchg eax,ebp
+            0xc4, 0x30, 0x89, // invalid VEX sequence
         ]);
 
-        assert_eq!(decoded.instruction_count, 3);
-        assert!(decoded.blocks.iter().any(|block| block.start() == 0x1007));
-        assert!(decoded.entrypoints.contains(0x1007));
+        assert_eq!(decoded.instruction_count, 1);
+        assert_eq!(decoded.blocks.len(), 1);
+        assert!(!decoded.entrypoints.contains(0x1005));
     }
 
     #[test]
