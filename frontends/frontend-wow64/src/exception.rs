@@ -1,6 +1,7 @@
 use core::hint::spin_loop;
 
 use backend_aarch64::{FaultAction, FaultKind, MachineState};
+use runtime::context::GuestContext;
 use runtime::execution::{ExitRecord, ExitTag};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
@@ -8,8 +9,22 @@ use crate::abi::{ExceptionRecord, NativeContext};
 use crate::{process, thread};
 
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xc000_0005;
+const EXCEPTION_ARRAY_BOUNDS_EXCEEDED: u32 = 0xc000_008c;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+const EXCEPTION_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+const EXCEPTION_FLT_DENORMAL_OPERAND: u32 = 0xc000_008d;
+const EXCEPTION_FLT_DIVIDE_BY_ZERO: u32 = 0xc000_008e;
+const EXCEPTION_FLT_INEXACT_RESULT: u32 = 0xc000_008f;
+const EXCEPTION_FLT_INVALID_OPERATION: u32 = 0xc000_0090;
+const EXCEPTION_FLT_OVERFLOW: u32 = 0xc000_0091;
+const EXCEPTION_FLT_STACK_CHECK: u32 = 0xc000_0092;
+const EXCEPTION_FLT_UNDERFLOW: u32 = 0xc000_0093;
 const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
+const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
+const EXCEPTION_INT_OVERFLOW: u32 = 0xc000_0095;
+const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xc000_0096;
+const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
+const GUEST_FAULT_TRAP: u32 = 0xd420_0000 | (0xc0df << 5);
 const INTERRUPT_POLL: u32 = 0xd420_0000 | (0xcafe << 5);
 
 struct NativeMachine<'a> {
@@ -42,7 +57,7 @@ impl MachineState for NativeMachine<'_> {
     }
 }
 
-pub fn reset(exception: &ExceptionRecord, native: &mut NativeContext) -> bool {
+pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> bool {
     let Some(process) = process::get() else {
         return false;
     };
@@ -59,6 +74,19 @@ pub fn reset(exception: &ExceptionRecord, native: &mut NativeContext) -> bool {
             FaultAction::Recover { state_pc } => break state_pc,
             FaultAction::Busy => spin_loop(),
             FaultAction::Unhandled => {
+                if exception.exception_code == EXCEPTION_ILLEGAL_INSTRUCTION
+                    && unsafe { (native.pc as *const u32).read() } == GUEST_FAULT_TRAP
+                {
+                    publish_guest_exception(exception, &state.context);
+                    let entry = thread::entry_context();
+                    if entry.is_null() {
+                        return false;
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(entry, native, 1);
+                    }
+                    return false;
+                }
                 if matches!(
                     exception.exception_code,
                     EXCEPTION_BREAKPOINT | EXCEPTION_ILLEGAL_INSTRUCTION
@@ -98,6 +126,18 @@ pub fn reset(exception: &ExceptionRecord, native: &mut NativeContext) -> bool {
         return false;
     };
 
+    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && matches!(site.kind, FaultKind::Memory { write: true, .. })
+    {
+        let fault_address = exception.exception_information[1] as u64;
+        state.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::WriteFault, site.guest_ip);
+        state.context.runtime.exit.arg0 = fault_address;
+        state.context.runtime.fault =
+            SynchronousFault::with_cause(TrapVector::Pf, ExceptionCause::MemoryProtection, 0b111);
+        native.pc = site.host_return;
+        return true;
+    }
+
     state.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, site.guest_ip);
     state.context.runtime.fault = match site.kind {
         FaultKind::Memory { write, .. } => {
@@ -115,4 +155,66 @@ pub fn reset(exception: &ExceptionRecord, native: &mut NativeContext) -> bool {
     };
     native.pc = site.host_return;
     true
+}
+
+pub fn raise_guest_fault() -> ! {
+    unsafe {
+        cross86_wow64_raise_fault();
+    }
+    unreachable!()
+}
+
+fn publish_guest_exception(record: &mut ExceptionRecord, context: &GuestContext) {
+    let fault = context.runtime.fault;
+    record.exception_flags = 0;
+    record.exception_address = context.rip as usize as *mut core::ffi::c_void;
+    record.number_parameters = 0;
+    record.exception_information = [0; 15];
+    record.exception_code = match fault.trap_vector() {
+        Some(TrapVector::De) => EXCEPTION_INT_DIVIDE_BY_ZERO,
+        Some(TrapVector::Db) => EXCEPTION_SINGLE_STEP,
+        Some(TrapVector::Bp) => {
+            record.number_parameters = 1;
+            EXCEPTION_BREAKPOINT
+        }
+        Some(TrapVector::Of) => EXCEPTION_INT_OVERFLOW,
+        Some(TrapVector::Br) => EXCEPTION_ARRAY_BOUNDS_EXCEEDED,
+        Some(TrapVector::Ud) => EXCEPTION_ILLEGAL_INSTRUCTION,
+        Some(TrapVector::Gp) => EXCEPTION_PRIV_INSTRUCTION,
+        Some(TrapVector::Pf) => {
+            record.number_parameters = 2;
+            record.exception_information[0] = usize::from(fault.error_code & (1 << 1) != 0);
+            record.exception_information[1] = context.runtime.exit.arg0 as usize;
+            EXCEPTION_ACCESS_VIOLATION
+        }
+        Some(TrapVector::Mf) => EXCEPTION_FLT_STACK_CHECK,
+        Some(TrapVector::Ac) => EXCEPTION_DATATYPE_MISALIGNMENT,
+        Some(TrapVector::Xm) => floating_exception(fault.exception_cause()),
+        None => EXCEPTION_ILLEGAL_INSTRUCTION,
+    };
+}
+
+fn floating_exception(cause: Option<ExceptionCause>) -> u32 {
+    match cause {
+        Some(ExceptionCause::FloatingDivideByZero) => EXCEPTION_FLT_DIVIDE_BY_ZERO,
+        Some(ExceptionCause::FloatingOverflow) => EXCEPTION_FLT_OVERFLOW,
+        Some(ExceptionCause::FloatingUnderflow) => EXCEPTION_FLT_UNDERFLOW,
+        Some(ExceptionCause::FloatingInexact) => EXCEPTION_FLT_INEXACT_RESULT,
+        Some(ExceptionCause::FloatingInvalid | ExceptionCause::Unspecified) | None => {
+            EXCEPTION_FLT_INVALID_OPERATION
+        }
+        Some(
+            ExceptionCause::DebugBreakpoint
+            | ExceptionCause::DebugSingleStep
+            | ExceptionCause::MemoryUnmapped
+            | ExceptionCause::MemoryProtection
+            | ExceptionCause::MemoryAlignment
+            | ExceptionCause::MemoryAddress
+            | ExceptionCause::MemoryObject,
+        ) => EXCEPTION_FLT_DENORMAL_OPERAND,
+    }
+}
+
+unsafe extern "C" {
+    fn cross86_wow64_raise_fault();
 }

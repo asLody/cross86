@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use backend_aarch64::cpuid::cross86_cpuid_helper;
 use runtime::context::{Gpr, GuestContext, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
-use runtime::execution::{ExitTag, IntegerDivide, LegacyStateFormat};
+use runtime::execution::{ExitRecord, ExitTag, IntegerDivide, LegacyStateFormat};
 use runtime::frontend::FrontendThread;
 use runtime::helpers::{integer_divide, restore_legacy_state, save_legacy_state};
 use runtime::{EngineThread, ExecutionResult};
@@ -193,8 +193,8 @@ impl ThreadState {
                     8,
                 );
             }
-            self.context.runtime.fault = Default::default();
         }
+        self.context.runtime.fault = Default::default();
     }
 
     pub fn store(&mut self, target: &mut Wow64Context) {
@@ -238,17 +238,34 @@ impl ThreadState {
 
     pub fn simulate(&mut self, cpu_area: &mut Wow64Context) {
         self.load(cpu_area);
+        unsafe {
+            write_tls(
+                TLS_CACHED_CALLRET,
+                self.context.runtime.callret_stack_ptr as usize,
+            );
+        }
         loop {
-            let execution = self
-                .runner
-                .run_block(&mut self.context)
-                .unwrap_or_else(|_| panic!("WoW64 translated execution failed"));
+            let code_write_retry = self.runner.code_write_retry_pending();
+            let execution = if code_write_retry {
+                self.runner.retry_code_write(&mut self.context)
+            } else {
+                self.runner.run_block(&mut self.context)
+            }
+            .unwrap_or_else(|_| panic!("WoW64 translated execution failed"));
+            if code_write_retry {
+                self.runner
+                    .pending_code_write()
+                    .complete_instruction_retry();
+            }
             if !self.handle_exit(execution) {
                 break;
             }
         }
         cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
         self.store(cpu_area);
+        if self.context.runtime.fault.is_generated() {
+            crate::exception::raise_guest_fault();
+        }
         self.control.park_if_requested();
     }
 
@@ -291,16 +308,27 @@ impl ThreadState {
                 unsafe {
                     integer_divide(&mut *self.context, exit.arg1, operation);
                 }
+                if self.context.runtime.fault.is_generated() {
+                    self.context.rip = exit.rip;
+                    self.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, exit.rip);
+                }
                 !self.context.runtime.fault.is_generated()
             }
             Some(ExitTag::StateSave | ExitTag::StateRestore) => self.handle_legacy_state(exit),
+            Some(ExitTag::WriteFault) => {
+                if self.runner.handle_smc_fault(exit.arg0) {
+                    self.context.runtime.fault = Default::default();
+                    true
+                } else {
+                    false
+                }
+            }
             Some(
                 ExitTag::Trap
                 | ExitTag::Debug
                 | ExitTag::EnvironmentCall
                 | ExitTag::Xsave
-                | ExitTag::Xrstor
-                | ExitTag::WriteFault,
+                | ExitTag::Xrstor,
             )
             | None => false,
         }
@@ -353,6 +381,13 @@ impl ThreadState {
         if let Some(cpu_area) = ntdll::current_cpu_area() {
             cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
             self.store(cpu_area);
+        }
+    }
+
+    pub fn restore_callret(&mut self) {
+        let cached = unsafe { read_tls(TLS_CACHED_CALLRET) } as u64;
+        if cached != 0 {
+            self.context.runtime.callret_stack_ptr = cached;
         }
     }
 
@@ -446,6 +481,10 @@ pub fn set_entry_context(context: *mut NativeContext) {
     unsafe {
         write_tls(TLS_ENTRY_CONTEXT, context as usize);
     }
+}
+
+pub fn entry_context() -> *mut NativeContext {
+    unsafe { read_tls(TLS_ENTRY_CONTEXT) as *mut NativeContext }
 }
 
 fn process() -> &'static Process {

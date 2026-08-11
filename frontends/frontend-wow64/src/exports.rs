@@ -85,7 +85,7 @@ pub unsafe extern "C" fn BTCpuGetContext(
     let Some(context) = (unsafe { context.as_mut() }) else {
         return STATUS_UNSUCCESSFUL;
     };
-    if target == ntdll::current_thread() {
+    if ntdll::is_current_thread(target) {
         if let Some(state) = thread::current() {
             state.store(context);
             return STATUS_SUCCESS;
@@ -104,14 +104,20 @@ pub unsafe extern "C" fn BTCpuSetContext(
     let Some(context) = (unsafe { context.as_ref() }) else {
         return STATUS_UNSUCCESSFUL;
     };
-    let status = ntdll::set_thread_context(target, context);
+    // The input may alias the target CPU area. Preserve it before the native
+    // setter merges partial state into that area. ThreadState::load applies
+    // ContextFlags as a partial update, so the JIT state remains authoritative
+    // for fields omitted by the caller.
+    let input = *context;
+    let status = ntdll::set_thread_context(target, &input);
     if status < 0 {
         return status;
     }
-    if target == ntdll::current_thread()
+    if ntdll::is_current_thread(target)
         && let Some(state) = thread::current()
     {
-        state.load(context);
+        state.restore_callret();
+        state.load(&input);
     }
     status
 }
@@ -126,7 +132,7 @@ pub unsafe extern "C" fn BTCpuResetToConsistentState(pointers: *mut ExceptionPoi
     let Some(pointers) = (unsafe { pointers.as_ref() }) else {
         return STATUS_SUCCESS;
     };
-    let Some(exception_record) = (unsafe { pointers.exception_record.as_ref() }) else {
+    let Some(exception_record) = (unsafe { pointers.exception_record.as_mut() }) else {
         return STATUS_SUCCESS;
     };
     let Some(native_context) = (unsafe { pointers.context_record.as_mut() }) else {

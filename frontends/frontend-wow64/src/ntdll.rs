@@ -57,11 +57,6 @@ struct ThreadBasicInformation {
 }
 
 #[inline]
-pub const fn current_thread() -> Handle {
-    CURRENT_THREAD
-}
-
-#[inline]
 pub fn current_teb() -> *mut u8 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -255,6 +250,10 @@ pub fn set_thread_context(thread: Handle, context: &Wow64Context) -> NtStatus {
 
 pub fn current_thread_id() -> usize {
     thread_id(CURRENT_THREAD).unwrap_or(0)
+}
+
+pub fn is_current_thread(thread: Handle) -> bool {
+    thread_id(thread).is_ok_and(|id| id == current_thread_id())
 }
 
 pub fn thread_id(thread: Handle) -> Result<usize, NtStatus> {

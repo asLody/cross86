@@ -15,3 +15,5 @@ fi
 mkdir -p "$out"
 "$cc" "$guest/hello.c" -O2 -o "$out/hello.exe"
 "$cc" "$guest/thread-context.c" -O2 -o "$out/thread-context.exe"
+"$cc" "$guest/exception.c" "$guest/exception.S" -O2 -o "$out/exception.exe"
+"$cc" "$guest/smc.c" -O2 -o "$out/smc.exe"

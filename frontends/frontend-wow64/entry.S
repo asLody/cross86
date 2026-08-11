@@ -18,6 +18,11 @@ BTCpuSimulate:
   ret
 .seh_endproc
 
+.global cross86_wow64_raise_fault
+cross86_wow64_raise_fault:
+  brk #0xc0df
+  ret
+
 .global __CxxFrameHandler3
 __CxxFrameHandler3:
   mov w0, wzr
