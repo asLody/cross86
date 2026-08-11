@@ -108,6 +108,21 @@ debug_rockstar() {
     \$result | ConvertTo-Json -Compress"
 }
 
+debug_rockstar_service() {
+  request_id="$(date +%s)-$$"
+  ps "\
+    Remove-Item -Force -ErrorAction SilentlyContinue '$remote_root\\debug-result.json'; \
+    @{ id = '$request_id'; action = 'attach-service' } | ConvertTo-Json -Compress | Set-Content '$remote_root\\debug-request.json'; \
+    & schtasks.exe /run /tn Cross86Arm64xDebug | Out-Null; \
+    if (\$LASTEXITCODE -ne 0) { throw 'could not start Cross86Arm64xDebug' }; \
+    for (\$i = 0; \$i -lt 100 -and !(Test-Path '$remote_root\\debug-result.json'); \$i++) { Start-Sleep -Milliseconds 50 }; \
+    if (!(Test-Path '$remote_root\\debug-result.json')) { throw 'debug task timed out' }; \
+    \$result = Get-Content -Raw '$remote_root\\debug-result.json' | ConvertFrom-Json; \
+    if (\$result.id -ne '$request_id') { throw 'stale debug result' }; \
+    if (!\$result.ok) { throw \$result.error }; \
+    \$result | ConvertTo-Json -Compress"
+}
+
 debug_cleanup() {
   request_id="$(date +%s)-$$"
   ps "\
@@ -144,6 +159,7 @@ environment:
   pull-dumps [dir]       copy Windows crash dumps to macOS
   clean-dumps            remove Windows crash dumps
   debug-rockstar <pid>   attach the constrained elevated Rockstar debugger
+  debug-rockstar-service start Rockstar Service and attach before clients connect
   debug-clean            stop Rockstar processes and the elevated debugger
 EOF
 }
@@ -216,6 +232,9 @@ case "$command" in
     ;;
   debug-rockstar)
     debug_rockstar "${1:?process id required}"
+    ;;
+  debug-rockstar-service)
+    debug_rockstar_service
     ;;
   debug-clean)
     debug_cleanup

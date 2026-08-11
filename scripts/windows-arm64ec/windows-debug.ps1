@@ -11,6 +11,34 @@ $resultTemp = "$resultPath.tmp"
 $debugger = "C:\Program Files\cross86\debugger\cdb.exe"
 $commands = "C:\Program Files\cross86\debugger\rockstar-debug.cdb"
 $launcher = "C:\Program Files\Rockstar Games\Launcher\Launcher.exe"
+$service = "C:\Program Files\Rockstar Games\Launcher\RockstarService.exe"
+$socialClubHelper = "C:\Program Files\Rockstar Games\Social Club\SocialClubHelper.exe"
+$serviceName = "Rockstar Service"
+
+function Start-RockstarDebugger([uint32]$pidValue) {
+    $process = Get-Process -Id $pidValue -ErrorAction Stop
+    $isLauncher = [string]::Equals(
+        $process.Path, $launcher, [StringComparison]::OrdinalIgnoreCase)
+    $isService = [string]::Equals(
+        $process.Path, $service, [StringComparison]::OrdinalIgnoreCase)
+    $isSocialClubHelper = [string]::Equals(
+        $process.Path, $socialClubHelper, [StringComparison]::OrdinalIgnoreCase)
+    if (!$isLauncher -and !$isService -and !$isSocialClubHelper) {
+        throw "process is not a Rockstar Launcher component"
+    }
+
+    $log = Join-Path $Root "rockstar-debug.txt"
+    $pipe = "cross86-rockstar-$pidValue"
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    $arguments = "-server npipe:pipe=$pipe -p $pidValue -logo `"$log`" -cf `"$commands`""
+    $debugProcess = Start-Process -FilePath $debugger -ArgumentList $arguments -PassThru
+    return @{
+        pid = $pidValue
+        debugger_pid = $debugProcess.Id
+        pipe = $pipe
+        log = $log
+    }
+}
 
 try {
     $request = Get-Content -Raw $requestPath | ConvertFrom-Json
@@ -25,31 +53,30 @@ try {
         Get-Process cdb -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -eq $debugger } |
             ForEach-Object { Stop-Process -Id $_.Id -Force; $stopped++ }
+        Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
         $result = @{ id = $id; ok = $true; stopped = $stopped }
     } elseif ($action -eq "attach") {
         $pidValue = [uint32]$request.pid
         if ($pidValue -eq 0) {
             throw "invalid process id"
         }
-
-        $process = Get-Process -Id $pidValue -ErrorAction Stop
-        if (![string]::Equals($process.Path, $launcher, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "process is not Rockstar Games Launcher"
+        $result = Start-RockstarDebugger $pidValue
+        $result.id = $id
+        $result.ok = $true
+    } elseif ($action -eq "attach-service") {
+        Start-Service -Name $serviceName
+        $serviceProcessId = 0
+        for ($i = 0; $i -lt 100 -and $serviceProcessId -eq 0; $i++) {
+            Start-Sleep -Milliseconds 50
+            $serviceProcessId = [uint32](Get-CimInstance Win32_Service -Filter `
+                "Name='$serviceName'").ProcessId
         }
-
-        $log = Join-Path $Root "rockstar-debug.txt"
-        $pipe = "cross86-rockstar-$pidValue"
-        Remove-Item -Force $log -ErrorAction SilentlyContinue
-        $arguments = "-server npipe:pipe=$pipe -p $pidValue -logo `"$log`" -cf `"$commands`""
-        $debugProcess = Start-Process -FilePath $debugger -ArgumentList $arguments -PassThru
-        $result = @{
-            id = $id
-            ok = $true
-            pid = $pidValue
-            debugger_pid = $debugProcess.Id
-            pipe = $pipe
-            log = $log
+        if ($serviceProcessId -eq 0) {
+            throw "Rockstar Service did not start"
         }
+        $result = Start-RockstarDebugger $serviceProcessId
+        $result.id = $id
+        $result.ok = $true
     } else {
         throw "invalid debug action"
     }
