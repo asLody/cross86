@@ -28,6 +28,15 @@
 .macro native_branch name
   b "#\name"
 .endm
+
+.macro ec_entry name
+.global \name
+.global "#\name"
+.global \name\().1
+\name:
+"#\name":
+\name\().1:
+.endm
 #else
 .macro native_func name
 .global \name
@@ -36,6 +45,11 @@
 
 .macro native_branch name
   b \name
+.endm
+
+.macro ec_entry name
+.global \name
+\name:
 .endm
 #endif
 
@@ -103,8 +117,7 @@ cross86_bitmap_word_missing:
 ExitToX64:
   str lr, [sp, #-8]!
 
-.global cross86_arm64ec_enter
-cross86_arm64ec_enter:
+ec_entry cross86_arm64ec_enter
   mov x12, sp
   mrs x14, nzcv
   ldr x17, [x18, #0x1788]
@@ -208,8 +221,7 @@ BeginSimulation:
   mov x14, x1
   b cross86_restore_frame
 
-.global cross86_arm64ec_resume
-cross86_arm64ec_resume:
+ec_entry cross86_arm64ec_resume
   b BeginSimulation
 
 cross86_restore_context:
