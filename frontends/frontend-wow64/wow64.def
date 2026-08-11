@@ -1,0 +1,5 @@
+LIBRARY wow64.dll
+
+EXPORTS
+  Wow64ProcessPendingCrossProcessItems @19
+  Wow64SystemServiceEx @26

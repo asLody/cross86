@@ -71,6 +71,17 @@ const AAPCS64_JIT_ABI: JitCallingConvention = JitCallingConvention {
     },
 };
 
+// Windows reserves x18 as the platform register carrying the current TEB.
+// Dynamic scratch registers supplement these fixed temporaries when lowering
+// needs more than the four volatile argument registers.
+const WINDOWS_ARM64_JIT_ABI: JitCallingConvention = JitCallingConvention {
+    codegen: CodegenRegisters {
+        scratch_gprs: register_mask(&[0, 1, 2, 3]),
+        ..AAPCS64_JIT_ABI.codegen
+    },
+    ..AAPCS64_JIT_ABI
+};
+
 // Keep the translated x64 register view compatible with the Windows translator:
 // volatile boundary registers move to their long-lived translated locations,
 // while x64 nonvolatile registers and vectors retain their ARM64EC locations.
@@ -104,12 +115,18 @@ const ARM64EC_JIT_ABI: JitCallingConvention = JitCallingConvention {
 #[cfg(target_arch = "arm64ec")]
 pub(crate) const JIT_ABI: JitCallingConvention = ARM64EC_JIT_ABI;
 
-#[cfg(not(target_arch = "arm64ec"))]
+#[cfg(all(not(target_arch = "arm64ec"), target_os = "windows"))]
+pub(crate) const JIT_ABI: JitCallingConvention = WINDOWS_ARM64_JIT_ABI;
+
+#[cfg(all(not(target_arch = "arm64ec"), not(target_os = "windows")))]
 pub(crate) const JIT_ABI: JitCallingConvention = AAPCS64_JIT_ABI;
 
 const _: () = {
     validate(AAPCS64_JIT_ABI);
+    validate(WINDOWS_ARM64_JIT_ABI);
     validate(ARM64EC_JIT_ABI);
+    assert!(WINDOWS_ARM64_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
+    assert!(WINDOWS_ARM64_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
     assert!(ARM64EC_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
     assert!(ARM64EC_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
 };

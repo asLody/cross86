@@ -1,5 +1,18 @@
 #![no_std]
-#![forbid(unsafe_op_in_unsafe_fn)]
 #![allow(missing_docs)]
 
-// Placeholder frontend crate: intentionally no implementation.
+//! Native AArch64 WoW64 binary-translation module for Wine.
+
+extern crate alloc;
+
+mod abi;
+#[cfg(not(test))]
+mod allocator;
+mod exception;
+mod exports;
+mod memory;
+mod ntdll;
+mod process;
+mod thread;
+
+pub use exports::*;

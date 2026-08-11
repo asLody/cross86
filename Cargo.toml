@@ -18,6 +18,7 @@ members = [
   "crates/translation-trace",
   "frontends/frontend-arm64ec",
   "frontends/frontend-linux",
+  "frontends/frontend-wow64",
 ]
 
 [workspace.package]

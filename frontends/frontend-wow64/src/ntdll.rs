@@ -1,0 +1,421 @@
+use core::arch::asm;
+use core::ffi::{c_char, c_void};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use runtime::code::CodeHeapPlatform;
+use runtime::memory::{MemoryPerms, SmcPlatform};
+
+use crate::abi::{Handle, MemoryBasicInformation, NativeContext, NtStatus, Wow64Context};
+
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_RELEASE: u32 = 0x8000;
+pub const PAGE_NOACCESS: u32 = 0x01;
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_EXECUTE: u32 = 0x10;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+const CURRENT_PROCESS: Handle = usize::MAX as Handle;
+const CURRENT_THREAD: Handle = (usize::MAX - 1) as Handle;
+const MEMORY_BASIC_INFORMATION: u32 = 0;
+const PROCESS_FEX_HARDWARE_TSO: u32 = 2000;
+
+type UnixCallDispatcher = unsafe extern "C" fn(u64, u32, *mut c_void) -> u64;
+
+static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+#[repr(C)]
+struct ListEntry {
+    next: *mut ListEntry,
+    previous: *mut ListEntry,
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[inline]
+pub const fn current_thread() -> Handle {
+    CURRENT_THREAD
+}
+
+#[inline]
+pub fn current_teb() -> *mut u8 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let teb: *mut u8;
+        asm!("mov {teb}, x18", teb = out(reg) teb, options(nomem, nostack, preserves_flags));
+        teb
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        ptr::null_mut()
+    }
+}
+
+pub fn wow_teb() -> u64 {
+    let teb = current_teb();
+    if teb.is_null() {
+        return 0;
+    }
+    let offset = unsafe { teb.add(0x180c).cast::<i32>().read_unaligned() };
+    teb.wrapping_offset(offset as isize) as u64
+}
+
+pub fn heap_alloc(size: usize) -> *mut u8 {
+    let heap = process_heap();
+    unsafe { RtlAllocateHeap(heap, 0, size.max(1)).cast() }
+}
+
+pub unsafe fn heap_free(address: *mut u8) {
+    if !address.is_null() {
+        unsafe {
+            RtlFreeHeap(process_heap(), 0, address.cast());
+        }
+    }
+}
+
+pub fn terminate_process(status: u32) -> ! {
+    unsafe {
+        NtTerminateProcess(CURRENT_PROCESS, status as i32);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn allocate(size: usize, protection: u32) -> Option<usize> {
+    let mut address = ptr::null_mut();
+    let mut region_size = size;
+    let status = unsafe {
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut address,
+            0,
+            &mut region_size,
+            MEM_RESERVE | MEM_COMMIT,
+            protection,
+        )
+    };
+    (status >= 0).then_some(address as usize)
+}
+
+pub fn allocate_bop() -> Option<usize> {
+    let mut address = ptr::null_mut();
+    let mut region_size = 4;
+    let status = unsafe {
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut address,
+            (1_u64 << 31) - 1,
+            &mut region_size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    (status >= 0 && address as usize <= u32::MAX as usize).then_some(address as usize)
+}
+
+pub fn free(address: usize) -> bool {
+    let mut address = address as *mut c_void;
+    let mut size = 0;
+    unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) >= 0 }
+}
+
+pub fn protect(address: usize, size: usize, protection: u32) -> Result<u32, NtStatus> {
+    let mut address = address as *mut c_void;
+    let mut size = size;
+    let mut old = 0;
+    let status = unsafe {
+        NtProtectVirtualMemory(
+            CURRENT_PROCESS,
+            &mut address,
+            &mut size,
+            protection,
+            &mut old,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(old) }
+}
+
+pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
+    let mut info = unsafe { core::mem::zeroed() };
+    let mut returned = 0;
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            CURRENT_PROCESS,
+            address as *const c_void,
+            MEMORY_BASIC_INFORMATION,
+            (&mut info as *mut MemoryBasicInformation).cast(),
+            core::mem::size_of::<MemoryBasicInformation>(),
+            &mut returned,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(info) }
+}
+
+pub fn read_memory(address: u64, bytes: &mut [u8]) -> Result<(), NtStatus> {
+    let mut read = 0;
+    let status = unsafe {
+        NtReadVirtualMemory(
+            CURRENT_PROCESS,
+            address as *const c_void,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut read,
+        )
+    };
+    if status < 0 || read != bytes.len() {
+        Err(if status < 0 { status } else { -1 })
+    } else {
+        Ok(())
+    }
+}
+
+pub fn write_memory(address: u64, bytes: &[u8]) -> Result<(), NtStatus> {
+    let mut written = 0;
+    let status = unsafe {
+        NtWriteVirtualMemory(
+            CURRENT_PROCESS,
+            address as *mut c_void,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &mut written,
+        )
+    };
+    if status < 0 || written != bytes.len() {
+        Err(if status < 0 { status } else { -1 })
+    } else {
+        Ok(())
+    }
+}
+
+pub fn flush_instruction_cache(address: usize, size: usize) {
+    unsafe {
+        NtFlushInstructionCache(CURRENT_PROCESS, address as *const c_void, size);
+    }
+}
+
+pub fn enable_hardware_tso() -> bool {
+    let enabled = 1_u32;
+    unsafe {
+        NtSetInformationProcess(
+            CURRENT_PROCESS,
+            PROCESS_FEX_HARDWARE_TSO,
+            (&enabled as *const u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+        ) >= 0
+    }
+}
+
+pub unsafe fn continue_execution(context: *mut NativeContext) -> ! {
+    unsafe {
+        NtContinue(context, 0);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn current_cpu_area() -> Option<&'static mut Wow64Context> {
+    let mut area = ptr::null_mut();
+    let status = unsafe { RtlWow64GetCurrentCpuArea(ptr::null_mut(), &mut area, ptr::null_mut()) };
+    (status >= 0).then(|| unsafe { &mut *area.cast::<Wow64Context>() })
+}
+
+pub fn get_thread_context(thread: Handle, context: &mut Wow64Context) -> NtStatus {
+    unsafe { RtlWow64GetThreadContext(thread, context) }
+}
+
+pub fn set_thread_context(thread: Handle, context: &Wow64Context) -> NtStatus {
+    unsafe { RtlWow64SetThreadContext(thread, context) }
+}
+
+pub fn pending_cross_process_items() {
+    unsafe {
+        Wow64ProcessPendingCrossProcessItems();
+    }
+}
+
+pub fn system_service(number: u32, args: *const u32) -> u32 {
+    unsafe { Wow64SystemServiceEx(number, args) }
+}
+
+pub fn unix_call_dispatcher() -> Option<UnixCallDispatcher> {
+    let module = ntdll_module();
+    if module.is_null() {
+        return None;
+    }
+    let symbol = unsafe {
+        RtlFindExportedRoutineByName(module, b"__wine_unix_call_dispatcher\0".as_ptr().cast())
+    };
+    if symbol.is_null() {
+        return None;
+    }
+    let dispatcher = unsafe { symbol.cast::<UnixCallDispatcher>().read() };
+    Some(dispatcher)
+}
+
+#[must_use]
+pub fn code_heap_platform() -> CodeHeapPlatform {
+    CodeHeapPlatform {
+        page_size: || 4096,
+        map_exec_region: |size| allocate(size, PAGE_EXECUTE_READWRITE),
+        unmap_exec_region: |address, _| free(address),
+        protect_guard_page: |address, size| {
+            let _ = protect(address, size, PAGE_NOACCESS);
+        },
+        begin_write_window: || {},
+        end_write_window: || {},
+        sync_instruction_visibility: flush_instruction_cache,
+    }
+}
+
+#[must_use]
+pub fn smc_platform() -> SmcPlatform {
+    SmcPlatform {
+        page_size: || 4096,
+        protect_page: |address, size, perms| {
+            let protection = if perms.contains(MemoryPerms::EXEC) {
+                PAGE_EXECUTE_READ
+            } else {
+                PAGE_READONLY
+            };
+            protect(address, size, protection).is_ok()
+        },
+        restore_page: |address, size, perms| {
+            let protection = if perms.contains(MemoryPerms::EXEC) {
+                PAGE_EXECUTE_READWRITE
+            } else {
+                PAGE_READWRITE
+            };
+            protect(address, size, protection).is_ok()
+        },
+    }
+}
+
+fn process_heap() -> *mut c_void {
+    let cached = PROCESS_HEAP.load(Ordering::Acquire);
+    if !cached.is_null() {
+        return cached;
+    }
+    let teb = current_teb();
+    let peb = unsafe { teb.add(0x60).cast::<*mut u8>().read() };
+    let heap = unsafe { peb.add(0x30).cast::<*mut c_void>().read() };
+    PROCESS_HEAP.store(heap, Ordering::Release);
+    heap
+}
+
+fn ntdll_module() -> *mut c_void {
+    let teb = current_teb();
+    if teb.is_null() {
+        return ptr::null_mut();
+    }
+    let peb = unsafe { teb.add(0x60).cast::<*mut u8>().read() };
+    if peb.is_null() {
+        return ptr::null_mut();
+    }
+    let loader = unsafe { peb.add(0x18).cast::<*mut u8>().read() };
+    if loader.is_null() {
+        return ptr::null_mut();
+    }
+    let head = unsafe { loader.add(0x10).cast::<ListEntry>() };
+    let mut link = unsafe { (*head).next };
+    for _ in 0..64 {
+        if link.is_null() || core::ptr::eq(link, head) {
+            break;
+        }
+        let entry = link.cast::<u8>();
+        let name = unsafe { &*entry.add(0x58).cast::<UnicodeString>() };
+        if unicode_name_eq(name, b"ntdll.dll") {
+            return unsafe { entry.add(0x30).cast::<*mut c_void>().read() };
+        }
+        link = unsafe { (*link).next };
+    }
+    ptr::null_mut()
+}
+
+fn unicode_name_eq(name: &UnicodeString, expected: &[u8]) -> bool {
+    if name.buffer.is_null() || name.length as usize != expected.len() * 2 {
+        return false;
+    }
+    expected.iter().enumerate().all(|(index, expected)| {
+        let actual = unsafe { name.buffer.add(index).read() };
+        actual <= u8::MAX as u16
+            && (actual as u8).to_ascii_lowercase() == expected.to_ascii_lowercase()
+    })
+}
+
+unsafe extern "system" {
+    fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
+    fn RtlFreeHeap(heap: *mut c_void, flags: u32, address: *mut c_void) -> u8;
+    fn NtTerminateProcess(process: Handle, status: NtStatus) -> NtStatus;
+    fn NtAllocateVirtualMemory(
+        process: Handle,
+        address: *mut *mut c_void,
+        zero_bits: u64,
+        size: *mut usize,
+        allocation_type: u32,
+        protection: u32,
+    ) -> NtStatus;
+    fn NtFreeVirtualMemory(
+        process: Handle,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        free_type: u32,
+    ) -> NtStatus;
+    fn NtProtectVirtualMemory(
+        process: Handle,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        new_protection: u32,
+        old_protection: *mut u32,
+    ) -> NtStatus;
+    fn NtQueryVirtualMemory(
+        process: Handle,
+        address: *const c_void,
+        information_class: u32,
+        information: *mut c_void,
+        information_length: usize,
+        return_length: *mut usize,
+    ) -> NtStatus;
+    fn NtReadVirtualMemory(
+        process: Handle,
+        address: *const c_void,
+        buffer: *mut c_void,
+        size: usize,
+        bytes_read: *mut usize,
+    ) -> NtStatus;
+    fn NtWriteVirtualMemory(
+        process: Handle,
+        address: *mut c_void,
+        buffer: *const c_void,
+        size: usize,
+        bytes_written: *mut usize,
+    ) -> NtStatus;
+    fn NtFlushInstructionCache(process: Handle, address: *const c_void, size: usize) -> NtStatus;
+    fn NtSetInformationProcess(
+        process: Handle,
+        information_class: u32,
+        information: *const c_void,
+        information_length: u32,
+    ) -> NtStatus;
+    fn NtContinue(context: *mut NativeContext, alertable: u8) -> NtStatus;
+    fn RtlWow64GetCurrentCpuArea(
+        machine: *mut u16,
+        context: *mut *mut c_void,
+        context_ex: *mut *mut c_void,
+    ) -> NtStatus;
+    fn RtlWow64GetThreadContext(thread: Handle, context: *mut Wow64Context) -> NtStatus;
+    fn RtlWow64SetThreadContext(thread: Handle, context: *const Wow64Context) -> NtStatus;
+    fn RtlFindExportedRoutineByName(module: *mut c_void, name: *const c_char) -> *mut c_void;
+
+    fn Wow64SystemServiceEx(number: u32, args: *const u32) -> u32;
+    fn Wow64ProcessPendingCrossProcessItems();
+}
