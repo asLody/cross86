@@ -37,8 +37,10 @@ impl CodeSource for Code<'_> {
     }
 
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
-        let start =
-            usize::try_from(guest_rip - self.rip).map_err(|_| FrontendMemoryError::Fault)?;
+        let start = guest_rip
+            .checked_sub(self.rip)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(FrontendMemoryError::Fault)?;
         let source = self
             .bytes
             .get(start..start.saturating_add(dst.len()))
@@ -549,7 +551,7 @@ fn rep_stos_fault_flags_survive_fixed_rdi_rebinding() {
     assert!(
         value
             .as_register()
-            .is_none_or(|(register, _, _)| register.index() != JIT_ABI.guest[7]),
+            .is_none_or(|(register, _, _)| register.index() != JIT_ABI.guest.gprs[7]),
         "the old RDI value must move before the fixed register is rebound",
     );
 }
@@ -705,8 +707,8 @@ fn multiblock_compilation_has_one_runtime_entry() {
 #[test]
 fn unproven_call_continuation_remains_external() {
     let output = compile_multiblock(&[
-        0xe8, 0x7b, 0, 0, 0,    // call 0x1080
-        0xcf, // inline payload that happens to decode as iretd
+        0xe8, 0x7b, 0, 0, 0, // call 0x1080
+        0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc0, // unsupported vaddps zmm0,zmm0,zmm0
     ]);
     let entries = CompileOutput::entrypoints(&output);
 
@@ -946,7 +948,7 @@ struct PinnedMachineState;
 
 impl MachineState for PinnedMachineState {
     fn gpr(&self, index: u8) -> Option<u64> {
-        Some(u64::from(index == JIT_ABI.guest[0]) * 7)
+        Some(u64::from(index == JIT_ABI.guest.gprs[0]) * 7)
     }
 
     fn pstate(&self) -> Option<u64> {

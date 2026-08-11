@@ -76,110 +76,121 @@ where
     }
     guest_context.runtime.jit_miss_link_site = 0;
     let thread = unsafe { &mut *thread_ptr.cast::<EngineThread<'_, B, F, T>>() };
-    let link_site = link_site_addr(record_ptr);
-    if let Some(site_addr) = link_site {
-        let Some(exit) = thread.engine.backend.link_exit(site_addr) else {
+    thread.frontend_thread.leave_translated_code();
+    let resolved = (|| {
+        let link_site = link_site_addr(record_ptr);
+        if let Some(site_addr) = link_site {
+            let Some(exit) = thread.engine.backend.link_exit(site_addr) else {
+                return 0;
+            };
+            set_link_exit_record(guest_context, exit.target_rip, exit.exit_rip, exit.exit_tag);
+            guest_context.runtime.jit_miss_link_site = site_addr;
+        } else if let Some(exit_tag) = cached_exit_tag(record_ptr) {
+            let target_rip = guest_context.rip;
+            guest_context.runtime.exit = ExitRecord {
+                tag: exit_tag as u8,
+                flags: EXIT_RECORD_VALID,
+                reserved: 0,
+                rip: target_rip,
+                arg0: 0,
+                arg1: 0,
+            };
+        } else if !record_ptr.is_null() {
+            return 0;
+        }
+
+        let Some(exit_tag) = guest_context.runtime.exit.exit_tag() else {
             return 0;
         };
-        set_link_exit_record(guest_context, exit.target_rip, exit.exit_rip, exit.exit_tag);
-        guest_context.runtime.jit_miss_link_site = site_addr;
-    } else if let Some(exit_tag) = cached_exit_tag(record_ptr) {
-        let target_rip = guest_context.rip;
-        guest_context.runtime.exit = ExitRecord {
-            tag: exit_tag as u8,
-            flags: EXIT_RECORD_VALID,
-            reserved: 0,
-            rip: target_rip,
-            arg0: 0,
-            arg1: 0,
+        if matches!(
+            exit_tag,
+            ExitTag::Syscall
+                | ExitTag::Cpuid
+                | ExitTag::Xgetbv
+                | ExitTag::Xsave
+                | ExitTag::Xrstor
+                | ExitTag::StateSave
+                | ExitTag::StateRestore
+                | ExitTag::EnvironmentCall
+                | ExitTag::IntegerDivide
+                | ExitTag::WriteFault
+                | ExitTag::Trap
+        ) {
+            return 0;
+        }
+        let target_rip = if guest_context.runtime.exit.next_rip_in_arg0() {
+            guest_context.runtime.exit.arg0
+        } else {
+            guest_context.runtime.exit.rip
         };
-    } else if !record_ptr.is_null() {
-        return 0;
-    }
-
-    let Some(exit_tag) = guest_context.runtime.exit.exit_tag() else {
-        return 0;
-    };
-    if matches!(
-        exit_tag,
-        ExitTag::Syscall
-            | ExitTag::Cpuid
-            | ExitTag::Xgetbv
-            | ExitTag::Xsave
-            | ExitTag::Xrstor
-            | ExitTag::StateSave
-            | ExitTag::StateRestore
-            | ExitTag::EnvironmentCall
-            | ExitTag::IntegerDivide
-            | ExitTag::WriteFault
-            | ExitTag::Trap
-    ) {
-        return 0;
-    }
-    let target_rip = if guest_context.runtime.exit.next_rip_in_arg0() {
-        guest_context.runtime.exit.arg0
-    } else {
-        guest_context.runtime.exit.rip
-    };
-    if cached_exit_tag(record_ptr).is_some() {
-        thread.ret_cache.note_miss(target_rip);
-        guest_context.runtime.ret_cache_ptr = thread.ret_cache.as_ptr() as u64;
-        guest_context.runtime.ret_cache_mask = thread.ret_cache.scaled_mask();
-    }
-    let target_guest_mode = thread.guest_mode_for_context(guest_context);
-    if target_guest_mode == GuestMode::X86_64 && !is_canonical_x86_64(target_rip) {
-        let source_rip = guest_context.runtime.exit.rip;
-        guest_context.rip = source_rip;
-        guest_context.runtime.exit = ExitRecord {
-            tag: ExitTag::Trap as u8,
-            flags: EXIT_RECORD_VALID,
-            reserved: 0,
-            rip: source_rip,
-            arg0: 0,
-            arg1: target_rip,
-        };
-        guest_context.runtime.fault = SynchronousFault::exception(TrapVector::Gp);
-        return 0;
-    }
-    guest_context.rip = target_rip;
-    thread.callret_stack_ptr = guest_context.runtime.callret_stack_ptr;
-    let target_budget = thread.engine.config.block_budget;
-    let target_context = thread.refresh_translation_context(guest_context);
-    let target_domain = thread
-        .engine
-        .domain_for_context(target_guest_mode, target_context);
-    if !thread.can_link_transfer(guest_context, target_guest_mode) {
-        return 0;
-    }
-    if thread
-        .resolve_direct_link_target_in(target_rip, target_guest_mode, target_context, target_budget)
-        .is_none()
-    {
-        return 0;
-    };
-    let snapshot = thread.engine.cache.link_snapshot();
-    let key = CacheKey {
-        guest_rip: target_rip,
-        domain: target_domain,
-    };
-    let Some(link_entry) = snapshot.lookup_direct_link_target(key) else {
-        return 0;
-    };
-    let Some(link) = LinkTarget::from_block(link_entry.block, exit_tag == ExitTag::Call) else {
-        return 0;
-    };
-    let link_site = guest_context.runtime.jit_miss_link_site;
-    if link_site != 0 {
-        thread
+        if cached_exit_tag(record_ptr).is_some() {
+            thread.ret_cache.note_miss(target_rip);
+            guest_context.runtime.ret_cache_ptr = thread.ret_cache.as_ptr() as u64;
+            guest_context.runtime.ret_cache_mask = thread.ret_cache.scaled_mask();
+        }
+        let target_guest_mode = thread.guest_mode_for_context(guest_context);
+        if target_guest_mode == GuestMode::X86_64 && !is_canonical_x86_64(target_rip) {
+            let source_rip = guest_context.runtime.exit.rip;
+            guest_context.rip = source_rip;
+            guest_context.runtime.exit = ExitRecord {
+                tag: ExitTag::Trap as u8,
+                flags: EXIT_RECORD_VALID,
+                reserved: 0,
+                rip: source_rip,
+                arg0: 0,
+                arg1: target_rip,
+            };
+            guest_context.runtime.fault = SynchronousFault::exception(TrapVector::Gp);
+            return 0;
+        }
+        guest_context.rip = target_rip;
+        thread.callret_stack_ptr = guest_context.runtime.callret_stack_ptr;
+        let target_budget = thread.engine.config.block_budget;
+        let target_context = thread.refresh_translation_context(guest_context);
+        let target_domain = thread
             .engine
-            .backend
-            .patch_direct_call_site(link_site, link.link_entry, link.cache_entry);
-        guest_context.runtime.jit_miss_link_site = 0;
-    }
-    let _ = thread.update_fast_cache_entry(link.block);
-    thread.prepare_guest_context(guest_context);
-    guest_context.runtime.exit.arg1 = 0;
-    link.entry
+            .domain_for_context(target_guest_mode, target_context);
+        if !thread.can_link_transfer(guest_context, target_guest_mode) {
+            return 0;
+        }
+        if thread
+            .resolve_direct_link_target_in(
+                target_rip,
+                target_guest_mode,
+                target_context,
+                target_budget,
+            )
+            .is_none()
+        {
+            return 0;
+        };
+        let snapshot = thread.engine.cache.link_snapshot();
+        let key = CacheKey {
+            guest_rip: target_rip,
+            domain: target_domain,
+        };
+        let Some(link_entry) = snapshot.lookup_direct_link_target(key) else {
+            return 0;
+        };
+        let Some(link) = LinkTarget::from_block(link_entry.block, exit_tag == ExitTag::Call) else {
+            return 0;
+        };
+        let link_site = guest_context.runtime.jit_miss_link_site;
+        if link_site != 0 {
+            thread.engine.backend.patch_direct_call_site(
+                link_site,
+                link.link_entry,
+                link.cache_entry,
+            );
+            guest_context.runtime.jit_miss_link_site = 0;
+        }
+        let _ = thread.update_fast_cache_entry(link.block);
+        thread.prepare_guest_context(guest_context);
+        guest_context.runtime.exit.arg1 = 0;
+        link.entry
+    })();
+    thread.frontend_thread.enter_translated_code();
+    resolved
 }
 
 #[inline]

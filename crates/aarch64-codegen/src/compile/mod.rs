@@ -411,6 +411,34 @@ pub struct CompileConfig {
     prologue_words: Option<fn(u32) -> Option<usize>>,
     prologue_extra_words: usize,
     native_flags: Option<NativeFlags>,
+    call_clobbers: CallClobbers,
+}
+
+/// JIT values carried in registers that a native helper call may overwrite.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CallClobbers {
+    gprs: RegisterSet<GprClass>,
+    vectors: RegisterSet<VectorClass>,
+}
+
+impl CallClobbers {
+    pub const NONE: Self = Self {
+        gprs: RegisterSet::EMPTY,
+        vectors: RegisterSet::EMPTY,
+    };
+
+    #[must_use]
+    pub const fn new(gprs: RegisterSet<GprClass>, vectors: RegisterSet<VectorClass>) -> Self {
+        Self { gprs, vectors }
+    }
+
+    #[must_use]
+    const fn union(self, other: Self) -> Self {
+        Self {
+            gprs: self.gprs.union(other.gprs),
+            vectors: self.vectors.union(other.vectors),
+        }
+    }
 }
 
 /// Fixed-point conversion from the host architectural counter to guest ticks.
@@ -499,6 +527,7 @@ impl CompileConfig {
                 prologue_words: None,
                 prologue_extra_words: 0,
                 native_flags: None,
+                call_clobbers: CallClobbers::NONE,
             })
         }
     }
@@ -506,6 +535,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_features(mut self, features: Aarch64Features) -> Self {
         self.features = features;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_call_clobbers(mut self, clobbers: CallClobbers) -> Self {
+        self.call_clobbers = self.call_clobbers.union(clobbers);
         self
     }
 
@@ -531,6 +566,16 @@ impl CompileConfig {
         }
         self.gprs.allocatable = self.gprs.allocatable.difference(fixed_gprs);
         self.vectors.allocatable = self.vectors.allocatable.difference(fixed_vectors);
+        self.call_clobbers = self.call_clobbers.union(CallClobbers::new(
+            fixed_gprs
+                .union(self.gprs.allocatable)
+                .union(self.gprs.scratch)
+                .with(self.state_base)
+                .with(self.result),
+            fixed_vectors
+                .union(self.vectors.allocatable)
+                .union(self.vectors.scratch),
+        ));
         self.native_flags = Some(native_flags);
         Ok(self)
     }
@@ -538,6 +583,10 @@ impl CompileConfig {
     fn flags(self) -> NativeFlags {
         self.native_flags
             .unwrap_or_else(|| unreachable!("state bindings must be applied before lowering"))
+    }
+
+    const fn call_clobbers(self) -> CallClobbers {
+        self.call_clobbers
     }
 
     #[must_use]
@@ -754,6 +803,7 @@ pub fn compile_value<B: StateBindings>(
     let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
     let capacity = reserved_body_word_offset
         .saturating_add(retained.saturating_mul(16))
+        .saturating_add(lowering_word_overhead(superblock))
         .saturating_add(8)
         .max(1);
     let mut words = vec![0; capacity];
@@ -802,50 +852,14 @@ pub fn compile_with<B: StateBindings>(
         .and_then(|count| count.checked_mul(16))
         .ok_or(CompileError::CodeTooLarge)?;
     let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
-    let x87_words = superblock
-        .instruction_slice()
-        .iter()
-        .map(|instruction| match instruction.opcode() {
-            Opcode::X87Push
-            | Opcode::X87PushConstant
-            | Opcode::X87CopyPush
-            | Opcode::X87LoadInteger => 48,
-            Opcode::X87BinaryValue | Opcode::X87BinaryInteger | Opcode::X87StoreStack => 64,
-            Opcode::X87CompareStack
-            | Opcode::X87CompareValue
-            | Opcode::X87CompareInteger
-            | Opcode::X87StoreMemory
-            | Opcode::X87StoreInteger
-            | Opcode::X87Unary
-            | Opcode::X87Test => 48,
-            Opcode::X87ConditionalMove => 64,
-            Opcode::X87Stack
-                if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {
-                    operation.action() == aarch64_ir::X87StackAction::Exchange
-                        && operation.index() != aarch64_ir::X87StackIndex::TOP
-                }) =>
-            {
-                64
-            }
-            Opcode::X87SetCondition
-            | Opcode::X87Stack
-            | Opcode::X87ClearTags
-            | Opcode::X87ReadStack
-            | Opcode::X87ReadStatus
-            | Opcode::X87WriteControl
-            | Opcode::X87ClearExceptions
-            | Opcode::X87Initialize
-            | Opcode::X87Complex => 16,
-            _ => 0,
-        })
-        .sum::<usize>();
+    let lowering_words = lowering_word_overhead(superblock);
     let capacity = reserved_body_word_offset
         .saturating_add(
             retained
                 .saturating_mul(16)
                 .saturating_add(superblock.value_count().saturating_mul(8))
                 .saturating_add(layout.blocks().len().saturating_mul(8))
-                .saturating_add(x87_words)
+                .saturating_add(lowering_words)
                 .saturating_add(16),
         )
         .max(1);
@@ -904,6 +918,15 @@ pub fn compile_with<B: StateBindings>(
     allocation.recycle(pool);
     layout.recycle(pool);
     Ok(code)
+}
+
+fn lowering_word_overhead(superblock: &SuperBlock) -> usize {
+    superblock
+        .instruction_slice()
+        .iter()
+        .copied()
+        .map(lower::word_overhead)
+        .sum()
 }
 
 #[inline]

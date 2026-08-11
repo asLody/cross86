@@ -65,7 +65,7 @@ impl LiftCtx<'_, '_> {
                 .write_gpr(self.block, self.source, high_output, high)?;
         }
         match operation {
-            WideMultiplySem::Signed => self.signed_multiply_flags(lhs, rhs, ty),
+            WideMultiplySem::Signed => self.signed_multiply_flags(lhs, rhs, low, ty),
             WideMultiplySem::Unsigned => {
                 let flags = self.unsigned_mul_rflags(high, ty)?;
                 self.unsigned_multiply_flags(flags, high)
@@ -116,6 +116,6 @@ impl LiftCtx<'_, '_> {
         };
         let value = self.block.mul(self.source, lhs, rhs, dst.ty())?;
         self.state.write_gpr(self.block, self.source, dst, value)?;
-        self.signed_multiply_flags(lhs, rhs, dst.ty())
+        self.signed_multiply_flags(lhs, rhs, value, dst.ty())
     }
 }

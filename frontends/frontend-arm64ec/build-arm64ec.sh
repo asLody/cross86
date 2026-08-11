@@ -14,11 +14,13 @@ export CC_arm64ec_pc_windows_msvc="$clang"
 export AR_arm64ec_pc_windows_msvc="$toolchain/bin/llvm-lib"
 export ARFLAGS_arm64ec_pc_windows_msvc="/machine:arm64ec"
 
-cargo build \
+cargo_args=(
   --manifest-path "$root/Cargo.toml" \
   --package frontend-arm64ec \
   --target "$target" \
-  ${CARGO_PROFILE_FLAG:-}
+  --profile "$profile"
+)
+cargo build "${cargo_args[@]}"
 
 out="$root/target/$target/$profile"
 mkdir -p "$out"

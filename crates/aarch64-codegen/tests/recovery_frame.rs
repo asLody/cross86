@@ -6,8 +6,8 @@ use aarch64_codegen::{
 };
 use aarch64_ir::{
     AccessSize, Alignment, ExitReason, ExitTarget, FaultMode, GuestMode, GuestSource, MemoryAccess,
-    MemoryOffset, MemoryOperand, MemoryOrder, RecoveryFlags, RecoveryValue, RestartMode, StateSlot,
-    SuperBlockBuilder, Type, optimize,
+    MemoryOffset, MemoryOperand, MemoryOrder, PackedStringControl, RecoveryFlags, RecoveryValue,
+    RestartMode, StateSlot, StringCompareAccess, StringRepeat, SuperBlockBuilder, Type, optimize,
 };
 
 struct MemoryBindings;
@@ -33,8 +33,12 @@ impl StateBindings for MemoryBindings {
             .then(|| StateBinding::Memory(StateOffset::new(u32::from(index).saturating_mul(8))))
     }
 
-    fn vector(&self, _slot: StateSlot, _ty: Type) -> Option<StateBinding<VectorRegister>> {
-        None
+    fn vector(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<VectorRegister>> {
+        let StateSlot::Vector(index) = slot else {
+            return None;
+        };
+        (ty == Type::V128)
+            .then(|| StateBinding::Memory(StateOffset::new(0x100 + u32::from(index) * 16)))
     }
 }
 
@@ -175,6 +179,167 @@ fn recovery_aliases_read_the_original_guest_register() {
 
     assert_eq!(code.recovery_values().len(), 1);
     assert_eq!(code.recovery_values()[0].value().as_guest_gpr(), Some(1));
+}
+
+#[test]
+fn string_compare_fits_two_vector_scratch_registers() {
+    let mut builder =
+        SuperBlockBuilder::new(GuestMode::X86_64).unwrap_or_else(|error| panic!("{error:?}"));
+    let entry = builder.entry();
+    let source = builder
+        .add_source(GuestSource::new(0x3000))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let mut block = builder
+        .block(entry)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let source_address = block
+        .immediate(source, Type::I64, 0x4000)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let destination_address = block
+        .immediate(source, Type::I64, 0x5000)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let count = block
+        .immediate(source, Type::I64, 4)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let step = block
+        .immediate(source, Type::I32, 1)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let access = MemoryAccess::temporal(
+        AccessSize::Byte,
+        Alignment::Unknown,
+        MemoryOrder::Relaxed,
+        FaultMode::Guest,
+        RestartMode::Source,
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    let access = block
+        .add_memory(access)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    block
+        .set_statepoint(
+            source,
+            RecoveryFlags::Native {
+                carry_inverted: false,
+            },
+            [],
+        )
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let [_, _, next_count] = block
+        .string_compare(
+            source,
+            source_address,
+            destination_address,
+            count,
+            step,
+            StringCompareAccess::new(access, StringRepeat::WhileEqual),
+        )
+        .unwrap_or_else(|error| panic!("{error:?}"))
+        .into_array();
+    block.clear_statepoint();
+    block
+        .exit(
+            Some(source),
+            ExitReason::Indirect,
+            ExitTarget::Value(next_count),
+        )
+        .unwrap_or_else(|error| panic!("{error:?}"));
+
+    let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
+    optimize(&mut superblock);
+    let gprs = RegisterBank::new(
+        RegisterSet::from_bits(0xff).unwrap_or_else(|| unreachable!()),
+        RegisterSet::from_bits(0xf00).unwrap_or_else(|| unreachable!()),
+    )
+    .unwrap_or_else(|| unreachable!());
+    let vectors = RegisterBank::new(
+        RegisterSet::from_bits(0xfffc_0000).unwrap_or_else(|| unreachable!()),
+        RegisterSet::from_bits(0x0003_0000).unwrap_or_else(|| unreachable!()),
+    )
+    .unwrap_or_else(|| unreachable!());
+    let config =
+        CompileConfig::new(gprs, vectors, gpr(8), gpr(19)).unwrap_or_else(|| unreachable!());
+
+    compile(&superblock, &MemoryBindings, config)
+        .unwrap_or_else(|error| panic!("string compare must compile: {error:?}"));
+}
+
+#[test]
+fn packed_string_ranges_use_instruction_local_registers() {
+    compile_packed_string(0x15, false);
+}
+
+#[test]
+fn packed_string_budget_covers_every_control() {
+    for control in 0..=0x3f {
+        compile_packed_string(control, false);
+        compile_packed_string(control, true);
+    }
+}
+
+fn compile_packed_string(control: u8, explicit: bool) {
+    let mut builder =
+        SuperBlockBuilder::new(GuestMode::X86_64).unwrap_or_else(|error| panic!("{error:?}"));
+    let entry = builder.entry();
+    let source = builder
+        .add_source(GuestSource::new(0x4000))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let mut block = builder
+        .block(entry)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let lhs = block
+        .read_state(source, Type::V128, StateSlot::Vector(0))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let rhs = block
+        .read_state(source, Type::V128, StateSlot::Vector(1))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let packed = if explicit {
+        let lhs_length = block
+            .immediate(source, Type::I32, 16)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let rhs_length = block
+            .immediate(source, Type::I32, 16)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        block
+            .packed_string_compare_explicit(
+                source,
+                lhs,
+                rhs,
+                lhs_length,
+                rhs_length,
+                PackedStringControl::new(control),
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"))
+    } else {
+        block
+            .packed_string_compare_implicit(source, lhs, rhs, PackedStringControl::new(control))
+            .unwrap_or_else(|error| panic!("{error:?}"))
+    };
+    block
+        .exit(
+            Some(source),
+            ExitReason::Indirect,
+            ExitTarget::Value(packed),
+        )
+        .unwrap_or_else(|error| panic!("{error:?}"));
+
+    let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
+    optimize(&mut superblock);
+    let gprs = RegisterBank::new(
+        RegisterSet::from_bits(0x4000_7c00).unwrap_or_else(|| unreachable!()),
+        RegisterSet::from_bits(0x0001_0320).unwrap_or_else(|| unreachable!()),
+    )
+    .unwrap_or_else(|| unreachable!());
+    let vectors = RegisterBank::new(
+        RegisterSet::from_bits(0xfffc_0000).unwrap_or_else(|| unreachable!()),
+        RegisterSet::from_bits(0x0003_0000).unwrap_or_else(|| unreachable!()),
+    )
+    .unwrap_or_else(|| unreachable!());
+    let config =
+        CompileConfig::new(gprs, vectors, gpr(8), gpr(15)).unwrap_or_else(|| unreachable!());
+
+    compile(&superblock, &MemoryBindings, config).unwrap_or_else(|error| {
+        panic!("packed string compare {control:#04x} explicit={explicit} must compile: {error:?}")
+    });
 }
 
 fn config() -> CompileConfig {

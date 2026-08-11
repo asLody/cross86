@@ -3,6 +3,21 @@
 
 .equ DISPATCH_FRAME_SIZE, 0x460
 .equ ENTRY_FRAME_SIZE, 0x190
+.equ GUEST_GPRS, 0x180
+.equ GUEST_RIP, 0x200
+.equ GUEST_FLAGS, 0x208
+.equ GUEST_SYSTEM_FLAGS, 0x220
+.equ GUEST_XMM, 0x2f0
+.equ RUNTIME_RET_CACHE, 0x00
+.equ RUNTIME_RET_MASK, 0x08
+.equ RUNTIME_EXIT, 0x10
+.equ RUNTIME_FAULT, 0x30
+.equ CPU_LIVE_ENTRY, 0x50
+.equ LIVE_TARGET, 0x00
+.equ LIVE_EPOCH, 0x08
+.equ LIVE_SEQUENCE, 0x10
+.equ EPOCH_SEQUENCE, 0x00
+.equ EPOCH_ACTIVE_EVENTS, 0x08
 
 #ifdef __arm64ec__
 .macro native_func name
@@ -91,12 +106,63 @@ ExitToX64:
 .global cross86_arm64ec_enter
 cross86_arm64ec_enter:
   mov x12, sp
+  mrs x14, nzcv
   ldr x17, [x18, #0x1788]
   mov w16, #1
   strb w16, [x17]
   ldr x16, [x17, #0x8]
   mov sp, x16
   sub sp, sp, #DISPATCH_FRAME_SIZE
+
+  ldr x15, [x17, #0x30]
+  ldr x10, [x15, #GUEST_SYSTEM_FLAGS]
+  tbnz x10, #8, cross86_live_miss
+  ldr x10, [x15, #RUNTIME_RET_CACHE]
+  cbz x10, cross86_live_miss
+  eor x13, x9, x9, lsr #16
+  lsr x13, x13, #1
+  lsl x13, x13, #4
+  ldr x11, [x15, #RUNTIME_RET_MASK]
+  and x13, x13, x11
+  add x10, x10, x13
+  add x13, x10, #8
+  ldar x11, [x13]
+  cmp x11, x9
+  b.ne cross86_live_miss
+  ldr x16, [x10]
+  cbz x16, cross86_live_miss
+  ldr x13, [x17, #CPU_LIVE_ENTRY]
+  cbz x13, cross86_live_miss
+  ldp x10, x11, [x13, #LIVE_TARGET]
+  ldr x13, [x13, #LIVE_SEQUENCE]
+  cbz x10, cross86_live_miss
+  ldar x30, [x11]
+  cmp x30, x13
+  b.ne cross86_live_miss
+  add x11, x11, #EPOCH_ACTIVE_EVENTS
+  ldar x30, [x11]
+  cbnz x30, cross86_live_miss
+
+  str x9, [x15, #GUEST_RIP]
+  stp xzr, xzr, [x15, #RUNTIME_EXIT]
+  stp xzr, xzr, [x15, #RUNTIME_EXIT + 0x10]
+  str xzr, [x15, #RUNTIME_FAULT]
+  mov x24, x8
+  mov x28, x12
+  mov x23, x5
+  strb wzr, [x17, #1]
+  blr x10
+
+  ldr x17, [x18, #0x1788]
+  mov w10, #1
+  strb w10, [x17, #1]
+  mov x1, x17
+  bl cross86_arm64ec_dispatch_exit
+  mov x9, x0
+  mov x14, x1
+  b cross86_restore_context
+
+cross86_live_miss:
   sub sp, sp, #ENTRY_FRAME_SIZE
 
   stp x8, x0, [sp, #0x00]
@@ -107,8 +173,7 @@ cross86_arm64ec_enter:
   stp x4, x5, [sp, #0x50]
   stp x19, x20, [sp, #0x60]
   stp x21, x22, [sp, #0x70]
-  mrs x16, nzcv
-  str x16, [sp, #0x80]
+  str x14, [sp, #0x80]
   stp q0, q1, [sp, #0x90]
   stp q2, q3, [sp, #0xb0]
   stp q4, q5, [sp, #0xd0]
@@ -147,6 +212,38 @@ BeginSimulation:
 cross86_arm64ec_resume:
   b BeginSimulation
 
+cross86_restore_context:
+  ldr x17, [x18, #0x1788]
+  ldr x15, [x17, #0x30]
+  ldr x16, [x15, #GUEST_GPRS + 0x20]
+  ldp x8, x0, [x15, #GUEST_GPRS + 0x00]
+  ldp x1, x27, [x15, #GUEST_GPRS + 0x10]
+  ldr x29, [x15, #GUEST_GPRS + 0x28]
+  ldp x25, x26, [x15, #GUEST_GPRS + 0x30]
+  ldp x2, x3, [x15, #GUEST_GPRS + 0x40]
+  ldp x4, x5, [x15, #GUEST_GPRS + 0x50]
+  ldp x19, x20, [x15, #GUEST_GPRS + 0x60]
+  ldp x21, x22, [x15, #GUEST_GPRS + 0x70]
+  ldr w17, [x15, #GUEST_FLAGS]
+  ldp q0, q1, [x15, #GUEST_XMM + 0x00]
+  ldp q2, q3, [x15, #GUEST_XMM + 0x20]
+  ldp q4, q5, [x15, #GUEST_XMM + 0x40]
+  ldp q6, q7, [x15, #GUEST_XMM + 0x60]
+  ldp q8, q9, [x15, #GUEST_XMM + 0x80]
+  ldp q10, q11, [x15, #GUEST_XMM + 0xa0]
+  ldp q12, q13, [x15, #GUEST_XMM + 0xc0]
+  ldp q14, q15, [x15, #GUEST_XMM + 0xe0]
+  ubfx x12, x17, #7, #1
+  lsl x12, x12, #31
+  ubfx x15, x17, #6, #1
+  bfi x12, x15, #30, #1
+  ubfx x15, x17, #0, #1
+  bfi x12, x15, #29, #1
+  ubfx x15, x17, #11, #1
+  bfi x12, x15, #28, #1
+  msr nzcv, x12
+  b cross86_finish_restore
+
 cross86_restore_frame:
   mov x15, sp
   ldr x16, [x15, #0x20]
@@ -168,6 +265,8 @@ cross86_restore_frame:
   ldp q10, q11, [x15, #0x130]
   ldp q12, q13, [x15, #0x150]
   ldp q14, q15, [x15, #0x170]
+
+cross86_finish_restore:
   ldr x17, [x18, #0x1788]
   strb wzr, [x17]
   ldr x17, [x17, #0x20]
@@ -357,14 +456,20 @@ direct_syscall NtContinueNative, WineNtContinueSyscallId, 0x43
 direct_syscall NtAllocateVirtualMemoryNative, WineNtAllocateVirtualMemorySyscallId, 0x18
 direct_syscall NtProtectVirtualMemoryNative, WineNtProtectVirtualMemorySyscallId, 0x50
 
-native_func NtFlushInstructionCacheWine
+.macro wine_syscall name, wine_id
+native_func \name
   adrp x16, WineSyscallDispatcher
   ldr x16, [x16, :lo12:WineSyscallDispatcher]
   mov x9, x30
-  adrp x8, WineNtFlushInstructionCacheSyscallId
-  ldr x8, [x8, :lo12:WineNtFlushInstructionCacheSyscallId]
+  adrp x8, \wine_id
+  ldr x8, [x8, :lo12:\wine_id]
   blr x16
   ret
+.endm
+
+wine_syscall NtAllocateVirtualMemoryExWine, WineNtAllocateVirtualMemoryExSyscallId
+wine_syscall NtFreeVirtualMemoryWine, WineNtFreeVirtualMemorySyscallId
+wine_syscall NtFlushInstructionCacheWine, WineNtFlushInstructionCacheSyscallId
 
 .global CheckCall
 CheckCall:

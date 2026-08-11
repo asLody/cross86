@@ -12,8 +12,6 @@ use self::sse_estimate_tables::{RCP_TABLE, RSQRT_TABLE0, RSQRT_TABLE1};
 mod abi;
 
 pub use abi::{CpuidResult, HelperPair128, HelperTable, HelperTableLayout};
-#[cfg(target_arch = "aarch64")]
-pub use abi::{cross86_sse_cmp_invalid_jit_entry, cross86_sse_estimate_jit_entry};
 
 /// Default no-op CPUID helper — returns all zeros.
 ///
@@ -2431,10 +2429,6 @@ unsafe fn f64_to_st80(val: f64, ptr: *mut u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::GuestContextLayout;
-    use alloc::boxed::Box;
-    #[cfg(target_arch = "aarch64")]
-    use core::arch::asm;
 
     fn make_ctx() -> GuestContext {
         GuestContext::default()
@@ -2585,52 +2579,6 @@ mod tests {
         assert!(!ctx.runtime.fault.is_generated());
     }
 
-    #[cfg(target_arch = "aarch64")]
-    unsafe fn call_helper_capture_preserved(
-        helper: unsafe extern "C" fn(*mut GuestContext, u64),
-        ctx: &mut GuestContext,
-        arg: u64,
-    ) -> [u64; 10] {
-        let mut x7 = 0x0707_0707_0707_0707_u64;
-        let mut x8 = 0x0808_0808_0808_0808_u64;
-        let mut x9 = 0x0909_0909_0909_0909_u64;
-        let mut x11 = 0x1111_1111_1111_1111_u64;
-        let mut x13 = 0x1313_1313_1313_1313_u64;
-        let mut x14 = 0x1414_1414_1414_1414_u64;
-        let mut x15 = 0x1515_1515_1515_1515_u64;
-        let mut x16 = 0x1616_1616_1616_1616_u64;
-        let mut x17 = 0x1717_1717_1717_1717_u64;
-        let out0: u64;
-
-        unsafe {
-            asm!(
-                "blr {helper}",
-                helper = in(reg) helper as usize,
-                inlateout("x0") ctx as *mut GuestContext => out0,
-                in("x1") arg,
-                inlateout("x7") x7,
-                inlateout("x8") x8,
-                inlateout("x9") x9,
-                inlateout("x11") x11,
-                inlateout("x13") x13,
-                inlateout("x14") x14,
-                inlateout("x15") x15,
-                inlateout("x16") x16,
-                inlateout("x17") x17,
-                out("x2") _,
-                out("x3") _,
-                out("x4") _,
-                out("x5") _,
-                out("x6") _,
-                out("x10") _,
-                out("x12") _,
-                clobber_abi("C"),
-            );
-        }
-
-        [out0, x7, x8, x9, x11, x13, x14, x15, x16, x17]
-    }
-
     #[test]
     fn udiv128_basic() {
         let mut ctx = make_ctx();
@@ -2741,112 +2689,6 @@ mod tests {
         assert_eq!(ctx.runtime.fault.trap_number, TrapVector::De as u8);
         assert_eq!(ctx.gpr[Gpr::Rdx.index()], 0x8000_0000_0000_0000);
         assert_eq!(ctx.gpr[Gpr::Rax.index()], 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn helper_table_udiv128_via_ctx_slot_preserves_x0() {
-        let mut ctx = make_ctx();
-        ctx.gpr[Gpr::Rdx.index()] = 1;
-        ctx.gpr[Gpr::Rax.index()] = 0;
-        let helpers = Box::new(HelperTable::default());
-        ctx.runtime.helper_table_ptr = (&*helpers) as *const HelperTable as u64;
-
-        let g0 = ctx.gpr[Gpr::Rax.index()];
-        let g2 = ctx.gpr[Gpr::Rdx.index()];
-        let out0: u64;
-        let out_rax: u64;
-        let out_rdx: u64;
-
-        unsafe {
-            asm!(
-                "str x10, [x0, #{rax_off}]",
-                "str x12, [x0, #{rdx_off}]",
-                "ldr x2, [x0, #{helper_ptr_off}]",
-                "ldr x2, [x2, #{udiv_off}]",
-                "blr x2",
-                "mov x3, x0",
-                "ldr x4, [x0, #{rax_off}]",
-                "ldr x5, [x0, #{rdx_off}]",
-                inlateout("x0") &mut ctx as *mut GuestContext => _,
-                in("x1") 3_u64,
-                in("x10") g0,
-                in("x12") g2,
-                out("x3") out0,
-                out("x4") out_rax,
-                out("x5") out_rdx,
-                rax_off = const GuestContextLayout::gpr(Gpr::Rax),
-                rdx_off = const GuestContextLayout::gpr(Gpr::Rdx),
-                helper_ptr_off = const GuestContextLayout::HELPER_TABLE_PTR,
-                udiv_off = const HelperTableLayout::UDIV128,
-                out("x2") _,
-                out("x6") _,
-                out("x7") _,
-                out("x8") _,
-                out("x9") _,
-                out("x11") _,
-                out("x13") _,
-                out("x14") _,
-                out("x15") _,
-                out("x16") _,
-                out("x17") _,
-                clobber_abi("C"),
-            );
-        }
-
-        assert_eq!(out0, (&mut ctx as *mut GuestContext) as u64);
-        assert_eq!(out_rax, 0x5555_5555_5555_5555);
-        assert_eq!(out_rdx, 1);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn helper_table_udiv128_wrapper_preserves_live_registers() {
-        let mut ctx = make_ctx();
-        ctx.gpr[Gpr::Rdx.index()] = 1;
-        ctx.gpr[Gpr::Rax.index()] = 0;
-        let helper = HelperTable::default().udiv128;
-
-        let captured = unsafe { call_helper_capture_preserved(helper, &mut ctx, 3) };
-
-        assert_eq!(captured[0], (&mut ctx as *mut GuestContext) as u64);
-        assert_eq!(captured[1], 0x0707_0707_0707_0707);
-        assert_eq!(captured[2], 0x0808_0808_0808_0808);
-        assert_eq!(captured[3], 0x0909_0909_0909_0909);
-        assert_eq!(captured[4], 0x1111_1111_1111_1111);
-        assert_eq!(captured[5], 0x1313_1313_1313_1313);
-        assert_eq!(captured[6], 0x1414_1414_1414_1414);
-        assert_eq!(captured[7], 0x1515_1515_1515_1515);
-        assert_eq!(captured[8], 0x1616_1616_1616_1616);
-        assert_eq!(captured[9], 0x1717_1717_1717_1717);
-        assert_eq!(ctx.gpr[Gpr::Rax.index()], 0x5555_5555_5555_5555);
-        assert_eq!(ctx.gpr[Gpr::Rdx.index()], 1);
-        assert!(!ctx.runtime.fault.is_generated());
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn helper_table_idiv128_wrapper_preserves_live_registers() {
-        let mut ctx = make_ctx();
-        ctx.gpr[Gpr::Rdx.index()] = u64::MAX;
-        ctx.gpr[Gpr::Rax.index()] = 0;
-        let helper = HelperTable::default().idiv128;
-
-        let captured = unsafe { call_helper_capture_preserved(helper, &mut ctx, 0x10) };
-
-        assert_eq!(captured[0], (&mut ctx as *mut GuestContext) as u64);
-        assert_eq!(captured[1], 0x0707_0707_0707_0707);
-        assert_eq!(captured[2], 0x0808_0808_0808_0808);
-        assert_eq!(captured[3], 0x0909_0909_0909_0909);
-        assert_eq!(captured[4], 0x1111_1111_1111_1111);
-        assert_eq!(captured[5], 0x1313_1313_1313_1313);
-        assert_eq!(captured[6], 0x1414_1414_1414_1414);
-        assert_eq!(captured[7], 0x1515_1515_1515_1515);
-        assert_eq!(captured[8], 0x1616_1616_1616_1616);
-        assert_eq!(captured[9], 0x1717_1717_1717_1717);
-        assert_eq!(ctx.gpr[Gpr::Rax.index()] as i64, -0x1000_0000_0000_0000_i64);
-        assert_eq!(ctx.gpr[Gpr::Rdx.index()], 0);
-        assert!(!ctx.runtime.fault.is_generated());
     }
 
     #[test]

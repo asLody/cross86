@@ -73,6 +73,7 @@ impl Backend for Aarch64Backend {
     fn prepare_guest_context(&self, guest_context: &mut GuestContext, shared_code_entry: u64) {
         let runtime = &mut guest_context.runtime;
         runtime.jit_dispatch_entry = self.stubs.dispatch_entry(shared_code_entry);
+        runtime.scratch.jit_live_entry = self.stubs.live_entry(shared_code_entry);
         runtime.jit_resolver_entry = self.stubs.resolver_entry(shared_code_entry);
         runtime.jit_link_entry = self.stubs.link_entry(shared_code_entry);
         runtime.jit_indirect_miss_entry = self.stubs.indirect_miss_entry(shared_code_entry);

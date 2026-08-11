@@ -115,7 +115,6 @@ struct SuperBlockDecoder<'source, 'buffer> {
     rejected: AddressSet,
     entrypoints: AddressSet,
     call_returns: AddressSet,
-    code_targets: AddressSet,
     instruction_limit: usize,
     block_limit: usize,
     instruction_count: usize,
@@ -152,7 +151,6 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             rejected: AddressSet::new(),
             entrypoints,
             call_returns: AddressSet::new(),
-            code_targets: AddressSet::new(),
             instruction_limit,
             block_limit,
             instruction_count: 0,
@@ -201,6 +199,9 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             }
 
             self.instruction_count += block.instructions(&self.instructions).len();
+            if self.call_returns.contains(guest_rip) {
+                self.entrypoints.insert(guest_rip);
+            }
             let index = self.insert(block);
             if self.blocks[index].stop() == DecodeStop::Budget {
                 self.cut_at_budget = true;
@@ -282,6 +283,9 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         }
         match self.blocks[index].split(&self.instructions, guest_rip) {
             Some(block) => {
+                if self.call_returns.contains(guest_rip) {
+                    self.entrypoints.insert(guest_rip);
+                }
                 self.blocks.insert(index + 1, block);
             }
             None => self.reject(guest_rip),
@@ -305,9 +309,8 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             DecodeStop::ExternalFallthrough | DecodeStop::EndOfRange => {}
             DecodeStop::Control => match last.flow_control() {
                 FlowControl::ConditionalBranch => {
-                    // A cold compile follows one deterministic path. The taken
-                    // target remains an external direct-link exit instead of
-                    // recursively growing a speculative branch tree.
+                    // Keep cold compilation on one linear path. A taken target
+                    // already covered by that path is split into an internal block.
                     self.add_successor(next_ip, next_ip);
                     self.split_covered_target(next_ip, last.near_branch_target());
                 }
@@ -324,10 +327,6 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         if !self.accepts_successor(source_end, target) {
             return;
         }
-        self.code_targets.insert(target);
-        if self.call_returns.contains(target) {
-            self.entrypoints.insert(target);
-        }
         if self.has_block(target) || self.pending.contains(target) {
             return;
         }
@@ -342,9 +341,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         if !self.accepts_successor(source_end, target) {
             return;
         }
-        self.code_targets.insert(target);
         if self.call_returns.contains(target) {
-            self.entrypoints.insert(target);
             self.add_successor(source_end, target);
             return;
         }
@@ -355,14 +352,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
 
     fn record_call_return(&mut self, target: u64) {
         self.call_returns.insert(target);
-        if self.code_targets.contains(target)
-            || self.has_block(target)
-            || self.pending.contains(target)
-            || self.blocks.iter().any(|block| block.contains(target))
-        {
-            self.entrypoints.insert(target);
-            self.add_successor(target, target);
-        }
+        self.add_successor(target, target);
     }
 
     fn accepts_successor(&self, source_end: u64, target: u64) -> bool {
@@ -455,15 +445,28 @@ mod tests {
     }
 
     #[test]
-    fn call_does_not_decode_unproven_return_bytes() {
+    fn unsupported_call_continuation_is_not_published() {
         let decoded = decode_bytes(&[
             0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
-            0xcf, // inline data that decodes as iretd
+            0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc0, // unsupported vaddps zmm0, zmm0, zmm0
         ]);
 
         assert_eq!(decoded.instruction_count, 1);
         assert_eq!(decoded.blocks.len(), 1);
         assert!(!decoded.entrypoints.contains(0x1005));
+    }
+
+    #[test]
+    fn call_continuation_is_compiled_as_an_entry_root() {
+        let decoded = decode_bytes(&[
+            0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
+            0x90, // nop
+            0xc3, // ret
+        ]);
+
+        assert_eq!(decoded.instruction_count, 3);
+        assert!(decoded.blocks.iter().any(|block| block.start() == 0x1005));
+        assert!(decoded.entrypoints.contains(0x1005));
     }
 
     #[test]

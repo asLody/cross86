@@ -5,10 +5,12 @@ use aarch64_ir::{
     X87PopCount, X87StackAction, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 
+use super::call::CallFrame;
 use super::integer::{Width, emit_constant};
 use super::{CompileError, LowerCtx};
 use crate::{
-    Gpr, HelperBinding, StateBinding, StateBindings, VectorRegister, X87Helper, X87StateBinding,
+    CallClobbers, Gpr, HelperBinding, StateBinding, StateBindings, VectorRegister, X87Helper,
+    X87StateBinding,
 };
 
 #[derive(Copy, Clone)]
@@ -60,6 +62,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         value: ValueId,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let overflow = bindings
             .x87_helper(X87Helper::PushOverflow)
@@ -116,7 +119,15 @@ impl LowerCtx<'_, '_, '_> {
             and W(registers.top.index()), W(registers.metadata.index()), #7
         )?;
         emit_push(
-            writer, state, layout, value, registers, None, None, overflow,
+            writer,
+            call_clobbers,
+            state,
+            layout,
+            value,
+            registers,
+            None,
+            None,
+            overflow,
         )
     }
 
@@ -124,6 +135,7 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         bindings: &B,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let overflow = bindings
             .x87_helper(X87Helper::PushOverflow)
@@ -153,6 +165,7 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         emit_push(
             writer,
+            call_clobbers,
             state,
             layout,
             value,
@@ -167,6 +180,7 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         bindings: &B,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let index =
             X87StackIndex::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
@@ -212,6 +226,7 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         emit_push(
             writer,
+            call_clobbers,
             state,
             layout,
             value,
@@ -236,7 +251,7 @@ impl LowerCtx<'_, '_, '_> {
             bfi W(registers.work.index()), W(registers.top.index()), #11, #3;
             strh W(registers.work.index()), [X(state.index()), #status_offset]
         )?;
-        emit_x87_helper(writer, state, empty, [None; 2])?;
+        emit_x87_helper(writer, call_clobbers, state, empty, [None; 2])?;
         patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
         Ok(())
     }
@@ -635,6 +650,7 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         bindings: &B,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let operation =
             X87StoreOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
@@ -745,6 +761,7 @@ impl LowerCtx<'_, '_, '_> {
         let argument = u64::from(operation.target().get()) | ((operation.pop_count() as u64) << 8);
         emit_x87_helper(
             writer,
+            call_clobbers,
             state,
             invalid,
             [
@@ -764,6 +781,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         address: ValueId,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let operation = X87FloatStoreOp::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let pop_count = operation.pop_count();
@@ -784,6 +802,7 @@ impl LowerCtx<'_, '_, '_> {
             let state = self.emitter.config.state_base;
             return emit_x87_helper(
                 self.writer(),
+                call_clobbers,
                 state,
                 helper,
                 [Some(HelperArgument::Register(address)), None],
@@ -823,6 +842,7 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(writer, precise, cold, BranchRelocKind::Tbz14)?;
         emit_x87_helper(
             writer,
+            call_clobbers,
             state,
             helper,
             [Some(HelperArgument::Register(address)), None],
@@ -886,6 +906,7 @@ impl LowerCtx<'_, '_, '_> {
         address: ValueId,
         control: ValueId,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let field_size =
             AccessSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         if !matches!(field_size, AccessSize::Word | AccessSize::Dword) {
@@ -903,6 +924,7 @@ impl LowerCtx<'_, '_, '_> {
         let state = self.emitter.config.state_base;
         emit_x87_helper(
             self.writer(),
+            call_clobbers,
             state,
             helper,
             [Some(HelperArgument::Register(address)), None],
@@ -921,6 +943,7 @@ impl LowerCtx<'_, '_, '_> {
         address: ValueId,
         operation: X87Helper,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let helper = bindings
             .x87_helper(operation)
             .ok_or(CompileError::MissingX87StateBinding)?;
@@ -933,6 +956,7 @@ impl LowerCtx<'_, '_, '_> {
         let state = self.emitter.config.state_base;
         emit_x87_helper(
             self.writer(),
+            call_clobbers,
             state,
             helper,
             [Some(HelperArgument::Register(address)), None],
@@ -944,6 +968,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         value: ValueId,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let size =
             AccessSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         if !matches!(
@@ -960,6 +985,7 @@ impl LowerCtx<'_, '_, '_> {
                 .ok_or(CompileError::MissingX87StateBinding)?;
             return emit_x87_helper(
                 self.writer(),
+                call_clobbers,
                 state,
                 helper,
                 [Some(HelperArgument::Register(value)), None],
@@ -984,7 +1010,15 @@ impl LowerCtx<'_, '_, '_> {
             and W(registers.top.index()), W(registers.metadata.index()), #7
         )?;
         emit_push(
-            writer, state, layout, converted, registers, None, None, overflow,
+            writer,
+            call_clobbers,
+            state,
+            layout,
+            converted,
+            registers,
+            None,
+            None,
+            overflow,
         )
     }
 
@@ -993,6 +1027,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         address: ValueId,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let operation = X87IntegerStoreOp::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let helper = bindings
@@ -1011,6 +1046,7 @@ impl LowerCtx<'_, '_, '_> {
         let state = self.emitter.config.state_base;
         emit_x87_helper(
             self.writer(),
+            call_clobbers,
             state,
             helper,
             [
@@ -1040,6 +1076,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         target: X87StackIndex,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let helper = bindings
             .x87_helper(X87Helper::InvalidExchange)
@@ -1129,6 +1166,7 @@ impl LowerCtx<'_, '_, '_> {
         }
         emit_x87_helper(
             writer,
+            call_clobbers,
             state,
             helper,
             [
@@ -1474,6 +1512,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         condition: ValueId,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let source =
             X87StackIndex::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
@@ -1551,6 +1590,7 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(writer, source_empty, cold, BranchRelocKind::Tbz14)?;
         emit_x87_helper(
             writer,
+            call_clobbers,
             state,
             invalid,
             [
@@ -1572,16 +1612,18 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         bindings: &B,
     ) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let operation =
             X87ComplexOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let helper = bindings
             .x87_helper(X87Helper::Complex(operation))
             .ok_or(CompileError::MissingX87StateBinding)?;
         let state = self.emitter.config.state_base;
-        emit_x87_helper(self.writer(), state, helper, [None; 2])
+        emit_x87_helper(self.writer(), call_clobbers, state, helper, [None; 2])
     }
 
     pub(super) fn x87_unary<B: StateBindings>(&mut self, bindings: &B) -> Result<(), CompileError> {
+        let call_clobbers = self.emitter.config.call_clobbers();
         let operation =
             X87UnaryOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
@@ -1644,6 +1686,7 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(writer, empty, cold, BranchRelocKind::Tbz14)?;
         emit_x87_helper(
             writer,
+            call_clobbers,
             state,
             invalid,
             [
@@ -1681,6 +1724,7 @@ impl LowerCtx<'_, '_, '_> {
 
 fn emit_x87_helper(
     writer: &mut CodeWriter<'_>,
+    call_clobbers: CallClobbers,
     state: Gpr,
     helper: HelperBinding,
     arguments: [Option<HelperArgument>; 2],
@@ -1711,14 +1755,14 @@ fn emit_x87_helper(
     let entry_offset = i64::from(helper.entry().get());
     let operation =
         i64::try_from(helper.argument()).map_err(|_| CompileError::MissingX87StateBinding)?;
+    let call = CallFrame::open(writer, call_clobbers)?;
     jit!(writer;
         mov X(0), X(state.index());
         mov X(1), #operation;
         ldr X(2), [X(state.index()), #table_offset];
         ldr X(2), [X(2), #entry_offset]
     )?;
-    super::emit_helper_call(writer, 2)?;
-    Ok(())
+    call.invoke(writer, 2, &[])
 }
 
 fn emit_clear_c1(
@@ -1738,6 +1782,7 @@ fn emit_clear_c1(
 
 fn emit_push(
     writer: &mut CodeWriter<'_>,
+    call_clobbers: CallClobbers,
     state: Gpr,
     layout: X87StateBinding,
     value: VectorRegister,
@@ -1850,7 +1895,7 @@ fn emit_push(
         bfi W(registers.work.index()), W(registers.top.index()), #11, #3;
         strh W(registers.work.index()), [X(state.index()), #status_offset]
     )?;
-    emit_x87_helper(writer, state, overflow, [None; 2])?;
+    emit_x87_helper(writer, call_clobbers, state, overflow, [None; 2])?;
     patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
     Ok(())
 }

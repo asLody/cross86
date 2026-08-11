@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
-    Aarch64Features, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
+    Aarch64Features, CallClobbers, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
     CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, RegisterBank, RegisterSet, VectorClass,
 };
 use aarch64_ir::{
@@ -32,18 +32,17 @@ use super::decode::DecodedSuperBlock;
 use super::output::Aarch64CompileOutput;
 use super::tso::TsoPatch;
 
-const STATE_BASE: u8 = JIT_ABI.state;
-const CODEGEN_RESULT: u8 = JIT_ABI.result;
-const CACHE_ADDR: u8 = JIT_ABI.cache;
-const ABI_SCRATCH: u8 = JIT_ABI.resolver;
-const TARGET_SCRATCH: u8 = JIT_ABI.target;
-const STUB_ARG: u8 = JIT_ABI.stub_arg;
-const CALLRET_SP: u8 = JIT_ABI.callret;
-const FLAG_PF: u8 = JIT_ABI.pf;
-const FLAG_AF: u8 = JIT_ABI.af;
+const STATE_BASE: u8 = JIT_ABI.context;
+const CODEGEN_RESULT: u8 = JIT_ABI.codegen.result;
+const CACHE_ADDR: u8 = JIT_ABI.runtime.cache_address;
+const ABI_SCRATCH: u8 = JIT_ABI.runtime.resolver_scratch;
+const TRANSFER_VALUE: u8 = JIT_ABI.runtime.transfer;
+const CALLRET_SP: u8 = JIT_ABI.shadow_stack;
+const FLAG_PF: u8 = JIT_ABI.flags.pf;
+const FLAG_AF: u8 = JIT_ABI.flags.af;
 const CALLRET_STEP: i32 = (CALLRET_STACK_ENTRY_SIZE / 8) as i32;
-const HOST_CALLEE_GPRS: [u8; 12] = JIT_ABI.dispatch_saved;
-const HOST_CALLEE_VECTORS: [u8; 8] = JIT_ABI.dispatch_saved_vectors;
+const HOST_CALLEE_GPRS: [u8; 12] = JIT_ABI.preserved.gprs;
+const HOST_CALLEE_VECTORS: [u8; 8] = JIT_ABI.preserved.vectors;
 const HOST_GPR_SAVE_SLOTS: i32 = HOST_CALLEE_GPRS.len() as i32;
 const HOST_VECTOR_SAVE_SLOTS: i32 = HOST_CALLEE_VECTORS.len() as i32 * 2;
 const HOST_FP_SAVE_SLOTS: i32 = 2;
@@ -53,8 +52,8 @@ const HOST_SAVE_SLOTS: i32 = HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS;
 const ABI_ARG0: u8 = 0;
 const ABI_ARG1: u8 = 1;
 const ABI_ARG2: u8 = 2;
-const ALLOCATABLE_GPRS: u32 = JIT_ABI.allocatable;
-const SCRATCH_GPRS: u32 = JIT_ABI.scratch;
+const ALLOCATABLE_GPRS: u32 = JIT_ABI.codegen.allocatable_gprs;
+const SCRATCH_GPRS: u32 = JIT_ABI.codegen.scratch_gprs;
 const INLINE_CACHE_PATCH_WORDS: u8 = 8;
 const INLINE_CALL_PATCH_WORDS: u8 = 12;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
@@ -159,9 +158,9 @@ impl EntryGuard {
                 .map_err(BackendError::AbiAssembly)?;
             let loop_head = writer.pos();
             jit!(writer
-                ; ldr X(TARGET_SCRATCH), [X(ABI_SCRATCH)], #8_i64
-                ; crc32x W(CACHE_ADDR), W(CACHE_ADDR), X(TARGET_SCRATCH)
-                ; crc32cx W(CODEGEN_RESULT), W(CODEGEN_RESULT), X(TARGET_SCRATCH)
+                ; ldr X(TRANSFER_VALUE), [X(ABI_SCRATCH)], #8_i64
+                ; crc32x W(CACHE_ADDR), W(CACHE_ADDR), X(TRANSFER_VALUE)
+                ; crc32cx W(CODEGEN_RESULT), W(CODEGEN_RESULT), X(TRANSFER_VALUE)
                 ; sub X(30), X(30), #1
             )
             .map_err(BackendError::AbiAssembly)?;
@@ -174,25 +173,25 @@ impl EntryGuard {
         let remainder = range.bytes().len() & 7;
         if remainder & 4 != 0 {
             jit!(writer
-                ; ldr W(TARGET_SCRATCH), [X(ABI_SCRATCH)], #4_i64
-                ; crc32w W(CACHE_ADDR), W(CACHE_ADDR), W(TARGET_SCRATCH)
-                ; crc32cw W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TARGET_SCRATCH)
+                ; ldr W(TRANSFER_VALUE), [X(ABI_SCRATCH)], #4_i64
+                ; crc32w W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
+                ; crc32cw W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
             )
             .map_err(BackendError::AbiAssembly)?;
         }
         if remainder & 2 != 0 {
             jit!(writer
-                ; ldrh W(TARGET_SCRATCH), [X(ABI_SCRATCH)], #2_i64
-                ; crc32h W(CACHE_ADDR), W(CACHE_ADDR), W(TARGET_SCRATCH)
-                ; crc32ch W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TARGET_SCRATCH)
+                ; ldrh W(TRANSFER_VALUE), [X(ABI_SCRATCH)], #2_i64
+                ; crc32h W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
+                ; crc32ch W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
             )
             .map_err(BackendError::AbiAssembly)?;
         }
         if remainder & 1 != 0 {
             jit!(writer
-                ; ldrb W(TARGET_SCRATCH), [X(ABI_SCRATCH)]
-                ; crc32b W(CACHE_ADDR), W(CACHE_ADDR), W(TARGET_SCRATCH)
-                ; crc32cb W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TARGET_SCRATCH)
+                ; ldrb W(TRANSFER_VALUE), [X(ABI_SCRATCH)]
+                ; crc32b W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
+                ; crc32cb W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
             )
             .map_err(BackendError::AbiAssembly)?;
         }
@@ -233,6 +232,7 @@ impl EntryGuard {
 pub(crate) struct RuntimeStubs {
     words: Vec<u32>,
     dispatch_offset: u32,
+    live_offset: u32,
     link_offset: u32,
     resolver_offset: u32,
     indirect_miss_offset: u32,
@@ -250,13 +250,17 @@ impl RuntimeStubs {
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         emit_dispatch_entry(&mut words, afp)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let live_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_live_entry(&mut words, afp)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
             (JIT_MISS_RETURN_TOKEN, words.len() + 4),
         ];
         for (token, _) in miss_veneers {
-            words.push(enc::movz(1, STUB_ARG.into(), token as u32, 0));
+            words.push(enc::movz(1, TRANSFER_VALUE.into(), token as u32, 0));
             words.push(enc::b(0));
         }
         let resolver = words.len();
@@ -270,7 +274,7 @@ impl RuntimeStubs {
                     .unwrap_or_else(|_| unreachable!("shared code is small")),
             );
         }
-        words.push(enc::orr_shifted(1, 30, 31, STUB_ARG.into(), 0, 0));
+        words.push(enc::orr_shifted(1, 30, 31, TRANSFER_VALUE.into(), 0, 0));
         emit_guest_fp_leave(&mut words)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
         emit_guest_store(&mut words)
@@ -307,6 +311,7 @@ impl RuntimeStubs {
         Self {
             words,
             dispatch_offset,
+            live_offset,
             link_offset,
             resolver_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
@@ -328,6 +333,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn dispatch_entry(&self, base: u64) -> u64 {
         base + self.dispatch_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn live_entry(&self, base: u64) -> u64 {
+        base + self.live_offset as u64
     }
 
     #[inline]
@@ -383,14 +393,20 @@ impl RuntimeAbi {
         )
         .unwrap_or_else(|| unreachable!("runtime GPR banks are disjoint"));
         let vectors = RegisterBank::new(
-            register_set::<VectorClass>(JIT_ABI.vector_allocatable & !constraints.vectors()),
-            register_set::<VectorClass>(JIT_ABI.vector_scratch),
+            register_set::<VectorClass>(
+                JIT_ABI.codegen.allocatable_vectors & !constraints.vectors(),
+            ),
+            register_set::<VectorClass>(JIT_ABI.codegen.scratch_vectors),
         )
         .unwrap_or_else(|| unreachable!("runtime vector banks are disjoint"));
         let result = gpr(CODEGEN_RESULT);
         let state_base = gpr(STATE_BASE);
         let config = CompileConfig::new(gprs, vectors, result, state_base)
-            .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"));
+            .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"))
+            .with_call_clobbers(CallClobbers::new(
+                register_set::<GprClass>(1 << CALLRET_SP),
+                RegisterSet::EMPTY,
+            ));
         let mut codegen_features = Aarch64Features::BASELINE;
         if features.contains(HostFeatures::RCPC) {
             codegen_features = codegen_features.union(Aarch64Features::RCPC);
@@ -730,7 +746,7 @@ fn emit_runtime_entry(
 
 fn dispatch_words(dispatcher: usize, linked: usize) -> Result<[u32; 3], BackendError> {
     Ok([
-        enc::adr(STUB_ARG.into(), adr_delta(dispatcher, linked)?),
+        enc::adr(TRANSFER_VALUE.into(), adr_delta(dispatcher, linked)?),
         enc::ldr_uoff(
             1,
             ABI_SCRATCH.into(),
@@ -955,7 +971,7 @@ fn try_emit_inline_ret(
         || !hot.push(enc::ldp_post(
             1,
             ABI_SCRATCH.into(),
-            TARGET_SCRATCH.into(),
+            TRANSFER_VALUE.into(),
             CALLRET_SP.into(),
             CALLRET_STEP,
         ))
@@ -971,7 +987,7 @@ fn try_emit_inline_ret(
         return Ok(false);
     }
     let mismatch = hot.len;
-    if !hot.push(enc::cbnz(1, ABI_SCRATCH.into(), 0)) || !hot.push(enc::br(TARGET_SCRATCH.into())) {
+    if !hot.push(enc::cbnz(1, ABI_SCRATCH.into(), 0)) || !hot.push(enc::br(TRANSFER_VALUE.into())) {
         return Ok(false);
     }
 
@@ -1150,11 +1166,11 @@ fn emit_call(
         .next_ip(exit.guest_ip())
         .ok_or(BackendError::EmptyBlock)?;
     let return_adr = words.len();
-    words.push(enc::adr(TARGET_SCRATCH.into(), 0));
+    words.push(enc::adr(TRANSFER_VALUE.into(), 0));
     words.push(enc::stp_pre(
         1,
         return_address.index().into(),
-        TARGET_SCRATCH.into(),
+        TRANSFER_VALUE.into(),
         CALLRET_SP.into(),
         -CALLRET_STEP,
     ));
@@ -1182,7 +1198,7 @@ fn emit_call(
         }
         None => words.len(),
     };
-    words[return_adr] = enc::adr(TARGET_SCRATCH.into(), adr_delta(return_adr, continuation)?);
+    words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
     if local_continuation.is_none() {
         links.push(emit_continuation(words, return_rip, code_start)?);
     }
@@ -1202,7 +1218,7 @@ fn emit_ret(
     words.push(enc::ldp_post(
         1,
         ABI_SCRATCH.into(),
-        TARGET_SCRATCH.into(),
+        TRANSFER_VALUE.into(),
         CALLRET_SP.into(),
         CALLRET_STEP,
     ));
@@ -1216,7 +1232,7 @@ fn emit_ret(
     ));
     let mismatch = words.len();
     words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
-    words.push(enc::br(TARGET_SCRATCH.into()));
+    words.push(enc::br(TRANSFER_VALUE.into()));
     let fallback = words.len();
     words[mismatch] = enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
     words.push(enc::ldr_uoff(
@@ -1262,10 +1278,10 @@ fn emit_runtime_exit(
 }
 
 fn emit_code_changed_exit(words: &mut Vec<u32>, guest_rip: u64) -> Result<(), BackendError> {
-    emit_u64(words, TARGET_SCRATCH, guest_rip);
+    emit_u64(words, TRANSFER_VALUE, guest_rip);
     words.push(enc::str_uoff(
         1,
-        TARGET_SCRATCH.into(),
+        TRANSFER_VALUE.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
     ));
@@ -1333,12 +1349,12 @@ fn emit_exit_record(
     let target = match exit.target() {
         CompiledExitTarget::None => {
             let target = exit.guest_ip().unwrap_or(decoded.guest_end());
-            emit_u64(words, TARGET_SCRATCH, target);
-            TARGET_SCRATCH
+            emit_u64(words, TRANSFER_VALUE, target);
+            TRANSFER_VALUE
         }
         CompiledExitTarget::Guest(target) => {
-            emit_u64(words, TARGET_SCRATCH, target);
-            TARGET_SCRATCH
+            emit_u64(words, TRANSFER_VALUE, target);
+            TRANSFER_VALUE
         }
         CompiledExitTarget::Register(register) => register.index(),
     };
@@ -1380,10 +1396,10 @@ fn emit_exit_record(
             let continuation = decoded
                 .next_ip(exit.guest_ip())
                 .unwrap_or(decoded.guest_end());
-            emit_u64(words, TARGET_SCRATCH, continuation);
+            emit_u64(words, TRANSFER_VALUE, continuation);
         }
         let continuation = if argument_in_arg1 {
-            TARGET_SCRATCH
+            TRANSFER_VALUE
         } else {
             target
         };
@@ -1445,10 +1461,10 @@ fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, 
         return Err(BackendError::CodeTooLarge);
     }
     let cache_shift = i64::from(RET_CACHE_ENTRY_SHIFT - RET_CACHE_INDEX_SHIFT);
-    let hash = if target.index() == TARGET_SCRATCH {
+    let hash = if target.index() == TRANSFER_VALUE {
         CODEGEN_RESULT
     } else {
-        TARGET_SCRATCH
+        TRANSFER_VALUE
     };
     words.emit(|writer| {
         jit!(writer;
@@ -1494,7 +1510,7 @@ fn emit_link_miss(words: &mut Vec<u32>, site: usize) -> Result<(), BackendError>
     let tagged = adr_delta(adr, site)?
         .checked_add(JIT_LINK_EXIT_PTR_TAG as i32)
         .ok_or(BackendError::CodeTooLarge)?;
-    words.push(enc::adr(STUB_ARG.into(), tagged));
+    words.push(enc::adr(TRANSFER_VALUE.into(), tagged));
     emit_shared_tail(words, GuestContextLayout::JIT_LINK_ENTRY)
 }
 
@@ -1529,12 +1545,12 @@ fn emit_resolver_call(words: &mut Vec<u32>, afp: bool) -> Result<[(usize, u8); 2
     words.push(enc::orr_shifted(1, ABI_ARG2.into(), 31, 30, 0, 0));
     words.push(enc::ldr_uoff(
         1,
-        STUB_ARG.into(),
+        TRANSFER_VALUE.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::JIT_MISS_RESOLVER_FN, 8)?,
     ));
     let missing_resolver = words.len();
-    words.push(enc::cbz(1, STUB_ARG.into(), 0));
+    words.push(enc::cbz(1, TRANSFER_VALUE.into(), 0));
     words.push(enc::stp_pre(1, STATE_BASE.into(), 30, 31, -2));
     words.push(enc::orr_shifted(
         1,
@@ -1550,10 +1566,10 @@ fn emit_resolver_call(words: &mut Vec<u32>, afp: bool) -> Result<[(usize, u8); 2
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::JIT_RUNTIME_CONTEXT, 8)?,
     ));
-    words.push(enc::blr(STUB_ARG.into()));
+    words.push(enc::blr(TRANSFER_VALUE.into()));
     words.push(enc::orr_shifted(
         1,
-        TARGET_SCRATCH.into(),
+        TRANSFER_VALUE.into(),
         31,
         ABI_ARG0.into(),
         0,
@@ -1562,10 +1578,13 @@ fn emit_resolver_call(words: &mut Vec<u32>, afp: bool) -> Result<[(usize, u8); 2
     words.push(enc::ldp_post(1, STATE_BASE.into(), 30, 31, 2));
     emit_guest_load(words)?;
     let unresolved = words.len();
-    words.push(enc::cbz(1, TARGET_SCRATCH.into(), 0));
+    words.push(enc::cbz(1, TRANSFER_VALUE.into(), 0));
     emit_guest_fp_enter(words, afp)?;
-    words.push(enc::br(TARGET_SCRATCH.into()));
-    Ok([(missing_resolver, STUB_ARG), (unresolved, TARGET_SCRATCH)])
+    words.push(enc::br(TRANSFER_VALUE.into()));
+    Ok([
+        (missing_resolver, TRANSFER_VALUE),
+        (unresolved, TRANSFER_VALUE),
+    ])
 }
 
 fn emit_host_return(words: &mut Vec<u32>) {
@@ -1603,6 +1622,39 @@ fn emit_frame_open(words: &mut Vec<u32>, frame: u32) {
 }
 
 fn emit_dispatch_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
+    emit_dispatch_save(words);
+    words.push(enc::orr_shifted(
+        1,
+        STATE_BASE.into(),
+        31,
+        ABI_ARG0.into(),
+        0,
+        0,
+    ));
+    emit_dispatch_fp_save(words);
+    emit_guest_load(words)?;
+    emit_guest_fp_enter(words, afp)?;
+    words.push(enc::br(TRANSFER_VALUE.into()));
+    Ok(())
+}
+
+fn emit_live_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
+    emit_dispatch_save(words);
+    emit_dispatch_fp_save(words);
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
+    emit_guest_aux_flags_load(words)?;
+    emit_guest_fp_enter(words, afp)?;
+    append_jit(words, |writer| jit!(writer; msr S3_3_C4_C2_0, X(14)))?;
+    words.push(enc::br(TRANSFER_VALUE.into()));
+    Ok(())
+}
+
+fn emit_dispatch_save(words: &mut Vec<u32>) {
     words.push(enc::stp_pre(
         1,
         HOST_CALLEE_GPRS[0].into(),
@@ -1631,33 +1683,24 @@ fn emit_dispatch_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
                     .unwrap_or_else(|_| unreachable!("vector-save offset fits")),
         ));
     }
-    words.push(enc::orr_shifted(
-        1,
-        STATE_BASE.into(),
-        31,
-        ABI_ARG0.into(),
-        0,
-        0,
-    ));
-    words.push(enc::mrs(ABI_ARG0.into(), 0xda20));
-    words.push(enc::mrs(ABI_ARG1.into(), 0xda21));
+}
+
+fn emit_dispatch_fp_save(words: &mut Vec<u32>) {
+    words.push(enc::mrs(CODEGEN_RESULT.into(), 0xda20));
+    words.push(enc::mrs(CACHE_ADDR.into(), 0xda21));
     words.push(enc::stp_off(
         1,
-        ABI_ARG0.into(),
-        ABI_ARG1.into(),
+        CODEGEN_RESULT.into(),
+        CACHE_ADDR.into(),
         31,
         HOST_FP_SAVE_SLOT,
     ));
-    emit_guest_load(words)?;
-    emit_guest_fp_enter(words, afp)?;
-    words.push(enc::br(STUB_ARG.into()));
-    Ok(())
 }
 
 fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
         .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair load"));
-    for (pair, registers) in JIT_ABI.guest.chunks_exact(2).enumerate() {
+    for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
         words.push(enc::ldp_off(
             1,
             registers[0].into(),
@@ -1669,7 +1712,7 @@ fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     }
     let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
         .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair load"));
-    for (pair, registers) in JIT_ABI.guest_vectors.chunks_exact(2).enumerate() {
+    for (pair, registers) in JIT_ABI.guest.vectors.chunks_exact(2).enumerate() {
         words.push(enc::ldp_simd_off(
             2,
             registers[0].into(),
@@ -1684,6 +1727,10 @@ fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
     ));
+    emit_guest_flags_load(words)
+}
+
+fn emit_guest_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         0,
         CODEGEN_RESULT.into(),
@@ -1708,11 +1755,29 @@ fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     Ok(())
 }
 
+fn emit_guest_aux_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    words.push(enc::ldr_uoff(
+        0,
+        CODEGEN_RESULT.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
+    ));
+    append_jit(words, |writer| {
+        jit!(writer;
+            ubfx W(FLAG_AF), W(CODEGEN_RESULT), #4, #1;
+            lsl W(FLAG_AF), W(FLAG_AF), #4;
+            ubfx W(FLAG_PF), W(CODEGEN_RESULT), #2, #1;
+            eor W(FLAG_PF), W(FLAG_PF), #1
+        )
+    })?;
+    Ok(())
+}
+
 fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
     let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
         .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair store"));
-    for (pair, registers) in JIT_ABI.guest.chunks_exact(2).enumerate() {
+    for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
         words.push(enc::stp_off(
             1,
             registers[0].into(),
@@ -1724,7 +1789,7 @@ fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     }
     let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
         .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair store"));
-    for (pair, registers) in JIT_ABI.guest_vectors.chunks_exact(2).enumerate() {
+    for (pair, registers) in JIT_ABI.guest.vectors.chunks_exact(2).enumerate() {
         words.push(enc::stp_simd_off(
             2,
             registers[0].into(),
@@ -1802,9 +1867,9 @@ fn emit_host_restore(words: &mut Vec<u32>) {
 
 fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
     let mxcsr = GuestContextLayout::MXCSR as i64;
-    let fpcr = ABI_ARG0;
-    let control = ABI_ARG1;
-    let work = ABI_ARG2;
+    let fpcr = CODEGEN_RESULT;
+    let control = CACHE_ADDR;
+    let work = ABI_SCRATCH;
     append_jit(words, |writer| {
         jit!(writer;
             mrs X(fpcr), S3_3_C4_C4_0;
@@ -1840,9 +1905,9 @@ fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
 
 fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
     let mxcsr = GuestContextLayout::MXCSR as i64;
-    let status = ABI_ARG0;
-    let flags = ABI_ARG1;
-    let current = ABI_ARG2;
+    let status = CODEGEN_RESULT;
+    let flags = CACHE_ADDR;
+    let current = ABI_SCRATCH;
     append_jit(words, |writer| {
         jit!(writer;
             mrs X(status), S3_3_C4_C4_1;

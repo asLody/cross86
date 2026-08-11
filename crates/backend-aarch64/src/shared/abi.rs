@@ -1,80 +1,163 @@
 #[derive(Copy, Clone)]
-pub(crate) struct JitAbi {
-    pub(crate) state: u8,
-    pub(crate) result: u8,
-    pub(crate) cache: u8,
-    pub(crate) resolver: u8,
-    pub(crate) target: u8,
-    pub(crate) stub_arg: u8,
-    pub(crate) callret: u8,
-    pub(crate) pf: u8,
-    pub(crate) af: u8,
-    pub(crate) guest: [u8; 16],
-    pub(crate) guest_vectors: [u8; 16],
-    pub(crate) allocatable: u32,
-    pub(crate) scratch: u32,
-    pub(crate) vector_allocatable: u32,
-    pub(crate) vector_scratch: u32,
-    pub(crate) dispatch_saved: [u8; 12],
-    pub(crate) dispatch_saved_vectors: [u8; 8],
+pub(crate) struct JitCallingConvention {
+    pub(crate) context: u8,
+    pub(crate) shadow_stack: u8,
+    pub(crate) guest: GuestRegisters,
+    pub(crate) flags: FlagRegisters,
+    pub(crate) codegen: CodegenRegisters,
+    pub(crate) runtime: RuntimeRegisters,
+    pub(crate) preserved: PreservedRegisters,
 }
 
-const AAPCS64_JIT_ABI: JitAbi = JitAbi {
-    state: 28,
-    result: 0,
-    cache: 1,
-    resolver: 2,
-    target: 3,
-    stub_arg: 3,
-    callret: 25,
-    pf: 26,
-    af: 27,
-    guest: [4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29],
-    guest_vectors: [
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-    ],
-    allocatable: (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 30),
-    scratch: 0x0004_000f,
-    vector_allocatable: 0x0000_ff00,
-    vector_scratch: 0x0000_00ff,
-    dispatch_saved: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
-    dispatch_saved_vectors: [8, 9, 10, 11, 12, 13, 14, 15],
+#[derive(Copy, Clone)]
+pub(crate) struct GuestRegisters {
+    pub(crate) gprs: [u8; 16],
+    pub(crate) vectors: [u8; 16],
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct FlagRegisters {
+    pub(crate) pf: u8,
+    pub(crate) af: u8,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct CodegenRegisters {
+    pub(crate) result: u8,
+    pub(crate) allocatable_gprs: u32,
+    pub(crate) scratch_gprs: u32,
+    pub(crate) allocatable_vectors: u32,
+    pub(crate) scratch_vectors: u32,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct RuntimeRegisters {
+    pub(crate) cache_address: u8,
+    pub(crate) resolver_scratch: u8,
+    pub(crate) transfer: u8,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct PreservedRegisters {
+    pub(crate) gprs: [u8; 12],
+    pub(crate) vectors: [u8; 8],
+}
+
+const AAPCS64_JIT_ABI: JitCallingConvention = JitCallingConvention {
+    context: 28,
+    shadow_stack: 25,
+    guest: GuestRegisters {
+        gprs: [4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29],
+        vectors: [
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        ],
+    },
+    flags: FlagRegisters { pf: 26, af: 27 },
+    codegen: CodegenRegisters {
+        result: 0,
+        allocatable_gprs: register_mask(&[20, 21, 22, 23, 24, 30]),
+        scratch_gprs: register_mask(&[0, 1, 2, 3, 18]),
+        allocatable_vectors: 0x0000_ff00,
+        scratch_vectors: 0x0000_00ff,
+    },
+    runtime: RuntimeRegisters {
+        cache_address: 1,
+        resolver_scratch: 2,
+        transfer: 3,
+    },
+    preserved: PreservedRegisters {
+        gprs: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+        vectors: [8, 9, 10, 11, 12, 13, 14, 15],
+    },
 };
 
-// Windows reserves x18 as its platform register. x30 is already preserved by
-// the dispatch boundary, so use it as the fifth codegen scratch register
-// instead of making every lowering path cope with a smaller scratch bank.
-const WINDOWS_JIT_ABI: JitAbi = JitAbi {
-    allocatable: AAPCS64_JIT_ABI.allocatable & !(1 << 30),
-    scratch: (AAPCS64_JIT_ABI.scratch & !(1 << 18)) | (1 << 30),
-    ..AAPCS64_JIT_ABI
+// Keep the translated x64 register view compatible with the Windows translator:
+// volatile boundary registers move to their long-lived translated locations,
+// while x64 nonvolatile registers and vectors retain their ARM64EC locations.
+// x15, x6, and x7 are cross86-private state/flag registers, not Windows ABI state.
+const ARM64EC_JIT_ABI: JitCallingConvention = JitCallingConvention {
+    context: 15,
+    shadow_stack: 17,
+    guest: GuestRegisters {
+        gprs: [24, 0, 1, 27, 28, 29, 25, 26, 2, 3, 4, 23, 19, 20, 21, 22],
+        vectors: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    },
+    flags: FlagRegisters { pf: 6, af: 7 },
+    codegen: CodegenRegisters {
+        result: 8,
+        allocatable_gprs: register_mask(&[10, 11, 12, 13, 14, 30]),
+        scratch_gprs: register_mask(&[5, 8, 9, 16]),
+        allocatable_vectors: 0xfffc_0000,
+        scratch_vectors: 0x0003_0000,
+    },
+    runtime: RuntimeRegisters {
+        cache_address: 9,
+        resolver_scratch: 5,
+        transfer: 16,
+    },
+    preserved: PreservedRegisters {
+        gprs: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+        vectors: [8, 9, 10, 11, 12, 13, 14, 15],
+    },
 };
 
-#[cfg(target_os = "windows")]
-pub(crate) const JIT_ABI: JitAbi = WINDOWS_JIT_ABI;
+#[cfg(target_arch = "arm64ec")]
+pub(crate) const JIT_ABI: JitCallingConvention = ARM64EC_JIT_ABI;
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) const JIT_ABI: JitAbi = AAPCS64_JIT_ABI;
+#[cfg(not(target_arch = "arm64ec"))]
+pub(crate) const JIT_ABI: JitCallingConvention = AAPCS64_JIT_ABI;
 
 const _: () = {
     validate(AAPCS64_JIT_ABI);
-    validate(WINDOWS_JIT_ABI);
-    assert!(WINDOWS_JIT_ABI.allocatable & (1 << 18) == 0);
-    assert!(WINDOWS_JIT_ABI.scratch & (1 << 18) == 0);
+    validate(ARM64EC_JIT_ABI);
+    assert!(ARM64EC_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
+    assert!(ARM64EC_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
 };
 
-const fn validate(abi: JitAbi) {
-    assert!(abi.allocatable & abi.scratch == 0);
-    assert!(abi.allocatable & (1 << abi.state) == 0);
-    assert!(abi.scratch & (1 << abi.state) == 0);
-    assert!(abi.scratch & (1 << abi.stub_arg) != 0);
-    assert!(abi.scratch & (1 << abi.result) != 0);
-    assert!((abi.allocatable | abi.scratch) & (1 << abi.callret) == 0);
-    assert!((abi.allocatable | abi.scratch) & (1 << abi.pf) == 0);
-    assert!((abi.allocatable | abi.scratch) & (1 << abi.af) == 0);
-    assert!(abi.pf != abi.af);
-    assert!(abi.vector_allocatable & abi.vector_scratch == 0);
+const fn validate(abi: JitCallingConvention) {
+    let codegen_gprs = abi.codegen.allocatable_gprs | abi.codegen.scratch_gprs;
+    let fixed_gprs = register_mask(&abi.guest.gprs)
+        | register_mask(&[abi.context, abi.shadow_stack, abi.flags.pf, abi.flags.af]);
+
+    assert!(abi.codegen.allocatable_gprs & abi.codegen.scratch_gprs == 0);
+    assert!(codegen_gprs & fixed_gprs == 0);
+    assert!(registers_are_unique(&abi.guest.gprs));
+    assert!(registers_are_unique(&abi.guest.vectors));
+    assert!(abi.codegen.scratch_gprs & (1 << abi.codegen.result) != 0);
+    assert!(abi.codegen.scratch_gprs & (1 << abi.runtime.cache_address) != 0);
+    assert!(abi.codegen.scratch_gprs & (1 << abi.runtime.resolver_scratch) != 0);
+    assert!(abi.codegen.scratch_gprs & (1 << abi.runtime.transfer) != 0);
+    assert!(abi.flags.pf != abi.flags.af);
+
+    let codegen_vectors = abi.codegen.allocatable_vectors | abi.codegen.scratch_vectors;
+    assert!(abi.codegen.allocatable_vectors & abi.codegen.scratch_vectors == 0);
+    assert!(codegen_vectors & register_mask(&abi.guest.vectors) == 0);
 }
 
-/// Host register carrying the call/return shadow-stack pointer in translated code.
-pub const CALLRET_SP: u8 = JIT_ABI.callret;
+const fn register_mask(registers: &[u8]) -> u32 {
+    let mut mask = 0_u32;
+    let mut index = 0;
+    while index < registers.len() {
+        assert!(registers[index] < 32);
+        mask |= 1 << registers[index];
+        index += 1;
+    }
+    mask
+}
+
+const fn registers_are_unique(registers: &[u8]) -> bool {
+    let mut mask = 0_u32;
+    let mut index = 0;
+    while index < registers.len() {
+        let bit = 1 << registers[index];
+        if mask & bit != 0 {
+            return false;
+        }
+        mask |= bit;
+        index += 1;
+    }
+    true
+}
+
+/// Host register carrying the translated call/return shadow-stack pointer.
+pub const CALLRET_SP: u8 = JIT_ABI.shadow_stack;

@@ -8,9 +8,9 @@ mod compile;
 mod register;
 
 pub use compile::{
-    Aarch64Features, BufferPool, CodeBufferState, CompileConfig, CompileError, CompiledCode,
-    CompiledCodeParts, CompiledExit, CompiledExitTarget, CompiledFault, CompiledFaultKind,
-    CompiledFlagRef, CompiledFlagSnapshot, CompiledFlags, CompiledMemoryFault,
+    Aarch64Features, BufferPool, CallClobbers, CodeBufferState, CompileConfig, CompileError,
+    CompiledCode, CompiledCodeParts, CompiledExit, CompiledExitTarget, CompiledFault,
+    CompiledFaultKind, CompiledFlagRef, CompiledFlagSnapshot, CompiledFlags, CompiledMemoryFault,
     CompiledRecoveryValue, CompiledSourceMap, CompiledSourceMapEntry, CompiledStatepoint,
     CompiledTsoPatch, CounterScale, HelperBinding, InterruptPoll, MemoryAccessKind, NativeFlags,
     RecoveryImmediate, RecoveryScalar, RegisterBank, RuntimeCallBinding, StateBinding,

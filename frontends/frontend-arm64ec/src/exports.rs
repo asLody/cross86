@@ -20,6 +20,7 @@ const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const MEM_RESET: u32 = 0x0008_0000;
 const MEM_RESET_UNDO: u32 = 0x0100_0000;
 const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+
 #[unsafe(no_mangle)]
 pub extern "system" fn ProcessInit() -> i32 {
     if let Err(status) = call_checker::install() {
@@ -83,6 +84,7 @@ pub extern "system" fn ThreadInit() -> i32 {
     cpu_area.emulator_data[1] = state as *mut thread::ThreadState as *mut c_void;
     cpu_area.emulator_data[2] = cross86_arm64ec_enter as *const () as *mut c_void;
     cpu_area.emulator_data[3] = cross86_arm64ec_resume as *const () as *mut c_void;
+    cpu_area.emulator_data_inline = state.live_entry_ptr() as u64;
     cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
 
     if let Some(context) = unsafe { cpu_area.context_amd64.as_mut() } {
@@ -151,6 +153,7 @@ fn terminate_thread(thread_handle: *mut c_void) -> i32 {
 
     cpu_area.emulator_data[0] = core::ptr::null_mut();
     cpu_area.emulator_data[1] = core::ptr::null_mut();
+    cpu_area.emulator_data_inline = 0;
     unsafe {
         thread::drop_raw(state);
     }

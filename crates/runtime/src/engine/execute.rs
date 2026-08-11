@@ -269,6 +269,15 @@ where
         guest_context.runtime.callret_stack_ptr = self.callret_stack_ptr;
     }
 
+    /// Adopt the shadow-stack position published by a linked execution path.
+    ///
+    /// Frontends with a native fast return path call this only when that path
+    /// eventually misses and re-enters the runtime.
+    #[inline]
+    pub fn sync_callret_stack(&mut self, guest_context: &mut GuestContext) {
+        self.capture_live_callret_stack_after_host_exit(guest_context);
+    }
+
     #[inline]
     pub(super) fn prepare_guest_context(&mut self, guest_context: &mut GuestContext) {
         self.engine
@@ -442,6 +451,39 @@ where
             }
         }
     }
+
+    /// Completes a translated-code invocation entered through a frontend-owned
+    /// fast path.
+    ///
+    /// The caller must have entered a target published in this thread's return
+    /// cache and must pass the raw shared-return value unchanged.
+    pub fn complete_host_execution(
+        &mut self,
+        guest_context: &mut GuestContext,
+        host_exit_raw: u64,
+    ) -> Result<ExecutionResult, EngineError<B::Error>> {
+        let guest_rip = guest_context.rip;
+        let block = CompiledBlock {
+            guest_start: guest_rip,
+            guest_end: guest_rip.saturating_add(1),
+            ..CompiledBlock::default()
+        };
+        let result = decode_execution_result(
+            guest_context,
+            BlockOrigin::Compiled(block),
+            block,
+            &self.engine.frontend,
+            host_exit_raw,
+        )?;
+        self.capture_live_callret_stack_after_host_exit(guest_context);
+        if result.exit_record.exit_tag() == Some(ExitTag::CodeChanged) {
+            let guest_rip = result.exit_record.rip;
+            if !self.engine.handle_code_mismatch(guest_rip) {
+                return Err(EngineError::UntrackedCodeChange { guest_rip });
+            }
+        }
+        Ok(result)
+    }
 }
 
 fn compile_error_result<B>(
@@ -495,6 +537,17 @@ fn finish_block_execution<E>(
     guest_context.runtime.exit = ExitRecord::default();
     guest_context.runtime.fault = SynchronousFault::default();
     let host_exit_raw = run_host_block_entry(block, guest_context);
+    decode_execution_result(guest_context, block_origin, block, frontend, host_exit_raw)
+}
+
+#[inline]
+fn decode_execution_result<E>(
+    guest_context: &mut GuestContext,
+    block_origin: BlockOrigin,
+    block: CompiledBlock,
+    frontend: &dyn Frontend,
+    host_exit_raw: u64,
+) -> Result<ExecutionResult, EngineError<E>> {
     if !decode_host_exit(host_exit_raw) {
         return Err(EngineError::HostExitProtocolViolation { raw: host_exit_raw });
     }

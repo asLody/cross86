@@ -26,4 +26,4 @@ mod smc;
 pub mod sync;
 mod x87_softfloat;
 
-pub use crate::engine::{Engine, EngineConfig, EngineThread};
+pub use crate::engine::{Engine, EngineConfig, EngineThread, ExecutionResult};

@@ -124,7 +124,7 @@ pub struct GuestState {
 pub struct RuntimeScratch {
     pub xmm_valid_mask: u32,
     pub interrupt_doorbell: u32,
-    pub debug_last_entry_rip: u64,
+    pub jit_live_entry: u64,
     pub simd_cache_descriptor: u64,
     pub segment_limit_fn: u64,
 }
@@ -134,7 +134,7 @@ impl Default for RuntimeScratch {
         Self {
             xmm_valid_mask: 0,
             interrupt_doorbell: 0,
-            debug_last_entry_rip: 0,
+            jit_live_entry: 0,
             simd_cache_descriptor: 0,
             segment_limit_fn: 0,
         }
@@ -471,8 +471,8 @@ impl GuestContextLayout {
     pub const FP64_EVEN_SIGN_MASK: usize =
         Self::RUNTIME + offset_of!(RuntimeState, fp64_even_sign_mask);
     pub const RUNTIME_SCRATCH: usize = Self::RUNTIME + offset_of!(RuntimeState, scratch);
-    pub const JIT_DEBUG_LAST_ENTRY_RIP: usize =
-        Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, debug_last_entry_rip);
+    pub const JIT_LIVE_ENTRY: usize =
+        Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, jit_live_entry);
     pub const INTERRUPT_DOORBELL: usize =
         Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, interrupt_doorbell);
     pub const SIMD_CACHE_DESCRIPTOR: usize =

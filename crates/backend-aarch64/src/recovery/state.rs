@@ -94,9 +94,9 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
 
 fn guest_vectors<S: MachineState>(
     machine: &S,
-) -> Result<[[u8; 16]; JIT_ABI.guest_vectors.len()], RecoveryError> {
-    let mut values = [[0; 16]; JIT_ABI.guest_vectors.len()];
-    for (value, &register) in values.iter_mut().zip(&JIT_ABI.guest_vectors) {
+) -> Result<[[u8; 16]; JIT_ABI.guest.vectors.len()], RecoveryError> {
+    let mut values = [[0; 16]; JIT_ABI.guest.vectors.len()];
+    for (value, &register) in values.iter_mut().zip(&JIT_ABI.guest.vectors) {
         *value = machine
             .vector(register)
             .ok_or(RecoveryError::MissingVector(register))?;
@@ -104,9 +104,11 @@ fn guest_vectors<S: MachineState>(
     Ok(values)
 }
 
-fn guest_gprs<S: MachineState>(machine: &S) -> Result<[u64; JIT_ABI.guest.len()], RecoveryError> {
-    let mut values = [0; JIT_ABI.guest.len()];
-    for (value, &register) in values.iter_mut().zip(&JIT_ABI.guest) {
+fn guest_gprs<S: MachineState>(
+    machine: &S,
+) -> Result<[u64; JIT_ABI.guest.gprs.len()], RecoveryError> {
+    let mut values = [0; JIT_ABI.guest.gprs.len()];
+    for (value, &register) in values.iter_mut().zip(&JIT_ABI.guest.gprs) {
         *value = machine
             .gpr(register)
             .ok_or(RecoveryError::MissingGpr(register))?;
@@ -150,7 +152,7 @@ mod tests {
     #[test]
     fn fault_recovery_rebuilds_pinned_gprs_without_sparse_values() {
         let mut registers = [0; 31];
-        for (guest, &host) in JIT_ABI.guest.iter().enumerate() {
+        for (guest, &host) in JIT_ABI.guest.gprs.iter().enumerate() {
             registers[host as usize] = 0x1000 + guest as u64;
         }
         let machine = machine(registers, 0x8000_0000);
@@ -183,8 +185,8 @@ mod tests {
         let mut registers = [0; 31];
         // SUB 0,1: N=1, Z=0, C=0, V=0; result 0xff carries PF and
         // lhs^rhs=1 combines with it to produce AF.
-        registers[JIT_ABI.pf as usize] = 0xff;
-        registers[JIT_ABI.af as usize] = 1;
+        registers[JIT_ABI.flags.pf as usize] = 0xff;
+        registers[JIT_ABI.flags.af as usize] = 1;
         let machine = machine(registers, 0x8000_0000);
         let reader = RecoveryReader {
             machine: &machine,
@@ -210,7 +212,7 @@ mod tests {
     #[test]
     fn fault_recovery_copies_guest_register_aliases_from_the_original_frame() {
         let mut registers = [0; 31];
-        for (guest, &host) in JIT_ABI.guest.iter().enumerate() {
+        for (guest, &host) in JIT_ABI.guest.gprs.iter().enumerate() {
             registers[host as usize] = 0x1000 + guest as u64;
         }
         let machine = machine(registers, 0);
@@ -242,8 +244,8 @@ mod tests {
     #[test]
     fn fault_recovery_reads_current_flags_from_signal_pstate() {
         let mut registers = [0; 31];
-        registers[JIT_ABI.pf as usize] = 0xff;
-        registers[JIT_ABI.af as usize] = 1;
+        registers[JIT_ABI.flags.pf as usize] = 0xff;
+        registers[JIT_ABI.flags.af as usize] = 1;
         let machine = machine(registers, 0x8000_0000);
         let reader = RecoveryReader {
             machine: &machine,

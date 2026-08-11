@@ -1,6 +1,9 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use runtime::compile::CodeSource;
 use runtime::frontend::Frontend;
 use runtime::memory::{ExecutableRange, FrontendMemoryError, MemoryPerms};
+use spin::RwLock;
 
 use crate::abi::x64_code_range;
 use crate::ntdll::{self, MemoryBasicInformation};
@@ -15,6 +18,170 @@ const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const PAGE_GUARD: u32 = 0x100;
+const CODE_RANGE_CACHE_SIZE: usize = 256;
+const PERMISSION_CACHE_SIZE: usize = 256;
+
+#[derive(Copy, Clone)]
+struct CodeRangeCacheEntry {
+    executable_start: u64,
+    executable_end: u64,
+    code_start: u64,
+    code_end: u64,
+    stamp: u64,
+}
+
+impl CodeRangeCacheEntry {
+    const EMPTY: Self = Self {
+        executable_start: 0,
+        executable_end: 0,
+        code_start: 0,
+        code_end: 0,
+        stamp: 0,
+    };
+}
+
+struct CodeRangeCache {
+    entries: [CodeRangeCacheEntry; CODE_RANGE_CACHE_SIZE],
+    len: usize,
+    clock: u64,
+}
+
+impl CodeRangeCache {
+    const fn new() -> Self {
+        Self {
+            entries: [CodeRangeCacheEntry::EMPTY; CODE_RANGE_CACHE_SIZE],
+            len: 0,
+            clock: 0,
+        }
+    }
+
+    fn find(&self, address: u64) -> Option<CodeRangeCacheEntry> {
+        let index = self.entries[..self.len].partition_point(|entry| entry.code_start <= address);
+        let index = index.checked_sub(1)?;
+        if address >= self.entries[index].code_end {
+            return None;
+        }
+        Some(self.entries[index])
+    }
+
+    fn insert(&mut self, mut entry: CodeRangeCacheEntry) {
+        if self.len == CODE_RANGE_CACHE_SIZE {
+            let victim = self.entries[..self.len]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.stamp)
+                .map_or(0, |(index, _)| index);
+            self.entries.copy_within(victim + 1..self.len, victim);
+            self.len -= 1;
+        }
+
+        let index =
+            self.entries[..self.len].partition_point(|cached| cached.code_start < entry.code_start);
+        self.entries.copy_within(index..self.len, index + 1);
+        entry.stamp = self.next_stamp();
+        self.entries[index] = entry;
+        self.len += 1;
+    }
+
+    fn invalidate(&mut self, range: Option<(u64, u64)>) -> usize {
+        let mut retained = 0;
+        for index in 0..self.len {
+            let entry = self.entries[index];
+            let invalidate = range.is_none_or(|(start, end)| {
+                ranges_overlap(start, end, entry.executable_start, entry.executable_end)
+            });
+            if !invalidate {
+                self.entries[retained] = entry;
+                retained += 1;
+            }
+        }
+        let evicted = self.len - retained;
+        self.len = retained;
+        evicted
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        self.clock
+    }
+}
+
+#[derive(Copy, Clone)]
+struct PermissionCacheEntry {
+    start: u64,
+    end: u64,
+    perms: MemoryPerms,
+    stamp: u64,
+}
+
+impl PermissionCacheEntry {
+    const EMPTY: Self = Self {
+        start: 0,
+        end: 0,
+        perms: MemoryPerms::empty(),
+        stamp: 0,
+    };
+}
+
+struct PermissionCache {
+    entries: [PermissionCacheEntry; PERMISSION_CACHE_SIZE],
+    len: usize,
+    clock: u64,
+}
+
+impl PermissionCache {
+    const fn new() -> Self {
+        Self {
+            entries: [PermissionCacheEntry::EMPTY; PERMISSION_CACHE_SIZE],
+            len: 0,
+            clock: 0,
+        }
+    }
+
+    fn find(&self, address: u64) -> Option<MemoryPerms> {
+        let index = self.entries[..self.len].partition_point(|entry| entry.start <= address);
+        let entry = self.entries.get(index.checked_sub(1)?)?;
+        (address < entry.end).then_some(entry.perms)
+    }
+
+    fn insert(&mut self, mut entry: PermissionCacheEntry) {
+        self.invalidate(Some((entry.start, entry.end)));
+
+        if self.len == PERMISSION_CACHE_SIZE {
+            let victim = self.entries[..self.len]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.stamp)
+                .map_or(0, |(index, _)| index);
+            self.entries.copy_within(victim + 1..self.len, victim);
+            self.len -= 1;
+        }
+
+        let index = self.entries[..self.len].partition_point(|cached| cached.start < entry.start);
+        self.entries.copy_within(index..self.len, index + 1);
+        self.clock = self.clock.wrapping_add(1).max(1);
+        entry.stamp = self.clock;
+        self.entries[index] = entry;
+        self.len += 1;
+    }
+
+    fn invalidate(&mut self, range: Option<(u64, u64)>) {
+        let mut retained = 0;
+        for index in 0..self.len {
+            let entry = self.entries[index];
+            if range.is_some_and(|(start, end)| !ranges_overlap(start, end, entry.start, entry.end))
+            {
+                self.entries[retained] = entry;
+                retained += 1;
+            }
+        }
+        self.len = retained;
+    }
+}
+
+static CODE_RANGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static CODE_RANGE_CACHE: RwLock<CodeRangeCache> = RwLock::new(CodeRangeCache::new());
+static PERMISSION_CACHE: RwLock<PermissionCache> = RwLock::new(PermissionCache::new());
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Arm64EcFrontend;
@@ -24,19 +191,15 @@ impl CodeSource for Arm64EcFrontend {
         &self,
         guest_rip: u64,
     ) -> Result<ExecutableRange, FrontendMemoryError> {
-        let info = query(guest_rip)?;
-        if !is_executable(info.protection) {
-            return Err(FrontendMemoryError::NotExecutable);
-        }
-        // SMC write windows can split one allocation into adjacent regions
-        // whose protection differs even though an x86 instruction spans them.
-        let (start, end) = executable_allocation_range(info);
         let (start, end) =
-            x64_code_range(guest_rip, start, end).ok_or(FrontendMemoryError::NotExecutable)?;
+            cached_x64_code_range(guest_rip)?.ok_or(FrontendMemoryError::NotExecutable)?;
         Ok(ExecutableRange { start, end })
     }
 
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        if copy_cached_code(guest_rip, dst) {
+            return Ok(());
+        }
         read_process_memory(guest_rip, dst)
     }
 }
@@ -47,8 +210,7 @@ impl Frontend for Arm64EcFrontend {
     }
 
     fn query_memory_perms(&self, guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
-        let info = query(guest_addr)?;
-        Ok(protection(info.protection))
+        cached_memory_perms(guest_addr)
     }
 }
 
@@ -93,6 +255,118 @@ fn executable_allocation_range(first: MemoryBasicInformation) -> (u64, u64) {
     }
 
     (start, end)
+}
+
+fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMemoryError> {
+    loop {
+        let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
+        let cache = CODE_RANGE_CACHE.read();
+        let entry = cache.find(address);
+        if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
+            drop(cache);
+            continue;
+        }
+        if let Some(entry) = entry {
+            return Ok(Some((entry.code_start, entry.code_end)));
+        }
+        drop(cache);
+
+        let info = query(address)?;
+        if !is_executable(info.protection) {
+            return Err(FrontendMemoryError::NotExecutable);
+        }
+        // SMC write windows can split one allocation into adjacent regions
+        // whose protection differs even though an x86 instruction spans them.
+        // Compute the allocation span only on a cache miss: memory lifecycle
+        // notifications invalidate every overlapping cached interval.
+        let (executable_start, executable_end) = executable_allocation_range(info);
+        let Some((code_start, code_end)) =
+            x64_code_range(address, executable_start, executable_end)
+        else {
+            return Ok(None);
+        };
+        {
+            let mut cache = CODE_RANGE_CACHE.write();
+            if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
+                continue;
+            }
+            cache.insert(CodeRangeCacheEntry {
+                executable_start,
+                executable_end,
+                code_start,
+                code_end,
+                stamp: 0,
+            });
+        }
+        return Ok(Some((code_start, code_end)));
+    }
+}
+
+fn copy_cached_code(address: u64, dst: &mut [u8]) -> bool {
+    let Some(end) = address.checked_add(dst.len() as u64) else {
+        return false;
+    };
+    let cache = CODE_RANGE_CACHE.read();
+    let Some(entry) = cache.find(address) else {
+        return false;
+    };
+    if end > entry.code_end {
+        return false;
+    }
+    unsafe {
+        // SAFETY: cache entries describe committed executable x64 ranges.
+        // Memory lifecycle events acquire the same lock before changing them,
+        // while the engine's compilation guard excludes an unannounced remap.
+        core::ptr::copy_nonoverlapping(address as *const u8, dst.as_mut_ptr(), dst.len());
+    }
+    true
+}
+
+pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
+    let mut cache = CODE_RANGE_CACHE.write();
+    let mut permissions = PERMISSION_CACHE.write();
+    CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
+    cache.invalidate(range);
+    permissions.invalidate(range);
+}
+
+fn cached_memory_perms(address: u64) -> Result<MemoryPerms, FrontendMemoryError> {
+    loop {
+        let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
+        let cache = PERMISSION_CACHE.read();
+        let cached = cache.find(address);
+        if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
+            drop(cache);
+            continue;
+        }
+        if let Some(perms) = cached {
+            return Ok(perms);
+        }
+        drop(cache);
+
+        let info = query(address)?;
+        let start = info.base_address as u64;
+        let end = start.saturating_add(info.region_size as u64);
+        let perms = protection(info.protection);
+        let mut cache = PERMISSION_CACHE.write();
+        if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
+            continue;
+        }
+        if let Some(perms) = cache.find(address) {
+            return Ok(perms);
+        }
+        cache.insert(PermissionCacheEntry {
+            start,
+            end,
+            perms,
+            stamp: 0,
+        });
+        return Ok(perms);
+    }
+}
+
+fn ranges_overlap(left_start: u64, left_end: u64, right_start: u64, right_end: u64) -> bool {
+    left_start < right_end && right_start < left_end
 }
 
 fn read_process_memory(mut address: u64, mut dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
@@ -157,4 +431,53 @@ fn is_executable(value: u32) -> bool {
         value & 0xff,
         PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemoryPerms, PermissionCache, PermissionCacheEntry};
+
+    fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
+        PermissionCacheEntry {
+            start,
+            end,
+            perms,
+            stamp: 0,
+        }
+    }
+
+    #[test]
+    fn permission_cache_finds_region_interiors() {
+        let mut cache = PermissionCache::new();
+        cache.insert(entry(0x1000, 0x3000, MemoryPerms::READ));
+
+        assert_eq!(cache.find(0x1000), Some(MemoryPerms::READ));
+        assert_eq!(cache.find(0x2fff), Some(MemoryPerms::READ));
+        assert_eq!(cache.find(0x3000), None);
+    }
+
+    #[test]
+    fn permission_cache_replaces_overlapping_regions() {
+        let mut cache = PermissionCache::new();
+        cache.insert(entry(0x1000, 0x3000, MemoryPerms::READ));
+        cache.insert(entry(0x2000, 0x4000, MemoryPerms::WRITE));
+
+        assert_eq!(cache.len, 1);
+        assert_eq!(cache.find(0x1800), None);
+        assert_eq!(cache.find(0x2800), Some(MemoryPerms::WRITE));
+    }
+
+    #[test]
+    fn permission_cache_invalidates_only_intersections() {
+        let mut cache = PermissionCache::new();
+        cache.insert(entry(0x1000, 0x2000, MemoryPerms::READ));
+        cache.insert(entry(0x3000, 0x4000, MemoryPerms::WRITE));
+
+        cache.invalidate(Some((0x1800, 0x2800)));
+        assert_eq!(cache.find(0x1000), None);
+        assert_eq!(cache.find(0x3000), Some(MemoryPerms::WRITE));
+
+        cache.invalidate(None);
+        assert_eq!(cache.len, 0);
+    }
 }

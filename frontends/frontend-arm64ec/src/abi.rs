@@ -2,10 +2,25 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
+use runtime::context::GuestContextLayout;
+
 use crate::ntdll;
 
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
+
+const _: () = {
+    assert!(GuestContextLayout::GPR_BASE == 0x180);
+    assert!(GuestContextLayout::RIP == 0x200);
+    assert!(GuestContextLayout::ARITHMETIC_FLAGS == 0x208);
+    assert!(GuestContextLayout::RFLAGS_SYSTEM == 0x220);
+    assert!(GuestContextLayout::XMM_BASE == 0x2f0);
+    assert!(GuestContextLayout::RET_CACHE_PTR == 0x00);
+    assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
+    assert!(GuestContextLayout::EXIT == 0x10);
+    assert!(GuestContextLayout::FAULT == 0x30);
+    assert!(GuestContextLayout::JIT_DISPATCH_ENTRY == 0x138);
+};
 
 pub const CONTEXT_FLAGS: usize = 0x30;
 pub const CONTEXT_MXCSR: usize = 0x34;
@@ -129,6 +144,24 @@ pub struct DispatchTarget {
     pub address: u64,
     pub native: u64,
 }
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    use runtime::context::GuestContextLayout;
+
+    assert!(size_of::<EntryFrame>() == 0x190);
+    assert!(offset_of!(CpuArea, emulator_data) == 0x30);
+    assert!(offset_of!(CpuArea, emulator_data_inline) == 0x50);
+    assert!(GuestContextLayout::GPR_BASE == 0x180);
+    assert!(GuestContextLayout::RIP == 0x200);
+    assert!(GuestContextLayout::ARITHMETIC_FLAGS == 0x208);
+    assert!(GuestContextLayout::RFLAGS_SYSTEM == 0x220);
+    assert!(GuestContextLayout::XMM_BASE == 0x2f0);
+    assert!(GuestContextLayout::RET_CACHE_PTR == 0x00);
+    assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
+    assert!(GuestContextLayout::EXIT == 0x10);
+    assert!(GuestContextLayout::FAULT == 0x30);
+};
 
 impl DispatchTarget {
     #[inline]

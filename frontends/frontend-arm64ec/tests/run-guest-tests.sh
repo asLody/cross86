@@ -24,9 +24,9 @@ if [[ ! -x "$cc" || ! -x "$wine" || ! -x "$wineserver" ]]; then
   exit 2
 fi
 
-PROFILE="$profile" \
-  CARGO_PROFILE_FLAG="--profile $profile" \
-  "$root/frontends/frontend-arm64ec/build-arm64ec.sh" >/dev/null
+if [[ "${CROSS86_ARM64EC_SKIP_BUILD:-0}" != 1 ]]; then
+  PROFILE="$profile" "$root/frontends/frontend-arm64ec/build-arm64ec.sh" >/dev/null
+fi
 
 install -m 0644 \
   "$root/target/arm64ec-pc-windows-msvc/$profile/libarm64ecfex.dll" \
@@ -77,6 +77,7 @@ install -m 0644 \
 "$cc" "$guest/adx-chain.c" "$guest/adx-chain.S" -O2 -madx -mbmi2 -o "$out/adx-chain.exe"
 "$cc" "$guest/call-fault.c" "$guest/call-fault.S" -O2 -o "$out/call-fault.exe"
 "$cc" "$guest/sparse-code.c" -O2 -o "$out/sparse-code.exe"
+"$cc" "$guest/imul-flags.c" "$guest/imul-flags.S" -O2 -o "$out/imul-flags.exe"
 
 export WINEPREFIX="$prefix"
 export WINESERVER="$wineserver"
@@ -119,7 +120,8 @@ for item in \
   random:69 \
   adx-chain:71 \
   call-fault:72 \
-  sparse-code:70
+  sparse-code:70 \
+  imul-flags:75
 do
   name="${item%:*}"
   expected="${item#*:}"

@@ -6,6 +6,7 @@
 extern crate alloc;
 
 mod abi;
+#[cfg(not(test))]
 mod allocator;
 mod call_checker;
 mod cpu;

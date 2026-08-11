@@ -894,11 +894,27 @@ impl FlagState {
         source: SourceId,
         lhs: ValueId,
         rhs: ValueId,
+        low: ValueId,
         ty: Type,
     ) -> Result<(), LiftError> {
-        let word = block.signed_mul_rflags(source, lhs, rhs)?;
+        let overflow = block.signed_mul_rflags(source, lhs, rhs)?;
+        let parity_input = match ty {
+            Type::I8 | Type::I16 => block.zero_extend(source, low, Type::I32)?,
+            Type::I32 => low,
+            Type::I64 => block.truncate(source, low, Type::I32)?,
+            _ => return Err(LiftError::UnsupportedType(ty)),
+        };
+        let parity = block.parity(source, parity_input, ParityControl::new(true, true))?;
+        let count = block.immediate(source, Type::I8, 2)?;
+        let parity = block.shift_left(source, parity, count, Type::I32)?;
+        let word = block.or(source, overflow, parity, Type::I32)?;
         let condition = block.immediate(source, Type::I32, 1)?;
-        block.write_rflags(source, word, condition, FlagMask::CF.union(FlagMask::OF))?;
+        block.write_rflags(
+            source,
+            word,
+            condition,
+            FlagMask::CF.union(FlagMask::PF).union(FlagMask::OF),
+        )?;
         self.cf_inverted = true;
         self.recovery = RecoveryFlags::SignedMultiply {
             word,

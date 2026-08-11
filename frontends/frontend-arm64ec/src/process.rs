@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
@@ -23,9 +23,50 @@ pub struct Process {
     pub cpuid: CpuidTable,
     pub processor_info: ProcessorInfo,
     pub exception_dispatcher: usize,
+    code_epoch: CodeEpoch,
     terminating: AtomicBool,
     threads: Mutex<Vec<ThreadRecord>>,
 }
+
+#[repr(C)]
+pub(crate) struct CodeEpoch {
+    sequence: AtomicU64,
+    active_events: AtomicU64,
+}
+
+impl CodeEpoch {
+    const fn new() -> Self {
+        Self {
+            sequence: AtomicU64::new(0),
+            active_events: AtomicU64::new(0),
+        }
+    }
+
+    fn begin(&self) {
+        self.active_events.fetch_add(1, Ordering::AcqRel);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+
+    fn end(&self) {
+        let previous = self.active_events.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous != 0);
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<u64> {
+        if self.active_events.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let sequence = self.sequence.load(Ordering::Acquire);
+        (self.active_events.load(Ordering::Acquire) == 0).then_some(sequence)
+    }
+}
+
+const _: () = {
+    use core::mem::offset_of;
+
+    assert!(offset_of!(CodeEpoch, sequence) == 0);
+    assert!(offset_of!(CodeEpoch, active_events) == 8);
+};
 
 #[derive(Copy, Clone)]
 struct ThreadRecord {
@@ -68,6 +109,7 @@ pub fn initialize() -> &'static Process {
             cpuid,
             processor_info,
             exception_dispatcher,
+            code_epoch: CodeEpoch::new(),
             terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }
@@ -79,6 +121,18 @@ pub fn get() -> Option<&'static Process> {
 }
 
 impl Process {
+    pub(crate) const fn code_epoch(&self) -> &CodeEpoch {
+        &self.code_epoch
+    }
+
+    pub(crate) fn begin_code_event(&self) {
+        self.code_epoch.begin();
+    }
+
+    pub(crate) fn end_code_event(&self) {
+        self.code_epoch.end();
+    }
+
     pub fn register_thread(&self, id: usize, state: *mut core::ffi::c_void) -> bool {
         let mut threads = self.threads.lock();
         if self.terminating.load(Ordering::Acquire) || threads.iter().any(|thread| thread.id == id)

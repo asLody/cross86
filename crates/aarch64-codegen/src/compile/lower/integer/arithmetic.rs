@@ -5,6 +5,7 @@ use crate::StateBindings;
 use crate::compile::selection::{has_zero_upper, known_zero_bits};
 
 use super::super::super::condition::Cond;
+use super::super::call::CallFrame;
 use super::{
     AluOp, CompileError, LowerCtx, Operand, Width, canonicalize, emit_binary, emit_carry,
     emit_constant, emit_extract, emit_flagged, emit_move, emit_negate, emit_nzcv, emit_shifted,
@@ -120,6 +121,7 @@ impl LowerCtx<'_, '_, '_> {
         let entry_offset = i64::from(binding.entry().get());
         let low_offset = i64::from(binding.low().get());
         let high_offset = i64::from(binding.high().get());
+        let call_clobbers = self.emitter.config.call_clobbers();
         let writer = self.writer();
 
         jit!(writer;
@@ -139,8 +141,7 @@ impl LowerCtx<'_, '_, '_> {
         writer.emit_word(enc::b(0))?;
 
         let helper = writer.pos();
-        writer.emit_word(enc::stp_pre(1, 0, 1, 31, -2))?;
-        writer.emit_word(enc::stp_pre(1, 2, 3, 31, -2))?;
+        let call = CallFrame::open(writer, call_clobbers)?;
         jit!(writer;
             str X(low.index()), [X(state.index()), #low_offset];
             str X(high.index()), [X(state.index()), #high_offset];
@@ -149,9 +150,7 @@ impl LowerCtx<'_, '_, '_> {
             ldr X(2), [X(state.index()), #table_offset];
             ldr X(2), [X(2), #entry_offset]
         )?;
-        super::super::emit_helper_call(writer, 2)?;
-        writer.emit_word(enc::ldp_post(1, 2, 3, 31, 2))?;
-        writer.emit_word(enc::ldp_post(1, 0, 1, 31, 2))?;
+        call.invoke(writer, 2, &[])?;
         jit!(writer;
             ldr X(quotient.index()), [X(state.index()), #low_offset];
             ldr X(remainder.index()), [X(state.index()), #high_offset]

@@ -2045,22 +2045,21 @@ impl LowerCtx<'_, '_, '_> {
             Width::X64 => jit!(self.writer(); cbz X(count_out.index()), 0_i64)?,
         }
 
-        let step = self.element_step(step, access.size())?;
-        let source_value = self.vector_scratch.take()?;
-        let destination_value = self.vector_scratch.take()?;
         let saved_flags = self.vector_scratch.take()?;
-        let loaded = self.scratch.take()?;
-        let flag_snapshot = self.save_native_flags(saved_flags, loaded)?;
+        let source_value = self.emitter.config.flags().pf();
+        let destination_value = self.emitter.config.flags().af();
+        let flag_snapshot = self.save_native_flags(saved_flags, source_value)?;
+        let step = self.element_step(step, access.size())?;
         let loop_start = self.writer().pos();
         for (address, value) in [
             (source_out, source_value),
             (destination_out, destination_value),
         ] {
             let address = HostAddress::Base(address);
-            let relaxed = size.load(loaded, address);
+            let relaxed = size.load(value, address);
             let fault = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
-                MemoryOrder::AcqRel => self.acquire_load(access, size, address, loaded)?,
+                MemoryOrder::AcqRel => self.acquire_load(access, size, address, value)?,
             };
             let progress = [
                 (StateSlot::Gpr(6), source_out, address_width),
@@ -2074,9 +2073,7 @@ impl LowerCtx<'_, '_, '_> {
                 Some(flag_snapshot),
                 &progress,
             )?;
-            size.move_to_vector(self.writer(), value, loaded)?;
         }
-        self.compare_staged_string(size, source_value, destination_value, loaded)?;
         self.advance_address(source_out, address_width, step)?;
         self.advance_address(destination_out, address_width, step)?;
         match address_width {
@@ -2087,6 +2084,7 @@ impl LowerCtx<'_, '_, '_> {
                 sub X(count_out.index()), X(count_out.index()), 1_i64
             )?,
         }
+        self.compare_string_element(size, source_value, destination_value)?;
 
         let exhausted = if control.repeat() == StringRepeat::None {
             None
@@ -2126,50 +2124,6 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(source_out, source_spill)?;
         self.finish(destination_out, destination_spill)?;
         self.finish(count_out, count_spill)
-    }
-
-    fn compare_staged_string(
-        &mut self,
-        size: ScalarSize,
-        lhs: VectorRegister,
-        rhs: VectorRegister,
-        difference: Gpr,
-    ) -> Result<(), CompileError> {
-        let pf = self.emitter.config.flags().pf();
-        let af = self.emitter.config.flags().af();
-        size.move_from_vector(self.writer(), pf, lhs)?;
-        size.move_from_vector(self.writer(), af, rhs)?;
-        match size {
-            ScalarSize::Byte | ScalarSize::Word => {
-                let shift = if matches!(size, ScalarSize::Byte) {
-                    24_i64
-                } else {
-                    16_i64
-                };
-                jit!(self.writer();
-                    sub W(difference.index()), W(pf.index()), W(af.index());
-                    lsl W(pf.index()), W(pf.index()), #shift;
-                    subs WZR, W(pf.index()), W(af.index()), lsl #shift;
-                    eor W(af.index()), W(pf.index()), W(af.index()), lsl #shift;
-                    eor W(af.index()), W(af.index()), W(difference.index()), lsl #shift;
-                    lsr W(af.index()), W(af.index()), #shift;
-                    mov W(pf.index()), W(difference.index())
-                )?;
-            }
-            ScalarSize::Dword => jit!(self.writer();
-                subs W(difference.index()), W(pf.index()), W(af.index());
-                eor W(af.index()), W(pf.index()), W(af.index());
-                eor W(af.index()), W(af.index()), W(difference.index());
-                mov W(pf.index()), W(difference.index())
-            )?,
-            ScalarSize::Qword => jit!(self.writer();
-                subs X(difference.index()), X(pf.index()), X(af.index());
-                eor X(af.index()), X(pf.index()), X(af.index());
-                eor X(af.index()), X(af.index()), X(difference.index());
-                mov X(pf.index()), X(difference.index())
-            )?,
-        }
-        Ok(())
     }
 
     fn save_native_flags(

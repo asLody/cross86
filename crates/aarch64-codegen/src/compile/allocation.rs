@@ -176,6 +176,8 @@ pub(super) struct Allocation {
     terminator_locations: Vec<PackedLocation>,
     move_ranges: Vec<IndexRange>,
     moves: Vec<AllocationMove>,
+    available_gprs: Vec<u32>,
+    available_vectors: Vec<u32>,
     spill_bytes: u32,
     input_next: Vec<u32>,
     first_next: Vec<u32>,
@@ -265,6 +267,8 @@ impl Allocation {
         pool.give_locations(self.terminator_locations);
         pool.give_ranges(self.move_ranges);
         pool.give_moves(self.moves);
+        pool.give_positions(self.available_gprs);
+        pool.give_positions(self.available_vectors);
         pool.give_positions(self.input_next);
         pool.give_positions(self.first_next);
         pool.give_static_registers(self.preferences);
@@ -317,6 +321,10 @@ impl Allocation {
         move_ranges.resize(layout.instruction_count(), IndexRange::EMPTY);
         let mut moves = pool.take_moves();
         moves.clear();
+        let mut available_gprs = pool.take_positions();
+        available_gprs.resize(superblock.instruction_count(), 0);
+        let mut available_vectors = pool.take_positions();
+        available_vectors.resize(superblock.instruction_count(), 0);
         let mut allocation = Self {
             representatives,
             retained_count,
@@ -328,6 +336,8 @@ impl Allocation {
             terminator_locations,
             move_ranges,
             moves,
+            available_gprs,
+            available_vectors,
             spill_bytes: 0,
             input_next: next,
             first_next,
@@ -390,6 +400,8 @@ impl Allocation {
             terminator_locations,
             move_ranges,
             moves,
+            available_gprs,
+            available_vectors,
             spill_bytes,
             input_next,
             first_next,
@@ -420,6 +432,8 @@ impl Allocation {
             terminator_locations,
             move_ranges,
             moves,
+            available_gprs,
+            available_vectors,
             spill_slots,
             spill_bytes,
             preferences,
@@ -548,10 +562,30 @@ impl Allocation {
 
     pub(super) fn scratch_gprs(
         &self,
-        _inst: aarch64_ir::InstId,
+        inst: aarch64_ir::InstId,
         config: CompileConfig,
     ) -> RegisterSet<GprClass> {
-        config.gprs.scratch
+        let available = self
+            .available_gprs
+            .get(inst.index())
+            .copied()
+            .and_then(RegisterSet::from_bits)
+            .unwrap_or(RegisterSet::EMPTY);
+        config.gprs.scratch.union(available)
+    }
+
+    pub(super) fn scratch_vectors(
+        &self,
+        inst: aarch64_ir::InstId,
+        config: CompileConfig,
+    ) -> RegisterSet<VectorClass> {
+        let available = self
+            .available_vectors
+            .get(inst.index())
+            .copied()
+            .and_then(RegisterSet::from_bits)
+            .unwrap_or(RegisterSet::EMPTY);
+        config.vectors.scratch.union(available)
     }
 }
 
@@ -935,6 +969,17 @@ impl<C: AllocClass> RegisterFile<C> {
             assigned: [None; 32],
             static_values: [None; 32],
         }
+    }
+
+    fn occupied(&self) -> RegisterSet<C> {
+        self.allocatable
+            .iter()
+            .filter(|register| self.assigned[register.index() as usize].is_some())
+            .fold(RegisterSet::EMPTY, RegisterSet::with)
+    }
+
+    fn available_during(&self, before: RegisterSet<C>) -> RegisterSet<C> {
+        self.allocatable.difference(before.union(self.occupied()))
     }
 
     fn commit_static_access(&mut self, access: StaticAccess) {
@@ -1626,6 +1671,8 @@ struct BlockAllocator<'a> {
     state: AllocationState<'a>,
     gprs: RegisterFile<GprClass>,
     vectors: RegisterFile<VectorClass>,
+    available_gprs: &'a mut [u32],
+    available_vectors: &'a mut [u32],
 }
 
 impl<'a> BlockAllocator<'a> {
@@ -1649,6 +1696,8 @@ impl<'a> BlockAllocator<'a> {
         terminator_locations: &'a mut [PackedLocation],
         move_ranges: &'a mut [IndexRange],
         moves: &'a mut Vec<AllocationMove>,
+        available_gprs: &'a mut [u32],
+        available_vectors: &'a mut [u32],
         spill_slots: &'a mut Vec<Option<SpillSlot>>,
         spill_bytes: &'a mut u32,
         preferences: &'a [Option<StaticRegister>],
@@ -1686,6 +1735,8 @@ impl<'a> BlockAllocator<'a> {
             },
             gprs: RegisterFile::new(fixed_gprs, config),
             vectors: RegisterFile::new(fixed_vectors, config),
+            available_gprs,
+            available_vectors,
         }
     }
 
@@ -1737,6 +1788,8 @@ impl<'a> BlockAllocator<'a> {
                     }
                 }
             }
+            let occupied_gprs = self.gprs.occupied();
+            let occupied_vectors = self.vectors.occupied();
             let mut releases_late = false;
             for index in input_start..input_end {
                 let allocation = self.state.allocated_operands[index];
@@ -1799,6 +1852,9 @@ impl<'a> BlockAllocator<'a> {
                     .state_access_is_redundant(instruction.opcode(), access);
                 self.state.static_accesses[position] = redundant.then_some(access);
             }
+            self.available_gprs[inst.index()] = self.gprs.available_during(occupied_gprs).bits();
+            self.available_vectors[inst.index()] =
+                self.vectors.available_during(occupied_vectors).bits();
             self.state.move_ranges[position] = IndexRange::new(move_start, self.state.moves.len())?;
             #[cfg(debug_assertions)]
             {

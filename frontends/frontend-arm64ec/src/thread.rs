@@ -1,14 +1,15 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::ops::ControlFlow;
 
 use alloc::boxed::Box;
 use backend_aarch64::cpuid::cross86_cpuid_helper;
-use runtime::EngineThread;
 use runtime::context::GuestContext;
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::FrontendThread;
 use runtime::helpers::integer_divide;
+use runtime::{EngineThread, ExecutionResult};
 
 use crate::abi::{
     Arm64EcContext, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
@@ -71,10 +72,47 @@ impl FrontendThread for Arm64EcThread {
 type JitThread = EngineThread<'static, Backend, Arm64EcFrontend, Arm64EcThread>;
 
 pub struct ThreadState {
+    live_entry: LiveEntry,
     runner: JitThread,
     pub context: GuestContext,
+    completed: Option<ExecutionResult>,
     memory_events: UnsafeCell<ThreadEvents>,
 }
+
+#[repr(C)]
+struct LiveEntry {
+    target: u64,
+    epoch: *const process::CodeEpoch,
+    sequence: u64,
+}
+
+impl LiveEntry {
+    fn new(epoch: &'static process::CodeEpoch) -> Self {
+        Self {
+            target: 0,
+            epoch,
+            sequence: 0,
+        }
+    }
+
+    fn publish(&mut self, target: u64) {
+        self.target = 0;
+        if let Some(sequence) =
+            unsafe { self.epoch.as_ref() }.and_then(process::CodeEpoch::snapshot)
+        {
+            self.sequence = sequence;
+            self.target = target;
+        }
+    }
+}
+
+const _: () = {
+    use core::mem::offset_of;
+
+    assert!(offset_of!(LiveEntry, target) == 0);
+    assert!(offset_of!(LiveEntry, epoch) == 8);
+    assert!(offset_of!(LiveEntry, sequence) == 16);
+};
 
 impl ThreadState {
     pub fn new() -> Self {
@@ -83,16 +121,30 @@ impl ThreadState {
         initialize_guest_state(&mut context);
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         Self {
+            live_entry: LiveEntry::new(process.code_epoch()),
             runner: process.engine.new_thread(Arm64EcThread),
             context,
+            completed: None,
             memory_events: UnsafeCell::new(ThreadEvents::new()),
         }
     }
 
     pub fn run_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        self.import_frame(resolve_entry_target(target), frame);
+        let target = resolve_entry_target(target);
+        self.import_frame(target, frame);
         let target = self.run_until_native();
         self.export_frame(frame);
+        self.publish_live_entry();
+        target
+    }
+
+    pub fn resume_host_execution(&mut self, host_exit_raw: u64) -> DispatchTarget {
+        self.completed = Some(
+            self.runner
+                .complete_host_execution(&mut self.context, host_exit_raw)
+                .unwrap_or_else(|error| panic!("ARM64EC cached execution failed: {error}")),
+        );
+        let target = self.run_until_native();
         target
     }
 
@@ -103,16 +155,34 @@ impl ThreadState {
     ) -> DispatchTarget {
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
-            ntdll::process_pending_cross_process_work();
+            process_native_work();
         }
         self.import_context(context);
+        self.context.rip = resolve_entry_target(self.context.rip);
         let target = self.run_until_native();
         self.export_frame(frame);
+        self.publish_live_entry();
         target
+    }
+
+    fn publish_live_entry(&mut self) {
+        self.live_entry
+            .publish(self.context.runtime.scratch.jit_live_entry);
+    }
+
+    pub(crate) fn live_entry_ptr(&mut self) -> *mut c_void {
+        core::ptr::from_mut(&mut self.live_entry).cast()
     }
 
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
+            if let Some(result) = self.completed.take() {
+                if let ControlFlow::Break(target) = self.handle_execution(result, false, false) {
+                    return target;
+                }
+                continue;
+            }
+
             match classify_code_target(self.context.rip) {
                 CodeTarget::Arm64Ec(address) => return DispatchTarget::arm64ec(address),
                 CodeTarget::X64(address) => self.context.rip = address,
@@ -127,139 +197,149 @@ impl ThreadState {
                 } else if trap_flag_single_step {
                     self.runner.run_block_single_step(&mut self.context)
                 } else {
-                    ntdll::process_pending_cross_process_work();
+                    process_native_work();
                     self.runner.run_block(&mut self.context)
                 }
                 .unwrap_or_else(|error| panic!("ARM64EC translation failed: {error}"))
             };
-            if code_write_retry {
-                self.runner
-                    .pending_code_write()
-                    .complete_instruction_retry();
-            }
-            let exit_tag = result.exit_record.exit_tag();
-            if trap_flag_single_step
-                && !matches!(
-                    exit_tag,
-                    Some(
-                        ExitTag::Trap
-                            | ExitTag::Syscall
-                            | ExitTag::Cpuid
-                            | ExitTag::Xgetbv
-                            | ExitTag::Xsave
-                            | ExitTag::Xrstor
-                            | ExitTag::StateSave
-                            | ExitTag::StateRestore
-                            | ExitTag::EnvironmentCall
-                            | ExitTag::IntegerDivide
-                            | ExitTag::WriteFault
-                    )
-                )
+            if let ControlFlow::Break(target) =
+                self.handle_execution(result, code_write_retry, trap_flag_single_step)
             {
-                self.context.runtime.exit =
-                    ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
-                let fault = SynchronousFault::with_cause(
-                    TrapVector::Db,
-                    ExceptionCause::DebugSingleStep,
-                    0,
-                );
-                let target = exception::prepare_guest_fault(self, fault);
-                return DispatchTarget::native(target);
-            }
-            match exit_tag {
-                Some(
-                    ExitTag::Fallthrough
-                    | ExitTag::WindowEnd
-                    | ExitTag::InstructionBudget
-                    | ExitTag::Branch
-                    | ExitTag::CondBranch
-                    | ExitTag::Call
-                    | ExitTag::Ret
-                    | ExitTag::Indirect
-                    | ExitTag::StateChange
-                    | ExitTag::CodeChanged,
-                ) => {}
-                Some(ExitTag::Cpuid) => unsafe {
-                    cross86_cpuid_helper(&mut self.context, 0);
-                },
-                Some(ExitTag::Xgetbv) if self.context.gpr[1] == 0 => {
-                    self.context.gpr[0] = process::initialize().cpuid.xcr0();
-                    self.context.gpr[2] = 0;
-                }
-                Some(ExitTag::Xgetbv) => {
-                    self.context.rip = result.exit_record.rip;
-                    let fault = SynchronousFault::exception(TrapVector::Gp);
-                    self.context.runtime.fault = fault;
-                    self.context.runtime.exit =
-                        ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
-                    let target = exception::prepare_guest_fault(self, fault);
-                    return DispatchTarget::native(target);
-                }
-                Some(ExitTag::IntegerDivide) => {
-                    let operation = IntegerDivide::decode(result.exit_record.reserved)
-                        .unwrap_or_else(|| unreachable!("backend emitted a valid divide exit"));
-                    unsafe {
-                        integer_divide(&mut self.context, result.exit_record.arg1, operation);
-                    }
-                    if self.context.runtime.fault.is_generated() {
-                        self.context.rip = result.exit_record.rip;
-                        self.context.runtime.exit =
-                            ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
-                        let fault = self.context.runtime.fault;
-                        let target = exception::prepare_guest_fault(self, fault);
-                        return DispatchTarget::native(target);
-                    }
-                }
-                Some(ExitTag::Trap) => {
-                    self.context.rip = result.exit_record.rip;
-                    let fault = result
-                        .synchronous_fault
-                        .unwrap_or_else(|| panic!("ARM64EC trap exit has no synchronous fault"));
-                    let target = exception::prepare_guest_fault(self, fault);
-                    return DispatchTarget::native(target);
-                }
-                Some(ExitTag::Syscall) => {
-                    let target = {
-                        let _callbacks = unsafe { CallbackGuard::enter() };
-                        ntdll::process_pending_cross_process_work();
-                        exception::prepare_syscall(self)
-                            .unwrap_or_else(|| panic!("ARM64EC syscall has no dispatcher frame"))
-                    };
-                    return DispatchTarget::native(target);
-                }
-                Some(ExitTag::WriteFault) => {
-                    let handled = {
-                        let _callbacks = unsafe { CallbackGuard::enter() };
-                        self.runner.handle_smc_fault(result.exit_record.arg0)
-                    };
-                    if handled {
-                        self.context.runtime.fault = runtime::fault::SynchronousFault::default();
-                        continue;
-                    }
-                    self.context.runtime.exit =
-                        ExitRecord::with_tag_rip(ExitTag::Trap, result.exit_record.rip);
-                    let fault = self.context.runtime.fault;
-                    let target = exception::prepare_guest_fault(self, fault);
-                    return DispatchTarget::native(target);
-                }
-                Some(
-                    tag @ (ExitTag::Xsave
-                    | ExitTag::Xrstor
-                    | ExitTag::StateSave
-                    | ExitTag::StateRestore),
-                ) => {
-                    if !crate::xstate::execute(&mut self.context, result.exit_record) {
-                        panic!("unsupported ARM64EC state exit: {tag:?}");
-                    }
-                    if self.context.runtime.exit.exit_tag() == Some(ExitTag::Trap) {
-                        let fault = self.context.runtime.fault;
-                        let target = exception::prepare_guest_fault(self, fault);
-                        return DispatchTarget::native(target);
-                    }
-                }
-                tag => panic!("unsupported ARM64EC translated exit: {tag:?}"),
+                return target;
             }
         }
+    }
+
+    fn handle_execution(
+        &mut self,
+        result: ExecutionResult,
+        code_write_retry: bool,
+        trap_flag_single_step: bool,
+    ) -> ControlFlow<DispatchTarget> {
+        if code_write_retry {
+            self.runner
+                .pending_code_write()
+                .complete_instruction_retry();
+        }
+        let exit_tag = result.exit_record.exit_tag();
+        if trap_flag_single_step
+            && !matches!(
+                exit_tag,
+                Some(
+                    ExitTag::Trap
+                        | ExitTag::Syscall
+                        | ExitTag::Cpuid
+                        | ExitTag::Xgetbv
+                        | ExitTag::Xsave
+                        | ExitTag::Xrstor
+                        | ExitTag::StateSave
+                        | ExitTag::StateRestore
+                        | ExitTag::EnvironmentCall
+                        | ExitTag::IntegerDivide
+                        | ExitTag::WriteFault
+                )
+            )
+        {
+            self.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
+            let fault =
+                SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugSingleStep, 0);
+            let target = exception::prepare_guest_fault(self, fault);
+            return ControlFlow::Break(DispatchTarget::native(target));
+        }
+        match exit_tag {
+            Some(
+                ExitTag::Fallthrough
+                | ExitTag::WindowEnd
+                | ExitTag::InstructionBudget
+                | ExitTag::Branch
+                | ExitTag::CondBranch
+                | ExitTag::Call
+                | ExitTag::Ret
+                | ExitTag::Indirect
+                | ExitTag::StateChange
+                | ExitTag::CodeChanged,
+            ) => {}
+            Some(ExitTag::Cpuid) => unsafe {
+                cross86_cpuid_helper(&mut self.context, 0);
+            },
+            Some(ExitTag::Xgetbv) if self.context.gpr[1] == 0 => {
+                self.context.gpr[0] = process::initialize().cpuid.xcr0();
+                self.context.gpr[2] = 0;
+            }
+            Some(ExitTag::Xgetbv) => {
+                self.context.rip = result.exit_record.rip;
+                let fault = SynchronousFault::exception(TrapVector::Gp);
+                self.context.runtime.fault = fault;
+                self.context.runtime.exit =
+                    ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
+                let target = exception::prepare_guest_fault(self, fault);
+                return ControlFlow::Break(DispatchTarget::native(target));
+            }
+            Some(ExitTag::IntegerDivide) => {
+                let operation = IntegerDivide::decode(result.exit_record.reserved)
+                    .unwrap_or_else(|| unreachable!("backend emitted a valid divide exit"));
+                unsafe {
+                    integer_divide(&mut self.context, result.exit_record.arg1, operation);
+                }
+                if self.context.runtime.fault.is_generated() {
+                    self.context.rip = result.exit_record.rip;
+                    self.context.runtime.exit =
+                        ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
+                    let fault = self.context.runtime.fault;
+                    let target = exception::prepare_guest_fault(self, fault);
+                    return ControlFlow::Break(DispatchTarget::native(target));
+                }
+            }
+            Some(ExitTag::Trap) => {
+                self.context.rip = result.exit_record.rip;
+                let fault = result
+                    .synchronous_fault
+                    .unwrap_or_else(|| panic!("ARM64EC trap exit has no synchronous fault"));
+                let target = exception::prepare_guest_fault(self, fault);
+                return ControlFlow::Break(DispatchTarget::native(target));
+            }
+            Some(ExitTag::Syscall) => {
+                let target = {
+                    let _callbacks = unsafe { CallbackGuard::enter() };
+                    ntdll::process_pending_cross_process_work();
+                    exception::prepare_syscall(self)
+                        .unwrap_or_else(|| panic!("ARM64EC syscall has no dispatcher frame"))
+                };
+                return ControlFlow::Break(DispatchTarget::native(target));
+            }
+            Some(ExitTag::WriteFault) => {
+                let handled = {
+                    let _callbacks = unsafe { CallbackGuard::enter() };
+                    self.runner.handle_smc_fault(result.exit_record.arg0)
+                };
+                if handled {
+                    self.context.runtime.fault = runtime::fault::SynchronousFault::default();
+                    return ControlFlow::Continue(());
+                }
+                self.context.runtime.exit =
+                    ExitRecord::with_tag_rip(ExitTag::Trap, result.exit_record.rip);
+                let fault = self.context.runtime.fault;
+                let target = exception::prepare_guest_fault(self, fault);
+                return ControlFlow::Break(DispatchTarget::native(target));
+            }
+            Some(
+                tag @ (ExitTag::Xsave
+                | ExitTag::Xrstor
+                | ExitTag::StateSave
+                | ExitTag::StateRestore),
+            ) => {
+                if !crate::xstate::execute(&mut self.context, result.exit_record) {
+                    panic!("unsupported ARM64EC state exit: {tag:?}");
+                }
+                if self.context.runtime.exit.exit_tag() == Some(ExitTag::Trap) {
+                    let fault = self.context.runtime.fault;
+                    let target = exception::prepare_guest_fault(self, fault);
+                    return ControlFlow::Break(DispatchTarget::native(target));
+                }
+            }
+            tag => panic!("unsupported ARM64EC translated exit: {tag:?}"),
+        }
+        ControlFlow::Continue(())
     }
 
     fn import_frame(&mut self, target: u64, frame: &EntryFrame) {
@@ -348,6 +428,10 @@ impl ThreadState {
     }
 }
 
+fn process_native_work() {
+    ntdll::process_pending_cross_process_work();
+}
+
 fn initialize_guest_state(context: &mut GuestContext) {
     context.set_rflags(0x202);
     context.fp_control = 0x027f;
@@ -415,6 +499,16 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_live(
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
     state.run_live(target, frame)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cross86_arm64ec_dispatch_exit(
+    host_exit_raw: u64,
+    cpu_area: *mut CpuArea,
+) -> DispatchTarget {
+    let state = unsafe { from_cpu_area(cpu_area) }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    state.resume_host_execution(host_exit_raw)
 }
 
 #[unsafe(no_mangle)]

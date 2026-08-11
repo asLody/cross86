@@ -234,11 +234,12 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
         &mut self,
         lhs: ValueId,
         rhs: ValueId,
+        low: ValueId,
         ty: Type,
     ) -> Result<(), LiftError> {
         self.state
             .flags_mut()
-            .signed_multiply(self.block, self.source, lhs, rhs, ty)
+            .signed_multiply(self.block, self.source, lhs, rhs, low, ty)
     }
 
     pub(super) fn unsigned_multiply_flags(

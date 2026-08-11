@@ -17,6 +17,7 @@ impl StateBindings for ContextBindings {
     fn fixed_gprs(&self) -> RegisterSet<GprClass> {
         JIT_ABI
             .guest
+            .gprs
             .iter()
             .fold(RegisterSet::EMPTY, |set, &index| {
                 set.with(
@@ -28,7 +29,8 @@ impl StateBindings for ContextBindings {
 
     fn fixed_vectors(&self) -> RegisterSet<VectorClass> {
         JIT_ABI
-            .guest_vectors
+            .guest
+            .vectors
             .iter()
             .fold(RegisterSet::EMPTY, |set, &index| {
                 set.with(
@@ -40,8 +42,8 @@ impl StateBindings for ContextBindings {
 
     fn flags(&self) -> NativeFlags {
         NativeFlags::new(
-            Gpr::new(JIT_ABI.pf).unwrap_or_else(|| unreachable!("PF register must be valid")),
-            Gpr::new(JIT_ABI.af).unwrap_or_else(|| unreachable!("AF register must be valid")),
+            Gpr::new(JIT_ABI.flags.pf).unwrap_or_else(|| unreachable!("PF register must be valid")),
+            Gpr::new(JIT_ABI.flags.af).unwrap_or_else(|| unreachable!("AF register must be valid")),
         )
         .unwrap_or_else(|| unreachable!("native flag registers must be distinct"))
     }
@@ -52,6 +54,7 @@ impl StateBindings for ContextBindings {
         {
             return JIT_ABI
                 .guest
+                .gprs
                 .get(usize::from(index))
                 .and_then(|&register| Gpr::new(register))
                 .map(StateBinding::Register);
@@ -83,7 +86,8 @@ impl StateBindings for ContextBindings {
             && ty == Type::V128
         {
             return JIT_ABI
-                .guest_vectors
+                .guest
+                .vectors
                 .get(usize::from(index))
                 .and_then(|&register| VectorRegister::new(register))
                 .map(StateBinding::Register);

@@ -80,8 +80,8 @@ impl<S: MachineState> RecoveryReader<'_, S> {
     ) -> Result<u32, RecoveryError> {
         let Some(snapshot) = snapshot else {
             return self.pstate_flags(
-                crate::shared::abi::JIT_ABI.pf,
-                crate::shared::abi::JIT_ABI.af,
+                crate::shared::abi::JIT_ABI.flags.pf,
+                crate::shared::abi::JIT_ABI.flags.af,
                 inverted,
             );
         };

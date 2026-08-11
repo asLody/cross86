@@ -1,3 +1,4 @@
+mod call;
 mod control;
 mod copies;
 mod flags;
@@ -28,6 +29,43 @@ use crate::{GprClass, Register, RegisterClass, RegisterSet, VectorClass};
 pub(super) enum AllocationMode {
     Ready,
     BlockLocal,
+}
+
+pub(super) fn word_overhead(instruction: Instruction) -> usize {
+    match instruction.opcode() {
+        Opcode::X87Push
+        | Opcode::X87PushConstant
+        | Opcode::X87CopyPush
+        | Opcode::X87LoadInteger => 48,
+        Opcode::X87BinaryValue | Opcode::X87BinaryInteger | Opcode::X87StoreStack => 64,
+        Opcode::X87CompareStack
+        | Opcode::X87CompareValue
+        | Opcode::X87CompareInteger
+        | Opcode::X87StoreMemory
+        | Opcode::X87StoreInteger
+        | Opcode::X87Unary
+        | Opcode::X87Test => 48,
+        Opcode::X87ConditionalMove => 64,
+        Opcode::X87Stack
+            if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {
+                operation.action() == aarch64_ir::X87StackAction::Exchange
+                    && operation.index() != aarch64_ir::X87StackIndex::TOP
+            }) =>
+        {
+            64
+        }
+        Opcode::X87SetCondition
+        | Opcode::X87Stack
+        | Opcode::X87ClearTags
+        | Opcode::X87ReadStack
+        | Opcode::X87ReadStatus
+        | Opcode::X87WriteControl
+        | Opcode::X87ClearExceptions
+        | Opcode::X87Initialize
+        | Opcode::X87Complex => 16,
+        Opcode::PackedStringCompareImplicit | Opcode::PackedStringCompareExplicit => 192,
+        _ => 0,
+    }
 }
 
 pub(super) struct Emitter<'a, 'code> {
@@ -357,15 +395,6 @@ impl<C: RegisterClass> Scratch<C> {
     }
 }
 
-fn emit_helper_call(writer: &mut CodeWriter<'_>, target: u8) -> Result<(), CompileError> {
-    // BLR overwrites x30 before the callee can preserve it. x30 belongs to the
-    // allocatable bank, so save its incoming SSA value at the call site.
-    writer.emit_word(aarch64_asm::enc::stp_pre(1, 30, 31, 31, -2))?;
-    writer.emit_word(aarch64_asm::enc::blr(u32::from(target)))?;
-    writer.emit_word(aarch64_asm::enc::ldp_post(1, 30, 31, 31, 2))?;
-    Ok(())
-}
-
 impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
     fn new(
         emitter: &'a mut Emitter<'ir, 'code>,
@@ -376,7 +405,7 @@ impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
     ) -> Self {
         Self {
             scratch: Scratch::new(scratch),
-            vector_scratch: Scratch::new(emitter.config.vectors.scratch),
+            vector_scratch: Scratch::new(emitter.allocation.scratch_vectors(inst, emitter.config)),
             emitter,
             position,
             inst,

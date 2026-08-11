@@ -3,8 +3,9 @@ use aarch64_ir::{RandomKind, TimestampOrder, TrapKind, ValueId};
 
 use crate::compile::output::{CompiledFault, CompiledFaultKind};
 
+use super::call::{CallFrame, CallResult};
 use super::integer::{Width, emit_constant};
-use super::{CompileError, LowerCtx, StateBindings, emit_helper_call};
+use super::{CompileError, LowerCtx, StateBindings};
 
 impl LowerCtx<'_, '_, '_> {
     pub(super) fn set_fp_mode(&mut self, mxcsr: ValueId) -> Result<(), CompileError> {
@@ -173,6 +174,10 @@ impl LowerCtx<'_, '_, '_> {
         let gate_offset = i64::from(binding.gate().get());
         let context_offset = i64::from(binding.context().get());
         let entry_offset = i64::from(binding.entry().get());
+        let (limit_dst, limit_spill) = self.output(limit)?;
+        let (success_dst, success_spill) = self.output(success)?;
+        let call_clobbers = self.emitter.config.call_clobbers();
+        let call = CallFrame::open(self.writer(), call_clobbers)?;
         jit!(self.writer();
             mov W(1), W(selector.index());
             ldr X(0), [X(state.index()), #context_offset];
@@ -180,18 +185,15 @@ impl LowerCtx<'_, '_, '_> {
             ldr X(3), [X(state.index()), #table_offset];
             ldr X(3), [X(3), #gate_offset]
         )?;
-        emit_helper_call(self.writer(), 3)?;
-
-        let (limit_dst, limit_spill) = self.output(limit)?;
-        if limit_dst.index() != 0 {
-            jit!(self.writer(); mov X(limit_dst.index()), X(0))?;
-        }
+        call.invoke(
+            self.writer(),
+            3,
+            &[
+                CallResult::new(0, limit_dst),
+                CallResult::new(1, success_dst),
+            ],
+        )?;
         self.finish(limit_dst, limit_spill)?;
-
-        let (success_dst, success_spill) = self.output(success)?;
-        if success_dst.index() != 1 {
-            jit!(self.writer(); mov W(success_dst.index()), W(1))?;
-        }
         self.finish(success_dst, success_spill)
     }
 }

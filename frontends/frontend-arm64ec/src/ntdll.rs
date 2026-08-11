@@ -8,6 +8,7 @@ use spin::Once;
 
 use crate::abi::{Arm64EcContext, current_peb};
 use crate::memory_events;
+use crate::thread::CallbackGuard;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -40,6 +41,12 @@ pub static mut WineNtContinueSyscallId: u64 = 0;
 
 #[unsafe(no_mangle)]
 pub static mut WineNtAllocateVirtualMemorySyscallId: u64 = 0;
+
+#[unsafe(no_mangle)]
+pub static mut WineNtAllocateVirtualMemoryExSyscallId: u64 = 0;
+
+#[unsafe(no_mangle)]
+pub static mut WineNtFreeVirtualMemorySyscallId: u64 = 0;
 
 #[unsafe(no_mangle)]
 pub static mut WineNtProtectVirtualMemorySyscallId: u64 = 0;
@@ -164,6 +171,12 @@ pub fn initialize(module: *mut c_void) -> bool {
     let Some(allocate_id) = syscall_id(module, exports, b"NtAllocateVirtualMemory") else {
         return false;
     };
+    let Some(allocate_ex_id) = syscall_id(module, exports, b"NtAllocateVirtualMemoryEx") else {
+        return false;
+    };
+    let Some(free_id) = syscall_id(module, exports, b"NtFreeVirtualMemory") else {
+        return false;
+    };
     let Some(protect_id) = syscall_id(module, exports, b"NtProtectVirtualMemory") else {
         return false;
     };
@@ -176,6 +189,8 @@ pub fn initialize(module: *mut c_void) -> bool {
     unsafe {
         WineNtContinueSyscallId = continue_id as u64;
         WineNtAllocateVirtualMemorySyscallId = allocate_id as u64;
+        WineNtAllocateVirtualMemoryExSyscallId = allocate_ex_id as u64;
+        WineNtFreeVirtualMemorySyscallId = free_id as u64;
         WineNtProtectVirtualMemorySyscallId = protect_id as u64;
         WineNtFlushInstructionCacheSyscallId = flush_id as u64;
     }
@@ -309,16 +324,30 @@ pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
         kind: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
         value: MEM_EXTENDED_PARAMETER_EC_CODE,
     };
-    let status = unsafe {
-        NtAllocateVirtualMemoryEx(
-            CURRENT_PROCESS,
-            &mut address,
-            &mut region_size,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
-            &parameter,
-            1,
-        )
+    let status = if unsafe { WineSyscallDispatcher.is_null() } {
+        unsafe {
+            NtAllocateVirtualMemoryEx(
+                CURRENT_PROCESS,
+                &mut address,
+                &mut region_size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+                &parameter,
+                1,
+            )
+        }
+    } else {
+        unsafe {
+            NtAllocateVirtualMemoryExWine(
+                CURRENT_PROCESS,
+                &mut address,
+                &mut region_size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+                &parameter,
+                1,
+            )
+        }
     };
     if status < 0 { Err(status) } else { Ok(address) }
 }
@@ -344,7 +373,12 @@ pub fn free(address: *mut c_void) -> bool {
     let _notifications = memory_events::suppress();
     let mut address = address;
     let mut size = 0;
-    unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) >= 0 }
+    let status = if unsafe { WineSyscallDispatcher.is_null() } {
+        unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) }
+    } else {
+        unsafe { NtFreeVirtualMemoryWine(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) }
+    };
+    status >= 0
 }
 
 pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
@@ -450,12 +484,22 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
 }
 
 pub unsafe fn heap_alloc(size: usize) -> *mut c_void {
+    let _callback = wine_callback_guard();
     unsafe { RtlAllocateHeap(process_heap(), 0, size) }
 }
 
 pub unsafe fn heap_free(memory: *mut c_void) {
+    let _callback = wine_callback_guard();
     unsafe {
         RtlFreeHeap(process_heap(), 0, memory);
+    }
+}
+
+fn wine_callback_guard() -> Option<CallbackGuard> {
+    if unsafe { WineSyscallDispatcher.is_null() } {
+        None
+    } else {
+        Some(unsafe { CallbackGuard::enter() })
     }
 }
 
@@ -489,14 +533,14 @@ fn flush_instruction_cache(address: usize, size: usize) {
         unsafe {
             NtFlushInstructionCacheWine(CURRENT_PROCESS, address as *const c_void, size);
         }
-        return;
-    }
-    let target = NT_FLUSH_INSTRUCTION_CACHE.load(Ordering::Acquire);
-    assert!(target != 0, "ntdll instruction-cache flush is unavailable");
-    let flush: unsafe extern "system" fn(*mut c_void, *const c_void, usize) -> i32 =
-        unsafe { core::mem::transmute(target) };
-    unsafe {
-        flush(CURRENT_PROCESS, address as *const c_void, size);
+    } else {
+        let target = NT_FLUSH_INSTRUCTION_CACHE.load(Ordering::Acquire);
+        assert!(target != 0, "ntdll instruction-cache flush is unavailable");
+        let flush: unsafe extern "system" fn(*mut c_void, *const c_void, usize) -> i32 =
+            unsafe { core::mem::transmute(target) };
+        unsafe {
+            flush(CURRENT_PROCESS, address as *const c_void, size);
+        }
     }
 }
 
@@ -734,5 +778,20 @@ unsafe extern "C" {
         process: *mut c_void,
         address: *const c_void,
         size: usize,
+    ) -> i32;
+    fn NtAllocateVirtualMemoryExWine(
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        allocation_type: u32,
+        protection: u32,
+        parameters: *const MemoryExtendedParameter,
+        parameter_count: u32,
+    ) -> i32;
+    fn NtFreeVirtualMemoryWine(
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        size: *mut usize,
+        free_type: u32,
     ) -> i32;
 }

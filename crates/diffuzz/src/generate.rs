@@ -10598,7 +10598,12 @@ fn single_instruction_undefined_flags_mask(inst: &Instruction, init_rcx: u64) ->
 }
 
 fn instruction_undefined_flags(inst: &Instruction) -> u32 {
-    (inst.rflags_undefined() | selector_query_undefined_flags(inst.code())) & tracked_flag_bits()
+    let mut undefined = (inst.rflags_undefined() | selector_query_undefined_flags(inst.code()))
+        & tracked_flag_bits();
+    if inst.mnemonic() == Mnemonic::Imul && inst.op_count() >= 2 {
+        undefined &= !RflagsBits::PF;
+    }
+    undefined
 }
 
 fn selector_query_undefined_flags(code: Code) -> u32 {
@@ -19980,6 +19985,23 @@ mod tests {
             single_instruction_undefined_flags_mask(&inst, 0).expect("lar mask"),
             rflags_bits_to_mask(expected)
         );
+    }
+
+    #[test]
+    fn multi_operand_imul_tracks_observed_parity() {
+        for (code, dst, src) in [
+            (Code::Imul_r16_rm16, Register::AX, Register::BX),
+            (Code::Imul_r32_rm32, Register::EAX, Register::EBX),
+            (Code::Imul_r64_rm64, Register::RAX, Register::RBX),
+        ] {
+            let inst = Instruction::with2(code, dst, src).expect("imul registers");
+            let undefined = instruction_undefined_flags(&inst);
+
+            assert_eq!(undefined & RflagsBits::PF, 0);
+            assert_ne!(undefined & RflagsBits::AF, 0);
+            assert_ne!(undefined & RflagsBits::ZF, 0);
+            assert_ne!(undefined & RflagsBits::SF, 0);
+        }
     }
 
     #[test]
