@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 toolchain="${LLVM_MINGW_ROOT:?set LLVM_MINGW_ROOT to an LLVM-MinGW toolchain with ARM64X support}"
-profile="${PROFILE:-debug}"
+profile="${PROFILE:-dev}"
 target="arm64ec-pc-windows-msvc"
 clang="$toolchain/bin/arm64ec-w64-mingw32-clang"
 native_clang="$toolchain/bin/aarch64-w64-mingw32-clang"
@@ -22,7 +22,11 @@ cargo_args=(
 )
 cargo build "${cargo_args[@]}"
 
-out="$root/target/$target/$profile"
+case "$profile" in
+  dev) output_profile=debug ;;
+  *) output_profile="$profile" ;;
+esac
+out="$root/target/$target/$output_profile"
 mkdir -p "$out"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/entry.S" -o "$out/arm64ec-entry.o"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/exports-arm64ec.S" -o "$out/arm64ec-exports.o"
