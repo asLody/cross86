@@ -8,6 +8,9 @@ use crate::abi::{ExceptionRecord, NativeContext};
 use crate::{process, thread};
 
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xc000_0005;
+const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
+const INTERRUPT_POLL: u32 = 0xd420_0000 | (0xcafe << 5);
 
 struct NativeMachine<'a> {
     context: &'a NativeContext,
@@ -56,6 +59,24 @@ pub fn reset(exception: &ExceptionRecord, native: &mut NativeContext) -> bool {
             FaultAction::Recover { state_pc } => break state_pc,
             FaultAction::Busy => spin_loop(),
             FaultAction::Unhandled => {
+                if matches!(
+                    exception.exception_code,
+                    EXCEPTION_BREAKPOINT | EXCEPTION_ILLEGAL_INSTRUCTION
+                ) && unsafe { (native.pc as *const u32).read() } == INTERRUPT_POLL
+                {
+                    let machine = NativeMachine { context: native };
+                    let Ok(Some(site)) =
+                        process
+                            .backend
+                            .recover_signal(native.pc, &machine, &mut state.context)
+                    else {
+                        return false;
+                    };
+                    state.context.runtime.exit =
+                        ExitRecord::with_tag_rip(ExitTag::Debug, state.context.rip);
+                    native.pc = site.host_return;
+                    return true;
+                }
                 if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
                     && process
                         .engine

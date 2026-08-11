@@ -922,7 +922,7 @@ fn capture_jit_continuation(
     }
     .ok()
     .flatten();
-    let Some(stack_adjust) = stack_adjust else {
+    let Some(signal_site) = stack_adjust else {
         *context = saved_context;
         return None;
     };
@@ -930,7 +930,8 @@ fn capture_jit_continuation(
         *context = saved_context;
         return None;
     }
-    let Some(signal_return_sp) = interrupted_sp.checked_add(stack_adjust as usize) else {
+    let Some(signal_return_sp) = interrupted_sp.checked_add(signal_site.frame_bytes as usize)
+    else {
         *context = saved_context;
         return None;
     };

@@ -12,7 +12,7 @@ use aarch64_codegen::{
 };
 use runtime::context::GuestContext;
 
-pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError};
+pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
 
 pub(crate) struct RecoveryMetadata {
     pub code_len_bytes: u32,
@@ -166,7 +166,7 @@ impl RecoveryBlock {
         host_pc: u64,
         machine: &S,
         context: &mut GuestContext,
-    ) -> Result<Option<u32>, RecoveryError> {
+    ) -> Result<Option<SignalSite>, RecoveryError> {
         if host_pc < self.body_start || host_pc >= self.host_return {
             return Ok(None);
         }
@@ -206,7 +206,10 @@ impl RecoveryBlock {
         }
         .apply(flags, None, recovery_values, context)?;
         context.rip = source.guest_ip();
-        Ok(Some(self.frame_bytes))
+        Ok(Some(SignalSite {
+            frame_bytes: self.frame_bytes,
+            host_return: self.host_return,
+        }))
     }
 
     pub(crate) fn site(&self, fault: RecoveryFault) -> FaultSite {

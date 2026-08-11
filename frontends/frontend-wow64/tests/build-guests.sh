@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+toolchain="${LLVM_MINGW_ROOT:?set LLVM_MINGW_ROOT to the LLVM-MinGW installation}"
+out="${WOW64_TEST_BIN_DIR:-$root/target/wow64-tests}"
+cc="$toolchain/bin/i686-w64-mingw32-clang"
+guest="$root/frontends/frontend-wow64/tests/guest"
+
+if [[ ! -x "$cc" ]]; then
+  echo "missing i686 LLVM-MinGW compiler: $cc" >&2
+  exit 2
+fi
+
+mkdir -p "$out"
+"$cc" "$guest/hello.c" -O2 -o "$out/hello.exe"
+"$cc" "$guest/thread-context.c" -O2 -o "$out/thread-context.exe"

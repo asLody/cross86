@@ -42,6 +42,12 @@ pub struct FaultSite {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SignalSite {
+    pub frame_bytes: u32,
+    pub host_return: u64,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum FaultKind {
     Memory { bytes: u16, write: bool },
     FloatingPoint,

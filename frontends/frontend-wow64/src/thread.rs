@@ -1,5 +1,9 @@
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::ffi::c_void;
+use core::hint::spin_loop;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use backend_aarch64::cpuid::cross86_cpuid_helper;
 use runtime::context::{Gpr, GuestContext, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
@@ -22,12 +26,21 @@ const TLS_ENTRY_CONTEXT: usize = 18;
 
 type JitThread = EngineThread<'static, Backend, Wow64Frontend, Wow64Thread>;
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct Wow64Thread {
     wow_teb: u64,
+    control: Arc<ThreadControl>,
 }
 
 impl FrontendThread for Wow64Thread {
+    fn enter_translated_code(&self) {
+        self.control.enter_translated();
+    }
+
+    fn leave_translated_code(&self) {
+        self.control.leave_translated();
+    }
+
     fn refresh_segment_bases(&self, context: &mut GuestContext, dirty: u8) -> u8 {
         let mut handled = 0;
         if dirty & SEGMENT_BASE_DIRTY_FS != 0 {
@@ -42,23 +55,106 @@ impl FrontendThread for Wow64Thread {
     }
 }
 
+pub struct ThreadControl {
+    doorbell: AtomicPtr<u32>,
+    pause_requested: AtomicBool,
+    in_translated: AtomicBool,
+    parked: AtomicBool,
+}
+
+impl ThreadControl {
+    fn new() -> Self {
+        Self {
+            doorbell: AtomicPtr::new(ptr::null_mut()),
+            pause_requested: AtomicBool::new(false),
+            in_translated: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+        }
+    }
+
+    fn bind(&self, doorbell: *mut u32) {
+        self.doorbell.store(doorbell, Ordering::Release);
+    }
+
+    fn enter_translated(&self) {
+        self.park_if_requested();
+        self.in_translated.store(true, Ordering::Release);
+        if self.pause_requested.load(Ordering::Acquire) {
+            self.in_translated.store(false, Ordering::Release);
+            self.park_if_requested();
+            self.in_translated.store(true, Ordering::Release);
+        }
+    }
+
+    fn leave_translated(&self) {
+        self.in_translated.store(false, Ordering::Release);
+    }
+
+    fn request_pause(&self) -> bool {
+        self.pause_requested.store(true, Ordering::Release);
+        self.set_doorbell(1);
+        self.in_translated.load(Ordering::Acquire)
+    }
+
+    fn wait_until_parked(&self) {
+        while !self.parked.load(Ordering::Acquire) {
+            spin_loop();
+        }
+    }
+
+    fn release_pause(&self) {
+        self.set_doorbell(0);
+        self.pause_requested.store(false, Ordering::Release);
+    }
+
+    fn park_if_requested(&self) {
+        if !self.pause_requested.load(Ordering::Acquire) {
+            return;
+        }
+        self.parked.store(true, Ordering::Release);
+        while self.pause_requested.load(Ordering::Acquire) {
+            spin_loop();
+        }
+        self.parked.store(false, Ordering::Release);
+    }
+
+    fn set_doorbell(&self, value: u32) {
+        let doorbell = self.doorbell.load(Ordering::Acquire);
+        if !doorbell.is_null() {
+            unsafe {
+                AtomicU32::from_ptr(doorbell).store(value, Ordering::Release);
+            }
+        }
+    }
+}
+
 pub struct ThreadState {
+    control: Arc<ThreadControl>,
     runner: JitThread,
-    pub context: GuestContext,
+    pub context: Box<GuestContext>,
 }
 
 impl ThreadState {
     pub fn new(process: &'static Process) -> Self {
         let wow_teb = ntdll::wow_teb();
-        let runner = process.engine.new_thread(Wow64Thread { wow_teb });
-        let mut context = GuestContext::default();
+        let control = Arc::new(ThreadControl::new());
+        let runner = process.engine.new_thread(Wow64Thread {
+            wow_teb,
+            control: Arc::clone(&control),
+        });
+        let mut context = Box::new(GuestContext::default());
         context.cs = 0x23;
         context.ss = 0x2b;
         context.ds = 0x2b;
         context.es = 0x2b;
         context.fs_base = wow_teb;
         context.runtime.cpuid_table_ptr = (&process.cpuid as *const _) as u64;
-        Self { runner, context }
+        control.bind(&mut context.runtime.scratch.interrupt_doorbell);
+        Self {
+            control,
+            runner,
+            context,
+        }
     }
 
     pub fn load(&mut self, source: &Wow64Context) {
@@ -91,7 +187,7 @@ impl ThreadState {
         if flags & (WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS) != 0 {
             unsafe {
                 restore_legacy_state(
-                    &mut self.context,
+                    &mut *self.context,
                     source.extended_registers.as_ptr() as u64,
                     LegacyStateFormat::Fx,
                     8,
@@ -128,7 +224,7 @@ impl ThreadState {
         if flags & (WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS) != 0 {
             unsafe {
                 save_legacy_state(
-                    &mut self.context,
+                    &mut *self.context,
                     target.extended_registers.as_mut_ptr() as u64,
                     LegacyStateFormat::Fx,
                     8,
@@ -153,6 +249,7 @@ impl ThreadState {
         }
         cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
         self.store(cpu_area);
+        self.control.park_if_requested();
     }
 
     fn handle_exit(&mut self, execution: ExecutionResult) -> bool {
@@ -173,7 +270,7 @@ impl ThreadState {
             Some(ExitTag::Syscall) => self.handle_syscall(),
             Some(ExitTag::Cpuid) => {
                 unsafe {
-                    cross86_cpuid_helper(&mut self.context, 0);
+                    cross86_cpuid_helper(&mut *self.context, 0);
                 }
                 true
             }
@@ -192,7 +289,7 @@ impl ThreadState {
                     return false;
                 };
                 unsafe {
-                    integer_divide(&mut self.context, exit.arg1, operation);
+                    integer_divide(&mut *self.context, exit.arg1, operation);
                 }
                 !self.context.runtime.fault.is_generated()
             }
@@ -223,6 +320,7 @@ impl ThreadState {
         }
         let return_ip = u32::from_le_bytes(return_bytes);
         let mut return_stack = stack.wrapping_add(4);
+        self.publish_context();
         let result = if entry == process.unix_bop {
             let mut bytes = [0_u8; core::mem::size_of::<UnixCallFrame>()];
             if ntdll::read_memory(u64::from(return_stack), &mut bytes).is_err() {
@@ -251,6 +349,13 @@ impl ThreadState {
         true
     }
 
+    fn publish_context(&mut self) {
+        if let Some(cpu_area) = ntdll::current_cpu_area() {
+            cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
+            self.store(cpu_area);
+        }
+    }
+
     fn handle_legacy_state(&mut self, exit: runtime::execution::ExitRecord) -> bool {
         let Some(format) = LegacyStateFormat::decode(exit.reserved) else {
             return false;
@@ -262,7 +367,7 @@ impl ThreadState {
         match exit.exit_tag() {
             Some(ExitTag::StateSave) => {
                 unsafe {
-                    save_legacy_state(&mut self.context, bytes.as_mut_ptr() as u64, format, 8);
+                    save_legacy_state(&mut *self.context, bytes.as_mut_ptr() as u64, format, 8);
                 }
                 ntdll::write_memory(exit.arg1, &bytes).is_ok()
             }
@@ -271,7 +376,7 @@ impl ThreadState {
                     return false;
                 }
                 unsafe {
-                    restore_legacy_state(&mut self.context, bytes.as_ptr() as u64, format, 8);
+                    restore_legacy_state(&mut *self.context, bytes.as_ptr() as u64, format, 8);
                 }
                 !self.context.runtime.fault.is_generated()
             }
@@ -285,11 +390,15 @@ pub fn initialize_current() -> *mut ThreadState {
     if !process.accepting_threads() {
         return core::ptr::null_mut();
     }
-    let mut state = ThreadState::new(process);
+    let mut state = Box::new(ThreadState::new(process));
     if let Some(cpu_area) = ntdll::current_cpu_area() {
         state.load(cpu_area);
     }
-    let state = Box::into_raw(Box::new(state));
+    let id = ntdll::current_thread_id();
+    if !process.register_thread(id, Arc::clone(&state.control)) {
+        return ptr::null_mut();
+    }
+    let state = Box::into_raw(state);
     unsafe {
         write_tls(TLS_THREAD_STATE, state as usize);
         write_tls(TLS_CACHED_CALLRET, 0);
@@ -307,9 +416,30 @@ pub fn terminate_current() {
     unsafe {
         write_tls(TLS_THREAD_STATE, 0);
         if !state.is_null() {
+            process().remove_thread(ntdll::current_thread_id());
             drop(Box::from_raw(state));
         }
     }
+}
+
+pub fn suspend(target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtStatus {
+    let Ok(id) = ntdll::thread_id(target) else {
+        return crate::abi::STATUS_UNSUCCESSFUL;
+    };
+    let Some(process) = crate::process::get() else {
+        return ntdll::suspend_thread(target, count);
+    };
+    process
+        .with_thread(id, |control| {
+            let wait = control.request_pause();
+            if wait {
+                control.wait_until_parked();
+            }
+            let status = ntdll::suspend_thread(target, count);
+            control.release_pause();
+            status
+        })
+        .unwrap_or_else(|| ntdll::suspend_thread(target, count))
 }
 
 pub fn set_entry_context(context: *mut NativeContext) {

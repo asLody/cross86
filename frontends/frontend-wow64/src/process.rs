@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
@@ -8,10 +9,11 @@ use backend_aarch64::{
 use runtime::code::{CodeHeap, CodeHeapConfig};
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
 use runtime::{Engine, EngineConfig};
-use spin::Once;
+use spin::{Mutex, Once};
 
 use crate::memory::Wow64Frontend;
 use crate::ntdll;
+use crate::thread::ThreadControl;
 
 pub type Backend = Arc<Aarch64Backend>;
 pub type ProcessEngine = Engine<Backend, Wow64Frontend>;
@@ -24,6 +26,12 @@ pub struct Process {
     pub unix_bop: u64,
     pub unix_dispatcher: Option<unsafe extern "C" fn(u64, u32, *mut core::ffi::c_void) -> u64>,
     terminating: AtomicBool,
+    threads: Mutex<Vec<ThreadRecord>>,
+}
+
+struct ThreadRecord {
+    id: usize,
+    control: Arc<ThreadControl>,
 }
 
 static PROCESS: Once<Process> = Once::new();
@@ -61,6 +69,7 @@ pub fn initialize() -> &'static Process {
             unix_bop: bop as u64 + 2,
             unix_dispatcher: ntdll::unix_call_dispatcher(),
             terminating: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
         }
     })
 }
@@ -70,7 +79,35 @@ pub fn get() -> Option<&'static Process> {
 }
 
 impl Process {
+    pub fn register_thread(&self, id: usize, control: Arc<ThreadControl>) -> bool {
+        let mut threads = self.threads.lock();
+        if self.terminating.load(Ordering::Acquire) || threads.iter().any(|thread| thread.id == id)
+        {
+            return false;
+        }
+        threads.push(ThreadRecord { id, control });
+        true
+    }
+
+    pub fn remove_thread(&self, id: usize) {
+        let mut threads = self.threads.lock();
+        if let Some(index) = threads.iter().position(|thread| thread.id == id) {
+            threads.swap_remove(index);
+        }
+    }
+
+    pub fn with_thread<R>(
+        &self,
+        id: usize,
+        operation: impl FnOnce(&ThreadControl) -> R,
+    ) -> Option<R> {
+        let threads = self.threads.lock();
+        let thread = threads.iter().find(|thread| thread.id == id)?;
+        Some(operation(&thread.control))
+    }
+
     pub fn begin_termination(&self) {
+        let _threads = self.threads.lock();
         self.terminating.store(true, Ordering::Release);
     }
 

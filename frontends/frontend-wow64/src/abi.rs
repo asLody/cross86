@@ -5,7 +5,6 @@ pub type NtStatus = i32;
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_UNSUCCESSFUL: NtStatus = 0xC000_0001_u32 as i32;
-pub const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BB_u32 as i32;
 
 pub const WOW64_CONTEXT_CONTROL: u32 = 0x0001_0001;
 pub const WOW64_CONTEXT_INTEGER: u32 = 0x0001_0002;

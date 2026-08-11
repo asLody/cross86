@@ -29,7 +29,7 @@ pub use crate::config::{
     TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
 };
 pub use crate::exception::FaultAction;
-pub use crate::recovery::{FaultKind, FaultSite, MachineState, RecoveryError};
+pub use crate::recovery::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::abi::CALLRET_SP;
 pub mod introspection {
     use iced_x86::Instruction;

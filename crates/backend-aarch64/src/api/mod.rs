@@ -15,7 +15,7 @@ use crate::config::host_features::HostFeatures;
 use crate::config::translation_options::TranslationOptions;
 use crate::context::BackendContext;
 use crate::exception::FaultAction;
-use crate::recovery::{FaultSite, MachineState, RecoveryError};
+use crate::recovery::{FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::error::BackendError;
 use alloc::sync::Arc;
 use runtime::code::CodeHeapPlatform;
@@ -141,7 +141,7 @@ impl Aarch64Backend {
         host_pc: u64,
         machine: &S,
         context: &mut GuestContext,
-    ) -> Result<Option<u32>, RecoveryError> {
+    ) -> Result<Option<SignalSite>, RecoveryError> {
         self.ctx
             .exceptions()
             .recover_signal(host_pc, machine, context)

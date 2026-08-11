@@ -40,6 +40,22 @@ struct UnicodeString {
     buffer: *const u16,
 }
 
+#[repr(C)]
+struct ClientId {
+    process: Handle,
+    thread: Handle,
+}
+
+#[repr(C)]
+struct ThreadBasicInformation {
+    exit_status: NtStatus,
+    teb_base: *mut c_void,
+    client_id: ClientId,
+    affinity_mask: usize,
+    priority: i32,
+    base_priority: i32,
+}
+
 #[inline]
 pub const fn current_thread() -> Handle {
     CURRENT_THREAD
@@ -237,6 +253,32 @@ pub fn set_thread_context(thread: Handle, context: &Wow64Context) -> NtStatus {
     unsafe { RtlWow64SetThreadContext(thread, context) }
 }
 
+pub fn current_thread_id() -> usize {
+    thread_id(CURRENT_THREAD).unwrap_or(0)
+}
+
+pub fn thread_id(thread: Handle) -> Result<usize, NtStatus> {
+    let mut info: ThreadBasicInformation = unsafe { core::mem::zeroed() };
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            0,
+            (&mut info as *mut ThreadBasicInformation).cast(),
+            core::mem::size_of::<ThreadBasicInformation>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        Err(status)
+    } else {
+        Ok(info.client_id.thread as usize)
+    }
+}
+
+pub fn suspend_thread(thread: Handle, count: *mut u32) -> NtStatus {
+    unsafe { NtSuspendThread(thread, count) }
+}
+
 pub fn pending_cross_process_items() {
     unsafe {
         Wow64ProcessPendingCrossProcessItems();
@@ -407,6 +449,14 @@ unsafe extern "system" {
         information_length: u32,
     ) -> NtStatus;
     fn NtContinue(context: *mut NativeContext, alertable: u8) -> NtStatus;
+    fn NtQueryInformationThread(
+        thread: Handle,
+        information_class: u32,
+        information: *mut c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> NtStatus;
+    fn NtSuspendThread(thread: Handle, previous_count: *mut u32) -> NtStatus;
     fn RtlWow64GetCurrentCpuArea(
         machine: *mut u16,
         context: *mut *mut c_void,

@@ -132,7 +132,7 @@ impl ExceptionTable {
         host_pc: u64,
         machine: &S,
         context: &mut GuestContext,
-    ) -> Result<Option<u32>, RecoveryError> {
+    ) -> Result<Option<crate::recovery::SignalSite>, RecoveryError> {
         let Some(block) = self.block(host_pc) else {
             return Ok(None);
         };

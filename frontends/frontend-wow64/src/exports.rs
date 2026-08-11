@@ -1,8 +1,8 @@
 use core::ffi::c_void;
 
 use crate::abi::{
-    ExceptionPointers, Handle, NativeContext, NtStatus, STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, SystemCpuInformation, Wow64Context,
+    ExceptionPointers, Handle, NativeContext, NtStatus, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    SystemCpuInformation, Wow64Context,
 };
 use crate::{exception, ntdll, process, thread};
 
@@ -117,8 +117,8 @@ pub unsafe extern "C" fn BTCpuSetContext(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn BTCpuSuspendLocalThread(_thread: Handle, _count: *mut u32) -> NtStatus {
-    STATUS_NOT_SUPPORTED
+pub extern "C" fn BTCpuSuspendLocalThread(thread: Handle, count: *mut u32) -> NtStatus {
+    thread::suspend(thread, count)
 }
 
 #[unsafe(no_mangle)]
