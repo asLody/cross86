@@ -230,6 +230,7 @@ dependencies = [
  "backend-aarch64",
  "runtime",
  "spin 0.10.0",
+ "windows-aarch64",
 ]
 
 [[package]]
@@ -255,6 +256,7 @@ dependencies = [
  "backend-aarch64",
  "runtime",
  "spin 0.10.0",
+ "windows-aarch64",
 ]
 
 [[package]]
@@ -567,6 +569,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9517f9239f02c069db75e65f174b3da828fe5f5b945c4dd26bd25d89c03ebcf5"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "windows-aarch64"
+version = "0.1.0"
+dependencies = [
+ "backend-aarch64",
 ]
 
 [[package]]

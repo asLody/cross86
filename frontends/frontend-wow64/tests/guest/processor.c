@@ -15,9 +15,76 @@ typedef NTSTATUS(NTAPI *query_system_information_fn)(
     SYSTEM_INFORMATION_CLASS, void *, ULONG, ULONG *);
 typedef BOOLEAN(NTAPI *is_feature_present_fn)(ULONG);
 
+#define CPU_FEATURE_VME 0x00000005u
+#define CPU_FEATURE_TSC 0x00000002u
+#define CPU_FEATURE_CMOV 0x00000008u
+#define CPU_FEATURE_PGE 0x00000014u
+#define CPU_FEATURE_PSE 0x00000024u
+#define CPU_FEATURE_MTRR 0x00000040u
+#define CPU_FEATURE_CX8 0x00000080u
+#define CPU_FEATURE_MMX 0x00000100u
+#define CPU_FEATURE_X86 0x00000200u
+#define CPU_FEATURE_PAT 0x00000400u
+#define CPU_FEATURE_FXSR 0x00000800u
+#define CPU_FEATURE_SEP 0x00001000u
+#define CPU_FEATURE_SSE 0x00002000u
+#define CPU_FEATURE_3DNOW 0x00004000u
+#define CPU_FEATURE_SSSE3 0x00008000u
+#define CPU_FEATURE_SSE2 0x00010000u
+#define CPU_FEATURE_SSE3 0x00080000u
+#define CPU_FEATURE_CX128 0x00100000u
+#define CPU_FEATURE_PAE 0x00200000u
+#define CPU_FEATURE_DAZ 0x00400000u
+#define CPU_FEATURE_XSAVE 0x00800000u
+#define CPU_FEATURE_SSE41 0x01000000u
+#define CPU_FEATURE_SSE42 0x02000000u
+#define CPU_FEATURE_RDFS 0x10000000u
+#define CPU_FEATURE_NX 0x20000000u
+#define CPU_FEATURE_AVX 0x40000000u
+#define CPU_FEATURE_AVX2 0x80000000u
+
 static int bit(int value, unsigned int index)
 {
     return ((unsigned int)value >> index) & 1;
+}
+
+static void add_feature(ULONG *features, int present, ULONG feature)
+{
+    if (present)
+        *features |= feature;
+}
+
+static ULONG expected_feature_bits(
+    const int leaf1[4], const int leaf7[4], const int extended[4])
+{
+    ULONG features = CPU_FEATURE_X86 | CPU_FEATURE_DAZ;
+    add_feature(&features, bit(leaf1[3], 1), CPU_FEATURE_VME);
+    add_feature(&features, bit(leaf1[3], 4), CPU_FEATURE_TSC);
+    add_feature(&features, bit(leaf1[3], 15), CPU_FEATURE_CMOV);
+    add_feature(&features, bit(leaf1[3], 13), CPU_FEATURE_PGE);
+    add_feature(
+        &features, bit(leaf1[3], 3) || bit(extended[3], 3), CPU_FEATURE_PSE);
+    add_feature(&features, bit(leaf1[3], 12), CPU_FEATURE_MTRR);
+    add_feature(&features, bit(leaf1[3], 8), CPU_FEATURE_CX8);
+    add_feature(&features, bit(leaf1[3], 23), CPU_FEATURE_MMX);
+    add_feature(&features, bit(leaf1[3], 16), CPU_FEATURE_PAT);
+    add_feature(&features, bit(leaf1[3], 24), CPU_FEATURE_FXSR);
+    add_feature(&features, bit(leaf1[3], 11), CPU_FEATURE_SEP);
+    add_feature(&features, bit(leaf1[3], 25), CPU_FEATURE_SSE);
+    add_feature(&features, bit(extended[3], 31), CPU_FEATURE_3DNOW);
+    add_feature(&features, bit(leaf1[2], 9), CPU_FEATURE_SSSE3);
+    add_feature(&features, bit(leaf1[3], 26), CPU_FEATURE_SSE2);
+    add_feature(&features, bit(leaf1[2], 0), CPU_FEATURE_SSE3);
+    add_feature(&features, bit(leaf1[2], 13), CPU_FEATURE_CX128);
+    add_feature(&features, bit(leaf1[3], 6), CPU_FEATURE_PAE);
+    add_feature(&features, bit(leaf1[2], 27), CPU_FEATURE_XSAVE);
+    add_feature(&features, bit(leaf1[2], 19), CPU_FEATURE_SSE41);
+    add_feature(&features, bit(leaf1[2], 20), CPU_FEATURE_SSE42);
+    add_feature(&features, bit(leaf7[1], 0), CPU_FEATURE_RDFS);
+    add_feature(&features, bit(extended[3], 20), CPU_FEATURE_NX);
+    add_feature(&features, bit(leaf1[2], 28), CPU_FEATURE_AVX);
+    add_feature(&features, bit(leaf7[1], 5), CPU_FEATURE_AVX2);
+    return features;
 }
 
 static int expected_feature(
@@ -104,10 +171,17 @@ int main(void)
         ((identifier & 0xf0000) >> 4) | ((identifier & 0xf0) << 4) | (identifier & 0xf);
     if (info.level != level || info.revision != revision)
         return 4;
+    if (info.feature_bits != expected_feature_bits(leaf1, leaf7, extended))
+        return 5;
+    if (!bit(leaf1[2], 12) || !bit(leaf1[2], 28) ||
+        !bit(leaf7[1], 3) || !bit(leaf7[1], 8))
+        return 6;
+    if (bit(extended[3], 31))
+        return 7;
 
     for (ULONG feature = 0; feature <= PF_BMI2_INSTRUCTIONS_AVAILABLE; ++feature) {
         if (!!present(feature) != expected_feature(feature, leaf1, leaf7, extended))
-            return 5;
+            return 8;
     }
     return 74;
 }

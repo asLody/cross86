@@ -1,3 +1,4 @@
+use backend_aarch64::HostFeatures;
 use backend_aarch64::cpuid::CpuidTable;
 
 use crate::abi::SystemCpuInformation;
@@ -128,6 +129,16 @@ impl ProcessorInfo {
         info.processor_revision = self.revision;
         info.processor_feature_bits = self.feature_bits;
     }
+}
+
+pub fn host_features() -> HostFeatures {
+    let native = windows_aarch64::host_features();
+    let mut features =
+        native | HostFeatures::AVX | HostFeatures::BMI1 | HostFeatures::BMI2 | HostFeatures::FMA3;
+    if native.contains(HostFeatures::NATIVE_RNG) {
+        features |= HostFeatures::RDRAND | HostFeatures::RDSEED;
+    }
+    features
 }
 
 const fn has(register: u32, bit: u32) -> bool {

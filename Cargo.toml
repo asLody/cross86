@@ -16,6 +16,7 @@ members = [
   "crates/opscan",
   "crates/translation-replay",
   "crates/translation-trace",
+  "crates/windows-aarch64",
   "frontends/frontend-arm64ec",
   "frontends/frontend-linux",
   "frontends/frontend-wow64",

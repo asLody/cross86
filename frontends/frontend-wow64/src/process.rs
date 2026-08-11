@@ -4,14 +4,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
-    Aarch64Backend, HostFeatures, SoftwareInterruptAbi, TranslationOptions, TscClock, TsoMode,
+    Aarch64Backend, SoftwareInterruptAbi, TranslationOptions, TscClock, TsoMode,
 };
 use runtime::code::{CodeHeap, CodeHeapConfig};
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 
-use crate::cpu::ProcessorInfo;
+use crate::cpu::{ProcessorInfo, host_features};
 use crate::memory::Wow64Frontend;
 use crate::ntdll;
 use crate::thread::ThreadControl;
@@ -125,13 +125,6 @@ impl Process {
     pub fn accepting_threads(&self) -> bool {
         !self.terminating.load(Ordering::Acquire)
     }
-}
-
-fn host_features() -> HostFeatures {
-    // WoW64 deliberately exposes a conservative x86 profile. Host instruction
-    // selection remains baseline-safe until native feature probing is shared
-    // with the other Windows frontend.
-    HostFeatures::empty()
 }
 
 fn translation_options() -> TranslationOptions {
