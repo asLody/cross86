@@ -166,31 +166,36 @@ pub fn raise_guest_fault() -> ! {
 
 fn publish_guest_exception(record: &mut ExceptionRecord, context: &GuestContext) {
     let fault = context.runtime.fault;
+    let vector = fault.trap_vector().unwrap_or(TrapVector::Ud);
     record.exception_flags = 0;
-    record.exception_address = context.rip as usize as *mut core::ffi::c_void;
+    let address = match vector {
+        TrapVector::Bp => context.rip.wrapping_sub(1),
+        _ => context.rip,
+    };
+    record.exception_address = address as usize as *mut core::ffi::c_void;
     record.number_parameters = 0;
     record.exception_information = [0; 15];
-    record.exception_code = match fault.trap_vector() {
-        Some(TrapVector::De) => EXCEPTION_INT_DIVIDE_BY_ZERO,
-        Some(TrapVector::Db) => EXCEPTION_SINGLE_STEP,
-        Some(TrapVector::Bp) => {
+    record.exception_code = match vector {
+        TrapVector::De => EXCEPTION_INT_DIVIDE_BY_ZERO,
+        TrapVector::Db => EXCEPTION_SINGLE_STEP,
+        TrapVector::Bp => {
             record.number_parameters = 1;
+            record.exception_information[0] = 0;
             EXCEPTION_BREAKPOINT
         }
-        Some(TrapVector::Of) => EXCEPTION_INT_OVERFLOW,
-        Some(TrapVector::Br) => EXCEPTION_ARRAY_BOUNDS_EXCEEDED,
-        Some(TrapVector::Ud) => EXCEPTION_ILLEGAL_INSTRUCTION,
-        Some(TrapVector::Gp) => EXCEPTION_PRIV_INSTRUCTION,
-        Some(TrapVector::Pf) => {
+        TrapVector::Of => EXCEPTION_INT_OVERFLOW,
+        TrapVector::Br => EXCEPTION_ARRAY_BOUNDS_EXCEEDED,
+        TrapVector::Ud => EXCEPTION_ILLEGAL_INSTRUCTION,
+        TrapVector::Gp => EXCEPTION_PRIV_INSTRUCTION,
+        TrapVector::Pf => {
             record.number_parameters = 2;
             record.exception_information[0] = usize::from(fault.error_code & (1 << 1) != 0);
             record.exception_information[1] = context.runtime.exit.arg0 as usize;
             EXCEPTION_ACCESS_VIOLATION
         }
-        Some(TrapVector::Mf) => EXCEPTION_FLT_STACK_CHECK,
-        Some(TrapVector::Ac) => EXCEPTION_DATATYPE_MISALIGNMENT,
-        Some(TrapVector::Xm) => floating_exception(fault.exception_cause()),
-        None => EXCEPTION_ILLEGAL_INSTRUCTION,
+        TrapVector::Mf => EXCEPTION_FLT_STACK_CHECK,
+        TrapVector::Ac => EXCEPTION_DATATYPE_MISALIGNMENT,
+        TrapVector::Xm => floating_exception(fault.exception_cause()),
     };
 }
 

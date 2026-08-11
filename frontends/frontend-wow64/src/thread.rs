@@ -6,8 +6,11 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use backend_aarch64::cpuid::cross86_cpuid_helper;
-use runtime::context::{Gpr, GuestContext, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
+use runtime::context::{
+    Gpr, GuestContext, RFLAGS_TF, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS,
+};
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide, LegacyStateFormat};
+use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::FrontendThread;
 use runtime::helpers::{integer_divide, restore_legacy_state, save_legacy_state};
 use runtime::{EngineThread, ExecutionResult};
@@ -246,8 +249,11 @@ impl ThreadState {
         }
         loop {
             let code_write_retry = self.runner.code_write_retry_pending();
+            let trap_flag_single_step = self.context.rflags_system & RFLAGS_TF != 0;
             let execution = if code_write_retry {
                 self.runner.retry_code_write(&mut self.context)
+            } else if trap_flag_single_step {
+                self.runner.run_block_single_step(&mut self.context)
             } else {
                 self.runner.run_block(&mut self.context)
             }
@@ -257,7 +263,7 @@ impl ThreadState {
                     .pending_code_write()
                     .complete_instruction_retry();
             }
-            if !self.handle_exit(execution) {
+            if !self.handle_exit(execution, trap_flag_single_step) {
                 break;
             }
         }
@@ -269,9 +275,34 @@ impl ThreadState {
         self.control.park_if_requested();
     }
 
-    fn handle_exit(&mut self, execution: ExecutionResult) -> bool {
+    fn handle_exit(&mut self, execution: ExecutionResult, trap_flag_single_step: bool) -> bool {
         let exit = execution.exit_record;
-        match exit.exit_tag() {
+        let synchronous_fault = execution.synchronous_fault;
+        let exit_tag = exit.exit_tag();
+        if trap_flag_single_step
+            && !matches!(
+                exit_tag,
+                Some(
+                    ExitTag::Trap
+                        | ExitTag::Syscall
+                        | ExitTag::Cpuid
+                        | ExitTag::Xgetbv
+                        | ExitTag::Xsave
+                        | ExitTag::Xrstor
+                        | ExitTag::StateSave
+                        | ExitTag::StateRestore
+                        | ExitTag::EnvironmentCall
+                        | ExitTag::IntegerDivide
+                        | ExitTag::WriteFault
+                )
+            )
+        {
+            self.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
+            self.context.runtime.fault =
+                SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugSingleStep, 0);
+            return false;
+        }
+        match exit_tag {
             Some(
                 ExitTag::Fallthrough
                 | ExitTag::WindowEnd
@@ -315,6 +346,14 @@ impl ThreadState {
                 !self.context.runtime.fault.is_generated()
             }
             Some(ExitTag::StateSave | ExitTag::StateRestore) => self.handle_legacy_state(exit),
+            Some(ExitTag::Trap) => {
+                let Some(fault) = synchronous_fault else {
+                    return false;
+                };
+                self.context.rip = exit.rip;
+                self.context.runtime.fault = fault;
+                false
+            }
             Some(ExitTag::WriteFault) => {
                 if self.runner.handle_smc_fault(exit.arg0) {
                     self.context.runtime.fault = Default::default();
@@ -323,13 +362,7 @@ impl ThreadState {
                     false
                 }
             }
-            Some(
-                ExitTag::Trap
-                | ExitTag::Debug
-                | ExitTag::EnvironmentCall
-                | ExitTag::Xsave
-                | ExitTag::Xrstor,
-            )
+            Some(ExitTag::Debug | ExitTag::EnvironmentCall | ExitTag::Xsave | ExitTag::Xrstor)
             | None => false,
         }
     }
