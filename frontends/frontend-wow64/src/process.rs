@@ -11,6 +11,7 @@ use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 
+use crate::cpu::ProcessorInfo;
 use crate::memory::Wow64Frontend;
 use crate::ntdll;
 use crate::thread::ThreadControl;
@@ -22,6 +23,7 @@ pub struct Process {
     pub backend: Backend,
     pub engine: ProcessEngine,
     pub cpuid: CpuidTable,
+    pub processor_info: ProcessorInfo,
     pub syscall_bop: u64,
     pub unix_bop: u64,
     pub unix_dispatcher: Option<unsafe extern "C" fn(u64, u32, *mut core::ffi::c_void) -> u64>,
@@ -61,10 +63,13 @@ pub fn initialize() -> &'static Process {
         }
         ntdll::flush_instruction_cache(bop, 4);
 
+        let cpuid = CpuidTable::new(features, 1, TscClock::raw());
+        let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         Process {
             backend,
             engine,
-            cpuid: CpuidTable::new(features, 1, TscClock::raw()),
+            cpuid,
+            processor_info,
             syscall_bop: bop as u64,
             unix_bop: bop as u64 + 2,
             unix_dispatcher: ntdll::unix_call_dispatcher(),

@@ -8,7 +8,6 @@ use crate::{exception, ntdll, process, thread};
 
 const WOW64_TLS_WOW64INFO: usize = 10;
 const WOW64_CPUFLAGS_SOFTWARE: u32 = 0x02;
-const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuProcessInit() {
@@ -236,10 +235,7 @@ pub extern "C" fn BTCpuNotifyReadFile(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpuIsProcessorFeaturePresent(feature: u32) -> u8 {
-    u8::from(matches!(
-        feature,
-        2 | 3 | 6 | 8 | 9 | 10 | 13 | 14 | 21 | 23
-    ))
+    u8::from(process::initialize().processor_info.is_present(feature))
 }
 
 #[unsafe(no_mangle)]
@@ -247,9 +243,7 @@ pub unsafe extern "C" fn BTCpuUpdateProcessorInformation(info: *mut SystemCpuInf
     let Some(info) = (unsafe { info.as_mut() }) else {
         return;
     };
-    info.processor_architecture = PROCESSOR_ARCHITECTURE_AMD64;
-    info.processor_level = 6;
-    info.processor_revision = 0x3a09;
+    process::initialize().processor_info.update(info);
 }
 
 fn invalidate(address: *const c_void, size: usize) {
