@@ -393,6 +393,7 @@ impl RuntimeAbi {
         let state_base = gpr(STATE_BASE);
         let config = CompileConfig::new(gprs, vectors, result, state_base)
             .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"))
+            .with_unaligned_atomic_locks(crate::exception::unaligned_atomic_locks())
             .with_call_clobbers(CallClobbers::new(
                 register_set::<GprClass>(1 << CALLRET_SP),
                 RegisterSet::EMPTY,
@@ -479,6 +480,7 @@ impl RuntimeAbi {
             block_entries,
             exits,
             faults,
+            atomic_slow_paths: pending_atomic_slow_paths,
             tso_patches: pending_tso_patches,
             statepoints,
             recovery_values,
@@ -624,6 +626,31 @@ impl RuntimeAbi {
             &pending_tso_patches,
             code_word_offset,
         )?;
+        let atomic_slow_paths = pending_atomic_slow_paths
+            .into_iter()
+            .map(|path| {
+                let fault = add_word_offset(body_start, path.fault_word_offset())?;
+                let entry = add_word_offset(body_start, path.entry_word_offset())?;
+                let lock_scope = path
+                    .lock_scope()
+                    .map(|scope| {
+                        let start = add_word_offset(body_start, scope.start_word_offset())?;
+                        let end = add_word_offset(body_start, scope.end_word_offset())?;
+                        Ok(super::atomic::LockScope {
+                            start_offset: published_byte_offset(code_word_offset, start)?,
+                            end_offset: published_byte_offset(code_word_offset, end)?,
+                            registers: scope.registers(),
+                        })
+                    })
+                    .transpose()?;
+                Ok(super::atomic::AtomicSlowPath {
+                    fault_offset: published_byte_offset(code_word_offset, fault)?,
+                    entry_offset: published_byte_offset(code_word_offset, entry)?,
+                    branch_word: enc::b(branch_delta(fault, entry)?),
+                    lock_scope,
+                })
+            })
+            .collect::<Result<Vec<_>, BackendError>>()?;
         if let Some(guard) = &guard {
             let mismatch = words.len();
             for &(relative, register) in &guard.mismatches {
@@ -670,6 +697,7 @@ impl RuntimeAbi {
             body_word_offset,
             frame_bytes: spill_frame,
             faults,
+            atomic_slow_paths,
             tso_patches,
             statepoints,
             recovery_values,

@@ -448,10 +448,24 @@ fn source_map_is_available_for_signal_recovery() {
 
 #[test]
 fn production_entry_compiles_locked_exchange_add() {
-    compile(&[
-        0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
-        0xf0, 0x41, 0x0f, 0xc1, 0x37, // lock xadd dword ptr [r15], esi
-    ]);
+    let output = compile_with(
+        &[
+            0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
+            0xf0, 0x41, 0x0f, 0xc1, 0x37, // lock xadd dword ptr [r15], esi
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions::default(),
+    );
+
+    let patch = output
+        .atomic_slow_paths
+        .first()
+        .expect("LOCK XADD must publish its unaligned fallback");
+    let fault = patch.fault_offset as usize / 4;
+    let words = output.code_words();
+    assert_eq!(words[fault] & 0x3f20_0000, 0x3820_0000);
+    assert_ne!(words[fault - 1] & 0x7f00_0000, 0x3400_0000);
 }
 
 #[test]

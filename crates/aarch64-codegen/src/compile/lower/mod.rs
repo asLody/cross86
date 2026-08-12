@@ -18,8 +18,8 @@ use aarch64_ir::{BlockId, InstId, Instruction, Opcode, SuperBlock, ValueId};
 use super::allocation::Allocation;
 use super::layout::Layout;
 use super::output::{
-    CompiledBlockEntry, CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledStatepoint,
-    CompiledTsoPatch, Emission, RecoveryImmediate,
+    CompiledAtomicSlowPath, CompiledBlockEntry, CompiledFault, CompiledFlags,
+    CompiledRecoveryValue, CompiledStatepoint, CompiledTsoPatch, Emission, RecoveryImmediate,
 };
 use super::source_map::SourceMapBuilder;
 use super::{CallClobbers, CompileConfig, CompileError, CompiledExit, LoweringSite, StateBindings};
@@ -114,6 +114,8 @@ pub(super) struct Emitter<'a, 'code> {
     writer: CodeWriter<'code>,
     entry_nzcv_live: bool,
     faults: Vec<CompiledFault>,
+    atomic_slow_paths: Vec<CompiledAtomicSlowPath>,
+    atomic_fallbacks: Vec<memory::AtomicFallback>,
     tso_patches: Vec<CompiledTsoPatch>,
     statepoints: Vec<CompiledStatepoint>,
     recovery_values: Vec<CompiledRecoveryValue>,
@@ -143,6 +145,8 @@ impl<'a, 'code> Emitter<'a, 'code> {
             writer: CodeWriter::new(code),
             entry_nzcv_live: false,
             faults: Vec::new(),
+            atomic_slow_paths: Vec::new(),
+            atomic_fallbacks: Vec::new(),
             tso_patches: Vec::new(),
             statepoints: Vec::new(),
             recovery_values: Vec::new(),
@@ -180,6 +184,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
         bindings: &B,
     ) -> Result<Emission, CompileError> {
         let control = control::emit(&mut self, bindings)?;
+        self.emit_atomic_fallbacks()?;
         Ok(self.finish(control.exits, control.block_entries))
     }
 
@@ -190,6 +195,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             block_entries,
             exits,
             faults: self.faults,
+            atomic_slow_paths: self.atomic_slow_paths,
             tso_patches: self.tso_patches,
             statepoints: self.statepoints,
             recovery_values: self.recovery_values,
@@ -373,6 +379,7 @@ pub(super) struct LowerCtx<'a, 'ir, 'code> {
     input_cursor: usize,
     scratch: Scratch<GprClass>,
     vector_scratch: Scratch<VectorClass>,
+    recovery_origin: Option<u32>,
 }
 
 #[derive(Copy, Clone)]
@@ -449,6 +456,7 @@ impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
             inst,
             instruction,
             input_cursor: 0,
+            recovery_origin: None,
         }
     }
 

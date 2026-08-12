@@ -17,6 +17,7 @@ pub struct CompiledCode {
     pub(super) block_entries: Vec<CompiledBlockEntry>,
     pub(super) exits: Vec<CompiledExit>,
     pub(super) faults: Vec<CompiledFault>,
+    pub(super) atomic_slow_paths: Vec<CompiledAtomicSlowPath>,
     pub(super) tso_patches: Vec<CompiledTsoPatch>,
     pub(super) statepoints: Vec<CompiledStatepoint>,
     pub(super) recovery_values: Vec<CompiledRecoveryValue>,
@@ -112,6 +113,7 @@ impl CompiledCode {
             block_entries: self.block_entries,
             exits: self.exits,
             faults: self.faults,
+            atomic_slow_paths: self.atomic_slow_paths,
             tso_patches: self.tso_patches,
             statepoints: self.statepoints,
             recovery_values: self.recovery_values,
@@ -133,6 +135,7 @@ pub struct CompiledCodeParts {
     pub block_entries: Vec<CompiledBlockEntry>,
     pub exits: Vec<CompiledExit>,
     pub faults: Vec<CompiledFault>,
+    pub atomic_slow_paths: Vec<CompiledAtomicSlowPath>,
     pub tso_patches: Vec<CompiledTsoPatch>,
     pub statepoints: Vec<CompiledStatepoint>,
     pub recovery_values: Vec<CompiledRecoveryValue>,
@@ -651,6 +654,77 @@ pub enum MemoryAccessKind {
     Store,
 }
 
+/// Cold path used when a host atomic rejects an unaligned x86 LOCK operand.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledAtomicSlowPath {
+    fault_word_offset: u32,
+    entry_word_offset: u32,
+    lock_scope: Option<CompiledLockScope>,
+}
+
+impl CompiledAtomicSlowPath {
+    #[must_use]
+    pub const fn new(
+        fault_word_offset: u32,
+        entry_word_offset: u32,
+        lock_scope: Option<CompiledLockScope>,
+    ) -> Self {
+        Self {
+            fault_word_offset,
+            entry_word_offset,
+            lock_scope,
+        }
+    }
+
+    #[must_use]
+    pub const fn fault_word_offset(self) -> u32 {
+        self.fault_word_offset
+    }
+
+    #[must_use]
+    pub const fn entry_word_offset(self) -> u32 {
+        self.entry_word_offset
+    }
+
+    #[must_use]
+    pub const fn lock_scope(self) -> Option<CompiledLockScope> {
+        self.lock_scope
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompiledLockScope {
+    start_word_offset: u32,
+    end_word_offset: u32,
+    registers: [u8; 2],
+}
+
+impl CompiledLockScope {
+    #[must_use]
+    pub const fn new(start_word_offset: u32, end_word_offset: u32, registers: [u8; 2]) -> Self {
+        Self {
+            start_word_offset,
+            end_word_offset,
+            registers,
+        }
+    }
+
+    #[must_use]
+    pub const fn start_word_offset(self) -> u32 {
+        self.start_word_offset
+    }
+
+    #[must_use]
+    pub const fn end_word_offset(self) -> u32 {
+        self.end_word_offset
+    }
+
+    #[must_use]
+    pub const fn registers(self) -> [u8; 2] {
+        self.registers
+    }
+}
+
 /// Runtime rewrite required when an acquire/release access is not naturally aligned.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompiledTsoPatch {
@@ -686,6 +760,7 @@ pub(super) struct Emission {
     pub(super) block_entries: Vec<CompiledBlockEntry>,
     pub(super) exits: Vec<CompiledExit>,
     pub(super) faults: Vec<CompiledFault>,
+    pub(super) atomic_slow_paths: Vec<CompiledAtomicSlowPath>,
     pub(super) tso_patches: Vec<CompiledTsoPatch>,
     pub(super) statepoints: Vec<CompiledStatepoint>,
     pub(super) recovery_values: Vec<CompiledRecoveryValue>,
@@ -719,6 +794,7 @@ impl Emission {
             block_entries: self.block_entries,
             exits: self.exits,
             faults: self.faults,
+            atomic_slow_paths: self.atomic_slow_paths,
             tso_patches: self.tso_patches,
             statepoints: self.statepoints,
             recovery_values: self.recovery_values,

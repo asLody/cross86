@@ -7,6 +7,7 @@ use runtime::code::CodeHeapPlatform;
 use runtime::context::GuestContext;
 use runtime::sync::SpinMutex;
 
+use crate::compile::atomic::AtomicSlowPath;
 use crate::compile::tso::TsoPatch;
 use crate::recovery::{
     FaultSite, MachineState, RecoveryBlock, RecoveryError, RecoveryFault, RecoveryMetadata,
@@ -14,6 +15,7 @@ use crate::recovery::{
 };
 
 use super::FaultAction;
+use super::atomic::AtomicSite;
 use super::tso::{TsoRole, TsoSite};
 
 const PAGE_SHIFT: u32 = 12;
@@ -23,6 +25,7 @@ const BUCKET_MASK: usize = BUCKET_COUNT - 1;
 
 pub(crate) struct ExceptionMetadata {
     pub recovery: RecoveryMetadata,
+    pub atomic_slow_paths: Vec<AtomicSlowPath>,
     pub tso_patches: Vec<TsoPatch>,
 }
 
@@ -62,6 +65,20 @@ impl ExceptionTable {
                 );
             }
         }
+        let mut atomic_sites = Vec::with_capacity(metadata.atomic_slow_paths.len());
+        for slow_path in metadata.atomic_slow_paths {
+            let Some(site) = AtomicSite::new(host_entry, slow_path) else {
+                continue;
+            };
+            if recovery.lookup(site.fault_pc()).is_some() {
+                atomic_sites.push(site);
+            } else {
+                debug_assert!(
+                    false,
+                    "every atomic slow path must describe a faultable instruction"
+                );
+            }
+        }
 
         let first_page = recovery.host_start() >> PAGE_SHIFT;
         let last_page = recovery.host_end().saturating_sub(1) >> PAGE_SHIFT;
@@ -72,6 +89,7 @@ impl ExceptionTable {
 
         let block = PublishedBlock {
             recovery,
+            atomic_sites: atomic_sites.into_boxed_slice(),
             tso_sites: sites.into_boxed_slice(),
             pages: BlockPages::new(page_count),
         };
@@ -102,7 +120,14 @@ impl ExceptionTable {
             return FaultAction::Unhandled;
         };
         let Some(binding) = entry.tso else {
-            return FaultAction::Recover { state_pc: host_pc };
+            return entry
+                .atomic
+                .map_or(FaultAction::Recover { state_pc: host_pc }, |binding| {
+                    match binding.role {
+                        AtomicRole::Hot => binding.site().resolve(&self.platform),
+                        AtomicRole::Cold => FaultAction::Recover { state_pc: host_pc },
+                    }
+                });
         };
         binding.site().resolve(binding.role, &self.platform)
     }
@@ -116,6 +141,9 @@ impl ExceptionTable {
         let Some(entry) = self.lookup(host_pc) else {
             return Ok(None);
         };
+        if let Some(binding) = entry.atomic {
+            binding.site().release_locks(host_pc, machine);
+        }
         entry
             .block()
             .recover(entry.fault, entry.statepoint, machine, context)
@@ -136,12 +164,16 @@ impl ExceptionTable {
         let Some(block) = self.block(host_pc) else {
             return Ok(None);
         };
+        if let Some(binding) = block.atomic_binding(host_pc) {
+            binding.site().release_locks(host_pc, machine);
+        }
         block.recovery.recover_signal(host_pc, machine, context)
     }
 
     fn lookup(&self, host_pc: u64) -> Option<Lookup> {
         let block = self.block(host_pc)?;
         let tso = block.tso_binding(host_pc);
+        let atomic = block.atomic_binding(host_pc);
         let state_pc = tso.map_or(host_pc, |binding| binding.site().hot_pc());
         let (fault, statepoint) = block.recovery.lookup(state_pc)?;
         Some(Lookup {
@@ -149,6 +181,7 @@ impl ExceptionTable {
             fault,
             statepoint,
             tso,
+            atomic,
         })
     }
 
@@ -172,11 +205,28 @@ impl ExceptionTable {
 #[derive(Debug)]
 struct PublishedBlock {
     recovery: RecoveryBlock,
+    atomic_sites: Box<[AtomicSite]>,
     tso_sites: Box<[TsoSite]>,
     pages: BlockPages,
 }
 
 impl PublishedBlock {
+    fn atomic_binding(&self, host_pc: u64) -> Option<AtomicBinding> {
+        self.atomic_sites.iter().find_map(|site| {
+            let role = if site.fault_pc() == host_pc {
+                AtomicRole::Hot
+            } else if site.contains_lock_scope(host_pc) {
+                AtomicRole::Cold
+            } else {
+                return None;
+            };
+            Some(AtomicBinding {
+                site: site as *const AtomicSite as usize,
+                role,
+            })
+        })
+    }
+
     fn tso_binding(&self, host_pc: u64) -> Option<TsoBinding> {
         self.tso_sites.iter().find_map(|site| {
             let role = if site.hot_pc() == host_pc {
@@ -256,6 +306,7 @@ struct Lookup {
     fault: RecoveryFault,
     statepoint: RecoveryStatepoint,
     tso: Option<TsoBinding>,
+    atomic: Option<AtomicBinding>,
 }
 
 impl Lookup {
@@ -280,6 +331,27 @@ impl TsoBinding {
             &*(self.site as *const TsoSite)
         }
     }
+}
+
+#[derive(Copy, Clone)]
+struct AtomicBinding {
+    site: usize,
+    role: AtomicRole,
+}
+
+impl AtomicBinding {
+    fn site(&self) -> &AtomicSite {
+        unsafe {
+            // SAFETY: atomic sites remain owned by their append-only published block.
+            &*(self.site as *const AtomicSite)
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum AtomicRole {
+    Hot,
+    Cold,
 }
 
 #[derive(Debug)]

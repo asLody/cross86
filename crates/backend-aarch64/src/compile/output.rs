@@ -11,6 +11,7 @@ use runtime::memory::GuestRange;
 
 use crate::link::PendingLink;
 
+use super::atomic::AtomicSlowPath;
 use super::tso::TsoPatch;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,6 +30,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) body_word_offset: u32,
     pub(crate) frame_bytes: u32,
     pub(crate) faults: Vec<CompiledFault>,
+    pub(crate) atomic_slow_paths: Vec<AtomicSlowPath>,
     pub(crate) tso_patches: Vec<TsoPatch>,
     pub(crate) statepoints: Vec<CompiledStatepoint>,
     pub(crate) recovery_values: Vec<CompiledRecoveryValue>,
@@ -59,6 +61,7 @@ impl Aarch64CompileOutput {
     pub fn recovery_metadata_size(&self) -> RecoveryMetadataSize {
         RecoveryMetadataSize {
             faults: core::mem::size_of_val(self.faults.as_slice()),
+            atomic_slow_paths: core::mem::size_of_val(self.atomic_slow_paths.as_slice()),
             tso_patches: core::mem::size_of_val(self.tso_patches.as_slice()),
             statepoints: core::mem::size_of_val(self.statepoints.as_slice()),
             values: core::mem::size_of_val(self.recovery_values.as_slice()),
@@ -110,6 +113,7 @@ impl Aarch64CompileOutput {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecoveryMetadataSize {
     pub faults: usize,
+    pub atomic_slow_paths: usize,
     pub tso_patches: usize,
     pub statepoints: usize,
     pub values: usize,
@@ -122,6 +126,7 @@ impl RecoveryMetadataSize {
     #[must_use]
     pub fn total(self) -> usize {
         self.faults
+            .saturating_add(self.atomic_slow_paths)
             .saturating_add(self.tso_patches)
             .saturating_add(self.statepoints)
             .saturating_add(self.values)

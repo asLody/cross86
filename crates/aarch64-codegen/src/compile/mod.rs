@@ -412,6 +412,7 @@ pub struct CompileConfig {
     prologue_extra_words: usize,
     native_flags: Option<NativeFlags>,
     call_clobbers: CallClobbers,
+    unaligned_atomic_locks: u64,
 }
 
 /// JIT values carried in registers that a native helper call may overwrite.
@@ -528,6 +529,7 @@ impl CompileConfig {
                 prologue_extra_words: 0,
                 native_flags: None,
                 call_clobbers: CallClobbers::NONE,
+                unaligned_atomic_locks: 0,
             })
         }
     }
@@ -541,6 +543,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_call_clobbers(mut self, clobbers: CallClobbers) -> Self {
         self.call_clobbers = self.call_clobbers.union(clobbers);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_unaligned_atomic_locks(mut self, address: u64) -> Self {
+        self.unaligned_atomic_locks = address;
         self
     }
 

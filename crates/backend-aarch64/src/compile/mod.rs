@@ -1,4 +1,5 @@
 mod abi;
+pub(crate) mod atomic;
 mod bindings;
 mod decode;
 mod input;

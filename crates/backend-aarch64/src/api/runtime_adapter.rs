@@ -166,6 +166,7 @@ fn publish_exceptions(
             recovery_immediates: mem::take(&mut output.recovery_immediates),
             source_map: mem::take(&mut output.source_map),
         },
+        atomic_slow_paths: mem::take(&mut output.atomic_slow_paths),
         tso_patches: mem::take(&mut output.tso_patches),
     };
     backend.ctx.exceptions().publish(entry_addr, metadata);

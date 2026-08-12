@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use backend_aarch64::{
-    cpuid::{cross86_cpuid_helper, CpuidTable},
     Aarch64Backend, FpAccuracy, RegisterConstraints, TranslationOptions, TsoMode,
+    cpuid::{CpuidTable, cross86_cpuid_helper},
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig, CodeHeapPlatform};
 use runtime::compile::CodeSource;
@@ -18,7 +18,7 @@ use runtime::frontend::{
 use runtime::memory::ExecutableRange;
 use runtime::memory::FrontendMemoryError;
 
-use crate::state::{FpRegisterFormat, TestRequest, TestResponse, GPR_COUNT, STACK_WINDOW_SIZE};
+use crate::state::{FpRegisterFormat, GPR_COUNT, STACK_WINDOW_SIZE, TestRequest, TestResponse};
 
 /// A smaller, non-contiguous register file used to expose allocation-sensitive
 /// lowering while preserving the production runtime ABI and scratch banks.
@@ -885,8 +885,8 @@ fn execute_program(
     use runtime::execution::{EngineError, ExitTag, IntegerDivide, LegacyStateFormat};
     use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
     use runtime::helpers::{
-        cross86_xrstor, cross86_xsave, cross86_xsavec, integer_divide, restore_legacy_state,
-        save_legacy_state, xsave_area_size, XSAVE_AREA_ALIGNMENT,
+        XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, cross86_xsavec, integer_divide,
+        restore_legacy_state, save_legacy_state, xsave_area_size,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1367,12 +1367,12 @@ fn code_heap_platform() -> CodeHeapPlatform {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::{
-        cross86_test_guard, host_page_size, run_cross86, Cross86Error, Cross86Runner,
-        Cross86RunnerOptions, ALLOCATION_STRESS_CONSTRAINTS,
+        ALLOCATION_STRESS_CONSTRAINTS, Cross86Error, Cross86Runner, Cross86RunnerOptions,
+        cross86_test_guard, host_page_size, run_cross86,
     };
     use crate::generate::guest_rsp;
-    use crate::state::{MemoryLayout, TestRequest, TestResponse, GPR_COUNT, STACK_WINDOW_SIZE};
-    use backend_aarch64::{cpuid::CpuidTable, FpAccuracy, TscClock};
+    use crate::state::{GPR_COUNT, MemoryLayout, STACK_WINDOW_SIZE, TestRequest, TestResponse};
+    use backend_aarch64::{FpAccuracy, TscClock, cpuid::CpuidTable};
     use runtime::code::BlockBudget;
     use runtime::context::Gpr;
     use runtime::fault::TrapVector;
@@ -1689,6 +1689,86 @@ mod tests {
             assert_eq!(response.gpr[0], xor, "{mode:?} RAX");
             assert_eq!(response.rflags & 0x8c5, 0, "{mode:?} CF/PF/ZF/SF/OF");
         }
+    }
+
+    #[test]
+    fn run_cross86_hot_unaligned_lock_survives_alignment_patch() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 1;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base;
+        request.code_bytes[..5].copy_from_slice(&[0xf0, 0x48, 0x01, 0x47, 0x01]);
+        request.code_len = 5;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for expected in 1_u64..=64 {
+            request.mem_init[1..9].copy_from_slice(&(expected - 1).to_le_bytes());
+            let response = runner
+                .run_with_mode_and_cache_invalidation(
+                    &request,
+                    super::Cross86ExecutionMode::Normal,
+                    false,
+                )
+                .unwrap_or_else(|err| panic!("iteration {expected} failed: {err}"));
+            assert!(!response.faulted, "iteration {expected} faulted");
+            assert_eq!(
+                u64::from_le_bytes(response.mem_out[1..9].try_into().expect("qword")),
+                expected,
+                "iteration {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_cross86_split_lock_fault_releases_software_locks() {
+        let _guard = cross86_test_guard();
+        let page = host_page_size();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mem_len = u32::try_from(page.saturating_mul(2)).expect("two host pages fit mem_len");
+        let offset = page - 4;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len,
+            mem_layout: MemoryLayout::ReadWriteThenReadOnly,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 1;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base + offset as u64;
+        request.mem_init[offset..offset + 8].copy_from_slice(&7_u64.to_le_bytes());
+        request.code_bytes[..4].copy_from_slice(&[0xf0, 0x48, 0x01, 0x07]);
+        request.code_len = 4;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        let fault = runner.run(&request).expect("read-only split LOCK");
+        assert!(fault.faulted, "split LOCK should fault");
+        assert_eq!(fault.fault_trap, TrapVector::Pf as u8);
+        assert_eq!(fault.fault_addr, mem_base + page as u64);
+
+        request.mem_layout = MemoryLayout::ReadWrite;
+        let completed = runner.run(&request).expect("writable split LOCK");
+        assert!(!completed.faulted, "software lock leaked across recovery");
+        assert_eq!(
+            u64::from_le_bytes(
+                completed.mem_out[offset..offset + 8]
+                    .try_into()
+                    .expect("qword"),
+            ),
+            8
+        );
     }
 
     #[test]
