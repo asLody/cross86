@@ -3,22 +3,6 @@
 
 .equ DISPATCH_FRAME_SIZE, 0x460
 .equ ENTRY_FRAME_SIZE, 0x190
-.equ GUEST_GPRS, 0x180
-.equ GUEST_RIP, 0x200
-.equ GUEST_FLAGS, 0x208
-.equ GUEST_SYSTEM_FLAGS, 0x220
-.equ GUEST_XMM, 0x2f0
-.equ RUNTIME_RET_CACHE, 0x00
-.equ RUNTIME_RET_MASK, 0x08
-.equ RUNTIME_EXIT, 0x10
-.equ RUNTIME_FAULT, 0x30
-.equ RUNTIME_CALLRET_SP, 0xf0
-.equ CPU_LIVE_ENTRY, 0x50
-.equ LIVE_TARGET, 0x00
-.equ LIVE_EPOCH, 0x08
-.equ LIVE_SEQUENCE, 0x10
-.equ EPOCH_SEQUENCE, 0x00
-.equ EPOCH_ACTIVE_EVENTS, 0x08
 
 #ifdef __arm64ec__
 .macro native_func name
@@ -127,61 +111,6 @@ ec_entry cross86_arm64ec_enter
   ldr x16, [x17, #0x8]
   mov sp, x16
   sub sp, sp, #DISPATCH_FRAME_SIZE
-
-  ldr x15, [x17, #0x30]
-  ldr x10, [x15, #GUEST_SYSTEM_FLAGS]
-  tbnz x10, #8, cross86_live_miss
-  ldr x11, [x15, #RUNTIME_CALLRET_SP]
-  cbz x11, cross86_live_miss
-  ldr x11, [x11]
-  cmp x11, x9
-  b.ne cross86_live_miss
-  ldr x10, [x15, #RUNTIME_RET_CACHE]
-  cbz x10, cross86_live_miss
-  eor x13, x9, x9, lsr #16
-  lsr x13, x13, #1
-  lsl x13, x13, #4
-  ldr x11, [x15, #RUNTIME_RET_MASK]
-  and x13, x13, x11
-  add x10, x10, x13
-  add x13, x10, #8
-  ldar x11, [x13]
-  cmp x11, x9
-  b.ne cross86_live_miss
-  ldr x16, [x10]
-  cbz x16, cross86_live_miss
-  ldr x13, [x17, #CPU_LIVE_ENTRY]
-  cbz x13, cross86_live_miss
-  ldp x10, x11, [x13, #LIVE_TARGET]
-  ldr x13, [x13, #LIVE_SEQUENCE]
-  cbz x10, cross86_live_miss
-  ldar x30, [x11]
-  cmp x30, x13
-  b.ne cross86_live_miss
-  add x11, x11, #EPOCH_ACTIVE_EVENTS
-  ldar x30, [x11]
-  cbnz x30, cross86_live_miss
-
-  str x9, [x15, #GUEST_RIP]
-  stp xzr, xzr, [x15, #RUNTIME_EXIT]
-  stp xzr, xzr, [x15, #RUNTIME_EXIT + 0x10]
-  str xzr, [x15, #RUNTIME_FAULT]
-  mov x24, x8
-  mov x28, x12
-  mov x23, x5
-  strb wzr, [x17, #1]
-  blr x10
-
-  ldr x17, [x18, #0x1788]
-  mov w10, #1
-  strb w10, [x17, #1]
-  mov x1, x17
-  bl cross86_arm64ec_dispatch_exit
-  mov x9, x0
-  mov x14, x1
-  b cross86_restore_context
-
-cross86_live_miss:
   sub sp, sp, #ENTRY_FRAME_SIZE
 
   stp x8, x0, [sp, #0x00]

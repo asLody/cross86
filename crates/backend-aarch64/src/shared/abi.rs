@@ -82,29 +82,28 @@ const WINDOWS_ARM64_JIT_ABI: JitCallingConvention = JitCallingConvention {
     ..AAPCS64_JIT_ABI
 };
 
-// Keep the translated x64 register view compatible with the Windows translator:
-// volatile boundary registers move to their long-lived translated locations,
-// while x64 nonvolatile registers and vectors retain their ARM64EC locations.
-// x15, x6, and x7 are cross86-private state/flag registers, not Windows ABI state.
+// Keep the translated x64 register view compatible with the ARM64EC boundary.
+// The remaining registers form a disjoint JIT-only context, flag, allocation,
+// and scratch bank while x18 remains reserved for the Windows TEB.
 const ARM64EC_JIT_ABI: JitCallingConvention = JitCallingConvention {
-    context: 15,
+    context: 28,
     shadow_stack: 17,
     guest: GuestRegisters {
-        gprs: [24, 0, 1, 27, 28, 29, 25, 26, 2, 3, 4, 23, 19, 20, 21, 22],
+        gprs: [8, 0, 1, 27, 23, 29, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22],
         vectors: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     },
-    flags: FlagRegisters { pf: 6, af: 7 },
+    flags: FlagRegisters { pf: 9, af: 24 },
     codegen: CodegenRegisters {
-        result: 8,
-        allocatable_gprs: register_mask(&[10, 11, 12, 13, 14, 30]),
-        scratch_gprs: register_mask(&[5, 8, 9, 16]),
+        result: 10,
+        allocatable_gprs: register_mask(&[6, 7, 14, 15, 16, 30]),
+        scratch_gprs: register_mask(&[10, 11, 12, 13]),
         allocatable_vectors: 0xfffc_0000,
         scratch_vectors: 0x0003_0000,
     },
     runtime: RuntimeRegisters {
-        cache_address: 9,
-        resolver_scratch: 5,
-        transfer: 16,
+        cache_address: 11,
+        resolver_scratch: 12,
+        transfer: 13,
     },
     preserved: PreservedRegisters {
         gprs: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
