@@ -53,7 +53,14 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
         set_memory_fault(context, exit.rip, address, write);
         return true;
     };
-    if let Err(fault_address) = read_state_area(address, buffer.as_mut()) {
+    let staged = if write {
+        read_save_area(address, buffer.as_mut())
+    } else if legacy.is_none() {
+        read_xrstor_area(address, buffer.as_mut())
+    } else {
+        read_restore_area(address, buffer.as_mut())
+    };
+    if let Err(fault_address) = staged {
         set_memory_fault(context, exit.rip, fault_address, false);
         return true;
     }
@@ -94,7 +101,7 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
     true
 }
 
-fn read_state_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+fn read_save_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
     let end = address
         .checked_add(buffer.len().saturating_sub(1) as u64)
         .ok_or(u64::MAX)?;
@@ -104,6 +111,40 @@ fn read_state_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
     }
     if end != address && ntdll::read_memory(end, &mut byte).is_err() {
         return Err(end);
+    }
+    ntdll::read_memory(address, buffer).map_err(|_| address)
+}
+
+fn read_xrstor_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+    const HEADER: usize = 0x200;
+    const HEADER_SIZE: usize = 0x40;
+    let header = buffer
+        .get_mut(HEADER..HEADER + HEADER_SIZE)
+        .ok_or(address)?;
+    read_restore_range(address + HEADER as u64, header)?;
+    read_restore_area(address, buffer)
+}
+
+fn read_restore_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+    read_restore_range(address, buffer)
+}
+
+fn read_restore_range(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+    const PAGE_SIZE: u64 = 4096;
+    let end = address
+        .checked_add(buffer.len().saturating_sub(1) as u64)
+        .ok_or(u64::MAX)?;
+    let mut probe = address;
+    let mut byte = [0_u8; 1];
+    loop {
+        ntdll::read_memory(probe, &mut byte).map_err(|_| probe)?;
+        let Some(next) = (probe | (PAGE_SIZE - 1)).checked_add(1) else {
+            break;
+        };
+        if next > end {
+            break;
+        }
+        probe = next;
     }
     ntdll::read_memory(address, buffer).map_err(|_| address)
 }

@@ -2,9 +2,17 @@
 #include <windows.h>
 
 extern void xsave_fault_run(void *area);
+extern void xrstor_fault_run(void *area);
+extern void fxsave_fault_run(void *area);
+extern void fxrstor_fault_run(void *area);
 extern char xsave_fault_instruction;
+extern char xrstor_fault_instruction;
+extern char fxsave_fault_instruction;
+extern char fxrstor_fault_instruction;
 
 static uint8_t *protected_page;
+static uintptr_t instruction;
+static ULONG_PTR expected_address;
 static volatile LONG faults;
 static volatile LONG access;
 static volatile ULONG_PTR address;
@@ -14,7 +22,7 @@ static LONG CALLBACK handle_fault(EXCEPTION_POINTERS *pointers) {
     CONTEXT *context = pointers->ContextRecord;
     EXCEPTION_RECORD *record = pointers->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        context->Rip != (DWORD64)(uintptr_t)&xsave_fault_instruction ||
+        context->Rip != instruction ||
         record->NumberParameters != 2) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -24,6 +32,24 @@ static LONG CALLBACK handle_fault(EXCEPTION_POINTERS *pointers) {
     DWORD old;
     VirtualProtect(protected_page, 4096, PAGE_READWRITE, &old);
     return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static int run_case(uint8_t *pages, void (*operation)(void *),
+                    char *fault_instruction, size_t fault_offset,
+                    DWORD protection, LONG fault_access) {
+    protected_page = pages + 4096;
+    instruction = (uintptr_t)fault_instruction;
+    expected_address = (ULONG_PTR)(protected_page - 256 + fault_offset);
+    expected_access = fault_access;
+    faults = 0;
+    access = -1;
+    address = 0;
+    DWORD old;
+    if (!VirtualProtect(protected_page, 4096, protection, &old)) {
+        return 0;
+    }
+    operation(protected_page - 256);
+    return faults == 1 && access == expected_access && address == expected_address;
 }
 
 int main(void) {
@@ -36,25 +62,20 @@ int main(void) {
     if (!handler) {
         return 4;
     }
-    protected_page = pages + 4096;
-    DWORD old;
-    expected_access = 0;
-    if (!VirtualProtect(protected_page, 4096, PAGE_NOACCESS, &old)) {
-        return 3;
-    }
-    xsave_fault_run(protected_page - 256);
-    ULONG_PTR expected = (ULONG_PTR)(protected_page - 256 + 831);
-    int passed = faults == 1 && access == expected_access && address == expected;
-
-    faults = 0;
-    expected_access = 1;
-    if (!VirtualProtect(protected_page, 4096, PAGE_READONLY, &old)) {
-        return 3;
-    }
-    xsave_fault_run(protected_page - 256);
-    passed &= faults == 1 && access == expected_access && address == expected;
+    if (!run_case(pages, xsave_fault_run, &xsave_fault_instruction, 831,
+                  PAGE_NOACCESS, 0)) return 11;
+    if (!run_case(pages, xsave_fault_run, &xsave_fault_instruction, 831,
+                  PAGE_READONLY, 1)) return 12;
+    if (!run_case(pages, xrstor_fault_run, &xrstor_fault_instruction, 512,
+                  PAGE_NOACCESS, 0)) return 13;
+    if (!run_case(pages, fxsave_fault_run, &fxsave_fault_instruction, 511,
+                  PAGE_NOACCESS, 0)) return 14;
+    if (!run_case(pages, fxsave_fault_run, &fxsave_fault_instruction, 511,
+                  PAGE_READONLY, 1)) return 15;
+    if (!run_case(pages, fxrstor_fault_run, &fxrstor_fault_instruction, 256,
+                  PAGE_NOACCESS, 0)) return 16;
 
     RemoveVectoredExceptionHandler(handler);
     VirtualFree(pages, 0, MEM_RELEASE);
-    return passed ? 90 : 8;
+    return 90;
 }
