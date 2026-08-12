@@ -94,6 +94,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.context.translation_options().interrupt_polling,
             self.context.register_constraints(),
         )
+        .with_host_page_size(self.context.host_page_size())
         .with_prologue_words(RuntimeAbi::prologue_words)
         .with_prologue_extra_words(guard_words)
         .with_counter_scale(self.counter_scale())

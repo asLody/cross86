@@ -1130,6 +1130,29 @@ impl LowerCtx<'_, '_, '_> {
         work: Gpr,
         update: UnalignedUpdate,
     ) -> Result<Option<CompiledLockScope>, CompileError> {
+        let scratch = self.scratch.checkpoint();
+        let boundary = self.scratch.take()?;
+        self.probe_atomic_write(access, base, old, work)?;
+        jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        let page_mask = self.emitter.config.host_page_size - 1;
+        emit_constant(self.writer(), Width::X64, boundary, page_mask as i64)?;
+        jit!(self.writer();
+            orr X(boundary.index()), X(base.index()), X(boundary.index())
+            ; add X(boundary.index()), X(boundary.index()), 1_i64
+            ; cmp X(work.index()), X(boundary.index())
+        )?;
+        let within_page = self.writer().pos();
+        jit!(self.writer(); b.lo 0_i64)?;
+        self.probe_atomic_write(access, boundary, old, work)?;
+        let probed = self.writer().pos();
+        patch_relocation(
+            self.writer(),
+            within_page,
+            probed,
+            BranchRelocKind::BCond19,
+        )?;
+        self.scratch.restore(scratch);
+
         jit!(self.writer(); and X(work.index()), X(base.index()), 0xf_i64)?;
         jit!(self.writer(); add X(work.index()), X(work.index()), i64::from(size.bytes()))?;
         jit!(self.writer(); sub X(work.index()), X(work.index()), 17_i64)?;
@@ -1146,6 +1169,26 @@ impl LowerCtx<'_, '_, '_> {
         Ok(Some(lock_scope))
     }
 
+    fn probe_atomic_write(
+        &mut self,
+        access: MemoryAccess,
+        address: Gpr,
+        value: Gpr,
+        status: Gpr,
+    ) -> Result<(), CompileError> {
+        let retry = self.writer().pos();
+        let load = self.position()?;
+        ScalarSize::Byte.load_exclusive(self.writer(), value, address)?;
+        self.record_memory(load, MemoryAccessKind::Load, access)?;
+        let store = self.position()?;
+        ScalarSize::Byte.store_exclusive(self.writer(), status, value, address)?;
+        self.record_memory(store, MemoryAccessKind::Store, access)?;
+        let failed = self.writer().pos();
+        jit!(self.writer(); cbnz W(status.index()), 0_i64)?;
+        patch_relocation(self.writer(), failed, retry, BranchRelocKind::Cbz19)?;
+        Ok(())
+    }
+
     fn unaligned_covering_exclusive(
         &mut self,
         access: MemoryAccess,
@@ -1160,12 +1203,6 @@ impl LowerCtx<'_, '_, '_> {
         let shift = self.scratch.take()?;
         let container = self.vector_scratch.take()?;
         let saved_old = self.vector_scratch.take()?;
-        let probe_load = self.position()?;
-        ScalarSize::Byte.load_exclusive(self.writer(), old, base)?;
-        self.record_memory(probe_load, MemoryAccessKind::Load, access)?;
-        let probe_store = self.position()?;
-        ScalarSize::Byte.store_exclusive(self.writer(), work, old, base)?;
-        self.record_memory(probe_store, MemoryAccessKind::Store, access)?;
         jit!(self.writer(); bic X(work.index()), X(base.index()), 0xf_i64)?;
         let retry = self.writer().pos();
         jit!(self.writer(); and X(shift.index()), X(base.index()), 0xf_i64)?;

@@ -413,6 +413,7 @@ pub struct CompileConfig {
     native_flags: Option<NativeFlags>,
     call_clobbers: CallClobbers,
     unaligned_atomic_locks: u64,
+    host_page_size: u64,
 }
 
 /// JIT values carried in registers that a native helper call may overwrite.
@@ -530,6 +531,7 @@ impl CompileConfig {
                 native_flags: None,
                 call_clobbers: CallClobbers::NONE,
                 unaligned_atomic_locks: 0,
+                host_page_size: 4096,
             })
         }
     }
@@ -549,6 +551,13 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_unaligned_atomic_locks(mut self, address: u64) -> Self {
         self.unaligned_atomic_locks = address;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_host_page_size(mut self, size: u64) -> Self {
+        assert!(size.is_power_of_two(), "host page size must be a power of two");
+        self.host_page_size = size;
         self
     }
 

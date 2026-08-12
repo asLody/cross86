@@ -21,6 +21,7 @@ pub(crate) struct BackendContext {
     host_features: HostFeatures,
     translation_options: TranslationOptions,
     register_constraints: RegisterConstraints,
+    host_page_size: u64,
     links: LinkIndex,
     exceptions: ExceptionTable,
     /// A compilation owns one complete buffer set from decode through IR
@@ -55,10 +56,15 @@ impl BackendContext {
         translation_options: TranslationOptions,
         code_heap_platform: CodeHeapPlatform,
     ) -> Self {
+        let host_page_size = u64::try_from((code_heap_platform.page_size)())
+            .ok()
+            .filter(|size| size.is_power_of_two())
+            .unwrap_or(4096);
         Self {
             host_features,
             translation_options,
             register_constraints: RegisterConstraints::NONE,
+            host_page_size,
             links: LinkIndex::new(code_heap_platform),
             compilation_buffers: core::array::from_fn(|_| {
                 SpinMutex::new(CompilationBuffers::default())
@@ -80,6 +86,11 @@ impl BackendContext {
     #[inline]
     pub(crate) const fn register_constraints(&self) -> RegisterConstraints {
         self.register_constraints
+    }
+
+    #[inline]
+    pub(crate) const fn host_page_size(&self) -> u64 {
+        self.host_page_size
     }
 
     pub(crate) fn set_register_constraints(&mut self, constraints: RegisterConstraints) {

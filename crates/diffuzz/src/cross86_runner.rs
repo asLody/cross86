@@ -1772,6 +1772,39 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_unaligned_cmpxchg_mismatch_still_requires_write_access() {
+        let _guard = cross86_test_guard();
+        let page = host_page_size();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mem_len = u32::try_from(page.saturating_mul(2)).expect("two host pages fit mem_len");
+        let readonly = page as u64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len,
+            mem_layout: MemoryLayout::ReadWriteThenReadOnly,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 0x1111;
+        request.gpr[1] = 0x2222;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base + readonly;
+        request.mem_init[page + 1..page + 9].copy_from_slice(&0x3333_u64.to_le_bytes());
+        request.code_bytes[..6].copy_from_slice(&[0xf0, 0x48, 0x0f, 0xb1, 0x4f, 0x01]);
+        request.code_len = 6;
+        request.instruction_starts[0] = 1;
+
+        let response = super::Cross86Runner::new(GuestMode::X86_64)
+            .expect("runner")
+            .run(&request)
+            .expect("unaligned cmpxchg");
+        assert!(response.faulted, "mismatching CMPXCHG is still a write");
+        assert_eq!(response.fault_trap, TrapVector::Pf as u8);
+        assert_eq!(response.fault_addr, mem_base + readonly + 1);
+    }
+
+    #[test]
     fn run_cross86_unaligned_lock_xor_fault_keeps_prior_lock_sub_flags() {
         let _guard = cross86_test_guard();
         let page = host_page_size();
