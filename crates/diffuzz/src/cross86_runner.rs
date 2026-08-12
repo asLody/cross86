@@ -1366,6 +1366,48 @@ mod tests {
     }
 
     #[test]
+    fn exact_vcvtpd2dq_unmasked_invalid_preserves_prior_arithmetic_flags() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mxcsr: 0x1F00,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[8] = 0x8000_0000_0000_0000;
+        request.gpr[9] = 0;
+        request.xmm[2] = pack_f64x2([f64::NAN, 2_147_483_648.0]);
+        request.ymm_hi[2] = pack_f64x2([-2_147_483_649.0, 42.5]);
+        // adc r8, r9 ; vcvtpd2dq xmm0, ymm2
+        request.code_bytes[..7].copy_from_slice(&[0x4d, 0x13, 0xc1, 0xc5, 0xff, 0xe6, 0xc2]);
+        request.code_len = 7;
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[3] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(response.faulted, "{mode:?} should raise #XM");
+            assert_eq!(response.fault_signal, 8, "{mode:?} signal");
+            assert_eq!(response.fault_trap, TrapVector::Xm as u8, "{mode:?} trap");
+            assert_eq!(response.gpr[8], 0x8000_0000_0000_0000, "{mode:?} R8");
+            // ADC of 1<<63 + 0: CF=0 SF=1 ZF=0 OF=0 PF=1.
+            assert_eq!(
+                response.rflags & 0x8c5,
+                0x084,
+                "{mode:?} must keep ADC flags, got {:#x}",
+                response.rflags
+            );
+        }
+    }
+
+    #[test]
     fn wide_divide_fault_result_survives_helper_call_allocation() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {

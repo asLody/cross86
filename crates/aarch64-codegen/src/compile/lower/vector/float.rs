@@ -1301,11 +1301,13 @@ impl LowerCtx<'_, '_, '_> {
         let checkpoint = self.scratch.checkpoint();
         let prior = self.scratch.take()?;
         let status = self.scratch.take()?;
+        let saved_nzcv = self.scratch.take()?;
         jit!(self.writer();
             mrs X(prior.index()), S3_3_C4_C4_1;
             bic W(status.index()), W(prior.index()), #0x1f;
             bic W(status.index()), W(status.index()), #0x80;
-            msr S3_3_C4_C4_1, X(status.index())
+            msr S3_3_C4_C4_1, X(status.index());
+            mrs X(saved_nzcv.index()), S3_3_C4_C2_0
         )?;
         let scratch = self.scratch.checkpoint();
         let vectors = self.vector_scratch.checkpoint();
@@ -1318,7 +1320,8 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer();
             bfc W(status.index()), #7, #1;
             bfi W(status.index()), W(precision.index()), #4, #1;
-            msr S3_3_C4_C4_1, X(status.index())
+            msr S3_3_C4_C4_1, X(status.index());
+            msr S3_3_C4_C2_0, X(saved_nzcv.index())
         )?;
         let active = self.scratch.take()?;
         self.check_fp_exception_with(active, status)?;
@@ -1390,15 +1393,15 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer();
             bfc W(status.index()), #7, #1;
             bfi W(status.index()), W(precision.index()), #4, #1;
-            msr S3_3_C4_C4_1, X(status.index())
+            msr S3_3_C4_C4_1, X(status.index());
+            msr S3_3_C4_C2_0, X(saved_nzcv.index())
         )?;
         let active = self.scratch.take()?;
         self.check_fp_exception_with(active, status)?;
         jit!(self.writer();
             mrs X(status.index()), S3_3_C4_C4_1;
             orr W(status.index()), W(status.index()), W(prior.index());
-            msr S3_3_C4_C4_1, X(status.index());
-            msr S3_3_C4_C2_0, X(saved_nzcv.index())
+            msr S3_3_C4_C4_1, X(status.index())
         )?;
         self.scratch.restore(checkpoint);
         Ok(())
