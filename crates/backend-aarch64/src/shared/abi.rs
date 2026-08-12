@@ -85,18 +85,40 @@ const WINDOWS_ARM64_JIT_ABI: JitCallingConvention = JitCallingConvention {
 // Keep the translated x64 register view compatible with the ARM64EC boundary.
 // The remaining registers form a disjoint JIT-only context, flag, allocation,
 // and scratch bank while x18 remains reserved for the Windows TEB.
+const ARM64EC_GUEST_GPRS: [u8; 16] = [
+    8,  // RAX
+    0,  // RCX
+    1,  // RDX
+    27, // RBX
+    23, // RSP
+    29, // RBP
+    25, // RSI
+    26, // RDI
+    2,  // R8
+    3,  // R9
+    4,  // R10
+    5,  // R11
+    19, // R12
+    20, // R13
+    21, // R14
+    22, // R15
+];
+const ARM64EC_GUEST_VECTORS: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const ARM64EC_ALLOCATABLE_GPRS: [u8; 6] = [6, 7, 14, 15, 16, 30];
+const ARM64EC_SCRATCH_GPRS: [u8; 4] = [10, 11, 12, 13];
+
 const ARM64EC_JIT_ABI: JitCallingConvention = JitCallingConvention {
     context: 28,
     shadow_stack: 17,
     guest: GuestRegisters {
-        gprs: [8, 0, 1, 27, 23, 29, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22],
-        vectors: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        gprs: ARM64EC_GUEST_GPRS,
+        vectors: ARM64EC_GUEST_VECTORS,
     },
     flags: FlagRegisters { pf: 9, af: 24 },
     codegen: CodegenRegisters {
         result: 10,
-        allocatable_gprs: register_mask(&[6, 7, 14, 15, 16, 30]),
-        scratch_gprs: register_mask(&[10, 11, 12, 13]),
+        allocatable_gprs: register_mask(&ARM64EC_ALLOCATABLE_GPRS),
+        scratch_gprs: register_mask(&ARM64EC_SCRATCH_GPRS),
         allocatable_vectors: 0xfffc_0000,
         scratch_vectors: 0x0003_0000,
     },
@@ -128,6 +150,24 @@ const _: () = {
     assert!(WINDOWS_ARM64_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
     assert!(ARM64EC_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
     assert!(ARM64EC_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
+    assert!(register_mask(&ARM64EC_JIT_ABI.guest.gprs) & (1 << 18) == 0);
+    assert!(ARM64EC_JIT_ABI.context == 28);
+    assert!(ARM64EC_JIT_ABI.shadow_stack == 17);
+    assert!(ARM64EC_JIT_ABI.context != 18);
+    assert!(ARM64EC_JIT_ABI.shadow_stack != 18);
+    assert!(ARM64EC_JIT_ABI.flags.pf == 9);
+    assert!(ARM64EC_JIT_ABI.flags.af == 24);
+    assert!(ARM64EC_JIT_ABI.runtime.cache_address == 11);
+    assert!(ARM64EC_JIT_ABI.runtime.resolver_scratch == 12);
+    assert!(ARM64EC_JIT_ABI.runtime.transfer == 13);
+    assert!(registers_match(
+        &ARM64EC_JIT_ABI.guest.gprs,
+        &ARM64EC_GUEST_GPRS
+    ));
+    assert!(registers_match(
+        &ARM64EC_JIT_ABI.guest.vectors,
+        &ARM64EC_GUEST_VECTORS
+    ));
 };
 
 const fn validate(abi: JitCallingConvention) {
@@ -170,6 +210,20 @@ const fn registers_are_unique(registers: &[u8]) -> bool {
             return false;
         }
         mask |= bit;
+        index += 1;
+    }
+    true
+}
+
+const fn registers_match(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
         index += 1;
     }
     true

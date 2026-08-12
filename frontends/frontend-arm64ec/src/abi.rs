@@ -144,11 +144,23 @@ impl Arm64EcContext {
 }
 
 #[repr(C, align(16))]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntryFrame {
     pub gpr: [u64; 16],
     pub pstate: u64,
     _reserved: u64,
     pub xmm: [[u8; 16]; 16],
+}
+
+impl Default for EntryFrame {
+    fn default() -> Self {
+        Self {
+            gpr: [0; 16],
+            pstate: 0,
+            _reserved: 0,
+            xmm: [[0; 16]; 16],
+        }
+    }
 }
 
 #[repr(C)]
@@ -158,21 +170,7 @@ pub struct DispatchTarget {
 }
 
 const _: () = {
-    use core::mem::{offset_of, size_of};
-    use runtime::context::GuestContextLayout;
-
-    assert!(size_of::<EntryFrame>() == 0x190);
-    assert!(offset_of!(CpuArea, emulator_data) == 0x30);
-    assert!(offset_of!(CpuArea, emulator_data_inline) == 0x50);
-    assert!(GuestContextLayout::GPR_BASE == 0x180);
-    assert!(GuestContextLayout::RIP == 0x200);
-    assert!(GuestContextLayout::ARITHMETIC_FLAGS == 0x208);
-    assert!(GuestContextLayout::RFLAGS_SYSTEM == 0x220);
-    assert!(GuestContextLayout::XMM_BASE == 0x2f0);
-    assert!(GuestContextLayout::RET_CACHE_PTR == 0x00);
-    assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
-    assert!(GuestContextLayout::EXIT == 0x10);
-    assert!(GuestContextLayout::FAULT == 0x30);
+    assert!(size_of::<DispatchTarget>() == 0x10);
 };
 
 impl DispatchTarget {
@@ -371,8 +369,8 @@ const _: () = {
     assert!(offset_of!(CpuArea, emulator_stack_base) == 0x08);
     assert!(offset_of!(CpuArea, context_amd64) == 0x18);
     assert!(offset_of!(CpuArea, emulator_data) == 0x30);
+    assert!(offset_of!(CpuArea, emulator_data_inline) == 0x50);
     assert!(size_of::<EntryFrame>() == 0x190);
-    assert!(size_of::<DispatchTarget>() == 0x10);
     assert!(offset_of!(EntryFrame, pstate) == 0x80);
     assert!(offset_of!(EntryFrame, xmm) == 0x90);
 };

@@ -395,18 +395,11 @@ impl ThreadState {
     }
 
     fn import_frame(&mut self, target: u64, frame: &EntryFrame) {
-        self.context.gpr.copy_from_slice(&frame.gpr);
-        let preserved = u64::from(self.context.arithmetic_flags) & (PF | AF);
-        self.context.arithmetic_flags =
-            (preserved | pstate_to_rflags(frame.pstate) & NATIVE_ARITHMETIC_FLAGS) as u32;
-        self.context.xmm.copy_from_slice(&frame.xmm);
-        self.context.rip = target;
+        import_entry_frame(&mut self.context, target, frame);
     }
 
     fn export_frame(&self, frame: &mut EntryFrame) {
-        frame.gpr.copy_from_slice(&self.context.gpr);
-        frame.pstate = rflags_to_pstate(self.context.reconstruct_rflags());
-        frame.xmm.copy_from_slice(&self.context.xmm);
+        export_entry_frame(&self.context, frame);
     }
 
     pub(crate) fn import_context(&mut self, context: &Arm64EcContext) {
@@ -593,6 +586,78 @@ fn rflags_to_pstate(rflags: u64) -> u64 {
         | ((rflags & ZF != 0) as u64) << 30
         | ((rflags & SF != 0) as u64) << 31
         | ((rflags & OF != 0) as u64) << 28
+}
+
+fn import_entry_frame(context: &mut GuestContext, target: u64, frame: &EntryFrame) {
+    context.gpr.copy_from_slice(&frame.gpr);
+    let preserved = u64::from(context.arithmetic_flags) & (PF | AF);
+    context.arithmetic_flags =
+        (preserved | pstate_to_rflags(frame.pstate) & NATIVE_ARITHMETIC_FLAGS) as u32;
+    context.xmm.copy_from_slice(&frame.xmm);
+    context.rip = target;
+}
+
+fn export_entry_frame(context: &GuestContext, frame: &mut EntryFrame) {
+    frame.gpr.copy_from_slice(&context.gpr);
+    frame.pstate = rflags_to_pstate(context.reconstruct_rflags());
+    frame.xmm.copy_from_slice(&context.xmm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_frame_roundtrips_guest_registers_and_native_flags() {
+        let native_flags = [CF, ZF, SF, OF];
+        for combination in 0_u8..16 {
+            let mut context = GuestContext::default();
+            for (index, gpr) in context.gpr.iter_mut().enumerate() {
+                *gpr = 0x1100_0000_0000_0000 | index as u64;
+            }
+            for (index, xmm) in context.xmm.iter_mut().enumerate() {
+                xmm.fill(index as u8);
+            }
+            let expected_native = native_flags
+                .iter()
+                .enumerate()
+                .filter_map(|(index, flag)| (combination & (1 << index) != 0).then_some(*flag))
+                .fold(0, |flags, flag| flags | flag);
+            context.arithmetic_flags = (expected_native | PF | AF) as u32;
+
+            let mut frame = EntryFrame::default();
+            export_entry_frame(&context, &mut frame);
+
+            let mut restored = GuestContext::default();
+            restored.arithmetic_flags = (PF | AF) as u32;
+            import_entry_frame(&mut restored, 0x1234_5678, &frame);
+
+            assert_eq!(restored.gpr, context.gpr);
+            assert_eq!(restored.xmm, context.xmm);
+            assert_eq!(restored.rip, 0x1234_5678);
+            assert_eq!(
+                u64::from(restored.arithmetic_flags) & (CF | PF | AF | ZF | SF | OF),
+                expected_native | PF | AF
+            );
+        }
+    }
+
+    #[test]
+    fn entry_frame_import_preserves_non_native_arithmetic_flags() {
+        for preserved in [0, PF, AF, PF | AF] {
+            let mut context = GuestContext::default();
+            context.arithmetic_flags = preserved as u32;
+            let mut frame = EntryFrame::default();
+            frame.pstate = rflags_to_pstate(CF | ZF);
+
+            import_entry_frame(&mut context, 0x1000, &frame);
+
+            assert_eq!(
+                u64::from(context.arithmetic_flags) & (CF | PF | AF | ZF | SF | OF),
+                CF | ZF | preserved
+            );
+        }
+    }
 }
 
 use backend_aarch64::cpuid::CpuidTable;
