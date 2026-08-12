@@ -5263,23 +5263,20 @@ fn build_return_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<Ge
         CaseKind::FaultChain,
     ));
 
-    let encoded = [0x66, 0xc2, 0x08, 0x00]; // retw 8
+    let encoded = [0x66, 0xc2, 0x08, 0x00]; // ret 8 with ignored operand-size prefix
     let Some(instructions) = decode_program_for_mode(guest_mode, &encoded) else {
         return cases;
     };
-    let mut target_fault = build_request_for_mode(rng, &encoded, MemorySetup::None, guest_mode);
-    let target_bytes = match guest_mode {
-        GuestMode::X86_64 => 8_u64.to_le_bytes().to_vec(),
-        GuestMode::X86 => 8_u16.to_le_bytes().to_vec(),
-    };
-    target_fault.gpr[4] = guest_rsp(guest_mode) - target_bytes.len() as u64 - 8;
-    refresh_stack_init(&mut target_fault);
-    let return_rsp = target_fault.gpr[4];
-    if write_stack_bytes(&mut target_fault, return_rsp, &target_bytes).is_none() {
+    let mut request = build_request_for_mode(rng, &encoded, MemorySetup::None, guest_mode);
+    let target_bytes = 8_u64.to_le_bytes();
+    request.gpr[4] = guest_rsp(guest_mode) - target_bytes.len() as u64 - 8;
+    refresh_stack_init(&mut request);
+    let return_rsp = request.gpr[4];
+    if write_stack_bytes(&mut request, return_rsp, &target_bytes).is_none() {
         return cases;
     }
     cases.extend(finalize_case_from_request(
-        &mut target_fault,
+        &mut request,
         instructions,
         &encoded,
         CaseKind::FaultChain,
@@ -22139,13 +22136,14 @@ mod tests {
             fault_cases[1].request.gpr[5],
             guest_rsp(GuestMode::X86_64) - 16
         );
+
         assert_eq!(
             fault_cases[2].request.code_bytes[..4],
             [0x66, 0xc2, 0x08, 0x00]
         );
         assert_eq!(
             fault_cases[2].request.gpr[4],
-            guest_rsp(GuestMode::X86_64) - 10
+            guest_rsp(GuestMode::X86_64) - 16
         );
     }
 
