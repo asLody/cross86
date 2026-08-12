@@ -2076,6 +2076,15 @@ unsafe fn save_sse_legacy(ctx: &GuestContext, area: *mut u8) {
 unsafe fn save_sse_legacy_count(ctx: &GuestContext, area: *mut u8, register_count: usize) {
     debug_assert!(matches!(register_count, 8 | 16));
     unsafe {
+        save_mxcsr(ctx, area);
+        for slot in 0..register_count {
+            copy_16_to_ptr(area.add(FXSAVE_XMM_OFFSET + slot * 16), &ctx.xmm[slot]);
+        }
+    }
+}
+
+unsafe fn save_mxcsr(ctx: &GuestContext, area: *mut u8) {
+    unsafe {
         write_le32(
             area.add(FXSAVE_MXCSR_OFFSET_USIZE),
             ctx.mxcsr & MXCSR_GUEST_VISIBLE_MASK_VALUE,
@@ -2084,9 +2093,6 @@ unsafe fn save_sse_legacy_count(ctx: &GuestContext, area: *mut u8, register_coun
             area.add(FXSAVE_MXCSR_MASK_OFFSET_USIZE),
             FXSAVE_MXCSR_MASK_VALUE,
         );
-        for slot in 0..register_count {
-            copy_16_to_ptr(area.add(FXSAVE_XMM_OFFSET + slot * 16), &ctx.xmm[slot]);
-        }
     }
 }
 
@@ -2261,8 +2267,10 @@ unsafe fn save_xstate(ctx: *mut GuestContext, addr: u64, compact: bool) {
     if (saved & XSTATE_X87) != 0 {
         unsafe { save_x87_legacy(ctx, area) };
     }
-    if (saved & (XSTATE_SSE | XSTATE_AVX)) != 0 {
+    if (saved & XSTATE_SSE) != 0 {
         unsafe { save_sse_legacy(c, area) };
+    } else if (saved & XSTATE_AVX) != 0 {
+        unsafe { save_mxcsr(c, area) };
     }
     if (saved & XSTATE_AVX) != 0 {
         unsafe { save_avx_state(c, area) };
@@ -2689,6 +2697,33 @@ mod tests {
         unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
         assert_eq!(area.xstate_bv, XSTATE_SUPPORTED);
         assert_eq!(area.xcomp_bv, XCOMP_BV_COMPACTION | XSTATE_SUPPORTED);
+    }
+
+    #[test]
+    fn xsavec_avx_only_does_not_overwrite_xmm_component() {
+        let mut ctx = make_ctx();
+        ctx.gpr[Gpr::Rax.index()] = XSTATE_AVX;
+        ctx.set_mxcsr(0x9fc0);
+        ctx.xmm[5] = [0x55; 16];
+        ctx.ymm_hi[5] = [0x85; 16];
+
+        let mut area = TestXSaveArea {
+            legacy: [0xa5; 512],
+            ..TestXSaveArea::default()
+        };
+        unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
+
+        assert_eq!(area.xstate_bv, XSTATE_AVX);
+        assert_eq!(area.xcomp_bv, XCOMP_BV_COMPACTION | XSTATE_AVX);
+        assert_eq!(
+            area.legacy[FXSAVE_MXCSR_OFFSET_USIZE..][..4],
+            0x0000_9fc0_u32.to_le_bytes()
+        );
+        assert_eq!(
+            area.legacy[FXSAVE_XMM_OFFSET + 5 * 16..][..16],
+            [0xa5; 16]
+        );
+        assert_eq!(area.ymm_hi[5], [0x85; 16]);
     }
 
     #[test]
