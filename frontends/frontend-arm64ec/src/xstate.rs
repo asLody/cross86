@@ -6,7 +6,7 @@ use runtime::execution::{ExitRecord, ExitTag, LegacyStateFormat};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::helpers::{
     XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, restore_legacy_state, save_legacy_state,
-    xsave_area_size,
+    xrstor_selection, xsave_area_size,
 };
 
 use crate::ntdll;
@@ -56,7 +56,7 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
     let staged = if write {
         read_save_area(address, buffer.as_mut())
     } else if legacy.is_none() {
-        read_xrstor_area(address, buffer.as_mut())
+        read_xrstor_area(context, address, buffer.as_mut())
     } else {
         read_restore_area(address, buffer.as_mut())
     };
@@ -115,14 +115,39 @@ fn read_save_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
     ntdll::read_memory(address, buffer).map_err(|_| address)
 }
 
-fn read_xrstor_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+fn read_xrstor_area(context: &GuestContext, address: u64, buffer: &mut [u8]) -> Result<(), u64> {
     const HEADER: usize = 0x200;
     const HEADER_SIZE: usize = 0x40;
+    const XMM: usize = 0xa0;
+    const XMM_SIZE: usize = 0x100;
+    const YMM_HI: usize = 0x240;
+    const YMM_HI_SIZE: usize = 0x100;
     let header = buffer
         .get_mut(HEADER..HEADER + HEADER_SIZE)
         .ok_or(address)?;
     read_restore_range(address + HEADER as u64, header)?;
-    read_restore_area(address, buffer)
+    let xstate_bv = u64::from_le_bytes(header[..8].try_into().unwrap());
+    let xcomp_bv = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let Some(selection) = xrstor_selection(context, xstate_bv, xcomp_bv) else {
+        return Ok(());
+    };
+
+    if selection.restores_x87() {
+        read_restore_range(address, &mut buffer[..XMM])?;
+    }
+    if selection.restores_mxcsr() {
+        read_restore_range(address + 0x18, &mut buffer[0x18..0x1c])?;
+    }
+    if selection.restores_sse() {
+        read_restore_range(address + XMM as u64, &mut buffer[XMM..XMM + XMM_SIZE])?;
+    }
+    if selection.restores_avx() {
+        read_restore_range(
+            address + YMM_HI as u64,
+            &mut buffer[YMM_HI..YMM_HI + YMM_HI_SIZE],
+        )?;
+    }
+    Ok(())
 }
 
 fn read_restore_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {

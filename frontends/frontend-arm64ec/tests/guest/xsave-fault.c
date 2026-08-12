@@ -52,6 +52,22 @@ static int run_case(uint8_t *pages, void (*operation)(void *),
     return faults == 1 && access == expected_access && address == expected_address;
 }
 
+static int run_xrstor_init_case(uint8_t *pages) {
+    uint8_t *area = pages + 4096 - 0x240;
+    *(uint64_t *)(area + 0x200) = 0;
+    *(uint64_t *)(area + 0x208) = 0;
+    protected_page = pages + 4096;
+    instruction = (uintptr_t)&xrstor_fault_instruction;
+    faults = 0;
+    DWORD old;
+    if (!VirtualProtect(protected_page, 4096, PAGE_NOACCESS, &old)) {
+        return 0;
+    }
+    xrstor_fault_run(area);
+    VirtualProtect(protected_page, 4096, PAGE_READWRITE, &old);
+    return faults == 0;
+}
+
 int main(void) {
     uint8_t *pages = VirtualAlloc(NULL, 12288, MEM_RESERVE | MEM_COMMIT,
                                   PAGE_READWRITE);
@@ -74,6 +90,7 @@ int main(void) {
                   PAGE_READONLY, 1)) return 15;
     if (!run_case(pages, fxrstor_fault_run, &fxrstor_fault_instruction, 256,
                   PAGE_NOACCESS, 0)) return 16;
+    if (!run_xrstor_init_case(pages)) return 17;
 
     RemoveVectoredExceptionHandler(handler);
     VirtualFree(pages, 0, MEM_RELEASE);

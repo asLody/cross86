@@ -1970,6 +1970,50 @@ fn request_xstate_mask(ctx: &GuestContext) -> u64 {
     ctx.gpr[Gpr::Rax.index()] | (ctx.gpr[Gpr::Rdx.index()] << 32)
 }
 
+#[derive(Copy, Clone)]
+pub struct XstateRestore {
+    requested: u64,
+    present: u64,
+}
+
+impl XstateRestore {
+    #[must_use]
+    pub const fn restores_x87(self) -> bool {
+        self.requested & self.present & XSTATE_X87 != 0
+    }
+
+    #[must_use]
+    pub const fn restores_sse(self) -> bool {
+        self.requested & self.present & XSTATE_SSE != 0
+    }
+
+    #[must_use]
+    pub const fn restores_avx(self) -> bool {
+        self.requested & self.present & XSTATE_AVX != 0
+    }
+
+    #[must_use]
+    pub const fn restores_mxcsr(self) -> bool {
+        self.requested & (XSTATE_SSE | XSTATE_AVX) != 0
+            && self.present & (XSTATE_SSE | XSTATE_AVX) != 0
+    }
+}
+
+#[must_use]
+pub fn xrstor_selection(
+    ctx: &GuestContext,
+    xstate_bv: u64,
+    xcomp_bv: u64,
+) -> Option<XstateRestore> {
+    if xstate_bv & !XSTATE_SUPPORTED != 0 || xcomp_bv != 0 {
+        return None;
+    }
+    Some(XstateRestore {
+        requested: request_xstate_mask(ctx) & XSTATE_SUPPORTED,
+        present: xstate_bv,
+    })
+}
+
 #[must_use]
 #[inline]
 pub fn xsave_area_size(ctx: &GuestContext) -> u64 {
@@ -2304,19 +2348,16 @@ pub unsafe fn restore_legacy_state(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_xrstor(ctx: *mut GuestContext, addr: u64) {
     let c = unsafe { &mut *ctx };
-    let requested = request_xstate_mask(c) & XSTATE_SUPPORTED;
 
     let area = addr as *const u8;
     let xstate_bv = unsafe { read_le64(area.add(XSAVE_XSTATE_BV_OFFSET)) };
     let xcomp_bv = unsafe { read_le64(area.add(XSAVE_XCOMP_BV_OFFSET)) };
-    if (xstate_bv & !XSTATE_SUPPORTED) != 0 || xcomp_bv != 0 {
+    let Some(selection) = xrstor_selection(c, xstate_bv, xcomp_bv) else {
         set_gp_fault(c);
         return;
-    }
+    };
 
-    let restore_mxcsr = (requested & (XSTATE_SSE | XSTATE_AVX)) != 0
-        && (xstate_bv & (XSTATE_SSE | XSTATE_AVX)) != 0;
-    if restore_mxcsr {
+    if selection.restores_mxcsr() {
         let mxcsr = unsafe { read_le32(area.add(FXSAVE_MXCSR_OFFSET_USIZE)) };
         if (mxcsr & !MXCSR_GUEST_VISIBLE_MASK_VALUE) != 0 {
             set_gp_fault(c);
@@ -2324,31 +2365,31 @@ pub unsafe extern "C" fn cross86_xrstor(ctx: *mut GuestContext, addr: u64) {
         }
     }
 
-    if (requested & XSTATE_X87) != 0 {
-        if (xstate_bv & XSTATE_X87) != 0 {
+    if selection.requested & XSTATE_X87 != 0 {
+        if selection.restores_x87() {
             unsafe { restore_x87_legacy(ctx, area) };
         } else {
             default_x87_state(c);
         }
     }
 
-    if (requested & XSTATE_SSE) != 0 {
-        if (xstate_bv & XSTATE_SSE) != 0 {
+    if selection.requested & XSTATE_SSE != 0 {
+        if selection.restores_sse() {
             unsafe { restore_sse_state(c, area) };
         } else {
             default_sse_state(c);
         }
     }
 
-    if (requested & XSTATE_AVX) != 0 {
-        if (xstate_bv & XSTATE_AVX) != 0 {
+    if selection.requested & XSTATE_AVX != 0 {
+        if selection.restores_avx() {
             unsafe { restore_avx_state(c, area) };
         } else {
             default_avx_state(c);
         }
     }
 
-    if restore_mxcsr {
+    if selection.restores_mxcsr() {
         let mxcsr = unsafe { read_le32(area.add(FXSAVE_MXCSR_OFFSET_USIZE)) }
             & MXCSR_GUEST_VISIBLE_MASK_VALUE;
         c.set_mxcsr(mxcsr);
