@@ -1455,11 +1455,8 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         match (form, operation.size()) {
             (RoundForm::Packed, _) => jit!(self.writer();
-                not V(limit.index()).b16, V(valid.index()).b16;
                 bic V(valid.index()).b16, V(valid.index()).b16, V(rounded.index()).b16;
                 umaxv V(valid.index()).b[0], V(valid.index()).b16;
-                umaxv V(limit.index()).b[0], V(limit.index()).b16;
-                bic V(valid.index()).b16, V(valid.index()).b16, V(limit.index()).b16;
                 umov W(precision.index()), V(valid.index()).b[0]
             )?,
             (RoundForm::Scalar, FpSize::F32) => jit!(self.writer();
