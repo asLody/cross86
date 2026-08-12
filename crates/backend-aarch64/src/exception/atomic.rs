@@ -32,6 +32,7 @@ impl AtomicSite {
                 start_pc: host_entry.wrapping_add(u64::from(scope.start_offset)),
                 end_pc: host_entry.wrapping_add(u64::from(scope.end_offset)),
                 registers: scope.registers,
+                owner_register: scope.owner_register,
             }),
             state: AtomicU8::new(ACTIVE),
             faults: AtomicU64::new(0),
@@ -50,6 +51,9 @@ impl AtomicSite {
         let Some(scope) = self.lock_scope.filter(|scope| scope.contains(host_pc)) else {
             return;
         };
+        let Some(owner) = machine.gpr(scope.owner_register) else {
+            return;
+        };
         for register in scope.registers {
             let Some(tagged) = machine.gpr(register) else {
                 continue;
@@ -60,7 +64,7 @@ impl AtomicSite {
             let lock = (tagged & !1) as *const core::sync::atomic::AtomicU64;
             unsafe {
                 // SAFETY: tagged lock pointers come from the process-lifetime lock table.
-                (*lock).store(0, Ordering::Release);
+                let _ = (*lock).compare_exchange(owner, 0, Ordering::Release, Ordering::Relaxed);
             }
         }
     }
@@ -101,6 +105,7 @@ struct LockScope {
     start_pc: u64,
     end_pc: u64,
     registers: [u8; 2],
+    owner_register: u8,
 }
 
 impl LockScope {
@@ -112,6 +117,14 @@ impl LockScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Registers([u64; 31]);
+
+    impl MachineState for Registers {
+        fn gpr(&self, index: u8) -> Option<u64> {
+            self.0.get(index as usize).copied()
+        }
+    }
 
     fn platform() -> CodeHeapPlatform {
         CodeHeapPlatform {
@@ -145,18 +158,47 @@ mod tests {
         for _ in 1..PATCH_AFTER {
             assert_eq!(
                 site.resolve(&platform()),
-                FaultAction::Redirect {
-                    host_pc: entry + 4
-                }
+                FaultAction::Redirect { host_pc: entry + 4 }
             );
             assert_eq!(words[0], original);
         }
         assert_eq!(
             site.resolve(&platform()),
-            FaultAction::Redirect {
-                host_pc: entry + 4
-            }
+            FaultAction::Redirect { host_pc: entry + 4 }
         );
         assert_eq!(words[0], branch);
+    }
+
+    #[test]
+    fn interrupted_lock_acquisition_releases_only_the_current_owner() {
+        let owner_register = 2;
+        let lock_register = 3;
+        let lock = AtomicU64::new(0x1234);
+        let tagged = (&lock as *const AtomicU64 as u64) | 1;
+        let mut registers = [0; 31];
+        registers[owner_register] = 0x1234;
+        registers[lock_register] = tagged;
+        let site = AtomicSite::new(
+            0x1000,
+            AtomicSlowPath {
+                fault_offset: 0,
+                entry_offset: 4,
+                branch_word: aarch64_asm::enc::b(1),
+                lock_scope: Some(crate::compile::atomic::LockScope {
+                    start_offset: 8,
+                    end_offset: 16,
+                    registers: [lock_register as u8, 4],
+                    owner_register: owner_register as u8,
+                }),
+            },
+        )
+        .expect("site");
+
+        site.release_locks(0x100c, &Registers(registers));
+        assert_eq!(lock.load(Ordering::Relaxed), 0);
+
+        lock.store(0x5678, Ordering::Relaxed);
+        site.release_locks(0x100c, &Registers(registers));
+        assert_eq!(lock.load(Ordering::Relaxed), 0x5678);
     }
 }

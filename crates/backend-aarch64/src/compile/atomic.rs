@@ -11,4 +11,5 @@ pub(crate) struct LockScope {
     pub(crate) start_offset: u32,
     pub(crate) end_offset: u32,
     pub(crate) registers: [u8; 2],
+    pub(crate) owner_register: u8,
 }

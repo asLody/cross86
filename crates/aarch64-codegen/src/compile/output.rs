@@ -697,15 +697,22 @@ pub struct CompiledLockScope {
     start_word_offset: u32,
     end_word_offset: u32,
     registers: [u8; 2],
+    owner_register: u8,
 }
 
 impl CompiledLockScope {
     #[must_use]
-    pub const fn new(start_word_offset: u32, end_word_offset: u32, registers: [u8; 2]) -> Self {
+    pub const fn new(
+        start_word_offset: u32,
+        end_word_offset: u32,
+        registers: [u8; 2],
+        owner_register: u8,
+    ) -> Self {
         Self {
             start_word_offset,
             end_word_offset,
             registers,
+            owner_register,
         }
     }
 
@@ -722,6 +729,11 @@ impl CompiledLockScope {
     #[must_use]
     pub const fn registers(self) -> [u8; 2] {
         self.registers
+    }
+
+    #[must_use]
+    pub const fn owner_register(self) -> u8 {
+        self.owner_register
     }
 }
 

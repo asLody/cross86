@@ -640,6 +640,7 @@ impl RuntimeAbi {
                             start_offset: published_byte_offset(code_word_offset, start)?,
                             end_offset: published_byte_offset(code_word_offset, end)?,
                             registers: scope.registers(),
+                            owner_register: scope.owner_register(),
                         })
                     })
                     .transpose()?;

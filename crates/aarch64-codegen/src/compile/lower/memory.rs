@@ -1311,6 +1311,7 @@ impl LowerCtx<'_, '_, '_> {
             critical_start,
             critical_end,
             [work.index(), scratch.index()],
+            owner.index(),
         ))
     }
 
@@ -1334,14 +1335,20 @@ impl LowerCtx<'_, '_, '_> {
         let acquire = self.writer().pos();
         patch_relocation(self.writer(), available, acquire, BranchRelocKind::Cbz19)?;
         patch_relocation(self.writer(), occupied, retry, BranchRelocKind::BCond19)?;
-        jit!(self.writer(); mov X(data.index()), X(owner.index()))?;
-        ScalarSize::Qword.store_exclusive(self.writer(), status, data, lock)?;
-        let busy = self.writer().pos();
-        jit!(self.writer(); cbnz W(status.index()), 0_i64)?;
-        jit!(self.writer(); orr X(lock.index()), X(lock.index()), 1_i64)?;
+        jit!(self.writer();
+            orr X(lock.index()), X(lock.index()), 1_i64
+            ; sub X(data.index()), X(lock.index()), 1_i64
+        )?;
+        ScalarSize::Qword.store_exclusive(self.writer(), status, owner, data)?;
+        let acquired = self.writer().pos();
+        jit!(self.writer(); cbz W(status.index()), 0_i64)?;
+        jit!(self.writer(); and X(lock.index()), X(lock.index()), -2_i64)?;
+        let retry_branch = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
         let done = self.writer().pos();
         patch_relocation(self.writer(), owned, done, BranchRelocKind::B26)?;
-        patch_relocation(self.writer(), busy, retry, BranchRelocKind::Cbz19)?;
+        patch_relocation(self.writer(), acquired, done, BranchRelocKind::Cbz19)?;
+        patch_relocation(self.writer(), retry_branch, retry, BranchRelocKind::B26)?;
         Ok(())
     }
 
