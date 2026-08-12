@@ -18,8 +18,12 @@ mod x87;
 
 pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
     ctx.check_simd_alignment()?;
+    if crate::support::delivers_pending_x87(ctx.inst) {
+        ctx.x87_pending_exception()?;
+    }
     match instruction_class(ctx.inst.code()) {
         InstClass::Nop => ctx.nop(),
+        InstClass::Wait => ctx.nop(),
         InstClass::ProcessorYield => ctx.processor_yield(),
         InstClass::ReadShadowStackPointer => ctx.read_shadow_stack_pointer(),
         InstClass::DescriptorTableStore(size) => ctx.store_descriptor_table(size),

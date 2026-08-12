@@ -393,6 +393,7 @@ fn run_on_engine(
             response.fault_addr = fault_addr;
         }
     }
+    normalize_software_breakpoint(request, code_end_rip, &mut response);
 
     if let Some(ref region) = mem_region {
         let len = region.size.min(crate::state::MAX_MEM_BYTES);
@@ -417,6 +418,37 @@ fn run_on_engine(
     }
 
     Ok(response)
+}
+
+fn normalize_software_breakpoint(
+    request: &TestRequest,
+    code_end_rip: u64,
+    response: &mut TestResponse,
+) {
+    use runtime::fault::TrapVector;
+
+    if !response.faulted || response.fault_trap != TrapVector::Bp as u8 {
+        return;
+    }
+    let code_start = code_end_rip.saturating_sub(request.code_len as u64);
+    let Some(end) = response.final_rip.checked_sub(code_start) else {
+        return;
+    };
+    let Ok(end) = usize::try_from(end) else {
+        return;
+    };
+    if end == 0 || request.guest_sigtrap_ends.get(end - 1).copied() != Some(1) {
+        return;
+    }
+    let Some(start) = request.instruction_starts[..end]
+        .iter()
+        .rposition(|&is_start| is_start != 0)
+    else {
+        return;
+    };
+    let rip = code_start + start as u64;
+    response.final_rip = rip;
+    response.fault_rip = rip;
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -624,6 +656,15 @@ impl CodeSource for FuzzFrontend {
 impl Frontend for FuzzFrontend {}
 
 impl FrontendThread for FuzzFrontend {
+    fn can_link_transfer(
+        &self,
+        guest_context: &GuestContext,
+        _default_mode: GuestMode,
+        _target_mode: GuestMode,
+    ) -> bool {
+        fuzz_window_for_rip(guest_context.rip).is_some()
+    }
+
     fn segment_descriptor(&self, selector: u16) -> Option<SegmentDescriptor> {
         match selector >> 3 {
             4 => Some(SegmentDescriptor::flat_user_code(false)),
@@ -881,21 +922,24 @@ fn execute_program(
                     | FrontendMemoryError::NotExecutable
                     | FrontendMemoryError::Fault => 11,
                 };
-                if let Some(exit) = previous_exit {
-                    if exit.exit_tag() == Some(ExitTag::Ret)
-                        && guest_mode_rip_is_noncanonical(rip, GuestMode::X86_64)
-                    {
-                        guest.rip = exit.rip;
-                        return Ok(ExecutionOutcome::Fault {
-                            signal,
-                            generated: false,
-                            trap_number: 0,
-                            si_code: 0,
-                            error_code: 0,
-                            fault_rip: exit.rip,
-                            fault_addr: 0,
-                        });
-                    }
+                if let Some(exit) = previous_exit
+                    && exit.exit_tag() == Some(ExitTag::Ret)
+                {
+                    guest.gpr[Gpr::Rsp.index()] = exit.arg1;
+                    guest.rip = exit.rip;
+                    return Ok(ExecutionOutcome::Fault {
+                        signal,
+                        generated: false,
+                        trap_number: 0,
+                        si_code: 0,
+                        error_code: 0,
+                        fault_rip: exit.rip,
+                        fault_addr: if guest_mode_rip_is_noncanonical(rip, GuestMode::X86_64) {
+                            0
+                        } else {
+                            rip
+                        },
+                    });
                 }
                 return Ok(ExecutionOutcome::Fault {
                     signal,
@@ -1068,6 +1112,22 @@ fn execute_program(
                 let fault = result
                     .synchronous_fault
                     .ok_or_else(|| Cross86Error::Execute("missing synchronous fault".to_owned()))?;
+                if result.block.code_len_bytes == 0
+                    && let Some(exit) = previous_exit
+                    && exit.exit_tag() == Some(ExitTag::Ret)
+                {
+                    guest.gpr[Gpr::Rsp.index()] = exit.arg1;
+                    guest.rip = exit.rip;
+                    return Ok(ExecutionOutcome::Fault {
+                        signal: isa_tests::linux_exception::signal(fault).unwrap_or(0),
+                        generated: fault.generated_exception != 0,
+                        trap_number: fault.trap_number,
+                        si_code: isa_tests::linux_exception::si_code(fault),
+                        error_code: fault.error_code,
+                        fault_rip: exit.rip,
+                        fault_addr: result.exit_record.arg0,
+                    });
+                }
                 return Ok(ExecutionOutcome::Fault {
                     signal: isa_tests::linux_exception::signal(fault).unwrap_or(0),
                     generated: fault.generated_exception != 0,
@@ -1622,7 +1682,7 @@ mod tests {
         request.code_bytes[0] = 0xCC;
         request.code_len = 1;
         request.instruction_starts[0] = 1;
-        request.guest_sigtrap_ends[1] = 1;
+        request.guest_sigtrap_ends[0] = 1;
 
         let response = run_cross86(&request).expect("cross86 execution must succeed");
         assert!(response.faulted);
@@ -1633,6 +1693,8 @@ mod tests {
             response.fault_si_code,
             isa_tests::linux_exception::SI_KERNEL
         );
+        assert_eq!(response.final_rip, super::fuzz_guest_rip(GuestMode::X86_64));
+        assert_eq!(response.fault_rip, super::fuzz_guest_rip(GuestMode::X86_64));
     }
 
     /// Campaign seed 424242 case 1096, checked in verbatim: `lock xor
@@ -3287,9 +3349,15 @@ mod tests {
         assert!(response.faulted);
         assert_eq!(response.fault_signal, 11);
         assert_eq!(response.gpr[0], 0x1234_5678_9ABC_DEF1);
-        assert_eq!(response.gpr[4], initial_rsp + 8);
-        assert_eq!(response.final_rip, invalid_target);
-        assert_eq!(response.fault_rip, invalid_target);
+        assert_eq!(response.gpr[4], initial_rsp);
+        assert_eq!(
+            response.final_rip,
+            super::fuzz_guest_rip(GuestMode::X86_64) + 3
+        );
+        assert_eq!(
+            response.fault_rip,
+            super::fuzz_guest_rip(GuestMode::X86_64) + 3
+        );
         assert_eq!(response.fault_addr, invalid_target);
     }
 
@@ -3315,9 +3383,15 @@ mod tests {
         assert!(response.faulted);
         assert_eq!(response.fault_signal, 11);
         assert_eq!(response.gpr[1], 0xCAFE_BABE_0123_4568);
-        assert_eq!(response.gpr[4], initial_rsp + 16);
-        assert_eq!(response.final_rip, invalid_target);
-        assert_eq!(response.fault_rip, invalid_target);
+        assert_eq!(response.gpr[4], initial_rsp);
+        assert_eq!(
+            response.final_rip,
+            super::fuzz_guest_rip(GuestMode::X86_64) + 3
+        );
+        assert_eq!(
+            response.fault_rip,
+            super::fuzz_guest_rip(GuestMode::X86_64) + 3
+        );
         assert_eq!(response.fault_addr, invalid_target);
     }
 

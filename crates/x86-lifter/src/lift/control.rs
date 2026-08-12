@@ -560,12 +560,12 @@ impl LiftCtx<'_, '_> {
     }
 
     fn return_type(&self) -> Result<Type, LiftError> {
-        match self.inst.code() {
-            iced_x86::Code::Retnw | iced_x86::Code::Retnw_imm16 => Ok(Type::I16),
-            iced_x86::Code::Retnd | iced_x86::Code::Retnd_imm16 => Ok(Type::I32),
-            iced_x86::Code::Retnq | iced_x86::Code::Retnq_imm16 => Ok(Type::I64),
-            _ => self.unsupported(),
-        }
+        crate::near_return_type(self.mode, self.inst.code()).ok_or(
+            LiftError::UnsupportedInstruction {
+                ip: self.inst.ip(),
+                code: self.inst.code(),
+            },
+        )
     }
 
     pub(super) fn push_value(&mut self, value: ValueId, ty: Type) -> Result<ValueId, LiftError> {

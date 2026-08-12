@@ -848,6 +848,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && X87StackIndex::decode(instruction.aux()).is_some()
             }
             Opcode::X87ReadStatus => result_types(0) == Some(Type::I16),
+            Opcode::X87WriteStatus => operand_types(0) == Some(Type::I16),
             Opcode::X87WriteControl => operand_types(0) == Some(Type::I16),
             Opcode::X87ConditionalMove => {
                 operand_types(0) == Some(Type::I32)

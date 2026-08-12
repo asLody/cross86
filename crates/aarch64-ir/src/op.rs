@@ -665,18 +665,34 @@ impl AuxValue for X87CompareValueOp {
 
 /// x87 stack-to-stack store destination and stack effect.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum X87StackFault {
+    Raise,
+    Suppress,
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub struct X87StoreOp(u8);
 
 impl X87StoreOp {
+    const SUPPRESS_EMPTY_FAULT: u8 = 1 << 5;
+
     #[must_use]
-    pub const fn new(target: X87StackIndex, pop_count: X87PopCount) -> Self {
-        Self(target.get() | ((pop_count as u8) << 3))
+    pub const fn new(target: X87StackIndex, pop_count: X87PopCount, empty: X87StackFault) -> Self {
+        Self(
+            target.get()
+                | ((pop_count as u8) << 3)
+                | match empty {
+                    X87StackFault::Raise => 0,
+                    X87StackFault::Suppress => Self::SUPPRESS_EMPTY_FAULT,
+                },
+        )
     }
 
     #[must_use]
     pub const fn decode(encoded: u64) -> Option<Self> {
-        if encoded >= 24 || X87PopCount::decode(((encoded >> 3) & 3) as u8).is_none() {
+        if encoded >= 64 || X87PopCount::decode(((encoded >> 3) & 3) as u8).is_none() {
             None
         } else {
             Some(Self(encoded as u8))
@@ -696,6 +712,15 @@ impl X87StoreOp {
         match X87PopCount::decode((self.0 >> 3) & 3) {
             Some(count) => count,
             None => unreachable!(),
+        }
+    }
+
+    #[must_use]
+    pub const fn empty_fault(self) -> X87StackFault {
+        if self.0 & Self::SUPPRESS_EMPTY_FAULT == 0 {
+            X87StackFault::Raise
+        } else {
+            X87StackFault::Suppress
         }
     }
 }
@@ -2760,6 +2785,9 @@ aarch64_ir_macros::define_ops! {
 
     #[state]
     X87ReadStatus() -> (value: I16);
+
+    #[state]
+    X87WriteStatus(value: I16) -> ();
 
     #[state]
     X87WriteControl(value: I16) -> ();

@@ -1,7 +1,7 @@
 use aarch64_ir::{
     AccessSize, ConditionCode, FlagMask, FpCompareKind, Type, ValueId, X87BinaryKind, X87BinaryOp,
     X87CompareOp, X87CompareValueOp, X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp,
-    X87PopCount, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
+    X87PopCount, X87StackFault, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 use iced_x86::{Mnemonic, OpKind};
 
@@ -283,8 +283,13 @@ impl LiftCtx<'_, '_> {
         let Some(target) = X87StackIndex::new(self.inst.op_register(0).number() as u8) else {
             return self.unsupported_operand(0);
         };
+        let empty_fault = if self.inst.mnemonic() == iced_x86::Mnemonic::Fstpnce {
+            X87StackFault::Suppress
+        } else {
+            X87StackFault::Raise
+        };
         self.block
-            .x87_store_stack(self.source, X87StoreOp::new(target, pop_count))?;
+            .x87_store_stack(self.source, X87StoreOp::new(target, pop_count, empty_fault))?;
         Ok(())
     }
 
@@ -419,6 +424,42 @@ impl LiftCtx<'_, '_> {
         }
         let status = self.block.x87_read_status(self.source)?;
         destination.write(self, status)
+    }
+
+    pub(in crate::lift) fn x87_pending_exception(&mut self) -> Result<(), LiftError> {
+        use aarch64_ir::{NzcvCondition, X87Exception};
+
+        let status = self.block.x87_read_status(self.source)?;
+        self.block.x87_write_status(self.source, status)?;
+        let control = self.state.x87_control(self.block)?;
+        let exception_bits = self.block.immediate(self.source, Type::I16, 0x3f)?;
+        let enabled = self
+            .block
+            .xor(self.source, control, exception_bits, Type::I16)?;
+        let active = self.block.and(self.source, status, enabled, Type::I16)?;
+        let zero = self.block.immediate(self.source, Type::I16, 0)?;
+
+        for (bit, exception) in [
+            X87Exception::Invalid,
+            X87Exception::Denormal,
+            X87Exception::DivideByZero,
+            X87Exception::Overflow,
+            X87Exception::Underflow,
+            X87Exception::Precision,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mask = self.block.immediate(self.source, Type::I16, 1 << bit)?;
+            let pending = self.block.and(self.source, active, mask, Type::I16)?;
+            let pending = self.icmp(pending, zero, NzcvCondition::NotEqual)?;
+            self.block.trap_if(
+                self.source,
+                pending,
+                aarch64_ir::TrapKind::X87Exception(exception),
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn x87_complex(&mut self, operation: X87ComplexOp) -> Result<(), LiftError> {

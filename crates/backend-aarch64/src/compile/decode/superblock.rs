@@ -4,6 +4,7 @@ use iced_x86::{FlowControl, Instruction, OpKind};
 use runtime::code::{CodeRange, CodeVersion};
 use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileRequest};
+use runtime::frontend::GuestMode;
 use runtime::memory::GuestRange;
 use x86_lifter::DecodedBlock as LiftBlock;
 
@@ -23,6 +24,7 @@ pub(in crate::compile) struct DecodedSuperBlock {
     instruction_count: usize,
     covered_ranges: Vec<GuestRange>,
     cut_at_budget: bool,
+    guest_mode: GuestMode,
 }
 
 impl DecodedSuperBlock {
@@ -69,6 +71,10 @@ impl DecodedSuperBlock {
 
     pub(in crate::compile) fn cut_at_budget(&self) -> bool {
         self.cut_at_budget
+    }
+
+    pub(in crate::compile) const fn guest_mode(&self) -> GuestMode {
+        self.guest_mode
     }
 
     pub(in crate::compile) fn into_instructions(self) -> Vec<Instruction> {
@@ -237,6 +243,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             instruction_count: self.instruction_count,
             covered_ranges,
             cut_at_budget: self.cut_at_budget,
+            guest_mode: self.request.guest_mode,
         })
     }
 

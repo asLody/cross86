@@ -1616,6 +1616,7 @@ pub fn deterministic_lowering_hazard_cases(
         cases.push(case);
     }
     cases.extend(build_segment_limit_cases(rng, guest_mode));
+    cases.extend(build_x87_exception_delivery_cases(rng, guest_mode));
     if allow_memory {
         cases.extend(build_addr32_eip_relative_cases(rng, guest_mode));
     }
@@ -5267,10 +5268,14 @@ fn build_return_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<Ge
         return cases;
     };
     let mut target_fault = build_request_for_mode(rng, &encoded, MemorySetup::None, guest_mode);
-    target_fault.gpr[4] = guest_rsp(guest_mode) - 10;
+    let target_bytes = match guest_mode {
+        GuestMode::X86_64 => 8_u64.to_le_bytes().to_vec(),
+        GuestMode::X86 => 8_u16.to_le_bytes().to_vec(),
+    };
+    target_fault.gpr[4] = guest_rsp(guest_mode) - target_bytes.len() as u64 - 8;
     refresh_stack_init(&mut target_fault);
     let return_rsp = target_fault.gpr[4];
-    if write_stack_bytes(&mut target_fault, return_rsp, &8_u16.to_le_bytes()).is_none() {
+    if write_stack_bytes(&mut target_fault, return_rsp, &target_bytes).is_none() {
         return cases;
     }
     cases.extend(finalize_case_from_request(
@@ -5279,6 +5284,66 @@ fn build_return_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<Ge
         &encoded,
         CaseKind::FaultChain,
     ));
+    cases
+}
+
+fn build_x87_exception_delivery_cases(
+    rng: &mut impl Rng,
+    guest_mode: GuestMode,
+) -> Vec<GeneratedCase> {
+    let mut cases = Vec::with_capacity(15);
+    for encoded in [
+        &[0x9b][..], // wait
+        &[
+            0x4d, 0x21, 0xcb, // and r11,r9
+            0x66, 0x4d, 0x0f, 0x38, 0xf6, 0xdc, // adcx r11,r12
+            0xd9, 0xd0, // fnop
+        ][..],
+    ] {
+        let Some(instructions) = decode_program_for_mode(guest_mode, encoded) else {
+            continue;
+        };
+        for bit in 0..6 {
+            let mut request = build_request_for_mode(rng, encoded, MemorySetup::None, guest_mode);
+            request.gpr[4] = guest_rsp(guest_mode);
+            refresh_stack_init(&mut request);
+            request.fp_status = 1 << bit;
+            request.fp_control = 0x037f & !(1 << bit);
+            cases.extend(finalize_case_from_request(
+                &mut request,
+                instructions.clone(),
+                encoded,
+                CaseKind::FaultChain,
+            ));
+        }
+        let mut masked = build_request_for_mode(rng, encoded, MemorySetup::None, guest_mode);
+        masked.gpr[4] = guest_rsp(guest_mode);
+        refresh_stack_init(&mut masked);
+        masked.fp_status = 0x003f;
+        masked.fp_control = 0x037f;
+        cases.extend(finalize_case_from_request(
+            &mut masked,
+            instructions,
+            encoded,
+            CaseKind::FocusedSequence,
+        ));
+    }
+    let encoded = [0xd9, 0xd9]; // fstpnce st(1),st(0)
+    if let Some(instructions) = decode_program_for_mode(guest_mode, &encoded) {
+        let mut request = build_request_for_mode(rng, &encoded, MemorySetup::None, guest_mode);
+        request.gpr[4] = guest_rsp(guest_mode);
+        request.fp_status = 0;
+        request.fp_control = 0x037f;
+        request.x87_top = 0;
+        request.x87_tag_abridged = 0;
+        refresh_stack_init(&mut request);
+        cases.extend(finalize_case_from_request(
+            &mut request,
+            instructions,
+            &encoded,
+            CaseKind::FocusedSequence,
+        ));
+    }
     cases
 }
 
@@ -8175,7 +8240,10 @@ fn focused_return_target_bytes(
             GuestMode::X86_64 => target_rip.to_le_bytes().to_vec(),
             GuestMode::X86 => (target_rip as u32).to_le_bytes().to_vec(),
         }),
-        Code::Retnw | Code::Retnw_imm16 => Some((target_rip as u16).to_le_bytes().to_vec()),
+        Code::Retnw | Code::Retnw_imm16 => Some(match guest_mode {
+            GuestMode::X86_64 => target_rip.to_le_bytes().to_vec(),
+            GuestMode::X86 => (target_rip as u16).to_le_bytes().to_vec(),
+        }),
         _ => None,
     }
 }
@@ -21214,6 +21282,15 @@ mod tests {
             && case.request.gpr[4] == guest_rsp(GuestMode::X86_64) - 8
     }
 
+    fn has_runnable_return_stack(case: &GeneratedCase, guest_mode: GuestMode) -> bool {
+        case.request.guest_mode == guest_mode
+            && case
+                .instructions
+                .iter()
+                .any(|instruction| instruction.flow_control() == FlowControl::Return)
+            && (guest_stack_base(guest_mode)..=guest_rsp(guest_mode)).contains(&case.request.gpr[4])
+    }
+
     fn has_rmw_exit_pf_source_shape(case: &GeneratedCase, guest_mode: GuestMode) -> bool {
         if case.request.guest_mode != guest_mode {
             return false;
@@ -21747,7 +21824,7 @@ mod tests {
                     assert!(
                         cases.iter().all(|case| {
                             case.request.gpr[4] == guest_rsp(guest_mode)
-                                || has_cmp_imm_return_shape(case)
+                                || has_runnable_return_stack(case, guest_mode)
                         }),
                         "deterministic hazards must seed a runnable stack for {guest_mode:?}"
                     );

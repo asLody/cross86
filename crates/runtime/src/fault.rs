@@ -15,6 +15,7 @@ pub enum ExceptionCause {
     MemoryAlignment = 10,
     MemoryAddress = 11,
     MemoryObject = 12,
+    FloatingDenormal = 13,
 }
 
 impl ExceptionCause {
@@ -34,6 +35,7 @@ impl ExceptionCause {
             10 => Some(Self::MemoryAlignment),
             11 => Some(Self::MemoryAddress),
             12 => Some(Self::MemoryObject),
+            13 => Some(Self::FloatingDenormal),
             _ => None,
         }
     }

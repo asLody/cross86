@@ -7,6 +7,7 @@ use aarch64_codegen::{
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
+    X87Exception,
 };
 use iced_x86::FlowControl;
 use runtime::callret::CALLRET_STACK_ENTRY_SIZE;
@@ -1153,11 +1154,15 @@ fn emit_return_miss_record(
     target: Gpr,
 ) -> Result<(), BackendError> {
     let source_rip = exit.guest_ip().ok_or(BackendError::EmptyBlock)?;
-    let stack_increment = decoded
+    let instruction = decoded
         .instruction(source_rip)
-        .ok_or(BackendError::EmptyBlock)?
-        .stack_pointer_increment()
-        .unsigned_abs();
+        .ok_or(BackendError::EmptyBlock)?;
+    let mode = match decoded.guest_mode() {
+        runtime::frontend::GuestMode::X86_64 => aarch64_ir::GuestMode::X86_64,
+        runtime::frontend::GuestMode::X86 => aarch64_ir::GuestMode::X86,
+    };
+    let stack_increment = x86_lifter::near_return_stack_increment(mode, instruction)
+        .ok_or(BackendError::EmptyBlock)?;
 
     emit_u64(words, ABI_SCRATCH, source_rip);
     words.push(enc::str_uoff(
@@ -1379,6 +1384,7 @@ fn emit_exit_record(
             TrapKind::BoundRange => SynchronousFault::exception(TrapVector::Br),
             TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
             TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
+            TrapKind::X87Exception(exception) => x87_fault(exception),
             TrapKind::GeneralProtection { error_code } => {
                 SynchronousFault::exception_with_code(TrapVector::Gp, error_code)
             }
@@ -1503,6 +1509,18 @@ fn emit_exit_record(
         scaled_offset(GuestContextLayout::EXIT_HEADER, 4)?,
     ));
     Ok(())
+}
+
+fn x87_fault(exception: X87Exception) -> SynchronousFault {
+    let cause = match exception {
+        X87Exception::Invalid => ExceptionCause::FloatingInvalid,
+        X87Exception::Denormal => ExceptionCause::FloatingDenormal,
+        X87Exception::DivideByZero => ExceptionCause::FloatingDivideByZero,
+        X87Exception::Overflow => ExceptionCause::FloatingOverflow,
+        X87Exception::Underflow => ExceptionCause::FloatingUnderflow,
+        X87Exception::Precision => ExceptionCause::FloatingInexact,
+    };
+    SynchronousFault::with_cause(TrapVector::Mf, cause, 0)
 }
 
 fn emit_cache_probe(words: &mut Vec<u32>, target: Gpr) -> Result<usize, BackendError> {

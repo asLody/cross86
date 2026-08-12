@@ -40,7 +40,7 @@ pub use op::{
     VectorShuffleMask, VectorUnaryKind, VectorUnaryOp, VectorWideningMultiplyKind,
     VectorWideningMultiplyOp, X87BinaryKind, X87BinaryOp, X87CompareOp, X87CompareValueOp,
     X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp, X87PopCount, X87StackAction,
-    X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
+    X87StackFault, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 pub use optimize::{optimize, optimize_pooled};
 pub use pool::BufferPool;
@@ -53,7 +53,7 @@ pub use state::{StateSlot, StateWrite};
 pub use superblock::{
     Block, BranchCondition, BranchTarget, Edge, ExitReason, ExitTarget, Instruction,
     LegacyStateFormat, SuperBlock, SyscallAbi, Terminator, TerminatorKind, TrapKind, Value,
-    ValueDef,
+    ValueDef, X87Exception,
 };
 pub use types::{GuestMode, MemoryOrder, Signedness, Type};
 pub use verify::{VerifyError, verify};

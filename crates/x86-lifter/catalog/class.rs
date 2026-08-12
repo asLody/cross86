@@ -288,6 +288,7 @@ macro_rules! instruction_classes {
 instruction_classes! {
     unit {
         Nop,
+        Wait,
         ProcessorYield,
         ReadShadowStackPointer,
         Lea,
@@ -532,6 +533,7 @@ instruction_classes! {
     statepoints {
         Bound,
         Into,
+        Wait,
         Push,
         Pop,
         PushAll,

@@ -43,11 +43,8 @@ pub(super) fn classify(
     }
 
     Some(match mnemonic {
-        Mnemonic::Nop
-        | Mnemonic::Reservednop
-        | Mnemonic::Endbr32
-        | Mnemonic::Endbr64
-        | Mnemonic::Wait => Nop,
+        Mnemonic::Nop | Mnemonic::Reservednop | Mnemonic::Endbr32 | Mnemonic::Endbr64 => Nop,
+        Mnemonic::Wait => Wait,
         Mnemonic::Fneni
         | Mnemonic::Feni
         | Mnemonic::Fndisi

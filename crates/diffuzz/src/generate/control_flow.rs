@@ -620,7 +620,7 @@ fn build_return_case_with_code(
     target_len: usize,
     code: Code,
 ) -> Option<GeneratedCase> {
-    let spec = return_spec(code)?;
+    let spec = return_spec(guest_mode, code)?;
     let mut instructions = padding(guest_mode, rng, target_len.saturating_sub(1));
     instructions.push(return_inst_for_code(code)?);
 
@@ -642,8 +642,9 @@ fn build_return_case_with_code(
         return Some(case);
     }
 
-    let initial_rsp = guest_rsp(guest_mode)
-        .checked_sub(return_pop_size(guest_mode, spec.target_mode) + spec.extra as u64)?;
+    let pop_size = return_pop_size(guest_mode, spec.target_mode);
+    let readable_slot = pop_size.max(guest_pointer_bytes(guest_mode) as u64);
+    let initial_rsp = guest_rsp(guest_mode).checked_sub(readable_slot + spec.extra as u64)?;
     case.request.gpr[4] = initial_rsp;
     refresh_stack_init(&mut case.request);
     let target_rip = guest_encode_rip(guest_mode) + encoded.len() as u64;
@@ -972,7 +973,7 @@ fn call_target_mode_indirect(code: Code) -> TargetMode {
     }
 }
 
-fn return_spec(code: Code) -> Option<ReturnSpec> {
+fn return_spec(guest_mode: GuestMode, code: Code) -> Option<ReturnSpec> {
     Some(match code {
         Code::Retnd | Code::Retnq => ReturnSpec {
             extra: 0,
@@ -990,7 +991,10 @@ fn return_spec(code: Code) -> Option<ReturnSpec> {
             } else {
                 0
             },
-            target_mode: TargetMode::Mask16,
+            target_mode: match guest_mode {
+                GuestMode::X86_64 => TargetMode::FullWidth,
+                GuestMode::X86 => TargetMode::Mask16,
+            },
             mode: ReturnMode::Near,
         },
         Code::Retfw_imm16

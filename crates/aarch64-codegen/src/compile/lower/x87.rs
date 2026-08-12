@@ -758,20 +758,35 @@ impl LowerCtx<'_, '_, '_> {
         writer.emit_word(enc::b(0))?;
         let cold = writer.pos();
         patch_relocation(writer, empty, cold, BranchRelocKind::Tbz14)?;
-        let argument = u64::from(operation.target().get()) | ((operation.pop_count() as u64) << 8);
-        emit_x87_helper(
-            writer,
-            call_clobbers,
-            state,
-            invalid,
-            [
-                None,
-                Some(HelperArgument::Immediate {
-                    scratch: metadata,
-                    value: argument,
-                }),
-            ],
-        )?;
+        if operation.empty_fault() == aarch64_ir::X87StackFault::Suppress {
+            emit_pop(
+                writer,
+                state,
+                layout,
+                operation.pop_count(),
+                PopRegisters {
+                    metadata,
+                    work: index,
+                },
+            )?;
+            emit_clear_c1(writer, state, layout, source)?;
+        } else {
+            let argument =
+                u64::from(operation.target().get()) | ((operation.pop_count() as u64) << 8);
+            emit_x87_helper(
+                writer,
+                call_clobbers,
+                state,
+                invalid,
+                [
+                    None,
+                    Some(HelperArgument::Immediate {
+                        scratch: metadata,
+                        value: argument,
+                    }),
+                ],
+            )?;
+        }
         patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
         Ok(())
     }
@@ -1472,6 +1487,19 @@ impl LowerCtx<'_, '_, '_> {
         };
         let state = self.emitter.config.state_base;
         let offset = i64::from(offset.get());
+        jit!(self.writer(); strh W(value.index()), [X(state.index()), #offset])?;
+        Ok(())
+    }
+
+    pub(super) fn x87_write_status<B: StateBindings>(
+        &mut self,
+        bindings: &B,
+        value: ValueId,
+    ) -> Result<(), CompileError> {
+        let value = self.input(value, Width::W32)?;
+        let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
+        let state = self.emitter.config.state_base;
+        let offset = i64::from(layout.status().get());
         jit!(self.writer(); strh W(value.index()), [X(state.index()), #offset])?;
         Ok(())
     }

@@ -245,6 +245,17 @@ fn trap_fault(kind: aarch64_ir::TrapKind) -> runtime::fault::SynchronousFault {
         TrapKind::BoundRange => SynchronousFault::exception(TrapVector::Br),
         TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
         TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
+        TrapKind::X87Exception(exception) => {
+            let cause = match exception {
+                aarch64_ir::X87Exception::Invalid => ExceptionCause::FloatingInvalid,
+                aarch64_ir::X87Exception::Denormal => ExceptionCause::FloatingDenormal,
+                aarch64_ir::X87Exception::DivideByZero => ExceptionCause::FloatingDivideByZero,
+                aarch64_ir::X87Exception::Overflow => ExceptionCause::FloatingOverflow,
+                aarch64_ir::X87Exception::Underflow => ExceptionCause::FloatingUnderflow,
+                aarch64_ir::X87Exception::Precision => ExceptionCause::FloatingInexact,
+            };
+            SynchronousFault::with_cause(TrapVector::Mf, cause, 0)
+        }
         TrapKind::GeneralProtection { error_code } => {
             SynchronousFault::exception_with_code(TrapVector::Gp, error_code)
         }

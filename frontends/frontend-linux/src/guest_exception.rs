@@ -75,6 +75,7 @@ pub(crate) fn si_code(exception: SynchronousFault) -> u8 {
             Some(ExceptionCause::FloatingOverflow) => FPE_FLTOVF,
             Some(ExceptionCause::FloatingUnderflow) => FPE_FLTUND,
             Some(ExceptionCause::FloatingInexact) => FPE_FLTRES,
+            Some(ExceptionCause::FloatingDenormal) => FPE_FLTINV,
             Some(ExceptionCause::FloatingInvalid)
             | Some(ExceptionCause::Unspecified)
             | Some(

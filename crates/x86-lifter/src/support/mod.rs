@@ -10,7 +10,65 @@ pub(crate) fn requires_statepoint(inst: &Instruction) -> bool {
     static_trap(inst).is_some()
         || class.is_control()
         || class.requires_statepoint()
+        || delivers_pending_x87(inst)
         || inst.op_kinds().any(is_memory_operand)
+}
+
+#[must_use]
+pub(crate) fn delivers_pending_x87(inst: &Instruction) -> bool {
+    use iced_x86::Mnemonic;
+
+    if matches!(
+        inst.mnemonic(),
+        Mnemonic::Fneni
+            | Mnemonic::Fndisi
+            | Mnemonic::Fnsetpm
+            | Mnemonic::Fnclex
+            | Mnemonic::Fninit
+            | Mnemonic::Fnstcw
+            | Mnemonic::Fnstenv
+            | Mnemonic::Fnstsw
+            | Mnemonic::Fnstdw
+            | Mnemonic::Fnstsg
+    ) {
+        return false;
+    }
+
+    match instruction_class(inst.code()) {
+        InstClass::Wait
+        | InstClass::LoadX87Control
+        | InstClass::StoreX87Control
+        | InstClass::LoadX87Environment
+        | InstClass::StoreX87Environment
+        | InstClass::X87Load(_)
+        | InstClass::X87LoadInteger
+        | InstClass::X87Binary(_)
+        | InstClass::X87IntegerBinary(_)
+        | InstClass::X87Compare(_)
+        | InstClass::X87StatusCompare(_)
+        | InstClass::X87IntegerStatusCompare(_)
+        | InstClass::X87Store(_)
+        | InstClass::X87StoreInteger(_)
+        | InstClass::X87Stack(_)
+        | InstClass::X87ConditionalMove(_)
+        | InstClass::X87Unary(_)
+        | InstClass::X87Complex(_)
+        | InstClass::X87Test
+        | InstClass::X87StoreStatus
+        | InstClass::ClearX87Exceptions
+        | InstClass::InitializeX87
+        | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Word)
+        | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Dword) => true,
+        InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Word)
+        | InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Dword) => {
+            !matches!(inst.code(), Code::Fnsave_m94byte | Code::Fnsave_m108byte)
+        }
+        InstClass::Nop => matches!(
+            inst.mnemonic(),
+            Mnemonic::Fnop | Mnemonic::Feni | Mnemonic::Fdisi | Mnemonic::Fsetpm | Mnemonic::Frstpm
+        ),
+        _ => false,
+    }
 }
 
 const fn is_memory_operand(kind: OpKind) -> bool {

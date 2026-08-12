@@ -57,6 +57,7 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::X87ClearTags
         | Opcode::X87ReadStack
         | Opcode::X87ReadStatus
+        | Opcode::X87WriteStatus
         | Opcode::X87WriteControl
         | Opcode::X87ClearExceptions
         | Opcode::X87Initialize
@@ -1049,6 +1050,7 @@ fn emit_instruction<B: StateBindings>(
             MmxWrite(value) -> () { ctx.mmx_write(bindings, value) }
             X87ReadStack() -> (value, valid) { ctx.x87_read_stack(bindings, value, valid) }
             X87ReadStatus() -> (value) { ctx.x87_read_status(bindings, value) }
+            X87WriteStatus(value) -> () { ctx.x87_write_status(bindings, value) }
             X87WriteControl(value) -> () { ctx.x87_write_control(bindings, value) }
             X87ClearExceptions() -> () { ctx.x87_clear_exceptions(bindings) }
             X87Initialize() -> () { ctx.x87_initialize(bindings) }

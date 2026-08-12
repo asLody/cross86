@@ -193,7 +193,10 @@ fn publish_guest_exception(record: &mut ExceptionRecord, context: &GuestContext)
             record.exception_information[1] = context.runtime.exit.arg0 as usize;
             EXCEPTION_ACCESS_VIOLATION
         }
-        TrapVector::Mf => EXCEPTION_FLT_STACK_CHECK,
+        TrapVector::Mf => match fault.exception_cause() {
+            Some(ExceptionCause::Unspecified) | None => EXCEPTION_FLT_STACK_CHECK,
+            cause => floating_exception(cause),
+        },
         TrapVector::Ac => EXCEPTION_DATATYPE_MISALIGNMENT,
         TrapVector::Xm => floating_exception(fault.exception_cause()),
     };
@@ -205,6 +208,7 @@ fn floating_exception(cause: Option<ExceptionCause>) -> u32 {
         Some(ExceptionCause::FloatingOverflow) => EXCEPTION_FLT_OVERFLOW,
         Some(ExceptionCause::FloatingUnderflow) => EXCEPTION_FLT_UNDERFLOW,
         Some(ExceptionCause::FloatingInexact) => EXCEPTION_FLT_INEXACT_RESULT,
+        Some(ExceptionCause::FloatingDenormal) => EXCEPTION_FLT_DENORMAL_OPERAND,
         Some(ExceptionCause::FloatingInvalid | ExceptionCause::Unspecified) | None => {
             EXCEPTION_FLT_INVALID_OPERATION
         }

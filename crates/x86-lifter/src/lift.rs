@@ -181,6 +181,10 @@ pub fn lift_pooled_timed(
         if is_terminator(last) && requires_statepoint(last) {
             state.set_statepoint(&mut block, source)?;
         }
+        if is_terminator(last) && crate::support::delivers_pending_x87(last) {
+            let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+            ctx.x87_pending_exception()?;
+        }
         let flow = cfg.flow(block_index)?;
         match resolve_flow(&body_blocks, flow) {
             Terminator::Jump { target, transfer } => {

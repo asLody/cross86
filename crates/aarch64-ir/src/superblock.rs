@@ -36,7 +36,19 @@ pub enum TrapKind {
     BoundRange,
     Overflow,
     InvalidOpcode,
+    X87Exception(X87Exception),
     GeneralProtection { error_code: u16 },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum X87Exception {
+    Invalid,
+    Denormal,
+    DivideByZero,
+    Overflow,
+    Underflow,
+    Precision,
 }
 
 impl TrapKind {
@@ -51,6 +63,7 @@ impl TrapKind {
             Self::BoundRange => 3,
             Self::Overflow => 4,
             Self::InvalidOpcode => 5,
+            Self::X87Exception(exception) => 6 + exception as u64,
             Self::GeneralProtection { error_code } => Self::GENERAL_PROTECTION | error_code as u64,
         }
     }
@@ -64,6 +77,15 @@ impl TrapKind {
             3 => Self::BoundRange,
             4 => Self::Overflow,
             5 => Self::InvalidOpcode,
+            6..=11 => Self::X87Exception(match encoded - 6 {
+                0 => X87Exception::Invalid,
+                1 => X87Exception::Denormal,
+                2 => X87Exception::DivideByZero,
+                3 => X87Exception::Overflow,
+                4 => X87Exception::Underflow,
+                5 => X87Exception::Precision,
+                _ => unreachable!(),
+            }),
             Self::GENERAL_PROTECTION..=0x1_ffff => Self::GeneralProtection {
                 error_code: encoded as u16,
             },

@@ -54,6 +54,7 @@ pub fn si_code(exception: SynchronousFault) -> u8 {
             Some(ExceptionCause::FloatingOverflow) => 4,
             Some(ExceptionCause::FloatingUnderflow) => 5,
             Some(ExceptionCause::FloatingInexact) => 6,
+            Some(ExceptionCause::FloatingDenormal) => 7,
             _ => 7,
         },
         Some(TrapVector::Of | TrapVector::Br | TrapVector::Gp) | None => SI_KERNEL,
