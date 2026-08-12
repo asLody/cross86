@@ -15,11 +15,15 @@ try {
     $id = [string]$request.id
     $image = [string]$request.image
     $action = [string]$request.action
+    $architecture = [string]$request.architecture
     if ($image -notmatch '^[A-Za-z0-9_.-]+\.exe$') {
         throw "invalid image name"
     }
     if ($action -ne "map" -and $action -ne "unmap") {
         throw "invalid mapping action"
+    }
+    if ($architecture -ne "amd64") {
+        throw "invalid guest architecture"
     }
 
     $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
@@ -39,7 +43,13 @@ try {
     }
     $key.Dispose()
     $registry.Dispose()
-    $result = @{ id = $id; ok = $true; image = $image; value = $value }
+    $result = @{
+        id = $id
+        ok = $true
+        architecture = $architecture
+        image = $image
+        value = $value
+    }
 } catch {
     $result = @{ id = $id; ok = $false; error = $_.Exception.Message }
 }

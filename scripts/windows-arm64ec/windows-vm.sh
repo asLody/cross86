@@ -77,9 +77,9 @@ map_image() {
   request_id="$(date +%s)-$$"
   ps "\
     Remove-Item -Force -ErrorAction SilentlyContinue '$remote_root\\map-result.json'; \
-    @{ id = '$request_id'; action = '$action'; image = '$image' } | ConvertTo-Json -Compress | Set-Content '$remote_root\\map-request.json'; \
-    & schtasks.exe /run /tn Cross86Arm64xMap | Out-Null; \
-    if (\$LASTEXITCODE -ne 0) { throw 'could not start Cross86Arm64xMap' }; \
+    @{ id = '$request_id'; action = '$action'; architecture = 'amd64'; image = '$image' } | ConvertTo-Json -Compress | Set-Content '$remote_root\\map-request.json'; \
+    & schtasks.exe /run /tn Cross86TranslatorMap | Out-Null; \
+    if (\$LASTEXITCODE -ne 0) { throw 'could not start Cross86TranslatorMap' }; \
     for (\$i = 0; \$i -lt 100 -and !(Test-Path '$remote_root\\map-result.json'); \$i++) { Start-Sleep -Milliseconds 50 }; \
     if (!(Test-Path '$remote_root\\map-result.json')) { throw 'mapping task timed out' }; \
     \$result = Get-Content -Raw '$remote_root\\map-result.json' | ConvertFrom-Json; \

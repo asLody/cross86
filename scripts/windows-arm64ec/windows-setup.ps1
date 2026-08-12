@@ -11,7 +11,7 @@ if ([string]::IsNullOrEmpty($Translator)) {
 }
 $log = Join-Path $root "setup.log"
 $target = "C:\Windows\System32\cross86jit64se.dll"
-$mapper = "C:\Windows\System32\cross86-arm64x-map.ps1"
+$mapper = "C:\Windows\System32\cross86-translator-map.ps1"
 $debugger = "C:\Program Files\cross86\debugger"
 $debuggerScript = "C:\Windows\System32\cross86-arm64x-debug.ps1"
 $selector = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Wow64\amd64"
@@ -44,7 +44,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries
 Register-ScheduledTask `
-    -TaskName "Cross86Arm64xMap" `
+    -TaskName "Cross86TranslatorMap" `
     -Action $action `
     -Principal $principal `
     -Settings $settings `
