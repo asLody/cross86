@@ -82,7 +82,7 @@ impl Default for Cross86RunnerOptions {
             block_budget: BlockBudget::DEFAULT,
             block_link_enabled: true,
             tso_mode: TsoMode::Relaxed,
-            fp_accuracy: FpAccuracy::Fast,
+            fp_accuracy: FpAccuracy::Exact,
             strict_simd_alignment: true,
             register_constraints: RegisterConstraints::NONE,
         }
@@ -1314,6 +1314,14 @@ mod tests {
             },
         )?
         .run(request)
+    }
+
+    #[test]
+    fn differential_runner_defaults_to_exact_fp_semantics() {
+        assert_eq!(
+            Cross86RunnerOptions::default().fp_accuracy,
+            FpAccuracy::Exact
+        );
     }
 
     #[test]
