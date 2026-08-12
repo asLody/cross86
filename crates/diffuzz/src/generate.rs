@@ -2548,11 +2548,17 @@ pub fn deterministic_simd_exception_hazard_cases(
     }
     for code in simd_fp_exception_codes(available_features) {
         for mxcsr in simd_fp_exception_mxcsr_values(allow_faults) {
-            if let Some(case) = build_simd_fp_exception_case(rng, guest_mode, code, mxcsr, false) {
-                cases.push(case);
-            }
-            if let Some(case) = build_simd_fp_exception_case(rng, guest_mode, code, mxcsr, true) {
-                cases.push(case);
+            for &predicate in simd_fp_exception_predicates(code) {
+                if let Some(case) =
+                    build_simd_fp_exception_case(rng, guest_mode, code, mxcsr, false, predicate)
+                {
+                    cases.push(case);
+                }
+                if let Some(case) =
+                    build_simd_fp_exception_case(rng, guest_mode, code, mxcsr, true, predicate)
+                {
+                    cases.push(case);
+                }
             }
         }
     }
@@ -5917,6 +5923,17 @@ fn simd_fp_exception_mxcsr_values(allow_faults: bool) -> Vec<u32> {
     values
 }
 
+fn simd_fp_exception_predicates(code: Code) -> &'static [u32] {
+    match code {
+        Code::Cmpps_xmm_xmmm128_imm8 | Code::Cmppd_xmm_xmmm128_imm8 => &[0, 1],
+        Code::VEX_Vcmpps_xmm_xmm_xmmm128_imm8
+        | Code::VEX_Vcmppd_xmm_xmm_xmmm128_imm8
+        | Code::VEX_Vcmpps_ymm_ymm_ymmm256_imm8
+        | Code::VEX_Vcmppd_ymm_ymm_ymmm256_imm8 => &[0, 31],
+        _ => &[0],
+    }
+}
+
 fn simd_fp_exception_source_kind(code: Code) -> Option<SimdFpExceptionSource> {
     match code {
         Code::Cvtps2pd_xmm_xmmm64 | Code::VEX_Vcvtps2pd_xmm_xmmm64 => {
@@ -5966,7 +5983,9 @@ fn build_targeted_simd_fp_exception_case(
     let mxcsr_values = simd_fp_exception_mxcsr_values(allow_faults);
     let mxcsr = mxcsr_values[rng.random_range(0..mxcsr_values.len())];
     let memory_source = rng.random::<bool>();
-    build_simd_fp_exception_case(rng, guest_mode, code, mxcsr, memory_source)
+    let predicates = simd_fp_exception_predicates(code);
+    let predicate = predicates[rng.random_range(0..predicates.len())];
+    build_simd_fp_exception_case(rng, guest_mode, code, mxcsr, memory_source, predicate)
 }
 
 fn build_simd_fp_exception_case(
@@ -5975,6 +5994,7 @@ fn build_simd_fp_exception_case(
     code: Code,
     mxcsr: u32,
     memory_source: bool,
+    predicate: u32,
 ) -> Option<GeneratedCase> {
     if !code_is_available_in_guest_mode(code, guest_mode) {
         return None;
@@ -5996,23 +6016,23 @@ fn build_simd_fp_exception_case(
     let inst = match code {
         Code::Cmpps_xmm_xmmm128_imm8 | Code::Cmppd_xmm_xmmm128_imm8 => {
             if use_mem {
-                Instruction::with3(code, Register::XMM0, mem, 0).ok()?
+                Instruction::with3(code, Register::XMM0, mem, predicate).ok()?
             } else {
-                Instruction::with3(code, Register::XMM0, src, 0).ok()?
+                Instruction::with3(code, Register::XMM0, src, predicate).ok()?
             }
         }
         Code::VEX_Vcmpps_xmm_xmm_xmmm128_imm8 | Code::VEX_Vcmppd_xmm_xmm_xmmm128_imm8 => {
             if use_mem {
-                Instruction::with4(code, Register::XMM0, Register::XMM1, mem, 0).ok()?
+                Instruction::with4(code, Register::XMM0, Register::XMM1, mem, predicate).ok()?
             } else {
-                Instruction::with4(code, Register::XMM0, Register::XMM1, src, 0).ok()?
+                Instruction::with4(code, Register::XMM0, Register::XMM1, src, predicate).ok()?
             }
         }
         Code::VEX_Vcmpps_ymm_ymm_ymmm256_imm8 | Code::VEX_Vcmppd_ymm_ymm_ymmm256_imm8 => {
             if use_mem {
-                Instruction::with4(code, Register::YMM0, Register::YMM1, mem, 0).ok()?
+                Instruction::with4(code, Register::YMM0, Register::YMM1, mem, predicate).ok()?
             } else {
-                Instruction::with4(code, Register::YMM0, Register::YMM1, src, 0).ok()?
+                Instruction::with4(code, Register::YMM0, Register::YMM1, src, predicate).ok()?
             }
         }
         Code::Cvtps2pd_xmm_xmmm64

@@ -1130,6 +1130,7 @@ impl LowerCtx<'_, '_, '_> {
         if self.emitter.config.fp_exception_mask.is_none()
             && self.needed(result)
             && predicate.kind() == FpCompareKind::Signaling
+            && !matches!(predicate.relation(), FpRelation::False | FpRelation::True)
         {
             let (dst, spill) = self.output_vector(result)?;
             let work = self.vector_scratch.take()?;
@@ -1959,9 +1960,6 @@ fn merge_compare_status(
     jit!(writer;
         mrs X(status.index()), S3_3_C4_C4_1;
         and W(current.index()), W(current.index()), #1;
-        lsl W(current.index()), W(current.index()), #7;
-        bic W(status.index()), W(status.index()), W(current.index());
-        lsr W(current.index()), W(current.index()), #7;
         bfi W(status.index()), W(current.index()), #0, #1;
         orr W(status.index()), W(status.index()), W(prior.index());
         msr S3_3_C4_C4_1, X(status.index())
