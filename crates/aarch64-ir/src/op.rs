@@ -2525,54 +2525,63 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicAddMem(value, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicSubMem(value, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicAndMem(value, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicOrMem(value, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicXorMem(value, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicNegMem(base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicExchangeMem(value, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(expected, replacement, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicCompareExchangeMem(expected, replacement, base, index) -> (previous);
 
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[late_use(expected_low, expected_high, replacement_low, replacement_high, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicCompareExchangePairMem(
         expected_low: I64,
