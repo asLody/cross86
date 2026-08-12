@@ -6,7 +6,7 @@ use runtime::execution::{ExitRecord, ExitTag, LegacyStateFormat};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::helpers::{
     XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, restore_legacy_state, save_legacy_state,
-    xrstor_selection, xsave_area_size,
+    xrstor_components, xsave_area_size,
 };
 
 use crate::ntdll;
@@ -127,10 +127,7 @@ fn read_xrstor_area(context: &GuestContext, address: u64, buffer: &mut [u8]) -> 
         .ok_or(address)?;
     read_restore_range(address + HEADER as u64, header)?;
     let xstate_bv = u64::from_le_bytes(header[..8].try_into().unwrap());
-    let xcomp_bv = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let Some(selection) = xrstor_selection(context, xstate_bv, xcomp_bv) else {
-        return Ok(());
-    };
+    let selection = xrstor_components(context, xstate_bv);
 
     if selection.restores_x87() {
         read_restore_range(address, &mut buffer[..XMM])?;

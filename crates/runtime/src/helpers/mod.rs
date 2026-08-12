@@ -2000,18 +2000,19 @@ impl XstateRestore {
 }
 
 #[must_use]
-pub fn xrstor_selection(
-    ctx: &GuestContext,
-    xstate_bv: u64,
-    xcomp_bv: u64,
-) -> Option<XstateRestore> {
+pub fn xrstor_components(ctx: &GuestContext, xstate_bv: u64) -> XstateRestore {
+    XstateRestore {
+        requested: request_xstate_mask(ctx) & XSTATE_SUPPORTED,
+        present: xstate_bv,
+    }
+}
+
+#[must_use]
+fn xrstor_selection(ctx: &GuestContext, xstate_bv: u64, xcomp_bv: u64) -> Option<XstateRestore> {
     if xstate_bv & !XSTATE_SUPPORTED != 0 || xcomp_bv != 0 {
         return None;
     }
-    Some(XstateRestore {
-        requested: request_xstate_mask(ctx) & XSTATE_SUPPORTED,
-        present: xstate_bv,
-    })
+    Some(xrstor_components(ctx, xstate_bv))
 }
 
 #[must_use]

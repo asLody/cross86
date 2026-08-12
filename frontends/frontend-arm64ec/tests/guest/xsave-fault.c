@@ -17,6 +17,7 @@ static volatile LONG faults;
 static volatile LONG access;
 static volatile ULONG_PTR address;
 static volatile LONG expected_access;
+static uint64_t *repair_xcomp;
 
 static LONG CALLBACK handle_fault(EXCEPTION_POINTERS *pointers) {
     CONTEXT *context = pointers->ContextRecord;
@@ -28,6 +29,10 @@ static LONG CALLBACK handle_fault(EXCEPTION_POINTERS *pointers) {
     }
     access = (LONG)record->ExceptionInformation[0];
     address = record->ExceptionInformation[1];
+    if (repair_xcomp) {
+        *repair_xcomp = 0;
+        repair_xcomp = NULL;
+    }
     InterlockedIncrement(&faults);
     DWORD old;
     VirtualProtect(protected_page, 4096, PAGE_READWRITE, &old);
@@ -68,6 +73,25 @@ static int run_xrstor_init_case(uint8_t *pages) {
     return faults == 0;
 }
 
+static int run_xrstor_header_priority_case(uint8_t *pages) {
+    uint8_t *area = pages + 4096 - 0x240;
+    *(uint64_t *)(area + 0x200) = 4;
+    *(uint64_t *)(area + 0x208) = 1;
+    repair_xcomp = (uint64_t *)(area + 0x208);
+    protected_page = pages + 4096;
+    instruction = (uintptr_t)&xrstor_fault_instruction;
+    faults = 0;
+    access = -1;
+    address = 0;
+    DWORD old;
+    if (!VirtualProtect(protected_page, 4096, PAGE_NOACCESS, &old)) {
+        return 0;
+    }
+    xrstor_fault_run(area);
+    return faults == 1 && access == 0 &&
+           address == (ULONG_PTR)protected_page;
+}
+
 int main(void) {
     uint8_t *pages = VirtualAlloc(NULL, 12288, MEM_RESERVE | MEM_COMMIT,
                                   PAGE_READWRITE);
@@ -91,6 +115,7 @@ int main(void) {
     if (!run_case(pages, fxrstor_fault_run, &fxrstor_fault_instruction, 256,
                   PAGE_NOACCESS, 0)) return 16;
     if (!run_xrstor_init_case(pages)) return 17;
+    if (!run_xrstor_header_priority_case(pages)) return 18;
 
     RemoveVectoredExceptionHandler(handler);
     VirtualFree(pages, 0, MEM_RELEASE);
