@@ -14,13 +14,14 @@ impl LowerCtx<'_, '_, '_> {
         let work = self.scratch.take()?;
         let writer = &mut self.emitter.writer;
 
-        jit!(writer; tst W(mxcsr.index()), #0xffff0000_i64)?;
+        // Reserved bits #GP must not write NZCV: LDMXCSR does not update RFLAGS.
+        jit!(writer; and W(work.index()), W(mxcsr.index()), #0xffff0000_i64)?;
         let valid = writer.pos();
-        jit!(writer; b.eq 0_i64)?;
+        jit!(writer; cbz W(work.index()), 0_i64)?;
         let fault = writer.pos();
         jit!(writer; hlt 0xc086_i64)?;
         let configure = writer.pos();
-        patch_relocation(writer, valid, configure, BranchRelocKind::BCond19)?;
+        patch_relocation(writer, valid, configure, BranchRelocKind::Cbz19)?;
 
         let word_offset = u32::try_from(fault).map_err(|_| CompileError::CodeTooLarge)?;
         let guest_ip = self

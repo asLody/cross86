@@ -1431,6 +1431,53 @@ mod tests {
         assert_eq!(response.fault_trap, TrapVector::Xm as u8);
     }
 
+    #[test]
+    fn run_cross86_ldmxcsr_preserves_arithmetic_flags() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        // CF=1 PF=0 AF=1 ZF=0 SF=1 OF=1 — each architectural arithmetic flag
+        // has a distinct polarity so any host NZCV write is visible.
+        const ARITHMETIC: u64 = 0x891;
+        const INITIAL_RFLAGS: u64 = ARITHMETIC | 0x202;
+        const LOADED_MXCSR: u32 = 0x0000_1fa0;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            mxcsr: 0x1f80,
+            rflags: INITIAL_RFLAGS,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base;
+        request.mem_init[4..8].copy_from_slice(&LOADED_MXCSR.to_le_bytes());
+        request.code_bytes[..4].copy_from_slice(&[0x0f, 0xae, 0x57, 0x04]); // ldmxcsr [rdi+4]
+        request.code_len = 4;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(
+                !response.faulted,
+                "{mode:?} faulted at rip={:#x} addr={:#x}",
+                response.fault_rip, response.fault_addr
+            );
+            assert_eq!(response.mxcsr, LOADED_MXCSR, "{mode:?} MXCSR");
+            assert_eq!(
+                response.rflags & 0x8d5,
+                ARITHMETIC,
+                "{mode:?} arithmetic flags"
+            );
+        }
+    }
+
     fn packed_string_request(
         immediate: u8,
         eax: u32,
