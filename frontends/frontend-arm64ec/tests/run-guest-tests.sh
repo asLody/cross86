@@ -64,6 +64,8 @@ install -m 0644 \
 "$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
 "$cc" "$guest/xstate.c" "$guest/xstate.S" -O2 -o "$out/xstate.exe"
 "$cc" "$guest/ymm-seh.c" "$guest/ymm-seh.S" -O2 -mavx2 -o "$out/ymm-seh.exe" -lntdll
+"$cc" "$guest/context-resume.c" "$guest/context-resume.S" -O2 -mavx2 \
+  -o "$out/context-resume.exe" -lntdll
 "$cc" "$guest/suspend.c" -O2 -o "$out/suspend.exe"
 "$cc" "$guest/terminate.c" -O2 -o "$out/terminate.exe"
 "$cc" "$guest/process-term.c" -O2 -o "$out/process-term.exe"
@@ -110,6 +112,7 @@ for item in \
   misaligned-call:56 \
   xstate:48 \
   ymm-seh:53 \
+  context-resume:78 \
   suspend:49 \
   terminate:50 \
   process-term:64 \

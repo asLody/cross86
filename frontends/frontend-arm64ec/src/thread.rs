@@ -3,6 +3,7 @@ use core::ffi::c_void;
 use core::ops::ControlFlow;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use backend_aarch64::cpuid::cross86_cpuid_helper;
 use runtime::context::GuestContext;
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
@@ -75,7 +76,14 @@ pub struct ThreadState {
     runner: JitThread,
     pub context: GuestContext,
     completed: Option<ExecutionResult>,
+    exceptions: Vec<ExceptionResume>,
     memory_events: UnsafeCell<ThreadEvents>,
+}
+
+#[derive(Copy, Clone)]
+struct ExceptionResume {
+    flags: u32,
+    context: *const Arm64EcContext,
 }
 
 #[repr(C)]
@@ -124,6 +132,7 @@ impl ThreadState {
             runner: process.engine.new_thread(Arm64EcThread),
             context,
             completed: None,
+            exceptions: Vec::with_capacity(2),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
         }
     }
@@ -157,6 +166,7 @@ impl ThreadState {
             process_native_work();
         }
         self.import_context(context);
+        self.import_exception_resume();
         self.context.rip = resolve_entry_target(self.context.rip);
         let target = self.run_until_native();
         self.export_frame(frame);
@@ -171,6 +181,43 @@ impl ThreadState {
 
     pub(crate) fn live_entry_ptr(&mut self) -> *mut c_void {
         core::ptr::from_mut(&mut self.live_entry).cast()
+    }
+
+    pub(crate) fn save_exception_flags(&mut self) {
+        self.exceptions.push(ExceptionResume {
+            flags: self.context.arithmetic_flags & (PF | AF) as u32,
+            context: core::ptr::null(),
+        });
+    }
+
+    pub(crate) fn patch_exception_context(&mut self, context: &mut Arm64EcContext) {
+        let Some(resume) = self.exceptions.last_mut() else {
+            return;
+        };
+        resume.context = core::ptr::from_ref(context);
+        let mut rflags = unsafe { context.read_u32(CONTEXT_EFLAGS) };
+        rflags = (rflags & !(PF | AF) as u32) | resume.flags;
+        unsafe {
+            context.write_u32(CONTEXT_EFLAGS, rflags);
+        }
+    }
+
+    fn import_exception_resume(&mut self) {
+        let Some(resume) = self.exceptions.last().copied() else {
+            return;
+        };
+        let Some(context) = (unsafe { resume.context.as_ref() }) else {
+            return;
+        };
+        if unsafe { context.read_u64(CONTEXT_RIP) } != self.context.rip
+            || unsafe { context.read_u64(CONTEXT_GPRS[4]) } != self.context.gpr[4]
+        {
+            return;
+        }
+        self.exceptions.pop();
+        self.context.arithmetic_flags =
+            (self.context.arithmetic_flags & !(PF | AF) as u32) | resume.flags;
+        self.import_ymm(context);
     }
 
     fn run_until_native(&mut self) -> DispatchTarget {
@@ -416,19 +463,21 @@ impl ThreadState {
             }
             self.context.ymm_hi.fill([0; 16]);
             if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
-                let extended = unsafe { (core::ptr::from_ref(context).add(1)).cast_mut().cast() };
-                let ymm = unsafe {
-                    RtlLocateExtendedFeature(extended, XSTATE_AVX, core::ptr::null_mut())
-                };
-                if !ymm.is_null() {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            ymm.cast::<[u8; 16]>(),
-                            self.context.ymm_hi.as_mut_ptr(),
-                            self.context.ymm_hi.len(),
-                        );
-                    }
-                }
+                self.import_ymm(context);
+            }
+        }
+    }
+
+    fn import_ymm(&mut self, context: &Arm64EcContext) {
+        let extended = unsafe { (core::ptr::from_ref(context).add(1)).cast_mut().cast() };
+        let ymm = unsafe { RtlLocateExtendedFeature(extended, XSTATE_AVX, core::ptr::null_mut()) };
+        if !ymm.is_null() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ymm.cast::<[u8; 16]>(),
+                    self.context.ymm_hi.as_mut_ptr(),
+                    self.context.ymm_hi.len(),
+                );
             }
         }
     }

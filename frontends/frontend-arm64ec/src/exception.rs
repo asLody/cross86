@@ -8,7 +8,7 @@ use runtime::context::GuestContext;
 use runtime::execution::ExitTag;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
-use crate::abi::{CpuArea, current_cpu_area};
+use crate::abi::{Arm64EcContext, CpuArea, current_cpu_area};
 use crate::process;
 use crate::thread::{self, CallbackGuard, ThreadState};
 
@@ -124,7 +124,11 @@ impl MachineState for NativeMachineState<'_> {
     }
 }
 
-pub unsafe fn reset(exception: *mut ExceptionRecord, native_context: *mut Arm64Context) -> i32 {
+pub unsafe fn reset(
+    exception: *mut ExceptionRecord,
+    guest_context: *mut Arm64EcContext,
+    native_context: *mut Arm64Context,
+) -> i32 {
     let Some(exception) = (unsafe { exception.as_ref() }) else {
         return STATUS_SUCCESS;
     };
@@ -138,6 +142,9 @@ pub unsafe fn reset(exception: *mut ExceptionRecord, native_context: *mut Arm64C
     let Some(state) = (unsafe { thread::from_cpu_area(cpu_area) }) else {
         return STATUS_SUCCESS;
     };
+    if let Some(context) = unsafe { guest_context.as_mut() } {
+        state.patch_exception_context(context);
+    }
 
     let action = {
         let _callback = unsafe { CallbackGuard::enter() };
@@ -424,7 +431,7 @@ fn floating_exception(cause: Option<ExceptionCause>) -> u32 {
 
 unsafe fn set_guest_exception_context(
     dispatcher: usize,
-    state: &ThreadState,
+    state: &mut ThreadState,
     native: &mut Arm64Context,
     exception: GuestException,
 ) -> bool {
@@ -449,7 +456,7 @@ unsafe fn set_guest_exception_context(
 }
 
 unsafe fn write_exception_frame(
-    state: &ThreadState,
+    state: &mut ThreadState,
     stack_top: u64,
     record: ExceptionRecord,
     fpcr: u32,
@@ -468,6 +475,7 @@ unsafe fn write_exception_frame(
         (*frame).context.pc = (*frame).context.pc.wrapping_add_signed(guest_pc_delta);
         (*frame).record = record;
     }
+    state.save_exception_flags();
     Some(frame_address)
 }
 

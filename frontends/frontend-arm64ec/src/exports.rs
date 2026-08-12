@@ -185,12 +185,13 @@ unsafe fn cpu_area_from_teb(teb: *mut c_void) -> Option<&'static mut CpuArea> {
 #[unsafe(no_mangle)]
 pub extern "system" fn ResetToConsistentState(
     exception: *mut c_void,
-    _guest_context: *mut c_void,
+    guest_context: *mut c_void,
     native_context: *mut c_void,
 ) {
     let _ = unsafe {
         crate::exception::reset(
             exception.cast::<crate::exception::ExceptionRecord>(),
+            guest_context.cast::<crate::abi::Arm64EcContext>(),
             native_context.cast::<crate::exception::Arm64Context>(),
         )
     };
