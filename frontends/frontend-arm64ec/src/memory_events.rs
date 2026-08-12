@@ -42,10 +42,14 @@ impl ThreadEvents {
     }
 
     fn finish(&mut self, kind: EventKind) -> Option<Option<MemoryRange>> {
-        self.pending
-            .pop()
-            .filter(|pending| pending.kind == kind)
-            .map(|pending| pending.range)
+        if self
+            .pending
+            .last()
+            .is_none_or(|pending| pending.kind != kind)
+        {
+            return None;
+        }
+        self.pending.pop().map(|pending| pending.range)
     }
 }
 
@@ -129,5 +133,18 @@ mod tests {
         assert_eq!(events.finish(EventKind::Allocate), Some(Some(inner)));
         assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
         assert_eq!(events.finish(EventKind::Protect), None);
+    }
+
+    #[test]
+    fn mismatched_post_does_not_consume_outer_event() {
+        let outer = MemoryRange {
+            start: 0x1000,
+            end: 0x2000,
+        };
+        let mut events = ThreadEvents::new();
+        events.begin(EventKind::Protect, Some(outer));
+
+        assert_eq!(events.finish(EventKind::Allocate), None);
+        assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
     }
 }
