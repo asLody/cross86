@@ -475,7 +475,9 @@ unsafe fn write_exception_frame(
         (*frame).context.pc = (*frame).context.pc.wrapping_add_signed(guest_pc_delta);
         (*frame).record = record;
     }
-    state.save_exception_flags();
+    state.save_exception(unsafe { (*frame).context.pc }, unsafe {
+        (*frame).context.sp
+    });
     Some(frame_address)
 }
 

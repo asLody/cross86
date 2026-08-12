@@ -83,6 +83,8 @@ pub struct ThreadState {
 #[derive(Copy, Clone)]
 struct ExceptionResume {
     flags: u32,
+    rip: u64,
+    rsp: u64,
     context: *const Arm64EcContext,
 }
 
@@ -183,9 +185,11 @@ impl ThreadState {
         core::ptr::from_mut(&mut self.live_entry).cast()
     }
 
-    pub(crate) fn save_exception_flags(&mut self) {
+    pub(crate) fn save_exception(&mut self, rip: u64, rsp: u64) {
         self.exceptions.push(ExceptionResume {
             flags: self.context.arithmetic_flags & (PF | AF) as u32,
+            rip,
+            rsp,
             context: core::ptr::null(),
         });
     }
@@ -194,6 +198,11 @@ impl ThreadState {
         let Some(resume) = self.exceptions.last_mut() else {
             return;
         };
+        if unsafe { context.read_u64(CONTEXT_RIP) } != resume.rip
+            || unsafe { context.read_u64(CONTEXT_GPRS[4]) } != resume.rsp
+        {
+            return;
+        }
         resume.context = core::ptr::from_ref(context);
         let mut rflags = unsafe { context.read_u32(CONTEXT_EFLAGS) };
         rflags = (rflags & !(PF | AF) as u32) | resume.flags;
