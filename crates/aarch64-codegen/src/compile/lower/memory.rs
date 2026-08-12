@@ -2158,6 +2158,7 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let pf = self.emitter.config.flags().pf();
         let af = self.emitter.config.flags().af();
+        let formula = self.scratch.take()?;
         match size {
             ScalarSize::Byte | ScalarSize::Word => {
                 let shift = if matches!(size, ScalarSize::Byte) {
@@ -2166,22 +2167,22 @@ impl LowerCtx<'_, '_, '_> {
                     16_i64
                 };
                 jit!(self.writer();
-                    sub W(pf.index()), W(lhs.index()), W(rhs.index());
-                    lsl W(af.index()), W(lhs.index()), #shift;
-                    subs WZR, W(af.index()), W(rhs.index()), lsl #shift
+                    lsl W(formula.index()), W(lhs.index()), #shift;
+                    subs WZR, W(formula.index()), W(rhs.index()), lsl #shift;
+                    eor W(formula.index()), W(lhs.index()), W(rhs.index());
+                    sub W(pf.index()), W(lhs.index()), W(rhs.index())
                 )?;
             }
             ScalarSize::Dword => jit!(self.writer();
+                eor W(formula.index()), W(lhs.index()), W(rhs.index());
                 subs W(pf.index()), W(lhs.index()), W(rhs.index())
             )?,
             ScalarSize::Qword => jit!(self.writer();
+                eor W(formula.index()), W(lhs.index()), W(rhs.index());
                 subs X(pf.index()), X(lhs.index()), X(rhs.index())
             )?,
         }
-        jit!(self.writer();
-            eor W(af.index()), W(lhs.index()), W(rhs.index());
-            eor W(af.index()), W(af.index()), W(pf.index())
-        )?;
+        emit_move(self.writer(), Width::W32, af, formula)?;
         Ok(())
     }
 

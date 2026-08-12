@@ -3374,6 +3374,31 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_cmpsw_handles_flag_register_aliases() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[6] = mem_base;
+        request.gpr[7] = mem_base + 2;
+        request.mem_init[..2].copy_from_slice(&0x8000_u16.to_le_bytes());
+        request.mem_init[2..4].copy_from_slice(&1_u16.to_le_bytes());
+        request.code_bytes[..2].copy_from_slice(&[0x66, 0xA7]); // cmpsw
+        request.code_len = 2;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.rflags & 0x8D5, 0x814);
+    }
+
+    #[test]
     fn persistent_runner_fnstsw_ax_preserves_summary_bit_in_exported_ax() {
         let _guard = cross86_test_guard();
         assert_persistent_runner_fnstsw_ax_preserves_summary_bit();
