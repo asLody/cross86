@@ -1345,6 +1345,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_vcvttpd2dq_prioritizes_unmasked_invalid_over_precision() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mxcsr: 0x1F00,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.xmm[2] = pack_f64x2([f64::NAN, 2_147_483_648.0]);
+        request.ymm_hi[2] = pack_f64x2([-2_147_483_649.0, 42.5]);
+        request.code_bytes[..4].copy_from_slice(&[0xC5, 0xFD, 0xE6, 0xC2]);
+        request.code_len = 4;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
+        assert!(response.faulted);
+        assert_eq!(response.fault_signal, 8);
+        assert_eq!(response.mxcsr & 0x3F, 0x01);
+    }
+
+    #[test]
     fn wide_divide_fault_result_survives_helper_call_allocation() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {

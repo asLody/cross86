@@ -1314,6 +1314,7 @@ impl LowerCtx<'_, '_, '_> {
         self.vector_scratch.restore(vectors);
         jit!(self.writer(); mrs X(status.index()), S3_3_C4_C4_1)?;
         let precision = self.fp_to_int_inexact(operation, form, result_width, input)?;
+        self.prioritize_invalid(precision, status)?;
         jit!(self.writer();
             bfc W(status.index()), #7, #1;
             bfi W(status.index()), W(precision.index()), #4, #1;
@@ -1385,6 +1386,7 @@ impl LowerCtx<'_, '_, '_> {
         self.scratch.restore(scratch);
         self.vector_scratch.restore(vectors);
 
+        self.prioritize_invalid(precision, status)?;
         jit!(self.writer();
             bfc W(status.index()), #7, #1;
             bfi W(status.index()), W(precision.index()), #4, #1;
@@ -1470,6 +1472,25 @@ impl LowerCtx<'_, '_, '_> {
         }
         jit!(self.writer(); and W(precision.index()), W(precision.index()), #1)?;
         Ok(precision)
+    }
+
+    fn prioritize_invalid(&mut self, precision: Gpr, status: Gpr) -> Result<(), CompileError> {
+        let Some(offset) = self.emitter.config.fp_exception_mask else {
+            return Ok(());
+        };
+        let scratch = self.scratch.checkpoint();
+        let active = self.scratch.take()?;
+        let base = self.emitter.config.state_base;
+        let offset = i64::from(offset.get());
+        jit!(self.writer();
+            ldr W(active.index()), [X(base.index()), #offset];
+            and W(active.index()), W(active.index()), W(status.index());
+            and W(active.index()), W(active.index()), #1;
+            sub W(active.index()), WZR, W(active.index());
+            bic W(precision.index()), W(precision.index()), W(active.index())
+        )?;
+        self.scratch.restore(scratch);
+        Ok(())
     }
 
     fn emit_round(
