@@ -108,8 +108,8 @@ pub extern "system" fn ThreadInit() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) {
-    let _ = terminate_thread(thread_handle);
+pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) -> i32 {
+    terminate_thread(thread_handle)
 }
 
 fn terminate_thread(thread_handle: *mut c_void) -> i32 {
@@ -187,14 +187,14 @@ pub extern "system" fn ResetToConsistentState(
     exception: *mut c_void,
     guest_context: *mut c_void,
     native_context: *mut c_void,
-) {
-    let _ = unsafe {
+) -> i32 {
+    unsafe {
         crate::exception::reset(
             exception.cast::<crate::exception::ExceptionRecord>(),
             guest_context.cast::<crate::abi::Arm64EcContext>(),
             native_context.cast::<crate::exception::Arm64Context>(),
         )
-    };
+    }
 }
 
 #[unsafe(no_mangle)]
