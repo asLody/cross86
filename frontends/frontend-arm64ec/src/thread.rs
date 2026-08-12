@@ -206,18 +206,17 @@ impl ThreadState {
         let Some(resume) = self.exceptions.last().copied() else {
             return;
         };
-        let Some(context) = (unsafe { resume.context.as_ref() }) else {
-            return;
-        };
-        if unsafe { context.read_u64(CONTEXT_RIP) } != self.context.rip
-            || unsafe { context.read_u64(CONTEXT_GPRS[4]) } != self.context.gpr[4]
-        {
-            return;
+        if let Some(context) = unsafe { resume.context.as_ref() } {
+            if unsafe { context.read_u64(CONTEXT_RIP) } != self.context.rip
+                || unsafe { context.read_u64(CONTEXT_GPRS[4]) } != self.context.gpr[4]
+            {
+                return;
+            }
+            self.import_ymm(context);
         }
         self.exceptions.pop();
         self.context.arithmetic_flags =
             (self.context.arithmetic_flags & !(PF | AF) as u32) | resume.flags;
-        self.import_ymm(context);
     }
 
     fn run_until_native(&mut self) -> DispatchTarget {
