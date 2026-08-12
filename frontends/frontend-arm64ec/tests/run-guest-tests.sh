@@ -63,6 +63,8 @@ install -m 0644 \
   -Wl,--disable-dynamicbase -o "$out/callback-alias.exe"
 "$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
 "$cc" "$guest/xstate.c" "$guest/xstate.S" -O2 -o "$out/xstate.exe"
+"$cc" "$guest/xsave-fault.c" "$guest/xsave-fault.S" -O2 -mavx \
+  -o "$out/xsave-fault.exe"
 "$cc" "$guest/ymm-seh.c" "$guest/ymm-seh.S" -O2 -mavx2 -o "$out/ymm-seh.exe" -lntdll
 "$cc" "$guest/context-resume.c" "$guest/context-resume.S" -O2 -mavx2 \
   -o "$out/context-resume.exe" -lntdll
@@ -111,6 +113,7 @@ for item in \
   callback-alias:55 \
   misaligned-call:56 \
   xstate:48 \
+  xsave-fault:90 \
   ymm-seh:53 \
   context-resume:78 \
   suspend:49 \

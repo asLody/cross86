@@ -53,8 +53,8 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
         set_memory_fault(context, exit.rip, address, write);
         return true;
     };
-    if ntdll::read_memory(address, buffer.as_mut()).is_err() {
-        set_memory_fault(context, exit.rip, address, write);
+    if let Err(fault_address) = read_state_area(address, buffer.as_mut()) {
+        set_memory_fault(context, exit.rip, fault_address, false);
         return true;
     }
 
@@ -88,6 +88,20 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
         context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, exit.rip);
     }
     true
+}
+
+fn read_state_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+    let end = address
+        .checked_add(buffer.len().saturating_sub(1) as u64)
+        .ok_or(u64::MAX)?;
+    let mut byte = [0_u8; 1];
+    if ntdll::read_memory(address, &mut byte).is_err() {
+        return Err(address);
+    }
+    if end != address && ntdll::read_memory(end, &mut byte).is_err() {
+        return Err(end);
+    }
+    ntdll::read_memory(address, buffer).map_err(|_| address)
 }
 
 fn set_memory_fault(context: &mut GuestContext, rip: u64, address: u64, write: bool) {
