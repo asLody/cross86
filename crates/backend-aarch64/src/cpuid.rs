@@ -463,7 +463,7 @@ impl CpuidTable {
                 edx: 0,
             },
             1 => CpuidResult {
-                eax: 1 << 0, // XSAVEOPT
+                eax: 0,
                 ebx: max_size,
                 ecx: 0,
                 edx: 0,
@@ -899,6 +899,14 @@ mod tests {
         assert_ne!(leaf1.ecx & (1 << 28), 0);
         let leaf7 = table.run(7, 0);
         assert_eq!(leaf7.ebx & (1 << 5), 0);
+    }
+
+    #[test]
+    fn xsave_extensions_stay_hidden_until_their_write_elision_is_exact() {
+        let table = CpuidTable::new(HostFeatures::AVX, 1, TscClock::raw());
+        assert_eq!(table.run(0x0d, 1).eax, 0);
+        assert_eq!(table.run(0x0d, 1).ebx, 0x340);
+        assert_eq!(table.run(0x0d, 0).eax, 0b111);
     }
 
     #[test]

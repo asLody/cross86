@@ -3464,7 +3464,7 @@ mod tests {
             );
             let xstate_bv = u64::from_le_bytes(response.mem_out[0x200..0x208].try_into().unwrap());
             let xcomp_bv = u64::from_le_bytes(response.mem_out[0x208..0x210].try_into().unwrap());
-            assert_eq!(xstate_bv, 7, "{mode:?} XSTATE_BV");
+            assert_eq!(xstate_bv, 0, "{mode:?} XSTATE_BV");
             assert_eq!(xcomp_bv, 1 << 63 | 7, "{mode:?} XCOMP_BV must be compacted");
         }
     }

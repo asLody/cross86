@@ -1971,6 +1971,24 @@ fn request_xstate_mask(ctx: &GuestContext) -> u64 {
     ctx.gpr[Gpr::Rax.index()] | (ctx.gpr[Gpr::Rdx.index()] << 32)
 }
 
+fn xstate_in_use(ctx: &GuestContext) -> u64 {
+    let mut in_use = 0;
+    if ctx.fp_control != 0x037f
+        || ctx.fp_status != 0
+        || ctx.x87_top != 0
+        || ctx.x87_tag_abridged != 0
+    {
+        in_use |= XSTATE_X87;
+    }
+    if ctx.mxcsr != 0x1f80 || ctx.xmm.iter().flatten().any(|&byte| byte != 0) {
+        in_use |= XSTATE_SSE;
+    }
+    if ctx.ymm_hi.iter().flatten().any(|&byte| byte != 0) {
+        in_use |= XSTATE_AVX;
+    }
+    in_use
+}
+
 #[derive(Copy, Clone)]
 pub struct XstateRestore {
     requested: u64,
@@ -2237,7 +2255,8 @@ unsafe fn save_xstate(ctx: *mut GuestContext, addr: u64, compact: bool) {
     let c = unsafe { &mut *ctx };
     let requested = request_xstate_mask(c) & XSTATE_SUPPORTED;
     let area = addr as *mut u8;
-    let saved = requested;
+    let present = requested & xstate_in_use(c);
+    let saved = if compact { present } else { requested };
 
     if (saved & XSTATE_X87) != 0 {
         unsafe { save_x87_legacy(ctx, area) };
@@ -2249,15 +2268,24 @@ unsafe fn save_xstate(ctx: *mut GuestContext, addr: u64, compact: bool) {
         unsafe { save_avx_state(c, area) };
     }
 
-    write_xsave_header(area, saved, compact);
+    write_xsave_header(area, requested, present, compact);
 }
 
-fn write_xsave_header(area: *mut u8, saved: u64, compact: bool) {
+fn write_xsave_header(area: *mut u8, requested: u64, present: u64, compact: bool) {
     unsafe {
-        clear_bytes(area.add(XSAVE_XSTATE_BV_OFFSET), XSAVE_HEADER_SIZE);
-        write_le64(area.add(XSAVE_XSTATE_BV_OFFSET), saved);
         if compact {
-            write_le64(area.add(XSAVE_XCOMP_BV_OFFSET), XCOMP_BV_COMPACTION | saved);
+            clear_bytes(area.add(XSAVE_XSTATE_BV_OFFSET), XSAVE_HEADER_SIZE);
+            write_le64(area.add(XSAVE_XSTATE_BV_OFFSET), present);
+            write_le64(
+                area.add(XSAVE_XCOMP_BV_OFFSET),
+                XCOMP_BV_COMPACTION | requested,
+            );
+        } else {
+            let previous = read_le64(area.add(XSAVE_XSTATE_BV_OFFSET));
+            write_le64(
+                area.add(XSAVE_XSTATE_BV_OFFSET),
+                (previous & !requested) | present,
+            );
         }
     }
 }
@@ -2607,9 +2635,9 @@ mod tests {
 
         unsafe { cross86_xsave(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
 
-        assert_eq!(area.xstate_bv, XSTATE_SUPPORTED);
-        assert_eq!(area.xcomp_bv, 0);
-        assert_eq!(area.header_reserved, [0; 48]);
+        assert_eq!(area.xstate_bv, 0xfffe);
+        assert_eq!(area.xcomp_bv, 0xffff);
+        assert_eq!(area.header_reserved, [0xa5; 48]);
         assert_eq!(
             area.legacy[FXSAVE_MXCSR_OFFSET_USIZE..][..4],
             0x0000_9fc0_u32.to_le_bytes()
@@ -2633,10 +2661,34 @@ mod tests {
 
         unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
 
-        assert_eq!(area.xstate_bv, XSTATE_SUPPORTED);
+        assert_eq!(area.xstate_bv, 0);
         assert_eq!(area.xcomp_bv, XCOMP_BV_COMPACTION | XSTATE_SUPPORTED);
         assert_eq!(area.header_reserved, [0; 48]);
         assert!(!ctx.runtime.fault.is_generated());
+    }
+
+    #[test]
+    fn xsavec_header_tracks_non_init_components() {
+        let mut ctx = make_ctx();
+        ctx.gpr[Gpr::Rax.index()] = XSTATE_SUPPORTED;
+
+        let mut area = TestXSaveArea::default();
+        unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
+        assert_eq!(area.xstate_bv, 0);
+        assert_eq!(area.xcomp_bv, XCOMP_BV_COMPACTION | XSTATE_SUPPORTED);
+
+        ctx.xmm[3][5] = 1;
+        unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
+        assert_eq!(area.xstate_bv, XSTATE_SSE);
+
+        ctx.ymm_hi[7][11] = 1;
+        unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
+        assert_eq!(area.xstate_bv, XSTATE_SSE | XSTATE_AVX);
+
+        ctx.fp_control = 0x027f;
+        unsafe { cross86_xsavec(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
+        assert_eq!(area.xstate_bv, XSTATE_SUPPORTED);
+        assert_eq!(area.xcomp_bv, XCOMP_BV_COMPACTION | XSTATE_SUPPORTED);
     }
 
     #[test]
