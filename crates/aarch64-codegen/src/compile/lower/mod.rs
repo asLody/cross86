@@ -63,6 +63,14 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::X87Initialize
         | Opcode::X87Complex => 16,
         Opcode::PackedStringCompareImplicit | Opcode::PackedStringCompareExplicit => 192,
+        Opcode::AtomicAddMem
+        | Opcode::AtomicSubMem
+        | Opcode::AtomicAndMem
+        | Opcode::AtomicOrMem
+        | Opcode::AtomicXorMem
+        | Opcode::AtomicNegMem
+        | Opcode::AtomicExchangeMem
+        | Opcode::AtomicCompareExchangeMem => 16,
         _ => 0,
     };
     let (native_calls, results) = match instruction.opcode() {

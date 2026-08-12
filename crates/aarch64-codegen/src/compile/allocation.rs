@@ -695,7 +695,17 @@ impl OperandInfo {
                 })?;
                 let recovery_late = matches!(
                     instruction.opcode(),
-                    Opcode::StringLoad | Opcode::StringStore | Opcode::StringCopy
+                    Opcode::StringLoad
+                        | Opcode::StringStore
+                        | Opcode::StringCopy
+                        | Opcode::AtomicAddMem
+                        | Opcode::AtomicSubMem
+                        | Opcode::AtomicAndMem
+                        | Opcode::AtomicOrMem
+                        | Opcode::AtomicXorMem
+                        | Opcode::AtomicNegMem
+                        | Opcode::AtomicExchangeMem
+                        | Opcode::AtomicCompareExchangeMem
                 );
                 if let Some(flags) = superblock.recovery_flags(inst) {
                     for value in flags.values().into_iter().flatten() {
@@ -703,8 +713,9 @@ impl OperandInfo {
                         let value = representatives[value.index()];
                         // A faulting scalar host instruction leaves its outputs
                         // unchanged, so recovery values can die as its results
-                        // are assigned. String loops update outputs before every
-                        // possible fault and therefore retain them through the op.
+                        // are assigned. String loops and unaligned atomic
+                        // fallbacks write temps before the faulting access and
+                        // therefore retain recovery values through the op.
                         push_operand(
                             &mut info.allocations,
                             &mut last_inputs,

@@ -1478,6 +1478,210 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_cross86_unaligned_lock_xor_on_readonly_is_page_fault() {
+        let _guard = cross86_test_guard();
+        let page = host_page_size();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mem_len = u32::try_from(page.saturating_mul(2)).expect("two host pages fit mem_len");
+        let readonly = page as u64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len,
+            mem_layout: MemoryLayout::ReadWriteThenReadOnly,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 0x1111_1111_1111_1111;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base + readonly;
+        request.mem_init[page + 1..page + 9]
+            .copy_from_slice(&0x0102_0304_0506_0708_u64.to_le_bytes());
+        request.code_bytes[..5].copy_from_slice(&[0xf0, 0x48, 0x31, 0x47, 0x01]); // lock xor [rdi+1], rax
+        request.code_len = 5;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(response.faulted, "{mode:?} should fault");
+            assert_eq!(
+                response.fault_signal,
+                isa_tests::linux_exception::SIGSEGV,
+                "{mode:?} signal"
+            );
+            assert_eq!(response.fault_trap, TrapVector::Pf as u8, "{mode:?} trap");
+            assert_eq!(response.fault_si_code, 2, "{mode:?} si_code");
+            assert_eq!(
+                response.fault_addr,
+                mem_base + readonly + 1,
+                "{mode:?} fault address"
+            );
+            assert_eq!(
+                &response.mem_out[page + 1..page + 9],
+                &0x0102_0304_0506_0708_u64.to_le_bytes(),
+                "{mode:?} must not write the read-only qword"
+            );
+        }
+    }
+
+    #[test]
+    fn run_cross86_unaligned_lock_xor_on_writable_completes() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let initial = 0x0102_0304_0506_0708_u64;
+        let xor = 0x1111_1111_1111_1111_u64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            rflags: 0xA93,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = xor;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base;
+        request.mem_init[1..9].copy_from_slice(&initial.to_le_bytes());
+        request.code_bytes[..5].copy_from_slice(&[0xf0, 0x48, 0x31, 0x47, 0x01]); // lock xor [rdi+1], rax
+        request.code_len = 5;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(
+                !response.faulted,
+                "{mode:?} faulted at rip={:#x} addr={:#x} trap={}",
+                response.fault_rip, response.fault_addr, response.fault_trap
+            );
+            assert_eq!(
+                &response.mem_out[1..9],
+                &(initial ^ xor).to_le_bytes(),
+                "{mode:?} memory"
+            );
+            assert_eq!(response.gpr[0], xor, "{mode:?} RAX");
+            assert_eq!(
+                response.rflags & 0x8c5,
+                0,
+                "{mode:?} CF/PF/ZF/SF/OF"
+            );
+        }
+    }
+
+    #[test]
+    fn run_cross86_unaligned_lock_xor_fault_keeps_prior_lock_sub_flags() {
+        let _guard = cross86_test_guard();
+        let page = host_page_size();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mem_len = u32::try_from(page.saturating_mul(2)).expect("two host pages fit mem_len");
+        let readonly = page as u64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len,
+            mem_layout: MemoryLayout::ReadWriteThenReadOnly,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 1;
+        request.gpr[3] = 0x1111_1111_1111_1111;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[6] = mem_base + readonly;
+        request.gpr[7] = mem_base;
+        request.mem_init[..8].copy_from_slice(&0x10_u64.to_le_bytes());
+        // lock sub qword [rdi], rax ; lock xor qword [rsi+1], rbx
+        request.code_bytes[..9]
+            .copy_from_slice(&[0xf0, 0x48, 0x29, 0x07, 0xf0, 0x48, 0x31, 0x5e, 0x01]);
+        request.code_len = 9;
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[4] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(response.faulted, "{mode:?} should fault");
+            assert_eq!(
+                response.fault_signal,
+                isa_tests::linux_exception::SIGSEGV,
+                "{mode:?} signal"
+            );
+            assert_eq!(response.fault_trap, TrapVector::Pf as u8, "{mode:?} trap");
+            assert_eq!(
+                u64::from_le_bytes(response.mem_out[..8].try_into().expect("qword")),
+                0x0f,
+                "{mode:?} lock sub must retire"
+            );
+            // 0x10-1 = 0x0f: CF=0 ZF=0 SF=0 OF=0 PF=1 (0x0f has four ones).
+            assert_eq!(
+                response.rflags & 0x8c5,
+                0x004,
+                "{mode:?} must keep lock sub flags, got {:#x}",
+                response.rflags
+            );
+        }
+    }
+
+    #[test]
+    fn run_cross86_aligned_lock_xadd_uses_original_operand() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let old = 0xcd00_1341_u32;
+        let addend = 0xc3de_664e_u32;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x2000,
+            mem_layout: MemoryLayout::ReadWrite,
+            ..TestRequest::default()
+        };
+        request.gpr[1] = 0xc0bf_15e1_c3de_664e;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base + 0x80;
+        request.mem_init[0x1174..0x1178].copy_from_slice(&old.to_le_bytes());
+        request.code_bytes[..8]
+            .copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x8f, 0xf4, 0x10, 0x00, 0x00]);
+        request.code_len = 8;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(!response.faulted, "{mode:?} faulted");
+            assert_eq!(
+                response.gpr[1] & 0xffff_ffff,
+                u64::from(old),
+                "{mode:?} ECX"
+            );
+            assert_eq!(
+                &response.mem_out[0x1174..0x1178],
+                &old.wrapping_add(addend).to_le_bytes(),
+                "{mode:?} memory"
+            );
+        }
+    }
+
     fn packed_string_request(
         immediate: u8,
         eax: u32,
