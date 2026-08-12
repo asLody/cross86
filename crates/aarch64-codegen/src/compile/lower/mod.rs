@@ -70,7 +70,7 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::AtomicXorMem
         | Opcode::AtomicNegMem
         | Opcode::AtomicExchangeMem
-        | Opcode::AtomicCompareExchangeMem => 16,
+        | Opcode::AtomicCompareExchangeMem => 80,
         _ => 0,
     };
     let (native_calls, results) = match instruction.opcode() {

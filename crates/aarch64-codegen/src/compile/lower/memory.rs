@@ -1,5 +1,6 @@
 use aarch64_asm::{AssembleError, BranchRelocKind, CodeWriter, enc, jit, patch_relocation};
 use core::num::NonZeroU32;
+use core::sync::atomic::AtomicU32;
 
 use aarch64_ir::{
     AccessSize, Alignment, CacheLineAccess, CacheLineOp, CachePolicy, ElementSize, FaultMode,
@@ -28,6 +29,18 @@ pub(super) enum AtomicOp {
     And,
     Or,
     Xor,
+}
+
+/// Process-wide hashed locks for LOCK operands that span two 16-byte
+/// exclusive granules. The JIT materializes this address as a constant.
+static UNALIGNED_ATOMIC_LOCKS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+#[derive(Copy, Clone)]
+enum UnalignedUpdate {
+    Rmw(AtomicOp, Gpr),
+    Neg,
+    Exchange(Gpr),
+    CompareExchange { expected: Gpr, replacement: Gpr },
 }
 
 impl LowerCtx<'_, '_, '_> {
@@ -626,6 +639,7 @@ impl LowerCtx<'_, '_, '_> {
         let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let unaligned = self.unaligned_atomic_branch(size, base)?;
+        let scratch_after_align = self.scratch.checkpoint();
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             let source = self.lse_atomic_source(operation, input, size)?;
@@ -633,9 +647,17 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             self.atomic_exclusive(operation, access, size, base, input, old)?;
         }
-        if let Some(unaligned) = unaligned {
+        if let Some((unaligned, work)) = unaligned {
+            self.scratch.restore(scratch_after_align);
             self.emit_unaligned_tail(unaligned, |this| {
-                this.atomic_unaligned_rmw(operation, access, size, base, input, old)
+                this.unaligned_atomic(
+                    access,
+                    size,
+                    base,
+                    old,
+                    work,
+                    UnalignedUpdate::Rmw(operation, input),
+                )
             })?;
         }
         self.finish(old, spill)
@@ -669,15 +691,17 @@ impl LowerCtx<'_, '_, '_> {
         };
         let base = address.atomic_address(self, size, Some(old))?;
         let unaligned = self.unaligned_atomic_branch(size, base)?;
+        let scratch_after_align = self.scratch.checkpoint();
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             self.atomic_neg_lse(access, size, base, old)?;
         } else {
             self.atomic_neg_exclusive(access, size, base, old)?;
         }
-        if let Some(unaligned) = unaligned {
+        if let Some((unaligned, work)) = unaligned {
+            self.scratch.restore(scratch_after_align);
             self.emit_unaligned_tail(unaligned, |this| {
-                this.atomic_unaligned_neg(access, size, base, old)
+                this.unaligned_atomic(access, size, base, old, work, UnalignedUpdate::Neg)
             })?;
         }
         self.finish(old, spill)
@@ -883,6 +907,7 @@ impl LowerCtx<'_, '_, '_> {
         let replacement = self.preserve_atomic_input(size, replacement, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let unaligned = self.unaligned_atomic_branch(size, base)?;
+        let scratch_after_align = self.scratch.checkpoint();
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             size.move_gpr(&mut self.emitter.writer, old, expected)?;
@@ -892,9 +917,20 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             self.compare_exchange_exclusive(access, size, base, expected, replacement, old)?;
         }
-        if let Some(unaligned) = unaligned {
+        if let Some((unaligned, work)) = unaligned {
+            self.scratch.restore(scratch_after_align);
             self.emit_unaligned_tail(unaligned, |this| {
-                this.compare_exchange_unaligned(access, size, base, expected, replacement, old)
+                this.unaligned_atomic(
+                    access,
+                    size,
+                    base,
+                    old,
+                    work,
+                    UnalignedUpdate::CompareExchange {
+                        expected,
+                        replacement,
+                    },
+                )
             })?;
         }
         self.finish(old, spill)
@@ -932,6 +968,7 @@ impl LowerCtx<'_, '_, '_> {
         let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let unaligned = self.unaligned_atomic_branch(size, base)?;
+        let scratch_after_align = self.scratch.checkpoint();
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             let fault = self.position()?;
@@ -940,9 +977,17 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             self.exchange_exclusive(access, size, base, input, old)?;
         }
-        if let Some(unaligned) = unaligned {
+        if let Some((unaligned, work)) = unaligned {
+            self.scratch.restore(scratch_after_align);
             self.emit_unaligned_tail(unaligned, |this| {
-                this.atomic_unaligned_exchange(access, size, base, input, old)
+                this.unaligned_atomic(
+                    access,
+                    size,
+                    base,
+                    old,
+                    work,
+                    UnalignedUpdate::Exchange(input),
+                )
             })?;
         }
         self.finish(old, spill)
@@ -963,8 +1008,8 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     /// Host atomics require natural alignment and raise SIGBUS first.
-    /// x86 LOCK is not #AC unless AM+AC, so unaligned ops must use LDR/STR
-    /// and surface protection faults as #PF.
+    /// x86 LOCK is not #AC unless AM+AC, so unaligned ops must not use the
+    /// naturally-aligned host atomic and must surface protection faults as #PF.
     ///
     /// The alignment predicate must not land in the atomic result register.
     /// An aligned address yields zero; if the subsequent host atomic then
@@ -974,7 +1019,7 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         size: ScalarSize,
         base: Gpr,
-    ) -> Result<Option<usize>, CompileError> {
+    ) -> Result<Option<(usize, Gpr)>, CompileError> {
         let Some(mask) = size.alignment_mask() else {
             return Ok(None);
         };
@@ -982,7 +1027,7 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); and X(scratch.index()), X(base.index()), mask)?;
         let branch = self.writer().pos();
         jit!(self.writer(); cbnz X(scratch.index()), 0_i64)?;
-        Ok(Some(branch))
+        Ok(Some((branch, scratch)))
     }
 
     fn emit_unaligned_tail(
@@ -1005,74 +1050,314 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
-    fn atomic_unaligned_rmw(
+    /// Emulate an unaligned x86 LOCK RMW atomically.
+    ///
+    /// Accesses that fit in one 16-byte granule use LDAXP/STLXP on that
+    /// covering pair. Accesses that span two granules take hashed per-line
+    /// locks and then use ordinary LDR/STR. A byte exclusive store-same at
+    /// the architectural EA makes a write #PF report that address rather
+    /// than the aligned container.
+    fn unaligned_atomic(
         &mut self,
-        operation: AtomicOp,
         access: MemoryAccess,
         size: ScalarSize,
         base: Gpr,
-        input: Gpr,
         old: Gpr,
+        work: Gpr,
+        update: UnalignedUpdate,
     ) -> Result<(), CompileError> {
-        let updated = self.scratch.take()?;
-        self.unaligned_atomic_load(access, size, base, old)?;
-        size.combine(self.writer(), operation, updated, old, input)?;
-        self.unaligned_atomic_store(access, size, base, updated)
+        jit!(self.writer(); and X(work.index()), X(base.index()), 0xf_i64)?;
+        jit!(self.writer(); add X(work.index()), X(work.index()), i64::from(size.bytes()))?;
+        jit!(self.writer(); sub X(work.index()), X(work.index()), 17_i64)?;
+        let crossing = self.writer().pos();
+        self.emit_word(enc::tbnz(1, 31, u32::from(work.index()), 0))?;
+        self.unaligned_locked(access, size, base, old, work, update)?;
+        let done = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        let exclusive = self.writer().pos();
+        patch_relocation(self.writer(), crossing, exclusive, BranchRelocKind::Tbz14)?;
+        self.unaligned_covering_exclusive(access, size, base, old, work, update)?;
+        let end = self.writer().pos();
+        patch_relocation(self.writer(), done, end, BranchRelocKind::B26)?;
+        Ok(())
     }
 
-    fn atomic_unaligned_neg(
+    fn unaligned_covering_exclusive(
         &mut self,
         access: MemoryAccess,
         size: ScalarSize,
         base: Gpr,
         old: Gpr,
+        work: Gpr,
+        update: UnalignedUpdate,
     ) -> Result<(), CompileError> {
-        let updated = self.scratch.take()?;
-        self.unaligned_atomic_load(access, size, base, old)?;
-        size.negate(self.writer(), updated, old)?;
-        self.unaligned_atomic_store(access, size, base, updated)
+        let lo = self.scratch.take()?;
+        let hi = self.scratch.take()?;
+        let shift = self.scratch.take()?;
+        let container = self.vector_scratch.take()?;
+        let saved_old = self.vector_scratch.take()?;
+        let probe_load = self.position()?;
+        ScalarSize::Byte.load_exclusive(self.writer(), old, base)?;
+        self.record_memory(probe_load, MemoryAccessKind::Load, access)?;
+        let probe_store = self.position()?;
+        ScalarSize::Byte.store_exclusive(self.writer(), work, old, base)?;
+        self.record_memory(probe_store, MemoryAccessKind::Store, access)?;
+        jit!(self.writer(); bic X(work.index()), X(base.index()), 0xf_i64)?;
+        let retry = self.writer().pos();
+        jit!(self.writer(); and X(shift.index()), X(base.index()), 0xf_i64)?;
+        jit!(self.writer(); lsl X(shift.index()), X(shift.index()), 3_i64)?;
+        let load = self.position()?;
+        jit!(self.writer();
+            ldaxp X(lo.index()), X(hi.index()), [X(work.index())]
+        )?;
+        self.record_memory(load, MemoryAccessKind::Load, access)?;
+        jit!(self.writer(); ins V(container.index()).d[0], X(lo.index()))?;
+        jit!(self.writer(); ins V(container.index()).d[1], X(hi.index()))?;
+        self.extract_from_pair(lo, hi, shift, old, size, work)?;
+        let mismatch = self.unaligned_mismatch_branch(size, old, lo, update)?;
+        let updated = self.unaligned_updated_value(size, old, shift, update)?;
+        jit!(self.writer(); umov X(lo.index()), V(container.index()).d[0])?;
+        jit!(self.writer(); umov X(hi.index()), V(container.index()).d[1])?;
+        jit!(self.writer(); and X(work.index()), X(base.index()), 0xf_i64)?;
+        jit!(self.writer(); lsl X(work.index()), X(work.index()), 3_i64)?;
+        jit!(self.writer(); ins V(saved_old.index()).d[0], X(old.index()))?;
+        self.insert_into_pair(lo, hi, work, updated, size, old)?;
+        jit!(self.writer(); umov X(old.index()), V(saved_old.index()).d[0])?;
+        jit!(self.writer(); bic X(work.index()), X(base.index()), 0xf_i64)?;
+        let store = self.position()?;
+        jit!(self.writer();
+            stlxp W(shift.index()), X(lo.index()), X(hi.index()), [X(work.index())]
+        )?;
+        self.record_memory(store, MemoryAccessKind::Store, access)?;
+        let retry_branch = self.writer().pos();
+        jit!(self.writer(); cbnz W(shift.index()), 0_i64)?;
+        patch_relocation(self.writer(), retry_branch, retry, BranchRelocKind::Cbz19)?;
+        if let Some(mismatch) = mismatch {
+            let done = self.writer().pos();
+            jit!(self.writer(); b 0_i64)?;
+            let clear = self.writer().pos();
+            jit!(self.writer(); clrex)?;
+            patch_relocation(self.writer(), mismatch, clear, BranchRelocKind::Cbz19)?;
+            let end = self.writer().pos();
+            patch_relocation(self.writer(), done, end, BranchRelocKind::B26)?;
+        }
+        Ok(())
     }
 
-    fn atomic_unaligned_exchange(
+    fn unaligned_locked(
         &mut self,
         access: MemoryAccess,
         size: ScalarSize,
         base: Gpr,
-        input: Gpr,
         old: Gpr,
+        work: Gpr,
+        update: UnalignedUpdate,
     ) -> Result<(), CompileError> {
+        let line = self.scratch.take()?;
+        let scratch = self.scratch.take()?;
+        let first = self.position()?;
+        self.emit_word(ScalarSize::Byte.load(old, HostAddress::Base(base)))?;
+        self.record_memory(first, MemoryAccessKind::Load, access)?;
+        jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        let last = self.position()?;
+        self.emit_word(ScalarSize::Byte.load(old, HostAddress::Base(work)))?;
+        self.record_memory(last, MemoryAccessKind::Load, access)?;
+
+        emit_constant(
+            self.writer(),
+            Width::X64,
+            work,
+            UNALIGNED_ATOMIC_LOCKS.as_ptr() as i64,
+        )?;
+        jit!(self.writer(); lsr X(line.index()), X(base.index()), 6_i64)?;
+        self.acquire_unaligned_lock(work, line, scratch, old)?;
+        jit!(self.writer(); add X(line.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        jit!(self.writer(); lsr X(line.index()), X(line.index()), 6_i64)?;
+        jit!(self.writer(); lsr X(scratch.index()), X(base.index()), 6_i64)?;
+        jit!(self.writer(); eor X(scratch.index()), X(scratch.index()), X(line.index()))?;
+        let second = self.writer().pos();
+        jit!(self.writer(); cbz X(scratch.index()), 0_i64)?;
+        self.acquire_unaligned_lock(work, line, scratch, old)?;
+        let locked = self.writer().pos();
+        patch_relocation(self.writer(), second, locked, BranchRelocKind::Cbz19)?;
+
         self.unaligned_atomic_load(access, size, base, old)?;
-        self.unaligned_atomic_store(access, size, base, input)
+        let mismatch = self.unaligned_mismatch_branch(size, old, scratch, update)?;
+        let updated = self.unaligned_updated_value(size, old, scratch, update)?;
+        self.unaligned_atomic_store(access, size, base, updated)?;
+        if let Some(mismatch) = mismatch {
+            let stored = self.writer().pos();
+            jit!(self.writer(); b 0_i64)?;
+            let skip_store = self.writer().pos();
+            jit!(self.writer(); dmb 0xb_i64)?;
+            patch_relocation(self.writer(), mismatch, skip_store, BranchRelocKind::Cbz19)?;
+            let released = self.writer().pos();
+            patch_relocation(self.writer(), stored, released, BranchRelocKind::B26)?;
+        }
+
+        jit!(self.writer(); add X(line.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        jit!(self.writer(); lsr X(line.index()), X(line.index()), 6_i64)?;
+        jit!(self.writer(); lsr X(scratch.index()), X(base.index()), 6_i64)?;
+        jit!(self.writer(); eor X(scratch.index()), X(scratch.index()), X(line.index()))?;
+        let one_lock = self.writer().pos();
+        jit!(self.writer(); cbz X(scratch.index()), 0_i64)?;
+        self.release_unaligned_lock(work, line, scratch)?;
+        let unlock_first = self.writer().pos();
+        patch_relocation(self.writer(), one_lock, unlock_first, BranchRelocKind::Cbz19)?;
+        jit!(self.writer(); lsr X(line.index()), X(base.index()), 6_i64)?;
+        self.release_unaligned_lock(work, line, scratch)?;
+        Ok(())
     }
 
-    fn compare_exchange_unaligned(
+    fn acquire_unaligned_lock(
         &mut self,
-        access: MemoryAccess,
-        size: ScalarSize,
-        base: Gpr,
-        expected: Gpr,
-        replacement: Gpr,
-        old: Gpr,
+        table: Gpr,
+        line: Gpr,
+        lock: Gpr,
+        data: Gpr,
     ) -> Result<(), CompileError> {
-        self.unaligned_atomic_load(access, size, base, old)?;
-        size.difference(self.writer(), old, old, expected)?;
+        jit!(self.writer(); and X(lock.index()), X(line.index()), 63_i64)?;
+        jit!(self.writer(); add X(lock.index()), X(table.index()), X(lock.index()), lsl #2)?;
+        let retry = self.writer().pos();
+        ScalarSize::Dword.load_exclusive(self.writer(), data, lock)?;
+        let busy = self.writer().pos();
+        jit!(self.writer(); cbnz W(data.index()), 0_i64)?;
+        jit!(self.writer(); mov W(data.index()), 1_i64)?;
+        ScalarSize::Dword.store_exclusive(self.writer(), line, data, lock)?;
+        let fail = self.writer().pos();
+        jit!(self.writer(); cbnz W(line.index()), 0_i64)?;
+        patch_relocation(self.writer(), busy, retry, BranchRelocKind::Cbz19)?;
+        patch_relocation(self.writer(), fail, retry, BranchRelocKind::Cbz19)?;
+        Ok(())
+    }
+
+    fn release_unaligned_lock(
+        &mut self,
+        table: Gpr,
+        line: Gpr,
+        lock: Gpr,
+    ) -> Result<(), CompileError> {
+        jit!(self.writer(); and X(lock.index()), X(line.index()), 63_i64)?;
+        jit!(self.writer(); add X(lock.index()), X(table.index()), X(lock.index()), lsl #2)?;
+        jit!(self.writer(); stlr WZR, [X(lock.index())])?;
+        Ok(())
+    }
+
+    fn unaligned_mismatch_branch(
+        &mut self,
+        size: ScalarSize,
+        old: Gpr,
+        scratch: Gpr,
+        update: UnalignedUpdate,
+    ) -> Result<Option<usize>, CompileError> {
+        let UnalignedUpdate::CompareExchange { expected, .. } = update else {
+            return Ok(None);
+        };
+        size.difference(self.writer(), scratch, old, expected)?;
         let mismatch = self.writer().pos();
         match size {
-            ScalarSize::Qword => jit!(self.writer(); cbnz X(old.index()), 0_i64)?,
+            ScalarSize::Qword => jit!(self.writer(); cbnz X(scratch.index()), 0_i64)?,
             ScalarSize::Byte | ScalarSize::Word | ScalarSize::Dword => {
-                jit!(self.writer(); cbnz W(old.index()), 0_i64)?;
+                jit!(self.writer(); cbnz W(scratch.index()), 0_i64)?;
             }
         }
-        self.unaligned_atomic_store(access, size, base, replacement)?;
-        size.move_gpr(self.writer(), old, expected)?;
-        let matched = self.writer().pos();
+        Ok(Some(mismatch))
+    }
+
+    fn unaligned_updated_value(
+        &mut self,
+        size: ScalarSize,
+        old: Gpr,
+        updated: Gpr,
+        update: UnalignedUpdate,
+    ) -> Result<Gpr, CompileError> {
+        match update {
+            UnalignedUpdate::Rmw(operation, input) => {
+                size.combine(self.writer(), operation, updated, old, input)?;
+                Ok(updated)
+            }
+            UnalignedUpdate::Neg => {
+                size.negate(self.writer(), updated, old)?;
+                Ok(updated)
+            }
+            UnalignedUpdate::Exchange(input)
+            | UnalignedUpdate::CompareExchange {
+                replacement: input, ..
+            } => {
+                size.move_gpr(self.writer(), updated, input)?;
+                Ok(updated)
+            }
+        }
+    }
+
+    fn extract_from_pair(
+        &mut self,
+        lo: Gpr,
+        hi: Gpr,
+        shift: Gpr,
+        dest: Gpr,
+        size: ScalarSize,
+        tmp: Gpr,
+    ) -> Result<(), CompileError> {
+        let high = self.writer().pos();
+        self.emit_word(enc::tbnz(0, 6, u32::from(shift.index()), 0))?;
+        jit!(self.writer(); lsr X(dest.index()), X(lo.index()), X(shift.index()))?;
+        jit!(self.writer(); mov X(tmp.index()), 64_i64)?;
+        jit!(self.writer(); sub X(tmp.index()), X(tmp.index()), X(shift.index()))?;
+        jit!(self.writer(); lsl X(tmp.index()), X(hi.index()), X(tmp.index()))?;
+        jit!(self.writer(); orr X(dest.index()), X(dest.index()), X(tmp.index()))?;
+        let done = self.writer().pos();
         jit!(self.writer(); b 0_i64)?;
-        let restore = self.writer().pos();
-        patch_relocation(self.writer(), mismatch, restore, BranchRelocKind::Cbz19)?;
-        size.difference(self.writer(), old, old, expected)?;
-        let barrier = self.writer().pos();
-        patch_relocation(self.writer(), matched, barrier, BranchRelocKind::B26)?;
-        jit!(self.writer(); dmb 0xb_i64)?;
+        let high_path = self.writer().pos();
+        patch_relocation(self.writer(), high, high_path, BranchRelocKind::Tbz14)?;
+        jit!(self.writer(); sub X(tmp.index()), X(shift.index()), 64_i64)?;
+        jit!(self.writer(); lsr X(dest.index()), X(hi.index()), X(tmp.index()))?;
+        let end = self.writer().pos();
+        patch_relocation(self.writer(), done, end, BranchRelocKind::B26)?;
+        if let Some(mask) = size.operand_mask() {
+            jit!(self.writer(); and X(dest.index()), X(dest.index()), mask)?;
+        }
+        Ok(())
+    }
+
+    fn insert_into_pair(
+        &mut self,
+        lo: Gpr,
+        hi: Gpr,
+        shift: Gpr,
+        value: Gpr,
+        size: ScalarSize,
+        tmp: Gpr,
+    ) -> Result<(), CompileError> {
+        if let Some(mask) = size.operand_mask() {
+            jit!(self.writer(); and X(value.index()), X(value.index()), mask)?;
+        }
+        let high = self.writer().pos();
+        self.emit_word(enc::tbnz(0, 6, u32::from(shift.index()), 0))?;
+        emit_constant(self.writer(), Width::X64, tmp, size.insert_mask())?;
+        jit!(self.writer(); lsl X(tmp.index()), X(tmp.index()), X(shift.index()))?;
+        jit!(self.writer(); bic X(lo.index()), X(lo.index()), X(tmp.index()))?;
+        jit!(self.writer(); lsl X(tmp.index()), X(value.index()), X(shift.index()))?;
+        jit!(self.writer(); orr X(lo.index()), X(lo.index()), X(tmp.index()))?;
+        jit!(self.writer(); mov X(tmp.index()), 64_i64)?;
+        jit!(self.writer(); sub X(tmp.index()), X(tmp.index()), X(shift.index()))?;
+        emit_constant(self.writer(), Width::X64, shift, size.insert_mask())?;
+        jit!(self.writer(); lsr X(shift.index()), X(shift.index()), X(tmp.index()))?;
+        jit!(self.writer(); bic X(hi.index()), X(hi.index()), X(shift.index()))?;
+        jit!(self.writer(); lsr X(tmp.index()), X(value.index()), X(tmp.index()))?;
+        jit!(self.writer(); orr X(hi.index()), X(hi.index()), X(tmp.index()))?;
+        let done = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        let high_path = self.writer().pos();
+        patch_relocation(self.writer(), high, high_path, BranchRelocKind::Tbz14)?;
+        jit!(self.writer(); sub X(tmp.index()), X(shift.index()), 64_i64)?;
+        emit_constant(self.writer(), Width::X64, shift, size.insert_mask())?;
+        jit!(self.writer(); lsl X(shift.index()), X(shift.index()), X(tmp.index()))?;
+        jit!(self.writer(); bic X(hi.index()), X(hi.index()), X(shift.index()))?;
+        jit!(self.writer(); lsl X(tmp.index()), X(value.index()), X(tmp.index()))?;
+        jit!(self.writer(); orr X(hi.index()), X(hi.index()), X(tmp.index()))?;
+        let end = self.writer().pos();
+        patch_relocation(self.writer(), done, end, BranchRelocKind::B26)?;
         Ok(())
     }
 
@@ -2938,6 +3223,33 @@ impl ScalarSize {
             Self::Word => Some(1),
             Self::Dword => Some(3),
             Self::Qword => Some(7),
+        }
+    }
+
+    const fn bytes(self) -> u8 {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 2,
+            Self::Dword => 4,
+            Self::Qword => 8,
+        }
+    }
+
+    const fn operand_mask(self) -> Option<i64> {
+        match self {
+            Self::Byte => Some(0xff),
+            Self::Word => Some(0xffff),
+            Self::Dword => Some(0xffff_ffff),
+            Self::Qword => None,
+        }
+    }
+
+    const fn insert_mask(self) -> i64 {
+        match self {
+            Self::Byte => 0xff,
+            Self::Word => 0xffff,
+            Self::Dword => 0xffff_ffff,
+            Self::Qword => -1,
         }
     }
 
