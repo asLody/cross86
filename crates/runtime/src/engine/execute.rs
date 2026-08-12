@@ -166,6 +166,7 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
             TranslationContext::BASELINE,
             budget,
         )
+        .ok()
     }
 
     pub(super) fn resolve_direct_link_target_in(
@@ -174,7 +175,7 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
         guest_mode: GuestMode,
         context: TranslationContext,
         budget: BlockBudget,
-    ) -> Option<CompiledBlock>
+    ) -> Result<CompiledBlock, EngineError<B::Error>>
     where
         B: Backend,
         F: Frontend,
@@ -185,19 +186,18 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
         };
         let entry = self.engine.cache.lookup_direct_link_target(key);
         if let Some(entry) = entry {
-            return Some(entry.block);
+            return Ok(entry.block);
         }
 
-        match self.engine.resolve_block_for_budget(
-            CompileRequest::new(guest_rip).with_guest_mode(guest_mode),
-            key,
-            context,
-            budget,
-            ResolveStrategy::DirectLinkTarget,
-        ) {
-            Ok(origin) => Some(origin.into_block()),
-            Err(_) => None,
-        }
+        self.engine
+            .resolve_block_for_budget(
+                CompileRequest::new(guest_rip).with_guest_mode(guest_mode),
+                key,
+                context,
+                budget,
+                ResolveStrategy::DirectLinkTarget,
+            )
+            .map(BlockOrigin::into_block)
     }
 
     #[must_use]

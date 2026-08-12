@@ -1620,7 +1620,7 @@ pub fn deterministic_lowering_hazard_cases(
         cases.extend(build_addr32_eip_relative_cases(rng, guest_mode));
     }
     if allow_faults {
-        cases.extend(build_leave_ret_fault_cases(rng, guest_mode));
+        cases.extend(build_return_fault_cases(rng, guest_mode));
     }
     cases.extend(build_scalar_fp_condition_cases(rng, guest_mode));
     if allow_memory && let Some(case) = build_targeted_cmp_imm_return_case(rng, guest_mode) {
@@ -5221,7 +5221,7 @@ fn build_addr32_eip_relative_cases(
     cases
 }
 
-fn build_leave_ret_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<GeneratedCase> {
+fn build_return_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<GeneratedCase> {
     if guest_mode != GuestMode::X86_64 {
         return Vec::new();
     }
@@ -5230,7 +5230,7 @@ fn build_leave_ret_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec
     let Some(instructions) = decode_program_for_mode(guest_mode, &encoded) else {
         return Vec::new();
     };
-    let mut cases = Vec::with_capacity(2);
+    let mut cases = Vec::with_capacity(3);
 
     let mut leave_fault = build_request_for_mode(rng, &encoded, MemorySetup::None, guest_mode);
     leave_fault.gpr[4] = guest_rsp(guest_mode);
@@ -5257,6 +5257,24 @@ fn build_leave_ret_fault_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec
     }
     cases.extend(finalize_case_from_request(
         &mut ret_fault,
+        instructions,
+        &encoded,
+        CaseKind::FaultChain,
+    ));
+
+    let encoded = [0x66, 0xc2, 0x08, 0x00]; // retw 8
+    let Some(instructions) = decode_program_for_mode(guest_mode, &encoded) else {
+        return cases;
+    };
+    let mut target_fault = build_request_for_mode(rng, &encoded, MemorySetup::None, guest_mode);
+    target_fault.gpr[4] = guest_rsp(guest_mode) - 10;
+    refresh_stack_init(&mut target_fault);
+    let return_rsp = target_fault.gpr[4];
+    if write_stack_bytes(&mut target_fault, return_rsp, &8_u16.to_le_bytes()).is_none() {
+        return cases;
+    }
+    cases.extend(finalize_case_from_request(
+        &mut target_fault,
         instructions,
         &encoded,
         CaseKind::FaultChain,
@@ -22029,9 +22047,9 @@ mod tests {
         }));
 
         let mut rng = StdRng::seed_from_u64(0x1ea0_0e70);
-        let fault_cases = build_leave_ret_fault_cases(&mut rng, GuestMode::X86_64);
-        assert_eq!(fault_cases.len(), 2);
-        assert!(fault_cases.iter().all(|case| {
+        let fault_cases = build_return_fault_cases(&mut rng, GuestMode::X86_64);
+        assert_eq!(fault_cases.len(), 3);
+        assert!(fault_cases[..2].iter().all(|case| {
             case.kind == CaseKind::FaultChain
                 && case.request.code_bytes[..2] == [0xc9, 0xc3]
                 && case.request.instruction_starts[..2] == [1, 1]
@@ -22043,6 +22061,14 @@ mod tests {
         assert_eq!(
             fault_cases[1].request.gpr[5],
             guest_rsp(GuestMode::X86_64) - 16
+        );
+        assert_eq!(
+            fault_cases[2].request.code_bytes[..4],
+            [0x66, 0xc2, 0x08, 0x00]
+        );
+        assert_eq!(
+            fault_cases[2].request.gpr[4],
+            guest_rsp(GuestMode::X86_64) - 10
         );
     }
 

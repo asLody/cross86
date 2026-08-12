@@ -15,7 +15,7 @@ use runtime::code::{
     JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
 use runtime::compile::CompileRequest;
-use runtime::context::GuestContextLayout;
+use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
 use runtime::execution::{
     EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitTag, IntegerDivide, LegacyStateFormat,
     encode_host_exit,
@@ -879,7 +879,7 @@ fn emit_cached_exit(
 fn try_emit_inline_cached_exit(
     words: &mut Vec<u32>,
     exit: CompiledExit,
-    _decoded: &DecodedSuperBlock,
+    decoded: &DecodedSuperBlock,
     frame: u32,
     patch_start: usize,
 ) -> Result<bool, BackendError> {
@@ -910,7 +910,7 @@ fn try_emit_inline_cached_exit(
 
     let runtime = words.len();
     emit_exit_prefix(words, frame);
-    emit_cache_miss(words, exit)?;
+    emit_cache_miss(words, exit, decoded)?;
 
     hot.set(
         tag_miss,
@@ -1110,25 +1110,33 @@ fn try_emit_inline_call(
 fn emit_cache(
     words: &mut Vec<u32>,
     exit: CompiledExit,
-    _decoded: &DecodedSuperBlock,
+    decoded: &DecodedSuperBlock,
 ) -> Result<(), BackendError> {
     emit_cache_lookup(
         words,
         cache_target(exit)
             .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache")),
     )?;
-    emit_cache_miss(words, exit)
+    emit_cache_miss(words, exit, decoded)
 }
 
-fn emit_cache_miss(words: &mut Vec<u32>, exit: CompiledExit) -> Result<(), BackendError> {
+fn emit_cache_miss(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+) -> Result<(), BackendError> {
     let target = cache_target(exit)
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
-    words.push(enc::str_uoff(
-        1,
-        target.index().into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::RIP, 8)?,
-    ));
+    if exit.reason() == ExitReason::Return {
+        emit_return_miss_record(words, exit, decoded, target)?;
+    } else {
+        words.push(enc::str_uoff(
+            1,
+            target.index().into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::RIP, 8)?,
+        ));
+    }
     let entry = match exit.reason() {
         ExitReason::Indirect => GuestContextLayout::JIT_INDIRECT_MISS_ENTRY,
         ExitReason::Call => GuestContextLayout::JIT_CALL_MISS_ENTRY,
@@ -1136,6 +1144,73 @@ fn emit_cache_miss(words: &mut Vec<u32>, exit: CompiledExit) -> Result<(), Backe
         _ => unreachable!("only dynamic transfer exits use target-cache miss entries"),
     };
     emit_shared_tail(words, entry)
+}
+
+fn emit_return_miss_record(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    target: Gpr,
+) -> Result<(), BackendError> {
+    let source_rip = exit.guest_ip().ok_or(BackendError::EmptyBlock)?;
+    let stack_increment = decoded
+        .instruction(source_rip)
+        .ok_or(BackendError::EmptyBlock)?
+        .stack_pointer_increment()
+        .unsigned_abs();
+
+    emit_u64(words, ABI_SCRATCH, source_rip);
+    words.push(enc::str_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
+    ));
+    words.push(enc::str_uoff(
+        1,
+        target.index().into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_ARG0, 8)?,
+    ));
+
+    let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
+    words.push(enc::orr_shifted(
+        1,
+        ABI_SCRATCH.into(),
+        31,
+        guest_rsp.into(),
+        0,
+        0,
+    ));
+    let mut remaining = stack_increment;
+    while remaining != 0 {
+        let step = remaining.min(4095);
+        words.push(enc::sub_imm(
+            1,
+            ABI_SCRATCH.into(),
+            ABI_SCRATCH.into(),
+            step as u32,
+            0,
+        ));
+        remaining -= step;
+    }
+    words.push(enc::str_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_ARG1, 8)?,
+    ));
+
+    let header =
+        u32::from(ExitTag::Ret as u8) | (u32::from(EXIT_RECORD_VALID | EXIT_NEXT_RIP_IN_ARG0) << 8);
+    emit_u64(words, ABI_SCRATCH, u64::from(header));
+    words.push(enc::str_uoff(
+        0,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_HEADER, 4)?,
+    ));
+    Ok(())
 }
 
 fn emit_call(

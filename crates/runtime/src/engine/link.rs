@@ -4,8 +4,8 @@ use crate::block::{
     JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN, JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
 use crate::cache::CacheKey;
-use crate::context::GuestContext;
-use crate::engine::EngineThread;
+use crate::context::{Gpr, GuestContext};
+use crate::engine::{EngineError, EngineThread};
 use crate::fault::{SynchronousFault, TrapVector};
 
 #[derive(Copy, Clone)]
@@ -86,15 +86,22 @@ where
             set_link_exit_record(guest_context, exit.target_rip, exit.exit_rip, exit.exit_tag);
             guest_context.runtime.jit_miss_link_site = site_addr;
         } else if let Some(exit_tag) = cached_exit_tag(record_ptr) {
-            let target_rip = guest_context.rip;
-            guest_context.runtime.exit = ExitRecord {
-                tag: exit_tag as u8,
-                flags: EXIT_RECORD_VALID,
-                reserved: 0,
-                rip: target_rip,
-                arg0: 0,
-                arg1: 0,
-            };
+            if exit_tag == ExitTag::Ret {
+                let exit = guest_context.runtime.exit;
+                if exit.exit_tag() != Some(ExitTag::Ret) || !exit.next_rip_in_arg0() {
+                    return 0;
+                }
+            } else {
+                let target_rip = guest_context.rip;
+                guest_context.runtime.exit = ExitRecord {
+                    tag: exit_tag as u8,
+                    flags: EXIT_RECORD_VALID,
+                    reserved: 0,
+                    rip: target_rip,
+                    arg0: 0,
+                    arg1: 0,
+                };
+            }
         } else if !record_ptr.is_null() {
             return 0;
         }
@@ -131,6 +138,9 @@ where
         let target_guest_mode = thread.guest_mode_for_context(guest_context);
         if target_guest_mode == GuestMode::X86_64 && !is_canonical_x86_64(target_rip) {
             let source_rip = guest_context.runtime.exit.rip;
+            if exit_tag == ExitTag::Ret {
+                guest_context.gpr[Gpr::Rsp.index()] = guest_context.runtime.exit.arg1;
+            }
             guest_context.rip = source_rip;
             guest_context.runtime.exit = ExitRecord {
                 tag: ExitTag::Trap as u8,
@@ -153,16 +163,32 @@ where
         if !thread.can_link_transfer(guest_context, target_guest_mode) {
             return 0;
         }
-        if thread
-            .resolve_direct_link_target_in(
-                target_rip,
-                target_guest_mode,
-                target_context,
-                target_budget,
-            )
-            .is_none()
-        {
-            return 0;
+        let block = match thread.resolve_direct_link_target_in(
+            target_rip,
+            target_guest_mode,
+            target_context,
+            target_budget,
+        ) {
+            Ok(block) => block,
+            Err(error) => {
+                if exit_tag != ExitTag::Ret {
+                    return 0;
+                }
+                let EngineError::Backend(error) = error else {
+                    return 0;
+                };
+                let Some(fault) = thread.engine.backend.execution_fault(&error) else {
+                    return 0;
+                };
+                guest_context.gpr[Gpr::Rsp.index()] = guest_context.runtime.exit.arg1;
+                let source_rip = guest_context.runtime.exit.rip;
+                guest_context.rip = source_rip;
+                let mut exit = ExitRecord::with_tag_rip(ExitTag::Trap, source_rip);
+                exit.arg0 = fault.address;
+                guest_context.runtime.exit = exit;
+                guest_context.runtime.fault = fault.exception;
+                return 0;
+            }
         };
         let snapshot = thread.engine.cache.link_snapshot();
         let key = CacheKey {
@@ -172,7 +198,8 @@ where
         let Some(link_entry) = snapshot.lookup_direct_link_target(key) else {
             return 0;
         };
-        let Some(link) = LinkTarget::from_block(link_entry.block, exit_tag == ExitTag::Call) else {
+        debug_assert_eq!(block, link_entry.block);
+        let Some(link) = LinkTarget::from_block(block, exit_tag == ExitTag::Call) else {
             return 0;
         };
         let link_site = guest_context.runtime.jit_miss_link_site;
