@@ -1724,6 +1724,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_cross86_aligned_lock_xadd_fault_preserves_source_register() {
+        let _guard = cross86_test_guard();
+        let page = host_page_size();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mem_len = u32::try_from(page.saturating_mul(2)).expect("two host pages fit mem_len");
+        let r10 = 0x58c4_6f63_6d32_8df0;
+        let r14 = 0xb868_c141_58a3_ef33;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len,
+            mem_layout: MemoryLayout::ReadWriteThenReadOnly,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base; // rdi: aligned RW
+        request.gpr[6] = mem_base + page as u64; // rsi: aligned RO
+        request.gpr[10] = r10;
+        request.gpr[14] = r14;
+        request.mem_init[..8].copy_from_slice(&0x1111_1111_1111_1111_u64.to_le_bytes());
+        // lock xadd qword [rdi], r14 ; lock xadd qword [rsi], r10
+        request.code_bytes[..10].copy_from_slice(&[
+            0xf0, 0x4c, 0x0f, 0xc1, 0x37, 0xf0, 0x4c, 0x0f, 0xc1, 0x16,
+        ]);
+        request.code_len = 10;
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[5] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(response.faulted, "{mode:?} should fault");
+            assert_eq!(
+                response.fault_signal,
+                isa_tests::linux_exception::SIGSEGV,
+                "{mode:?} signal"
+            );
+            assert_eq!(response.fault_trap, TrapVector::Pf as u8, "{mode:?} trap");
+            assert_eq!(
+                response.gpr[14], 0x1111_1111_1111_1111,
+                "{mode:?} first XADD must retire into R14"
+            );
+            assert_eq!(
+                response.gpr[10], r10,
+                "{mode:?} faulting XADD must not write R10"
+            );
+        }
+    }
+
     fn packed_string_request(
         immediate: u8,
         eax: u32,

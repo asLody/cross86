@@ -625,7 +625,7 @@ impl LowerCtx<'_, '_, '_> {
         let input = self.input(value, ty_width)?;
         let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
-        let unaligned = self.unaligned_atomic_branch(size, base, old)?;
+        let unaligned = self.unaligned_atomic_branch(size, base)?;
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             let source = self.lse_atomic_source(operation, input, size)?;
@@ -668,7 +668,7 @@ impl LowerCtx<'_, '_, '_> {
             (self.scratch.take()?, None)
         };
         let base = address.atomic_address(self, size, Some(old))?;
-        let unaligned = self.unaligned_atomic_branch(size, base, old)?;
+        let unaligned = self.unaligned_atomic_branch(size, base)?;
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             self.atomic_neg_lse(access, size, base, old)?;
@@ -882,7 +882,7 @@ impl LowerCtx<'_, '_, '_> {
         let expected = self.preserve_atomic_input(size, expected, old)?;
         let replacement = self.preserve_atomic_input(size, replacement, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
-        let unaligned = self.unaligned_atomic_branch(size, base, old)?;
+        let unaligned = self.unaligned_atomic_branch(size, base)?;
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             size.move_gpr(&mut self.emitter.writer, old, expected)?;
@@ -931,7 +931,7 @@ impl LowerCtx<'_, '_, '_> {
         };
         let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
-        let unaligned = self.unaligned_atomic_branch(size, base, old)?;
+        let unaligned = self.unaligned_atomic_branch(size, base)?;
 
         if self.emitter.config.features.contains(Aarch64Features::LSE) {
             let fault = self.position()?;
@@ -965,15 +965,20 @@ impl LowerCtx<'_, '_, '_> {
     /// Host atomics require natural alignment and raise SIGBUS first.
     /// x86 LOCK is not #AC unless AM+AC, so unaligned ops must use LDR/STR
     /// and surface protection faults as #PF.
+    ///
+    /// The alignment predicate must not land in the atomic result register.
+    /// An aligned address yields zero; if the subsequent host atomic then
+    /// faults without writing its destination, that zero would retire as the
+    /// guest register XADD/XCHG writes on success.
     fn unaligned_atomic_branch(
         &mut self,
         size: ScalarSize,
         base: Gpr,
-        scratch: Gpr,
     ) -> Result<Option<usize>, CompileError> {
         let Some(mask) = size.alignment_mask() else {
             return Ok(None);
         };
+        let scratch = self.scratch.take()?;
         jit!(self.writer(); and X(scratch.index()), X(base.index()), mask)?;
         let branch = self.writer().pos();
         jit!(self.writer(); cbnz X(scratch.index()), 0_i64)?;
