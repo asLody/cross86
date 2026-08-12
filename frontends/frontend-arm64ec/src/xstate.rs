@@ -60,6 +60,10 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
 
     context.runtime.fault = SynchronousFault::default();
     if write {
+        if let Err(fault_address) = probe_state_write(address, buffer.as_ref()) {
+            set_memory_fault(context, exit.rip, fault_address, true);
+            return true;
+        }
         let original = context.clone();
         unsafe {
             if let Some(format) = legacy {
@@ -102,6 +106,17 @@ fn read_state_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
         return Err(end);
     }
     ntdll::read_memory(address, buffer).map_err(|_| address)
+}
+
+fn probe_state_write(address: u64, buffer: &[u8]) -> Result<(), u64> {
+    let end = address
+        .checked_add(buffer.len().saturating_sub(1) as u64)
+        .ok_or(u64::MAX)?;
+    ntdll::write_memory(address, &buffer[..1]).map_err(|_| address)?;
+    if end != address {
+        ntdll::write_memory(end, &buffer[buffer.len() - 1..]).map_err(|_| end)?;
+    }
+    Ok(())
 }
 
 fn set_memory_fault(context: &mut GuestContext, rip: u64, address: u64, write: bool) {
