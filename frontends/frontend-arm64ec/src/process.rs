@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
@@ -23,6 +23,7 @@ pub struct Process {
     pub cpuid: CpuidTable,
     pub processor_info: ProcessorInfo,
     pub exception_dispatcher: usize,
+    continue_handler: AtomicUsize,
     code_epoch: CodeEpoch,
     terminating: AtomicBool,
     threads: Mutex<Vec<ThreadRecord>>,
@@ -103,12 +104,14 @@ pub fn initialize() -> &'static Process {
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         let exception_dispatcher =
             crate::call_checker::native_ntdll_export(b"KiUserExceptionDispatcher").unwrap_or(0);
+        let continue_handler = crate::exception::install_continue_handler();
         Process {
             backend,
             engine,
             cpuid,
             processor_info,
             exception_dispatcher,
+            continue_handler: AtomicUsize::new(continue_handler),
             code_epoch: CodeEpoch::new(),
             terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
@@ -176,6 +179,8 @@ impl Process {
         self.begin_code_event();
         self.engine.invalidate_all();
         self.end_code_event();
+        let handler = self.continue_handler.swap(0, Ordering::AcqRel);
+        crate::exception::remove_continue_handler(handler);
     }
 }
 

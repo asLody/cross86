@@ -65,6 +65,8 @@ install -m 0644 \
 "$cc" "$guest/xstate.c" "$guest/xstate.S" -O2 -o "$out/xstate.exe"
 "$cc" "$guest/xsave-fault.c" "$guest/xsave-fault.S" -O2 -mavx \
   -o "$out/xsave-fault.exe"
+"$cc" "$guest/xstate-only.c" "$guest/xstate-only.S" -O2 -mavx2 \
+  -o "$out/xstate-only.exe" -lntdll
 "$cc" "$guest/ymm-seh.c" "$guest/ymm-seh.S" -O2 -mavx2 -o "$out/ymm-seh.exe" -lntdll
 "$cc" "$guest/context-resume.c" "$guest/context-resume.S" -O2 -mavx2 \
   -o "$out/context-resume.exe" -lntdll
@@ -114,6 +116,7 @@ for item in \
   misaligned-call:56 \
   xstate:48 \
   xsave-fault:90 \
+  xstate-only:92 \
   ymm-seh:53 \
   context-resume:78 \
   suspend:49 \

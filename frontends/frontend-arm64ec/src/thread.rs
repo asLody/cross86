@@ -5,7 +5,7 @@ use core::ops::ControlFlow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use backend_aarch64::cpuid::cross86_cpuid_helper;
-use runtime::context::GuestContext;
+use runtime::context::{GuestContext, GuestState};
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::FrontendThread;
@@ -80,12 +80,15 @@ pub struct ThreadState {
     memory_events: UnsafeCell<ThreadEvents>,
 }
 
-#[derive(Copy, Clone)]
 struct ExceptionResume {
     flags: u32,
     rip: u64,
     rsp: u64,
     context: *const Arm64EcContext,
+    continue_rip: u64,
+    continue_tf: bool,
+    redirected: bool,
+    baseline: GuestState,
 }
 
 #[repr(C)]
@@ -167,8 +170,10 @@ impl ThreadState {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
         }
-        self.import_context(context);
-        self.import_exception_resume();
+        if !self.import_redirected_continue() {
+            self.import_context(context);
+            self.import_exception_resume();
+        }
         self.context.rip = resolve_entry_target(self.context.rip);
         let target = self.run_until_native();
         self.export_frame(frame);
@@ -191,7 +196,32 @@ impl ThreadState {
             rip,
             rsp,
             context: core::ptr::null(),
+            continue_rip: 0,
+            continue_tf: false,
+            redirected: false,
+            baseline: self.context.guest.clone(),
         });
+    }
+
+    pub(crate) fn redirect_exception_continue(&mut self, context: &mut Arm64EcContext) -> bool {
+        let Some(resume) = self.exceptions.last_mut() else {
+            return false;
+        };
+        if !core::ptr::eq(resume.context, context) {
+            return false;
+        }
+        resume.continue_rip = unsafe { context.read_u64(CONTEXT_RIP) };
+        let rflags = unsafe { context.read_u32(CONTEXT_EFLAGS) };
+        resume.continue_tf = rflags & TF as u32 != 0;
+        resume.redirected = true;
+        unsafe {
+            context.write_u32(CONTEXT_EFLAGS, rflags & !(TF as u32));
+            context.write_u64(
+                CONTEXT_RIP,
+                crate::abi::cross86_arm64ec_resume as *const () as u64,
+            );
+        }
+        true
     }
 
     pub(crate) fn patch_exception_context(&mut self, context: &mut Arm64EcContext) {
@@ -212,10 +242,12 @@ impl ThreadState {
     }
 
     fn import_exception_resume(&mut self) {
-        let Some(resume) = self.exceptions.last().copied() else {
+        let Some(resume) = self.exceptions.last() else {
             return;
         };
-        if let Some(context) = unsafe { resume.context.as_ref() } {
+        let flags = resume.flags;
+        let context = resume.context;
+        if let Some(context) = unsafe { context.as_ref() } {
             if unsafe { context.read_u64(CONTEXT_RIP) } != self.context.rip
                 || unsafe { context.read_u64(CONTEXT_GPRS[4]) } != self.context.gpr[4]
             {
@@ -224,8 +256,34 @@ impl ThreadState {
             self.import_ymm(context);
         }
         self.exceptions.pop();
-        self.context.arithmetic_flags =
-            (self.context.arithmetic_flags & !(PF | AF) as u32) | resume.flags;
+        self.context.arithmetic_flags = (self.context.arithmetic_flags & !(PF | AF) as u32) | flags;
+    }
+
+    fn import_redirected_continue(&mut self) -> bool {
+        let Some(resume) = self.exceptions.last() else {
+            return false;
+        };
+        if !resume.redirected {
+            return false;
+        }
+        let context = resume.context;
+        let continue_rip = resume.continue_rip;
+        let continue_tf = resume.continue_tf;
+        let flags = resume.flags;
+        let baseline = resume.baseline.clone();
+        let context = unsafe { context.as_ref() }
+            .unwrap_or_else(|| unreachable!("redirected continuation retains its context"));
+        self.context.guest = baseline;
+        self.import_context(context);
+        self.context.rip = continue_rip;
+        if continue_tf {
+            self.context.rflags_system |= TF;
+        } else {
+            self.context.rflags_system &= !TF;
+        }
+        self.exceptions.pop();
+        self.context.arithmetic_flags = (self.context.arithmetic_flags & !(PF | AF) as u32) | flags;
+        true
     }
 
     fn run_until_native(&mut self) -> DispatchTarget {
@@ -470,9 +528,10 @@ impl ThreadState {
                 self.context.xmm[index] = unsafe { context.read_xmm(index) };
             }
             self.context.ymm_hi.fill([0; 16]);
-            if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
-                self.import_ymm(context);
-            }
+        }
+
+        if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
+            self.import_ymm(context);
         }
     }
 

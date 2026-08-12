@@ -119,6 +119,17 @@ impl Arm64EcContext {
     }
 
     #[inline]
+    pub unsafe fn write_u64(&mut self, offset: usize, value: u64) {
+        unsafe {
+            self.bytes
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u64>()
+                .write_unaligned(value);
+        }
+    }
+
+    #[inline]
     pub unsafe fn read_xmm(&self, index: usize) -> [u8; 16] {
         let mut value = [0_u8; 16];
         unsafe {

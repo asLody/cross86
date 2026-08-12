@@ -57,6 +57,12 @@ pub struct ExceptionRecord {
     exception_information: [usize; 15],
 }
 
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut ExceptionRecord,
+    context: *mut Arm64EcContext,
+}
+
 #[derive(Copy, Clone)]
 struct GuestException {
     record: ExceptionRecord,
@@ -429,6 +435,33 @@ fn floating_exception(cause: Option<ExceptionCause>) -> u32 {
     }
 }
 
+pub(crate) fn install_continue_handler() -> usize {
+    unsafe { RtlAddVectoredContinueHandler(0, cross86_continue_handler) as usize }
+}
+
+pub(crate) fn remove_continue_handler(handler: usize) {
+    if handler != 0 {
+        unsafe {
+            RtlRemoveVectoredContinueHandler(handler as *mut c_void);
+        }
+    }
+}
+
+unsafe extern "system" fn cross86_continue_handler(pointers: *mut ExceptionPointers) -> i32 {
+    let Some(pointers) = (unsafe { pointers.as_mut() }) else {
+        return 0;
+    };
+    let Some(context) = (unsafe { pointers.context.as_mut() }) else {
+        return 0;
+    };
+    let cpu_area = current_cpu_area();
+    let Some(state) = (unsafe { thread::from_cpu_area(cpu_area) }) else {
+        return 0;
+    };
+    let _ = state.redirect_exception_continue(context);
+    0
+}
+
 unsafe fn set_guest_exception_context(
     dispatcher: usize,
     state: &mut ThreadState,
@@ -635,4 +668,12 @@ unsafe extern "C" {
     static cross86_bitmap_word_load: u8;
     static cross86_dispatch_bitmap_load: u8;
     fn NtContinueNative(context: *mut Arm64Context, alertable: u8) -> i32;
+}
+
+unsafe extern "system" {
+    fn RtlAddVectoredContinueHandler(
+        first: u32,
+        handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+    ) -> *mut c_void;
+    fn RtlRemoveVectoredContinueHandler(handler: *mut c_void) -> u32;
 }
