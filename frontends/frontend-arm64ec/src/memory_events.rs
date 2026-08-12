@@ -87,9 +87,6 @@ pub fn begin(kind: EventKind, range: Option<MemoryRange>) -> bool {
     }
     events.begin(kind, range);
     crate::memory::invalidate_code_range_cache(range.map(|range| (range.start, range.end)));
-    if let Some(process) = crate::process::get() {
-        process.begin_code_event();
-    }
     true
 }
 
@@ -98,11 +95,6 @@ pub fn finish(kind: EventKind) -> Option<Option<MemoryRange>> {
     let event = (events.suppression_depth == 0)
         .then(|| events.finish(kind))
         .flatten();
-    if event.is_some()
-        && let Some(process) = crate::process::get()
-    {
-        process.end_code_event();
-    }
     event
 }
 

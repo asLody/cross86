@@ -3,6 +3,9 @@
 
 .equ DISPATCH_FRAME_SIZE, 0x460
 .equ ENTRY_FRAME_SIZE, 0x190
+.equ GUEST_GPRS, 0x180
+.equ GUEST_FLAGS, 0x208
+.equ GUEST_XMM, 0x2f0
 
 #ifdef __arm64ec__
 .macro native_func name

@@ -232,7 +232,6 @@ impl EntryGuard {
 pub(crate) struct RuntimeStubs {
     words: Vec<u32>,
     dispatch_offset: u32,
-    live_offset: u32,
     link_offset: u32,
     resolver_offset: u32,
     indirect_miss_offset: u32,
@@ -249,10 +248,6 @@ impl RuntimeStubs {
         let dispatch_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         emit_dispatch_entry(&mut words, afp)
-            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
-        let live_offset =
-            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        emit_live_entry(&mut words, afp)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
@@ -311,7 +306,6 @@ impl RuntimeStubs {
         Self {
             words,
             dispatch_offset,
-            live_offset,
             link_offset,
             resolver_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
@@ -333,11 +327,6 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn dispatch_entry(&self, base: u64) -> u64 {
         base + self.dispatch_offset as u64
-    }
-
-    #[inline]
-    pub(crate) const fn live_entry(&self, base: u64) -> u64 {
-        base + self.live_offset as u64
     }
 
     #[inline]
@@ -1638,22 +1627,6 @@ fn emit_dispatch_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
     Ok(())
 }
 
-fn emit_live_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
-    emit_dispatch_save(words);
-    emit_dispatch_fp_save(words);
-    words.push(enc::ldr_uoff(
-        1,
-        CALLRET_SP.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
-    ));
-    emit_guest_aux_flags_load(words)?;
-    emit_guest_fp_enter(words, afp)?;
-    append_jit(words, |writer| jit!(writer; msr S3_3_C4_C2_0, X(14)))?;
-    words.push(enc::br(TRANSFER_VALUE.into()));
-    Ok(())
-}
-
 fn emit_dispatch_save(words: &mut Vec<u32>) {
     words.push(enc::stp_pre(
         1,
@@ -1750,24 +1723,6 @@ fn emit_guest_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
             eor W(ABI_SCRATCH), W(CODEGEN_RESULT), #1;
             bfi W(CACHE_ADDR), W(ABI_SCRATCH), #29, #1;
             msr S3_3_C4_C2_0, X(CACHE_ADDR)
-        )
-    })?;
-    Ok(())
-}
-
-fn emit_guest_aux_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    words.push(enc::ldr_uoff(
-        0,
-        CODEGEN_RESULT.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
-    ));
-    append_jit(words, |writer| {
-        jit!(writer;
-            ubfx W(FLAG_AF), W(CODEGEN_RESULT), #4, #1;
-            lsl W(FLAG_AF), W(FLAG_AF), #4;
-            ubfx W(FLAG_PF), W(CODEGEN_RESULT), #2, #1;
-            eor W(FLAG_PF), W(FLAG_PF), #1
         )
     })?;
     Ok(())

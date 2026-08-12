@@ -72,10 +72,8 @@ impl FrontendThread for Arm64EcThread {
 type JitThread = EngineThread<'static, Backend, Arm64EcFrontend, Arm64EcThread>;
 
 pub struct ThreadState {
-    live_entry: LiveEntry,
     runner: JitThread,
     pub context: GuestContext,
-    completed: Option<ExecutionResult>,
     exceptions: Vec<ExceptionResume>,
     memory_events: UnsafeCell<ThreadEvents>,
 }
@@ -91,41 +89,6 @@ struct ExceptionResume {
     baseline: GuestState,
 }
 
-#[repr(C)]
-struct LiveEntry {
-    target: u64,
-    epoch: *const process::CodeEpoch,
-    sequence: u64,
-}
-
-impl LiveEntry {
-    fn new(epoch: &'static process::CodeEpoch) -> Self {
-        Self {
-            target: 0,
-            epoch,
-            sequence: 0,
-        }
-    }
-
-    fn publish(&mut self, target: u64) {
-        self.target = 0;
-        if let Some(sequence) =
-            unsafe { self.epoch.as_ref() }.and_then(process::CodeEpoch::snapshot)
-        {
-            self.sequence = sequence;
-            self.target = target;
-        }
-    }
-}
-
-const _: () = {
-    use core::mem::offset_of;
-
-    assert!(offset_of!(LiveEntry, target) == 0);
-    assert!(offset_of!(LiveEntry, epoch) == 8);
-    assert!(offset_of!(LiveEntry, sequence) == 16);
-};
-
 impl ThreadState {
     pub fn new() -> Self {
         let process = process::initialize();
@@ -133,10 +96,8 @@ impl ThreadState {
         initialize_guest_state(&mut context);
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         Self {
-            live_entry: LiveEntry::new(process.code_epoch()),
             runner: process.engine.new_thread(Arm64EcThread),
             context,
-            completed: None,
             exceptions: Vec::with_capacity(2),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
         }
@@ -147,17 +108,6 @@ impl ThreadState {
         self.import_frame(target, frame);
         let target = self.run_until_native();
         self.export_frame(frame);
-        self.publish_live_entry();
-        target
-    }
-
-    pub fn resume_host_execution(&mut self, host_exit_raw: u64) -> DispatchTarget {
-        self.completed = Some(
-            self.runner
-                .complete_host_execution(&mut self.context, host_exit_raw)
-                .unwrap_or_else(|error| panic!("ARM64EC cached execution failed: {error}")),
-        );
-        let target = self.run_until_native();
         target
     }
 
@@ -177,17 +127,7 @@ impl ThreadState {
         self.context.rip = resolve_entry_target(self.context.rip);
         let target = self.run_until_native();
         self.export_frame(frame);
-        self.publish_live_entry();
         target
-    }
-
-    fn publish_live_entry(&mut self) {
-        self.live_entry
-            .publish(self.context.runtime.scratch.jit_live_entry);
-    }
-
-    pub(crate) fn live_entry_ptr(&mut self) -> *mut c_void {
-        core::ptr::from_mut(&mut self.live_entry).cast()
     }
 
     pub(crate) fn save_exception(&mut self, rip: u64, rsp: u64) {
@@ -288,13 +228,6 @@ impl ThreadState {
 
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
-            if let Some(result) = self.completed.take() {
-                if let ControlFlow::Break(target) = self.handle_execution(result, false, false) {
-                    return target;
-                }
-                continue;
-            }
-
             match classify_code_target(self.context.rip) {
                 CodeTarget::Arm64Ec(address) => return DispatchTarget::arm64ec(address),
                 CodeTarget::X64(address) => self.context.rip = address,
@@ -621,16 +554,6 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_live(
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
     state.run_live(target, frame)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_arm64ec_dispatch_exit(
-    host_exit_raw: u64,
-    cpu_area: *mut CpuArea,
-) -> DispatchTarget {
-    let state = unsafe { from_cpu_area(cpu_area) }
-        .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    state.resume_host_execution(host_exit_raw)
 }
 
 #[unsafe(no_mangle)]

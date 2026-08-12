@@ -84,7 +84,7 @@ pub extern "system" fn ThreadInit() -> i32 {
     cpu_area.emulator_data[1] = state as *mut thread::ThreadState as *mut c_void;
     cpu_area.emulator_data[2] = cross86_arm64ec_enter as *const () as *mut c_void;
     cpu_area.emulator_data[3] = cross86_arm64ec_resume as *const () as *mut c_void;
-    cpu_area.emulator_data_inline = state.live_entry_ptr() as u64;
+    cpu_area.emulator_data_inline = 0;
     cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
 
     if let Some(context) = unsafe { cpu_area.context_amd64.as_mut() } {
