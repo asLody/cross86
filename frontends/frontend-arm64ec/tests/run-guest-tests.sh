@@ -58,6 +58,7 @@ install -m 0644 \
   -Wl,--image-base,0x180000000 -Wl,--disable-dynamicbase -o "$out/reload-b.dll"
 "$cc" "$guest/module-reload.c" -O2 -o "$out/module-reload.exe"
 "$cc" "$guest/callback.c" -O2 -o "$out/callback.exe"
+"$cc" "$guest/abi-callback.c" "$guest/abi-callback.S" -O2 -o "$out/abi-callback.exe"
 "$cc" "$guest/callback.c" -O2 -Wl,--image-base,0x700000000000 \
   -Wl,--disable-dynamicbase -o "$out/callback-alias.exe"
 "$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
@@ -104,6 +105,7 @@ for item in \
   cross-process-smc:54 \
   module-reload:58 \
   callback:55 \
+  abi-callback:76 \
   callback-alias:55 \
   misaligned-call:56 \
   xstate:48 \
