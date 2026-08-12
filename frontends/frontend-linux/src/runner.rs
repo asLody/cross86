@@ -18,7 +18,8 @@ use runtime::execution::{
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, GuestMode};
 use runtime::helpers::{
-    XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, integer_divide, restore_legacy_state,
+    XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, cross86_xsavec, integer_divide,
+    restore_legacy_state,
     save_legacy_state, xsave_area_size,
 };
 
@@ -817,7 +818,15 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 ExitTag::Xsave | ExitTag::Xrstor => {
                     let address = execution.exit_record.arg1;
                     let write = exit_tag == ExitTag::Xsave;
-                    let helper = if write { cross86_xsave } else { cross86_xrstor };
+                    let helper = if write {
+                        if execution.exit_record.reserved != 0 {
+                            cross86_xsavec
+                        } else {
+                            cross86_xsave
+                        }
+                    } else {
+                        cross86_xrstor
+                    };
                     if let Some(fault) =
                         execute_xstate(&self.process, guest_context, address, write, helper)
                     {

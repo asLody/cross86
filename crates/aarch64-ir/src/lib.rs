@@ -53,6 +53,7 @@ pub use state::{StateSlot, StateWrite};
 pub use superblock::{
     Block, BranchCondition, BranchTarget, Edge, ExitReason, ExitTarget, Instruction,
     LegacyStateFormat, SuperBlock, SyscallAbi, Terminator, TerminatorKind, TrapKind, Value,
+    XsaveFormat,
     ValueDef, X87Exception,
 };
 pub use types::{GuestMode, MemoryOrder, Signedness, Type};

@@ -7,7 +7,7 @@ use aarch64_codegen::{
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
-    X87Exception,
+    X87Exception, XsaveFormat as IrXsaveFormat,
 };
 use iced_x86::FlowControl;
 use runtime::callret::CALLRET_STACK_ENTRY_SIZE;
@@ -1416,6 +1416,11 @@ fn emit_exit_record(
         }),
         _ => None,
     };
+    let xsave_format = match exit.reason() {
+        ExitReason::Xsave(IrXsaveFormat::Standard) => Some(0_u16),
+        ExitReason::Xsave(IrXsaveFormat::Compact) => Some(1_u16),
+        _ => None,
+    };
     let target = match exit.target() {
         CompiledExitTarget::None => {
             let target = exit.guest_ip().unwrap_or(decoded.guest_end());
@@ -1432,7 +1437,7 @@ fn emit_exit_record(
         exit.reason(),
         ExitReason::Cpuid
             | ExitReason::Xgetbv
-            | ExitReason::Xsave
+            | ExitReason::Xsave(_)
             | ExitReason::Xrstor
             | ExitReason::StateSave(_)
             | ExitReason::StateRestore(_)
@@ -1451,7 +1456,7 @@ fn emit_exit_record(
         let argument_in_arg1 = divide.is_some()
             || matches!(
                 exit.reason(),
-                ExitReason::Xsave
+                ExitReason::Xsave(_)
                     | ExitReason::Xrstor
                     | ExitReason::StateSave(_)
                     | ExitReason::StateRestore(_)
@@ -1498,6 +1503,7 @@ fn emit_exit_record(
         .map(|operation| u32::from(operation.encode()))
         .or_else(|| environment_call_id.map(u32::from))
         .or_else(|| legacy_state_format.map(|format| u32::from(format as u16)))
+        .or_else(|| xsave_format.map(u32::from))
         .unwrap_or(0);
     let header =
         u32::from(exit_tag(exit, decoded) as u8) | (u32::from(flags) << 8) | (detail << 16);
@@ -1689,7 +1695,7 @@ fn exit_tag(exit: CompiledExit, decoded: &DecodedSuperBlock) -> ExitTag {
         ExitReason::Syscall(_) => ExitTag::Syscall,
         ExitReason::Cpuid => ExitTag::Cpuid,
         ExitReason::Xgetbv => ExitTag::Xgetbv,
-        ExitReason::Xsave => ExitTag::Xsave,
+        ExitReason::Xsave(_) => ExitTag::Xsave,
         ExitReason::Xrstor => ExitTag::Xrstor,
         ExitReason::StateSave(_) => ExitTag::StateSave,
         ExitReason::StateRestore(_) => ExitTag::StateRestore,

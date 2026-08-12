@@ -885,8 +885,8 @@ fn execute_program(
     use runtime::execution::{EngineError, ExitTag, IntegerDivide, LegacyStateFormat};
     use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
     use runtime::helpers::{
-        cross86_xrstor, cross86_xsave, integer_divide, restore_legacy_state, save_legacy_state,
-        xsave_area_size, XSAVE_AREA_ALIGNMENT,
+        cross86_xrstor, cross86_xsave, cross86_xsavec, integer_divide, restore_legacy_state,
+        save_legacy_state, xsave_area_size, XSAVE_AREA_ALIGNMENT,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1034,7 +1034,11 @@ fn execute_program(
                     Ok(host_address) => {
                         unsafe {
                             if write {
-                                cross86_xsave(guest, host_address);
+                                if exit.reserved != 0 {
+                                    cross86_xsavec(guest, host_address);
+                                } else {
+                                    cross86_xsave(guest, host_address);
+                                }
                             } else {
                                 cross86_xrstor(guest, host_address);
                             }
@@ -3310,6 +3314,45 @@ mod tests {
                 &[0; 8],
                 "{mode:?} must not write the XSAVE header"
             );
+        }
+    }
+
+    #[test]
+    fn run_cross86_aligned_xsavec_writes_compact_header() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x2000,
+            mem_layout: MemoryLayout::ReadWrite,
+            mxcsr: 0x1f80,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 7; // RFBM: x87|SSE|AVX
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base;
+        request.code_bytes[..3].copy_from_slice(&[0x0f, 0xc7, 0x27]); // xsavec [rdi]
+        request.code_len = 3;
+        request.instruction_starts[0] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(
+                !response.faulted,
+                "{mode:?} faulted at rip={:#x} trap={}",
+                response.fault_rip, response.fault_trap
+            );
+            let xstate_bv = u64::from_le_bytes(response.mem_out[0x200..0x208].try_into().unwrap());
+            let xcomp_bv = u64::from_le_bytes(response.mem_out[0x208..0x210].try_into().unwrap());
+            assert_eq!(xstate_bv, 7, "{mode:?} XSTATE_BV");
+            assert_eq!(xcomp_bv, 1 << 63 | 7, "{mode:?} XCOMP_BV must be compacted");
         }
     }
 

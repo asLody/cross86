@@ -249,7 +249,7 @@ pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
         | InstClass::Syscall
         | InstClass::Cpuid
         | InstClass::Xgetbv
-        | InstClass::Xsave
+        | InstClass::Xsave(_)
         | InstClass::Xrstor
         | InstClass::StateSave(_)
         | InstClass::StateRestore(_)

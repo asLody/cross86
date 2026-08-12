@@ -121,10 +121,11 @@ pub(super) fn classify(code: Code, operands: Operands<'_>) -> Option<InstClass> 
             | Code::Xsave64_mem
             | Code::Xsaveopt_mem
             | Code::Xsaveopt64_mem
-            | Code::Xsavec_mem
-            | Code::Xsavec64_mem
     ) {
-        return Some(InstClass::Xsave);
+        return Some(InstClass::Xsave(aarch64_ir::XsaveFormat::Standard));
+    }
+    if matches!(code, Code::Xsavec_mem | Code::Xsavec64_mem) {
+        return Some(InstClass::Xsave(aarch64_ir::XsaveFormat::Compact));
     }
     if matches!(code, Code::Xrstor_mem | Code::Xrstor64_mem) {
         return Some(InstClass::Xrstor);

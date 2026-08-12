@@ -315,9 +315,9 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             },
             transfer: Transfer::None,
         },
-        InstClass::Xsave => Flow::Jump {
+        InstClass::Xsave(format) => Flow::Jump {
             target: Target::Exit {
-                reason: ExitReason::Xsave,
+                reason: ExitReason::Xsave(format),
                 value: ExitValue::Address,
             },
             transfer: Transfer::StateAddress,

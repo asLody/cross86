@@ -5,7 +5,8 @@ use runtime::context::GuestContext;
 use runtime::execution::{ExitRecord, ExitTag, LegacyStateFormat};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::helpers::{
-    XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, restore_legacy_state, save_legacy_state,
+    XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, cross86_xsavec, restore_legacy_state,
+    save_legacy_state,
     xrstor_components, xsave_area_size,
 };
 
@@ -76,7 +77,11 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
             if let Some(format) = legacy {
                 save_legacy_state(context, buffer.address(), format, 16);
             } else {
-                cross86_xsave(context, buffer.address());
+                if exit.reserved != 0 {
+                    cross86_xsavec(context, buffer.address());
+                } else {
+                    cross86_xsave(context, buffer.address());
+                }
             }
         }
         if ntdll::write_memory(address, buffer.as_ref()).is_err() {

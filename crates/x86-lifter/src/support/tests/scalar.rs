@@ -107,12 +107,30 @@ fn classifies_scalar_and_control_families_exactly() {
     );
     assert_eq!(instruction_class(Code::Cpuid), InstClass::Cpuid);
     assert_eq!(instruction_class(Code::Xgetbv), InstClass::Xgetbv);
-    assert_eq!(instruction_class(Code::Xsave_mem), InstClass::Xsave);
-    assert_eq!(instruction_class(Code::Xsave64_mem), InstClass::Xsave);
-    assert_eq!(instruction_class(Code::Xsaveopt_mem), InstClass::Xsave);
-    assert_eq!(instruction_class(Code::Xsaveopt64_mem), InstClass::Xsave);
-    assert_eq!(instruction_class(Code::Xsavec_mem), InstClass::Xsave);
-    assert_eq!(instruction_class(Code::Xsavec64_mem), InstClass::Xsave);
+    assert_eq!(
+        instruction_class(Code::Xsave_mem),
+        InstClass::Xsave(aarch64_ir::XsaveFormat::Standard)
+    );
+    assert_eq!(
+        instruction_class(Code::Xsave64_mem),
+        InstClass::Xsave(aarch64_ir::XsaveFormat::Standard)
+    );
+    assert_eq!(
+        instruction_class(Code::Xsaveopt_mem),
+        InstClass::Xsave(aarch64_ir::XsaveFormat::Standard)
+    );
+    assert_eq!(
+        instruction_class(Code::Xsaveopt64_mem),
+        InstClass::Xsave(aarch64_ir::XsaveFormat::Standard)
+    );
+    assert_eq!(
+        instruction_class(Code::Xsavec_mem),
+        InstClass::Xsave(aarch64_ir::XsaveFormat::Compact)
+    );
+    assert_eq!(
+        instruction_class(Code::Xsavec64_mem),
+        InstClass::Xsave(aarch64_ir::XsaveFormat::Compact)
+    );
     assert_eq!(instruction_class(Code::Xrstor_mem), InstClass::Xrstor);
     assert_eq!(instruction_class(Code::Xrstor64_mem), InstClass::Xrstor);
     for code in [Code::Fxsave_m512byte, Code::Fxsave64_m512byte] {

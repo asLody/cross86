@@ -510,6 +510,7 @@ instruction_classes! {
         IntegerDivide(aarch64_ir::Signedness),
         StateSave(aarch64_ir::LegacyStateFormat),
         StateRestore(aarch64_ir::LegacyStateFormat),
+        Xsave(aarch64_ir::XsaveFormat),
         Loop(LoopSem),
         Trap(aarch64_ir::TrapKind),
     }
@@ -524,7 +525,6 @@ instruction_classes! {
         Syscall,
         Cpuid,
         Xgetbv,
-        Xsave,
         Xrstor,
         EnvironmentCall,
         SoftwareInterrupt,
@@ -650,6 +650,15 @@ impl ClassOperand for aarch64_ir::LegacyStateFormat {
         write_line(
             output,
             format_args!("    InstClass::{class}(aarch64_ir::LegacyStateFormat::{self:?}),"),
+        );
+    }
+}
+
+impl ClassOperand for aarch64_ir::XsaveFormat {
+    fn write_class(self, class: &str, output: &mut String) {
+        write_line(
+            output,
+            format_args!("    InstClass::{class}(aarch64_ir::XsaveFormat::{self:?}),"),
         );
     }
 }

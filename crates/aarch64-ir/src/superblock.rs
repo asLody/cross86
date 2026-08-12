@@ -110,7 +110,7 @@ pub enum ExitReason {
     Syscall(SyscallAbi),
     Cpuid,
     Xgetbv,
-    Xsave,
+    Xsave(XsaveFormat),
     Xrstor,
     StateSave(LegacyStateFormat),
     StateRestore(LegacyStateFormat),
@@ -130,6 +130,14 @@ pub enum LegacyStateFormat {
     Fx,
     X87Word,
     X87Dword,
+}
+
+/// XSAVE-family image format. XSAVEC uses the compacted header.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum XsaveFormat {
+    Standard,
+    Compact,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
