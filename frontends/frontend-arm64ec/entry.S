@@ -12,6 +12,7 @@
 .equ RUNTIME_RET_MASK, 0x08
 .equ RUNTIME_EXIT, 0x10
 .equ RUNTIME_FAULT, 0x30
+.equ RUNTIME_CALLRET_SP, 0xf0
 .equ CPU_LIVE_ENTRY, 0x50
 .equ LIVE_TARGET, 0x00
 .equ LIVE_EPOCH, 0x08
@@ -130,6 +131,11 @@ ec_entry cross86_arm64ec_enter
   ldr x15, [x17, #0x30]
   ldr x10, [x15, #GUEST_SYSTEM_FLAGS]
   tbnz x10, #8, cross86_live_miss
+  ldr x11, [x15, #RUNTIME_CALLRET_SP]
+  cbz x11, cross86_live_miss
+  ldr x11, [x11]
+  cmp x11, x9
+  b.ne cross86_live_miss
   ldr x10, [x15, #RUNTIME_RET_CACHE]
   cbz x10, cross86_live_miss
   eor x13, x9, x9, lsr #16

@@ -368,9 +368,7 @@ fn invalidate_range(range: Option<MemoryRange>) {
     let Some(process) = process::get() else {
         return;
     };
-    process
-        .engine
-        .invalidate_guest_range(range.start, range.end);
+    process.invalidate_code(range.start, range.end);
 }
 
 fn invalidate_code(address: *const c_void, size: usize) {

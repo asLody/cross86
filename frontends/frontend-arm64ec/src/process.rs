@@ -133,6 +133,14 @@ impl Process {
         self.code_epoch.end();
     }
 
+    pub(crate) fn invalidate_code(&self, start: u64, end: u64) -> usize {
+        self.begin_code_event();
+        crate::memory::invalidate_code_range_cache(Some((start, end)));
+        let removed = self.engine.invalidate_guest_range(start, end);
+        self.end_code_event();
+        removed
+    }
+
     pub fn register_thread(&self, id: usize, state: *mut core::ffi::c_void) -> bool {
         let mut threads = self.threads.lock();
         if self.terminating.load(Ordering::Acquire) || threads.iter().any(|thread| thread.id == id)
@@ -165,7 +173,9 @@ impl Process {
 
     pub fn finish_termination(&self) {
         self.begin_termination();
+        self.begin_code_event();
         self.engine.invalidate_all();
+        self.end_code_event();
     }
 }
 

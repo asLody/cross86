@@ -53,5 +53,11 @@ int main(void) {
     uintptr_t second_base = (uintptr_t)second;
     int value = second_value();
     FreeLibrary(second);
-    return first_base == second_base && value == 0x22 ? 58 : 6;
+    if (first_base != second_base) {
+        return 6;
+    }
+    if (value != 0x22) {
+        return 7;
+    }
+    return 58;
 }

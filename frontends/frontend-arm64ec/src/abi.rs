@@ -19,6 +19,7 @@ const _: () = {
     assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
     assert!(GuestContextLayout::EXIT == 0x10);
     assert!(GuestContextLayout::FAULT == 0x30);
+    assert!(GuestContextLayout::CALLRET_STACK_PTR == 0xf0);
     assert!(GuestContextLayout::JIT_DISPATCH_ENTRY == 0x138);
 };
 
