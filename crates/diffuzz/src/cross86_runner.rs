@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use backend_aarch64::{
+    cpuid::{cross86_cpuid_helper, CpuidTable},
     Aarch64Backend, FpAccuracy, RegisterConstraints, TranslationOptions, TsoMode,
-    cpuid::{CpuidTable, cross86_cpuid_helper},
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig, CodeHeapPlatform};
 use runtime::compile::CodeSource;
@@ -18,7 +18,7 @@ use runtime::frontend::{
 use runtime::memory::ExecutableRange;
 use runtime::memory::FrontendMemoryError;
 
-use crate::state::{FpRegisterFormat, GPR_COUNT, STACK_WINDOW_SIZE, TestRequest, TestResponse};
+use crate::state::{FpRegisterFormat, TestRequest, TestResponse, GPR_COUNT, STACK_WINDOW_SIZE};
 
 /// A smaller, non-contiguous register file used to expose allocation-sensitive
 /// lowering while preserving the production runtime ABI and scratch banks.
@@ -884,7 +884,10 @@ fn execute_program(
     use runtime::context::Gpr;
     use runtime::execution::{EngineError, ExitTag, IntegerDivide, LegacyStateFormat};
     use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
-    use runtime::helpers::{integer_divide, restore_legacy_state, save_legacy_state};
+    use runtime::helpers::{
+        cross86_xrstor, cross86_xsave, integer_divide, restore_legacy_state, save_legacy_state,
+        xsave_area_size, XSAVE_AREA_ALIGNMENT,
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum StepBudget {
@@ -1005,6 +1008,72 @@ fn execute_program(
             let xcr0 = cpuid_table.xcr0();
             guest.gpr[Gpr::Rax.index()] = xcr0 & 0xffff_ffff;
             guest.gpr[Gpr::Rdx.index()] = xcr0 >> 32;
+            if guest.rip == inst_end_rip {
+                return Ok(ExecutionOutcome::Completed);
+            }
+            continue;
+        }
+
+        if matches!(exit_tag, ExitTag::Xsave | ExitTag::Xrstor) {
+            let exit = result.exit_record;
+            let address = exit.arg1;
+            let write = exit_tag == ExitTag::Xsave;
+            let area_size = usize::try_from(xsave_area_size(guest))
+                .unwrap_or_else(|_| unreachable!("XSAVE area fits usize"));
+            let fault = if address & (XSAVE_AREA_ALIGNMENT - 1) != 0 {
+                Some(SynchronousFault::exception(TrapVector::Gp))
+            } else {
+                let host_address = stack_region
+                    .host_address(address, area_size, write)
+                    .or_else(|_| {
+                        mem_region
+                            .ok_or(GuestRangeError::Unmapped)?
+                            .host_address(address, area_size, write)
+                    });
+                match host_address {
+                    Ok(host_address) => {
+                        unsafe {
+                            if write {
+                                cross86_xsave(guest, host_address);
+                            } else {
+                                cross86_xrstor(guest, host_address);
+                            }
+                        }
+                        let fault = core::mem::take(&mut guest.runtime.fault);
+                        fault.is_generated().then_some(fault)
+                    }
+                    Err(error) => {
+                        let present = error == GuestRangeError::Protection;
+                        let error_code = u16::from(present) | (u16::from(write) << 1) | (1 << 2);
+                        let cause = if present {
+                            ExceptionCause::MemoryProtection
+                        } else {
+                            ExceptionCause::MemoryUnmapped
+                        };
+                        Some(SynchronousFault::with_cause(
+                            TrapVector::Pf,
+                            cause,
+                            error_code,
+                        ))
+                    }
+                }
+            };
+            if let Some(fault) = fault {
+                guest.rip = exit.rip;
+                return Ok(ExecutionOutcome::Fault {
+                    signal: isa_tests::linux_exception::signal(fault).unwrap_or(0),
+                    generated: fault.is_generated(),
+                    trap_number: fault.trap_number,
+                    si_code: isa_tests::linux_exception::si_code(fault),
+                    error_code: fault.error_code,
+                    fault_rip: exit.rip,
+                    fault_addr: if fault.trap_number == TrapVector::Pf as u8 {
+                        address
+                    } else {
+                        0
+                    },
+                });
+            }
             if guest.rip == inst_end_rip {
                 return Ok(ExecutionOutcome::Completed);
             }
@@ -1294,12 +1363,12 @@ fn code_heap_platform() -> CodeHeapPlatform {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::{
-        ALLOCATION_STRESS_CONSTRAINTS, Cross86Error, Cross86Runner, Cross86RunnerOptions,
-        cross86_test_guard, host_page_size, run_cross86,
+        cross86_test_guard, host_page_size, run_cross86, Cross86Error, Cross86Runner,
+        Cross86RunnerOptions, ALLOCATION_STRESS_CONSTRAINTS,
     };
     use crate::generate::guest_rsp;
-    use crate::state::{GPR_COUNT, MemoryLayout, STACK_WINDOW_SIZE, TestRequest, TestResponse};
-    use backend_aarch64::{FpAccuracy, TscClock, cpuid::CpuidTable};
+    use crate::state::{MemoryLayout, TestRequest, TestResponse, GPR_COUNT, STACK_WINDOW_SIZE};
+    use backend_aarch64::{cpuid::CpuidTable, FpAccuracy, TscClock};
     use runtime::code::BlockBudget;
     use runtime::context::Gpr;
     use runtime::fault::TrapVector;
@@ -1614,11 +1683,7 @@ mod tests {
                 "{mode:?} memory"
             );
             assert_eq!(response.gpr[0], xor, "{mode:?} RAX");
-            assert_eq!(
-                response.rflags & 0x8c5,
-                0,
-                "{mode:?} CF/PF/ZF/SF/OF"
-            );
+            assert_eq!(response.rflags & 0x8c5, 0, "{mode:?} CF/PF/ZF/SF/OF");
         }
     }
 
@@ -1697,8 +1762,7 @@ mod tests {
         request.gpr[4] = guest_rsp(request.guest_mode);
         request.gpr[7] = mem_base + 0x80;
         request.mem_init[0x1174..0x1178].copy_from_slice(&old.to_le_bytes());
-        request.code_bytes[..8]
-            .copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x8f, 0xf4, 0x10, 0x00, 0x00]);
+        request.code_bytes[..8].copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x8f, 0xf4, 0x10, 0x00, 0x00]);
         request.code_len = 8;
         request.instruction_starts[0] = 1;
 
@@ -1746,9 +1810,8 @@ mod tests {
         request.gpr[14] = r14;
         request.mem_init[..8].copy_from_slice(&0x1111_1111_1111_1111_u64.to_le_bytes());
         // lock xadd qword [rdi], r14 ; lock xadd qword [rsi], r10
-        request.code_bytes[..10].copy_from_slice(&[
-            0xf0, 0x4c, 0x0f, 0xc1, 0x37, 0xf0, 0x4c, 0x0f, 0xc1, 0x16,
-        ]);
+        request.code_bytes[..10]
+            .copy_from_slice(&[0xf0, 0x4c, 0x0f, 0xc1, 0x37, 0xf0, 0x4c, 0x0f, 0xc1, 0x16]);
         request.code_len = 10;
         request.instruction_starts[0] = 1;
         request.instruction_starts[5] = 1;
@@ -3190,6 +3253,64 @@ mod tests {
         assert_eq!(&image[2..4], &request.fp_status.to_le_bytes());
         assert_eq!(&image[0x18..0x1c], &request.mxcsr.to_le_bytes());
         assert_eq!(&image[0xa0..0xb0], &request.xmm[0]);
+    }
+
+    #[test]
+    fn run_cross86_unaligned_xsavec_is_general_protection() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let rbp = 0xe36b_09bc_e280_049b;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x2000,
+            mem_layout: MemoryLayout::ReadWrite,
+            rflags: 0x10e97,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 7;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[5] = rbp;
+        // [rdi+0x20] is 32 mod 64. xsavec [rdi+0x20] ; shl rbp, 0x32
+        request.gpr[7] = mem_base + 0x80;
+        request.code_bytes[..8].copy_from_slice(&[0x0f, 0xc7, 0x67, 0x20, 0x48, 0xc1, 0xe5, 0x32]);
+        request.code_len = 8;
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[4] = 1;
+
+        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(response.faulted, "{mode:?} should fault");
+            assert_eq!(
+                response.fault_signal,
+                isa_tests::linux_exception::SIGSEGV,
+                "{mode:?} signal"
+            );
+            assert_eq!(response.fault_trap, TrapVector::Gp as u8, "{mode:?} trap");
+            assert_eq!(
+                response.fault_si_code,
+                isa_tests::linux_exception::SI_KERNEL,
+                "{mode:?} si_code"
+            );
+            assert_eq!(response.fault_addr, 0, "{mode:?} #GP has no linear address");
+            assert_eq!(response.gpr[5], rbp, "{mode:?} SHL must not retire");
+            assert_eq!(
+                response.rflags & 0x8d5,
+                0x10e97 & 0x8d5,
+                "{mode:?} XSAVEC must not write flags"
+            );
+            assert_eq!(
+                &response.mem_out[0x2a0..0x2a8],
+                &[0; 8],
+                "{mode:?} must not write the XSAVE header"
+            );
+        }
     }
 
     #[test]
