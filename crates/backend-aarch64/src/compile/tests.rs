@@ -101,6 +101,14 @@ fn compile_error(bytes: &[u8]) -> crate::BackendError {
 }
 
 #[test]
+fn compiles_x87_copy_push() {
+    compile(&[
+        0xd9, 0xc1, // fld st(1)
+        0xc3, // ret
+    ]);
+}
+
+#[test]
 fn interrupt_poll_is_emitted_at_the_primary_entry() {
     let output = compile_with(
         &[0x90, 0xc3],

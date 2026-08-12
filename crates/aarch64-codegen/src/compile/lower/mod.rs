@@ -22,7 +22,7 @@ use super::output::{
     CompiledTsoPatch, Emission, RecoveryImmediate,
 };
 use super::source_map::SourceMapBuilder;
-use super::{CompileConfig, CompileError, CompiledExit, LoweringSite, StateBindings};
+use super::{CallClobbers, CompileConfig, CompileError, CompiledExit, LoweringSite, StateBindings};
 use crate::{GprClass, Register, RegisterClass, RegisterSet, VectorClass};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -31,12 +31,10 @@ pub(super) enum AllocationMode {
     BlockLocal,
 }
 
-pub(super) fn word_overhead(instruction: Instruction) -> usize {
-    match instruction.opcode() {
-        Opcode::X87Push
-        | Opcode::X87PushConstant
-        | Opcode::X87CopyPush
-        | Opcode::X87LoadInteger => 48,
+pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobbers) -> usize {
+    let lowering = match instruction.opcode() {
+        Opcode::X87Push | Opcode::X87PushConstant | Opcode::X87LoadInteger => 48,
+        Opcode::X87CopyPush => 52,
         Opcode::X87BinaryValue | Opcode::X87BinaryInteger | Opcode::X87StoreStack => 64,
         Opcode::X87CompareStack
         | Opcode::X87CompareValue
@@ -65,7 +63,38 @@ pub(super) fn word_overhead(instruction: Instruction) -> usize {
         | Opcode::X87Complex => 16,
         Opcode::PackedStringCompareImplicit | Opcode::PackedStringCompareExplicit => 192,
         _ => 0,
-    }
+    };
+    let (native_calls, results) = match instruction.opcode() {
+        Opcode::X87CopyPush => (2, 0),
+        Opcode::X87Push
+        | Opcode::X87PushConstant
+        | Opcode::X87StoreStack
+        | Opcode::X87StoreMemory
+        | Opcode::X87LoadExtended
+        | Opcode::X87LoadPackedBcd
+        | Opcode::X87StoreExtended
+        | Opcode::X87StorePackedBcd
+        | Opcode::X87LoadEnvironment
+        | Opcode::X87StoreEnvironment
+        | Opcode::X87LoadInteger
+        | Opcode::X87StoreInteger
+        | Opcode::X87ConditionalMove
+        | Opcode::X87Complex
+        | Opcode::X87Unary => (1, 0),
+        Opcode::X87Stack
+            if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {
+                operation.action() == aarch64_ir::X87StackAction::Exchange
+                    && operation.index() != aarch64_ir::X87StackIndex::TOP
+            }) =>
+        {
+            (1, 0)
+        }
+        Opcode::UnsignedDivideWide => (1, 0),
+        Opcode::LoadSegmentLimit => (1, 2),
+        _ => (0, 0),
+    };
+
+    lowering + native_calls * call::CallFrame::maximum_words(call_clobbers, results)
 }
 
 pub(super) struct Emitter<'a, 'code> {

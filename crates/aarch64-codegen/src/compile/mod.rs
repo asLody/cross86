@@ -803,7 +803,7 @@ pub fn compile_value<B: StateBindings>(
     let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
     let capacity = reserved_body_word_offset
         .saturating_add(retained.saturating_mul(16))
-        .saturating_add(lowering_word_overhead(superblock))
+        .saturating_add(lowering_word_overhead(superblock, config.call_clobbers()))
         .saturating_add(8)
         .max(1);
     let mut words = vec![0; capacity];
@@ -852,7 +852,7 @@ pub fn compile_with<B: StateBindings>(
         .and_then(|count| count.checked_mul(16))
         .ok_or(CompileError::CodeTooLarge)?;
     let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
-    let lowering_words = lowering_word_overhead(superblock);
+    let lowering_words = lowering_word_overhead(superblock, config.call_clobbers());
     let capacity = reserved_body_word_offset
         .saturating_add(
             retained
@@ -920,12 +920,12 @@ pub fn compile_with<B: StateBindings>(
     Ok(code)
 }
 
-fn lowering_word_overhead(superblock: &SuperBlock) -> usize {
+fn lowering_word_overhead(superblock: &SuperBlock, call_clobbers: CallClobbers) -> usize {
     superblock
         .instruction_slice()
         .iter()
         .copied()
-        .map(lower::word_overhead)
+        .map(|instruction| lower::word_overhead(instruction, call_clobbers))
         .sum()
 }
 

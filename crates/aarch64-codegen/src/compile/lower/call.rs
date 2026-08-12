@@ -33,6 +33,19 @@ impl CallResult {
 }
 
 impl CallFrame {
+    pub(super) fn maximum_words(clobbers: CallClobbers, results: usize) -> usize {
+        let link = Gpr::new(30).unwrap_or_else(|| unreachable!("x30 is an AArch64 GPR"));
+        let clobbers = CallClobbers::new(clobbers.gprs.with(link), clobbers.vectors);
+        let result_moves = match results {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            _ => unreachable!("native helpers return at most two GPR values"),
+        };
+
+        15 + clobbers.gprs.len() as usize * 2 + clobbers.vectors.len() as usize * 2 + result_moves
+    }
+
     pub(super) fn open(
         writer: &mut CodeWriter<'_>,
         clobbers: CallClobbers,
