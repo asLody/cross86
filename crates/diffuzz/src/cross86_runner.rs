@@ -3325,6 +3325,55 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_non_rep_scas_fault_preserves_count_and_destination() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            ..TestRequest::default()
+        };
+        let count = 0x2D92_DC69_999A_FCF5;
+        let destination = 0x0100_0000_0000_0000;
+        request.gpr[1] = count;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = destination;
+        request.code_bytes[0] = 0xAE; // scasb
+        request.code_len = 1;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(response.faulted);
+        assert_eq!(response.fault_signal, 11);
+        assert_eq!(response.gpr[1], count);
+        assert_eq!(response.gpr[7], destination);
+    }
+
+    #[test]
+    fn run_cross86_non_rep_cmps_fault_preserves_count_and_indices() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            ..TestRequest::default()
+        };
+        let count = 0xB84C_F068_7880_DD74;
+        let source = 0x0100_0000_0000_0000;
+        let destination = 0x0200_0000_0000_0000;
+        request.gpr[1] = count;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[6] = source;
+        request.gpr[7] = destination;
+        request.code_bytes[0] = 0xA6; // cmpsb
+        request.code_len = 1;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(response.faulted);
+        assert_eq!(response.fault_signal, 11);
+        assert_eq!(response.gpr[1], count);
+        assert_eq!(response.gpr[6], source);
+        assert_eq!(response.gpr[7], destination);
+    }
+
+    #[test]
     fn persistent_runner_fnstsw_ax_preserves_summary_bit_in_exported_ax() {
         let _guard = cross86_test_guard();
         assert_persistent_runner_fnstsw_ax_preserves_summary_bit();

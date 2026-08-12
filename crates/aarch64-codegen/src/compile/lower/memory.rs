@@ -1927,12 +1927,16 @@ impl LowerCtx<'_, '_, '_> {
             (StateSlot::Gpr(7), address_out, address_width),
             (StateSlot::Gpr(1), count_out, address_width),
         ];
+        let progress = match control.repeat() {
+            StringRepeat::None => &progress[..1],
+            StringRepeat::WhileEqual | StringRepeat::WhileNotEqual => &progress[..],
+        };
         self.record_string_memory(
             fault,
             MemoryAccessKind::Load,
             access,
             Some(flag_snapshot),
-            &progress,
+            progress,
         )?;
 
         self.compare_string_element(size, value, loaded)?;
@@ -2066,12 +2070,16 @@ impl LowerCtx<'_, '_, '_> {
                 (StateSlot::Gpr(7), destination_out, address_width),
                 (StateSlot::Gpr(1), count_out, address_width),
             ];
+            let progress = match control.repeat() {
+                StringRepeat::None => &progress[..2],
+                StringRepeat::WhileEqual | StringRepeat::WhileNotEqual => &progress[..],
+            };
             self.record_string_memory(
                 fault,
                 MemoryAccessKind::Load,
                 access,
                 Some(flag_snapshot),
-                &progress,
+                progress,
             )?;
         }
         self.advance_address(source_out, address_width, step)?;
