@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use runtime::compile::CodeSource;
+use runtime::compile::{CodeSource, StaticTarget};
 use runtime::frontend::Frontend;
 use runtime::memory::{ExecutableRange, FrontendMemoryError, MemoryPerms};
 use spin::RwLock;
@@ -202,6 +202,13 @@ impl CodeSource for Arm64EcFrontend {
         }
         read_process_memory(guest_rip, dst)
     }
+
+    fn classify_static_target(&self, guest_rip: u64) -> StaticTarget {
+        match crate::abi::classify_code_target(guest_rip) {
+            crate::abi::CodeTarget::Arm64Ec(_) => StaticTarget::Native,
+            crate::abi::CodeTarget::X64(_) => StaticTarget::Translated,
+        }
+    }
 }
 
 impl Frontend for Arm64EcFrontend {
@@ -328,6 +335,11 @@ pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
     CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
     cache.invalidate(range);
     permissions.invalidate(range);
+}
+
+#[inline]
+pub(crate) fn mapping_sequence() -> u64 {
+    CODE_RANGE_SEQUENCE.load(Ordering::Acquire)
 }
 
 fn cached_memory_perms(address: u64) -> Result<MemoryPerms, FrontendMemoryError> {

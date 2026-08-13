@@ -50,6 +50,11 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
         }
         self.inner.read_code(guest_rip, dst)
     }
+
+    #[inline]
+    fn classify_static_target(&self, guest_rip: u64) -> crate::backend::StaticTarget {
+        self.inner.classify_static_target(guest_rip)
+    }
 }
 
 #[inline]

@@ -189,6 +189,12 @@ unsafe fn reset_inner(
         return ResetAction::Continue;
     }
     if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && native.pc == ptr::addr_of!(cross86_dynamic_bitmap_load) as u64
+    {
+        native.pc = native.x[10];
+        return ResetAction::Continue;
+    }
+    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
         && native.pc == ptr::addr_of!(cross86_bitmap_word_load) as u64
     {
         native.pc = ptr::addr_of!(cross86_bitmap_word_missing) as u64;
@@ -670,6 +676,7 @@ unsafe extern "C" {
     static cross86_bitmap_word_missing: u8;
     static cross86_bitmap_word_load: u8;
     static cross86_dispatch_bitmap_load: u8;
+    static cross86_dynamic_bitmap_load: u8;
     fn NtContinueNative(context: *mut Arm64Context, alertable: u8) -> i32;
 }
 

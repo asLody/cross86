@@ -8,7 +8,8 @@ use crate::cache::CacheKey;
 use crate::context::GuestContext;
 use crate::engine::link::{jit_miss_resolve, jit_miss_restore};
 use crate::engine::{
-    BlockOrigin, Engine, EngineError, EngineThread, ExecutionResult, ResolveStrategy,
+    BlockOrigin, Engine, EngineError, EngineThread, ExecutionResult, PreparedExecution,
+    ResolveStrategy,
 };
 use crate::fault::{ExecutionFault, SynchronousFault};
 use crate::helpers::{HelperPair128, HelperTable};
@@ -387,58 +388,93 @@ where
         result
     }
 
+    pub fn prepare_block_execution(
+        &mut self,
+        guest_context: &mut GuestContext,
+    ) -> Result<PreparedExecution, EngineError<B::Error>> {
+        debug_assert!(!self.pending_code_write.requires_instruction_retry());
+
+        let guest_mode = self.guest_mode_for_context(guest_context);
+        let context = self.refresh_translation_context(guest_context);
+        let request = CompileRequest::new(guest_context.rip).with_guest_mode(guest_mode);
+        let engine = self.engine;
+        let block_origin = self.resolve_block_in(request, context)?;
+        let block = block_origin.into_block();
+        {
+            // Keep only the cache lookup and L1 publication in one
+            // invalidation snapshot. Compilation must not hold this guard:
+            // it allocates and can re-enter Windows memory notifications.
+            let _cache_read = engine.cache.read_guard();
+            let key = CacheKey {
+                guest_rip: request.guest_rip,
+                domain: engine.domain_for_context(guest_mode, context),
+            };
+            let current = engine
+                .cache
+                .lookup(key)
+                .is_some_and(|entry| entry.block == block);
+            if current && self.can_link_transfer(guest_context, guest_mode) {
+                let _ = self.update_fast_cache_entry(block);
+            } else {
+                self.clear_fast_transfer_caches();
+            }
+        }
+
+        self.prepare_guest_context(guest_context);
+        guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
+        guest_context.runtime.exit = ExitRecord::default();
+        guest_context.runtime.fault = SynchronousFault::default();
+        self.frontend_thread.enter_translated_code();
+        Ok(PreparedExecution {
+            block_origin,
+            block,
+        })
+    }
+
+    pub fn complete_block_execution(
+        &mut self,
+        guest_context: &mut GuestContext,
+        prepared: PreparedExecution,
+        host_exit_raw: u64,
+    ) -> Result<ExecutionResult, EngineError<B::Error>> {
+        self.frontend_thread.leave_translated_code();
+        let result = decode_execution_result(
+            guest_context,
+            prepared.block_origin,
+            prepared.block,
+            &self.engine.frontend,
+            host_exit_raw,
+        )?;
+        self.capture_live_callret_stack_after_host_exit(guest_context);
+        if result.exit_record.exit_tag() == Some(ExitTag::CodeChanged) {
+            let guest_rip = result.exit_record.rip;
+            if !self.engine.handle_code_mismatch(guest_rip) {
+                return Err(EngineError::UntrackedCodeChange { guest_rip });
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn complete_native_transfer(&mut self, guest_context: &mut GuestContext) {
+        self.frontend_thread.leave_translated_code();
+        self.capture_live_callret_stack_after_host_exit(guest_context);
+    }
+
     pub fn run_block(
         &mut self,
         guest_context: &mut GuestContext,
     ) -> Result<ExecutionResult, EngineError<B::Error>> {
-        debug_assert!(!self.pending_code_write.requires_instruction_retry());
-
         loop {
-            let guest_mode = self.guest_mode_for_context(guest_context);
-            let context = self.refresh_translation_context(guest_context);
-            let request = CompileRequest::new(guest_context.rip).with_guest_mode(guest_mode);
-            let engine = self.engine;
-            let block_origin = match self.resolve_block_in(request, context) {
-                Ok(block_origin) => block_origin,
+            let prepared = match self.prepare_block_execution(guest_context) {
+                Ok(prepared) => prepared,
                 Err(error) => {
-                    return compile_error_result(&engine.backend, guest_context, error);
+                    return compile_error_result(&self.engine.backend, guest_context, error);
                 }
             };
-            let block = block_origin.into_block();
-            {
-                // Keep only the cache lookup and L1 publication in one
-                // invalidation snapshot. Compilation must not hold this guard:
-                // it allocates and can re-enter Windows memory notifications.
-                let _cache_read = engine.cache.read_guard();
-                let key = CacheKey {
-                    guest_rip: request.guest_rip,
-                    domain: engine.domain_for_context(guest_mode, context),
-                };
-                let current = engine
-                    .cache
-                    .lookup(key)
-                    .is_some_and(|entry| entry.block == block);
-                if current && self.can_link_transfer(guest_context, guest_mode) {
-                    let _ = self.update_fast_cache_entry(block);
-                } else {
-                    self.clear_fast_transfer_caches();
-                }
-            }
-
-            self.prepare_guest_context(guest_context);
-            guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
-            self.frontend_thread.enter_translated_code();
-            let result =
-                finish_block_execution(guest_context, block_origin, block, &self.engine.frontend);
-            self.frontend_thread.leave_translated_code();
-            let result = result?;
-            self.capture_live_callret_stack_after_host_exit(guest_context);
+            let host_exit_raw = run_host_block_entry(prepared.block, guest_context);
+            let result = self.complete_block_execution(guest_context, prepared, host_exit_raw)?;
             if result.exit_record.exit_tag() != Some(ExitTag::CodeChanged) {
                 return Ok(result);
-            }
-            let guest_rip = result.exit_record.rip;
-            if !self.engine.handle_code_mismatch(guest_rip) {
-                return Err(EngineError::UntrackedCodeChange { guest_rip });
             }
         }
     }

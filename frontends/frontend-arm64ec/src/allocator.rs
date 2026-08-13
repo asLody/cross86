@@ -3,7 +3,7 @@ use core::cmp;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use crate::ntdll;
+use crate::{failure, ntdll};
 
 struct ProcessHeap;
 
@@ -70,8 +70,8 @@ unsafe impl GlobalAlloc for ProcessHeap {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    ntdll::terminate_process(0xc000_0409_u32 as i32)
+fn panic(info: &PanicInfo<'_>) -> ! {
+    failure::panic(info)
 }
 
 const fn size_of<T>() -> usize {

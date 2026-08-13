@@ -21,6 +21,8 @@ const _: () = {
     assert!(GuestContextLayout::FAULT == 0x30);
     assert!(GuestContextLayout::CALLRET_STACK_PTR == 0xf0);
     assert!(GuestContextLayout::JIT_DISPATCH_ENTRY == 0x138);
+    assert!(GuestContextLayout::JIT_DYNAMIC_TRANSFER == 0x140);
+    assert!(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY == 0x148);
 };
 
 pub const CONTEXT_FLAGS: usize = 0x30;
@@ -166,7 +168,7 @@ impl Default for EntryFrame {
 #[repr(C)]
 pub struct DispatchTarget {
     pub address: u64,
-    pub native: u64,
+    pub kind: u64,
 }
 
 const _: () = {
@@ -174,14 +176,32 @@ const _: () = {
 };
 
 impl DispatchTarget {
+    pub const ARM64EC: u64 = 0;
+    pub const NATIVE: u64 = 1;
+    pub const TRANSLATED: u64 = 2;
+
     #[inline]
     pub const fn arm64ec(address: u64) -> Self {
-        Self { address, native: 0 }
+        Self {
+            address,
+            kind: Self::ARM64EC,
+        }
     }
 
     #[inline]
     pub const fn native(address: u64) -> Self {
-        Self { address, native: 1 }
+        Self {
+            address,
+            kind: Self::NATIVE,
+        }
+    }
+
+    #[inline]
+    pub const fn translated(address: u64) -> Self {
+        Self {
+            address,
+            kind: Self::TRANSLATED,
+        }
     }
 }
 
@@ -376,7 +396,9 @@ const _: () = {
 };
 
 unsafe extern "C" {
+    pub fn cross86_arm64ec_dynamic_transfer();
     pub fn cross86_arm64ec_enter();
+    pub fn cross86_arm64ec_native_exit();
     pub fn cross86_arm64ec_resume();
 }
 

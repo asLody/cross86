@@ -49,6 +49,11 @@ impl CodeSource for InputRecorder<'_> {
         });
         result
     }
+
+    #[inline]
+    fn classify_static_target(&self, guest_rip: u64) -> runtime::compile::StaticTarget {
+        self.source.classify_static_target(guest_rip)
+    }
 }
 
 const fn memory_error(error: FrontendMemoryError) -> MemoryError {

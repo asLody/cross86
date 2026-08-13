@@ -391,6 +391,14 @@ pub enum FrontendMemoryError {
     Fault,
 }
 
+/// Execution domain selected for a statically known control-flow target.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum StaticTarget {
+    #[default]
+    Translated,
+    Native,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
 pub struct MemoryPerms(u8);
 
@@ -465,6 +473,15 @@ pub trait CodeSource: Sync {
     ) -> Result<ExecutableRange, FrontendMemoryError>;
 
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError>;
+
+    /// Classify a statically known control-flow target.
+    ///
+    /// Most frontends translate every guest target. Hybrid frontends can mark
+    /// targets that must leave translated execution and resume native code.
+    #[inline]
+    fn classify_static_target(&self, _guest_rip: u64) -> StaticTarget {
+        StaticTarget::Translated
+    }
 }
 
 /// Process-wide services required by the runtime.

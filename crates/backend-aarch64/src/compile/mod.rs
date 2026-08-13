@@ -72,7 +72,6 @@ impl<'ctx> BlockCompiler<'ctx> {
             .as_ref()
             .map_or(source, |recorder| recorder as &dyn CodeSource);
         let decoded = self.decode(request, decode_frontend, buffers)?;
-        let input = recorder.map(InputRecorder::into_events);
         let decoded_at = read_counter(timed);
         let (mut ir, lift_timing) =
             self.lift_decoded(request, &decoded, source, &buffers.ir, timed)?;
@@ -112,8 +111,9 @@ impl<'ctx> BlockCompiler<'ctx> {
                 })?;
         let codegen_timing = code.timing().unwrap_or_default();
         let codegen_at = read_counter(timed);
-        let output = RuntimeAbi::lower(code, request, &decoded, guard)?;
+        let output = RuntimeAbi::lower(code, request, &decoded, guard, decode_frontend)?;
         let lowered_at = read_counter(timed);
+        let input = recorder.map(InputRecorder::into_events);
         if let Some(observer) = self.observer {
             let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
             observer.compiled(CompileRecord {
@@ -353,7 +353,7 @@ fn is_cross_block_use(
         .is_some_and(|owner| owner != block)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
 #[inline]
 fn read_host_counter() -> u64 {
     let value;
@@ -367,7 +367,7 @@ fn read_host_counter() -> u64 {
     value
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
 #[inline]
 const fn read_host_counter() -> u64 {
     0

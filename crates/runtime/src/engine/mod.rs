@@ -72,6 +72,20 @@ pub struct ExecutionResult {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PreparedExecution {
+    block_origin: BlockOrigin,
+    block: CompiledBlock,
+}
+
+impl PreparedExecution {
+    #[must_use]
+    #[inline]
+    pub const fn entry_addr(self) -> u64 {
+        self.block.entry_addr()
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EngineError<E> {
     InvalidBlockRange,
     Backend(E),

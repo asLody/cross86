@@ -158,14 +158,14 @@ pub struct RuntimeState {
     pub callret_stack_base: u64,
     pub callret_stack_guard_start: u64,
     pub callret_stack_end: u64,
-    pub callret_host_sp_base: u64,
+    pub native_exit: u64,
     pub helper_table_ptr: u64,
     pub cpuid_table_ptr: u64,
     pub jit_runtime_context: u64,
     pub jit_miss_resolver_fn: u64,
     pub jit_dispatch_entry: u64,
-    pub jit_resolver_entry: u64,
-    pub jit_link_entry: u64,
+    pub jit_dynamic_transfer: u64,
+    pub jit_native_exit_entry: u64,
     pub jit_indirect_miss_entry: u64,
     pub jit_call_miss_entry: u64,
     pub jit_return_miss_entry: u64,
@@ -239,14 +239,14 @@ impl Default for RuntimeState {
             callret_stack_base: 0,
             callret_stack_guard_start: 0,
             callret_stack_end: 0,
-            callret_host_sp_base: 0,
+            native_exit: 0,
             helper_table_ptr: 0,
             cpuid_table_ptr: 0,
             jit_runtime_context: 0,
             jit_miss_resolver_fn: 0,
             jit_dispatch_entry: 0,
-            jit_resolver_entry: 0,
-            jit_link_entry: 0,
+            jit_dynamic_transfer: 0,
+            jit_native_exit_entry: 0,
             jit_indirect_miss_entry: 0,
             jit_call_miss_entry: 0,
             jit_return_miss_entry: 0,
@@ -361,15 +361,15 @@ impl GuestContext {
         self.runtime.callret_stack_ptr = 0;
         self.runtime.callret_stack_base = 0;
         self.runtime.callret_stack_end = 0;
-        self.runtime.callret_host_sp_base = 0;
+        self.runtime.native_exit = 0;
         self.runtime.helper_table_ptr = 0;
         self.runtime.cpuid_table_ptr = 0;
         self.runtime.jit_runtime_context = 0;
         self.runtime.jit_miss_resolver_fn = 0;
         self.runtime.scratch.segment_limit_fn = 0;
         self.runtime.jit_dispatch_entry = 0;
-        self.runtime.jit_resolver_entry = 0;
-        self.runtime.jit_link_entry = 0;
+        self.runtime.jit_dynamic_transfer = 0;
+        self.runtime.jit_native_exit_entry = 0;
         self.runtime.jit_indirect_miss_entry = 0;
         self.runtime.jit_call_miss_entry = 0;
         self.runtime.jit_return_miss_entry = 0;
@@ -485,8 +485,7 @@ impl GuestContextLayout {
         Self::RUNTIME + offset_of!(RuntimeState, callret_stack_guard_start);
     pub const CALLRET_STACK_END: usize =
         Self::RUNTIME + offset_of!(RuntimeState, callret_stack_end);
-    pub const CALLRET_HOST_SP_BASE: usize =
-        Self::RUNTIME + offset_of!(RuntimeState, callret_host_sp_base);
+    pub const NATIVE_EXIT: usize = Self::RUNTIME + offset_of!(RuntimeState, native_exit);
     pub const HELPER_TABLE_PTR: usize = Self::RUNTIME + offset_of!(RuntimeState, helper_table_ptr);
     pub const CPUID_TABLE_PTR: usize = Self::RUNTIME + offset_of!(RuntimeState, cpuid_table_ptr);
     pub const JIT_RUNTIME_CONTEXT: usize =
@@ -497,9 +496,10 @@ impl GuestContextLayout {
         Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, segment_limit_fn);
     pub const JIT_DISPATCH_ENTRY: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_dispatch_entry);
-    pub const JIT_RESOLVER_ENTRY: usize =
-        Self::RUNTIME + offset_of!(RuntimeState, jit_resolver_entry);
-    pub const JIT_LINK_ENTRY: usize = Self::RUNTIME + offset_of!(RuntimeState, jit_link_entry);
+    pub const JIT_DYNAMIC_TRANSFER: usize =
+        Self::RUNTIME + offset_of!(RuntimeState, jit_dynamic_transfer);
+    pub const JIT_NATIVE_EXIT_ENTRY: usize =
+        Self::RUNTIME + offset_of!(RuntimeState, jit_native_exit_entry);
     pub const JIT_INDIRECT_MISS_ENTRY: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_indirect_miss_entry);
     pub const JIT_CALL_MISS_ENTRY: usize =
@@ -601,8 +601,7 @@ mod tests {
             (&ctx.runtime.callret_stack_base as *const u64).cast::<u8>() as usize - base;
         let callret_stack_end =
             (&ctx.runtime.callret_stack_end as *const u64).cast::<u8>() as usize - base;
-        let callret_host_sp_base =
-            (&ctx.runtime.callret_host_sp_base as *const u64).cast::<u8>() as usize - base;
+        let native_exit = (&ctx.runtime.native_exit as *const u64).cast::<u8>() as usize - base;
         let jit_miss_link_site =
             (&ctx.runtime.jit_miss_link_site as *const u64).cast::<u8>() as usize - base;
         let rng_state = (&ctx.runtime.rng_state as *const u64).cast::<u8>() as usize - base;
@@ -649,11 +648,8 @@ mod tests {
         assert!(callret_stack_ptr > GuestContextLayout::RET_CACHE_MASK);
         assert!(callret_stack_base > callret_stack_ptr);
         assert!(callret_stack_end > callret_stack_base);
-        assert_eq!(
-            callret_host_sp_base,
-            GuestContextLayout::CALLRET_HOST_SP_BASE
-        );
-        assert!(callret_host_sp_base > callret_stack_end);
+        assert_eq!(native_exit, GuestContextLayout::NATIVE_EXIT);
+        assert!(native_exit > callret_stack_end);
         assert_eq!(jit_miss_link_site, GuestContextLayout::JIT_MISS_LINK_SITE);
         assert!(jit_miss_link_site > GuestContextLayout::JIT_MISS_RESOLVER_FN);
         assert_eq!(rng_state, GuestContextLayout::RNG_STATE);

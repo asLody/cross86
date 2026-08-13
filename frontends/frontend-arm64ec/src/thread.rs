@@ -10,7 +10,7 @@ use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::FrontendThread;
 use runtime::helpers::integer_divide;
-use runtime::{EngineThread, ExecutionResult};
+use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
     Arm64EcContext, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
@@ -19,6 +19,7 @@ use crate::abi::{
     EntryFrame, classify_code_target, current_cpu_area, current_teb, resolve_entry_target,
 };
 use crate::exception;
+use crate::failure;
 use crate::memory::Arm64EcFrontend;
 use crate::memory_events::ThreadEvents;
 use crate::ntdll;
@@ -56,6 +57,13 @@ impl FrontendThread for Arm64EcThread {
         }
     }
 
+    fn prepare_guest_context(&self, guest_context: &mut GuestContext) {
+        guest_context.runtime.native_exit =
+            crate::abi::cross86_arm64ec_native_exit as *const () as u64;
+        guest_context.runtime.jit_dynamic_transfer =
+            crate::abi::cross86_arm64ec_dynamic_transfer as *const () as u64;
+    }
+
     fn can_link_transfer(
         &self,
         guest_context: &GuestContext,
@@ -71,9 +79,61 @@ impl FrontendThread for Arm64EcThread {
 
 type JitThread = EngineThread<'static, Backend, Arm64EcFrontend, Arm64EcThread>;
 
+const ENTRY_TARGET_CACHE_SIZE: usize = 256;
+const EMPTY_ENTRY_TARGET: u64 = u64::MAX;
+
+#[derive(Copy, Clone)]
+struct EntryTarget {
+    incoming: u64,
+    resolved: u64,
+}
+
+impl EntryTarget {
+    const EMPTY: Self = Self {
+        incoming: EMPTY_ENTRY_TARGET,
+        resolved: 0,
+    };
+}
+
+struct EntryTargetCache {
+    sequence: u64,
+    entries: [EntryTarget; ENTRY_TARGET_CACHE_SIZE],
+}
+
+impl EntryTargetCache {
+    fn new() -> Self {
+        Self {
+            sequence: crate::memory::mapping_sequence(),
+            entries: [EntryTarget::EMPTY; ENTRY_TARGET_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    fn resolve(&mut self, incoming: u64) -> u64 {
+        let sequence = crate::memory::mapping_sequence();
+        if self.sequence != sequence {
+            self.sequence = sequence;
+            self.entries.fill(EntryTarget::EMPTY);
+        }
+
+        let folded = incoming ^ (incoming >> 17);
+        let index = (folded as usize) & (ENTRY_TARGET_CACHE_SIZE - 1);
+        let entry = self.entries[index];
+        if entry.incoming == incoming {
+            return entry.resolved;
+        }
+
+        let resolved = resolve_entry_target(incoming);
+        self.entries[index] = EntryTarget { incoming, resolved };
+        resolved
+    }
+}
+
 pub struct ThreadState {
     runner: JitThread,
     pub context: GuestContext,
+    prepared: Option<PreparedExecution>,
+    entry_targets: EntryTargetCache,
     exceptions: Vec<ExceptionResume>,
     memory_events: UnsafeCell<ThreadEvents>,
 }
@@ -98,17 +158,95 @@ impl ThreadState {
         Self {
             runner: process.engine.new_thread(Arm64EcThread),
             context,
+            prepared: None,
+            entry_targets: EntryTargetCache::new(),
             exceptions: Vec::with_capacity(2),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
         }
     }
 
     pub fn run_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        let target = resolve_entry_target(target);
+        let target = self.entry_targets.resolve(target);
         self.import_frame(target, frame);
         let target = self.run_until_native();
         self.export_frame(frame);
         target
+    }
+
+    fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
+        self.finish_native_transfer();
+        let target = self.entry_targets.resolve(target);
+        self.import_frame(target, frame);
+        self.prepare_dispatch(frame)
+    }
+
+    fn begin_context(
+        &mut self,
+        context: &Arm64EcContext,
+        frame: &mut EntryFrame,
+    ) -> DispatchTarget {
+        self.finish_native_transfer();
+        {
+            let _callbacks = unsafe { CallbackGuard::enter() };
+            process_native_work();
+        }
+        if !self.import_redirected_continue() {
+            self.import_context(context);
+            self.import_exception_resume();
+        }
+        self.context.rip = self.entry_targets.resolve(self.context.rip);
+        self.prepare_dispatch(frame)
+    }
+
+    fn complete_dispatch(&mut self, host_exit: u64, frame: &mut EntryFrame) -> DispatchTarget {
+        let prepared = self
+            .prepared
+            .take()
+            .unwrap_or_else(|| panic!("ARM64EC dispatcher completed without a prepared block"));
+        let result = self
+            .runner
+            .complete_block_execution(&mut self.context, prepared, host_exit)
+            .unwrap_or_else(|error| failure::engine(&self.context, &error));
+        if let ControlFlow::Break(target) = self.handle_execution(result, false, false) {
+            self.export_frame(frame);
+            return target;
+        }
+        self.prepare_dispatch(frame)
+    }
+
+    fn prepare_dispatch(&mut self, frame: &mut EntryFrame) -> DispatchTarget {
+        loop {
+            match classify_code_target(self.context.rip) {
+                CodeTarget::Arm64Ec(address) => {
+                    if let Some(area) = unsafe { current_cpu_area().as_mut() } {
+                        area.in_syscall_callback = 0;
+                    }
+                    self.export_frame(frame);
+                    return DispatchTarget::arm64ec(address);
+                }
+                CodeTarget::X64(address) => self.context.rip = address,
+            }
+
+            if self.runner.code_write_retry_pending() || self.context.rflags_system & TF != 0 {
+                let target = self.run_until_native();
+                self.export_frame(frame);
+                return target;
+            }
+
+            let prepared = self
+                .runner
+                .prepare_block_execution(&mut self.context)
+                .unwrap_or_else(|error| failure::engine(&self.context, &error));
+            let entry = prepared.entry_addr();
+            self.prepared = Some(prepared);
+            return DispatchTarget::translated(entry);
+        }
+    }
+
+    fn finish_native_transfer(&mut self) {
+        if self.prepared.take().is_some() {
+            self.runner.complete_native_transfer(&mut self.context);
+        }
     }
 
     pub fn run_context(
@@ -124,7 +262,7 @@ impl ThreadState {
             self.import_context(context);
             self.import_exception_resume();
         }
-        self.context.rip = resolve_entry_target(self.context.rip);
+        self.context.rip = self.entry_targets.resolve(self.context.rip);
         let target = self.run_until_native();
         self.export_frame(frame);
         target
@@ -242,10 +380,9 @@ impl ThreadState {
                 } else if trap_flag_single_step {
                     self.runner.run_block_single_step(&mut self.context)
                 } else {
-                    process_native_work();
                     self.runner.run_block(&mut self.context)
                 }
-                .unwrap_or_else(|error| panic!("ARM64EC translation failed: {error}"))
+                .unwrap_or_else(|error| failure::engine(&self.context, &error))
             };
             if let ControlFlow::Break(target) =
                 self.handle_execution(result, code_write_retry, trap_flag_single_step)
@@ -550,6 +687,32 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_live(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cross86_arm64ec_dispatch_begin(
+    target: u64,
+    frame: *mut EntryFrame,
+    cpu_area: *mut CpuArea,
+) -> DispatchTarget {
+    let frame = unsafe { frame.as_mut() }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
+    let state = unsafe { from_cpu_area(cpu_area) }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    state.begin_live(target, frame)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cross86_arm64ec_dispatch_complete(
+    host_exit: u64,
+    frame: *mut EntryFrame,
+    cpu_area: *mut CpuArea,
+) -> DispatchTarget {
+    let frame = unsafe { frame.as_mut() }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
+    let state = unsafe { from_cpu_area(cpu_area) }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    state.complete_dispatch(host_exit, frame)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_arm64ec_dispatch_context(
     context: *const Arm64EcContext,
     frame: *mut EntryFrame,
@@ -562,6 +725,21 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context(
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
     state.run_context(context, frame)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cross86_arm64ec_dispatch_context_begin(
+    context: *const Arm64EcContext,
+    frame: *mut EntryFrame,
+    cpu_area: *mut CpuArea,
+) -> DispatchTarget {
+    let context = unsafe { context.as_ref() }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null context"));
+    let frame = unsafe { frame.as_mut() }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
+    let state = unsafe { from_cpu_area(cpu_area) }
+        .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    state.begin_context(context, frame)
 }
 
 pub fn into_raw(state: ThreadState) -> *mut c_void {

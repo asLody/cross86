@@ -12,6 +12,7 @@ mod call_checker;
 mod cpu;
 mod exception;
 mod exports;
+mod failure;
 mod memory;
 mod memory_events;
 mod ntdll;

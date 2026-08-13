@@ -24,7 +24,6 @@ const CURRENT_THREAD: *mut c_void = (usize::MAX - 1) as *mut c_void;
 const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
 const THREAD_BASIC_INFORMATION_CLASS: u32 = 0;
 const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0;
-const PROCESS_FEX_HARDWARE_TSO: u32 = 2000;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
 const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
@@ -414,18 +413,6 @@ pub fn process_pending_cross_process_work() {
     }
 }
 
-pub fn enable_hardware_tso() -> bool {
-    let enabled: i32 = 1;
-    unsafe {
-        NtSetInformationProcess(
-            CURRENT_PROCESS,
-            PROCESS_FEX_HARDWARE_TSO,
-            (&raw const enabled).cast(),
-            size_of::<i32>() as u32,
-        ) == 0
-    }
-}
-
 pub fn read_memory(address: u64, destination: &mut [u8]) -> Result<(), i32> {
     let mut read = 0;
     let status = unsafe {
@@ -708,12 +695,6 @@ unsafe extern "system" {
         information: *mut c_void,
         information_size: usize,
         return_size: *mut usize,
-    ) -> i32;
-    fn NtSetInformationProcess(
-        process: *mut c_void,
-        information_class: u32,
-        information: *const c_void,
-        information_size: u32,
     ) -> i32;
     fn NtReadVirtualMemory(
         process: *mut c_void,

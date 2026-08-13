@@ -17,6 +17,10 @@
   b "#\name"
 .endm
 
+.macro native_call name
+  bl "#\name"
+.endm
+
 .macro ec_entry name
 .global \name
 .global "#\name"
@@ -33,6 +37,10 @@
 
 .macro native_branch name
   b \name
+.endm
+
+.macro native_call name
+  bl \name
 .endm
 
 .macro ec_entry name
@@ -89,6 +97,25 @@ cross86_dispatch_bitmap_load:
   tbnz x16, #0, cross86_exit_to_ec
   b cross86_arm64ec_enter
 
+.global cross86_arm64ec_dynamic_transfer
+cross86_arm64ec_dynamic_transfer:
+  ldr x12, [x18, #0x60]
+  ldr x12, [x12, #0x368]
+  lsr x16, x13, #15
+  and x16, x16, #0x1fffffffffff8
+.global cross86_dynamic_bitmap_load
+cross86_dynamic_bitmap_load:
+  ldr x12, [x12, x16]
+  lsr x16, x13, #12
+  lsr x12, x12, x16
+  tbz x12, #0, 1f
+  cbz w11, 2f
+  mov x0, x8
+2:
+  br x14
+1:
+  br x10
+
 native_func cross86_ec_bitmap_word
 .global cross86_bitmap_word_load
 cross86_bitmap_word_load:
@@ -106,9 +133,53 @@ ExitToX64:
   str lr, [sp, #-8]!
 
 ec_entry cross86_arm64ec_enter
+  ldr x15, [x18, #0x1788]
+  ldr x12, [x15, #0x50]
+  cbnz x12, cross86_shadow_candidate
+  b cross86_regular_entry
+cross86_shadow_candidate:
+  ldr x16, [x15, #0x10]
+  cmp x12, x16
+  b.lo cross86_shadow_range_miss
+  ldr x16, [x15, #0x8]
+  cmp x12, x16
+  b.hs cross86_shadow_range_miss
+  ldr x16, [x12, #248]
+  mov x10, sp
+  cmp x16, x10
+  b.ne cross86_shadow_rsp_miss
+  ldr x28, [x15, #0x30]
+  ldr x17, [x28, #0xf0]
+  ldp x11, x13, [x17]
+  cmp x11, x9
+  b.ne cross86_shadow_rip_miss
+  add x17, x17, #16
+  str x17, [x28, #0xf0]
+  mov x8, x0
+  str xzr, [x15, #0x50]
+  mov w16, #1
+  strb w16, [x15]
+  strb wzr, [x15, #1]
+  mov x23, sp
+  mov sp, x12
+  ldr x12, [sp, #240]
+  br x12
+
+cross86_shadow_range_miss:
+  b cross86_abandon_native_return
+
+cross86_shadow_rsp_miss:
+  b cross86_abandon_native_return
+
+cross86_shadow_rip_miss:
+
+cross86_abandon_native_return:
+  str xzr, [x15, #0x50]
+
+cross86_regular_entry:
   mov x12, sp
   mrs x14, nzcv
-  ldr x17, [x18, #0x1788]
+  mov x17, x15
   mov w16, #1
   strb w16, [x17]
   ldr x16, [x17, #0x8]
@@ -137,10 +208,8 @@ ec_entry cross86_arm64ec_enter
   mov x0, x9
   mov x1, sp
   mov x2, x17
-  bl cross86_arm64ec_dispatch_live
-  mov x9, x0
-  mov x14, x1
-  b cross86_restore_frame
+  bl cross86_arm64ec_dispatch_begin
+  b cross86_dispatch_result
 
 .global BeginSimulation
 BeginSimulation:
@@ -154,13 +223,51 @@ BeginSimulation:
   ldr x0, [x17, #0x18]
   mov x1, sp
   mov x2, x17
-  bl cross86_arm64ec_dispatch_context
+  bl cross86_arm64ec_dispatch_context_begin
+  b cross86_dispatch_result
+
+ec_entry cross86_arm64ec_resume
+  b BeginSimulation
+
+cross86_dispatch_result:
+  cmp x1, #2
+  b.ne cross86_dispatch_finished
+  mov x19, sp
+  ldr x20, [x18, #0x1788]
+  mov x1, x0
+  ldr x2, [x20, #0x30]
+  mov x0, x1
+  mov x1, x2
+  native_call cross86_run_host_block
+  mov x1, x19
+  mov x2, x20
+  bl cross86_arm64ec_dispatch_complete
+  b cross86_dispatch_result
+
+cross86_dispatch_finished:
   mov x9, x0
   mov x14, x1
   b cross86_restore_frame
 
-ec_entry cross86_arm64ec_resume
-  b BeginSimulation
+.global cross86_arm64ec_native_exit
+cross86_arm64ec_native_exit:
+  ldr x17, [x18, #0x1788]
+  ldr x16, [sp, #240]
+  cbnz x16, 1f
+  str xzr, [x17, #0x50]
+  b 2f
+1:
+  mov x16, sp
+  str x16, [x17, #0x50]
+2:
+  strb wzr, [x17]
+  strb wzr, [x17, #1]
+  ldr x16, [x17, #0x20]
+  ldr w16, [x16]
+  cbnz w16, ExitFunctionSuspendPoint
+  mov sp, x23
+  mov x9, x13
+  b cross86_exit_to_ec
 
 cross86_restore_context:
   ldr x17, [x18, #0x1788]

@@ -15,7 +15,7 @@ use runtime::code::{
     CodeVersion, EntrypointTemplate, JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN,
     JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
-use runtime::compile::CompileRequest;
+use runtime::compile::{CodeSource, CompileRequest, StaticTarget};
 use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
 use runtime::execution::{
     EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitTag, IntegerDivide, LegacyStateFormat,
@@ -49,7 +49,9 @@ const HOST_VECTOR_SAVE_SLOTS: i32 = HOST_CALLEE_VECTORS.len() as i32 * 2;
 const HOST_FP_SAVE_SLOTS: i32 = 2;
 const HOST_FP_SAVE_SLOT: i32 = HOST_GPR_SAVE_SLOTS + HOST_VECTOR_SAVE_SLOTS;
 const HOST_FP_SAVE_OFFSET: i32 = HOST_FP_SAVE_SLOT * 8;
-const HOST_SAVE_SLOTS: i32 = HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS;
+const HOST_NATIVE_RESUME_SLOT: i32 = HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS;
+const HOST_RUNTIME_SAVE_SLOTS: i32 = if cfg!(target_arch = "arm64ec") { 2 } else { 0 };
+const HOST_SAVE_SLOTS: i32 = HOST_NATIVE_RESUME_SLOT + HOST_RUNTIME_SAVE_SLOTS;
 const ABI_ARG0: u8 = 0;
 const ABI_ARG1: u8 = 1;
 const ABI_ARG2: u8 = 2;
@@ -233,8 +235,7 @@ impl EntryGuard {
 pub(crate) struct RuntimeStubs {
     words: Vec<u32>,
     dispatch_offset: u32,
-    link_offset: u32,
-    resolver_offset: u32,
+    native_exit_offset: u32,
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
@@ -250,6 +251,58 @@ impl RuntimeStubs {
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         emit_dispatch_entry(&mut words, afp)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let native_exit_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_guest_fp_leave(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        emit_native_state_store(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let no_continuation = words.len();
+        words.push(enc::cbz(1, 30, 0));
+        let resume_address = words.len();
+        words.push(enc::adr(ABI_SCRATCH.into(), 0));
+        words.push(enc::str_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            31,
+            HOST_NATIVE_RESUME_SLOT as u32,
+        ));
+        let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
+        words.push(enc::add_imm(1, ABI_SCRATCH.into(), guest_rsp.into(), 8, 0));
+        words.push(enc::str_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            31,
+            (HOST_NATIVE_RESUME_SLOT + 1) as u32,
+        ));
+        let to_native = words.len();
+        words.push(enc::b(0));
+        let clear_continuation = words.len();
+        words.push(enc::str_uoff(1, 31, 31, HOST_NATIVE_RESUME_SLOT as u32));
+        let native_tail = words.len();
+        words[no_continuation] = enc::cbz(
+            1,
+            30,
+            branch19_delta(no_continuation, clear_continuation)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+        );
+        words[to_native] = enc::b(
+            branch_delta(to_native, native_tail)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+        );
+        emit_shared_tail(&mut words, GuestContextLayout::NATIVE_EXIT)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let native_resume = words.len();
+        words[resume_address] = enc::adr(
+            ABI_SCRATCH.into(),
+            adr_delta(resume_address, native_resume)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
+        );
+        emit_guest_pf_af_load(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        emit_guest_fp_enter(&mut words, afp)
+            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        words.push(enc::br(TRANSFER_VALUE.into()));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
@@ -260,10 +313,6 @@ impl RuntimeStubs {
             words.push(enc::b(0));
         }
         let resolver = words.len();
-        let link_offset =
-            byte_offset(resolver).unwrap_or_else(|_| unreachable!("shared code is small"));
-        let resolver_offset =
-            byte_offset(resolver).unwrap_or_else(|_| unreachable!("shared code is small"));
         for (_, veneer) in miss_veneers {
             words[veneer + 1] = enc::b(
                 branch_delta(veneer + 1, resolver)
@@ -307,8 +356,7 @@ impl RuntimeStubs {
         Self {
             words,
             dispatch_offset,
-            link_offset,
-            resolver_offset,
+            native_exit_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             call_miss_offset: byte_offset(miss_veneers[1].1)
@@ -331,13 +379,8 @@ impl RuntimeStubs {
     }
 
     #[inline]
-    pub(crate) const fn resolver_entry(&self, base: u64) -> u64 {
-        base + self.resolver_offset as u64
-    }
-
-    #[inline]
-    pub(crate) const fn link_entry(&self, base: u64) -> u64 {
-        base + self.link_offset as u64
+    pub(crate) const fn native_exit_entry(&self, base: u64) -> u64 {
+        base + self.native_exit_offset as u64
     }
 
     #[inline]
@@ -471,6 +514,7 @@ impl RuntimeAbi {
         request: CompileRequest,
         decoded: &DecodedSuperBlock,
         guard: Option<EntryGuard>,
+        source: &dyn CodeSource,
     ) -> Result<Aarch64CompileOutput, BackendError> {
         let CompiledCodeParts {
             mut words,
@@ -529,6 +573,36 @@ impl RuntimeAbi {
                 let stub = words.len();
                 words[branch] = enc::b(branch_delta(branch, stub)?);
                 emit_runtime_exit(&mut words, *exit, decoded, frame)?;
+                continue;
+            }
+            if let Some(target) = native_target(*exit, source) {
+                let stub = words.len();
+                words[branch] = enc::b(branch_delta(branch, stub)?);
+                if exit.reason() == ExitReason::Call {
+                    let return_rip = decoded
+                        .next_ip(exit.guest_ip())
+                        .ok_or(BackendError::EmptyBlock)?;
+                    let continuation = if return_rip == request.guest_rip {
+                        Some(body_start)
+                    } else {
+                        block_entries
+                            .iter()
+                            .find(|entry| entry.guest_ip() == return_rip)
+                            .map(|entry| body_start + entry.word_offset() as usize)
+                    };
+                    emit_native_call(
+                        &mut words,
+                        *exit,
+                        decoded,
+                        target,
+                        frame,
+                        continuation,
+                        &mut pending_links,
+                        code_word_offset,
+                    )?;
+                } else {
+                    emit_native_exit(&mut words, target, frame)?;
+                }
                 continue;
             }
             if exit.reason() == ExitReason::Return
@@ -840,6 +914,11 @@ fn link_target(exit: CompiledExit) -> Option<u64> {
     }
 }
 
+fn native_target(exit: CompiledExit, source: &dyn CodeSource) -> Option<u64> {
+    let target = link_target(exit)?;
+    (source.classify_static_target(target) == StaticTarget::Native).then_some(target)
+}
+
 fn cache_target(exit: CompiledExit) -> Option<Gpr> {
     match (exit.reason(), exit.target()) {
         (
@@ -1035,6 +1114,9 @@ fn try_emit_inline_call(
     links: &mut Vec<PendingLink>,
     site: CallPatch<'_>,
 ) -> Result<bool, BackendError> {
+    if cfg!(target_arch = "arm64ec") {
+        return Ok(false);
+    }
     let CallPatch {
         exit,
         decoded,
@@ -1159,12 +1241,20 @@ fn emit_cache_miss(
 ) -> Result<(), BackendError> {
     let target = cache_target(exit)
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
+    words.push(enc::orr_shifted(
+        1,
+        TRANSFER_VALUE.into(),
+        31,
+        target.index().into(),
+        0,
+        0,
+    ));
     if exit.reason() == ExitReason::Return {
-        emit_return_miss_record(words, exit, decoded, target)?;
+        emit_return_miss_record(words, exit, decoded, gpr(TRANSFER_VALUE))?;
     } else {
         words.push(enc::str_uoff(
             1,
-            target.index().into(),
+            TRANSFER_VALUE.into(),
             STATE_BASE.into(),
             scaled_offset(GuestContextLayout::RIP, 8)?,
         ));
@@ -1175,7 +1265,43 @@ fn emit_cache_miss(
         ExitReason::Return => GuestContextLayout::JIT_RETURN_MISS_ENTRY,
         _ => unreachable!("only dynamic transfer exits use target-cache miss entries"),
     };
-    emit_shared_tail(words, entry)
+    words.push(enc::ldr_uoff(
+        1,
+        CODEGEN_RESULT.into(),
+        STATE_BASE.into(),
+        scaled_offset(entry, 8)?,
+    ));
+    words.push(enc::ldr_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_DYNAMIC_TRANSFER, 8)?,
+    ));
+    let no_dynamic = words.len();
+    words.push(enc::cbz(1, ABI_SCRATCH.into(), 0));
+    words.push(enc::ldr_uoff(
+        1,
+        14,
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
+    ));
+    words.push(enc::movz(
+        0,
+        CACHE_ADDR.into(),
+        u32::from(exit.reason() == ExitReason::Return),
+        0,
+    ));
+    words.push(enc::movz(
+        1,
+        30,
+        u32::from(exit.reason() == ExitReason::Call),
+        0,
+    ));
+    words.push(enc::br(ABI_SCRATCH.into()));
+    let fallback = words.len();
+    words[no_dynamic] = enc::cbz(1, ABI_SCRATCH.into(), branch19_delta(no_dynamic, fallback)?);
+    words.push(enc::br(CODEGEN_RESULT.into()));
+    Ok(())
 }
 
 fn emit_return_miss_record(
@@ -1305,6 +1431,54 @@ fn emit_call(
     Ok(())
 }
 
+fn emit_native_call(
+    words: &mut Vec<u32>,
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+    target: u64,
+    frame: u32,
+    local_continuation: Option<usize>,
+    links: &mut Vec<PendingLink>,
+    code_start: usize,
+) -> Result<(), BackendError> {
+    emit_exit_prefix(words, frame);
+    let return_address = exit.return_address().ok_or(BackendError::ExitSite {
+        word_offset: exit.word_offset(),
+    })?;
+    let return_rip = decoded
+        .next_ip(exit.guest_ip())
+        .ok_or(BackendError::EmptyBlock)?;
+    let return_adr = words.len();
+    words.push(enc::adr(TRANSFER_VALUE.into(), 0));
+    words.push(enc::stp_pre(
+        1,
+        return_address.index().into(),
+        TRANSFER_VALUE.into(),
+        CALLRET_SP.into(),
+        -CALLRET_STEP,
+    ));
+    emit_u64(words, TRANSFER_VALUE, target);
+    words.push(enc::movz(1, 30, 1, 0));
+    emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
+
+    let continuation = match local_continuation {
+        Some(target) if frame == 0 => target,
+        Some(target) => {
+            let continuation = words.len();
+            emit_frame_open(words, frame);
+            let branch = words.len();
+            words.push(enc::b(branch_delta(branch, target)?));
+            continuation
+        }
+        None => words.len(),
+    };
+    words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
+    if local_continuation.is_none() {
+        links.push(emit_continuation(words, return_rip, code_start)?);
+    }
+    Ok(())
+}
+
 fn emit_ret(
     words: &mut Vec<u32>,
     exit: CompiledExit,
@@ -1375,6 +1549,13 @@ fn emit_runtime_exit(
     emit_exit_prefix(words, frame);
     emit_exit_record(words, exit, decoded)?;
     emit_shared_tail(words, GuestContextLayout::JIT_RETURN_ENTRY)
+}
+
+fn emit_native_exit(words: &mut Vec<u32>, target: u64, frame: u32) -> Result<(), BackendError> {
+    emit_exit_prefix(words, frame);
+    emit_u64(words, TRANSFER_VALUE, target);
+    words.push(enc::movz(1, 30, 0, 0));
+    emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)
 }
 
 fn emit_code_changed_exit(words: &mut Vec<u32>, guest_rip: u64) -> Result<(), BackendError> {
@@ -1630,7 +1811,21 @@ fn emit_link_miss(words: &mut Vec<u32>, site: usize) -> Result<(), BackendError>
         .checked_add(JIT_LINK_EXIT_PTR_TAG as i32)
         .ok_or(BackendError::CodeTooLarge)?;
     words.push(enc::adr(TRANSFER_VALUE.into(), tagged));
-    emit_shared_tail(words, GuestContextLayout::JIT_LINK_ENTRY)
+    words.push(enc::ldr_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_RETURN_MISS_ENTRY, 8)?,
+    ));
+    words.push(enc::add_imm(
+        1,
+        ABI_SCRATCH.into(),
+        ABI_SCRATCH.into(),
+        8,
+        0,
+    ));
+    words.push(enc::br(ABI_SCRATCH.into()));
+    Ok(())
 }
 
 fn emit_link_veneer(words: &mut Vec<u32>, code_start: usize) -> Result<usize, BackendError> {
@@ -1858,6 +2053,23 @@ fn emit_guest_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     Ok(())
 }
 
+fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    words.push(enc::ldr_uoff(
+        0,
+        CODEGEN_RESULT.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
+    ));
+    append_jit(words, |writer| {
+        jit!(writer;
+            ubfx W(FLAG_AF), W(CODEGEN_RESULT), #4, #1;
+            lsl W(FLAG_AF), W(FLAG_AF), #4;
+            ubfx W(FLAG_PF), W(CODEGEN_RESULT), #2, #1;
+            eor W(FLAG_PF), W(FLAG_PF), #1
+        )
+    })
+}
+
 fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
     let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
@@ -1889,6 +2101,21 @@ fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
     ));
+    emit_guest_flags_store(words)
+}
+
+fn emit_native_state_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
+    words.push(enc::str_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
+    emit_guest_flags_store(words)
+}
+
+fn emit_guest_flags_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     append_jit(words, |writer| {
         jit!(writer;
             mov W(CODEGEN_RESULT), WZR;
