@@ -3530,6 +3530,14 @@ fn set_generic_immediate_operand(
     kind: OpKind,
     value: u64,
 ) -> Option<()> {
+    let kind = if kind == OpKind::Immediate8
+        && (inst.op_kind(operand) == OpKind::Immediate8_2nd
+            || (0..operand).any(|prior| inst.op_kind(prior) == OpKind::Immediate8))
+    {
+        OpKind::Immediate8_2nd
+    } else {
+        kind
+    };
     inst.set_op_kind(operand, kind);
     inst.set_immediate_u64(operand, value);
     Some(())
