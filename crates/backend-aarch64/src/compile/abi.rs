@@ -51,7 +51,9 @@ const HOST_FP_SAVE_SLOT: i32 = HOST_GPR_SAVE_SLOTS + HOST_VECTOR_SAVE_SLOTS;
 const HOST_FP_SAVE_OFFSET: i32 = HOST_FP_SAVE_SLOT * 8;
 const HOST_NATIVE_RESUME_SLOT: i32 = HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS;
 const HOST_RUNTIME_SAVE_SLOTS: i32 = if cfg!(target_arch = "arm64ec") { 2 } else { 0 };
-const HOST_SAVE_SLOTS: i32 = HOST_NATIVE_RESUME_SLOT + HOST_RUNTIME_SAVE_SLOTS;
+const HOST_NATIVE_FLAGS_SLOT: i32 = HOST_NATIVE_RESUME_SLOT + HOST_RUNTIME_SAVE_SLOTS;
+const HOST_NATIVE_FLAGS_SLOTS: i32 = if cfg!(target_arch = "arm64ec") { 2 } else { 0 };
+const HOST_SAVE_SLOTS: i32 = HOST_NATIVE_FLAGS_SLOT + HOST_NATIVE_FLAGS_SLOTS;
 const ABI_ARG0: u8 = 0;
 const ABI_ARG1: u8 = 1;
 const ABI_ARG2: u8 = 2;
@@ -254,6 +256,15 @@ impl RuntimeStubs {
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let native_exit_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        if cfg!(target_arch = "arm64ec") {
+            words.push(enc::stp_off(
+                1,
+                FLAG_PF.into(),
+                FLAG_AF.into(),
+                31,
+                HOST_NATIVE_FLAGS_SLOT,
+            ));
+        }
         emit_guest_fp_leave(&mut words)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
         emit_native_state_store(&mut words)
@@ -308,8 +319,18 @@ impl RuntimeStubs {
         words.push(enc::br(TRANSFER_VALUE.into()));
         let tail_resume_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        emit_guest_pf_af_load(&mut words)
-            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        if cfg!(target_arch = "arm64ec") {
+            words.push(enc::ldp_off(
+                1,
+                FLAG_PF.into(),
+                FLAG_AF.into(),
+                31,
+                HOST_NATIVE_FLAGS_SLOT,
+            ));
+        } else {
+            emit_guest_pf_af_load(&mut words)
+                .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        }
         append_jit(&mut words, |writer| {
             jit!(writer;
                 ldr X(CODEGEN_RESULT), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8];
