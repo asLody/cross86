@@ -500,6 +500,14 @@ fn production_entry_compiles_locked_exchange_add() {
     let words = output.code_words();
     assert_eq!(words[fault] & 0x3f20_0000, 0x3820_0000);
     assert_ne!(words[fault - 1] & 0x7f00_0000, 0x3400_0000);
+    assert!(
+        words.iter().any(|word| word & 0xfff8_0000 == 0x3600_0000),
+        "unaligned LOCK fallback must test the tagged lock pointer's bit zero"
+    );
+    assert!(
+        words.iter().all(|word| word & 0xfff8_0000 != 0xb600_0000),
+        "unaligned LOCK fallback must not test bit 32 when releasing a tagged lock"
+    );
 }
 
 #[test]

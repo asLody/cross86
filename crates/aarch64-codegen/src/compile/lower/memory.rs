@@ -1477,7 +1477,7 @@ impl LowerCtx<'_, '_, '_> {
 
     fn release_unaligned_lock(&mut self, tagged: Gpr, address: Gpr) -> Result<(), CompileError> {
         let skip = self.writer().pos();
-        self.emit_word(enc::tbz(1, 0, u32::from(tagged.index()), 0))?;
+        self.emit_word(enc::tbz(0, 0, u32::from(tagged.index()), 0))?;
         jit!(self.writer(); and X(address.index()), X(tagged.index()), -2_i64)?;
         jit!(self.writer(); stlr XZR, [X(address.index())])?;
         let done = self.writer().pos();
