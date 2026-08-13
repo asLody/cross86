@@ -8,9 +8,9 @@
 .equ GUEST_FLAGS, 0x208
 .equ GUEST_XMM, 0x2f0
 .equ RET_CACHE_PTR, 0x00
-.equ RET_CACHE_MASK, 0x08
-.equ JIT_TAIL_RESUME, 0x58
 .equ CALLRET_STACK_PTR, 0xf0
+.equ TAIL_FP_STATE, 248
+.equ TAIL_FLAGS, 256
 
 #ifdef __arm64ec__
 .macro native_func name
@@ -157,12 +157,12 @@ cross86_shadow_candidate:
   cmp x16, x10
   b.ne cross86_shadow_rsp_miss
   ldr x28, [x15, #0x30]
-  ldr x17, [x28, #0xf0]
+  ldr x17, [x28, #CALLRET_STACK_PTR]
   ldp x11, x13, [x17]
   cmp x11, x9
   b.ne cross86_shadow_rip_miss
   add x17, x17, #16
-  str x17, [x28, #0xf0]
+  str x17, [x28, #CALLRET_STACK_PTR]
   mov x8, x0
   str xzr, [x15, #0x50]
   mov w16, #1
@@ -185,14 +185,18 @@ cross86_cached_candidate:
   ldr x13, [x10, #8]
   cbz x13, cross86_cached_miss
   ldr x17, [x28, #CALLRET_STACK_PTR]
-  ldr x10, [x28, #JIT_TAIL_RESUME]
   str xzr, [x15, #0x50]
   mov w16, #1
   strh w16, [x15]
   mov x23, sp
   mov sp, x12
   msr nzcv, x14
-  br x10
+  ldp x9, x24, [sp, #TAIL_FLAGS]
+  ldr x10, [sp, #TAIL_FP_STATE]
+  lsr x11, x10, #32
+  msr fpcr, x11
+  msr fpsr, x10
+  br x13
 
 cross86_cached_miss:
   str xzr, [x15, #0x50]
