@@ -58,6 +58,26 @@ impl Destination {
         }
     }
 
+    pub(super) fn read_if(
+        self,
+        ctx: &mut LiftCtx<'_, '_>,
+        condition: Option<ValueId>,
+    ) -> Result<ValueId, LiftError> {
+        let (Self::Memory(memory), Some(condition)) = (self, condition) else {
+            return self.read(ctx);
+        };
+        let fallback = ctx.block.immediate(ctx.source, memory.ty, 0)?;
+        Ok(ctx.block.load_mem_if(
+            ctx.source,
+            condition,
+            fallback,
+            memory.address.base,
+            memory.address.index,
+            memory.ty,
+            memory.address.operand,
+        )?)
+    }
+
     pub(super) fn write(self, ctx: &mut LiftCtx<'_, '_>, value: ValueId) -> Result<(), LiftError> {
         match self {
             Self::Gpr(view) => ctx.state.write_gpr(ctx.block, ctx.source, view, value),
@@ -109,16 +129,20 @@ impl Destination {
     pub(super) fn write_rmw(
         self,
         ctx: &mut LiftCtx<'_, '_>,
-        input: ValueId,
         result: ValueId,
         active: Option<ValueId>,
     ) -> Result<(), LiftError> {
-        let result = if let (Self::Memory(_), Some(active)) = (self, active) {
-            ctx.block
-                .select(ctx.source, active, result, input, self.ty())?
-        } else {
-            result
-        };
+        if let (Self::Memory(memory), Some(active)) = (self, active) {
+            ctx.block.store_mem_if(
+                ctx.source,
+                active,
+                result,
+                memory.address.base,
+                memory.address.index,
+                memory.address.operand,
+            )?;
+            return Ok(());
+        }
         self.write(ctx, result)
     }
 

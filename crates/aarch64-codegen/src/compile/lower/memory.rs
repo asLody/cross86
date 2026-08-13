@@ -384,6 +384,65 @@ impl LowerCtx<'_, '_, '_> {
         self.load_selected(result, selected)
     }
 
+    pub(super) fn load_mem_if(
+        &mut self,
+        result: ValueId,
+        condition: ValueId,
+        fallback: ValueId,
+        base: ValueId,
+        index: ValueId,
+    ) -> Result<(), CompileError> {
+        let ty = self.value_type(result)?;
+        let condition = self.input(condition, Width::W32)?;
+        let fallback = self.input(fallback, width(ty)?)?;
+        let selected = self.selected_memory_operand(base, index)?;
+        let access = selected.access();
+        let size = ScalarSize::from_access(access.size())
+            .filter(|_| ty.is_integer() || ty.is_address())
+            .ok_or(CompileError::UnsupportedType(ty))?;
+        let address = HostAddress::resolve(self, selected.address())?;
+        let result_needed = self.needed(result);
+        let (dst, spill) = if result_needed {
+            self.output(result)?
+        } else {
+            (self.scratch.take()?, None)
+        };
+
+        let inactive = self.writer().pos();
+        jit!(self.writer(); cbz W(condition.index()), 0_i64)?;
+        let relaxed = size.load(dst, address);
+        let fault = match access.order() {
+            MemoryOrder::Relaxed => self.emit_word(relaxed)?,
+            MemoryOrder::AcqRel => self.acquire_load(access, size, address, dst)?,
+            MemoryOrder::Barriered => {
+                let fault = self.emit_word(relaxed)?;
+                jit!(self.writer(); dmb 0x9_i64)?;
+                fault
+            }
+        };
+        self.record_memory(fault, MemoryAccessKind::Load, access)?;
+        self.finish(dst, spill)?;
+        let completed = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+
+        let use_fallback = self.writer().pos();
+        patch_relocation(
+            self.writer(),
+            inactive,
+            use_fallback,
+            BranchRelocKind::Cbz19,
+        )?;
+        if result_needed {
+            if dst != fallback {
+                size.move_gpr(self.writer(), dst, fallback)?;
+            }
+            self.finish(dst, spill)?;
+        }
+        let done = self.writer().pos();
+        patch_relocation(self.writer(), completed, done, BranchRelocKind::B26)?;
+        Ok(())
+    }
+
     pub(super) fn load_vector_element(
         &mut self,
         result: ValueId,

@@ -2489,6 +2489,13 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[late_use(condition, fallback, base, index)]
+    #[coalesce(value: fallback)]
+    #[aux(address: crate::MemoryOperand)]
+    LoadMemIf(condition: I32, fallback, base, index) -> (value);
+
+    #[reads_memory]
+    #[faultable]
     #[aux(address: crate::MemoryOperand)]
     LoadMemPair(base, index) -> (low, high);
 

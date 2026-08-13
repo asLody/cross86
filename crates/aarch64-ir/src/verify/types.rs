@@ -623,6 +623,17 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 operand_types(1),
                 result_types(0),
             ),
+            Opcode::LoadMemIf => {
+                operand_types(0) == Some(Type::I32)
+                    && operand_types(1) == result_types(0)
+                    && load_mem(
+                        superblock,
+                        instruction.aux(),
+                        operand_types(2),
+                        operand_types(3),
+                        result_types(0),
+                    )
+            }
             Opcode::LoadMemPair => memory_pair_mem(
                 superblock,
                 instruction.aux(),

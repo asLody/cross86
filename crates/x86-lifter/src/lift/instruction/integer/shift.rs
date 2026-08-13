@@ -15,7 +15,6 @@ impl LiftCtx<'_, '_> {
     pub(in crate::lift::instruction) fn shift(&mut self, op: ShiftSem) -> Result<(), LiftError> {
         self.require_operands(2)?;
         let dst = self.destination(0)?;
-        let input = dst.read(self)?;
         let bits = dst.ty().bit_width().ok_or(LiftError::UnsupportedOperand {
             ip: self.inst.ip(),
             operand: 0,
@@ -28,9 +27,9 @@ impl LiftCtx<'_, '_> {
             immediate,
         }) = self.masked_count(1, mask, mask)?
         else {
-            dst.write_rmw(self, input, input, None)?;
             return Ok(());
         };
+        let input = dst.read_if(self, active)?;
         let shift = match op {
             ShiftSem::Left => ShiftType::Lsl,
             ShiftSem::Right => ShiftType::Lsr,
@@ -49,7 +48,7 @@ impl LiftCtx<'_, '_> {
             }
             ShiftType::Ror => unreachable!("x86 scalar shifts do not rotate"),
         };
-        dst.write_rmw(self, input, value, active)?;
+        dst.write_rmw(self, value, active)?;
         if let Some(count) = immediate {
             return self.state.flags_mut().shift_immediate(
                 self.block,
@@ -78,8 +77,6 @@ impl LiftCtx<'_, '_> {
     ) -> Result<(), LiftError> {
         self.require_operands(3)?;
         let dst = self.destination(0)?;
-        let input = dst.read(self)?;
-        let source = self.read_operand(1, dst.ty())?;
         let bits = dst.ty().bit_width().ok_or(LiftError::UnsupportedOperand {
             ip: self.inst.ip(),
             operand: 0,
@@ -92,9 +89,10 @@ impl LiftCtx<'_, '_> {
             ..
         }) = self.masked_count(2, mask, mask)?
         else {
-            dst.write_rmw(self, input, input, None)?;
             return Ok(());
         };
+        let input = dst.read_if(self, active)?;
+        let source = self.read_operand(1, dst.ty())?;
         let (value, zero_count_is_identity) = if bits < 32 {
             let width = self
                 .block
@@ -141,7 +139,7 @@ impl LiftCtx<'_, '_> {
             ShiftSem::Right => ShiftType::Lsr,
             ShiftSem::RightSigned => unreachable!(),
         };
-        dst.write_rmw(self, input, value, active)?;
+        dst.write_rmw(self, value, active)?;
         self.state.flags_mut().shift_variable(
             self.block,
             self.source,
@@ -165,7 +163,6 @@ impl LiftCtx<'_, '_> {
 
         self.require_operands(2)?;
         let dst = self.destination(0)?;
-        let input = dst.read(self)?;
         let bits = dst.ty().bit_width().ok_or(LiftError::UnsupportedOperand {
             ip: self.inst.ip(),
             operand: 0,
@@ -177,9 +174,9 @@ impl LiftCtx<'_, '_> {
             immediate,
         }) = self.masked_count(1, if bits == 64 { 0x3f } else { 0x1f }, u64::from(bits - 1))?
         else {
-            dst.write_rmw(self, input, input, None)?;
             return Ok(());
         };
+        let input = dst.read_if(self, active)?;
         let (value, direction) = match op {
             RotateSem::Left => (
                 self.block
@@ -193,7 +190,7 @@ impl LiftCtx<'_, '_> {
             ),
             RotateSem::ThroughCarryLeft | RotateSem::ThroughCarryRight => unreachable!(),
         };
-        dst.write_rmw(self, input, value, active)?;
+        dst.write_rmw(self, value, active)?;
         if let Some(count) = immediate {
             self.state.flags_mut().rotate_immediate(
                 self.block,
@@ -218,7 +215,6 @@ impl LiftCtx<'_, '_> {
         self.require_operands(2)?;
         let dst = self.destination(0)?;
         let ty = dst.ty();
-        let input = dst.read(self)?;
         let bits = ty.bit_width().ok_or(LiftError::UnsupportedOperand {
             ip: self.inst.ip(),
             operand: 0,
@@ -229,9 +225,9 @@ impl LiftCtx<'_, '_> {
             ..
         }) = self.rotate_carry_count(1, bits)?
         else {
-            dst.write_rmw(self, input, input, None)?;
             return Ok(());
         };
+        let input = dst.read_if(self, active)?;
 
         let carry =
             self.state
@@ -241,7 +237,7 @@ impl LiftCtx<'_, '_> {
             self.block
                 .rotate_through_carry(self.source, input, count, carry, direction)?;
         let value = results[0];
-        dst.write_rmw(self, input, value, active)?;
+        dst.write_rmw(self, value, active)?;
 
         let condition = match active {
             Some(condition) => condition,
