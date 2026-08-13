@@ -134,6 +134,7 @@ ExitToX64:
   str lr, [sp, #-8]!
 
 ec_entry cross86_arm64ec_enter
+  mrs x14, nzcv
   ldr x15, [x18, #0x1788]
   ldr x12, [x15, #0x50]
   cbnz x12, cross86_shadow_candidate
@@ -164,6 +165,7 @@ cross86_shadow_candidate:
   mov x23, sp
   mov sp, x12
   ldr x12, [sp, #240]
+  msr nzcv, x14
   br x12
 
 cross86_shadow_range_miss:
@@ -179,7 +181,6 @@ cross86_abandon_native_return:
 
 cross86_regular_entry:
   mov x12, sp
-  mrs x14, nzcv
   mov x17, x15
   mov w16, #1
   strb w16, [x17]
