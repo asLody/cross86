@@ -129,7 +129,7 @@ impl LowerCtx<'_, '_, '_> {
         };
         let source_mask = (operation.mask() >> 4) & lane_mask;
         let destination_mask = operation.mask() & lane_mask;
-        if source_mask == 0 || destination_mask == 0 {
+        if source_mask == 0 {
             return self.vector_zero(result);
         }
 

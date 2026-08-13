@@ -1438,6 +1438,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_vdppd_masked_destination_retains_precision_status() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mxcsr: 0x1F80,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.xmm[1] = pack_u64x2([0x88e1_fed7_2c05_126b, 0xd029_061f_744d_5ab3]);
+        request.xmm[2] = pack_u64x2([0x59b6_8fe4_fdca_2338, 0xe1fe_d72c_0512_6b40]);
+        request.code_bytes[..6].copy_from_slice(&[0xC4, 0xE3, 0x71, 0x41, 0xC2, 0xE4]);
+        request.code_len = 6;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.mxcsr & 0x3F, 0x20);
+        assert_eq!(response.xmm[0], [0; 16]);
+    }
+
+    #[test]
     fn exact_vcvttpd2dq_prioritizes_unmasked_invalid_over_precision() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {
