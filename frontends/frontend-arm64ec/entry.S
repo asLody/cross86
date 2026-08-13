@@ -166,8 +166,7 @@ cross86_shadow_candidate:
   mov x8, x0
   str xzr, [x15, #0x50]
   mov w16, #1
-  strb w16, [x15]
-  strb wzr, [x15, #1]
+  strh w16, [x15]
   mov x23, sp
   mov sp, x12
   ldr x12, [sp, #240]
@@ -178,9 +177,7 @@ cross86_cached_candidate:
   ldr x28, [x15, #0x30]
   ldr x10, [x28, #RET_CACHE_MASK]
   eor x11, x9, x9, lsr #16
-  lsr x11, x11, #1
-  lsl x11, x11, #4
-  and x11, x11, x10
+  and x11, x10, x11, lsl #3
   ldr x10, [x28, #RET_CACHE_PTR]
   add x10, x10, x11
   add x11, x10, #8
@@ -193,8 +190,7 @@ cross86_cached_candidate:
   ldr x10, [x28, #JIT_TAIL_RESUME]
   str xzr, [x15, #0x50]
   mov w16, #1
-  strb w16, [x15]
-  strb wzr, [x15, #1]
+  strh w16, [x15]
   mov x23, sp
   mov sp, x12
   msr nzcv, x14
@@ -313,8 +309,7 @@ cross86_arm64ec_native_exit:
   mov x16, sp
   str x16, [x17, #0x50]
 2:
-  strb wzr, [x17]
-  strb wzr, [x17, #1]
+  strh wzr, [x17]
   ldr x16, [x17, #0x20]
   ldr w16, [x16]
   cbnz w16, ExitFunctionSuspendPoint
