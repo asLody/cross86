@@ -670,6 +670,12 @@ unsafe extern "C" fn unified_fault_handler(
         return;
     }
 
+    if matches!(signum, libc::SIGBUS | libc::SIGSEGV)
+        && redirect_generated_fault(thread_state, ucontext)
+    {
+        return;
+    }
+
     if try_write_fault_recovery(signum, thread_state, info, ucontext) {
         return;
     }
@@ -1150,12 +1156,39 @@ fn resolve_generated_fault(
     thread_state: &LinuxHostFaultThreadState,
     ucontext: *mut libc::ucontext_t,
 ) -> bool {
+    let Some(action) = generated_fault_action(thread_state, ucontext) else {
+        return false;
+    };
+    match action {
+        FaultAction::Redirect { host_pc } => write_pc_to_ucontext(ucontext, host_pc),
+        FaultAction::Recover { state_pc } => {
+            let _ = write_pc_to_ucontext(ucontext, state_pc);
+            false
+        }
+        FaultAction::Busy | FaultAction::Unhandled => false,
+    }
+}
+
+fn redirect_generated_fault(
+    thread_state: &LinuxHostFaultThreadState,
+    ucontext: *mut libc::ucontext_t,
+) -> bool {
+    matches!(
+        generated_fault_action(thread_state, ucontext),
+        Some(FaultAction::Redirect { host_pc }) if write_pc_to_ucontext(ucontext, host_pc)
+    )
+}
+
+fn generated_fault_action(
+    thread_state: &LinuxHostFaultThreadState,
+    ucontext: *mut libc::ucontext_t,
+) -> Option<FaultAction> {
     let backend_ptr = thread_state.active_backend.load(Ordering::Acquire);
     if backend_ptr.is_null() {
-        return false;
+        return None;
     }
     let Some(fault_pc) = read_pc_from_ucontext(ucontext) else {
-        return false;
+        return None;
     };
     let action = unsafe {
         // SAFETY: the active backend pointer is published by LinuxHostFaultScope.
@@ -1166,24 +1199,17 @@ fn resolve_generated_fault(
                 action @ (FaultAction::Redirect { .. } | FaultAction::Recover { .. }) => {
                     break action;
                 }
-                FaultAction::Unhandled => return false,
+                FaultAction::Unhandled => return None,
                 FaultAction::Busy => {}
             }
             spins = spins.wrapping_add(1);
             if spins >= FAULT_RESOLUTION_SPINS {
-                return false;
+                return None;
             }
             core::hint::spin_loop();
         }
     };
-    match action {
-        FaultAction::Redirect { host_pc } => write_pc_to_ucontext(ucontext, host_pc),
-        FaultAction::Recover { state_pc } => {
-            let _ = write_pc_to_ucontext(ucontext, state_pc);
-            false
-        }
-        FaultAction::Busy | FaultAction::Unhandled => false,
-    }
+    Some(action)
 }
 
 fn translate_fault_addr_for_guest(
