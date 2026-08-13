@@ -50,8 +50,8 @@ const HOST_FP_SAVE_SLOTS: i32 = 2;
 const HOST_FP_SAVE_SLOT: i32 = HOST_GPR_SAVE_SLOTS + HOST_VECTOR_SAVE_SLOTS;
 const HOST_FP_SAVE_OFFSET: i32 = HOST_FP_SAVE_SLOT * 8;
 const HOST_NATIVE_RESUME_SLOT: i32 = HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS;
-const HOST_RUNTIME_SAVE_SLOTS: i32 = if cfg!(target_arch = "arm64ec") { 2 } else { 0 };
-const HOST_NATIVE_FLAGS_SLOT: i32 = HOST_NATIVE_RESUME_SLOT + HOST_RUNTIME_SAVE_SLOTS;
+const HOST_NATIVE_RESUME_SLOTS: i32 = if cfg!(target_arch = "arm64ec") { 2 } else { 0 };
+const HOST_NATIVE_FLAGS_SLOT: i32 = HOST_NATIVE_RESUME_SLOT + HOST_NATIVE_RESUME_SLOTS;
 const HOST_NATIVE_FLAGS_SLOTS: i32 = if cfg!(target_arch = "arm64ec") { 2 } else { 0 };
 const HOST_SAVE_SLOTS: i32 = HOST_NATIVE_FLAGS_SLOT + HOST_NATIVE_FLAGS_SLOTS;
 const ABI_ARG0: u8 = 0;
@@ -71,6 +71,15 @@ const _: () = assert!(GuestContextLayout::RET_CACHE_PTR / 8 < 64);
 const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);
 const _: () = assert!(GuestContextLayout::XMM_BASE / 16 + 14 < 64);
 const _: () = assert!(HOST_SAVE_SLOTS % 2 == 0);
+const _: () = assert!(HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS <= HOST_SAVE_SLOTS);
+const _: () = assert!(
+    !cfg!(target_arch = "arm64ec")
+        || HOST_NATIVE_RESUME_SLOT + HOST_NATIVE_RESUME_SLOTS <= HOST_SAVE_SLOTS
+);
+const _: () = assert!(
+    !cfg!(target_arch = "arm64ec")
+        || HOST_NATIVE_FLAGS_SLOT + HOST_NATIVE_FLAGS_SLOTS <= HOST_SAVE_SLOTS
+);
 
 struct PatchWords {
     words: [u32; MAX_INLINE_PATCH_WORDS],
@@ -2236,10 +2245,20 @@ fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
     let current = ABI_SCRATCH;
     append_jit(words, |writer| {
         jit!(writer;
-            mrs X(status), S3_3_C4_C4_1;
-            mrs X(flags), S3_3_C4_C4_0;
-            bfi X(status), X(flags), #32, #32;
-            str X(status), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8];
+            mrs X(status), S3_3_C4_C4_1
+        )
+    })?;
+    if cfg!(target_arch = "arm64ec") {
+        append_jit(words, |writer| {
+            jit!(writer;
+                mrs X(flags), S3_3_C4_C4_0;
+                bfi X(status), X(flags), #32, #32;
+                str X(status), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]
+            )
+        })?;
+    }
+    append_jit(words, |writer| {
+        jit!(writer;
             and W(flags), W(status), #1;
             ubfx W(current), W(status), #1, #4;
             orr W(flags), W(flags), W(current), lsl #2;
