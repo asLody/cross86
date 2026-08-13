@@ -175,10 +175,9 @@ cross86_shadow_candidate:
 
 cross86_cached_candidate:
   ldr x28, [x15, #0x30]
-  ldr x10, [x28, #RET_CACHE_MASK]
-  eor x11, x9, x9, lsr #16
-  and x11, x10, x11, lsl #3
-  ldr x10, [x28, #RET_CACHE_PTR]
+  ldp x10, x11, [x28, #RET_CACHE_PTR]
+  eor x16, x9, x9, lsr #16
+  and x11, x11, x16, lsl #3
   add x10, x10, x11
   add x11, x10, #8
   ldar x11, [x11]
