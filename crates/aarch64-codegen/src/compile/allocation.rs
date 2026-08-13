@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
 
 use aarch64_ir::{
-    ArenaId, BlockId, BranchCondition, BranchTarget, ExitTarget, OpProperties, Opcode, StateSlot,
-    SuperBlock, TerminatorKind, Type, ValueDef, ValueId,
+    ArenaId, BlockId, BranchCondition, BranchTarget, ExitTarget, FlagMask, OpProperties, Opcode,
+    StateSlot, SuperBlock, TerminatorKind, Type, ValueDef, ValueId,
 };
 
 use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, VectorRegister};
@@ -695,6 +695,30 @@ impl OperandInfo {
                 })?;
                 let recovery_late = instruction.opcode().late_uses() != 0;
                 if let Some(flags) = superblock.recovery_flags(inst) {
+                    let native = flags.native_mask();
+                    for register in [
+                        native
+                            .contains(FlagMask::PF)
+                            .then(|| StaticRegister::Gpr(bindings.flags().pf())),
+                        native
+                            .contains(FlagMask::AF)
+                            .then(|| StaticRegister::Gpr(bindings.flags().af())),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        break_static_preference(
+                            &mut info.preferences,
+                            &mut next_gpr,
+                            &mut next_vector,
+                            register,
+                        );
+                        if inherited_preference
+                            .is_some_and(|(_, _, inherited)| inherited == register)
+                        {
+                            inherited_preference = None;
+                        }
+                    }
                     for value in flags.values().into_iter().flatten() {
                         let value = read_view(superblock, value)?;
                         let value = representatives[value.index()];
@@ -883,6 +907,7 @@ trait AllocClass: RegisterClass {
     fn register(location: Location) -> Option<Register<Self>>;
     fn static_register(register: StaticRegister) -> Option<Register<Self>>;
     fn location(register: Register<Self>) -> Location;
+    fn protected(state: &AllocationState<'_>, register: Register<Self>) -> bool;
 }
 
 impl AllocClass for GprClass {
@@ -914,6 +939,10 @@ impl AllocClass for GprClass {
     fn location(register: Register<Self>) -> Location {
         Location::Gpr(register)
     }
+
+    fn protected(state: &AllocationState<'_>, register: Register<Self>) -> bool {
+        state.protected_gprs.contains(register)
+    }
 }
 
 impl AllocClass for VectorClass {
@@ -944,6 +973,10 @@ impl AllocClass for VectorClass {
 
     fn location(register: Register<Self>) -> Location {
         Location::Vector(register)
+    }
+
+    fn protected(_state: &AllocationState<'_>, _register: Register<Self>) -> bool {
+        false
     }
 }
 
@@ -1111,7 +1144,7 @@ impl<C: AllocClass> RegisterFile<C> {
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
         if let Some(register) = self.preferred_register(state, active.value) {
-            if self.register_is_free(register) {
+            if !C::protected(state, register) && self.register_is_free(register) {
                 self.assign(state, active, register);
                 return Ok(());
             }
@@ -1142,7 +1175,7 @@ impl<C: AllocClass> RegisterFile<C> {
         register: Register<C>,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<bool, CompileError> {
-        if !self.fixed.contains(register) {
+        if !self.fixed.contains(register) || C::protected(state, register) {
             return Ok(false);
         }
         let index = register.index() as usize;
@@ -1366,6 +1399,9 @@ impl<C: AllocClass> RegisterFile<C> {
         register: Register<C>,
         active: ActiveValue,
     ) -> bool {
+        if C::protected(state, register) {
+            return true;
+        }
         if state.result.is_some_and(|(value, preferred)| {
             C::register(preferred) == Some(register) && value != active.value
         }) {
@@ -1429,6 +1465,7 @@ struct AllocationState<'a> {
     block: BlockId,
     current_inst: Option<aarch64_ir::InstId>,
     current_position: usize,
+    protected_gprs: RegisterSet<GprClass>,
     any_spilled: bool,
     input_start: usize,
     input_end: usize,
@@ -1502,11 +1539,13 @@ impl AllocationState<'_> {
         inst: aarch64_ir::InstId,
         start: usize,
         end: usize,
+        protected_gprs: RegisterSet<GprClass>,
     ) {
         self.current_position = position;
         self.current_inst = Some(inst);
         self.input_start = start;
         self.input_end = end;
+        self.protected_gprs = protected_gprs;
     }
 
     fn next_static_register<C: AllocClass>(&self, value: ValueId) -> Option<Register<C>> {
@@ -1674,6 +1713,7 @@ struct BlockAllocator<'a> {
     state: AllocationState<'a>,
     gprs: RegisterFile<GprClass>,
     vectors: RegisterFile<VectorClass>,
+    native_flags: super::NativeFlags,
     available_gprs: &'a mut [u32],
     available_vectors: &'a mut [u32],
 }
@@ -1722,6 +1762,7 @@ impl<'a> BlockAllocator<'a> {
                 block,
                 current_inst: None,
                 current_position: 0,
+                protected_gprs: RegisterSet::EMPTY,
                 any_spilled: false,
                 input_start: 0,
                 input_end: 0,
@@ -1738,6 +1779,7 @@ impl<'a> BlockAllocator<'a> {
             },
             gprs: RegisterFile::new(fixed_gprs, config),
             vectors: RegisterFile::new(fixed_vectors, config),
+            native_flags: config.flags(),
             available_gprs,
             available_vectors,
         }
@@ -1756,8 +1798,19 @@ impl<'a> BlockAllocator<'a> {
                 .ok_or(CompileError::InvalidInstruction(inst))?;
             let move_start = self.state.moves.len();
             let (input_start, input_end) = self.input_range(position)?;
+            let native_mask = self
+                .superblock
+                .recovery_flags(inst)
+                .map_or(FlagMask::NONE, aarch64_ir::RecoveryFlags::native_mask);
+            let mut protected_gprs = RegisterSet::EMPTY;
+            if native_mask.contains(FlagMask::PF) {
+                protected_gprs.insert(self.native_flags.pf());
+            }
+            if native_mask.contains(FlagMask::AF) {
+                protected_gprs.insert(self.native_flags.af());
+            }
             self.state
-                .begin_instruction(position, inst, input_start, input_end);
+                .begin_instruction(position, inst, input_start, input_end, protected_gprs);
             self.state.advance_next_uses(input_start, input_end);
             let static_access = self.state.static_accesses.get(position).copied().flatten();
             if let Some(access) = static_access {
@@ -2081,6 +2134,23 @@ fn set_next_static(
     match access.register {
         StaticRegister::Gpr(register) => gprs[register.index() as usize] = Some(access.value),
         StaticRegister::Vector(register) => vectors[register.index() as usize] = Some(access.value),
+    }
+}
+
+fn break_static_preference(
+    preferences: &mut [Option<StaticRegister>],
+    gprs: &mut [Option<ValueId>; 32],
+    vectors: &mut [Option<ValueId>; 32],
+    register: StaticRegister,
+) {
+    let value = match register {
+        StaticRegister::Gpr(register) => gprs[register.index() as usize].take(),
+        StaticRegister::Vector(register) => vectors[register.index() as usize].take(),
+    };
+    if let Some(value) = value
+        && preferences.get(value.index()).copied().flatten() == Some(register)
+    {
+        preferences[value.index()] = None;
     }
 }
 

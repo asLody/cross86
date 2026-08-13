@@ -116,6 +116,41 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             .neg(self.block, self.source, input, ty)
     }
 
+    pub(super) fn add_result_flags(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .add_result(self.block, self.source, lhs, rhs, result, ty)
+    }
+
+    pub(super) fn sub_result_flags(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .sub_result(self.block, self.source, lhs, rhs, result, ty)
+    }
+
+    pub(super) fn neg_result_flags(
+        &mut self,
+        input: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .neg_result(self.block, self.source, input, result, ty)
+    }
+
     pub(super) fn increment(
         &mut self,
         input: ValueId,
@@ -136,6 +171,30 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
         self.state
             .flags_mut()
             .decrement(self.block, self.source, input, one, ty)
+    }
+
+    pub(super) fn increment_result_flags(
+        &mut self,
+        input: ValueId,
+        one: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .increment_result(self.block, self.source, input, one, result, ty)
+    }
+
+    pub(super) fn decrement_result_flags(
+        &mut self,
+        input: ValueId,
+        one: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .decrement_result(self.block, self.source, input, one, result, ty)
     }
 
     pub(super) fn adc_with_flags(

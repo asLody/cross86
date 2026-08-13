@@ -1644,6 +1644,9 @@ pub fn deterministic_lowering_hazard_cases(
     {
         cases.push(case);
     }
+    if allow_memory && allow_faults {
+        cases.extend(build_faulting_rmw_flag_cases(rng, guest_mode));
+    }
     if allow_memory && let Some(case) = build_targeted_setcc_address_matrix_case(rng, guest_mode) {
         cases.push(case);
     }
@@ -5504,6 +5507,59 @@ fn build_targeted_lazy_flag_fault_case(
         encoded,
         CaseKind::FocusedSequence,
     )
+}
+
+fn build_faulting_rmw_flag_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<GeneratedCase> {
+    let programs: &[&[u8]] = match guest_mode {
+        GuestMode::X86_64 => &[
+            &[0x48, 0xf7, 0x1e],       // neg qword [rsi]
+            &[0x48, 0x83, 0x06, 0x01], // add qword [rsi],1
+            &[0x48, 0x83, 0x2e, 0x01], // sub qword [rsi],1
+            &[0x48, 0xff, 0x06],       // inc qword [rsi]
+            &[0x48, 0xff, 0x0e],       // dec qword [rsi]
+            &[0x48, 0x83, 0x26, 0x7f], // and qword [rsi],7f
+            &[0x48, 0xd1, 0x26],       // shl qword [rsi],1
+            &[
+                0x48, 0x85, 0xc0, // test rax,rax
+                0x48, 0xf7, 0x1e, // neg qword [rsi]
+            ],
+        ],
+        GuestMode::X86 => &[
+            &[0xf7, 0x1e],       // neg dword [esi]
+            &[0x83, 0x06, 0x01], // add dword [esi],1
+            &[0x83, 0x2e, 0x01], // sub dword [esi],1
+            &[0xff, 0x06],       // inc dword [esi]
+            &[0xff, 0x0e],       // dec dword [esi]
+            &[0x83, 0x26, 0x7f], // and dword [esi],7f
+            &[0xd1, 0x26],       // shl dword [esi],1
+            &[
+                0x85, 0xc0, // test eax,eax
+                0xf7, 0x1e, // neg dword [esi]
+            ],
+        ],
+    };
+    let mut cases = Vec::with_capacity(programs.len());
+    for &encoded in programs {
+        let Some(instructions) = decode_program_for_mode(guest_mode, encoded) else {
+            continue;
+        };
+        let mut request =
+            build_request_for_mode(rng, encoded, MemorySetup::ReadWriteThenReadOnly, guest_mode);
+        request.gpr[0] = 0;
+        request.gpr[4] = guest_rsp(guest_mode);
+        request.gpr[6] = request.mem_base
+            + fault_protect_granule() as u64
+            + 2 * core::mem::size_of::<u64>() as u64;
+        request.rflags = 0x202;
+        refresh_stack_init(&mut request);
+        cases.extend(finalize_case_from_request(
+            &mut request,
+            instructions,
+            encoded,
+            CaseKind::FaultChain,
+        ));
+    }
+    cases
 }
 
 fn build_targeted_setcc_address_matrix_case(
@@ -22036,6 +22092,23 @@ mod tests {
             .expect("spawn deterministic lowering hazard test")
             .join()
             .expect("deterministic lowering hazard test completed");
+    }
+
+    #[test]
+    fn faulting_rmw_flag_cases_reach_the_read_only_page() {
+        for (guest_mode, seed) in [
+            (GuestMode::X86_64, 0xf417_6400),
+            (GuestMode::X86, 0xf417_3200),
+        ] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let cases = build_faulting_rmw_flag_cases(&mut rng, guest_mode);
+            assert_eq!(cases.len(), 8, "missing {guest_mode:?} RMW fault cases");
+            assert!(cases.iter().all(|case| {
+                case.kind == CaseKind::FaultChain
+                    && case.request.mem_layout == MemoryLayout::ReadWriteThenReadOnly
+                    && case.request.gpr[6] >= case.request.mem_base + fault_protect_granule() as u64
+            }));
+        }
     }
 
     #[test]

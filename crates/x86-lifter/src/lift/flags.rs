@@ -278,6 +278,84 @@ impl FlagState {
         Ok(result)
     }
 
+    pub(super) fn add_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.arithmetic_result(block, source, lhs, rhs, result, ty, FlagArithmetic::Add)
+    }
+
+    pub(super) fn sub_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.arithmetic_result(block, source, lhs, rhs, result, ty, FlagArithmetic::Sub)
+    }
+
+    pub(super) fn neg_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        input: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        let zero = block.immediate(source, ty, 0)?;
+        self.sub_result(block, source, zero, input, result, ty)?;
+        self.recovery = RecoveryFlags::Neg {
+            result,
+            bits: ty.bit_width().unwrap_or(0) as u8,
+        };
+        Ok(())
+    }
+
+    fn arithmetic_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+        operation: FlagArithmetic,
+    ) -> Result<(), LiftError> {
+        let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
+        let result_native = if ty.bit_width().is_some_and(|bits| bits >= 32) {
+            result
+        } else {
+            block.zero_extend(source, result, Type::I32)?
+        };
+        let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
+        let af = raw_byte(block, source, af, native_type(ty))?;
+        match operation {
+            FlagArithmetic::Add => block.add_nzcv(source, lhs, rhs, size)?,
+            FlagArithmetic::Sub => block.sub_nzcv(source, lhs, rhs, size)?,
+        }
+        let pf = raw_byte(block, source, result_native, native_type(ty))?;
+        block.store_af(source, af)?;
+        block.store_pf(source, pf)?;
+        self.cf_inverted = operation == FlagArithmetic::Sub;
+        self.recovery = RecoveryFlags::Arithmetic {
+            operation,
+            result,
+            rhs,
+            bits: ty.bit_width().unwrap_or(0) as u8,
+            preserve: FlagMask::NONE,
+            native_carry_inverted: self.cf_inverted,
+        };
+        Ok(())
+    }
+
     pub(super) fn add_preserve_carry(
         &mut self,
         block: &mut BlockBuilder<'_>,
@@ -363,6 +441,104 @@ impl FlagState {
             return self.sub_preserve_carry(block, source, input, one, ty);
         }
         self.narrow_increment(block, source, input, one, ty, true)
+    }
+
+    pub(super) fn increment_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        input: ValueId,
+        one: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.update_result(block, source, input, one, result, ty, false)
+    }
+
+    pub(super) fn decrement_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        input: ValueId,
+        one: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.update_result(block, source, input, one, result, ty, true)
+    }
+
+    fn update_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        input: ValueId,
+        one: ValueId,
+        result: ValueId,
+        ty: Type,
+        subtract: bool,
+    ) -> Result<(), LiftError> {
+        if matches!(ty, Type::I8 | Type::I16) {
+            return self.narrow_update_result(block, source, input, one, result, ty, subtract);
+        }
+        let saved = block.load_nzcv(source)?;
+        let saved = block.zero_extend(source, saved, Type::I64)?;
+        let inverted = self.cf_inverted;
+        if subtract {
+            self.sub_result(block, source, input, one, result, ty)?;
+        } else {
+            self.add_result(block, source, input, one, result, ty)?;
+        }
+        let control = RmifControl::new(28, 0b0010)
+            .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
+        block.rmif_nzcv(source, saved, control)?;
+        self.cf_inverted = inverted;
+        self.preserve_carry(inverted);
+        Ok(())
+    }
+
+    fn narrow_update_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        input: ValueId,
+        one: ValueId,
+        result: ValueId,
+        ty: Type,
+        subtract: bool,
+    ) -> Result<(), LiftError> {
+        let input32 = block.zero_extend(source, input, Type::I32)?;
+        let one32 = block.zero_extend(source, one, Type::I32)?;
+        let result32 = block.zero_extend(source, result, Type::I32)?;
+        let pf = raw_byte(block, source, result32, Type::I32)?;
+        let af = auxiliary_source(block, source, input32, one32, Type::I32)?;
+        let af = raw_byte(block, source, af, Type::I32)?;
+        block.store_pf(source, pf)?;
+        block.store_af(source, af)?;
+        block.set_small_nzv(source, result32, integer_size(ty)?)?;
+
+        let overflow = if subtract {
+            block.and_not(source, input32, result32, Type::I32)?
+        } else {
+            block.and_not(source, result32, input32, Type::I32)?
+        };
+        let overflow = block.zero_extend(source, overflow, Type::I64)?;
+        let control = RmifControl::new(ty.bit_width().unwrap_or(0) as u8 - 1, 0b0001)
+            .unwrap_or_else(|| unreachable!("narrow overflow RMIF control is valid"));
+        block.rmif_nzcv(source, overflow, control)?;
+
+        self.recovery = RecoveryFlags::Arithmetic {
+            operation: if subtract {
+                FlagArithmetic::Sub
+            } else {
+                FlagArithmetic::Add
+            },
+            result,
+            rhs: one,
+            bits: ty.bit_width().unwrap_or(0) as u8,
+            preserve: FlagMask::CF,
+            native_carry_inverted: self.cf_inverted,
+        };
+        Ok(())
     }
 
     fn narrow_increment(

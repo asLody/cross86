@@ -38,10 +38,15 @@ impl LiftCtx<'_, '_> {
         } else {
             destination.read(self)?
         };
-        let sum = self.add_with_flags(lhs, rhs, destination.ty())?;
-
-        if !self.inst.has_lock_prefix() {
+        if !self.inst.has_lock_prefix() && destination.is_memory() {
+            let sum = self.block.add(self.source, lhs, rhs, destination.ty())?;
             destination.write(self, sum)?;
+            self.add_result_flags(lhs, rhs, sum, destination.ty())?;
+        } else {
+            let sum = self.add_with_flags(lhs, rhs, destination.ty())?;
+            if !self.inst.has_lock_prefix() {
+                destination.write(self, sum)?;
+            }
         }
         if !matches!(destination, Destination::Gpr(view) if view == source) {
             self.state.write_gpr(self.block, self.source, source, lhs)?;
@@ -225,14 +230,14 @@ impl LiftCtx<'_, '_> {
 
         match op {
             BinarySem::Add | BinarySem::Adc | BinarySem::Sub | BinarySem::Sbb => {
-                let value = match op {
-                    BinarySem::Add => self.add_with_flags(lhs, rhs, dst.ty())?,
-                    BinarySem::Adc => self.adc_with_flags(lhs, rhs, dst.ty())?,
-                    BinarySem::Sub => self.sub_with_flags(lhs, rhs, dst.ty())?,
-                    BinarySem::Sbb => self.sbb_with_flags(lhs, rhs, dst.ty())?,
-                    _ => unreachable!(),
-                };
-                dst.write(self, value)?;
+                if dst.is_memory() {
+                    let value = self.binary_value(op, lhs, rhs, dst.ty())?;
+                    dst.write(self, value)?;
+                    self.binary_result_flags(op, lhs, rhs, value, dst.ty())?;
+                } else {
+                    let value = self.binary_flags(op, lhs, rhs, dst.ty())?;
+                    dst.write(self, value)?;
+                }
             }
             BinarySem::And | BinarySem::Or | BinarySem::Xor => {
                 let value = match op {
@@ -253,6 +258,74 @@ impl LiftCtx<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn binary_value(
+        &mut self,
+        op: BinarySem,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: Type,
+    ) -> Result<ValueId, LiftError> {
+        let rhs = if matches!(op, BinarySem::Adc | BinarySem::Sbb) {
+            let carry = self.test_flags(ConditionCode::Below)?;
+            let carry = self.resize(carry, Type::I32, ty)?;
+            self.block.add(self.source, rhs, carry, ty)?
+        } else {
+            rhs
+        };
+        match op {
+            BinarySem::Add | BinarySem::Adc => self
+                .block
+                .add(self.source, lhs, rhs, ty)
+                .map_err(Into::into),
+            BinarySem::Sub | BinarySem::Sbb => self
+                .block
+                .sub(self.source, lhs, rhs, ty)
+                .map_err(Into::into),
+            BinarySem::And | BinarySem::Or | BinarySem::Xor | BinarySem::Cmp | BinarySem::Test => {
+                unreachable!("arithmetic operation was checked before lifting")
+            }
+        }
+    }
+
+    fn binary_flags(
+        &mut self,
+        op: BinarySem,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: Type,
+    ) -> Result<ValueId, LiftError> {
+        match op {
+            BinarySem::Add => self.add_with_flags(lhs, rhs, ty),
+            BinarySem::Adc => self.adc_with_flags(lhs, rhs, ty),
+            BinarySem::Sub => self.sub_with_flags(lhs, rhs, ty),
+            BinarySem::Sbb => self.sbb_with_flags(lhs, rhs, ty),
+            BinarySem::And | BinarySem::Or | BinarySem::Xor | BinarySem::Cmp | BinarySem::Test => {
+                unreachable!("arithmetic operation was checked before lifting")
+            }
+        }
+    }
+
+    fn binary_result_flags(
+        &mut self,
+        op: BinarySem,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        match op {
+            BinarySem::Add => self.add_result_flags(lhs, rhs, result, ty),
+            BinarySem::Sub => self.sub_result_flags(lhs, rhs, result, ty),
+            BinarySem::Adc | BinarySem::Sbb => {
+                let _ = self.binary_flags(op, lhs, rhs, ty)?;
+                Ok(())
+            }
+            BinarySem::And | BinarySem::Or | BinarySem::Xor | BinarySem::Cmp | BinarySem::Test => {
+                unreachable!("arithmetic operation was checked before lifting")
+            }
+        }
     }
 
     fn atomic_binary(&mut self, op: BinarySem, dst: Destination) -> Result<(), LiftError> {
@@ -330,12 +403,25 @@ impl LiftCtx<'_, '_> {
                 } else {
                     dst.read(self)?
                 };
-                let value = if op == UnarySem::Inc {
+                let value = if !locked && dst.is_memory() {
+                    let value = if op == UnarySem::Inc {
+                        self.block.add(self.source, input, one, dst.ty())?
+                    } else {
+                        self.block.sub(self.source, input, one, dst.ty())?
+                    };
+                    dst.write(self, value)?;
+                    if op == UnarySem::Inc {
+                        self.increment_result_flags(input, one, value, dst.ty())?;
+                    } else {
+                        self.decrement_result_flags(input, one, value, dst.ty())?;
+                    }
+                    value
+                } else if op == UnarySem::Inc {
                     self.increment(input, one, dst.ty())?
                 } else {
                     self.decrement(input, one, dst.ty())?
                 };
-                if !locked {
+                if !locked && !dst.is_memory() {
                     dst.write(self, value)?;
                 }
             }
@@ -345,8 +431,16 @@ impl LiftCtx<'_, '_> {
                 } else {
                     dst.read(self)?
                 };
-                let value = self.neg_with_flags(input, dst.ty())?;
-                if !locked {
+                let value = if !locked && dst.is_memory() {
+                    let zero = self.block.immediate(self.source, dst.ty(), 0)?;
+                    let value = self.block.sub(self.source, zero, input, dst.ty())?;
+                    dst.write(self, value)?;
+                    self.neg_result_flags(input, value, dst.ty())?;
+                    value
+                } else {
+                    self.neg_with_flags(input, dst.ty())?
+                };
+                if !locked && !dst.is_memory() {
                     dst.write(self, value)?;
                 }
             }
