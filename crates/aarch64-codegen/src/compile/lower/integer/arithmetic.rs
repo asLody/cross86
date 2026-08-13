@@ -623,7 +623,7 @@ impl LowerCtx<'_, '_, '_> {
         let rhs = self.gpr_input(rhs, Width::W32)?;
         let lhs_register = lhs.register();
         let rhs_register = rhs.register();
-        let (dst, spill) = self.output(result)?;
+        let (dst, spill) = self.output_or_scratch(result)?;
         debug_assert_ne!(dst, lhs_register, "late lhs must not alias the result");
         debug_assert_ne!(dst, rhs_register, "late rhs must not alias the result");
         let rhs_with_carry = self.scratch.take()?;
