@@ -2867,17 +2867,11 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     fn emit_forward_byte_copy(&mut self, copy: StringCopyLoop) -> Result<(), CompileError> {
-        const CHUNK_BYTES: i64 = 32;
-        const CHUNK_END: i64 = CHUNK_BYTES - 1;
+        const PAIR_BYTES: i64 = 32;
 
         let vector_checkpoint = self.vector_scratch.checkpoint();
         let low = self.vector_scratch.take()?;
         let high = self.vector_scratch.take()?;
-        let fast = self.writer().pos();
-
-        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
-        let tail = self.writer().pos();
-        jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
         jit!(self.writer(); sub X(copy.value.index()), X(copy.destination.index()), X(copy.source.index()))?;
         let positive_distance = self.writer().pos();
@@ -2895,29 +2889,100 @@ impl LowerCtx<'_, '_, '_> {
         let overlap = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
-        let page_bit = i64::from(self.emitter.config.host_page_size.trailing_zeros());
-        jit!(self.writer();
-            add X(copy.value.index()), X(copy.source.index()), #CHUNK_END;
-            eor X(copy.value.index()), X(copy.value.index()), X(copy.source.index())
+        let fast = self.writer().pos();
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 6_i64)?;
+        let short = self.writer().pos();
+        jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
+
+        let page64 = self.emit_copy_page_checks(copy, 64)?;
+        self.emit_vector_copy_pair(copy, low, high)?;
+        self.emit_vector_copy_pair(copy, low, high)?;
+        let repeat64 = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        let done64 = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        patch_relocation(self.writer(), repeat64, fast, BranchRelocKind::Cbz19)?;
+
+        let pair = self.writer().pos();
+        patch_relocation(self.writer(), short, pair, BranchRelocKind::Cbz19)?;
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
+        let tail = self.writer().pos();
+        jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
+
+        let page32 = self.emit_copy_page_checks(copy, PAIR_BYTES)?;
+        self.emit_vector_copy_pair(copy, low, high)?;
+        let repeat32 = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        let done32 = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        patch_relocation(self.writer(), repeat32, fast, BranchRelocKind::Cbz19)?;
+
+        let scalar_once = self.writer().pos();
+        for branch in [tail, page64[0], page64[1], page32[0], page32[1]] {
+            patch_relocation(
+                self.writer(),
+                branch,
+                scalar_once,
+                if branch == tail {
+                    BranchRelocKind::Cbz19
+                } else {
+                    BranchRelocKind::Tbz14
+                },
+            )?;
+        }
+        self.emit_copy_element(copy, false)?;
+        let retry_fast = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        let scalar_done = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        patch_relocation(self.writer(), retry_fast, fast, BranchRelocKind::Cbz19)?;
+
+        let scalar_loop = self.writer().pos();
+        patch_relocation(self.writer(), overlap, scalar_loop, BranchRelocKind::Cbz19)?;
+        self.emit_copy_element(copy, false)?;
+        let repeat_scalar = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        patch_relocation(
+            self.writer(),
+            repeat_scalar,
+            scalar_loop,
+            BranchRelocKind::Cbz19,
         )?;
-        let source_page_end = self.writer().pos();
-        self.writer().emit_word(enc::tbnz(
-            0,
-            page_bit as u32,
-            u32::from(copy.value.index()),
-            0,
-        ))?;
-        jit!(self.writer();
-            add X(copy.value.index()), X(copy.destination.index()), #CHUNK_END;
-            eor X(copy.value.index()), X(copy.value.index()), X(copy.destination.index())
-        )?;
-        let destination_page_end = self.writer().pos();
-        self.writer().emit_word(enc::tbnz(
-            0,
-            page_bit as u32,
-            u32::from(copy.value.index()),
-            0,
-        ))?;
+        let done = self.writer().pos();
+        patch_relocation(self.writer(), done64, done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), done32, done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), scalar_done, done, BranchRelocKind::B26)?;
+        self.vector_scratch.restore(vector_checkpoint);
+        Ok(())
+    }
+
+    fn emit_copy_page_checks(
+        &mut self,
+        copy: StringCopyLoop,
+        bytes: i64,
+    ) -> Result<[usize; 2], CompileError> {
+        let end = bytes - 1;
+        let page_bit = self.emitter.config.host_page_size.trailing_zeros();
+        let mut branches = [0; 2];
+        for (branch, address) in branches.iter_mut().zip([copy.source, copy.destination]) {
+            jit!(self.writer();
+                add X(copy.value.index()), X(address.index()), #end;
+                eor X(copy.value.index()), X(copy.value.index()), X(address.index())
+            )?;
+            *branch = self.writer().pos();
+            self.writer()
+                .emit_word(enc::tbnz(0, page_bit, u32::from(copy.value.index()), 0))?;
+        }
+        Ok(branches)
+    }
+
+    fn emit_vector_copy_pair(
+        &mut self,
+        copy: StringCopyLoop,
+        low: VectorRegister,
+        high: VectorRegister,
+    ) -> Result<(), CompileError> {
+        const BYTES: i64 = 32;
 
         let progress = [
             (StateSlot::Gpr(6), copy.source, copy.address_width),
@@ -2949,51 +3014,10 @@ impl LowerCtx<'_, '_, '_> {
             &progress,
         )?;
         jit!(self.writer();
-            add X(copy.source.index()), X(copy.source.index()), CHUNK_BYTES;
-            add X(copy.destination.index()), X(copy.destination.index()), CHUNK_BYTES;
-            sub X(copy.count.index()), X(copy.count.index()), CHUNK_BYTES
+            add X(copy.source.index()), X(copy.source.index()), BYTES;
+            add X(copy.destination.index()), X(copy.destination.index()), BYTES;
+            sub X(copy.count.index()), X(copy.count.index()), BYTES
         )?;
-        let repeat = self.writer().pos();
-        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
-        let chunk_done = self.writer().pos();
-        jit!(self.writer(); b 0_i64)?;
-        patch_relocation(self.writer(), repeat, fast, BranchRelocKind::Cbz19)?;
-
-        let scalar_once = self.writer().pos();
-        for branch in [tail, source_page_end, destination_page_end] {
-            patch_relocation(
-                self.writer(),
-                branch,
-                scalar_once,
-                if branch == tail {
-                    BranchRelocKind::Cbz19
-                } else {
-                    BranchRelocKind::Tbz14
-                },
-            )?;
-        }
-        self.emit_copy_element(copy, false)?;
-        let retry_fast = self.writer().pos();
-        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
-        let scalar_done = self.writer().pos();
-        jit!(self.writer(); b 0_i64)?;
-        patch_relocation(self.writer(), retry_fast, fast, BranchRelocKind::Cbz19)?;
-
-        let scalar_loop = self.writer().pos();
-        patch_relocation(self.writer(), overlap, scalar_loop, BranchRelocKind::Cbz19)?;
-        self.emit_copy_element(copy, false)?;
-        let repeat_scalar = self.writer().pos();
-        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
-        patch_relocation(
-            self.writer(),
-            repeat_scalar,
-            scalar_loop,
-            BranchRelocKind::Cbz19,
-        )?;
-        let done = self.writer().pos();
-        patch_relocation(self.writer(), chunk_done, done, BranchRelocKind::B26)?;
-        patch_relocation(self.writer(), scalar_done, done, BranchRelocKind::B26)?;
-        self.vector_scratch.restore(vector_checkpoint);
         Ok(())
     }
 
