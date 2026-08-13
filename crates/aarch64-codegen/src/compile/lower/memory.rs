@@ -2845,6 +2845,7 @@ impl LowerCtx<'_, '_, '_> {
             && copy.size == ScalarSize::Byte
             && copy.access.order() == MemoryOrder::Relaxed
             && copy.address_width == Width::X64
+            && !self.scratch.checkpoint().is_empty()
             && self.vector_scratch.checkpoint().bits().count_ones() >= 2
         {
             return self.emit_forward_byte_copy(copy);
@@ -2872,6 +2873,7 @@ impl LowerCtx<'_, '_, '_> {
         let vector_checkpoint = self.vector_scratch.checkpoint();
         let low = self.vector_scratch.take()?;
         let high = self.vector_scratch.take()?;
+        let page_count = self.scratch.take()?;
 
         jit!(self.writer(); sub X(copy.value.index()), X(copy.destination.index()), X(copy.source.index()))?;
         let positive_distance = self.writer().pos();
@@ -2894,9 +2896,37 @@ impl LowerCtx<'_, '_, '_> {
         let short = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
-        let page64 = self.emit_copy_page_checks(copy, 64)?;
+        let page_size = self.emitter.config.host_page_size;
+        let page_mask = page_size - 1;
+        jit!(self.writer();
+            and X(copy.value.index()), X(copy.source.index()), #page_mask;
+            and X(page_count.index()), X(copy.destination.index()), #page_mask;
+            cmp X(copy.value.index()), X(page_count.index());
+            csel X(copy.value.index()), X(copy.value.index()), X(page_count.index()), hi
+        )?;
+        emit_constant(self.writer(), Width::X64, page_count, page_size as i64)?;
+        jit!(self.writer();
+            sub X(page_count.index()), X(page_count.index()), X(copy.value.index());
+            lsr X(page_count.index()), X(page_count.index()), 6_i64;
+            lsr X(copy.value.index()), X(copy.count.index()), 6_i64;
+            cmp X(page_count.index()), X(copy.value.index());
+            csel X(page_count.index()), X(page_count.index()), X(copy.value.index()), lo
+        )?;
+        let page_tail = self.writer().pos();
+        jit!(self.writer(); cbz X(page_count.index()), 0_i64)?;
+
+        let page_loop = self.writer().pos();
         self.emit_vector_copy_pair(copy, low, high)?;
         self.emit_vector_copy_pair(copy, low, high)?;
+        jit!(self.writer(); sub X(page_count.index()), X(page_count.index()), 1_i64)?;
+        let repeat_page = self.writer().pos();
+        jit!(self.writer(); cbnz X(page_count.index()), 0_i64)?;
+        patch_relocation(
+            self.writer(),
+            repeat_page,
+            page_loop,
+            BranchRelocKind::Cbz19,
+        )?;
         let repeat64 = self.writer().pos();
         jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
         let done64 = self.writer().pos();
@@ -2905,6 +2935,7 @@ impl LowerCtx<'_, '_, '_> {
 
         let pair = self.writer().pos();
         patch_relocation(self.writer(), short, pair, BranchRelocKind::Cbz19)?;
+        patch_relocation(self.writer(), page_tail, pair, BranchRelocKind::Cbz19)?;
         jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
         let tail = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
@@ -2918,7 +2949,7 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(self.writer(), repeat32, fast, BranchRelocKind::Cbz19)?;
 
         let scalar_once = self.writer().pos();
-        for branch in [tail, page64[0], page64[1], page32[0], page32[1]] {
+        for branch in [tail, page32[0], page32[1]] {
             patch_relocation(
                 self.writer(),
                 branch,
@@ -3003,7 +3034,7 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         let store = self.position()?;
         jit!(self.writer();
-            stp Q(low.index()), Q(high.index()), [X(copy.destination.index())]
+            stp Q(low.index()), Q(high.index()), [X(copy.destination.index())], BYTES
         )?;
         self.record_string_memory(
             store,
@@ -3015,7 +3046,6 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         jit!(self.writer();
             add X(copy.source.index()), X(copy.source.index()), BYTES;
-            add X(copy.destination.index()), X(copy.destination.index()), BYTES;
             sub X(copy.count.index()), X(copy.count.index()), BYTES
         )?;
         Ok(())

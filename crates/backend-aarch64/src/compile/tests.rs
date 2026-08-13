@@ -539,7 +539,9 @@ fn relaxed_rep_movsb_uses_vector_pair_copy() {
         "relaxed REP MOVSB must copy full vector pairs"
     );
     assert!(
-        words.iter().any(|word| word & 0xffc0_0000 == 0xad00_0000),
+        words
+            .iter()
+            .any(|word| { matches!(word & 0xffc0_0000, 0xad00_0000 | 0xac80_0000) }),
         "relaxed REP MOVSB must store full vector pairs"
     );
 }
