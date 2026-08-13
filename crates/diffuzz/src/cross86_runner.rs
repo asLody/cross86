@@ -3562,6 +3562,48 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_shr8_overwide_count_ignores_dirty_upper_bits() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            rflags: 0x247,
+            ..TestRequest::default()
+        };
+        request.gpr[1] = 12;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = 0xFFFF_FFFF_FFFF_FF9E;
+        request.code_bytes[..3].copy_from_slice(&[0x40, 0xD2, 0xEF]);
+        request.code_len = 3;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.gpr[7], 0xFFFF_FFFF_FFFF_FF00);
+        assert_eq!(response.rflags & 1, 0);
+    }
+
+    #[test]
+    fn run_cross86_shl16_derives_carry_before_narrowing() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            rflags: 0x246,
+            ..TestRequest::default()
+        };
+        request.gpr[1] = 7;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[14] = 0xFFFF_FFFF_FFFF_637E;
+        request.code_bytes[..4].copy_from_slice(&[0x66, 0x41, 0xD3, 0xE6]);
+        request.code_len = 4;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.gpr[14], 0xFFFF_FFFF_FFFF_BF00);
+        assert_eq!(response.rflags & 1, 1);
+    }
+
+    #[test]
     fn run_cross86_cmpxchg32_success_preserves_rax_upper_half() {
         let _guard = cross86_test_guard();
         let mem_base = crate::generate::TEST_MEM_BASE_X64;

@@ -65,30 +65,44 @@ impl LowerCtx<'_, '_, '_> {
         }
 
         let mut carry = temporary;
-        let carry_bit = if control.shift() == ShiftType::Lsl && bits < 32 {
-            carry = result;
-            bits
-        } else {
-            // A narrow arithmetic shift is evaluated from a sign-extended
-            // operand.  The regular GPR representation is canonicalized to
-            // its logical width, so use a separate extended copy when
-            // extracting the bit shifted into CF.
-            let carry_input = if control.shift() == ShiftType::Asr && bits < 32 {
-                let extended = self.scratch.take()?;
-                let shift = i64::from(32 - bits);
-                jit!(self.writer(); lsl W(extended.index()), W(input.index()), #shift)?;
-                jit!(self.writer(); asr W(extended.index()), W(extended.index()), #shift)?;
-                extended
-            } else {
-                input
+        let carry_bit: u8 = {
+            // Narrow shifts operate on an aligned 32-bit image when deriving
+            // carry. This discards dirty upper bits and keeps the shifted-out
+            // bit available after the data result has been canonicalized.
+            let carry_input = match (control.shift(), bits) {
+                (ShiftType::Lsl, 1..=31) => {
+                    let aligned = self.scratch.take()?;
+                    let shift = i64::from(32 - bits);
+                    jit!(self.writer(); lsl W(aligned.index()), W(input.index()), #shift)?;
+                    aligned
+                }
+                (ShiftType::Asr, 1..=31) => {
+                    let extended = self.scratch.take()?;
+                    let shift = i64::from(32 - bits);
+                    jit!(self.writer(); lsl W(extended.index()), W(input.index()), #shift)?;
+                    jit!(self.writer(); asr W(extended.index()), W(extended.index()), #shift)?;
+                    extended
+                }
+                (ShiftType::Lsr, 1..=31) => {
+                    let extended = self.scratch.take()?;
+                    jit!(self.writer();
+                        ubfx W(extended.index()), W(input.index()), #0, #i64::from(bits)
+                    )?;
+                    extended
+                }
+                _ => input,
             };
             match control.shift() {
                 ShiftType::Lsl => match width {
-                    Width::W32 => jit!(self.writer(); neg W(temporary.index()), W(count.index()))?,
-                    Width::X64 => jit!(self.writer(); neg X(temporary.index()), X(count.index()))?,
+                    Width::W32 => {
+                        jit!(self.writer(); neg W(temporary.index()), W(temporary.index()))?
+                    }
+                    Width::X64 => {
+                        jit!(self.writer(); neg X(temporary.index()), X(temporary.index()))?
+                    }
                 },
                 ShiftType::Lsr | ShiftType::Asr => {
-                    jit!(self.writer(); sub X(temporary.index()), X(count.index()), #1)?;
+                    jit!(self.writer(); sub X(temporary.index()), X(temporary.index()), #1)?;
                 }
                 ShiftType::Ror => return Err(CompileError::InvalidInstruction(self.inst)),
             }
