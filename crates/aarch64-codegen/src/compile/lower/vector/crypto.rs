@@ -1,7 +1,5 @@
-use aarch64_asm::{enc, jit};
+use aarch64_asm::jit;
 use aarch64_ir::{Sha1RoundKind, ValueId};
-
-use crate::VectorRegister;
 
 use super::super::integer::{Width, emit_constant};
 use super::super::{CompileError, LowerCtx};
@@ -215,7 +213,14 @@ impl LowerCtx<'_, '_, '_> {
         if output != base {
             emit_move(self.writer(), output, base)?;
         }
-        self.writer().emit_word(operation.encode(output, input))?;
+        match operation {
+            ShaBinary::Sha1Schedule => {
+                jit!(self.writer(); sha1su1 Q(output.index()), Q(input.index()))?;
+            }
+            ShaBinary::Sha256Schedule => {
+                jit!(self.writer(); sha256su0 Q(output.index()), Q(input.index()))?;
+            }
+        }
         if output != dst {
             emit_move(self.writer(), dst, output)?;
         }
@@ -245,39 +250,29 @@ impl LowerCtx<'_, '_, '_> {
         if output != base {
             emit_move(self.writer(), output, base)?;
         }
-        self.writer()
-            .emit_word(operation.encode(output, lhs, rhs))?;
+        match operation {
+            ShaTernary::Sha1(Sha1RoundKind::Choose) => {
+                jit!(self.writer(); sha1c Q(output.index()), Q(lhs.index()), Q(rhs.index()))?;
+            }
+            ShaTernary::Sha1(Sha1RoundKind::Parity) => {
+                jit!(self.writer(); sha1p Q(output.index()), Q(lhs.index()), Q(rhs.index()))?;
+            }
+            ShaTernary::Sha1(Sha1RoundKind::Majority) => {
+                jit!(self.writer(); sha1m Q(output.index()), Q(lhs.index()), Q(rhs.index()))?;
+            }
+            ShaTernary::Sha256Rounds1 => {
+                jit!(self.writer(); sha256h Q(output.index()), Q(lhs.index()), Q(rhs.index()))?;
+            }
+            ShaTernary::Sha256Rounds2 => {
+                jit!(self.writer(); sha256h2 Q(output.index()), Q(lhs.index()), Q(rhs.index()))?;
+            }
+            ShaTernary::Sha256Schedule => {
+                jit!(self.writer(); sha256su1 Q(output.index()), Q(lhs.index()), Q(rhs.index()))?;
+            }
+        }
         if output != dst {
             emit_move(self.writer(), dst, output)?;
         }
         self.finish_vector(dst, spill)
-    }
-}
-
-impl ShaBinary {
-    fn encode(self, dst: VectorRegister, input: VectorRegister) -> u32 {
-        let (dst, input) = (u32::from(dst.index()), u32::from(input.index()));
-        match self {
-            Self::Sha1Schedule => enc::sha1su1(dst, input),
-            Self::Sha256Schedule => enc::sha256su0(dst, input),
-        }
-    }
-}
-
-impl ShaTernary {
-    fn encode(self, dst: VectorRegister, lhs: VectorRegister, rhs: VectorRegister) -> u32 {
-        let (dst, lhs, rhs) = (
-            u32::from(dst.index()),
-            u32::from(lhs.index()),
-            u32::from(rhs.index()),
-        );
-        match self {
-            Self::Sha1(Sha1RoundKind::Choose) => enc::sha1c(dst, lhs, rhs),
-            Self::Sha1(Sha1RoundKind::Parity) => enc::sha1p(dst, lhs, rhs),
-            Self::Sha1(Sha1RoundKind::Majority) => enc::sha1m(dst, lhs, rhs),
-            Self::Sha256Rounds1 => enc::sha256h(dst, lhs, rhs),
-            Self::Sha256Rounds2 => enc::sha256h2(dst, lhs, rhs),
-            Self::Sha256Schedule => enc::sha256su1(dst, lhs, rhs),
-        }
     }
 }

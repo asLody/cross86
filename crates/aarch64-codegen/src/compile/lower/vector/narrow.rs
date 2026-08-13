@@ -1,5 +1,5 @@
-use aarch64_asm::enc;
-use aarch64_ir::{ValueId, VectorNarrowKind, VectorNarrowOp};
+use aarch64_asm::{CodeWriter, jit};
+use aarch64_ir::{ElementSize, ValueId, VectorNarrowKind, VectorNarrowOp};
 
 use crate::VectorRegister;
 
@@ -24,12 +24,7 @@ impl LowerCtx<'_, '_, '_> {
 
         if lhs == rhs {
             emit_low(&mut self.emitter.writer, operation, dst, lhs)?;
-            self.emitter.writer.emit_word(enc::dup_elem(
-                1,
-                8,
-                u32::from(dst.index()),
-                u32::from(dst.index()),
-            ))?;
+            jit!(&mut self.emitter.writer; dup V(dst.index()).d2, V(dst.index()).d[0])?;
         } else {
             let rhs = self.preserve_narrow_rhs(dst, rhs)?;
             emit_low(&mut self.emitter.writer, operation, dst, lhs)?;
@@ -53,34 +48,69 @@ impl LowerCtx<'_, '_, '_> {
 }
 
 fn emit_low(
-    writer: &mut aarch64_asm::CodeWriter<'_>,
+    writer: &mut CodeWriter<'_>,
     operation: VectorNarrowOp,
     dst: VectorRegister,
     input: VectorRegister,
 ) -> Result<(), aarch64_asm::AssembleError> {
-    writer.emit_word(encode(operation, false, dst, input))
+    emit_narrow(writer, operation, false, dst, input)
 }
 
 fn emit_high(
-    writer: &mut aarch64_asm::CodeWriter<'_>,
+    writer: &mut CodeWriter<'_>,
     operation: VectorNarrowOp,
     dst: VectorRegister,
     input: VectorRegister,
 ) -> Result<(), aarch64_asm::AssembleError> {
-    writer.emit_word(encode(operation, true, dst, input))
+    emit_narrow(writer, operation, true, dst, input)
 }
 
-fn encode(
+fn emit_narrow(
+    writer: &mut CodeWriter<'_>,
     operation: VectorNarrowOp,
     high: bool,
     dst: VectorRegister,
     input: VectorRegister,
-) -> u32 {
-    let q = u32::from(high);
-    let size = u32::from(operation.element().log2_bytes() - 1);
-    let (dst, input) = (u32::from(dst.index()), u32::from(input.index()));
-    match operation.kind() {
-        VectorNarrowKind::Signed => enc::sqxtn_vec(q, size, dst, input),
-        VectorNarrowKind::SignedToUnsigned => enc::sqxtun_vec(q, size, dst, input),
+) -> Result<(), aarch64_asm::AssembleError> {
+    match (operation.kind(), operation.element(), high) {
+        (VectorNarrowKind::Signed, ElementSize::I16, false) => {
+            jit!(writer; sqxtn V(dst.index()).b8, V(input.index()).h8)
+        }
+        (VectorNarrowKind::Signed, ElementSize::I16, true) => {
+            jit!(writer; sqxtn2 V(dst.index()).b16, V(input.index()).h8)
+        }
+        (VectorNarrowKind::Signed, ElementSize::I32, false) => {
+            jit!(writer; sqxtn V(dst.index()).h4, V(input.index()).s4)
+        }
+        (VectorNarrowKind::Signed, ElementSize::I32, true) => {
+            jit!(writer; sqxtn2 V(dst.index()).h8, V(input.index()).s4)
+        }
+        (VectorNarrowKind::Signed, ElementSize::I64, false) => {
+            jit!(writer; sqxtn V(dst.index()).s2, V(input.index()).d2)
+        }
+        (VectorNarrowKind::Signed, ElementSize::I64, true) => {
+            jit!(writer; sqxtn2 V(dst.index()).s4, V(input.index()).d2)
+        }
+        (VectorNarrowKind::SignedToUnsigned, ElementSize::I16, false) => {
+            jit!(writer; sqxtun V(dst.index()).b8, V(input.index()).h8)
+        }
+        (VectorNarrowKind::SignedToUnsigned, ElementSize::I16, true) => {
+            jit!(writer; sqxtun2 V(dst.index()).b16, V(input.index()).h8)
+        }
+        (VectorNarrowKind::SignedToUnsigned, ElementSize::I32, false) => {
+            jit!(writer; sqxtun V(dst.index()).h4, V(input.index()).s4)
+        }
+        (VectorNarrowKind::SignedToUnsigned, ElementSize::I32, true) => {
+            jit!(writer; sqxtun2 V(dst.index()).h8, V(input.index()).s4)
+        }
+        (VectorNarrowKind::SignedToUnsigned, ElementSize::I64, false) => {
+            jit!(writer; sqxtun V(dst.index()).s2, V(input.index()).d2)
+        }
+        (VectorNarrowKind::SignedToUnsigned, ElementSize::I64, true) => {
+            jit!(writer; sqxtun2 V(dst.index()).s4, V(input.index()).d2)
+        }
+        (_, ElementSize::I8, _) => {
+            unreachable!("vector narrowing source must be 16, 32, or 64 bits")
+        }
     }
 }
