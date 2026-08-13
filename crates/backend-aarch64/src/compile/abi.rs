@@ -257,13 +257,12 @@ impl RuntimeStubs {
         let native_exit_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         if cfg!(target_arch = "arm64ec") {
-            words.push(enc::stp_off(
-                1,
-                FLAG_PF.into(),
-                FLAG_AF.into(),
-                31,
-                HOST_NATIVE_FLAGS_SLOT,
-            ));
+            append_jit(&mut words, |writer| {
+                jit!(writer;
+                    stp X(FLAG_PF), X(FLAG_AF), [sp, #HOST_NATIVE_FLAGS_SLOT * 8]
+                )
+            })
+            .unwrap_or_else(|_| unreachable!("native flag frame offset is encodable"));
         }
         emit_guest_fp_leave(&mut words)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
@@ -320,13 +319,12 @@ impl RuntimeStubs {
         let tail_resume_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         if cfg!(target_arch = "arm64ec") {
-            words.push(enc::ldp_off(
-                1,
-                FLAG_PF.into(),
-                FLAG_AF.into(),
-                31,
-                HOST_NATIVE_FLAGS_SLOT,
-            ));
+            append_jit(&mut words, |writer| {
+                jit!(writer;
+                    ldp X(FLAG_PF), X(FLAG_AF), [sp, #HOST_NATIVE_FLAGS_SLOT * 8]
+                )
+            })
+            .unwrap_or_else(|_| unreachable!("native flag frame offset is encodable"));
         } else {
             emit_guest_pf_af_load(&mut words)
                 .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
