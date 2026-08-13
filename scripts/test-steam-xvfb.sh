@@ -186,10 +186,12 @@ fi
 settle_deadline="$(( $(date +%s) + settle_seconds ))"
 while (( $(date +%s) < settle_deadline )); do
     check_client
-    [[ -n "$(find_window_geometry)" ]] ||
-        { echo "Steam main window disappeared" >&2; exit 1; }
     sleep 0.25
 done
+
+geometry="$(find_window_geometry)"
+[[ -n "$geometry" ]] ||
+    { echo "Steam did not retain or recreate a normal-sized window" >&2; exit 1; }
 
 DISPLAY="$display" import -window root "$screenshot"
 colors="$(convert "$screenshot" -resize 160x112! -format '%k' info:)"
