@@ -601,6 +601,7 @@ impl LowerCtx<'_, '_, '_> {
             rhs,
         )?;
         if let Some((dst, spill)) = output {
+            canonicalize(&mut self.emitter.writer, dst, width, ty)?;
             self.finish(dst, spill)?;
         }
         Ok(())
@@ -701,6 +702,71 @@ impl LowerCtx<'_, '_, '_> {
             msr S3_3_C4_C2_0, X(nzcv.index())
         )?;
         self.finish(dst, spill)
+    }
+
+    pub(in crate::compile::lower) fn narrow_carry_nzcv(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        subtract: bool,
+    ) -> Result<(), CompileError> {
+        let ty = self.value_type(result)?;
+        let bits = match ty {
+            Type::I8 => 8_u8,
+            Type::I16 => 16_u8,
+            _ => return Err(CompileError::UnsupportedType(ty)),
+        };
+        let lhs = self.input(lhs, Width::W32)?;
+        let rhs = self.input(rhs, Width::W32)?;
+        let result = self.input(result, Width::W32)?;
+        let adjusted = self.scratch.take()?;
+        let carry = self.scratch.take()?;
+        let overflow = self.scratch.take()?;
+        let increment_when = if subtract { Cond::Cs } else { Cond::Cc };
+
+        emit_extract(self.writer(), adjusted, rhs, Width::W32, 0, bits, false)?;
+        jit!(self.writer();
+            csinc W(adjusted.index()), W(adjusted.index()), W(adjusted.index()), Cond(increment_when as u8)
+        )?;
+        if subtract {
+            jit!(self.writer();
+                cmp W(lhs.index()), W(adjusted.index());
+                cset W(carry.index()), hs
+            )?;
+        } else {
+            let carry_bit = i64::from(bits);
+            jit!(self.writer();
+                add W(adjusted.index()), W(lhs.index()), W(adjusted.index());
+                ubfx W(carry.index()), W(adjusted.index()), #carry_bit, #1
+            )?;
+        }
+        jit!(self.writer();
+            eor W(overflow.index()), W(lhs.index()), W(result.index());
+            eor W(adjusted.index()), W(lhs.index()), W(rhs.index())
+        )?;
+        if subtract {
+            jit!(self.writer();
+                and W(overflow.index()), W(adjusted.index()), W(overflow.index())
+            )?;
+        } else {
+            jit!(self.writer();
+                bic W(overflow.index()), W(overflow.index()), W(adjusted.index())
+            )?;
+        }
+
+        let sign = i64::from(bits - 1);
+        let nz_shift = i64::from(32 - bits);
+        jit!(self.writer();
+            ubfx X(overflow.index()), X(overflow.index()), #sign, #1;
+            lsl W(adjusted.index()), W(result.index()), #nz_shift;
+            adds WZR, W(adjusted.index()), #0;
+            mrs X(adjusted.index()), S3_3_C4_C2_0;
+            bfi X(adjusted.index()), X(carry.index()), #29, #1;
+            bfi X(adjusted.index()), X(overflow.index()), #28, #1;
+            msr S3_3_C4_C2_0, X(adjusted.index())
+        )?;
+        Ok(())
     }
 
     pub(in crate::compile::lower) fn shifted(

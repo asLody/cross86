@@ -267,22 +267,17 @@ impl LiftCtx<'_, '_> {
         rhs: ValueId,
         ty: Type,
     ) -> Result<ValueId, LiftError> {
-        let rhs = if matches!(op, BinarySem::Adc | BinarySem::Sbb) {
-            let carry = self.test_flags(ConditionCode::Below)?;
-            let carry = self.resize(carry, Type::I32, ty)?;
-            self.block.add(self.source, rhs, carry, ty)?
-        } else {
-            rhs
-        };
         match op {
-            BinarySem::Add | BinarySem::Adc => self
+            BinarySem::Add => self
                 .block
                 .add(self.source, lhs, rhs, ty)
                 .map_err(Into::into),
-            BinarySem::Sub | BinarySem::Sbb => self
+            BinarySem::Adc => self.adc_value(lhs, rhs),
+            BinarySem::Sub => self
                 .block
                 .sub(self.source, lhs, rhs, ty)
                 .map_err(Into::into),
+            BinarySem::Sbb => self.sbb_value(lhs, rhs),
             BinarySem::And | BinarySem::Or | BinarySem::Xor | BinarySem::Cmp | BinarySem::Test => {
                 unreachable!("arithmetic operation was checked before lifting")
             }
@@ -318,10 +313,8 @@ impl LiftCtx<'_, '_> {
         match op {
             BinarySem::Add => self.add_result_flags(lhs, rhs, result, ty),
             BinarySem::Sub => self.sub_result_flags(lhs, rhs, result, ty),
-            BinarySem::Adc | BinarySem::Sbb => {
-                let _ = self.binary_flags(op, lhs, rhs, ty)?;
-                Ok(())
-            }
+            BinarySem::Adc => self.adc_result_flags(lhs, rhs, result, ty),
+            BinarySem::Sbb => self.sbb_result_flags(lhs, rhs, result, ty),
             BinarySem::And | BinarySem::Or | BinarySem::Xor | BinarySem::Cmp | BinarySem::Test => {
                 unreachable!("arithmetic operation was checked before lifting")
             }

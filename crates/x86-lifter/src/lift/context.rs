@@ -219,6 +219,42 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             .sbb(self.block, self.source, lhs, rhs, ty)
     }
 
+    pub(super) fn adc_value(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, LiftError> {
+        self.state
+            .flags_mut()
+            .adc_value(self.block, self.source, lhs, rhs)
+    }
+
+    pub(super) fn sbb_value(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, LiftError> {
+        self.state
+            .flags_mut()
+            .sbb_value(self.block, self.source, lhs, rhs)
+    }
+
+    pub(super) fn adc_result_flags(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .adc_result(self.block, self.source, lhs, rhs, result, ty)
+    }
+
+    pub(super) fn sbb_result_flags(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .sbb_result(self.block, self.source, lhs, rhs, result, ty)
+    }
+
     pub(super) fn adx_with_flags(
         &mut self,
         lhs: ValueId,

@@ -86,6 +86,12 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && ty == result_types(0)
                     && matches!(ty, Some(Type::I8 | Type::I16))
             }
+            Opcode::NarrowAdcNzcv | Opcode::NarrowSbbNzcv => {
+                let ty = operand_types(0);
+                ty == operand_types(1)
+                    && ty == operand_types(2)
+                    && matches!(ty, Some(Type::I8 | Type::I16))
+            }
             Opcode::AddNzcv
             | Opcode::SubNzcv
             | Opcode::TestNz

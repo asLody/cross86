@@ -1647,6 +1647,9 @@ pub fn deterministic_lowering_hazard_cases(
     if allow_memory && allow_faults {
         cases.extend(build_faulting_rmw_flag_cases(rng, guest_mode));
     }
+    if allow_memory {
+        cases.extend(build_carry_rmw_edge_cases(rng, guest_mode));
+    }
     if allow_memory && let Some(case) = build_targeted_setcc_address_matrix_case(rng, guest_mode) {
         cases.push(case);
     }
@@ -5523,6 +5526,14 @@ fn build_faulting_rmw_flag_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> V
                 0x48, 0x85, 0xc0, // test rax,rax
                 0x48, 0xf7, 0x1e, // neg qword [rsi]
             ],
+            &[0x10, 0x16],                               // adc byte [rsi],dl
+            &[0x66, 0x11, 0x16],                         // adc word [rsi],dx
+            &[0x48, 0x11, 0x16],                         // adc qword [rsi],rdx
+            &[0x18, 0x16],                               // sbb byte [rsi],dl
+            &[0x66, 0x19, 0x16],                         // sbb word [rsi],dx
+            &[0x48, 0x19, 0x16],                         // sbb qword [rsi],rdx
+            &[0x48, 0x83, 0xc0, 0x00, 0x48, 0x11, 0x16], // add rax,0; adc [rsi],rdx
+            &[0x48, 0x83, 0xc0, 0x00, 0x48, 0x19, 0x16], // add rax,0; sbb [rsi],rdx
         ],
         GuestMode::X86 => &[
             &[0xf7, 0x1e],       // neg dword [esi]
@@ -5536,6 +5547,14 @@ fn build_faulting_rmw_flag_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> V
                 0x85, 0xc0, // test eax,eax
                 0xf7, 0x1e, // neg dword [esi]
             ],
+            &[0x10, 0x16],                   // adc byte [esi],dl
+            &[0x66, 0x11, 0x16],             // adc word [esi],dx
+            &[0x11, 0x16],                   // adc dword [esi],edx
+            &[0x18, 0x16],                   // sbb byte [esi],dl
+            &[0x66, 0x19, 0x16],             // sbb word [esi],dx
+            &[0x19, 0x16],                   // sbb dword [esi],edx
+            &[0x83, 0xc0, 0x00, 0x11, 0x16], // add eax,0; adc [esi],edx
+            &[0x83, 0xc0, 0x00, 0x19, 0x16], // add eax,0; sbb [esi],edx
         ],
     };
     let mut cases = Vec::with_capacity(programs.len());
@@ -5545,12 +5564,14 @@ fn build_faulting_rmw_flag_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> V
         };
         let mut request =
             build_request_for_mode(rng, encoded, MemorySetup::ReadWriteThenReadOnly, guest_mode);
-        request.gpr[0] = 0;
+        request.gpr[0] = u64::MAX;
+        request.gpr[2] = u64::MAX;
         request.gpr[4] = guest_rsp(guest_mode);
         request.gpr[6] = request.mem_base
             + fault_protect_granule() as u64
             + 2 * core::mem::size_of::<u64>() as u64;
-        request.rflags = 0x202;
+        request.mem_init.fill(0xff);
+        request.rflags = 0x203;
         refresh_stack_init(&mut request);
         cases.extend(finalize_case_from_request(
             &mut request,
@@ -5560,6 +5581,53 @@ fn build_faulting_rmw_flag_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> V
         ));
     }
     cases
+}
+
+fn build_carry_rmw_edge_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<GeneratedCase> {
+    let programs: &[&[u8]] = match guest_mode {
+        GuestMode::X86_64 => &[
+            &[0x10, 0x16],                               // adc byte [rsi],dl
+            &[0x66, 0x11, 0x16],                         // adc word [rsi],dx
+            &[0x48, 0x11, 0x16],                         // adc qword [rsi],rdx
+            &[0x18, 0x16],                               // sbb byte [rsi],dl
+            &[0x66, 0x19, 0x16],                         // sbb word [rsi],dx
+            &[0x48, 0x19, 0x16],                         // sbb qword [rsi],rdx
+            &[0x48, 0x83, 0xc0, 0x01, 0x48, 0x11, 0x16], // add rax,1; adc [rsi],rdx
+            &[0x48, 0x83, 0xc0, 0x01, 0x48, 0x19, 0x16], // add rax,1; sbb [rsi],rdx
+        ],
+        GuestMode::X86 => &[
+            &[0x10, 0x16],                   // adc byte [esi],dl
+            &[0x66, 0x11, 0x16],             // adc word [esi],dx
+            &[0x11, 0x16],                   // adc dword [esi],edx
+            &[0x18, 0x16],                   // sbb byte [esi],dl
+            &[0x66, 0x19, 0x16],             // sbb word [esi],dx
+            &[0x19, 0x16],                   // sbb dword [esi],edx
+            &[0x83, 0xc0, 0x01, 0x11, 0x16], // add eax,1; adc [esi],edx
+            &[0x83, 0xc0, 0x01, 0x19, 0x16], // add eax,1; sbb [esi],edx
+        ],
+    };
+
+    programs
+        .iter()
+        .filter_map(|&encoded| {
+            let instructions = decode_program_for_mode(guest_mode, encoded)?;
+            let mut request =
+                build_request_for_mode(rng, encoded, MemorySetup::ReadWrite, guest_mode);
+            request.gpr[0] = u64::MAX;
+            request.gpr[2] = u64::MAX;
+            request.gpr[4] = guest_rsp(guest_mode);
+            request.gpr[6] = request.mem_base + 0x100;
+            request.mem_init.fill(0xff);
+            request.rflags = 0x203;
+            refresh_stack_init(&mut request);
+            finalize_case_from_request(
+                &mut request,
+                instructions,
+                encoded,
+                CaseKind::FocusedSequence,
+            )
+        })
+        .collect()
 }
 
 fn build_targeted_setcc_address_matrix_case(
@@ -22102,11 +22170,29 @@ mod tests {
         ] {
             let mut rng = StdRng::seed_from_u64(seed);
             let cases = build_faulting_rmw_flag_cases(&mut rng, guest_mode);
-            assert_eq!(cases.len(), 8, "missing {guest_mode:?} RMW fault cases");
+            assert_eq!(cases.len(), 16, "missing {guest_mode:?} RMW fault cases");
             assert!(cases.iter().all(|case| {
                 case.kind == CaseKind::FaultChain
                     && case.request.mem_layout == MemoryLayout::ReadWriteThenReadOnly
                     && case.request.gpr[6] >= case.request.mem_base + fault_protect_granule() as u64
+            }));
+        }
+    }
+
+    #[test]
+    fn carry_rmw_edge_cases_cover_successful_wraparound() {
+        for (guest_mode, seed) in [
+            (GuestMode::X86_64, 0xc411_6400),
+            (GuestMode::X86, 0xc411_3200),
+        ] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let cases = build_carry_rmw_edge_cases(&mut rng, guest_mode);
+            assert_eq!(cases.len(), 8, "missing {guest_mode:?} carry RMW cases");
+            assert!(cases.iter().all(|case| {
+                case.kind == CaseKind::FocusedSequence
+                    && case.request.mem_layout == MemoryLayout::ReadWrite
+                    && case.request.rflags & 1 != 0
+                    && case.request.gpr[2] == u64::MAX
             }));
         }
     }

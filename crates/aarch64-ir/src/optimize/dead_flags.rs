@@ -605,6 +605,13 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
             replacement: None,
             special: false,
         },
+        Opcode::NarrowAdcNzcv | Opcode::NarrowSbbNzcv => FlagInfo {
+            read: FlagMask::CF,
+            write: NZCV,
+            removable: true,
+            replacement: None,
+            special: false,
+        },
         Opcode::NarrowAdc | Opcode::NarrowSbb => FlagInfo {
             read: FlagMask::CF,
             write: FlagMask::ARITHMETIC,

@@ -644,6 +644,118 @@ impl FlagState {
         Ok(value)
     }
 
+    pub(super) fn adc_value(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Result<ValueId, LiftError> {
+        self.carry_value(block, source, lhs, rhs, false)
+    }
+
+    pub(super) fn sbb_value(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Result<ValueId, LiftError> {
+        self.carry_value(block, source, lhs, rhs, true)
+    }
+
+    fn carry_value(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        subtract: bool,
+    ) -> Result<ValueId, LiftError> {
+        if self.cf_inverted == subtract {
+            return if subtract {
+                block.sbb(source, lhs, rhs).map_err(Into::into)
+            } else {
+                block.adc(source, lhs, rhs).map_err(Into::into)
+            };
+        }
+
+        let ty = block
+            .value_type(lhs)
+            .ok_or(LiftError::StateInvariant(aarch64_ir::StateSlot::Flags))?;
+        let carry = self.condition(block, source, ConditionCode::Below)?;
+        let carry = if ty == Type::I32 {
+            carry
+        } else if ty == Type::I64 {
+            block.zero_extend(source, carry, Type::I64)?
+        } else {
+            block.truncate(source, carry, ty)?
+        };
+        let rhs = block.add(source, rhs, carry, ty)?;
+        if subtract {
+            block.sub(source, lhs, rhs, ty).map_err(Into::into)
+        } else {
+            block.add(source, lhs, rhs, ty).map_err(Into::into)
+        }
+    }
+
+    pub(super) fn adc_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.carry_result(block, source, lhs, rhs, result, ty, false)
+    }
+
+    pub(super) fn sbb_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.carry_result(block, source, lhs, rhs, result, ty, true)
+    }
+
+    fn carry_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+        subtract: bool,
+    ) -> Result<(), LiftError> {
+        let (lhs_native, rhs_native, _) = widen(block, source, lhs, rhs, ty)?;
+        let af = auxiliary_source(block, source, lhs_native, rhs_native, native_type(ty))?;
+        let af = raw_byte(block, source, af, native_type(ty))?;
+        self.rectify_carry(block, source, subtract)?;
+        if matches!(ty, Type::I8 | Type::I16) {
+            if subtract {
+                block.narrow_sbb_nzcv(source, lhs, rhs, result)?;
+            } else {
+                block.narrow_adc_nzcv(source, lhs, rhs, result)?;
+            }
+        } else if subtract {
+            block.sbb_nzcv(source, lhs, rhs)?;
+        } else {
+            block.adc_nzcv(source, lhs, rhs)?;
+        }
+        let pf = raw_byte(block, source, result, ty)?;
+        block.store_af(source, af)?;
+        block.store_pf(source, pf)?;
+        self.cf_inverted = subtract;
+        self.use_native_recovery();
+        Ok(())
+    }
+
     pub(super) fn adx(
         &mut self,
         block: &mut BlockBuilder<'_>,

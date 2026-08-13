@@ -2362,7 +2362,7 @@ aarch64_ir_macros::define_ops! {
     #[aux(size: crate::IntegerSize)]
     TestZ(lhs: T, rhs: T) -> ();
 
-    #[typevar(T: I32 | I64)]
+    #[typevar(T: I8 | I16 | I32 | I64)]
     #[coalesce(value: lhs)]
     Adc(lhs: T, rhs: T) -> (value: T);
 
@@ -2371,7 +2371,7 @@ aarch64_ir_macros::define_ops! {
     #[coalesce(value: lhs)]
     AdcWithFlags(lhs: T, rhs: T) -> (value: T);
 
-    #[typevar(T: I32 | I64)]
+    #[typevar(T: I8 | I16 | I32 | I64)]
     #[coalesce(value: lhs)]
     Sbb(lhs: T, rhs: T) -> (value: T);
 
@@ -2397,6 +2397,14 @@ aarch64_ir_macros::define_ops! {
     #[clobbers_nzcv]
     #[typevar(T: I32 | I64)]
     SbbNzcv(lhs: T, rhs: T) -> ();
+
+    #[clobbers_nzcv]
+    #[typevar(T: I8 | I16)]
+    NarrowAdcNzcv(lhs: T, rhs: T, result: T) -> ();
+
+    #[clobbers_nzcv]
+    #[typevar(T: I8 | I16)]
+    NarrowSbbNzcv(lhs: T, rhs: T, result: T) -> ();
 
     #[pure]
     LoadPf() -> (value: I32);

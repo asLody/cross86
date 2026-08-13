@@ -917,6 +917,12 @@ fn emit_instruction<B: StateBindings>(
             SbbNzcv(lhs, rhs) -> () {
                 ctx.native_carry(None, lhs, rhs, true, true)
             }
+            NarrowAdcNzcv(lhs, rhs, result) -> () {
+                ctx.narrow_carry_nzcv(lhs, rhs, result, false)
+            }
+            NarrowSbbNzcv(lhs, rhs, result) -> () {
+                ctx.narrow_carry_nzcv(lhs, rhs, result, true)
+            }
             LoadPf() -> (value) { ctx.load_pf(value) }
             StorePf(value) -> () { ctx.store_pf(value) }
             LoadAf() -> (value) { ctx.load_af(value) }
