@@ -10771,7 +10771,7 @@ fn rflags_bits_to_mask(bits: u32) -> u64 {
 }
 
 fn has_runtime_dependent_flag_semantics(inst: &Instruction) -> bool {
-    matches!(
+    let variable_count = matches!(
         inst.code(),
         Code::Rol_rm8_CL
             | Code::Ror_rm8_CL
@@ -10843,7 +10843,20 @@ fn has_runtime_dependent_flag_semantics(inst: &Instruction) -> bool {
             | Code::Shrd_rm16_r16_imm8
             | Code::Shrd_rm32_r32_imm8
             | Code::Shrd_rm64_r64_imm8
-    ) && inst.immediate8() == 0
+    ) && inst.immediate8() == 0;
+    let conditional_string_compare = (inst.has_rep_prefix() || inst.has_repne_prefix())
+        && matches!(
+            inst.code(),
+            Code::Cmpsb_m8_m8
+                | Code::Cmpsw_m16_m16
+                | Code::Cmpsd_m32_m32
+                | Code::Cmpsq_m64_m64
+                | Code::Scasb_AL_m8
+                | Code::Scasw_AX_m16
+                | Code::Scasd_EAX_m32
+                | Code::Scasq_RAX_m64
+        );
+    variable_count || conditional_string_compare
 }
 
 fn has_undefined_result(inst: &Instruction, init_rcx: u64) -> bool {
@@ -20153,6 +20166,19 @@ mod tests {
 
         assert_eq!(
             analyze_program_flags(&[shift, add]).expect("overwritten shift flags"),
+            0
+        );
+    }
+
+    #[test]
+    fn zero_count_rep_compare_preserves_undefined_prefix_flags() {
+        let test = Instruction::with2(Code::Test_rm64_r64, Register::RBX, Register::RDX)
+            .expect("test rbx, rdx");
+        let scan = Instruction::with_scasq(64, RepPrefixKind::Repe).expect("repe scasq");
+
+        assert_ne!(
+            analyze_program_flags(&[test, scan]).expect("conditional string flags")
+                & rflags_bits_to_mask(RflagsBits::AF),
             0
         );
     }
