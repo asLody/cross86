@@ -725,8 +725,14 @@ pub fn unsupported_codes_for_reference_features(features: X86Features) -> BTreeS
     let mut codes = BTreeSet::new();
 
     if !features.contains(X86Features::SSE4A) {
-        codes.insert(Code::Movntss_m32_xmm);
-        codes.insert(Code::Movntsd_m64_xmm);
+        codes.extend([
+            Code::Extrq_xmm_imm8_imm8,
+            Code::Extrq_xmm_xmm,
+            Code::Insertq_xmm_xmm_imm8_imm8,
+            Code::Insertq_xmm_xmm,
+            Code::Movntss_m32_xmm,
+            Code::Movntsd_m64_xmm,
+        ]);
     }
     if !features.contains(X86Features::THREE_DNOW) {
         codes.insert(Code::Femms);
@@ -2167,7 +2173,15 @@ mod tests {
     fn unsupported_codes_blacklist_amd_only_sse4a_and_3dnow_ops() {
         let codes = unsupported_codes_for_reference_features(X86Features::empty());
 
-        for code in [Code::Movntss_m32_xmm, Code::Movntsd_m64_xmm, Code::Femms] {
+        for code in [
+            Code::Extrq_xmm_imm8_imm8,
+            Code::Extrq_xmm_xmm,
+            Code::Insertq_xmm_xmm_imm8_imm8,
+            Code::Insertq_xmm_xmm,
+            Code::Movntss_m32_xmm,
+            Code::Movntsd_m64_xmm,
+            Code::Femms,
+        ] {
             assert!(codes.contains(&code), "missing {code:?}");
         }
     }
@@ -2176,7 +2190,15 @@ mod tests {
     fn unsupported_codes_keep_amd_only_ops_when_reference_features_exist() {
         let codes =
             unsupported_codes_for_reference_features(X86Features::SSE4A | X86Features::THREE_DNOW);
-        for code in [Code::Movntss_m32_xmm, Code::Movntsd_m64_xmm, Code::Femms] {
+        for code in [
+            Code::Extrq_xmm_imm8_imm8,
+            Code::Extrq_xmm_xmm,
+            Code::Insertq_xmm_xmm_imm8_imm8,
+            Code::Insertq_xmm_xmm,
+            Code::Movntss_m32_xmm,
+            Code::Movntsd_m64_xmm,
+            Code::Femms,
+        ] {
             assert!(!codes.contains(&code), "unexpected {code:?}");
         }
     }
