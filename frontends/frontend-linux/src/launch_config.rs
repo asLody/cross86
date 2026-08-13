@@ -118,6 +118,12 @@ impl LinuxLaunchConfig {
         {
             self.translation_options.fp_accuracy = fp_accuracy;
         }
+        if let Some(x87_precision) = env_value(environment, b"CROSS86_X87_PRECISION")
+            .map(parse_env_x87_precision)
+            .transpose()?
+        {
+            self.translation_options.x87_precision = x87_precision;
+        }
 
         apply_block_budget_env_overrides(environment, &mut self)?;
         if self.gdb_runtime_breaks {
@@ -170,6 +176,13 @@ fn parse_env_vector_tso_mode(value: &[u8]) -> Result<VectorTsoMode, String> {
 fn parse_env_fp_accuracy(value: &[u8]) -> Result<FpAccuracy, String> {
     let mode = core::str::from_utf8(value).map_err(|_| "expected utf-8 fp accuracy".to_owned())?;
     FpAccuracy::from_name(mode).ok_or_else(|| "expected Exact/Fast".to_owned())
+}
+
+fn parse_env_x87_precision(value: &[u8]) -> Result<backend_aarch64::X87Precision, String> {
+    let mode =
+        core::str::from_utf8(value).map_err(|_| "expected utf-8 x87 precision".to_owned())?;
+    backend_aarch64::X87Precision::from_name(mode)
+        .ok_or_else(|| "expected Extended/Double".to_owned())
 }
 
 fn parse_env_u16(value: &[u8]) -> Result<u16, String> {

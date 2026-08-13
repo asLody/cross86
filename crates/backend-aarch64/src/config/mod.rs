@@ -6,5 +6,5 @@ pub use self::host_features::HostFeatures;
 pub use self::register_constraints::RegisterConstraints;
 pub use self::translation_options::{
     FpAccuracy, PauseMode, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions,
-    TscClock, TscRatio, TsoMode, VectorTsoMode,
+    TscClock, TscRatio, TsoMode, VectorTsoMode, X87Precision,
 };

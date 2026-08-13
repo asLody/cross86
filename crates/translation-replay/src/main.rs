@@ -714,6 +714,11 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             1 => FpAccuracy::Fast,
             value => return Err(format!("invalid FP accuracy {value}")),
         },
+        x87_precision: match config.x87_precision {
+            0 => backend_aarch64::X87Precision::Extended,
+            1 => backend_aarch64::X87Precision::Double,
+            value => return Err(format!("invalid x87 precision {value}")),
+        },
         pause_mode: match config.pause_mode {
             0 => PauseMode::Ignore,
             1 => PauseMode::Yield,

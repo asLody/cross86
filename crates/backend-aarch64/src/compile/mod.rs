@@ -90,6 +90,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         let compile_config = RuntimeAbi::compile_config(
             self.context.host_features(),
             self.context.translation_options().fp_accuracy,
+            self.context.translation_options().x87_precision,
             self.context.translation_options().interrupt_polling,
             self.context.translation_options().string_fault_semantics,
             self.context.register_constraints(),

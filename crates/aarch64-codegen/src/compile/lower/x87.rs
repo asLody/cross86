@@ -62,6 +62,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         value: ValueId,
     ) -> Result<(), CompileError> {
+        let preserve_extended = self.emitter.config.preserves_extended_x87();
         let call_clobbers = self.emitter.config.call_clobbers();
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let overflow = bindings
@@ -75,7 +76,9 @@ impl LowerCtx<'_, '_, '_> {
         if !matches!(ty, Type::F32 | Type::F64) {
             return Err(CompileError::UnsupportedType(ty));
         }
-        let saved_fpsr = converted.map(|_| self.scratch.take()).transpose()?;
+        let saved_fpsr = (converted.is_some() && preserve_extended)
+            .then(|| self.scratch.take())
+            .transpose()?;
         let registers = PushRegisters {
             metadata: self.scratch.take()?,
             top: self.scratch.take()?,
@@ -86,25 +89,27 @@ impl LowerCtx<'_, '_, '_> {
         let writer = &mut self.emitter.writer;
 
         let value = if let Some(converted) = converted {
-            let saved_fpsr =
-                saved_fpsr.unwrap_or_else(|| unreachable!("f32 conversion saved FPSR"));
-            convert_x87_f32(
-                writer,
-                state,
-                layout,
-                converted,
-                input,
-                X87ConvertRegisters {
-                    saved_fpsr,
-                    saved_fpcr: registers.metadata,
-                    work: registers.work,
-                },
-            )?;
+            if let Some(saved_fpsr) = saved_fpsr {
+                convert_x87_f32(
+                    writer,
+                    state,
+                    layout,
+                    converted,
+                    input,
+                    X87ConvertRegisters {
+                        saved_fpsr,
+                        saved_fpcr: registers.metadata,
+                        work: registers.work,
+                    },
+                )?;
+            } else {
+                jit!(writer; fcvt D(converted.index()), S(input.index()))?;
+            }
             converted
         } else {
             input
         };
-        if ty == Type::F64 {
+        if ty == Type::F64 && preserve_extended {
             set_x87_f64_denormal(
                 writer,
                 state,
@@ -170,7 +175,10 @@ impl LowerCtx<'_, '_, '_> {
             layout,
             value,
             registers,
-            Some((constant, bits)),
+            self.emitter
+                .config
+                .preserves_extended_x87()
+                .then_some((constant, bits)),
             None,
             overflow,
         )
@@ -232,7 +240,10 @@ impl LowerCtx<'_, '_, '_> {
             value,
             registers,
             None,
-            Some(source),
+            self.emitter
+                .config
+                .preserves_extended_x87()
+                .then_some(source),
             overflow,
         )?;
         let done = writer.pos();
@@ -653,6 +664,7 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         bindings: &B,
     ) -> Result<(), CompileError> {
+        let preserve_extended = self.emitter.config.preserves_extended_x87();
         let call_clobbers = self.emitter.config.call_clobbers();
         let operation =
             X87StoreOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
@@ -705,46 +717,56 @@ impl LowerCtx<'_, '_, '_> {
                     mov W(work.index()), #1;
                     lsl W(work.index()), W(work.index()), W(index.index());
                     lsl W(work.index()), W(work.index()), #8;
-                    orr W(metadata.index()), W(metadata.index()), W(work.index());
-                    lsr W(work.index()), W(metadata.index()), W(source.index());
-                    ubfx W(work.index()), W(work.index()), #16, #1
+                    orr W(metadata.index()), W(metadata.index()), W(work.index())
                 )?;
-                let imprecise = writer.pos();
-                writer.emit_word(enc::cbz(0, u32::from(work.index()), 0))?;
+                if preserve_extended {
+                    jit!(writer;
+                        lsr W(work.index()), W(metadata.index()), W(source.index());
+                        ubfx W(work.index()), W(work.index()), #16, #1
+                    )?;
+                    let imprecise = writer.pos();
+                    writer.emit_word(enc::cbz(0, u32::from(work.index()), 0))?;
 
-                let signif_offset = i64::from(layout.precise_signif().get());
-                let signexp_offset = i64::from(layout.precise_signexp().get());
-                jit!(writer;
-                    mov W(work.index()), #1;
-                    lsl W(work.index()), W(work.index()), W(index.index());
-                    lsl W(work.index()), W(work.index()), #16;
-                    orr W(metadata.index()), W(metadata.index()), W(work.index());
-                    add X(work.index()), X(state.index()), #signif_offset;
-                    ldr D(value.index()), [X(work.index()), X(source.index()), lsl #3];
-                    str D(value.index()), [X(work.index()), X(index.index()), lsl #3];
-                    add X(work.index()), X(state.index()), #signexp_offset;
-                    add X(source.index()), X(work.index()), X(source.index()), lsl #1;
-                    add X(index.index()), X(work.index()), X(index.index()), lsl #1;
-                    ldrh W(work.index()), [X(source.index())];
-                    strh W(work.index()), [X(index.index())];
-                    str W(metadata.index()), [X(state.index()), #metadata_offset]
-                )?;
-                let sidecar_done = writer.pos();
-                writer.emit_word(enc::b(0))?;
+                    let signif_offset = i64::from(layout.precise_signif().get());
+                    let signexp_offset = i64::from(layout.precise_signexp().get());
+                    jit!(writer;
+                        mov W(work.index()), #1;
+                        lsl W(work.index()), W(work.index()), W(index.index());
+                        lsl W(work.index()), W(work.index()), #16;
+                        orr W(metadata.index()), W(metadata.index()), W(work.index());
+                        add X(work.index()), X(state.index()), #signif_offset;
+                        ldr D(value.index()), [X(work.index()), X(source.index()), lsl #3];
+                        str D(value.index()), [X(work.index()), X(index.index()), lsl #3];
+                        add X(work.index()), X(state.index()), #signexp_offset;
+                        add X(source.index()), X(work.index()), X(source.index()), lsl #1;
+                        add X(index.index()), X(work.index()), X(index.index()), lsl #1;
+                        ldrh W(work.index()), [X(source.index())];
+                        strh W(work.index()), [X(index.index())];
+                        str W(metadata.index()), [X(state.index()), #metadata_offset]
+                    )?;
+                    let sidecar_done = writer.pos();
+                    writer.emit_word(enc::b(0))?;
 
-                patch_relocation(writer, imprecise, writer.pos(), BranchRelocKind::Cbz19)?;
-                let target = i64::from(operation.target().get());
-                jit!(writer;
-                    and W(index.index()), W(metadata.index()), #7;
-                    add W(index.index()), W(index.index()), #target;
-                    and W(index.index()), W(index.index()), #7;
-                    mov W(work.index()), #1;
-                    lsl W(work.index()), W(work.index()), W(index.index());
-                    lsl W(work.index()), W(work.index()), #16;
-                    bic W(metadata.index()), W(metadata.index()), W(work.index());
-                    str W(metadata.index()), [X(state.index()), #metadata_offset]
-                )?;
-                patch_relocation(writer, sidecar_done, writer.pos(), BranchRelocKind::B26)?;
+                    patch_relocation(writer, imprecise, writer.pos(), BranchRelocKind::Cbz19)?;
+                    let target = i64::from(operation.target().get());
+                    jit!(writer;
+                        and W(index.index()), W(metadata.index()), #7;
+                        add W(index.index()), W(index.index()), #target;
+                        and W(index.index()), W(index.index()), #7;
+                        mov W(work.index()), #1;
+                        lsl W(work.index()), W(work.index()), W(index.index());
+                        lsl W(work.index()), W(work.index()), #16;
+                        bic W(metadata.index()), W(metadata.index()), W(work.index());
+                        str W(metadata.index()), [X(state.index()), #metadata_offset]
+                    )?;
+                    patch_relocation(writer, sidecar_done, writer.pos(), BranchRelocKind::B26)?;
+                } else {
+                    jit!(writer;
+                        lsl W(work.index()), W(work.index()), #8;
+                        bic W(metadata.index()), W(metadata.index()), W(work.index());
+                        str W(metadata.index()), [X(state.index()), #metadata_offset]
+                    )?;
+                }
             }
             if operation.pop_count() != X87PopCount::None {
                 emit_pop(
@@ -986,6 +1008,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         value: ValueId,
     ) -> Result<(), CompileError> {
+        let preserve_extended = self.emitter.config.preserves_extended_x87();
         let call_clobbers = self.emitter.config.call_clobbers();
         let size =
             AccessSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
@@ -997,7 +1020,7 @@ impl LowerCtx<'_, '_, '_> {
         }
         let value = self.input(value, Width::X64)?;
         let state = self.emitter.config.state_base;
-        if size == AccessSize::Qword {
+        if size == AccessSize::Qword && preserve_extended {
             let helper = bindings
                 .x87_helper(X87Helper::LoadInteger64)
                 .ok_or(CompileError::MissingX87StateBinding)?;
@@ -1094,6 +1117,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         target: X87StackIndex,
     ) -> Result<(), CompileError> {
+        let preserve_extended = self.emitter.config.preserves_extended_x87();
         let call_clobbers = self.emitter.config.call_clobbers();
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let helper = bindings
@@ -1132,48 +1156,60 @@ impl LowerCtx<'_, '_, '_> {
             let right_value = self.vector_scratch.take()?;
             let target_offset = i64::from(target.get());
             let stack_offset = i64::from(layout.stack().get());
-            let signif_offset = i64::from(layout.precise_signif().get());
-            let signexp_offset = i64::from(layout.precise_signexp().get());
             jit!(writer;
                 add X(work.index()), X(state.index()), #stack_offset;
                 ldr D(left_value.index()), [X(work.index()), X(lhs.index()), lsl #3];
                 ldr D(right_value.index()), [X(work.index()), X(rhs.index()), lsl #3];
                 str D(right_value.index()), [X(work.index()), X(lhs.index()), lsl #3];
-                str D(left_value.index()), [X(work.index()), X(rhs.index()), lsl #3];
-
-                add X(work.index()), X(state.index()), #signif_offset;
-                ldr D(left_value.index()), [X(work.index()), X(lhs.index()), lsl #3];
-                ldr D(right_value.index()), [X(work.index()), X(rhs.index()), lsl #3];
-                str D(right_value.index()), [X(work.index()), X(lhs.index()), lsl #3];
-                str D(left_value.index()), [X(work.index()), X(rhs.index()), lsl #3];
-
-                str W(metadata.index()), [X(state.index()), #metadata_offset];
-                add X(work.index()), X(state.index()), #signexp_offset;
-                add X(lhs.index()), X(work.index()), X(lhs.index()), lsl #1;
-                add X(rhs.index()), X(work.index()), X(rhs.index()), lsl #1;
-                ldrh W(work.index()), [X(lhs.index())];
-                ldrh W(metadata.index()), [X(rhs.index())];
-                strh W(metadata.index()), [X(lhs.index())];
-                strh W(work.index()), [X(rhs.index())];
-
-                ldr W(metadata.index()), [X(state.index()), #metadata_offset];
-                and W(lhs.index()), W(metadata.index()), #7;
-                add W(rhs.index()), W(lhs.index()), #target_offset;
-                and W(rhs.index()), W(rhs.index()), #7;
-                lsr W(work.index()), W(metadata.index()), W(lhs.index());
-                lsr W(lhs.index()), W(metadata.index()), W(rhs.index());
-                eor W(work.index()), W(work.index()), W(lhs.index());
-                ubfx W(work.index()), W(work.index()), #16, #1;
-                lsl W(lhs.index()), W(work.index()), W(rhs.index());
-                lsl W(lhs.index()), W(lhs.index()), #16;
-                eor W(metadata.index()), W(metadata.index()), W(lhs.index());
-                sub W(rhs.index()), W(rhs.index()), #target_offset;
-                and W(rhs.index()), W(rhs.index()), #7;
-                lsl W(work.index()), W(work.index()), W(rhs.index());
-                lsl W(work.index()), W(work.index()), #16;
-                eor W(metadata.index()), W(metadata.index()), W(work.index());
-                str W(metadata.index()), [X(state.index()), #metadata_offset]
+                str D(left_value.index()), [X(work.index()), X(rhs.index()), lsl #3]
             )?;
+            if preserve_extended {
+                let signif_offset = i64::from(layout.precise_signif().get());
+                let signexp_offset = i64::from(layout.precise_signexp().get());
+                jit!(writer;
+                    add X(work.index()), X(state.index()), #signif_offset;
+                    ldr D(left_value.index()), [X(work.index()), X(lhs.index()), lsl #3];
+                    ldr D(right_value.index()), [X(work.index()), X(rhs.index()), lsl #3];
+                    str D(right_value.index()), [X(work.index()), X(lhs.index()), lsl #3];
+                    str D(left_value.index()), [X(work.index()), X(rhs.index()), lsl #3];
+
+                    add X(work.index()), X(state.index()), #signexp_offset;
+                    add X(lhs.index()), X(work.index()), X(lhs.index()), lsl #1;
+                    add X(rhs.index()), X(work.index()), X(rhs.index()), lsl #1;
+                    ldrh W(work.index()), [X(lhs.index())];
+                    ldrh W(metadata.index()), [X(rhs.index())];
+                    strh W(metadata.index()), [X(lhs.index())];
+                    strh W(work.index()), [X(rhs.index())];
+
+                    ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+                    and W(lhs.index()), W(metadata.index()), #7;
+                    add W(rhs.index()), W(lhs.index()), #target_offset;
+                    and W(rhs.index()), W(rhs.index()), #7;
+                    lsr W(work.index()), W(metadata.index()), W(lhs.index());
+                    lsr W(lhs.index()), W(metadata.index()), W(rhs.index());
+                    eor W(work.index()), W(work.index()), W(lhs.index());
+                    ubfx W(work.index()), W(work.index()), #16, #1;
+                    lsl W(lhs.index()), W(work.index()), W(rhs.index());
+                    lsl W(lhs.index()), W(lhs.index()), #16;
+                    eor W(metadata.index()), W(metadata.index()), W(lhs.index());
+                    sub W(rhs.index()), W(rhs.index()), #target_offset;
+                    and W(rhs.index()), W(rhs.index()), #7;
+                    lsl W(work.index()), W(work.index()), W(rhs.index());
+                    lsl W(work.index()), W(work.index()), #16;
+                    eor W(metadata.index()), W(metadata.index()), W(work.index());
+                    str W(metadata.index()), [X(state.index()), #metadata_offset]
+                )?;
+            } else {
+                jit!(writer;
+                    mov W(work.index()), #1;
+                    lsl W(lhs.index()), W(work.index()), W(lhs.index());
+                    lsl W(rhs.index()), W(work.index()), W(rhs.index());
+                    orr W(work.index()), W(lhs.index()), W(rhs.index());
+                    lsl W(work.index()), W(work.index()), #16;
+                    bic W(metadata.index()), W(metadata.index()), W(work.index());
+                    str W(metadata.index()), [X(state.index()), #metadata_offset]
+                )?;
+            }
         }
         emit_clear_c1(writer, state, layout, work)?;
         let done = writer.pos();
@@ -1543,6 +1579,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         condition: ValueId,
     ) -> Result<(), CompileError> {
+        let preserve_extended = self.emitter.config.preserves_extended_x87();
         let call_clobbers = self.emitter.config.call_clobbers();
         let source =
             X87StackIndex::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
@@ -1580,29 +1617,42 @@ impl LowerCtx<'_, '_, '_> {
         writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
         let not_selected = writer.pos();
         writer.emit_word(enc::cbz(0, u32::from(condition.index()), 0))?;
-        let imprecise = writer.pos();
-        writer.emit_word(enc::tbz(0, 16, u32::from(work.index()), 0))?;
+        let imprecise = preserve_extended
+            .then(|| {
+                let branch = writer.pos();
+                writer
+                    .emit_word(enc::tbz(0, 16, u32::from(work.index()), 0))
+                    .map(|_| branch)
+            })
+            .transpose()?;
+        if preserve_extended {
+            jit!(writer;
+                add X(work.index()), X(state.index()), #stack_offset;
+                ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
+                str D(value.index()), [X(work.index()), X(top.index()), lsl #3];
+                mov W(work.index()), #1;
+                lsl W(work.index()), W(work.index()), W(top.index());
+                lsl W(work.index()), W(work.index()), #16;
+                orr W(metadata.index()), W(metadata.index()), W(work.index());
+                str W(metadata.index()), [X(state.index()), #metadata_offset];
+                add X(work.index()), X(state.index()), #precise_signif_offset;
+                ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
+                str D(value.index()), [X(work.index()), X(top.index()), lsl #3];
+                add X(work.index()), X(state.index()), #precise_signexp_offset;
+                ldrh W(index.index()), [X(work.index()), X(index.index()), lsl #1];
+                strh W(index.index()), [X(work.index()), X(top.index()), lsl #1]
+            )?;
+        }
+        let copied = preserve_extended
+            .then(|| {
+                let branch = writer.pos();
+                writer.emit_word(enc::b(0)).map(|_| branch)
+            })
+            .transpose()?;
 
-        jit!(writer;
-            add X(work.index()), X(state.index()), #stack_offset;
-            ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
-            str D(value.index()), [X(work.index()), X(top.index()), lsl #3];
-            mov W(work.index()), #1;
-            lsl W(work.index()), W(work.index()), W(top.index());
-            lsl W(work.index()), W(work.index()), #16;
-            orr W(metadata.index()), W(metadata.index()), W(work.index());
-            str W(metadata.index()), [X(state.index()), #metadata_offset];
-            add X(work.index()), X(state.index()), #precise_signif_offset;
-            ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
-            str D(value.index()), [X(work.index()), X(top.index()), lsl #3];
-            add X(work.index()), X(state.index()), #precise_signexp_offset;
-            ldrh W(index.index()), [X(work.index()), X(index.index()), lsl #1];
-            strh W(index.index()), [X(work.index()), X(top.index()), lsl #1]
-        )?;
-        let copied = writer.pos();
-        writer.emit_word(enc::b(0))?;
-
-        patch_relocation(writer, imprecise, writer.pos(), BranchRelocKind::Tbz14)?;
+        if let Some(imprecise) = imprecise {
+            patch_relocation(writer, imprecise, writer.pos(), BranchRelocKind::Tbz14)?;
+        }
         jit!(writer;
             add X(work.index()), X(state.index()), #stack_offset;
             ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
@@ -1634,7 +1684,9 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         let done = writer.pos();
         patch_relocation(writer, not_selected, done, BranchRelocKind::Cbz19)?;
-        patch_relocation(writer, copied, done, BranchRelocKind::B26)?;
+        if let Some(copied) = copied {
+            patch_relocation(writer, copied, done, BranchRelocKind::B26)?;
+        }
         patch_relocation(writer, selected, done, BranchRelocKind::B26)?;
         Ok(())
     }
@@ -1654,6 +1706,7 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     pub(super) fn x87_unary<B: StateBindings>(&mut self, bindings: &B) -> Result<(), CompileError> {
+        let preserve_extended = self.emitter.config.preserves_extended_x87();
         let call_clobbers = self.emitter.config.call_clobbers();
         let operation =
             X87UnaryOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
@@ -1694,21 +1747,35 @@ impl LowerCtx<'_, '_, '_> {
         }
         jit!(writer;
             fmov D(value.index()), X(metadata.index());
-            str D(value.index()), [X(base.index()), X(top.index()), lsl #3];
-            add X(base.index()), X(state.index()), #precise_signexp_offset;
-            ldrh W(metadata.index()), [X(base.index()), X(top.index()), lsl #1]
+            str D(value.index()), [X(base.index()), X(top.index()), lsl #3]
         )?;
-        match operation {
-            X87UnaryOp::Negate => {
-                jit!(writer; eor W(metadata.index()), W(metadata.index()), #0x8000)?
+        if preserve_extended {
+            jit!(writer;
+                add X(base.index()), X(state.index()), #precise_signexp_offset;
+                ldrh W(metadata.index()), [X(base.index()), X(top.index()), lsl #1]
+            )?;
+            match operation {
+                X87UnaryOp::Negate => {
+                    jit!(writer; eor W(metadata.index()), W(metadata.index()), #0x8000)?
+                }
+                X87UnaryOp::Absolute => {
+                    jit!(writer; bic W(metadata.index()), W(metadata.index()), #0x8000)?
+                }
             }
-            X87UnaryOp::Absolute => {
-                jit!(writer; bic W(metadata.index()), W(metadata.index()), #0x8000)?
-            }
+            jit!(writer;
+                strh W(metadata.index()), [X(base.index()), X(top.index()), lsl #1]
+            )?;
+        } else {
+            let metadata_offset = i64::from(layout.metadata().get());
+            jit!(writer;
+                ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+                mov W(base.index()), #1;
+                lsl W(base.index()), W(base.index()), W(top.index());
+                lsl W(base.index()), W(base.index()), #16;
+                bic W(metadata.index()), W(metadata.index()), W(base.index());
+                str W(metadata.index()), [X(state.index()), #metadata_offset]
+            )?;
         }
-        jit!(writer;
-            strh W(metadata.index()), [X(base.index()), X(top.index()), lsl #1]
-        )?;
         emit_clear_c1(writer, state, layout, metadata)?;
         let done = writer.pos();
         writer.emit_word(enc::b(0))?;

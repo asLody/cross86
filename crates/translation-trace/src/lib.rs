@@ -37,6 +37,7 @@ pub struct BackendConfig {
     pub tso_mode: u8,
     pub vector_tso_mode: u8,
     pub fp_accuracy: u8,
+    pub x87_precision: u8,
     pub pause_mode: u8,
     pub fixed_tsc: bool,
     pub strict_simd_alignment: bool,
@@ -446,7 +447,8 @@ fn encode_config(output: &mut Vec<u8>, config: BackendConfig) {
     put_u64(output, config.counter_to_guest_multiplier);
     output.push(config.counter_to_guest_shift);
     output.push(config.software_interrupt_abi);
-    output.extend_from_slice(&[0; 6]);
+    output.push(config.x87_precision);
+    output.extend_from_slice(&[0; 5]);
     put_u64(output, config.guest_to_counter_multiplier);
     output.push(config.guest_to_counter_shift);
     output.extend_from_slice(&[0; 3]);
@@ -473,8 +475,9 @@ fn decode_config(input: &mut Reader<'_>) -> Result<BackendConfig, DecodeError> {
         counter_to_guest_multiplier: input.u64()?,
         counter_to_guest_shift: input.u8()?,
         software_interrupt_abi: input.u8()?,
+        x87_precision: input.u8()?,
         guest_to_counter_multiplier: {
-            input.skip(6)?;
+            input.skip(5)?;
             input.u64()?
         },
         guest_to_counter_shift: input.u8()?,
@@ -785,6 +788,7 @@ mod tests {
             config: BackendConfig {
                 host_features: 0x1234,
                 tso_mode: 2,
+                x87_precision: 1,
                 ..BackendConfig::default()
             },
             request: CompileRequest {

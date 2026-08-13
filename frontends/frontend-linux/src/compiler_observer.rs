@@ -322,6 +322,7 @@ impl CompilerObserver {
                 tso_mode: options.tso_mode as u8,
                 vector_tso_mode: options.vector_tso_mode as u8,
                 fp_accuracy: options.fp_accuracy as u8,
+                x87_precision: options.x87_precision as u8,
                 pause_mode: options.pause_mode as u8,
                 fixed_tsc: options.fixed_tsc,
                 strict_simd_alignment: options.strict_simd_alignment,

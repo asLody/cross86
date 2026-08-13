@@ -39,7 +39,7 @@ macro_rules! define_reflective_enum {
     };
 }
 
-pub use aarch64_codegen::StringFaultSemantics;
+pub use aarch64_codegen::{StringFaultSemantics, X87Precision};
 
 define_reflective_enum! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -193,6 +193,9 @@ pub struct TranslationOptions {
     /// Floating-point compatibility level. Exact preserves guest-visible
     /// MXCSR behavior; Fast permits host-native handling of uncommon modes.
     pub fp_accuracy: FpAccuracy,
+    /// Precision retained by x87 stack operations. Double is an explicit
+    /// compatibility/performance tradeoff and may change numerical results.
+    pub x87_precision: X87Precision,
     pub pause_mode: PauseMode,
     /// Mapping between the ARM generic timer counter and the guest-visible x86
     /// TSC. Loader frontends should calibrate this from CNTFRQ_EL0 so RDTSC and
@@ -242,6 +245,7 @@ impl_option_scalars!(TranslationOptions {
     vector_tso_mode,
     pause_mode,
     fp_accuracy,
+    x87_precision,
     software_interrupt_abi
 });
 
@@ -255,6 +259,7 @@ impl TranslationOptions {
             tso_mode: TsoMode::AcqRel,
             vector_tso_mode: VectorTsoMode::MatchTso,
             fp_accuracy: FpAccuracy::Fast,
+            x87_precision: X87Precision::Extended,
             pause_mode: PauseMode::Ignore,
             tsc: TscClock::raw(),
             fixed_tsc: false,

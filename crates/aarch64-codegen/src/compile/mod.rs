@@ -415,6 +415,7 @@ pub struct CompileConfig {
     unaligned_atomic_locks: u64,
     host_page_size: u64,
     string_fault_semantics: StringFaultSemantics,
+    x87_precision: X87Precision,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -422,6 +423,37 @@ pub struct CompileConfig {
 pub enum StringFaultSemantics {
     Architectural,
     Windows,
+}
+
+/// Precision retained by the register-resident x87 stack.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum X87Precision {
+    /// Preserve guest-visible 80-bit values in the precise sidecar.
+    Extended,
+    /// Execute and retain x87 values as native IEEE-754 binary64.
+    Double,
+}
+
+impl X87Precision {
+    #[must_use]
+    pub const fn reflect_name(self) -> &'static str {
+        match self {
+            Self::Extended => "Extended",
+            Self::Double => "Double",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("extended") {
+            Some(Self::Extended)
+        } else if name.eq_ignore_ascii_case("double") {
+            Some(Self::Double)
+        } else {
+            None
+        }
+    }
 }
 
 /// JIT values carried in registers that a native helper call may overwrite.
@@ -541,6 +573,7 @@ impl CompileConfig {
                 unaligned_atomic_locks: 0,
                 host_page_size: 4096,
                 string_fault_semantics: StringFaultSemantics::Architectural,
+                x87_precision: X87Precision::Extended,
             })
         }
     }
@@ -577,6 +610,16 @@ impl CompileConfig {
     pub const fn with_string_fault_semantics(mut self, semantics: StringFaultSemantics) -> Self {
         self.string_fault_semantics = semantics;
         self
+    }
+
+    #[must_use]
+    pub const fn with_x87_precision(mut self, precision: X87Precision) -> Self {
+        self.x87_precision = precision;
+        self
+    }
+
+    pub(super) const fn preserves_extended_x87(self) -> bool {
+        matches!(self.x87_precision, X87Precision::Extended)
     }
 
     fn bind_state<B: StateBindings>(

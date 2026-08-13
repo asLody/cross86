@@ -429,6 +429,7 @@ impl RuntimeAbi {
     pub(super) fn compile_config(
         features: HostFeatures,
         accuracy: FpAccuracy,
+        x87_precision: crate::X87Precision,
         interrupt_polling: bool,
         string_fault_semantics: aarch64_codegen::StringFaultSemantics,
         constraints: RegisterConstraints,
@@ -497,6 +498,7 @@ impl RuntimeAbi {
         }
         let config = config
             .with_features(codegen_features)
+            .with_x87_precision(x87_precision)
             .with_indirect_exit_patch_words(INLINE_CACHE_PATCH_WORDS)
             .with_call_exit_patch_words(INLINE_CALL_PATCH_WORDS);
         let config = if accuracy == FpAccuracy::Exact {

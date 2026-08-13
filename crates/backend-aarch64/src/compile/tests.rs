@@ -11,7 +11,9 @@ use runtime::execution::{ExitTag, encode_host_exit};
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
 use crate::shared::abi::JIT_ABI;
-use crate::{Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions};
+use crate::{
+    Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions, X87Precision,
+};
 
 use super::tso::TsoPatch;
 
@@ -106,6 +108,38 @@ fn compiles_x87_copy_push() {
         0xd9, 0xc1, // fld st(1)
         0xc3, // ret
     ]);
+}
+
+#[test]
+fn double_precision_x87_omits_extended_sidecars() {
+    let bytes = &[
+        0xd9, 0xe8, // fld1
+        0xd9, 0xc0, // fld st(0)
+        0xd9, 0xe0, // fchs
+        0xd9, 0xe1, // fabs
+        0xc3, // ret
+    ];
+    let extended = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    let double = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            x87_precision: X87Precision::Double,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert_eq!(
+        TranslationOptions::default().x87_precision,
+        X87Precision::Extended
+    );
+    assert!(double.code_words().len() < extended.code_words().len());
 }
 
 #[test]
