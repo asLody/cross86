@@ -15,14 +15,14 @@ const _: () = {
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
 pub struct RetCacheEntry {
-    pub host_chained_entry: u64,
     pub guest_rip: u64,
+    pub host_chained_entry: u64,
 }
 
 #[repr(C)]
 pub(crate) struct AtomicRetCacheEntry {
-    host_chained_entry: AtomicU64,
     guest_rip: AtomicU64,
+    host_chained_entry: AtomicU64,
 }
 
 impl AtomicRetCacheEntry {
@@ -67,6 +67,8 @@ impl AtomicRetCacheEntry {
 
 const _: () =
     assert!(core::mem::size_of::<AtomicRetCacheEntry>() == core::mem::size_of::<RetCacheEntry>());
+const _: () = assert!(core::mem::offset_of!(RetCacheEntry, guest_rip) == 0);
+const _: () = assert!(core::mem::offset_of!(RetCacheEntry, host_chained_entry) == 8);
 
 impl RetCacheEntry {
     #[must_use]

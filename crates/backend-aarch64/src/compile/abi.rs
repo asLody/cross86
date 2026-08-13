@@ -1813,7 +1813,7 @@ fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, 
             eor X(hash), X(target.index()), X(target.index()), lsr #16;
             and X(ABI_SCRATCH), X(ABI_SCRATCH), X(hash), lsl #cache_shift;
             add X(CACHE_ADDR), X(CACHE_ADDR), X(ABI_SCRATCH);
-            ldp X(ABI_SCRATCH), X(CACHE_ADDR), [X(CACHE_ADDR)];
+            ldp X(CACHE_ADDR), X(ABI_SCRATCH), [X(CACHE_ADDR)];
             eor X(CACHE_ADDR), X(CACHE_ADDR), X(target.index())
         )
     })?;

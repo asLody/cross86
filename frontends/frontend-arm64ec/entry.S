@@ -179,11 +179,10 @@ cross86_cached_candidate:
   eor x16, x9, x9, lsr #16
   and x11, x11, x16, lsl #3
   add x10, x10, x11
-  add x11, x10, #8
-  ldar x11, [x11]
+  ldar x11, [x10]
   cmp x11, x9
   b.ne cross86_cached_miss
-  ldr x13, [x10]
+  ldr x13, [x10, #8]
   cbz x13, cross86_cached_miss
   ldr x17, [x28, #CALLRET_STACK_PTR]
   ldr x10, [x28, #JIT_TAIL_RESUME]
