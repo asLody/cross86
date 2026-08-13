@@ -693,20 +693,7 @@ impl OperandInfo {
                         false,
                     );
                 })?;
-                let recovery_late = matches!(
-                    instruction.opcode(),
-                    Opcode::StringLoad
-                        | Opcode::StringStore
-                        | Opcode::StringCopy
-                        | Opcode::AtomicAddMem
-                        | Opcode::AtomicSubMem
-                        | Opcode::AtomicAndMem
-                        | Opcode::AtomicOrMem
-                        | Opcode::AtomicXorMem
-                        | Opcode::AtomicNegMem
-                        | Opcode::AtomicExchangeMem
-                        | Opcode::AtomicCompareExchangeMem
-                );
+                let recovery_late = instruction.opcode().late_uses() != 0;
                 if let Some(flags) = superblock.recovery_flags(inst) {
                     for value in flags.values().into_iter().flatten() {
                         let value = read_view(superblock, value)?;
@@ -1309,7 +1296,7 @@ impl<C: AllocClass> RegisterFile<C> {
                 .result
                 .is_some_and(|(value, _)| resident.value == value)
                 || state.is_current_result(resident.value)
-                || state.is_input(resident.value)
+                || state.protects_input(resident.value)
             {
                 continue;
             }
@@ -1543,10 +1530,12 @@ impl AllocationState<'_> {
         None
     }
 
-    fn is_input(&self, value: ValueId) -> bool {
+    fn protects_input(&self, value: ValueId) -> bool {
         self.allocated_operands[self.input_start..self.input_end]
             .iter()
-            .any(|operand| !operand.is_recovery() && operand.value() == value)
+            .any(|operand| {
+                (!operand.is_recovery() || operand.is_late()) && operand.value() == value
+            })
     }
 
     fn is_current_result(&self, value: ValueId) -> bool {
@@ -1561,7 +1550,7 @@ impl AllocationState<'_> {
     fn is_late_input(&self, value: ValueId) -> bool {
         self.allocated_operands[self.input_start..self.input_end]
             .iter()
-            .any(|operand| !operand.is_recovery() && operand.is_late() && operand.value() == value)
+            .any(|operand| operand.is_late() && operand.value() == value)
     }
 
     fn assign_input_alias(&mut self, value: ValueId, location: Location) -> bool {
@@ -1582,7 +1571,10 @@ impl AllocationState<'_> {
         PhysicalRegister::new(location).is_some_and(|register| {
             self.allocated_operands[self.input_start..self.input_end]
                 .iter()
-                .any(|operand| !operand.is_recovery() && operand.register() == Some(register))
+                .any(|operand| {
+                    (!operand.is_recovery() || operand.is_late())
+                        && operand.register() == Some(register)
+                })
         })
     }
 

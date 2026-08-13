@@ -39,6 +39,7 @@ rep_lods_fault:
   pushq %rsi
   movq %rcx, %rsi
   movq %rdx, %rcx
+  movabsq $0x1122334455667788, %rax
   cld
 .globl rep_lods_fault_ip
 rep_lods_fault_ip:

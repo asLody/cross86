@@ -230,6 +230,18 @@ impl CompiledStatepoint {
         }
     }
 
+    pub(super) const fn at_native(self, word_offset: u32, nzcv_only: bool) -> Self {
+        Self {
+            word_offset,
+            flags: if nzcv_only {
+                CompiledFlagRef::nzcv(true)
+            } else {
+                CompiledFlagRef::native(true)
+            },
+            ..self
+        }
+    }
+
     pub(super) fn new(
         word_offset: u32,
         guest_ip: u64,
@@ -320,11 +332,24 @@ pub struct CompiledFlagRef(u32);
 impl CompiledFlagRef {
     const NATIVE: u32 = 1 << 31;
     const CARRY_INVERTED: u32 = 1 << 30;
-    const RECIPE_MASK: u32 = Self::CARRY_INVERTED - 1;
+    const NZCV_ONLY: u32 = 1 << 29;
+    const RECIPE_MASK: u32 = Self::NZCV_ONLY - 1;
 
     const fn native(carry_inverted: bool) -> Self {
         Self(
             Self::NATIVE
+                | if carry_inverted {
+                    Self::CARRY_INVERTED
+                } else {
+                    0
+                },
+        )
+    }
+
+    const fn nzcv(carry_inverted: bool) -> Self {
+        Self(
+            Self::NATIVE
+                | Self::NZCV_ONLY
                 | if carry_inverted {
                     Self::CARRY_INVERTED
                 } else {
@@ -343,8 +368,11 @@ impl CompiledFlagRef {
 
     pub fn resolve(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
         if self.0 & Self::NATIVE != 0 {
-            return Some(CompiledFlags::Native {
-                carry_inverted: self.0 & Self::CARRY_INVERTED != 0,
+            let carry_inverted = self.0 & Self::CARRY_INVERTED != 0;
+            return Some(if self.0 & Self::NZCV_ONLY != 0 {
+                CompiledFlags::Nzcv { carry_inverted }
+            } else {
+                CompiledFlags::Native { carry_inverted }
             });
         }
         recipes.get((self.0 & Self::RECIPE_MASK) as usize).copied()
@@ -448,6 +476,9 @@ pub enum CompiledFlags {
     Native {
         carry_inverted: bool,
     },
+    Nzcv {
+        carry_inverted: bool,
+    },
     Arithmetic {
         operation: FlagArithmetic,
         result: RecoveryScalar,
@@ -480,6 +511,27 @@ pub enum CompiledFlags {
         shift: ShiftType,
         native_carry_inverted: bool,
     },
+}
+
+/// Native arithmetic flags saved before a multi-step faultable instruction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct CompiledFlagSnapshot(u8);
+
+impl CompiledFlagSnapshot {
+    const REGISTER_MASK: u8 = 0x1f;
+
+    pub(super) const fn new(register: u8) -> Option<Self> {
+        if register > Self::REGISTER_MASK {
+            return None;
+        }
+        Some(Self(register))
+    }
+
+    #[must_use]
+    pub const fn register(self) -> u8 {
+        self.0 & Self::REGISTER_MASK
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -555,40 +607,11 @@ impl CompiledFault {
     }
 
     #[must_use]
-    pub const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
-        match self.kind {
-            CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
-            CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
-        }
-    }
-
-    #[must_use]
     pub const fn memory(self) -> Option<(MemoryAccessKind, MemoryAccess)> {
         match self.kind {
             CompiledFaultKind::Memory(memory) => Some((memory.operation(), memory.access())),
             CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
         }
-    }
-}
-
-/// Native arithmetic flags saved before a multi-step faultable instruction.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct CompiledFlagSnapshot(u8);
-
-impl CompiledFlagSnapshot {
-    const REGISTER_MASK: u8 = 0x1f;
-
-    pub(super) const fn new(register: u8) -> Option<Self> {
-        if register > Self::REGISTER_MASK {
-            return None;
-        }
-        Some(Self(register))
-    }
-
-    #[must_use]
-    pub const fn register(self) -> u8 {
-        self.0 & Self::REGISTER_MASK
     }
 }
 
@@ -627,10 +650,10 @@ impl CompiledMemoryFault {
 
     #[must_use]
     pub const fn operation(self) -> MemoryAccessKind {
-        if self.attributes & Self::STORE == 0 {
-            MemoryAccessKind::Load
-        } else {
+        if self.attributes & Self::STORE != 0 {
             MemoryAccessKind::Store
+        } else {
+            MemoryAccessKind::Load
         }
     }
 

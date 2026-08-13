@@ -375,6 +375,7 @@ impl RuntimeAbi {
         features: HostFeatures,
         accuracy: FpAccuracy,
         interrupt_polling: bool,
+        string_fault_semantics: aarch64_codegen::StringFaultSemantics,
         constraints: RegisterConstraints,
     ) -> CompileConfig {
         let gprs = RegisterBank::new(
@@ -394,6 +395,7 @@ impl RuntimeAbi {
         let config = CompileConfig::new(gprs, vectors, result, state_base)
             .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"))
             .with_unaligned_atomic_locks(crate::exception::unaligned_atomic_locks())
+            .with_string_fault_semantics(string_fault_semantics)
             .with_call_clobbers(CallClobbers::new(
                 register_set::<GprClass>(1 << CALLRET_SP),
                 RegisterSet::EMPTY,

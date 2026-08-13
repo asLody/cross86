@@ -20,6 +20,7 @@ impl<S: MachineState> RecoveryReader<'_, S> {
             CompiledFlags::Native { carry_inverted } => {
                 self.native_state(snapshot, carry_inverted)?
             }
+            CompiledFlags::Nzcv { carry_inverted } => self.nzcv_flags(carry_inverted)?,
             CompiledFlags::Arithmetic {
                 operation,
                 result,
@@ -98,6 +99,11 @@ impl<S: MachineState> RecoveryReader<'_, S> {
             u64::from(nzcv >> 28),
             inverted,
         ))
+    }
+
+    fn nzcv_flags(&self, inverted: bool) -> Result<u32, RecoveryError> {
+        let nzcv = self.machine.pstate().ok_or(RecoveryError::MissingPstate)? >> 28 & 0xf;
+        Ok(native_flags(0, 1, nzcv, inverted) & !(PF | AF))
     }
 
     pub(super) fn pstate_flags(

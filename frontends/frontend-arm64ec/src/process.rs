@@ -4,7 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
-    Aarch64Backend, SoftwareInterruptAbi, TranslationOptions, TscClock, TsoMode,
+    Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
+    TsoMode,
 };
 use runtime::code::{CodeHeap, CodeHeapConfig};
 use runtime::{Engine, EngineConfig};
@@ -129,6 +130,7 @@ fn translation_options() -> TranslationOptions {
     let mut options = TranslationOptions {
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
+        string_fault_semantics: StringFaultSemantics::Windows,
         ..TranslationOptions::default()
     };
     if ntdll::enable_hardware_tso() {

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use backend_aarch64::{
     Aarch64Backend, CompileObserver, CompileRecord, FpAccuracy, HostFeatures, PauseMode,
-    RegisterConstraints, SoftwareInterruptAbi, TranslationOptions, TscClock, TscRatio, TsoMode,
-    VectorTsoMode,
+    RegisterConstraints, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
+    TscRatio, TsoMode, VectorTsoMode,
 };
 use clap::Parser;
 use runtime::code::CodeHeapPlatform;
@@ -745,6 +745,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             1 => SoftwareInterruptAbi::Windows,
             value => return Err(format!("invalid software interrupt ABI {value}")),
         },
+        string_fault_semantics: StringFaultSemantics::Architectural,
     })
 }
 

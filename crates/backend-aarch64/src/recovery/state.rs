@@ -272,4 +272,27 @@ mod tests {
 
         assert_eq!(context.arithmetic_flags, 0x95);
     }
+
+    #[test]
+    fn fault_recovery_can_publish_only_nzcv() {
+        let machine = machine([0; 31], 0x8000_0000);
+        let reader = RecoveryReader {
+            machine: &machine,
+            immediates: &[],
+        };
+        let mut context = GuestContext::default();
+
+        reader
+            .apply(
+                CompiledFlags::Nzcv {
+                    carry_inverted: true,
+                },
+                None,
+                &[],
+                &mut context,
+            )
+            .unwrap_or_else(|error| panic!("NZCV recovery failed: {error:?}"));
+
+        assert_eq!(context.arithmetic_flags, 0x81);
+    }
 }

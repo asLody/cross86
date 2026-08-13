@@ -414,6 +414,14 @@ pub struct CompileConfig {
     call_clobbers: CallClobbers,
     unaligned_atomic_locks: u64,
     host_page_size: u64,
+    string_fault_semantics: StringFaultSemantics,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum StringFaultSemantics {
+    Architectural,
+    Windows,
 }
 
 /// JIT values carried in registers that a native helper call may overwrite.
@@ -532,6 +540,7 @@ impl CompileConfig {
                 call_clobbers: CallClobbers::NONE,
                 unaligned_atomic_locks: 0,
                 host_page_size: 4096,
+                string_fault_semantics: StringFaultSemantics::Architectural,
             })
         }
     }
@@ -556,8 +565,17 @@ impl CompileConfig {
 
     #[must_use]
     pub const fn with_host_page_size(mut self, size: u64) -> Self {
-        assert!(size.is_power_of_two(), "host page size must be a power of two");
+        assert!(
+            size.is_power_of_two(),
+            "host page size must be a power of two"
+        );
         self.host_page_size = size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_string_fault_semantics(mut self, semantics: StringFaultSemantics) -> Self {
+        self.string_fault_semantics = semantics;
         self
     }
 

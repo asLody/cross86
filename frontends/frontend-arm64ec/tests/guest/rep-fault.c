@@ -24,13 +24,16 @@ static DWORD64 observed_rdi;
 static DWORD64 observed_rcx;
 static DWORD64 scan_rdi;
 static DWORD64 scan_rcx;
+static DWORD scan_eflags;
 static DWORD64 lods_rsi;
 static DWORD64 lods_rcx;
+static DWORD64 lods_rax;
 static DWORD64 stos_rdi;
 static DWORD64 stos_rcx;
 static DWORD64 cmps_rsi;
 static DWORD64 cmps_rdi;
 static DWORD64 cmps_rcx;
+static DWORD cmps_eflags;
 static volatile LONG phase;
 static DWORD64 observed_rip[5];
 
@@ -50,10 +53,12 @@ static LONG CALLBACK handle_fault(EXCEPTION_POINTERS *exception) {
         observed_rip[1] = context->Rip;
         scan_rdi = context->Rdi;
         scan_rcx = context->Rcx;
+        scan_eflags = context->EFlags;
     } else if (phase == 3) {
         observed_rip[2] = context->Rip;
         lods_rsi = context->Rsi;
         lods_rcx = context->Rcx;
+        lods_rax = context->Rax;
     } else if (phase == 4) {
         observed_rip[3] = context->Rip;
         stos_rdi = context->Rdi;
@@ -63,6 +68,7 @@ static LONG CALLBACK handle_fault(EXCEPTION_POINTERS *exception) {
         cmps_rsi = context->Rsi;
         cmps_rdi = context->Rdi;
         cmps_rcx = context->Rcx;
+        cmps_eflags = context->EFlags;
     } else {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -130,12 +136,13 @@ int main(void) {
     rep_scas_fault(source, 4, &final_address, &final_count);
     if (faults != 2 || observed_rip[1] != (DWORD64)&rep_scas_fault_ip ||
         scan_rdi != (DWORD64)(source + 2) || scan_rcx != 2 ||
+        (scan_eflags & 0x8d5) != 0x81 ||
         final_address != (DWORD64)(source + 3) || final_count != 1) {
         fprintf(stderr,
                 "scas fault mismatch: faults=%ld rdi=%llx/%llx rcx=%llx "
-                "final=%llx/%llx\n",
+                "eflags=%lx final=%llx/%llx\n",
                 faults, scan_rdi, (DWORD64)(source + 2), scan_rcx,
-                final_address, final_count);
+                scan_eflags, final_address, final_count);
         return 7;
     }
 
@@ -150,11 +157,13 @@ int main(void) {
     phase = 3;
     uint64_t lods_count = rep_lods_fault(source, 4);
     if (faults != 3 || observed_rip[2] != (DWORD64)&rep_lods_fault_ip ||
-        lods_rsi != (DWORD64)(source + 2) || lods_rcx != 2 || lods_count != 0) {
+        lods_rsi != (DWORD64)(source + 2) || lods_rcx != 2 ||
+        lods_rax != 0x1122334455667788ull || lods_count != 0) {
         fprintf(stderr,
                 "lods fault mismatch: faults=%ld rsi=%llx/%llx rcx=%llx "
-                "final=%llx\n",
-                faults, lods_rsi, (DWORD64)(source + 2), lods_rcx, lods_count);
+                "rax=%llx final=%llx\n",
+                faults, lods_rsi, (DWORD64)(source + 2), lods_rcx, lods_rax,
+                lods_count);
         return 9;
     }
 
@@ -187,12 +196,13 @@ int main(void) {
     if (faults != 5 || observed_rip[4] != (DWORD64)&rep_cmps_fault_ip ||
         cmps_rsi != (DWORD64)(source + 2) ||
         cmps_rdi != (DWORD64)(destination + 2) || cmps_rcx != 2 ||
+        (cmps_eflags & 0x8d5) != 0x40 ||
         cmps_count != 0) {
         fprintf(stderr,
                 "cmps fault mismatch: faults=%ld rsi=%llx/%llx rdi=%llx/%llx "
-                "rcx=%llx final=%llx\n",
+                "rcx=%llx eflags=%lx final=%llx\n",
                 faults, cmps_rsi, (DWORD64)(source + 2), cmps_rdi,
-                (DWORD64)(destination + 2), cmps_rcx, cmps_count);
+                (DWORD64)(destination + 2), cmps_rcx, cmps_eflags, cmps_count);
         return 13;
     }
     return 65;

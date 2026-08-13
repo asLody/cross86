@@ -26,7 +26,7 @@ pub use crate::api::{
 };
 pub use crate::config::{
     FpAccuracy, HostFeatures, PauseMode, RegisterConstraints, SoftwareInterruptAbi,
-    TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
+    StringFaultSemantics, TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
 };
 pub use crate::exception::FaultAction;
 pub use crate::recovery::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};

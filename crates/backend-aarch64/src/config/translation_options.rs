@@ -39,6 +39,8 @@ macro_rules! define_reflective_enum {
     };
 }
 
+pub use aarch64_codegen::StringFaultSemantics;
+
 define_reflective_enum! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     #[repr(u8)]
@@ -215,6 +217,8 @@ pub struct TranslationOptions {
     /// Operating-system ABI assigned to legacy software-interrupt syscall
     /// entry points such as Linux `int 0x80` and Windows `int 0x2e`.
     pub software_interrupt_abi: SoftwareInterruptAbi,
+    /// Guest-visible progress published when a REP string operation faults.
+    pub string_fault_semantics: StringFaultSemantics,
 }
 
 macro_rules! impl_option_scalars {
@@ -258,6 +262,7 @@ impl TranslationOptions {
             callret_guard_pages: false,
             interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
+            string_fault_semantics: StringFaultSemantics::Architectural,
         }
     }
 }

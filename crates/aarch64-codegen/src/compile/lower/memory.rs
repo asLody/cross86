@@ -20,7 +20,9 @@ use crate::compile::output::{
     MemoryAccessKind, RecoveryScalar,
 };
 use crate::compile::selection::{AddressMode, MemoryAddress, SelectedMemory, uses_vector_register};
-use crate::{Aarch64Features, Gpr, GprClass, RegisterSet, VectorClass, VectorRegister};
+use crate::{
+    Aarch64Features, Gpr, GprClass, RegisterSet, StringFaultSemantics, VectorClass, VectorRegister,
+};
 
 #[derive(Copy, Clone)]
 pub(super) enum AtomicOp {
@@ -100,11 +102,13 @@ impl super::Emitter<'_, '_> {
                 fallback.resume_word_offset as usize,
                 BranchRelocKind::B26,
             )?;
-            ctx.emitter.atomic_slow_paths.push(CompiledAtomicSlowPath::new(
-                fallback.fault_word_offset,
-                fallback_word_offset,
-                lock_scope,
-            ));
+            ctx.emitter
+                .atomic_slow_paths
+                .push(CompiledAtomicSlowPath::new(
+                    fallback.fault_word_offset,
+                    fallback_word_offset,
+                    lock_scope,
+                ));
         }
         Ok(())
     }
@@ -150,10 +154,11 @@ impl LowerCtx<'_, '_, '_> {
         word_offset: u32,
         kind: MemoryAccessKind,
         access: MemoryAccess,
+        native_flags: bool,
         flag_snapshot: Option<CompiledFlagSnapshot>,
         progress: &[(StateSlot, Gpr, Width)],
     ) -> Result<(), CompileError> {
-        self.record_memory_with_flags(word_offset, kind, access, flag_snapshot)?;
+        self.record_memory_with_snapshot(word_offset, kind, access, flag_snapshot)?;
         let point = self
             .emitter
             .statepoints
@@ -167,7 +172,15 @@ impl LowerCtx<'_, '_, '_> {
             .copied()
             .filter(|value| value.word_offset() == point.word_offset())
             .collect::<alloc::vec::Vec<_>>();
-        self.emitter.statepoints.push(point.at(word_offset));
+        let point = if native_flags {
+            point.at_native(
+                word_offset,
+                self.emitter.config.string_fault_semantics == StringFaultSemantics::Windows,
+            )
+        } else {
+            point.at(word_offset)
+        };
+        self.emitter.statepoints.push(point);
         self.emitter.recovery_values.extend(
             inherited
                 .into_iter()
@@ -1204,12 +1217,7 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); b.lo 0_i64)?;
         self.probe_atomic_write(access, boundary, old, work)?;
         let probed = self.writer().pos();
-        patch_relocation(
-            self.writer(),
-            within_page,
-            probed,
-            BranchRelocKind::BCond19,
-        )?;
+        patch_relocation(self.writer(), within_page, probed, BranchRelocKind::BCond19)?;
         self.scratch.restore(scratch);
 
         jit!(self.writer(); and X(work.index()), X(base.index()), 0xf_i64)?;
@@ -1217,11 +1225,17 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); sub X(work.index()), X(work.index()), 17_i64)?;
         let crossing = self.writer().pos();
         self.emit_word(enc::tbnz(1, 31, u32::from(work.index()), 0))?;
+        // Both alternatives are emitted, but only one executes. Reuse the same
+        // scratch pool rather than charging the second path for the first.
+        let branch_scratch = self.scratch.checkpoint();
+        let branch_vectors = self.vector_scratch.checkpoint();
         let lock_scope = self.unaligned_locked(access, size, base, old, work, update)?;
         let done = self.writer().pos();
         jit!(self.writer(); b 0_i64)?;
         let exclusive = self.writer().pos();
         patch_relocation(self.writer(), crossing, exclusive, BranchRelocKind::Tbz14)?;
+        self.scratch.restore(branch_scratch);
+        self.vector_scratch.restore(branch_vectors);
         self.unaligned_covering_exclusive(access, size, base, old, work, update)?;
         let end = self.writer().pos();
         patch_relocation(self.writer(), done, end, BranchRelocKind::B26)?;
@@ -2078,13 +2092,22 @@ impl LowerCtx<'_, '_, '_> {
                 (StateSlot::Gpr(6), address_out, address_width),
                 (StateSlot::Gpr(1), count_out, address_width),
             ];
+            let accumulator = (StateSlot::Gpr(0), value_out, value_width);
+            let progress_with_accumulator = [progress[0], progress[1], accumulator];
+            let progress = if self.emitter.config.string_fault_semantics
+                == StringFaultSemantics::Architectural
+            {
+                &progress_with_accumulator[..]
+            } else {
+                &progress[..]
+            };
             self.load_string_element(
                 access,
                 size,
                 address_out,
                 value_out,
                 value_width,
-                Some(&progress),
+                Some(progress),
             )?;
             self.advance_address(address_out, address_width, step)?;
             match address_width {
@@ -2138,7 +2161,14 @@ impl LowerCtx<'_, '_, '_> {
             MemoryOrder::AcqRel => self.acquire_load(access, size, address, loaded)?,
         };
         if let Some(progress) = progress {
-            self.record_string_memory(fault, MemoryAccessKind::Load, access, None, progress)?;
+            self.record_string_memory(
+                fault,
+                MemoryAccessKind::Load,
+                access,
+                false,
+                None,
+                progress,
+            )?;
         } else {
             self.record_memory(fault, MemoryAccessKind::Load, access)?;
         }
@@ -2250,7 +2280,14 @@ impl LowerCtx<'_, '_, '_> {
             (StateSlot::Gpr(7), address_out, address_width),
             (StateSlot::Gpr(1), count_out, address_width),
         ];
-        self.record_string_memory(fault, MemoryAccessKind::Store, access, None, &progress)?;
+        self.record_string_memory(
+            fault,
+            MemoryAccessKind::Store,
+            access,
+            false,
+            None,
+            &progress,
+        )?;
         let writer = &mut self.emitter.writer;
         match address_width {
             Width::W32 => jit!(writer;
@@ -2455,7 +2492,6 @@ impl LowerCtx<'_, '_, '_> {
             Width::W32 => jit!(self.writer(); cbz W(count_out.index()), 0_i64)?,
             Width::X64 => jit!(self.writer(); cbz X(count_out.index()), 0_i64)?,
         }
-
         let step = self.element_step(step, access.size())?;
         let value = self.input(value, value_width)?;
         let value = if [
@@ -2471,8 +2507,13 @@ impl LowerCtx<'_, '_, '_> {
             value
         };
         let loaded = self.scratch.take()?;
-        let saved_flags = self.vector_scratch.take()?;
-        let flag_snapshot = self.save_native_flags(saved_flags, loaded)?;
+        let flag_snapshot =
+            if self.emitter.config.string_fault_semantics == StringFaultSemantics::Architectural {
+                let saved = self.vector_scratch.take()?;
+                Some(self.save_native_flags(saved, loaded)?)
+            } else {
+                None
+            };
         let loop_start = self.writer().pos();
         let address = HostAddress::Base(address_out);
         let relaxed = size.load(loaded, address);
@@ -2492,7 +2533,8 @@ impl LowerCtx<'_, '_, '_> {
             fault,
             MemoryAccessKind::Load,
             access,
-            Some(flag_snapshot),
+            true,
+            flag_snapshot,
             progress,
         )?;
 
@@ -2605,12 +2647,16 @@ impl LowerCtx<'_, '_, '_> {
             Width::W32 => jit!(self.writer(); cbz W(count_out.index()), 0_i64)?,
             Width::X64 => jit!(self.writer(); cbz X(count_out.index()), 0_i64)?,
         }
-
-        let saved_flags = self.vector_scratch.take()?;
-        let source_value = self.emitter.config.flags().pf();
-        let destination_value = self.emitter.config.flags().af();
-        let flag_snapshot = self.save_native_flags(saved_flags, source_value)?;
         let step = self.element_step(step, access.size())?;
+        let source_value = self.scratch.take()?;
+        let destination_value = self.emitter.config.flags().pf();
+        let flag_snapshot =
+            if self.emitter.config.string_fault_semantics == StringFaultSemantics::Architectural {
+                let saved = self.vector_scratch.take()?;
+                Some(self.save_native_flags(saved, source_value)?)
+            } else {
+                None
+            };
         let loop_start = self.writer().pos();
         for (address, value) in [
             (source_out, source_value),
@@ -2635,7 +2681,8 @@ impl LowerCtx<'_, '_, '_> {
                 fault,
                 MemoryAccessKind::Load,
                 access,
-                Some(flag_snapshot),
+                true,
+                flag_snapshot,
                 progress,
             )?;
         }
@@ -2691,22 +2738,6 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(count_out, count_spill)
     }
 
-    fn save_native_flags(
-        &mut self,
-        dst: VectorRegister,
-        scratch: Gpr,
-    ) -> Result<CompiledFlagSnapshot, CompileError> {
-        let pf = self.emitter.config.flags().pf();
-        let af = self.emitter.config.flags().af();
-        jit!(self.writer();
-            fmov S(dst.index()), W(pf.index());
-            ins V(dst.index()).s[1], W(af.index());
-            mrs X(scratch.index()), S3_3_C4_C2_0;
-            ins V(dst.index()).s[2], W(scratch.index())
-        )?;
-        CompiledFlagSnapshot::new(dst.index()).ok_or(CompileError::InvalidInstruction(self.inst))
-    }
-
     fn compare_string_element(
         &mut self,
         size: ScalarSize,
@@ -2743,6 +2774,22 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
+    fn save_native_flags(
+        &mut self,
+        dst: VectorRegister,
+        scratch: Gpr,
+    ) -> Result<CompiledFlagSnapshot, CompileError> {
+        let pf = self.emitter.config.flags().pf();
+        let af = self.emitter.config.flags().af();
+        jit!(self.writer();
+            fmov S(dst.index()), W(pf.index());
+            ins V(dst.index()).s[1], W(af.index());
+            mrs X(scratch.index()), S3_3_C4_C2_0;
+            ins V(dst.index()).s[2], W(scratch.index())
+        )?;
+        CompiledFlagSnapshot::new(dst.index()).ok_or(CompileError::InvalidInstruction(self.inst))
+    }
+
     fn emit_copy_loop(&mut self, copy: StringCopyLoop, backward: bool) -> Result<(), CompileError> {
         let StringCopyLoop {
             source,
@@ -2768,7 +2815,7 @@ impl LowerCtx<'_, '_, '_> {
             (StateSlot::Gpr(7), destination, address_width),
             (StateSlot::Gpr(1), count, address_width),
         ];
-        self.record_string_memory(load, MemoryAccessKind::Load, access, None, &progress)?;
+        self.record_string_memory(load, MemoryAccessKind::Load, access, false, None, &progress)?;
 
         let destination_address = HostAddress::Base(destination);
         let store = match access.order() {
@@ -2779,7 +2826,14 @@ impl LowerCtx<'_, '_, '_> {
                 self.release_store(access, size, destination_address, value.into())?
             }
         };
-        self.record_string_memory(store, MemoryAccessKind::Store, access, None, &progress)?;
+        self.record_string_memory(
+            store,
+            MemoryAccessKind::Store,
+            access,
+            false,
+            None,
+            &progress,
+        )?;
 
         let writer = self.writer();
         match (address_width, backward) {
@@ -2967,10 +3021,10 @@ impl LowerCtx<'_, '_, '_> {
         kind: MemoryAccessKind,
         access: MemoryAccess,
     ) -> Result<(), CompileError> {
-        self.record_memory_with_flags(word_offset, kind, access, None)
+        self.record_memory_with_snapshot(word_offset, kind, access, None)
     }
 
-    fn record_memory_with_flags(
+    fn record_memory_with_snapshot(
         &mut self,
         word_offset: u32,
         kind: MemoryAccessKind,

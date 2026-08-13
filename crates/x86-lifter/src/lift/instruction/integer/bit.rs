@@ -10,6 +10,7 @@ use crate::{
 struct MemoryBit {
     address: AddressMode,
     index: ValueId,
+    ty: Type,
 }
 
 impl LiftCtx<'_, '_> {
@@ -30,7 +31,7 @@ impl LiftCtx<'_, '_> {
         let (value, index, value_ty) = if self.inst.op_kind(0) == OpKind::Memory {
             let memory = self.memory_bit(ty, raw_index)?;
             let value = self.update_memory_bit(operation, memory)?;
-            (value, memory.index, Type::I8)
+            (value, memory.index, memory.ty)
         } else {
             if self.inst.has_lock_prefix() {
                 return self.unsupported();
@@ -59,10 +60,10 @@ impl LiftCtx<'_, '_> {
         operation: BitTestSem,
         memory: MemoryBit,
     ) -> Result<ValueId, LiftError> {
-        let one = self.block.immediate(self.source, Type::I8, 1)?;
+        let one = self.block.immediate(self.source, memory.ty, 1)?;
         let mask = self
             .block
-            .shift_left(self.source, one, memory.index, Type::I8)?;
+            .shift_left(self.source, one, memory.index, memory.ty)?;
         if self.inst.has_lock_prefix() {
             return match operation {
                 BitTestSem::Test => self.unsupported(),
@@ -73,7 +74,7 @@ impl LiftCtx<'_, '_> {
                         mask,
                         memory.address.base,
                         memory.address.index,
-                        Type::I8,
+                        memory.ty,
                         memory.address.operand,
                     )
                     .map_err(Into::into),
@@ -85,7 +86,7 @@ impl LiftCtx<'_, '_> {
                             mask,
                             memory.address.base,
                             memory.address.index,
-                            Type::I8,
+                            memory.ty,
                             memory.address.operand,
                         )
                         .map_err(Into::into)
@@ -97,7 +98,7 @@ impl LiftCtx<'_, '_> {
                         mask,
                         memory.address.base,
                         memory.address.index,
-                        Type::I8,
+                        memory.ty,
                         memory.address.operand,
                     )
                     .map_err(Into::into),
@@ -108,10 +109,10 @@ impl LiftCtx<'_, '_> {
             self.source,
             memory.address.base,
             memory.address.index,
-            Type::I8,
+            memory.ty,
             memory.address.operand,
         )?;
-        if let Some(updated) = self.update_bit(operation, previous, memory.index, Type::I8)? {
+        if let Some(updated) = self.update_bit(operation, previous, memory.index, memory.ty)? {
             self.block.store_mem(
                 self.source,
                 updated,
@@ -164,12 +165,42 @@ impl LiftCtx<'_, '_> {
     }
 
     fn memory_bit(&mut self, index_ty: Type, raw_index: ValueId) -> Result<MemoryBit, LiftError> {
-        let mask = self.block.immediate(self.source, index_ty, 7)?;
+        let bits = index_ty
+            .bit_width()
+            .ok_or(LiftError::UnsupportedType(index_ty))?;
+        let mask = self
+            .block
+            .immediate(self.source, index_ty, u64::from(bits - 1))?;
         let index = self.block.and(self.source, raw_index, mask, index_ty)?;
-        let shift = self.block.immediate(self.source, Type::I8, 3)?;
+        let base = self.effective_address(0)?;
+        let size = match index_ty {
+            Type::I16 => AccessSize::Word,
+            Type::I32 => AccessSize::Dword,
+            Type::I64 => AccessSize::Qword,
+            _ => return Err(LiftError::UnsupportedType(index_ty)),
+        };
+        if self.inst.op_kind(1) == OpKind::Immediate8 {
+            return Ok(MemoryBit {
+                address: self.temporal_address_mode(base, size)?,
+                index,
+                ty: index_ty,
+            });
+        }
+
+        let element_shift =
+            self.block
+                .immediate(self.source, Type::I8, u64::from(bits.trailing_zeros()))?;
+        let element =
+            self.block
+                .shift_right_signed(self.source, raw_index, element_shift, index_ty)?;
+        let byte_shift = self.block.immediate(
+            self.source,
+            Type::I8,
+            u64::from(size.bytes().trailing_zeros()),
+        )?;
         let byte_offset = self
             .block
-            .shift_right_signed(self.source, raw_index, shift, index_ty)?;
+            .shift_left(self.source, element, byte_shift, index_ty)?;
         let offset_ty = match self.mode {
             GuestMode::X86 => Type::I32,
             GuestMode::X86_64 => Type::I64,
@@ -184,7 +215,6 @@ impl LiftCtx<'_, '_> {
             }
             _ => byte_offset,
         };
-        let base = self.effective_address(0)?;
         let base_ty = self
             .block
             .value_type(base)
@@ -200,7 +230,82 @@ impl LiftCtx<'_, '_> {
             }
             _ => return Err(LiftError::UnsupportedType(base_ty)),
         };
-        let address = self.temporal_address_mode(address, AccessSize::Byte)?;
-        Ok(MemoryBit { address, index })
+        let address = self.temporal_address_mode(address, size)?;
+        Ok(MemoryBit {
+            address,
+            index,
+            ty: index_ty,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aarch64_ir::{AccessSize, GuestMode, MemoryOffset, MemoryOrder, Opcode};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    use crate::{DecodedBlock, LiftOptions, SoftwareInterruptAbi, lift};
+
+    #[test]
+    fn immediate_memory_bit_test_keeps_operand_width_and_base() {
+        let ir = lift_bytes(&[0xf0, 0x48, 0x0f, 0xba, 0x3e, 0x1c]);
+        let (_, atomic) = find_opcode(&ir, Opcode::AtomicXorMem);
+        let memory = aarch64_ir::MemoryOperand::decode(atomic.aux()).expect("memory operand");
+        let access = ir
+            .memory_access(memory.access())
+            .expect("memory access contract");
+
+        assert_eq!(access.size(), AccessSize::Qword);
+        assert_eq!(memory.offset(), MemoryOffset::Base);
+        assert!(
+            !ir.instructions()
+                .any(|(_, inst)| inst.opcode() == Opcode::ShiftRightSigned)
+        );
+    }
+
+    #[test]
+    fn register_memory_bit_test_selects_a_signed_element() {
+        let ir = lift_bytes(&[0x48, 0x0f, 0xbb, 0x06]);
+        let (_, store) = find_opcode(&ir, Opcode::StoreMem);
+        let memory = aarch64_ir::MemoryOperand::decode(store.aux()).expect("memory operand");
+        let access = ir
+            .memory_access(memory.access())
+            .expect("memory access contract");
+
+        assert_eq!(access.size(), AccessSize::Qword);
+        for opcode in [Opcode::ShiftRightSigned, Opcode::ShiftLeft] {
+            assert!(
+                ir.instructions().any(|(_, inst)| inst.opcode() == opcode),
+                "missing {opcode:?} in:\n{}",
+                ir.display()
+            );
+        }
+    }
+
+    fn lift_bytes(bytes: &[u8]) -> aarch64_ir::SuperBlock {
+        let instruction = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD).decode();
+        let instructions = [instruction];
+        let blocks = [DecodedBlock::new(&instructions, true)];
+        lift(
+            GuestMode::X86_64,
+            LiftOptions {
+                memory_order: MemoryOrder::Relaxed,
+                processor_id: 0,
+                strict_simd_alignment: false,
+                interrupt_polling: false,
+                software_interrupt_abi: SoftwareInterruptAbi::Linux,
+            },
+            &blocks,
+        )
+        .unwrap_or_else(|error| panic!("bit-test lift failed: {error:?}"))
+    }
+
+    fn find_opcode(
+        ir: &aarch64_ir::SuperBlock,
+        opcode: Opcode,
+    ) -> (aarch64_ir::InstId, &aarch64_ir::Instruction) {
+        ir.instructions()
+            .find(|(_, instruction)| instruction.opcode() == opcode)
+            .unwrap_or_else(|| panic!("missing {opcode:?} in:\n{}", ir.display()))
     }
 }
