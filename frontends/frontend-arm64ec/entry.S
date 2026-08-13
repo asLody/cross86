@@ -9,7 +9,7 @@
 .equ GUEST_XMM, 0x2f0
 .equ RET_CACHE_PTR, 0x00
 .equ RET_CACHE_MASK, 0x08
-.equ JIT_NATIVE_RESUME, 0x58
+.equ JIT_TAIL_RESUME, 0x58
 .equ CALLRET_STACK_PTR, 0xf0
 
 #ifdef __arm64ec__
@@ -190,7 +190,7 @@ cross86_cached_candidate:
   ldr x13, [x10]
   cbz x13, cross86_cached_miss
   ldr x17, [x28, #CALLRET_STACK_PTR]
-  ldr x10, [x28, #JIT_NATIVE_RESUME]
+  ldr x10, [x28, #JIT_TAIL_RESUME]
   str xzr, [x15, #0x50]
   mov w16, #1
   strb w16, [x15]

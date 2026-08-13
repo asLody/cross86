@@ -236,7 +236,7 @@ pub(crate) struct RuntimeStubs {
     words: Vec<u32>,
     dispatch_offset: u32,
     native_exit_offset: u32,
-    native_resume_offset: u32,
+    tail_resume_offset: u32,
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
@@ -306,6 +306,20 @@ impl RuntimeStubs {
         emit_guest_fp_enter(&mut words, afp)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
         words.push(enc::br(TRANSFER_VALUE.into()));
+        let tail_resume_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_guest_pf_af_load(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        append_jit(&mut words, |writer| {
+            jit!(writer;
+                ldr X(CODEGEN_RESULT), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8];
+                lsr X(CACHE_ADDR), X(CODEGEN_RESULT), #32;
+                msr S3_3_C4_C4_0, X(CACHE_ADDR);
+                msr S3_3_C4_C4_1, X(CODEGEN_RESULT);
+                br X(TRANSFER_VALUE)
+            )
+        })
+        .unwrap_or_else(|_| unreachable!("tail resume instructions are encodable"));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
@@ -360,7 +374,7 @@ impl RuntimeStubs {
             words,
             dispatch_offset,
             native_exit_offset,
-            native_resume_offset,
+            tail_resume_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             call_miss_offset: byte_offset(miss_veneers[1].1)
@@ -388,8 +402,8 @@ impl RuntimeStubs {
     }
 
     #[inline]
-    pub(crate) const fn native_resume_entry(&self, base: u64) -> u64 {
-        base + self.native_resume_offset as u64
+    pub(crate) const fn tail_resume_entry(&self, base: u64) -> u64 {
+        base + self.tail_resume_offset as u64
     }
 
     #[inline]
@@ -2232,6 +2246,9 @@ fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
     append_jit(words, |writer| {
         jit!(writer;
             mrs X(status), S3_3_C4_C4_1;
+            mrs X(flags), S3_3_C4_C4_0;
+            bfi X(status), X(flags), #32, #32;
+            str X(status), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8];
             and W(flags), W(status), #1;
             ubfx W(current), W(status), #1, #4;
             orr W(flags), W(flags), W(current), lsl #2;

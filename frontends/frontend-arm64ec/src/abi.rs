@@ -17,7 +17,7 @@ const _: () = {
     assert!(GuestContextLayout::XMM_BASE == 0x2f0);
     assert!(GuestContextLayout::RET_CACHE_PTR == 0x00);
     assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
-    assert!(GuestContextLayout::JIT_NATIVE_RESUME == 0x58);
+    assert!(GuestContextLayout::JIT_TAIL_RESUME == 0x58);
     assert!(GuestContextLayout::EXIT == 0x10);
     assert!(GuestContextLayout::FAULT == 0x30);
     assert!(GuestContextLayout::CALLRET_STACK_PTR == 0xf0);
