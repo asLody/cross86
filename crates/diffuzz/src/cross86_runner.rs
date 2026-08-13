@@ -3686,6 +3686,30 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_fdivr_empty_stack_suppresses_placeholder_divide_status() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            fp_control: 0x037f,
+            mem_base,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base + 0x80;
+        request.mem_init[0xa0..0xa4].copy_from_slice(&1.0_f32.to_le_bytes());
+        request.code_bytes[..3].copy_from_slice(&[0xd8, 0x7f, 0x20]);
+        request.code_len = 3;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.fp_status & 0x7f, 0x41);
+    }
+
+    #[test]
     fn x87_fld_st_copies_the_precise_sidecar() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {

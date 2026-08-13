@@ -374,7 +374,10 @@ impl LowerCtx<'_, '_, '_> {
             mrs X(fp_status.index()), S3_3_C4_C4_1;
             msr S3_3_C4_C4_1, X(index.index())
         )?;
+        let empty_result = writer.pos();
+        writer.emit_word(enc::cbnz(0, u32::from(base.index()), 0))?;
         merge_x87_fpsr(writer, state, layout, fp_status, index)?;
+        patch_relocation(writer, empty_result, writer.pos(), BranchRelocKind::Cbz19)?;
         jit!(writer;
             and W(index.index()), W(metadata.index()), #7
         )?;
