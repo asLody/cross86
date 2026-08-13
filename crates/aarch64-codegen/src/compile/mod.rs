@@ -727,6 +727,14 @@ pub enum LoweringSite {
     Terminator(BlockId),
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ScratchRequest {
+    Register = 1,
+    Pair,
+    AlignedPair,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum CompileError {
     CodeTooLarge,
@@ -765,15 +773,115 @@ pub enum CompileError {
     },
     InsufficientScratch {
         site: Option<LoweringSite>,
+        request: ScratchRequest,
+        available: u32,
     },
     SpillFrameTooLarge(SpillSlot),
     Allocation(AllocationError),
     Assemble(AssembleError),
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum CompileErrorKind {
+    CodeTooLarge = 1,
+    InvalidBlock,
+    InvalidValue,
+    InvalidValueAt,
+    InvalidInstruction,
+    DeadValue,
+    MissingLocation,
+    CyclicValue,
+    UnsupportedFlags,
+    UnsupportedType,
+    UnsupportedOpcode,
+    MissingHostFeature,
+    InvalidStateRegisters,
+    MissingX87StateBinding,
+    MissingStateBinding,
+    StateOffsetOutOfRange,
+    InsufficientScratch,
+    SpillFrameTooLarge,
+    AllocationInvalidValue,
+    AllocationInputPressure,
+    AllocationSpillFrameOverflow,
+    Assemble,
+}
+
 impl CompileError {
+    #[must_use]
+    pub const fn kind(&self) -> CompileErrorKind {
+        match self {
+            Self::CodeTooLarge => CompileErrorKind::CodeTooLarge,
+            Self::InvalidBlock(_) => CompileErrorKind::InvalidBlock,
+            Self::InvalidValue(_) => CompileErrorKind::InvalidValue,
+            Self::InvalidValueAt { .. } => CompileErrorKind::InvalidValueAt,
+            Self::InvalidInstruction(_) => CompileErrorKind::InvalidInstruction,
+            Self::DeadValue(_) => CompileErrorKind::DeadValue,
+            Self::MissingLocation { .. } => CompileErrorKind::MissingLocation,
+            Self::CyclicValue(_) => CompileErrorKind::CyclicValue,
+            Self::UnsupportedFlags(_) => CompileErrorKind::UnsupportedFlags,
+            Self::UnsupportedType(_) => CompileErrorKind::UnsupportedType,
+            Self::UnsupportedOpcode(_) => CompileErrorKind::UnsupportedOpcode,
+            Self::MissingHostFeature(_) => CompileErrorKind::MissingHostFeature,
+            Self::InvalidStateRegisters => CompileErrorKind::InvalidStateRegisters,
+            Self::MissingX87StateBinding => CompileErrorKind::MissingX87StateBinding,
+            Self::MissingStateBinding { .. } => CompileErrorKind::MissingStateBinding,
+            Self::StateOffsetOutOfRange { .. } => CompileErrorKind::StateOffsetOutOfRange,
+            Self::InsufficientScratch { .. } => CompileErrorKind::InsufficientScratch,
+            Self::SpillFrameTooLarge(_) => CompileErrorKind::SpillFrameTooLarge,
+            Self::Allocation(AllocationError::InvalidValue(_)) => {
+                CompileErrorKind::AllocationInvalidValue
+            }
+            Self::Allocation(AllocationError::InputPressure { .. }) => {
+                CompileErrorKind::AllocationInputPressure
+            }
+            Self::Allocation(AllocationError::SpillFrameOverflow) => {
+                CompileErrorKind::AllocationSpillFrameOverflow
+            }
+            Self::Assemble(_) => CompileErrorKind::Assemble,
+        }
+    }
+
+    #[must_use]
+    pub fn diagnostic(&self) -> [u64; 6] {
+        let site = match self {
+            Self::InvalidValueAt { site, .. }
+            | Self::InsufficientScratch {
+                site: Some(site), ..
+            }
+            | Self::MissingLocation {
+                site: Some(site), ..
+            } => Some(site),
+            _ => None,
+        };
+        let mut diagnostic = match site {
+            Some(LoweringSite::Instruction { inst, opcode }) => {
+                [1, inst.index() as u64, *opcode as u64, 0, 0, 0]
+            }
+            Some(LoweringSite::Terminator(block)) => [2, block.index() as u64, 0, 0, 0, 0],
+            None => [0; 6],
+        };
+        if let Self::InsufficientScratch {
+            request, available, ..
+        } = self
+        {
+            diagnostic[4] = *request as u64;
+            diagnostic[5] = u64::from(*available);
+        }
+        diagnostic
+    }
+
     pub(crate) const fn insufficient_scratch() -> Self {
-        Self::InsufficientScratch { site: None }
+        Self::insufficient_scratch_for(ScratchRequest::Register, 0)
+    }
+
+    pub(crate) const fn insufficient_scratch_for(request: ScratchRequest, available: u32) -> Self {
+        Self::InsufficientScratch {
+            site: None,
+            request,
+            available,
+        }
     }
 
     pub(crate) fn at(self, site: LoweringSite) -> Self {
@@ -798,9 +906,15 @@ impl CompileError {
                 opcode,
                 scheduled,
             },
-            Self::InsufficientScratch { site: None } => {
-                Self::InsufficientScratch { site: Some(site) }
-            }
+            Self::InsufficientScratch {
+                site: None,
+                request,
+                available,
+            } => Self::InsufficientScratch {
+                site: Some(site),
+                request,
+                available,
+            },
             error => error,
         }
     }

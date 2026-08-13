@@ -22,7 +22,10 @@ use super::output::{
     CompiledRecoveryValue, CompiledStatepoint, CompiledTsoPatch, Emission, RecoveryImmediate,
 };
 use super::source_map::SourceMapBuilder;
-use super::{CallClobbers, CompileConfig, CompileError, CompiledExit, LoweringSite, StateBindings};
+use super::{
+    CallClobbers, CompileConfig, CompileError, CompiledExit, LoweringSite, ScratchRequest,
+    StateBindings,
+};
 use crate::{GprClass, Register, RegisterClass, RegisterSet, VectorClass};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -393,9 +396,10 @@ impl<C: RegisterClass> Scratch<C> {
     }
 
     pub(super) fn take(&mut self) -> Result<Register<C>, CompileError> {
-        self.free
-            .take_first()
-            .ok_or_else(CompileError::insufficient_scratch)
+        let available = self.free.bits();
+        self.free.take_first().ok_or_else(|| {
+            CompileError::insufficient_scratch_for(ScratchRequest::Register, available)
+        })
     }
 
     pub(super) fn take_pair(&mut self) -> Result<[Register<C>; 2], CompileError> {
@@ -411,7 +415,10 @@ impl<C: RegisterClass> Scratch<C> {
                 return Ok([first, second]);
             }
         }
-        Err(CompileError::insufficient_scratch())
+        Err(CompileError::insufficient_scratch_for(
+            ScratchRequest::Pair,
+            self.free.bits(),
+        ))
     }
 
     pub(super) fn take_aligned_pair(&mut self) -> Result<[Register<C>; 2], CompileError> {
@@ -428,7 +435,10 @@ impl<C: RegisterClass> Scratch<C> {
                 return Ok([first, second]);
             }
         }
-        Err(CompileError::insufficient_scratch())
+        Err(CompileError::insufficient_scratch_for(
+            ScratchRequest::AlignedPair,
+            self.free.bits(),
+        ))
     }
 
     pub(super) const fn checkpoint(self) -> RegisterSet<C> {
@@ -571,9 +581,9 @@ fn emit_instruction<B: StateBindings>(
         .properties()
         .contains(aarch64_ir::OpProperties::IMPLICIT_NZCV_CLOBBER)
     {
-        let register = scratch
-            .take_first()
-            .ok_or_else(CompileError::insufficient_scratch)?;
+        let register = scratch.take_first().ok_or_else(|| {
+            CompileError::insufficient_scratch_for(ScratchRequest::Register, scratch.bits())
+        })?;
         jit!(&mut emitter.writer; mrs X(register.index()), S3_3_C4_C2_0)?;
         Some(register)
     } else {

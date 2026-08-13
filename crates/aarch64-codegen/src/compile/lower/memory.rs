@@ -11,7 +11,7 @@ use aarch64_ir::{
 use super::copies::ParallelCopy;
 use super::integer::{Width, emit_constant, emit_move, emit_spill_store, immediate, width};
 use super::vector::emit_move as emit_vector_move;
-use super::{CompileError, LowerCtx};
+use super::{CompileError, LowerCtx, Scratch};
 use crate::compile::SpillSlot;
 use crate::compile::allocation::Location;
 use crate::compile::output::{
@@ -914,7 +914,9 @@ impl LowerCtx<'_, '_, '_> {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
 
+        let address_scratch = self.scratch.checkpoint();
         let base = HostAddress::resolve(self, selected.address())?.atomic_pair_address(self)?;
+        let temporary_base = address_scratch.contains(base);
         let expected = [
             self.input(expected_low, Width::X64)?,
             self.input(expected_high, Width::X64)?,
@@ -928,6 +930,7 @@ impl LowerCtx<'_, '_, '_> {
             self.compare_exchange_pair_lse(
                 access,
                 base,
+                temporary_base,
                 expected,
                 replacement,
                 [previous_low, previous_high],
@@ -948,19 +951,38 @@ impl LowerCtx<'_, '_, '_> {
     fn compare_exchange_pair_lse(
         &mut self,
         access: MemoryAccess,
-        base: Gpr,
+        mut base: Gpr,
+        temporary_base: bool,
         expected: [Gpr; 2],
         replacement: [Gpr; 2],
         results: [ValueId; 2],
     ) -> Result<[Gpr; 2], CompileError> {
-        let previous = self
+        let direct_previous = self
             .direct_pair_results(results)
-            .filter(|pair| is_atomic_pair(*pair))
-            .map_or_else(|| self.scratch.take_aligned_pair(), Ok)?;
-        let replacement = if is_atomic_pair(replacement) {
+            .filter(|pair| is_atomic_pair(*pair) && !pair.contains(&base));
+        let direct_replacement = is_atomic_pair(replacement)
+            .then_some(replacement)
+            .filter(|pair| !pair.contains(&base))
+            .filter(|pair| {
+                direct_previous
+                    .is_none_or(|previous| !pair.iter().any(|register| previous.contains(register)))
+            });
+        let pair_count =
+            usize::from(direct_previous.is_none()) + usize::from(direct_replacement.is_none());
+        let (next_base, pairs) = self.reserve_atomic_pairs(base, temporary_base, pair_count)?;
+        base = next_base;
+        let mut pairs = pairs.into_iter().flatten();
+        let previous = direct_previous.unwrap_or_else(|| {
+            pairs
+                .next()
+                .unwrap_or_else(|| unreachable!("required CASP result pair was reserved"))
+        });
+        let replacement = if let Some(replacement) = direct_replacement {
             replacement
         } else {
-            let pair = self.scratch.take_aligned_pair()?;
+            let pair = pairs
+                .next()
+                .unwrap_or_else(|| unreachable!("required CASP input pair was reserved"));
             emit_move(self.writer(), Width::X64, pair[0], replacement[0])?;
             emit_move(self.writer(), Width::X64, pair[1], replacement[1])?;
             pair
@@ -978,6 +1000,34 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         self.record_memory(fault, MemoryAccessKind::Store, access)?;
         Ok(previous)
+    }
+
+    fn reserve_atomic_pairs(
+        &mut self,
+        base: Gpr,
+        temporary_base: bool,
+        count: usize,
+    ) -> Result<(Gpr, [Option<[Gpr; 2]>; 2]), CompileError> {
+        let available = self.scratch.checkpoint();
+        if let Some((remaining, pairs)) = reserve_aligned_pairs(available, count) {
+            self.scratch.restore(remaining);
+            return Ok((base, pairs));
+        }
+        if temporary_base {
+            for replacement in available.iter() {
+                let available = available.with(base).without(replacement);
+                let Some((remaining, pairs)) = reserve_aligned_pairs(available, count) else {
+                    continue;
+                };
+                emit_move(self.writer(), Width::X64, replacement, base)?;
+                self.scratch.restore(remaining);
+                return Ok((replacement, pairs));
+            }
+        }
+        Err(CompileError::insufficient_scratch_for(
+            super::ScratchRequest::AlignedPair,
+            available.bits(),
+        ))
     }
 
     fn compare_exchange_pair_exclusive(
@@ -3440,6 +3490,18 @@ fn emit_address(
 
 const fn is_atomic_pair(pair: [Gpr; 2]) -> bool {
     pair[0].index() & 1 == 0 && pair[1].index() == pair[0].index() + 1
+}
+
+fn reserve_aligned_pairs(
+    available: RegisterSet<GprClass>,
+    count: usize,
+) -> Option<(RegisterSet<GprClass>, [Option<[Gpr; 2]>; 2])> {
+    let mut scratch = Scratch::new(available);
+    let mut pairs = [None; 2];
+    for pair in pairs.iter_mut().take(count) {
+        *pair = Some(scratch.take_aligned_pair().ok()?);
+    }
+    Some((scratch.checkpoint(), pairs))
 }
 
 const fn vector_encoding(size: AccessSize) -> Option<(u32, u32)> {
