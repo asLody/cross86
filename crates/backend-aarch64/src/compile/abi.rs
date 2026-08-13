@@ -236,6 +236,7 @@ pub(crate) struct RuntimeStubs {
     words: Vec<u32>,
     dispatch_offset: u32,
     native_exit_offset: u32,
+    native_resume_offset: u32,
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
@@ -293,6 +294,8 @@ impl RuntimeStubs {
         emit_shared_tail(&mut words, GuestContextLayout::NATIVE_EXIT)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let native_resume = words.len();
+        let native_resume_offset =
+            byte_offset(native_resume).unwrap_or_else(|_| unreachable!("shared code is small"));
         words[resume_address] = enc::adr(
             ABI_SCRATCH.into(),
             adr_delta(resume_address, native_resume)
@@ -357,6 +360,7 @@ impl RuntimeStubs {
             words,
             dispatch_offset,
             native_exit_offset,
+            native_resume_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             call_miss_offset: byte_offset(miss_veneers[1].1)
@@ -381,6 +385,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn native_exit_entry(&self, base: u64) -> u64 {
         base + self.native_exit_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn native_resume_entry(&self, base: u64) -> u64 {
+        base + self.native_resume_offset as u64
     }
 
     #[inline]

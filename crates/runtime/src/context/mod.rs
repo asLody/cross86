@@ -126,6 +126,7 @@ pub struct RuntimeScratch {
     pub interrupt_doorbell: u32,
     pub simd_cache_descriptor: u64,
     pub segment_limit_fn: u64,
+    pub native_resume: u64,
 }
 
 impl Default for RuntimeScratch {
@@ -135,6 +136,7 @@ impl Default for RuntimeScratch {
             interrupt_doorbell: 0,
             simd_cache_descriptor: 0,
             segment_limit_fn: 0,
+            native_resume: 0,
         }
     }
 }
@@ -494,6 +496,8 @@ impl GuestContextLayout {
         Self::RUNTIME + offset_of!(RuntimeState, jit_miss_resolver_fn);
     pub const JIT_SEGMENT_LIMIT_FN: usize =
         Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, segment_limit_fn);
+    pub const JIT_NATIVE_RESUME: usize =
+        Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, native_resume);
     pub const JIT_DISPATCH_ENTRY: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_dispatch_entry);
     pub const JIT_DYNAMIC_TRANSFER: usize =

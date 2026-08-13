@@ -7,6 +7,10 @@
 .equ GUEST_RIP, 0x200
 .equ GUEST_FLAGS, 0x208
 .equ GUEST_XMM, 0x2f0
+.equ RET_CACHE_PTR, 0x00
+.equ RET_CACHE_MASK, 0x08
+.equ JIT_NATIVE_RESUME, 0x58
+.equ CALLRET_STACK_PTR, 0xf0
 
 #ifdef __arm64ec__
 .macro native_func name
@@ -137,8 +141,10 @@ ec_entry cross86_arm64ec_enter
   mrs x14, nzcv
   ldr x15, [x18, #0x1788]
   ldr x12, [x15, #0x50]
-  cbnz x12, cross86_shadow_candidate
-  b cross86_regular_entry
+  cbz x12, cross86_regular_entry
+  tbz x12, #0, cross86_shadow_candidate
+  and x12, x12, #-2
+  b cross86_cached_candidate
 cross86_shadow_candidate:
   ldr x16, [x15, #0x10]
   cmp x12, x16
@@ -167,6 +173,36 @@ cross86_shadow_candidate:
   ldr x12, [sp, #240]
   msr nzcv, x14
   br x12
+
+cross86_cached_candidate:
+  ldr x28, [x15, #0x30]
+  ldr x10, [x28, #RET_CACHE_MASK]
+  eor x11, x9, x9, lsr #16
+  lsr x11, x11, #1
+  lsl x11, x11, #4
+  and x11, x11, x10
+  ldr x10, [x28, #RET_CACHE_PTR]
+  add x10, x10, x11
+  add x11, x10, #8
+  ldar x11, [x11]
+  cmp x11, x9
+  b.ne cross86_cached_miss
+  ldr x13, [x10]
+  cbz x13, cross86_cached_miss
+  ldr x17, [x28, #CALLRET_STACK_PTR]
+  ldr x10, [x28, #JIT_NATIVE_RESUME]
+  str xzr, [x15, #0x50]
+  mov w16, #1
+  strb w16, [x15]
+  strb wzr, [x15, #1]
+  mov x23, sp
+  mov sp, x12
+  msr nzcv, x14
+  br x10
+
+cross86_cached_miss:
+  str xzr, [x15, #0x50]
+  b cross86_regular_entry
 
 cross86_shadow_range_miss:
   b cross86_abandon_native_return
@@ -269,7 +305,9 @@ cross86_arm64ec_native_exit:
   ldr x17, [x18, #0x1788]
   ldr x16, [sp, #240]
   cbnz x16, 1f
-  str xzr, [x17, #0x50]
+  mov x16, sp
+  orr x16, x16, #1
+  str x16, [x17, #0x50]
   b 2f
 1:
   mov x16, sp
