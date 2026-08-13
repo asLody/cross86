@@ -1185,6 +1185,7 @@ impl LowerCtx<'_, '_, '_> {
                 emit_quiet_nan_status(
                     self.writer(),
                     operation.size(),
+                    matches!(predicate.relation(), FpRelation::False | FpRelation::True),
                     [lhs, rhs],
                     [bits, current, found, mask],
                     [constant, active, status],
@@ -1911,6 +1912,7 @@ fn emit_signaling_nan_status(
 fn emit_quiet_nan_status(
     writer: &mut CodeWriter<'_>,
     size: FpSize,
+    observe_denormals: bool,
     operands: [VectorRegister; 2],
     vectors: [VectorRegister; 4],
     gprs: [Gpr; 3],
@@ -1960,6 +1962,18 @@ fn emit_quiet_nan_status(
             and V(current.index()).b16, V(current.index()).b16, V(bits.index()).b16;
             orr V(found.index()).b16, V(found.index()).b16, V(current.index()).b16
         )?;
+    }
+    if observe_denormals {
+        match size {
+            FpSize::F32 => jit!(writer;
+                fcmeq V(bits.index()).s4, V(operands[0].index()).s4, V(operands[0].index()).s4;
+                fcmeq V(current.index()).s4, V(operands[1].index()).s4, V(operands[1].index()).s4
+            )?,
+            FpSize::F64 => jit!(writer;
+                fcmeq V(bits.index()).d2, V(operands[0].index()).d2, V(operands[0].index()).d2;
+                fcmeq V(current.index()).d2, V(operands[1].index()).d2, V(operands[1].index()).d2
+            )?,
+        }
     }
     jit!(writer;
         umaxv V(found.index()).b[0], V(found.index()).b16;

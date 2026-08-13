@@ -1418,6 +1418,26 @@ mod tests {
     }
 
     #[test]
+    fn exact_vcmptrueps_accumulates_invalid_and_denormal_inputs() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mxcsr: 0x1F80,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.xmm[1] = pack_f32x4([f32::from_bits(0x7f80_0001), f32::from_bits(1), 1.0, 2.0]);
+        request.xmm[2] = pack_f32x4([3.0, 4.0, 5.0, 6.0]);
+        request.code_bytes[..5].copy_from_slice(&[0xC5, 0xF0, 0xC2, 0xC2, 0x0F]);
+        request.code_len = 5;
+        request.instruction_starts[0] = 1;
+
+        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.mxcsr & 0x3F, 0x03);
+    }
+
+    #[test]
     fn exact_vcvttpd2dq_prioritizes_unmasked_invalid_over_precision() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {
