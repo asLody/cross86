@@ -366,8 +366,7 @@ fn record_for_fault(
             };
             GuestException::current(record)
         }
-        FaultKind::FloatingPoint => {
-            let active = runtime::context::fpsr_status_from_mxcsr(guest.mxcsr);
+        FaultKind::FloatingPoint { active } => {
             record_for_generated(record, SynchronousFault::simd_fp(active), guest)
         }
         FaultKind::Trap(fault) => record_for_generated(record, fault, guest),

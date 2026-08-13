@@ -50,7 +50,7 @@ pub struct SignalSite {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum FaultKind {
     Memory { bytes: u16, write: bool },
-    FloatingPoint,
+    FloatingPoint { active: u32 },
     Trap(runtime::fault::SynchronousFault),
 }
 

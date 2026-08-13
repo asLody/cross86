@@ -148,9 +148,7 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
                 1 | (u16::from(write) << 1) | (1 << 2),
             )
         }
-        FaultKind::FloatingPoint => SynchronousFault::simd_fp(
-            runtime::context::fpsr_status_from_mxcsr(state.context.mxcsr),
-        ),
+        FaultKind::FloatingPoint { active } => SynchronousFault::simd_fp(active),
         FaultKind::Trap(fault) => fault,
     };
     native.pc = site.host_return;

@@ -144,7 +144,7 @@ impl SynchronousFault {
         } else if active & (1 << 4) != 0 {
             ExceptionCause::FloatingInexact
         } else {
-            ExceptionCause::FloatingUnderflow
+            ExceptionCause::FloatingDenormal
         };
         Self::with_cause(TrapVector::Xm, cause, 0)
     }

@@ -7,11 +7,17 @@ use aarch64_ir::{
 
 use crate::compile::output::{CompiledFault, CompiledFaultKind};
 use crate::compile::{Aarch64Features, StateBindings};
-use crate::{Gpr, VectorRegister};
+use crate::{Gpr, GprClass, RegisterSet, VectorRegister};
 
 use super::super::super::allocation::Location;
 use super::super::integer::{Width, emit_constant, width};
 use super::{CompileError, LowerCtx, emit_move};
+
+#[derive(Copy, Clone)]
+struct FpStatusTransaction {
+    checkpoint: RegisterSet<GprClass>,
+    prior: Gpr,
+}
 
 impl LowerCtx<'_, '_, '_> {
     pub(in crate::compile::lower) fn vector_fp_add_sub<B: StateBindings>(
@@ -421,10 +427,112 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish_vector(dst, spill);
         }
 
+        let transaction = self.begin_fp_status()?;
         let value = self.vector_scratch.take()?;
         emit_vector_fma(self.writer(), operation, value, lhs, rhs, addend, sign_mask)?;
-        self.check_fp_exception()?;
+        self.finish_fp_status(transaction)?;
         self.commit_fp_vector(result, value)
+    }
+
+    pub(in crate::compile::lower) fn vector_fp_fma_pair<B: StateBindings>(
+        &mut self,
+        bindings: &B,
+        results: [ValueId; 2],
+        lower: [ValueId; 3],
+        upper: [ValueId; 3],
+    ) -> Result<(), CompileError> {
+        let operation =
+            FpFmaOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let [lower_lhs, lower_rhs, lower_addend] = lower.map(|value| self.input_vector(value));
+        let lower_lhs = lower_lhs?;
+        let lower_rhs = lower_rhs?;
+        let lower_addend = lower_addend?;
+        let [upper_lhs, upper_rhs, upper_addend] = upper.map(|value| self.input_vector(value));
+        let upper_lhs = upper_lhs?;
+        let upper_rhs = upper_rhs?;
+        let upper_addend = upper_addend?;
+        let sign_mask = matches!(
+            operation.kind(),
+            FpFmaKind::MulAddSub | FpFmaKind::MulSubAdd
+        )
+        .then(|| {
+            let offset = fp_even_sign_mask(bindings, operation.size())
+                .ok_or(CompileError::InvalidInstruction(self.inst))?;
+            Ok::<_, CompileError>((self.emitter.config.state_base, offset))
+        })
+        .transpose()?;
+
+        if self.emitter.config.fp_exception_mask.is_none() {
+            for (result, [lhs, rhs, addend]) in [
+                (results[0], [lower_lhs, lower_rhs, lower_addend]),
+                (results[1], [upper_lhs, upper_rhs, upper_addend]),
+            ] {
+                let checkpoint = self.vector_scratch.checkpoint();
+                let needed = self.needed(result);
+                let (dst, spill) = if needed {
+                    self.output_vector(result)?
+                } else {
+                    (self.vector_scratch.take()?, None)
+                };
+                let value = if fma_can_write(operation.kind(), dst, lhs, rhs, addend) {
+                    dst
+                } else {
+                    self.vector_scratch.take()?
+                };
+                let mask = sign_mask
+                    .map(|(base, offset)| {
+                        Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
+                    })
+                    .transpose()?;
+                emit_vector_fma(self.writer(), operation, value, lhs, rhs, addend, mask)?;
+                if needed {
+                    if value != dst {
+                        emit_move(self.writer(), dst, value)?;
+                    }
+                    self.finish_vector(dst, spill)?;
+                }
+                self.vector_scratch.restore(checkpoint);
+            }
+            return Ok(());
+        }
+
+        let transaction = self.begin_fp_status()?;
+        let lower_result = self.vector_scratch.take()?;
+        let upper_result = self.vector_scratch.take()?;
+        let mask_checkpoint = self.vector_scratch.checkpoint();
+        let lower_mask = sign_mask
+            .map(|(base, offset)| {
+                Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
+            })
+            .transpose()?;
+        emit_vector_fma(
+            self.writer(),
+            operation,
+            lower_result,
+            lower_lhs,
+            lower_rhs,
+            lower_addend,
+            lower_mask,
+        )?;
+        self.vector_scratch.restore(mask_checkpoint);
+        let upper_mask = sign_mask
+            .map(|(base, offset)| {
+                Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
+            })
+            .transpose()?;
+        emit_vector_fma(
+            self.writer(),
+            operation,
+            upper_result,
+            upper_lhs,
+            upper_rhs,
+            upper_addend,
+            upper_mask,
+        )?;
+        self.vector_scratch.restore(mask_checkpoint);
+        self.finish_fp_status(transaction)?;
+        self.commit_fp_vector(results[0], lower_result)?;
+        self.commit_fp_vector(results[1], upper_result)
     }
 
     pub(in crate::compile::lower) fn scalar_fp_fma(
@@ -446,9 +554,10 @@ impl LowerCtx<'_, '_, '_> {
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
         let addend = self.input_vector(addend)?;
+        let transaction = self.begin_fp_status()?;
         let scalar = self.vector_scratch.take()?;
         emit_scalar_fma(self.writer(), operation, scalar, lhs, rhs, addend)?;
-        self.check_fp_exception()?;
+        self.finish_fp_status(transaction)?;
         if !self.needed(result) {
             return Ok(());
         }
@@ -1325,7 +1434,7 @@ impl LowerCtx<'_, '_, '_> {
             msr S3_3_C4_C2_0, X(saved_nzcv.index())
         )?;
         let active = self.scratch.take()?;
-        self.check_fp_exception_with(active, status)?;
+        self.check_fp_exception_with(active, status, false)?;
         jit!(self.writer();
             mrs X(status.index()), S3_3_C4_C4_1;
             orr W(status.index()), W(status.index()), W(prior.index());
@@ -1398,7 +1507,7 @@ impl LowerCtx<'_, '_, '_> {
             msr S3_3_C4_C2_0, X(saved_nzcv.index())
         )?;
         let active = self.scratch.take()?;
-        self.check_fp_exception_with(active, status)?;
+        self.check_fp_exception_with(active, status, false)?;
         jit!(self.writer();
             mrs X(status.index()), S3_3_C4_C4_1;
             orr W(status.index()), W(status.index()), W(prior.index());
@@ -1544,10 +1653,52 @@ impl LowerCtx<'_, '_, '_> {
         }
         let active = self.scratch.take()?;
         let status = self.scratch.take()?;
-        self.check_fp_exception_with(active, status)
+        self.check_fp_exception_with(active, status, false)
     }
 
-    fn check_fp_exception_with(&mut self, active: Gpr, status: Gpr) -> Result<(), CompileError> {
+    fn begin_fp_status(&mut self) -> Result<Option<FpStatusTransaction>, CompileError> {
+        if self.emitter.config.fp_exception_mask.is_none() {
+            return Ok(None);
+        }
+        let checkpoint = self.scratch.checkpoint();
+        let prior = self.scratch.take()?;
+        let temporary = self.scratch.checkpoint();
+        let reset = self.scratch.take()?;
+        jit!(self.writer();
+            mrs X(prior.index()), S3_3_C4_C4_1;
+            bic W(reset.index()), W(prior.index()), #0x1f;
+            bic W(reset.index()), W(reset.index()), #0x80;
+            msr S3_3_C4_C4_1, X(reset.index())
+        )?;
+        self.scratch.restore(temporary);
+        Ok(Some(FpStatusTransaction { checkpoint, prior }))
+    }
+
+    fn finish_fp_status(
+        &mut self,
+        transaction: Option<FpStatusTransaction>,
+    ) -> Result<(), CompileError> {
+        let Some(transaction) = transaction else {
+            return Ok(());
+        };
+        let active = self.scratch.take()?;
+        let status = self.scratch.take()?;
+        self.check_fp_exception_with(active, status, true)?;
+        jit!(self.writer();
+            mrs X(status.index()), S3_3_C4_C4_1;
+            orr W(status.index()), W(status.index()), W(transaction.prior.index());
+            msr S3_3_C4_C4_1, X(status.index())
+        )?;
+        self.scratch.restore(transaction.checkpoint);
+        Ok(())
+    }
+
+    fn check_fp_exception_with(
+        &mut self,
+        active: Gpr,
+        status: Gpr,
+        prioritize: bool,
+    ) -> Result<(), CompileError> {
         let Some(offset) = self.emitter.config.fp_exception_mask else {
             return Ok(());
         };
@@ -1564,6 +1715,9 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         let no_exception = writer.pos();
         writer.emit_word(enc::cbz(0, active.index().into(), 0))?;
+        if prioritize {
+            prioritize_fp_exception(writer, active, status)?;
+        }
         let fault = writer.pos();
         jit!(writer; hlt 0xc086_i64)?;
 
@@ -1577,7 +1731,7 @@ impl LowerCtx<'_, '_, '_> {
         self.emitter.faults.push(CompiledFault {
             word_offset,
             guest_ip,
-            kind: CompiledFaultKind::FloatingPoint,
+            kind: CompiledFaultKind::FloatingPoint { active },
         });
 
         let target = writer.pos();
@@ -1585,6 +1739,32 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(writer, no_exception, target, BranchRelocKind::Cbz19)?;
         Ok(())
     }
+}
+
+fn prioritize_fp_exception(
+    writer: &mut CodeWriter<'_>,
+    active: Gpr,
+    work: Gpr,
+) -> Result<(), CompileError> {
+    // Reorder FPSR bits to x86 priority, isolate the first, then restore the
+    // FPSR layout: invalid, denormal, divide, overflow, underflow, precision.
+    jit!(writer;
+        and W(work.index()), W(active.index()), #0x1e;
+        lsl W(work.index()), W(work.index()), #1;
+        bfi W(work.index()), W(active.index()), #0, #1;
+        lsr W(active.index()), W(active.index()), #7;
+        bfi W(work.index()), W(active.index()), #1, #1;
+        neg W(active.index()), W(work.index());
+        and W(active.index()), W(active.index()), W(work.index());
+        and W(work.index()), W(active.index()), #0x3c;
+        lsr W(work.index()), W(work.index()), #1;
+        bfi W(work.index()), W(active.index()), #0, #1;
+        lsr W(active.index()), W(active.index()), #1;
+        bfi W(work.index()), W(active.index()), #7, #1;
+        mov W(active.index()), W(work.index());
+        msr S3_3_C4_C4_1, X(active.index())
+    )?;
+    Ok(())
 }
 
 fn upper_lanes_zero(superblock: &SuperBlock, mut value: ValueId) -> bool {

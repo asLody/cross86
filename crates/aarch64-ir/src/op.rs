@@ -1879,6 +1879,28 @@ aarch64_ir_macros::define_ops! {
     #[state]
     #[faultable]
     #[fp]
+    #[late_use(
+        lower_lhs,
+        lower_rhs,
+        lower_addend,
+        upper_lhs,
+        upper_rhs,
+        upper_addend,
+    )]
+    #[coalesce(lower: lower_addend, upper: upper_addend)]
+    #[aux(operation: crate::FpFmaOp)]
+    VectorFpFmaPair(
+        lower_lhs: V128,
+        lower_rhs: V128,
+        lower_addend: V128,
+        upper_lhs: V128,
+        upper_rhs: V128,
+        upper_addend: V128,
+    ) -> (lower: V128, upper: V128);
+
+    #[state]
+    #[faultable]
+    #[fp]
     #[coalesce(value: merge)]
     #[aux(operation: crate::FpFmaOp)]
     ScalarFpFma(

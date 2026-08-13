@@ -674,6 +674,21 @@ fn emit_instruction<B: StateBindings>(
             VectorFpFma(lhs, rhs, addend) -> (value) {
                 ctx.vector_fp_fma(bindings, value, lhs, rhs, addend)
             }
+            VectorFpFmaPair(
+                lower_lhs,
+                lower_rhs,
+                lower_addend,
+                upper_lhs,
+                upper_rhs,
+                upper_addend,
+            ) -> (lower, upper) {
+                ctx.vector_fp_fma_pair(
+                    bindings,
+                    [lower, upper],
+                    [lower_lhs, lower_rhs, lower_addend],
+                    [upper_lhs, upper_rhs, upper_addend],
+                )
+            }
             ScalarFpFma(merge, lhs, rhs, addend) -> (value) {
                 ctx.scalar_fp_fma(value, merge, lhs, rhs, addend)
             }

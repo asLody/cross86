@@ -74,20 +74,41 @@ impl LiftCtx<'_, '_> {
         let source2 = self.read_vector_halves(2, wide)?;
         let (lhs, rhs, addend) = order.arrange(destination, source1, source2);
 
-        let low = self
-            .block
-            .vector_fp_fma(self.source, lhs.low, rhs.low, addend.low, operation)?;
-        let high = match (lhs.high, rhs.high, addend.high) {
-            (Some(lhs), Some(rhs), Some(addend)) => {
-                Some(
-                    self.block
-                        .vector_fp_fma(self.source, lhs, rhs, addend, operation)?,
+        match (lhs.high, rhs.high, addend.high) {
+            (Some(upper_lhs), Some(upper_rhs), Some(upper_addend)) => {
+                let [low, high] = self
+                    .block
+                    .vector_fp_fma_pair(
+                        self.source,
+                        lhs.low,
+                        rhs.low,
+                        addend.low,
+                        upper_lhs,
+                        upper_rhs,
+                        upper_addend,
+                        operation,
+                    )?
+                    .into_array();
+                self.write_vector_halves(
+                    dst,
+                    VectorHalves {
+                        low,
+                        high: Some(high),
+                    },
                 )
             }
-            (None, None, None) => None,
-            _ => return self.unsupported(),
-        };
-        self.write_vector_halves(dst, VectorHalves { low, high })
+            (None, None, None) => {
+                let low = self.block.vector_fp_fma(
+                    self.source,
+                    lhs.low,
+                    rhs.low,
+                    addend.low,
+                    operation,
+                )?;
+                self.write_vector_halves(dst, VectorHalves { low, high: None })
+            }
+            _ => self.unsupported(),
+        }
     }
 
     pub(in crate::lift::instruction) fn scalar_fp_fma(

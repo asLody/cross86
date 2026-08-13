@@ -213,6 +213,19 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && result_types(0) == Some(Type::V128)
                     && FpFmaOp::decode(instruction.aux()).is_some()
             }
+            Opcode::VectorFpFmaPair => {
+                operands.len() == 6
+                    && operands.iter().all(|value| {
+                        superblock
+                            .values
+                            .get(*value)
+                            .is_some_and(|v| v.ty() == Type::V128)
+                    })
+                    && results.len() == 2
+                    && result_types(0) == Some(Type::V128)
+                    && result_types(1) == Some(Type::V128)
+                    && FpFmaOp::decode(instruction.aux()).is_some()
+            }
             Opcode::ScalarFpFma => {
                 operands.len() == 4
                     && operands.iter().all(|value| {

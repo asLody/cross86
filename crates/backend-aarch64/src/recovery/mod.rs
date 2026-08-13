@@ -154,11 +154,20 @@ impl RecoveryBlock {
             context,
         )?;
         context.rip = point.guest_ip(self.guest_start);
-        if fault.kind() == CompiledFaultKind::FloatingPoint {
-            let fpsr = machine.fpsr().ok_or(RecoveryError::MissingFpsr)?;
-            context.mxcsr |= runtime::context::mxcsr_status_from_fpsr(fpsr);
+        let fp_active = if let CompiledFaultKind::FloatingPoint { active } = fault.kind() {
+            let active = machine
+                .gpr(active.index())
+                .ok_or(RecoveryError::MissingGpr(active.index()))? as u32;
+            context.mxcsr |= runtime::context::mxcsr_status_from_fpsr(active);
+            Some(active)
+        } else {
+            None
+        };
+        let mut site = self.site(fault);
+        if let Some(active) = fp_active {
+            site.kind = FaultKind::FloatingPoint { active };
         }
-        Ok(self.site(fault))
+        Ok(site)
     }
 
     pub(crate) fn recover_signal<S: MachineState>(
@@ -218,7 +227,7 @@ impl RecoveryBlock {
                 bytes: memory.access().size().bytes(),
                 write: memory.operation() == MemoryAccessKind::Store,
             },
-            CompiledFaultKind::FloatingPoint => FaultKind::FloatingPoint,
+            CompiledFaultKind::FloatingPoint { .. } => FaultKind::FloatingPoint { active: 0 },
             CompiledFaultKind::Trap(kind) => FaultKind::Trap(trap_fault(kind)),
         };
         FaultSite {
@@ -293,7 +302,7 @@ impl RecoveryFault {
     const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
         match self.kind {
             CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
-            CompiledFaultKind::FloatingPoint | CompiledFaultKind::Trap(_) => None,
+            CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
         }
     }
 }

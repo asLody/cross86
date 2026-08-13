@@ -1111,15 +1111,14 @@ fn try_jit_fault_recovery(
         Ok(Some(site)) => site,
         Ok(None) | Err(_) => return false,
     };
-    if site.kind == FaultKind::FloatingPoint {
+    if let FaultKind::FloatingPoint { active } = site.kind {
         ctx.runtime.exit.tag = ExitTag::Trap as u8;
         ctx.runtime.exit.flags = EXIT_RECORD_VALID;
         ctx.runtime.exit.reserved = 0;
         ctx.runtime.exit.rip = site.guest_ip;
         ctx.runtime.exit.arg0 = site.guest_ip;
         ctx.runtime.exit.arg1 = 0;
-        ctx.runtime.fault =
-            SynchronousFault::simd_fp(runtime::context::fpsr_status_from_mxcsr(ctx.mxcsr));
+        ctx.runtime.fault = SynchronousFault::simd_fp(active);
         return write_pc_to_ucontext(ucontext, site.host_return);
     }
 

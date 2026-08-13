@@ -558,7 +558,7 @@ impl CompiledFault {
     pub const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
         match self.kind {
             CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
-            CompiledFaultKind::FloatingPoint | CompiledFaultKind::Trap(_) => None,
+            CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
         }
     }
 
@@ -566,7 +566,7 @@ impl CompiledFault {
     pub const fn memory(self) -> Option<(MemoryAccessKind, MemoryAccess)> {
         match self.kind {
             CompiledFaultKind::Memory(memory) => Some((memory.operation(), memory.access())),
-            CompiledFaultKind::FloatingPoint | CompiledFaultKind::Trap(_) => None,
+            CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
         }
     }
 }
@@ -595,7 +595,7 @@ impl CompiledFlagSnapshot {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompiledFaultKind {
     Memory(CompiledMemoryFault),
-    FloatingPoint,
+    FloatingPoint { active: Gpr },
     Trap(aarch64_ir::TrapKind),
 }
 

@@ -119,7 +119,7 @@ mod imp {
 
         guest.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, site.guest_ip);
         match site.kind {
-            FaultKind::FloatingPoint => {
+            FaultKind::FloatingPoint { .. } => {
                 guest.runtime.exit.arg0 = site.guest_ip;
                 guest.runtime.fault = SynchronousFault::simd_fp(
                     runtime::context::fpsr_status_from_mxcsr(guest.mxcsr),
