@@ -2841,6 +2841,167 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     fn emit_copy_loop(&mut self, copy: StringCopyLoop, backward: bool) -> Result<(), CompileError> {
+        if !backward
+            && copy.size == ScalarSize::Byte
+            && copy.access.order() == MemoryOrder::Relaxed
+            && copy.address_width == Width::X64
+            && self.vector_scratch.checkpoint().bits().count_ones() >= 2
+        {
+            return self.emit_forward_byte_copy(copy);
+        }
+
+        let loop_start = self.emitter.writer.pos();
+        self.emit_copy_element(copy, backward)?;
+        let loop_branch = self.emitter.writer.pos();
+        match copy.address_width {
+            Width::W32 => jit!(self.writer(); cbnz W(copy.count.index()), 0_i64)?,
+            Width::X64 => jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?,
+        }
+        patch_relocation(
+            self.writer(),
+            loop_branch,
+            loop_start,
+            BranchRelocKind::Cbz19,
+        )?;
+        Ok(())
+    }
+
+    fn emit_forward_byte_copy(&mut self, copy: StringCopyLoop) -> Result<(), CompileError> {
+        const CHUNK_BYTES: i64 = 32;
+        const CHUNK_END: i64 = CHUNK_BYTES - 1;
+
+        let vector_checkpoint = self.vector_scratch.checkpoint();
+        let low = self.vector_scratch.take()?;
+        let high = self.vector_scratch.take()?;
+        let fast = self.writer().pos();
+
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
+        let tail = self.writer().pos();
+        jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
+
+        jit!(self.writer(); sub X(copy.value.index()), X(copy.destination.index()), X(copy.source.index()))?;
+        let positive_distance = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbz(1, 31, u32::from(copy.value.index()), 0))?;
+        jit!(self.writer(); neg X(copy.value.index()), X(copy.value.index()))?;
+        let distance_ready = self.writer().pos();
+        patch_relocation(
+            self.writer(),
+            positive_distance,
+            distance_ready,
+            BranchRelocKind::Tbz14,
+        )?;
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.value.index()), 5_i64)?;
+        let overlap = self.writer().pos();
+        jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
+
+        let page_bit = i64::from(self.emitter.config.host_page_size.trailing_zeros());
+        jit!(self.writer();
+            add X(copy.value.index()), X(copy.source.index()), #CHUNK_END;
+            eor X(copy.value.index()), X(copy.value.index()), X(copy.source.index())
+        )?;
+        let source_page_end = self.writer().pos();
+        self.writer().emit_word(enc::tbnz(
+            0,
+            page_bit as u32,
+            u32::from(copy.value.index()),
+            0,
+        ))?;
+        jit!(self.writer();
+            add X(copy.value.index()), X(copy.destination.index()), #CHUNK_END;
+            eor X(copy.value.index()), X(copy.value.index()), X(copy.destination.index())
+        )?;
+        let destination_page_end = self.writer().pos();
+        self.writer().emit_word(enc::tbnz(
+            0,
+            page_bit as u32,
+            u32::from(copy.value.index()),
+            0,
+        ))?;
+
+        let progress = [
+            (StateSlot::Gpr(6), copy.source, copy.address_width),
+            (StateSlot::Gpr(7), copy.destination, copy.address_width),
+            (StateSlot::Gpr(1), copy.count, copy.address_width),
+        ];
+        let load = self.position()?;
+        jit!(self.writer();
+            ldp Q(low.index()), Q(high.index()), [X(copy.source.index())]
+        )?;
+        self.record_string_memory(
+            load,
+            MemoryAccessKind::Load,
+            copy.access,
+            false,
+            None,
+            &progress,
+        )?;
+        let store = self.position()?;
+        jit!(self.writer();
+            stp Q(low.index()), Q(high.index()), [X(copy.destination.index())]
+        )?;
+        self.record_string_memory(
+            store,
+            MemoryAccessKind::Store,
+            copy.access,
+            false,
+            None,
+            &progress,
+        )?;
+        jit!(self.writer();
+            add X(copy.source.index()), X(copy.source.index()), CHUNK_BYTES;
+            add X(copy.destination.index()), X(copy.destination.index()), CHUNK_BYTES;
+            sub X(copy.count.index()), X(copy.count.index()), CHUNK_BYTES
+        )?;
+        let repeat = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        let chunk_done = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        patch_relocation(self.writer(), repeat, fast, BranchRelocKind::Cbz19)?;
+
+        let scalar_once = self.writer().pos();
+        for branch in [tail, source_page_end, destination_page_end] {
+            patch_relocation(
+                self.writer(),
+                branch,
+                scalar_once,
+                if branch == tail {
+                    BranchRelocKind::Cbz19
+                } else {
+                    BranchRelocKind::Tbz14
+                },
+            )?;
+        }
+        self.emit_copy_element(copy, false)?;
+        let retry_fast = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        let scalar_done = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+        patch_relocation(self.writer(), retry_fast, fast, BranchRelocKind::Cbz19)?;
+
+        let scalar_loop = self.writer().pos();
+        patch_relocation(self.writer(), overlap, scalar_loop, BranchRelocKind::Cbz19)?;
+        self.emit_copy_element(copy, false)?;
+        let repeat_scalar = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        patch_relocation(
+            self.writer(),
+            repeat_scalar,
+            scalar_loop,
+            BranchRelocKind::Cbz19,
+        )?;
+        let done = self.writer().pos();
+        patch_relocation(self.writer(), chunk_done, done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), scalar_done, done, BranchRelocKind::B26)?;
+        self.vector_scratch.restore(vector_checkpoint);
+        Ok(())
+    }
+
+    fn emit_copy_element(
+        &mut self,
+        copy: StringCopyLoop,
+        backward: bool,
+    ) -> Result<(), CompileError> {
         let StringCopyLoop {
             source,
             destination,
@@ -2851,7 +3012,6 @@ impl LowerCtx<'_, '_, '_> {
             address_width,
         } = copy;
         let distance = i64::from(access.size().bytes());
-        let loop_start = self.emitter.writer.pos();
 
         let source_address = HostAddress::Base(source);
         let load = match access.order() {
@@ -2908,12 +3068,6 @@ impl LowerCtx<'_, '_, '_> {
             Width::W32 => jit!(writer; sub W(count.index()), W(count.index()), 1_i64)?,
             Width::X64 => jit!(writer; sub X(count.index()), X(count.index()), 1_i64)?,
         }
-        let loop_branch = writer.pos();
-        match address_width {
-            Width::W32 => jit!(writer; cbnz W(count.index()), 0_i64)?,
-            Width::X64 => jit!(writer; cbnz X(count.index()), 0_i64)?,
-        }
-        patch_relocation(writer, loop_branch, loop_start, BranchRelocKind::Cbz19)?;
         Ok(())
     }
 
@@ -3170,7 +3324,7 @@ fn access_element(size: AccessSize) -> ElementSize {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 enum ScalarSize {
     Byte,
     Word,

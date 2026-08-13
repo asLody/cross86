@@ -12,7 +12,8 @@ use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
 use crate::shared::abi::JIT_ABI;
 use crate::{
-    Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions, X87Precision,
+    Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions, TsoMode,
+    X87Precision,
 };
 
 use super::tso::TsoPatch;
@@ -517,6 +518,30 @@ fn production_entry_compiles_rep_movsq_with_dead_index_results() {
         0x48, 0x8d, 0x75, 0x88, // lea rsi,[rbp-0x78]
         0x48, 0x89, 0xdf, // mov rdi,rbx
     ]);
+}
+
+#[test]
+fn relaxed_rep_movsb_uses_vector_pair_copy() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::Relaxed;
+    let output = compile_with(
+        &[
+            0xf3, 0xa4, // rep movsb
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    let words = output.code_words();
+
+    assert!(
+        words.iter().any(|word| word & 0xffc0_0000 == 0xad40_0000),
+        "relaxed REP MOVSB must copy full vector pairs"
+    );
+    assert!(
+        words.iter().any(|word| word & 0xffc0_0000 == 0xad00_0000),
+        "relaxed REP MOVSB must store full vector pairs"
+    );
 }
 
 #[test]
