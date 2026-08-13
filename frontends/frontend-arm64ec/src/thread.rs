@@ -175,8 +175,7 @@ impl ThreadState {
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
         self.finish_native_transfer();
-        let target = self.entry_targets.resolve(target);
-        self.import_frame(target, frame);
+        self.context.rip = self.entry_targets.resolve(target);
         self.prepare_dispatch(frame)
     }
 

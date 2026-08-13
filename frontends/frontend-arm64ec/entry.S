@@ -4,6 +4,7 @@
 .equ DISPATCH_FRAME_SIZE, 0x460
 .equ ENTRY_FRAME_SIZE, 0x190
 .equ GUEST_GPRS, 0x180
+.equ GUEST_RIP, 0x200
 .equ GUEST_FLAGS, 0x208
 .equ GUEST_XMM, 0x2f0
 
@@ -187,23 +188,36 @@ cross86_regular_entry:
   sub sp, sp, #DISPATCH_FRAME_SIZE
   sub sp, sp, #ENTRY_FRAME_SIZE
 
-  stp x8, x0, [sp, #0x00]
-  stp x1, x27, [sp, #0x10]
-  stp x12, x29, [sp, #0x20]
-  stp x25, x26, [sp, #0x30]
-  stp x2, x3, [sp, #0x40]
-  stp x4, x5, [sp, #0x50]
-  stp x19, x20, [sp, #0x60]
-  stp x21, x22, [sp, #0x70]
-  str x14, [sp, #0x80]
-  stp q0, q1, [sp, #0x90]
-  stp q2, q3, [sp, #0xb0]
-  stp q4, q5, [sp, #0xd0]
-  stp q6, q7, [sp, #0xf0]
-  stp q8, q9, [sp, #0x110]
-  stp q10, q11, [sp, #0x130]
-  stp q12, q13, [sp, #0x150]
-  stp q14, q15, [sp, #0x170]
+  ldr x15, [x17, #0x30]
+  stp x8, x0, [x15, #GUEST_GPRS + 0x00]
+  stp x1, x27, [x15, #GUEST_GPRS + 0x10]
+  stp x12, x29, [x15, #GUEST_GPRS + 0x20]
+  stp x25, x26, [x15, #GUEST_GPRS + 0x30]
+  stp x2, x3, [x15, #GUEST_GPRS + 0x40]
+  stp x4, x5, [x15, #GUEST_GPRS + 0x50]
+  stp x19, x20, [x15, #GUEST_GPRS + 0x60]
+  stp x21, x22, [x15, #GUEST_GPRS + 0x70]
+  str x9, [x15, #GUEST_RIP]
+  ldr w16, [x15, #GUEST_FLAGS]
+  mov w10, #0x14
+  and w16, w16, w10
+  ubfx x10, x14, #29, #1
+  bfi x16, x10, #0, #1
+  ubfx x10, x14, #30, #1
+  bfi x16, x10, #6, #1
+  ubfx x10, x14, #31, #1
+  bfi x16, x10, #7, #1
+  ubfx x10, x14, #28, #1
+  bfi x16, x10, #11, #1
+  str w16, [x15, #GUEST_FLAGS]
+  stp q0, q1, [x15, #GUEST_XMM + 0x00]
+  stp q2, q3, [x15, #GUEST_XMM + 0x20]
+  stp q4, q5, [x15, #GUEST_XMM + 0x40]
+  stp q6, q7, [x15, #GUEST_XMM + 0x60]
+  stp q8, q9, [x15, #GUEST_XMM + 0x80]
+  stp q10, q11, [x15, #GUEST_XMM + 0xa0]
+  stp q12, q13, [x15, #GUEST_XMM + 0xc0]
+  stp q14, q15, [x15, #GUEST_XMM + 0xe0]
 
   mov x0, x9
   mov x1, sp
