@@ -175,8 +175,8 @@ impl LowerCtx<'_, '_, '_> {
         let gate_offset = i64::from(binding.gate().get());
         let context_offset = i64::from(binding.context().get());
         let entry_offset = i64::from(binding.entry().get());
-        let (limit_dst, limit_spill) = self.output(limit)?;
-        let (success_dst, success_spill) = self.output(success)?;
+        let (limit_dst, limit_spill) = self.output_or_scratch(limit)?;
+        let (success_dst, success_spill) = self.output_or_scratch(success)?;
         let call_clobbers = self.emitter.config.call_clobbers();
         let call = CallFrame::open(self.writer(), call_clobbers)?;
         jit!(self.writer();
