@@ -79,7 +79,7 @@ impl LiftCtx<'_, '_> {
                     )
                     .map_err(Into::into),
                 BitTestSem::Reset => {
-                    let mask = self.block.not(self.source, mask, Type::I8)?;
+                    let mask = self.block.not(self.source, mask, memory.ty)?;
                     self.block
                         .atomic_and_mem(
                             self.source,
@@ -280,6 +280,26 @@ mod tests {
                 ir.display()
             );
         }
+    }
+
+    #[test]
+    fn locked_bit_reset_keeps_the_operand_width() {
+        let ir = lift_bytes(&[0xf0, 0x48, 0x0f, 0xb3, 0x37]);
+        let (atomic_id, _) = find_opcode(&ir, Opcode::AtomicAndMem);
+        let mask = ir.operands(atomic_id).expect("atomic operands")[0];
+        let aarch64_ir::ValueDef::Instruction {
+            inst: definition, ..
+        } = ir.value(mask).expect("atomic mask value").definition()
+        else {
+            panic!("atomic mask is not instruction-defined");
+        };
+        let invert = ir.instruction(definition).expect("atomic mask instruction");
+
+        assert_eq!(
+            ir.value(mask).map(|value| value.ty()),
+            Some(aarch64_ir::Type::I64)
+        );
+        assert_eq!(invert.opcode(), Opcode::Not);
     }
 
     fn lift_bytes(bytes: &[u8]) -> aarch64_ir::SuperBlock {
