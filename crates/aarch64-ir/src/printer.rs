@@ -1,6 +1,8 @@
 use core::fmt;
 
-use crate::{ArenaId, BranchTarget, Edge, ExitTarget, InstId, SuperBlock, TerminatorKind, ValueId};
+use crate::{
+    ArenaId, BranchTarget, Edge, ExitTarget, FlagValue, InstId, SuperBlock, TerminatorKind, ValueId,
+};
 
 /// Deterministic textual view of a semantic superblock.
 pub struct SuperBlockDisplay<'a> {
@@ -81,6 +83,8 @@ impl fmt::Display for SuperBlockDisplay<'_> {
                     write_branch_target(self.superblock, f, taken)?;
                     write!(f, ", ")?;
                     write_branch_target(self.superblock, f, skipped)?;
+                    write_branch_flags(self.superblock, f, block_id, true, "taken")?;
+                    write_branch_flags(self.superblock, f, block_id, false, "skipped")?;
                 }
                 TerminatorKind::Call {
                     target,
@@ -99,6 +103,40 @@ impl fmt::Display for SuperBlockDisplay<'_> {
         }
         writeln!(f, "}}")
     }
+}
+
+fn write_branch_flags(
+    superblock: &SuperBlock,
+    f: &mut fmt::Formatter<'_>,
+    block: crate::BlockId,
+    taken: bool,
+    label: &str,
+) -> fmt::Result {
+    let mut flags = superblock.branch_flags(block, taken).peekable();
+    if flags.peek().is_none() {
+        return Ok(());
+    }
+    write!(f, ", {label}_flags={{")?;
+    for (index, (flag, source)) in flags.enumerate() {
+        if index != 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{flag:?}:")?;
+        match source {
+            FlagValue::Value(value) => write!(f, "v{}", value.index())?,
+            FlagValue::Xor { lhs, rhs } => {
+                write!(f, "xor(v{}, v{})", lhs.index(), rhs.index())?;
+            }
+            FlagValue::Arithmetic {
+                operation,
+                lhs,
+                rhs,
+            } => {
+                write!(f, "{operation:?}(v{}, v{})", lhs.index(), rhs.index())?;
+            }
+        }
+    }
+    write!(f, "}}")
 }
 
 fn write_exit_target(f: &mut fmt::Formatter<'_>, target: ExitTarget) -> fmt::Result {
