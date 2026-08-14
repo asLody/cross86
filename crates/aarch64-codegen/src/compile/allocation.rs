@@ -707,6 +707,23 @@ impl OperandInfo {
                     .into_iter()
                     .flatten()
                     {
+                        // A later StorePf/StoreAf still wants this register. Keep
+                        // that preference unless the preferred value is already
+                        // live as an input here: then AF/PF must hold the
+                        // incoming flag bytes through a fault, and coloring the
+                        // later store's source into the same register would
+                        // evict them. Values defined at or after this
+                        // instruction are not live yet, so the load/compare can
+                        // write PF/AF directly the way FEX does.
+                        let live_through = next_static(&next_gpr, &next_vector, register)
+                            .is_some_and(|value| {
+                                info.allocations[input_start..].iter().any(|operand| {
+                                    operand.value() == value && !operand.is_recovery()
+                                })
+                            });
+                        if !live_through {
+                            continue;
+                        }
                         break_static_preference(
                             &mut info.preferences,
                             &mut next_gpr,
@@ -1138,11 +1155,11 @@ impl<C: AllocClass> RegisterFile<C> {
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
         if let Some(register) = self.preferred_register(state, active.value) {
-            if !C::protected(state, register) && self.register_is_free(register) {
+            if self.register_is_free(register) {
                 self.assign(state, active, register);
                 return Ok(());
             }
-            if self.claim_fixed(state, active, register, inst)? {
+            if self.claim_preferred(state, active, register, inst)? {
                 return Ok(());
             }
         }
@@ -1162,16 +1179,13 @@ impl<C: AllocClass> RegisterFile<C> {
         Ok(())
     }
 
-    fn claim_fixed(
+    fn claim_preferred(
         &mut self,
         state: &mut AllocationState<'_>,
         active: ActiveValue,
         register: Register<C>,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<bool, CompileError> {
-        if !self.fixed.contains(register) || C::protected(state, register) {
-            return Ok(false);
-        }
         let index = register.index() as usize;
         let Some(resident) = self.assigned[index]
             .or_else(|| self.static_values[index].map(|value| ActiveValue { value }))
