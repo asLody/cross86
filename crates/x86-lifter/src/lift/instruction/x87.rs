@@ -427,38 +427,11 @@ impl LiftCtx<'_, '_> {
     }
 
     pub(in crate::lift) fn x87_pending_exception(&mut self) -> Result<(), LiftError> {
-        use aarch64_ir::{NzcvCondition, X87Exception};
-
         let status = self.block.x87_read_status(self.source)?;
         self.block.x87_write_status(self.source, status)?;
         let control = self.state.x87_control(self.block)?;
-        let exception_bits = self.block.immediate(self.source, Type::I16, 0x3f)?;
-        let enabled = self
-            .block
-            .xor(self.source, control, exception_bits, Type::I16)?;
-        let active = self.block.and(self.source, status, enabled, Type::I16)?;
-        let zero = self.block.immediate(self.source, Type::I16, 0)?;
-
-        for (bit, exception) in [
-            X87Exception::Invalid,
-            X87Exception::Denormal,
-            X87Exception::DivideByZero,
-            X87Exception::Overflow,
-            X87Exception::Underflow,
-            X87Exception::Precision,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mask = self.block.immediate(self.source, Type::I16, 1 << bit)?;
-            let pending = self.block.and(self.source, active, mask, Type::I16)?;
-            let pending = self.icmp(pending, zero, NzcvCondition::NotEqual)?;
-            self.block.trap_if(
-                self.source,
-                pending,
-                aarch64_ir::TrapKind::X87Exception(exception),
-            )?;
-        }
+        self.block
+            .x87_check_exceptions(self.source, status, control)?;
         Ok(())
     }
 

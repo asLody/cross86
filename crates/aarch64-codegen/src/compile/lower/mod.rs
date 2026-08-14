@@ -64,6 +64,7 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::X87ReadStatus
         | Opcode::X87WriteStatus
         | Opcode::X87WriteControl
+        | Opcode::X87CheckExceptions
         | Opcode::X87ClearExceptions
         | Opcode::X87Initialize
         | Opcode::X87Complex => 16,
@@ -1103,6 +1104,9 @@ fn emit_instruction<B: StateBindings>(
             X87ReadStatus() -> (value) { ctx.x87_read_status(bindings, value) }
             X87WriteStatus(value) -> () { ctx.x87_write_status(bindings, value) }
             X87WriteControl(value) -> () { ctx.x87_write_control(bindings, value) }
+            X87CheckExceptions(status, control) -> () {
+                ctx.x87_check_exceptions(status, control)
+            }
             X87ClearExceptions() -> () { ctx.x87_clear_exceptions(bindings) }
             X87Initialize() -> () { ctx.x87_initialize(bindings) }
             X87ConditionalMove(condition) -> () { ctx.x87_conditional_move(bindings, condition) }

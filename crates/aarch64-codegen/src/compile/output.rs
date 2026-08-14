@@ -617,7 +617,9 @@ impl CompiledFault {
     pub const fn memory(self) -> Option<(MemoryAccessKind, MemoryAccess)> {
         match self.kind {
             CompiledFaultKind::Memory(memory) => Some((memory.operation(), memory.access())),
-            CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
+            CompiledFaultKind::FloatingPoint { .. }
+            | CompiledFaultKind::X87FloatingPoint { .. }
+            | CompiledFaultKind::Trap(_) => None,
         }
     }
 }
@@ -626,6 +628,7 @@ impl CompiledFault {
 pub enum CompiledFaultKind {
     Memory(CompiledMemoryFault),
     FloatingPoint { active: Gpr },
+    X87FloatingPoint { active: Gpr },
     Trap(aarch64_ir::TrapKind),
 }
 

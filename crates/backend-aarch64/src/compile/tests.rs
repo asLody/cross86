@@ -124,6 +124,31 @@ fn compiles_x87_copy_push() {
 }
 
 #[test]
+fn ftst_signals_invalid_and_uses_one_dynamic_exception_site() {
+    let output = compile(&[
+        0xd9, 0xe4, // ftst
+        0xc3, // ret
+    ]);
+    let register_mask = (31 << 16) | (31 << 5);
+    let fcmpe = aarch64_asm::enc::fcmpe_scalar(1, 0, 0) & !register_mask;
+
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .any(|word| word & !register_mask == fcmpe)
+    );
+    assert_eq!(
+        output
+            .faults
+            .iter()
+            .filter(|fault| { matches!(fault.kind(), CompiledFaultKind::X87FloatingPoint { .. }) })
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn double_precision_x87_omits_extended_sidecars() {
     let bytes = &[
         0xd9, 0xe8, // fld1

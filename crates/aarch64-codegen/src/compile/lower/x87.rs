@@ -9,8 +9,8 @@ use super::call::CallFrame;
 use super::integer::{Width, emit_constant};
 use super::{CompileError, LowerCtx};
 use crate::{
-    CallClobbers, Gpr, HelperBinding, StateBinding, StateBindings, VectorRegister, X87Helper,
-    X87StateBinding,
+    CallClobbers, CompiledFault, CompiledFaultKind, Gpr, HelperBinding, StateBinding,
+    StateBindings, VectorRegister, X87Helper, X87StateBinding,
 };
 
 #[derive(Copy, Clone)]
@@ -1543,6 +1543,41 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn x87_check_exceptions(
+        &mut self,
+        status: ValueId,
+        control: ValueId,
+    ) -> Result<(), CompileError> {
+        let status = self.input(status, Width::W32)?;
+        let control = self.input(control, Width::W32)?;
+        let active = self.scratch.take()?;
+        let writer = self.writer();
+        jit!(writer;
+            bic W(active.index()), W(status.index()), W(control.index());
+            and W(active.index()), W(active.index()), #0x3f
+        )?;
+        let skipped = writer.pos();
+        jit!(writer; cbz W(active.index()), 0_i64)?;
+        let fault = writer.pos();
+        jit!(writer; hlt 0xc086_i64)?;
+        let done = writer.pos();
+        patch_relocation(writer, skipped, done, BranchRelocKind::Cbz19)?;
+
+        let word_offset = u32::try_from(fault).map_err(|_| CompileError::CodeTooLarge)?;
+        let guest_ip = self
+            .instruction
+            .source()
+            .and_then(|source| self.emitter.superblock.source(source))
+            .map(|source| source.ip())
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        self.emitter.faults.push(CompiledFault {
+            word_offset,
+            guest_ip,
+            kind: CompiledFaultKind::X87FloatingPoint { active },
+        });
+        Ok(())
+    }
+
     pub(super) fn x87_clear_exceptions<B: StateBindings>(
         &mut self,
         bindings: &B,
@@ -1808,7 +1843,7 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); movi V(zero.index()).b16, #0)?;
         self.compare_x87(
             bindings,
-            FpCompareKind::Quiet,
+            FpCompareKind::Signaling,
             X87PopCount::None,
             CompareSource::Value(zero, Type::F64),
             result,

@@ -154,18 +154,29 @@ impl RecoveryBlock {
             context,
         )?;
         context.rip = point.guest_ip(self.guest_start);
-        let fp_active = if let CompiledFaultKind::FloatingPoint { active } = fault.kind() {
-            let active = machine
-                .gpr(active.index())
-                .ok_or(RecoveryError::MissingGpr(active.index()))? as u32;
-            context.mxcsr |= runtime::context::mxcsr_status_from_fpsr(active);
-            Some(active)
-        } else {
-            None
+        let dynamic = match fault.kind() {
+            CompiledFaultKind::FloatingPoint { active } => {
+                let active = machine
+                    .gpr(active.index())
+                    .ok_or(RecoveryError::MissingGpr(active.index()))?
+                    as u32;
+                context.mxcsr |= runtime::context::mxcsr_status_from_fpsr(active);
+                Some(FaultKind::FloatingPoint { active })
+            }
+            CompiledFaultKind::X87FloatingPoint { active } => {
+                let active = machine
+                    .gpr(active.index())
+                    .ok_or(RecoveryError::MissingGpr(active.index()))?
+                    as u32;
+                Some(FaultKind::Trap(runtime::fault::SynchronousFault::x87_fp(
+                    active,
+                )))
+            }
+            CompiledFaultKind::Memory(_) | CompiledFaultKind::Trap(_) => None,
         };
         let mut site = self.site(fault);
-        if let Some(active) = fp_active {
-            site.kind = FaultKind::FloatingPoint { active };
+        if let Some(kind) = dynamic {
+            site.kind = kind;
         }
         Ok(site)
     }
@@ -228,6 +239,9 @@ impl RecoveryBlock {
                 write: memory.operation() == MemoryAccessKind::Store,
             },
             CompiledFaultKind::FloatingPoint { .. } => FaultKind::FloatingPoint { active: 0 },
+            CompiledFaultKind::X87FloatingPoint { .. } => FaultKind::Trap(
+                runtime::fault::SynchronousFault::exception(runtime::fault::TrapVector::Mf),
+            ),
             CompiledFaultKind::Trap(kind) => FaultKind::Trap(trap_fault(kind)),
         };
         FaultSite {
@@ -302,7 +316,9 @@ impl RecoveryFault {
     const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
         match self.kind {
             CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
-            CompiledFaultKind::FloatingPoint { .. } | CompiledFaultKind::Trap(_) => None,
+            CompiledFaultKind::FloatingPoint { .. }
+            | CompiledFaultKind::X87FloatingPoint { .. }
+            | CompiledFaultKind::Trap(_) => None,
         }
     }
 }

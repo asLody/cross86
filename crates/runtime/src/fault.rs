@@ -149,6 +149,26 @@ impl SynchronousFault {
         Self::with_cause(TrapVector::Xm, cause, 0)
     }
 
+    /// Construct an x87 floating-point exception from unmasked status bits.
+    #[must_use]
+    #[inline]
+    pub const fn x87_fp(active: u32) -> Self {
+        let cause = if active & 1 != 0 {
+            ExceptionCause::FloatingInvalid
+        } else if active & (1 << 1) != 0 {
+            ExceptionCause::FloatingDenormal
+        } else if active & (1 << 2) != 0 {
+            ExceptionCause::FloatingDivideByZero
+        } else if active & (1 << 3) != 0 {
+            ExceptionCause::FloatingOverflow
+        } else if active & (1 << 4) != 0 {
+            ExceptionCause::FloatingUnderflow
+        } else {
+            ExceptionCause::FloatingInexact
+        };
+        Self::with_cause(TrapVector::Mf, cause, 0)
+    }
+
     #[must_use]
     #[inline]
     pub const fn exception(vector: TrapVector) -> Self {
@@ -243,6 +263,22 @@ mod tests {
         assert_eq!(
             fault.exception_cause(),
             Some(ExceptionCause::FloatingDivideByZero)
+        );
+    }
+
+    #[test]
+    fn x87_exception_uses_status_word_priority() {
+        let fault = SynchronousFault::x87_fp((1 << 5) | (1 << 1) | 1);
+        assert_eq!(fault.trap_vector(), Some(TrapVector::Mf));
+        assert_eq!(
+            fault.exception_cause(),
+            Some(ExceptionCause::FloatingInvalid)
+        );
+
+        let denormal = SynchronousFault::x87_fp((1 << 5) | (1 << 1));
+        assert_eq!(
+            denormal.exception_cause(),
+            Some(ExceptionCause::FloatingDenormal)
         );
     }
 }

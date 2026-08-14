@@ -2841,6 +2841,10 @@ aarch64_ir_macros::define_ops! {
     X87WriteControl(value: I16) -> ();
 
     #[state]
+    #[faultable]
+    X87CheckExceptions(status: I16, control: I16) -> ();
+
+    #[state]
     X87ClearExceptions() -> ();
 
     #[state]
