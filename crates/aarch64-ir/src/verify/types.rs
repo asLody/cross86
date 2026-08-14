@@ -908,6 +908,24 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
             return Err(VerifyError::TypeMismatch(inst));
         }
     }
+    for (block, _) in superblock.blocks() {
+        for taken in [true, false] {
+            for (flag, value) in superblock.branch_flags(block, taken) {
+                let ty = superblock
+                    .value(value)
+                    .map(|value| value.ty())
+                    .ok_or(VerifyError::InvalidValue(value))?;
+                let valid = if flag == FlagMask::PF {
+                    ty.is_integer()
+                } else {
+                    flag == FlagMask::AF && ty == Type::I32
+                };
+                if !valid {
+                    return Err(VerifyError::BadExitState);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

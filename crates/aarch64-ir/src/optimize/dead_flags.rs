@@ -128,6 +128,7 @@ pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward:
             predecessor_graph.get_or_insert_with(|| build_predecessors(superblock, pool));
         optimize_parity(superblock, predecessor_offsets, predecessors, pool);
     }
+    sink_exit_flag_stores(superblock, &live_in);
     if let Some(dead) = removed {
         pool.give_flags(dead);
     }
@@ -319,6 +320,89 @@ fn internal_target_flags(target: BranchTarget, live_in: &[FlagMask]) -> FlagMask
     match target {
         BranchTarget::Block(edge) => live_in[edge.block().index()],
         BranchTarget::Exit { .. } => FlagMask::NONE,
+    }
+}
+
+fn sink_exit_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+    for index in 0..superblock.blocks().count() {
+        let block = BlockId::from_index(index)
+            .unwrap_or_else(|| unreachable!("block indices are representable"));
+        let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
+            continue;
+        };
+        let TerminatorKind::Branch {
+            condition,
+            taken,
+            skipped,
+        } = terminator.kind()
+        else {
+            continue;
+        };
+        if matches!(condition, crate::BranchCondition::Constant(_)) {
+            continue;
+        }
+        let taken_flags = target_flags(taken, live_in);
+        let skipped_flags = target_flags(skipped, live_in);
+        let next = BlockId::from_index(index + 1);
+        let mut movable = FlagMask::NONE;
+        for flag in [FlagMask::PF, FlagMask::AF] {
+            let taken_needs = taken_flags.contains(flag);
+            let skipped_needs = skipped_flags.contains(flag);
+            if taken_needs == skipped_needs {
+                continue;
+            }
+            let target = if taken_needs { taken } else { skipped };
+            if branch_flag_target(target, next) {
+                movable = movable.union(flag);
+            }
+        }
+        let Some(range) = superblock.block_instruction_range(block) else {
+            continue;
+        };
+        for instruction_index in range.rev() {
+            if movable.is_empty() {
+                break;
+            }
+            let inst = InstId::from_index(instruction_index)
+                .unwrap_or_else(|| unreachable!("instruction indices are representable"));
+            let Some(instruction) = superblock.instruction(inst).copied() else {
+                continue;
+            };
+            let flag = match instruction.opcode() {
+                Opcode::StorePf if movable.contains(FlagMask::PF) => Some(FlagMask::PF),
+                Opcode::StoreAf if movable.contains(FlagMask::AF) => Some(FlagMask::AF),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                let Some(value) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                    .copied()
+                else {
+                    continue;
+                };
+                superblock.retain_value(value);
+                if taken_flags.contains(flag) {
+                    superblock.set_branch_flag(block, true, flag, value);
+                }
+                if skipped_flags.contains(flag) {
+                    superblock.set_branch_flag(block, false, flag, value);
+                }
+                superblock.remove_instruction(inst);
+                movable = movable.without(flag);
+                continue;
+            }
+
+            let effects = classify(instruction.opcode(), instruction.aux());
+            movable = movable.without(effects.read.union(effects.write));
+        }
+    }
+}
+
+fn branch_flag_target(target: BranchTarget, next: Option<BlockId>) -> bool {
+    match target {
+        BranchTarget::Exit { .. } => true,
+        BranchTarget::Block(edge) => Some(edge.block()) == next,
     }
 }
 
@@ -560,6 +644,83 @@ fn results_unused(superblock: &SuperBlock, inst: InstId) -> bool {
     superblock
         .results(inst)
         .is_some_and(|results| results.iter().all(|result| result.use_count() == 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::{
+        BranchCondition, ExitReason, ExitTarget, GuestMode, GuestSource, SuperBlockBuilder, Type,
+        verify,
+    };
+
+    #[test]
+    fn sinks_auxiliary_flags_to_only_observing_fallthrough() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let loop_block = builder.entry();
+        let exit_block = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("exit block must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+
+        let value = {
+            let mut block = builder
+                .block(loop_block)
+                .unwrap_or_else(|error| panic!("loop block must open: {error:?}"));
+            let value = block
+                .immediate(source, Type::I32, 0x12)
+                .unwrap_or_else(|error| panic!("flag value must build: {error:?}"));
+            block
+                .store_af(source, value)
+                .unwrap_or_else(|error| panic!("AF store must build: {error:?}"));
+            block
+                .store_pf(source, value)
+                .unwrap_or_else(|error| panic!("PF store must build: {error:?}"));
+            let repeat = block
+                .edge(loop_block)
+                .unwrap_or_else(|error| panic!("repeat edge must build: {error:?}"));
+            let leave = block
+                .edge(exit_block)
+                .unwrap_or_else(|error| panic!("exit edge must build: {error:?}"));
+            block
+                .branch(
+                    Some(source),
+                    BranchCondition::Nzcv(NzcvCondition::NotEqual),
+                    repeat,
+                    leave,
+                )
+                .unwrap_or_else(|error| panic!("branch must build: {error:?}"));
+            value
+        };
+        builder
+            .block(exit_block)
+            .unwrap_or_else(|error| panic!("exit block must open: {error:?}"))
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+        eliminate(&mut superblock, &BufferPool::default(), false);
+
+        assert!(superblock.instructions().all(|(_, instruction)| !matches!(
+            instruction.opcode(),
+            Opcode::StorePf | Opcode::StoreAf
+        )));
+        assert_eq!(
+            superblock
+                .branch_flags(loop_block, false)
+                .collect::<Vec<_>>(),
+            [(FlagMask::PF, value), (FlagMask::AF, value),]
+        );
+        assert!(superblock.branch_flags(loop_block, true).next().is_none());
+        verify(&superblock).unwrap_or_else(|error| panic!("optimized IR must verify: {error:?}"));
+    }
 }
 
 const FLAG_INFO: [FlagInfo; Opcode::COUNT] = {

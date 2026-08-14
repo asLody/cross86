@@ -228,7 +228,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         };
         match (taken, skipped) {
             (BranchTarget::Block(taken), BranchTarget::Block(skipped)) => {
-                self.emit_block_branch(branch, taken, skipped, next)
+                self.emit_block_branch(block, branch, taken, skipped, next)
             }
             _ => self.emit_exit_branch(block, terminator, branch, taken, skipped, next),
         }
@@ -256,17 +256,19 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_block_branch(
         &mut self,
+        source: BlockId,
         branch: Branch,
         taken: Edge,
         skipped: Edge,
         next: Option<BlockId>,
     ) -> Result<(), CompileError> {
-        let (branch, target, fallthrough) = if next == Some(taken.block()) {
-            (branch.inverted(), skipped, taken)
+        let (branch, target, fallthrough, fallthrough_taken) = if next == Some(taken.block()) {
+            (branch.inverted(), skipped, taken, true)
         } else {
-            (branch, taken, skipped)
+            (branch, taken, skipped, false)
         };
         self.reserve(branch, self.edge_label(target.block()))?;
+        state::write_branch_flags(self.emitter, source, fallthrough_taken)?;
         self.emit_edge(fallthrough, next)
     }
 
@@ -316,12 +318,12 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
     ) -> Result<(), CompileError> {
         match (taken, skipped) {
             (BranchTarget::Exit { reason, target }, BranchTarget::Block(edge)) => {
-                let label = self.exit_label(block, terminator, reason, target);
+                let label = self.exit_label(block, true, terminator, reason, target);
                 self.reserve(branch, label)?;
                 self.emit_edge(edge, next)
             }
             (BranchTarget::Block(edge), BranchTarget::Exit { reason, target }) => {
-                let label = self.exit_label(block, terminator, reason, target);
+                let label = self.exit_label(block, false, terminator, reason, target);
                 self.reserve(branch.inverted(), label)?;
                 self.emit_edge(edge, next)
             }
@@ -335,8 +337,9 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                     target: skipped_target,
                 },
             ) => {
-                let taken = self.exit_label(block, terminator, taken_reason, taken_target);
-                let skipped = self.exit_label(block, terminator, skipped_reason, skipped_target);
+                let taken = self.exit_label(block, true, terminator, taken_reason, taken_target);
+                let skipped =
+                    self.exit_label(block, false, terminator, skipped_reason, skipped_target);
                 self.reserve(branch, taken)?;
                 self.reserve(Branch::Always, skipped)
             }
@@ -347,6 +350,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
     fn exit_label(
         &mut self,
         source: BlockId,
+        taken: bool,
         terminator: Terminator,
         reason: ExitReason,
         target: ExitTarget,
@@ -354,6 +358,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         let id = ExitStubId(self.exit_stubs.len());
         self.exit_stubs.push(ExitStub {
             source,
+            taken,
             terminator,
             reason,
             target,
@@ -527,6 +532,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         for (index, stub) in stubs.into_iter().enumerate() {
             self.emitter.enter_block(stub.source);
             self.exit_stub_offsets[index] = Some(self.emitter.writer.pos());
+            state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
             state::write_exit_state(self.emitter, self.bindings, stub.source)?;
             if stub.terminator.exit_carry_inverted() {
                 flags::emit_carry_invert(self.emitter)?;
@@ -614,6 +620,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 #[derive(Copy, Clone)]
 struct ExitStub {
     source: BlockId,
+    taken: bool,
     terminator: Terminator,
     reason: ExitReason,
     target: ExitTarget,

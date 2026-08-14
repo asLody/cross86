@@ -170,6 +170,11 @@ fn verify_use_counts(superblock: &SuperBlock) -> Result<(), VerifyError> {
         for write in superblock.exit_state(block_id) {
             retain(write.value())?;
         }
+        for taken in [true, false] {
+            for (_, value) in superblock.branch_flags(block_id, taken) {
+                retain(value)?;
+            }
+        }
     }
     for (value, record) in superblock.values.iter_enumerated() {
         if u32::from(record.use_count()) != uses[value.index()] {

@@ -133,6 +133,11 @@ pub(super) fn visit_terminator_inputs(
     for write in superblock.exit_state(block) {
         push(write.value())?;
     }
+    for taken in [true, false] {
+        for (_, value) in superblock.branch_flags(block, taken) {
+            push(value)?;
+        }
+    }
     Ok(())
 }
 

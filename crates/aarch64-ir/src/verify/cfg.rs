@@ -153,6 +153,17 @@ pub(super) fn verify(superblock: &SuperBlock, ownership: &Ownership) -> Result<(
                 None,
             )?;
         }
+        let has_branch_flags = [true, false]
+            .into_iter()
+            .any(|taken| superblock.branch_flags(block_id, taken).next().is_some());
+        if has_branch_flags && !matches!(terminator.kind(), TerminatorKind::Branch { .. }) {
+            return Err(VerifyError::BadTerminator(block_id));
+        }
+        for taken in [true, false] {
+            for (_, value) in superblock.branch_flags(block_id, taken) {
+                check_use(superblock, ownership, &dominators, block_id, value, None)?;
+            }
+        }
     }
     Ok(())
 }

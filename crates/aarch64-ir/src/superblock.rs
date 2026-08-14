@@ -4,9 +4,9 @@ use core::num::NonZeroU32;
 use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
-    AccessSize, Arena, ArenaId, BlockId, GuestMode, GuestSource, IcmpControl, InstId, MemoryAccess,
-    MemoryId, OpProperties, Opcode, RecoveryFlags, RecoverySource, RecoveryValue, SourceId,
-    StateWrite, Type, ValueId, VectorBinaryOp,
+    AccessSize, Arena, ArenaId, BlockId, FlagMask, GuestMode, GuestSource, IcmpControl, InstId,
+    MemoryAccess, MemoryId, OpProperties, Opcode, RecoveryFlags, RecoverySource, RecoveryValue,
+    SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
 };
 
 /// One control-flow edge.
@@ -267,6 +267,10 @@ pub struct Block {
     pub(crate) inst_count: u32,
     pub(crate) entry_source: Option<SourceId>,
     pub(crate) terminator: Option<Terminator>,
+    pub(crate) taken_pf: Option<ValueId>,
+    pub(crate) taken_af: Option<ValueId>,
+    pub(crate) skipped_pf: Option<ValueId>,
+    pub(crate) skipped_af: Option<ValueId>,
 }
 
 impl Block {
@@ -277,6 +281,10 @@ impl Block {
             inst_count: 0,
             entry_source: None,
             terminator: None,
+            taken_pf: None,
+            taken_af: None,
+            skipped_pf: None,
+            skipped_af: None,
         }
     }
 
@@ -618,6 +626,46 @@ impl SuperBlock {
             return &[];
         };
         self.exit_state_writes.get(start..end).unwrap_or(&[])
+    }
+
+    pub fn branch_flags(
+        &self,
+        block: BlockId,
+        taken: bool,
+    ) -> impl Iterator<Item = (FlagMask, ValueId)> + use<> {
+        let flags = self.blocks.get(block).map_or((None, None), |block| {
+            if taken {
+                (block.taken_pf, block.taken_af)
+            } else {
+                (block.skipped_pf, block.skipped_af)
+            }
+        });
+        [
+            flags.0.map(|value| (FlagMask::PF, value)),
+            flags.1.map(|value| (FlagMask::AF, value)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn set_branch_flag(
+        &mut self,
+        block: BlockId,
+        taken: bool,
+        flag: FlagMask,
+        value: ValueId,
+    ) {
+        let block = self
+            .blocks
+            .get_mut(block)
+            .unwrap_or_else(|| panic!("branch flag block must exist"));
+        match (taken, flag) {
+            (true, FlagMask::PF) => block.taken_pf = Some(value),
+            (true, FlagMask::AF) => block.taken_af = Some(value),
+            (false, FlagMask::PF) => block.skipped_pf = Some(value),
+            (false, FlagMask::AF) => block.skipped_af = Some(value),
+            _ => panic!("only PF and AF have auxiliary branch values"),
+        }
     }
 
     pub fn instructions(&self) -> impl Iterator<Item = (InstId, &Instruction)> {

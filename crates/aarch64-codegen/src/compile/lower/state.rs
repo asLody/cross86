@@ -115,6 +115,25 @@ pub(super) fn write_exit_state<B: StateBindings>(
     copies.emit(emitter)
 }
 
+pub(super) fn write_branch_flags(
+    emitter: &mut Emitter<'_, '_>,
+    block: aarch64_ir::BlockId,
+    taken: bool,
+) -> Result<(), CompileError> {
+    let mut copies = ParallelCopy::new();
+    for (flag, value) in emitter.superblock.branch_flags(block, taken) {
+        let destination = if flag == aarch64_ir::FlagMask::PF {
+            emitter.config.flags().pf()
+        } else if flag == aarch64_ir::FlagMask::AF {
+            emitter.config.flags().af()
+        } else {
+            return Err(CompileError::InvalidBlock(block));
+        };
+        copies.push(emitter, Location::Gpr(destination), value)?;
+    }
+    copies.emit(emitter)
+}
+
 pub(super) fn load_entry<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,
