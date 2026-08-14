@@ -1146,6 +1146,22 @@ fn compiles_flag_backedge_with_pinned_gprs() {
 }
 
 #[test]
+fn relocates_a_dead_guest_home_directly_to_its_next_binding() {
+    let output = compile(&[
+        0x48, 0x8b, 0x3f, // mov rdi, [rdi]
+        0x48, 0x89, 0xd7, // mov rdi, rdx
+        0x4c, 0x01, 0xf2, // add rdx, r14
+        0xc3, // ret
+    ]);
+
+    let move_rdx_to_rdi = aarch64_asm::enc::orr_shifted(1, 11, 31, 5, 0, 0);
+    assert!(
+        output.code_words().contains(&move_rdx_to_rdi),
+        "the old RDX value should move directly from x5 to the next RDI home x11"
+    );
+}
+
+#[test]
 fn compiles_hot_backedge_whose_target_precedes_the_primary() {
     let output = compile_with(
         &[

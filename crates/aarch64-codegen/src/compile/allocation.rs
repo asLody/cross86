@@ -1230,12 +1230,17 @@ impl<C: AllocClass> RegisterFile<C> {
             return Ok(());
         }
         let ty = state.value_type(resident.value)?;
-        let destination = state
+        let preferred = state
             .next_static_register::<C>(resident.value)
             .filter(|&candidate| {
                 candidate != register
-                    && self.register_is_free(candidate)
+                    && !C::protected(state, candidate)
                     && !state.current_input_uses(C::location(candidate))
+            });
+        let destination = preferred
+            .filter(|&candidate| {
+                self.register_is_free(candidate)
+                    || self.dead_static_resident(state, candidate).is_some()
             })
             .or_else(|| {
                 self.allocatable.iter().find(|&candidate| {
@@ -1244,6 +1249,9 @@ impl<C: AllocClass> RegisterFile<C> {
                 })
             });
         let destination = if let Some(destination) = destination {
+            if let Some(resident) = self.dead_static_resident(state, destination) {
+                self.evict_fixed(state, resident, destination, inst)?;
+            }
             self.assign(state, resident, destination);
             C::location(destination)
         } else {
@@ -1258,6 +1266,20 @@ impl<C: AllocClass> RegisterFile<C> {
             state.relocate(resident.value, destination);
         }
         Ok(())
+    }
+
+    fn dead_static_resident(
+        &self,
+        state: &AllocationState<'_>,
+        register: Register<C>,
+    ) -> Option<ActiveValue> {
+        let index = register.index() as usize;
+        if self.assigned[index].is_some() {
+            return None;
+        }
+        self.static_values[index]
+            .map(|value| ActiveValue { value })
+            .filter(|resident| state.next_use(resident.value) == 0)
     }
 
     fn spill_resident(
