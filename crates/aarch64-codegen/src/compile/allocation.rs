@@ -693,7 +693,9 @@ impl OperandInfo {
                         false,
                     );
                 })?;
-                let recovery_late = instruction.opcode().late_uses() != 0;
+                let recovery_late = instruction
+                    .properties()
+                    .contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if let Some(flags) = superblock.recovery_flags(inst) {
                     let native = flags.native_mask();
                     for register in [
@@ -707,23 +709,6 @@ impl OperandInfo {
                     .into_iter()
                     .flatten()
                     {
-                        // A later StorePf/StoreAf still wants this register. Keep
-                        // that preference unless the preferred value is already
-                        // live as an input here: then AF/PF must hold the
-                        // incoming flag bytes through a fault, and coloring the
-                        // later store's source into the same register would
-                        // evict them. Values defined at or after this
-                        // instruction are not live yet, so the load/compare can
-                        // write PF/AF directly the way FEX does.
-                        let live_through = next_static(&next_gpr, &next_vector, register)
-                            .is_some_and(|value| {
-                                info.allocations[input_start..].iter().any(|operand| {
-                                    operand.value() == value && !operand.is_recovery()
-                                })
-                            });
-                        if !live_through {
-                            continue;
-                        }
                         break_static_preference(
                             &mut info.preferences,
                             &mut next_gpr,
@@ -739,11 +724,10 @@ impl OperandInfo {
                     for value in flags.values().into_iter().flatten() {
                         let value = read_view(superblock, value)?;
                         let value = representatives[value.index()];
-                        // A faulting scalar host instruction leaves its outputs
-                        // unchanged, so recovery values can die as its results
-                        // are assigned. String loops and unaligned atomic
-                        // fallbacks write temps before the faulting access and
-                        // therefore retain recovery values through the op.
+                        // Recovery metadata can read a spill slot, so its extra
+                        // operand never needs to reserve a register. If the same
+                        // value is also consumed by the instruction, that normal
+                        // operand carries the operation's late-use constraint.
                         push_operand(
                             &mut info.allocations,
                             &mut last_inputs,

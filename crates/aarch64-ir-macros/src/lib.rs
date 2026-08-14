@@ -389,6 +389,9 @@ fn properties(op: &Op) -> Result<proc_macro2::TokenStream> {
             "implicit_nzcv_clobber" => {
                 properties.push(quote!(OpProperties::IMPLICIT_NZCV_CLOBBER));
             }
+            "fault_early_clobber" => {
+                properties.push(quote!(OpProperties::FAULT_EARLY_CLOBBER));
+            }
             "aux" | "coalesce" | "late_use" | "typevar" | "variadic" => {}
             _ => {
                 return Err(syn::Error::new_spanned(

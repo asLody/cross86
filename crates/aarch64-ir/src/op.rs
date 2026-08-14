@@ -31,6 +31,8 @@ impl OpProperties {
     pub const FLOATING_POINT: Self = Self(1 << 7);
     pub const CLOBBERS_NZCV: Self = Self(1 << 8);
     pub const IMPLICIT_NZCV_CLOBBER: Self = Self(1 << 9);
+    /// Lowering may overwrite machine state before its final fault point.
+    pub const FAULT_EARLY_CLOBBER: Self = Self(1 << 10);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -2564,6 +2566,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicAddMem(value, base, index) -> (previous);
@@ -2571,6 +2574,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicSubMem(value, base, index) -> (previous);
@@ -2578,6 +2582,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicAndMem(value, base, index) -> (previous);
@@ -2585,6 +2590,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicOrMem(value, base, index) -> (previous);
@@ -2592,6 +2598,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicXorMem(value, base, index) -> (previous);
@@ -2599,6 +2606,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicNegMem(base, index) -> (previous);
@@ -2606,6 +2614,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(value, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicExchangeMem(value, base, index) -> (previous);
@@ -2613,6 +2622,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(expected, replacement, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicCompareExchangeMem(expected, replacement, base, index) -> (previous);
@@ -2620,6 +2630,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(expected_low, expected_high, replacement_low, replacement_high, base, index)]
     #[aux(address: crate::MemoryOperand)]
     AtomicCompareExchangePairMem(
@@ -2633,6 +2644,7 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[typevar(A: I32 | I64)]
     #[typevar(V: I32 | I64)]
     #[late_use(count, step)]
@@ -2647,6 +2659,7 @@ aarch64_ir_macros::define_ops! {
 
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[typevar(A: I32 | I64)]
     #[late_use(value, step)]
     #[coalesce(next_address: address, next_count: count)]
@@ -2661,6 +2674,7 @@ aarch64_ir_macros::define_ops! {
     #[reads_memory]
     #[writes_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[typevar(A: I32 | I64)]
     #[late_use(step)]
     #[coalesce(
@@ -2678,6 +2692,7 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[clobbers_nzcv]
     #[typevar(A: I32 | I64)]
     #[typevar(V: I8 | I16 | I32 | I64)]
@@ -2693,6 +2708,7 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[clobbers_nzcv]
     #[typevar(A: I32 | I64)]
     #[late_use(step)]
@@ -2954,6 +2970,16 @@ mod tests {
         assert_eq!(Opcode::StringCopy.signature().coalesced_operand(1), Some(1));
         assert_eq!(Opcode::StringCopy.signature().coalesced_operand(2), Some(2));
         assert_eq!(Opcode::Add.signature().coalesced_operand(0), Some(0));
+    }
+
+    #[test]
+    fn fault_early_clobber_is_independent_from_late_uses() {
+        let early = OpProperties::FAULT_EARLY_CLOBBER;
+        assert!(Opcode::AtomicNegMem.properties().contains(early));
+        assert!(Opcode::StringCopy.properties().contains(early));
+        assert!(!Opcode::LoadMemPair.properties().contains(early));
+        assert!(!Opcode::VectorFpFmaPair.properties().contains(early));
+        assert_ne!(Opcode::VectorFpFmaPair.late_uses(), 0);
     }
 
     #[test]
