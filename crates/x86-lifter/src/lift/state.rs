@@ -59,6 +59,7 @@ pub(super) struct GuestState {
     subregisters: [[Option<ValueId>; 4]; 16],
     vectors: [Option<ValueId>; 16],
     ymm_high: [Option<ValueId>; 16],
+    ymm_high_known_zero: u16,
     zero_vector: Option<ValueId>,
     vector_constants: [Option<ValueId>; VectorConstantKind::COUNT],
     flags: FlagState,
@@ -83,6 +84,7 @@ impl GuestState {
             subregisters: [[None; 4]; 16],
             vectors: [None; 16],
             ymm_high: [None; 16],
+            ymm_high_known_zero: 0,
             zero_vector: None,
             vector_constants: [None; VectorConstantKind::COUNT],
             flags,
@@ -411,7 +413,19 @@ impl GuestState {
         value: ValueId,
     ) -> Result<(), LiftError> {
         let index = view.index() as usize;
+        if self.ymm_high[index] == Some(value) {
+            return Ok(());
+        }
+        if self.ymm_high_is_zero(index) && self.zero_vector == Some(value) {
+            self.ymm_high[index] = Some(value);
+            return Ok(());
+        }
         self.ymm_high[index] = Some(value);
+        if self.zero_vector == Some(value) {
+            self.ymm_high_known_zero |= 1 << index;
+        } else {
+            self.ymm_high_known_zero &= !(1 << index);
+        }
         self.write_state(block, StateSlot::YmmHigh(view.index()), value)
     }
 
@@ -435,10 +449,40 @@ impl GuestState {
         source: SourceId,
         view: VectorView,
     ) -> Result<(), LiftError> {
+        if self.ymm_high_is_zero(view.index() as usize) {
+            return Ok(());
+        }
         let zero = self.zero_vector(block, source)?;
-        let index = view.index() as usize;
-        self.ymm_high[index] = Some(zero);
-        self.write_state(block, StateSlot::YmmHigh(view.index()), zero)
+        self.write_ymm_high(block, view, zero)
+    }
+
+    /// Marks YMM high halves as already zero in context without publishing.
+    ///
+    /// Used when a unique forward predecessor flushed those zeros, so this
+    /// block must not store them again.
+    pub(super) fn seed_ymm_high_zeros(&mut self, mask: u16) {
+        self.ymm_high_known_zero |= mask;
+    }
+
+    #[must_use]
+    pub(super) fn ymm_high_zero_mask(&self) -> u16 {
+        let mut mask = self.ymm_high_known_zero;
+        if let Some(zero) = self.zero_vector {
+            for index in 0..16 {
+                if self.ymm_high[index] == Some(zero) {
+                    mask |= 1 << index;
+                }
+            }
+        }
+        mask
+    }
+
+    #[must_use]
+    fn ymm_high_is_zero(&self, index: usize) -> bool {
+        self.ymm_high_known_zero & (1 << index) != 0
+            || self
+                .zero_vector
+                .is_some_and(|zero| self.ymm_high[index] == Some(zero))
     }
 
     pub(super) fn zero_vector(
@@ -481,7 +525,12 @@ impl GuestState {
     ) -> Result<(), LiftError> {
         let zero = self.zero_vector(block, source)?;
         for index in 0..count {
+            if self.ymm_high_is_zero(index) {
+                self.ymm_high[index] = Some(zero);
+                continue;
+            }
             self.ymm_high[index] = Some(zero);
+            self.ymm_high_known_zero |= 1 << index;
             self.write_state(block, StateSlot::YmmHigh(index as u8), zero)?;
         }
         Ok(())
@@ -495,10 +544,17 @@ impl GuestState {
     ) -> Result<(), LiftError> {
         let zero = self.zero_vector(block, source)?;
         for index in 0..count {
-            self.vectors[index] = Some(zero);
-            self.ymm_high[index] = Some(zero);
-            self.write_state(block, StateSlot::Vector(index as u8), zero)?;
-            self.write_state(block, StateSlot::YmmHigh(index as u8), zero)?;
+            if self.vectors[index] != Some(zero) {
+                self.vectors[index] = Some(zero);
+                self.write_state(block, StateSlot::Vector(index as u8), zero)?;
+            }
+            if self.ymm_high_is_zero(index) {
+                self.ymm_high[index] = Some(zero);
+            } else {
+                self.ymm_high[index] = Some(zero);
+                self.ymm_high_known_zero |= 1 << index;
+                self.write_state(block, StateSlot::YmmHigh(index as u8), zero)?;
+            }
         }
         Ok(())
     }

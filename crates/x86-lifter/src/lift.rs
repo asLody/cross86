@@ -109,6 +109,7 @@ pub fn lift_pooled_timed(
     let cfg_at = read_counter(timer);
     let predecessor_counts = predecessor_counts(&cfg, blocks.len())?;
     let mut entry_flags = vec![None; blocks.len()];
+    let mut entry_ymm_zero = vec![0_u16; blocks.len()];
 
     let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
     let state_layout = GuestStateLayout::new(mode);
@@ -138,6 +139,7 @@ pub fn lift_pooled_timed(
 
         let flags = entry_flags[block_index].unwrap_or_else(FlagState::new);
         let mut state = GuestState::new(state_layout, flags);
+        state.seed_ymm_high_zeros(entry_ymm_zero[block_index]);
         let mut block = builder.block(body_blocks[block_index])?;
         let mut expected_ip = instructions[0].ip();
         let mut last_source = None;
@@ -220,6 +222,14 @@ pub fn lift_pooled_timed(
                     &predecessor_counts,
                     &mut entry_flags,
                 );
+                propagate_ymm_zero(
+                    block_index,
+                    flow,
+                    state.ymm_high_zero_mask(),
+                    blocks,
+                    &predecessor_counts,
+                    &mut entry_ymm_zero,
+                );
                 block.clear_statepoint();
                 match target {
                     Destination::Block(target) => {
@@ -255,6 +265,14 @@ pub fn lift_pooled_timed(
                     blocks,
                     &predecessor_counts,
                     &mut entry_flags,
+                );
+                propagate_ymm_zero(
+                    block_index,
+                    flow,
+                    state.ymm_high_zero_mask(),
+                    blocks,
+                    &predecessor_counts,
+                    &mut entry_ymm_zero,
                 );
                 block.clear_statepoint();
                 let taken = branch_target(&mut block, taken, transfer_value)?;
@@ -329,6 +347,39 @@ fn propagate_flags(
         };
         if target > source && predecessor_counts[target] == 1 && !blocks[target].is_entrypoint() {
             entry_flags[target] = Some(flags);
+        }
+    };
+
+    match flow {
+        Flow::Jump {
+            target,
+            transfer: Transfer::None,
+        } => propagate(target),
+        Flow::Branch { taken, skipped } => {
+            propagate(taken);
+            propagate(skipped);
+        }
+        Flow::Jump { .. } => {}
+    }
+}
+
+fn propagate_ymm_zero(
+    source: usize,
+    flow: Flow,
+    mask: u16,
+    blocks: &[DecodedBlock<'_>],
+    predecessor_counts: &[u16],
+    entry_ymm_zero: &mut [u16],
+) {
+    if mask == 0 {
+        return;
+    }
+    let mut propagate = |target| {
+        let Target::Block(target) = target else {
+            return;
+        };
+        if target > source && predecessor_counts[target] == 1 && !blocks[target].is_entrypoint() {
+            entry_ymm_zero[target] = mask;
         }
     };
 
