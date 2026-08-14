@@ -314,8 +314,9 @@ fn run() -> Result<(), String> {
                         comparison.add_cross(&replayed);
                     }
                     if args.list {
+                        let source = source_location(&replayed);
                         println!(
-                            "pid={} program={} unit={} rip={:#x} guest={} ir={} blocks={} body_words={} code_words={}",
+                            "pid={} program={} unit={} rip={:#x} source={} guest={} ir={} blocks={} body_words={} code_words={}",
                             header.as_ref().map_or(0, |header| header.process_id),
                             header
                                 .as_ref()
@@ -323,6 +324,7 @@ fn run() -> Result<(), String> {
                                 .unwrap_or_default(),
                             replayed.sequence,
                             replayed.request.guest_rip,
+                            source,
                             replayed.metrics.guest_instructions,
                             replayed.metrics.ir_instructions,
                             replayed.metrics.ir_blocks,
@@ -803,8 +805,9 @@ impl Dump {
         ir: &[u8],
         code_words: &[u32],
     ) -> Result<(), String> {
+        let source = source_location(unit);
         let header = format!(
-            "@@ file={} pid={} program={} unit={} rip={:#x} mode={} instruction_limit={} block_limit={}\n-- ir --\n",
+            "@@ file={} pid={} program={} unit={} rip={:#x} source={} mode={} instruction_limit={} block_limit={}\n-- ir --\n",
             path.display(),
             trace_header.map_or(0, |header| header.process_id),
             trace_header
@@ -812,6 +815,7 @@ impl Dump {
                 .unwrap_or_default(),
             unit.sequence,
             unit.request.guest_rip,
+            source,
             unit.request.guest_mode,
             unit.request.instruction_limit,
             unit.request.block_limit,
@@ -820,6 +824,15 @@ impl Dump {
         body.extend_from_slice(ir);
         if !ir.ends_with(b"\n") {
             body.push(b'\n');
+        }
+        body.extend_from_slice(b"-- code map --\n");
+        for mapping in &unit.code_map {
+            writeln!(
+                body,
+                "{:#018x}: {:08x}",
+                mapping.guest_rip, mapping.host_word
+            )
+            .map_err(|error| format!("failed to format code map: {error}"))?;
         }
         body.extend_from_slice(b"-- code --\n");
         for (offset, word) in code_words.iter().enumerate() {
@@ -836,6 +849,19 @@ impl Dump {
             Self::File(output) => write_dump(output, &header, &body),
         }
     }
+}
+
+fn source_location(unit: &Unit) -> String {
+    unit.source.as_ref().map_or_else(
+        || "-".to_owned(),
+        |source| {
+            format!(
+                "{}+{:#x}",
+                String::from_utf8_lossy(&source.image),
+                source.file_offset
+            )
+        },
+    )
 }
 
 fn write_dump(output: &mut dyn io::Write, header: &str, body: &[u8]) -> Result<(), String> {
