@@ -419,6 +419,14 @@ impl Instruction {
         self.rewrite(opcode, self.operand_count, aux);
     }
 
+    pub(crate) fn discard_results(&mut self, opcode: Opcode, aux: u64) {
+        debug_assert_eq!(opcode.signature().results(), 0);
+        debug_assert!(opcode.signature().accepts(self.operand_count, 0));
+        self.opcode = opcode;
+        self.result_count = 0;
+        self.aux = aux;
+    }
+
     pub(crate) fn rewrite(&mut self, opcode: Opcode, operand_count: u8, aux: u64) {
         debug_assert_eq!(
             opcode.signature().results(),

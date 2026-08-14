@@ -121,7 +121,9 @@ pub(super) fn write_branch_flags(
     taken: bool,
 ) -> Result<(), CompileError> {
     let mut copies = ParallelCopy::new();
+    let mut expression_lhs = None;
     let mut xor_af = false;
+    let mut arithmetic_pf = None;
     for (flag, source) in emitter.superblock.branch_flags(block, taken) {
         let destination = if flag == aarch64_ir::FlagMask::PF {
             emitter.config.flags().pf()
@@ -137,14 +139,29 @@ pub(super) fn write_branch_flags(
             aarch64_ir::FlagValue::Xor { lhs, rhs }
                 if flag == aarch64_ir::FlagMask::AF && !xor_af =>
             {
-                copies.push(emitter, Location::Gpr(emitter.config.result), lhs)?;
+                set_expression_lhs(&mut expression_lhs, lhs, block)?;
                 copies.push(emitter, Location::Gpr(destination), rhs)?;
                 xor_af = true;
+            }
+            aarch64_ir::FlagValue::Arithmetic {
+                operation,
+                lhs,
+                rhs,
+            } if flag == aarch64_ir::FlagMask::PF && arithmetic_pf.is_none() => {
+                set_expression_lhs(&mut expression_lhs, lhs, block)?;
+                copies.push(emitter, Location::Gpr(destination), rhs)?;
+                arithmetic_pf = Some(operation);
             }
             aarch64_ir::FlagValue::Xor { .. } => {
                 return Err(CompileError::InvalidBlock(block));
             }
+            aarch64_ir::FlagValue::Arithmetic { .. } => {
+                return Err(CompileError::InvalidBlock(block));
+            }
         }
+    }
+    if let Some(lhs) = expression_lhs {
+        copies.push(emitter, Location::Gpr(emitter.config.result), lhs)?;
     }
     copies.emit(emitter)?;
     if xor_af {
@@ -152,7 +169,34 @@ pub(super) fn write_branch_flags(
         let af = emitter.config.flags().af();
         jit!(&mut emitter.writer; eor X(af.index()), X(result.index()), X(af.index()))?;
     }
+    if let Some(operation) = arithmetic_pf {
+        let result = emitter.config.result;
+        let pf = emitter.config.flags().pf();
+        match operation {
+            aarch64_ir::FlagArithmetic::Add => {
+                jit!(&mut emitter.writer; add X(pf.index()), X(result.index()), X(pf.index()))?;
+            }
+            aarch64_ir::FlagArithmetic::Sub => {
+                jit!(&mut emitter.writer; sub X(pf.index()), X(result.index()), X(pf.index()))?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn set_expression_lhs(
+    current: &mut Option<ValueId>,
+    value: ValueId,
+    block: aarch64_ir::BlockId,
+) -> Result<(), CompileError> {
+    match *current {
+        Some(existing) if existing != value => Err(CompileError::InvalidBlock(block)),
+        Some(_) => Ok(()),
+        None => {
+            *current = Some(value);
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn load_entry<B: StateBindings>(

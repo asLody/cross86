@@ -934,6 +934,21 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                             .ok_or(VerifyError::InvalidValue(rhs))?;
                         flag == FlagMask::AF && lhs_ty == rhs_ty && lhs_ty.is_integer()
                     }
+                    crate::FlagValue::Arithmetic {
+                        operation: _,
+                        lhs,
+                        rhs,
+                    } => {
+                        let lhs_ty = superblock
+                            .value(lhs)
+                            .map(|value| value.ty())
+                            .ok_or(VerifyError::InvalidValue(lhs))?;
+                        let rhs_ty = superblock
+                            .value(rhs)
+                            .map(|value| value.ty())
+                            .ok_or(VerifyError::InvalidValue(rhs))?;
+                        flag == FlagMask::PF && lhs_ty == rhs_ty && lhs_ty.is_integer()
+                    }
                 };
                 if !valid {
                     return Err(VerifyError::BadExitState);

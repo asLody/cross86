@@ -414,10 +414,21 @@ fn sink_exit_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
                     superblock.set_branch_flag(block, false, flag, source);
                 }
                 superblock.remove_instruction(inst);
-                if let Some(producer) = deferred
-                    && results_unused(superblock, producer)
+                if let Some(rewrite) = deferred
+                    && results_unused(superblock, rewrite.instruction())
                 {
-                    superblock.remove_instruction(producer);
+                    match rewrite {
+                        ProducerRewrite::Remove(producer) => {
+                            superblock.remove_instruction(producer);
+                        }
+                        ProducerRewrite::DiscardResults {
+                            instruction,
+                            opcode,
+                            aux,
+                        } => {
+                            superblock.instructions[instruction].discard_results(opcode, aux);
+                        }
+                    }
                 }
                 movable = movable.without(flag);
                 continue;
@@ -433,8 +444,8 @@ fn branch_flag_value(
     superblock: &SuperBlock,
     flag: FlagMask,
     value: ValueId,
-) -> (FlagValue, Option<InstId>) {
-    if flag != FlagMask::AF || superblock.use_count(value) != Some(1) {
+) -> (FlagValue, Option<ProducerRewrite>) {
+    if superblock.use_count(value) != Some(1) {
         return (FlagValue::Value(value), None);
     }
     let Some((producer, result)) = superblock.defining_instruction(value) else {
@@ -446,26 +457,75 @@ fn branch_flag_value(
     let Some([lhs, rhs]) = superblock.operands(producer) else {
         return (FlagValue::Value(value), None);
     };
-    if result != 0
-        || superblock.use_count(producer_value) != Some(1)
-        || superblock
-            .instruction(producer)
-            .is_none_or(|instruction| instruction.opcode() != Opcode::Xor)
-    {
+    let Some(instruction) = superblock.instruction(producer) else {
+        return (FlagValue::Value(value), None);
+    };
+    let Some(size) = superblock
+        .value(*lhs)
+        .and_then(|value| IntegerSize::from_type(value.ty()))
+    else {
+        return (FlagValue::Value(value), None);
+    };
+    if result != 0 || superblock.use_count(producer_value) != Some(1) {
         return (FlagValue::Value(value), None);
     }
-    (
-        FlagValue::Xor {
-            lhs: *lhs,
-            rhs: *rhs,
-        },
-        Some(producer),
-    )
+    match (flag, instruction.opcode()) {
+        (FlagMask::AF, Opcode::Xor) => (
+            FlagValue::Xor {
+                lhs: *lhs,
+                rhs: *rhs,
+            },
+            Some(ProducerRewrite::Remove(producer)),
+        ),
+        (FlagMask::PF, Opcode::AddWithFlags) => (
+            FlagValue::Arithmetic {
+                operation: crate::FlagArithmetic::Add,
+                lhs: *lhs,
+                rhs: *rhs,
+            },
+            Some(ProducerRewrite::DiscardResults {
+                instruction: producer,
+                opcode: Opcode::AddNzcv,
+                aux: size as u64,
+            }),
+        ),
+        (FlagMask::PF, Opcode::SubWithFlags) => (
+            FlagValue::Arithmetic {
+                operation: crate::FlagArithmetic::Sub,
+                lhs: *lhs,
+                rhs: *rhs,
+            },
+            Some(ProducerRewrite::DiscardResults {
+                instruction: producer,
+                opcode: Opcode::SubNzcv,
+                aux: size as u64,
+            }),
+        ),
+        _ => (FlagValue::Value(value), None),
+    }
 }
 
 fn retain_flag_value(superblock: &mut SuperBlock, source: FlagValue) {
     for value in source.values().into_iter().flatten() {
         superblock.retain_value(value);
+    }
+}
+
+#[derive(Copy, Clone)]
+enum ProducerRewrite {
+    Remove(InstId),
+    DiscardResults {
+        instruction: InstId,
+        opcode: Opcode,
+        aux: u64,
+    },
+}
+
+impl ProducerRewrite {
+    const fn instruction(self) -> InstId {
+        match self {
+            Self::Remove(instruction) | Self::DiscardResults { instruction, .. } => instruction,
+        }
     }
 }
 
@@ -886,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn defers_exit_only_af_xor_to_branch_edge() {
+    fn defers_exit_only_auxiliary_expressions_to_branch_edge() {
         let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
             .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
         let loop_block = builder.entry();
@@ -910,9 +970,15 @@ mod tests {
             let af = block
                 .xor(source, lhs, rhs, Type::I32)
                 .unwrap_or_else(|error| panic!("AF expression must build: {error:?}"));
+            let pf = block
+                .sub_with_flags(source, lhs, rhs)
+                .unwrap_or_else(|error| panic!("PF expression must build: {error:?}"));
             block
                 .store_af(source, af)
                 .unwrap_or_else(|error| panic!("AF store must build: {error:?}"));
+            block
+                .store_pf(source, pf)
+                .unwrap_or_else(|error| panic!("PF store must build: {error:?}"));
             let repeat = block
                 .edge(loop_block)
                 .unwrap_or_else(|error| panic!("repeat edge must build: {error:?}"));
@@ -942,13 +1008,28 @@ mod tests {
 
         assert!(superblock.instructions().all(|(_, instruction)| !matches!(
             instruction.opcode(),
-            Opcode::Xor | Opcode::StoreAf
+            Opcode::Xor | Opcode::SubWithFlags | Opcode::StorePf | Opcode::StoreAf
         )));
+        assert!(
+            superblock
+                .instructions()
+                .any(|(_, instruction)| instruction.opcode() == Opcode::SubNzcv)
+        );
         assert_eq!(
             superblock
                 .branch_flags(loop_block, false)
                 .collect::<Vec<_>>(),
-            [(FlagMask::AF, FlagValue::Xor { lhs, rhs },)]
+            [
+                (
+                    FlagMask::PF,
+                    FlagValue::Arithmetic {
+                        operation: crate::FlagArithmetic::Sub,
+                        lhs,
+                        rhs,
+                    },
+                ),
+                (FlagMask::AF, FlagValue::Xor { lhs, rhs },),
+            ]
         );
     }
 }

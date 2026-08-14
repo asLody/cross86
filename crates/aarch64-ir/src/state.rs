@@ -1,10 +1,18 @@
-use crate::ValueId;
+use crate::{FlagArithmetic, ValueId};
 
 /// Value used to publish one auxiliary arithmetic flag on a conditional edge.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum FlagValue {
     Value(ValueId),
-    Xor { lhs: ValueId, rhs: ValueId },
+    Xor {
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    Arithmetic {
+        operation: FlagArithmetic,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
 }
 
 impl FlagValue {
@@ -12,7 +20,7 @@ impl FlagValue {
     pub const fn values(self) -> [Option<ValueId>; 2] {
         match self {
             Self::Value(value) => [Some(value), None],
-            Self::Xor { lhs, rhs } => [Some(lhs), Some(rhs)],
+            Self::Xor { lhs, rhs } | Self::Arithmetic { lhs, rhs, .. } => [Some(lhs), Some(rhs)],
         }
     }
 }
