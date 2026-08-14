@@ -35,16 +35,23 @@ pub(super) fn record(
                 return Err(CompileError::InvalidInstruction(ctx.inst));
             }
         };
-        ctx.emitter.recovery_values.push(CompiledRecoveryValue::new(
-            word_offset,
-            recovery.slot(),
-            value,
-        ));
+        ctx.emitter
+            .metadata
+            .recovery_values
+            .push(CompiledRecoveryValue::new(
+                word_offset,
+                recovery.slot(),
+                value,
+            ));
     }
-    let point =
-        CompiledStatepoint::new(word_offset, guest_ip, flags, &mut ctx.emitter.flag_recipes)
-            .map_err(|()| CompileError::CodeTooLarge)?;
-    ctx.emitter.statepoints.push(point);
+    let point = CompiledStatepoint::new(
+        word_offset,
+        guest_ip,
+        flags,
+        &mut ctx.emitter.metadata.flag_recipes,
+    )
+    .map_err(|()| CompileError::CodeTooLarge)?;
+    ctx.emitter.metadata.statepoints.push(point);
     Ok(())
 }
 
@@ -144,7 +151,7 @@ fn recovery_source(
         RecoverySource::State(StateSlot::Gpr(index)) => Ok(RecoveryScalar::guest_gpr(index)),
         RecoverySource::State(_) => Err(CompileError::InvalidInstruction(ctx.inst)),
         RecoverySource::Immediate { value, ty } => {
-            RecoveryScalar::immediate(value, ty, &mut ctx.emitter.recovery_immediates)
+            RecoveryScalar::immediate(value, ty, &mut ctx.emitter.metadata.recovery_immediates)
                 .map_err(|()| CompileError::CodeTooLarge)
         }
     }
@@ -172,7 +179,7 @@ fn vector(ctx: &mut LowerCtx<'_, '_, '_>, value: ValueId) -> Result<RecoveryScal
         }
         Some(Location::Gpr(_)) => Err(CompileError::UnsupportedType(Type::V128)),
         None if is_vector_zero(ctx, value) => {
-            RecoveryScalar::immediate(0, Type::V128, &mut ctx.emitter.recovery_immediates)
+            RecoveryScalar::immediate(0, Type::V128, &mut ctx.emitter.metadata.recovery_immediates)
                 .map_err(|()| CompileError::CodeTooLarge)
         }
         None => Err(ctx.emitter.missing_location(value)),
@@ -197,8 +204,12 @@ fn scalar(ctx: &mut LowerCtx<'_, '_, '_>, value: ValueId) -> Result<RecoveryScal
         .and_then(|bits| u8::try_from(bits).ok())
         .ok_or(CompileError::UnsupportedType(ty))?;
     if let Some(value) = immediate(ctx.emitter.superblock, value) {
-        return RecoveryScalar::immediate(value as u64, ty, &mut ctx.emitter.recovery_immediates)
-            .map_err(|()| CompileError::CodeTooLarge);
+        return RecoveryScalar::immediate(
+            value as u64,
+            ty,
+            &mut ctx.emitter.metadata.recovery_immediates,
+        )
+        .map_err(|()| CompileError::CodeTooLarge);
     }
     match ctx.input_location(value) {
         Some(Location::Gpr(register)) => Ok(RecoveryScalar::register(register, 0, bits)),

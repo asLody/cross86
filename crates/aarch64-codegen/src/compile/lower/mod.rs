@@ -36,6 +36,85 @@ pub(super) enum AllocationMode {
     BlockLocal,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum EmissionPoint {
+    None,
+    Block(BlockId),
+    Instruction {
+        block: BlockId,
+        position: usize,
+        inst: InstId,
+    },
+}
+
+impl EmissionPoint {
+    const fn block(self) -> Option<BlockId> {
+        match self {
+            Self::None => None,
+            Self::Block(block) | Self::Instruction { block, .. } => Some(block),
+        }
+    }
+
+    const fn instruction(self) -> Option<(usize, InstId)> {
+        match self {
+            Self::Instruction { position, inst, .. } => Some((position, inst)),
+            Self::None | Self::Block(_) => None,
+        }
+    }
+}
+
+struct EmissionMetadata {
+    faults: Vec<CompiledFault>,
+    atomic_slow_paths: Vec<CompiledAtomicSlowPath>,
+    tso_patches: Vec<CompiledTsoPatch>,
+    statepoints: Vec<CompiledStatepoint>,
+    recovery_values: Vec<CompiledRecoveryValue>,
+    flag_recipes: Vec<CompiledFlags>,
+    recovery_immediates: Vec<RecoveryImmediate>,
+    source_map: SourceMapBuilder,
+}
+
+impl EmissionMetadata {
+    fn new(superblock: &SuperBlock) -> Self {
+        Self {
+            faults: Vec::new(),
+            atomic_slow_paths: Vec::new(),
+            tso_patches: Vec::new(),
+            statepoints: Vec::new(),
+            recovery_values: Vec::new(),
+            flag_recipes: Vec::new(),
+            recovery_immediates: Vec::new(),
+            source_map: SourceMapBuilder::with_capacity(
+                superblock.mode(),
+                superblock.source_count().min(16),
+            ),
+        }
+    }
+
+    fn finish(
+        self,
+        words: usize,
+        literal_pool_offset: Option<u32>,
+        block_entries: Vec<CompiledBlockEntry>,
+        exits: Vec<CompiledExit>,
+    ) -> Emission {
+        Emission {
+            words,
+            literal_pool_offset,
+            block_entries,
+            exits,
+            faults: self.faults,
+            atomic_slow_paths: self.atomic_slow_paths,
+            tso_patches: self.tso_patches,
+            statepoints: self.statepoints,
+            recovery_values: self.recovery_values,
+            flag_recipes: self.flag_recipes,
+            recovery_immediates: self.recovery_immediates,
+            source_map: self.source_map.finish(),
+        }
+    }
+}
+
 pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobbers) -> usize {
     let lowering = match instruction.opcode() {
         Opcode::X87Push | Opcode::X87PushConstant | Opcode::X87LoadInteger => 48,
@@ -117,19 +196,9 @@ pub(super) struct Emitter<'a, 'code> {
     allocation: &'a mut Allocation,
     config: CompileConfig,
     writer: CodeWriter<'code>,
-    entry_nzcv_live: bool,
-    faults: Vec<CompiledFault>,
-    atomic_slow_paths: Vec<CompiledAtomicSlowPath>,
+    metadata: EmissionMetadata,
     atomic_fallbacks: Vec<memory::AtomicFallback>,
-    tso_patches: Vec<CompiledTsoPatch>,
-    statepoints: Vec<CompiledStatepoint>,
-    recovery_values: Vec<CompiledRecoveryValue>,
-    flag_recipes: Vec<CompiledFlags>,
-    recovery_immediates: Vec<RecoveryImmediate>,
-    source_map: SourceMapBuilder,
-    current_block: Option<BlockId>,
-    current_inst: Option<InstId>,
-    current_position: Option<usize>,
+    point: EmissionPoint,
     allocation_mode: AllocationMode,
 }
 
@@ -148,22 +217,9 @@ impl<'a, 'code> Emitter<'a, 'code> {
             allocation,
             config,
             writer: CodeWriter::with_literal_pool(code),
-            entry_nzcv_live: false,
-            faults: Vec::new(),
-            atomic_slow_paths: Vec::new(),
+            metadata: EmissionMetadata::new(superblock),
             atomic_fallbacks: Vec::new(),
-            tso_patches: Vec::new(),
-            statepoints: Vec::new(),
-            recovery_values: Vec::new(),
-            flag_recipes: Vec::new(),
-            recovery_immediates: Vec::new(),
-            source_map: SourceMapBuilder::with_capacity(
-                superblock.mode(),
-                superblock.source_count().min(16),
-            ),
-            current_block: None,
-            current_inst: None,
-            current_position: None,
+            point: EmissionPoint::None,
             allocation_mode,
         }
     }
@@ -207,21 +263,8 @@ impl<'a, 'code> Emitter<'a, 'code> {
         block_entries: Vec<CompiledBlockEntry>,
         literal_pool_offset: Option<u32>,
     ) -> Emission {
-        Emission {
-            words: self.writer.pos(),
-            literal_pool_offset,
-            entry_nzcv_live: self.entry_nzcv_live,
-            block_entries,
-            exits,
-            faults: self.faults,
-            atomic_slow_paths: self.atomic_slow_paths,
-            tso_patches: self.tso_patches,
-            statepoints: self.statepoints,
-            recovery_values: self.recovery_values,
-            flag_recipes: self.flag_recipes,
-            recovery_immediates: self.recovery_immediates,
-            source_map: self.source_map.finish(),
-        }
+        self.metadata
+            .finish(self.writer.pos(), literal_pool_offset, block_entries, exits)
     }
 
     #[inline]
@@ -235,21 +278,32 @@ impl<'a, 'code> Emitter<'a, 'code> {
         else {
             return Ok(());
         };
-        if self.source_map.last_guest() == Some(guest_ip) {
+        if self.metadata.source_map.last_guest() == Some(guest_ip) {
             return Ok(());
         }
         let word_offset =
             u32::try_from(self.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
-        self.source_map
+        self.metadata
+            .source_map
             .push(word_offset, guest_ip)
             .then_some(())
             .ok_or(CompileError::CodeTooLarge)
     }
 
     fn enter_block(&mut self, block: BlockId) {
-        self.current_block = Some(block);
-        self.current_inst = None;
-        self.current_position = None;
+        self.point = EmissionPoint::Block(block);
+    }
+
+    fn enter_instruction(&mut self, position: usize, inst: InstId) {
+        let block = self
+            .point
+            .block()
+            .unwrap_or_else(|| unreachable!("instructions are emitted within a block"));
+        self.point = EmissionPoint::Instruction {
+            block,
+            position,
+            inst,
+        };
     }
 
     fn prepare_block(&mut self, block: BlockId) -> Result<(), CompileError> {
@@ -266,8 +320,9 @@ impl<'a, 'code> Emitter<'a, 'code> {
     }
 
     fn enter_terminator(&mut self) {
-        self.current_inst = None;
-        self.current_position = None;
+        if let Some(block) = self.point.block() {
+            self.point = EmissionPoint::Block(block);
+        }
     }
 
     fn emit_allocation_moves(&mut self, position: usize) -> Result<(), CompileError> {
@@ -282,12 +337,9 @@ impl<'a, 'code> Emitter<'a, 'code> {
     }
 
     fn location(&self, value: ValueId) -> Option<super::allocation::Location> {
-        self.allocation.location(
-            self.superblock,
-            self.current_block?,
-            self.current_position.zip(self.current_inst),
-            value,
-        )
+        let block = self.point.block()?;
+        self.allocation
+            .location(self.superblock, block, self.point.instruction(), value)
     }
 
     fn storage(&self, value: ValueId) -> ValueId {
@@ -310,7 +362,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
         CompileError::MissingLocation {
             value,
             storage: self.storage(value),
-            block: self.current_block,
+            block: self.point.block(),
             site: None,
             definition,
             ty: record.map(|record| record.ty()),
@@ -594,8 +646,7 @@ fn emit_instruction<B: StateBindings>(
 ) -> Result<(), CompileError> {
     emitter.emit_allocation_moves(position)?;
     emitter.mark_source(instruction.source())?;
-    emitter.current_inst = Some(inst);
-    emitter.current_position = Some(position);
+    emitter.enter_instruction(position, inst);
     let mut scratch = emitter.allocation.scratch_gprs(inst, emitter.config);
     let saved_nzcv = if instruction
         .properties()
@@ -1140,7 +1191,7 @@ fn emit_instruction<B: StateBindings>(
     {
         jit!(&mut emitter.writer; msr S3_3_C4_C2_0, X(register.index()))?;
     }
-    emitter.current_inst = None;
+    emitter.enter_terminator();
     result.map_err(|error| {
         error.at(LoweringSite::Instruction {
             inst,

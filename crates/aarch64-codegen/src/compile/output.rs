@@ -14,7 +14,6 @@ pub struct CompiledCode {
     pub(super) body_word_offset: usize,
     pub(super) spill_bytes: u32,
     pub(super) literal_pool_offset: Option<u32>,
-    pub(super) entry_nzcv_live: bool,
     pub(super) block_entries: Vec<CompiledBlockEntry>,
     pub(super) exits: Vec<CompiledExit>,
     pub(super) faults: Vec<CompiledFault>,
@@ -45,11 +44,6 @@ impl CompiledCode {
     #[must_use]
     pub const fn spill_bytes(&self) -> u32 {
         self.spill_bytes
-    }
-
-    #[must_use]
-    pub const fn entry_nzcv_live(&self) -> bool {
-        self.entry_nzcv_live
     }
 
     #[must_use]
@@ -111,7 +105,6 @@ impl CompiledCode {
             body_word_offset: self.body_word_offset,
             spill_bytes: self.spill_bytes,
             literal_pool_offset: self.literal_pool_offset,
-            entry_nzcv_live: self.entry_nzcv_live,
             block_entries: self.block_entries,
             exits: self.exits,
             faults: self.faults,
@@ -134,7 +127,6 @@ pub struct CompiledCodeParts {
     pub body_word_offset: usize,
     pub spill_bytes: u32,
     pub literal_pool_offset: Option<u32>,
-    pub entry_nzcv_live: bool,
     pub block_entries: Vec<CompiledBlockEntry>,
     pub exits: Vec<CompiledExit>,
     pub faults: Vec<CompiledFault>,
@@ -840,7 +832,6 @@ impl CompiledTsoPatch {
 pub(super) struct Emission {
     pub(super) words: usize,
     pub(super) literal_pool_offset: Option<u32>,
-    pub(super) entry_nzcv_live: bool,
     pub(super) block_entries: Vec<CompiledBlockEntry>,
     pub(super) exits: Vec<CompiledExit>,
     pub(super) faults: Vec<CompiledFault>,
@@ -875,7 +866,6 @@ impl Emission {
             body_word_offset,
             spill_bytes,
             literal_pool_offset: self.literal_pool_offset,
-            entry_nzcv_live: self.entry_nzcv_live,
             block_entries: self.block_entries,
             exits: self.exits,
             faults: self.faults,

@@ -103,6 +103,7 @@ impl super::Emitter<'_, '_> {
                 BranchRelocKind::B26,
             )?;
             ctx.emitter
+                .metadata
                 .atomic_slow_paths
                 .push(CompiledAtomicSlowPath::new(
                     fallback.fault_word_offset,
@@ -118,6 +119,7 @@ impl LowerCtx<'_, '_, '_> {
     fn defer_atomic(&mut self, spec: AtomicFallbackSpec) -> Result<(), CompileError> {
         let recovery_origin = self
             .emitter
+            .metadata
             .statepoints
             .last()
             .copied()
@@ -161,12 +163,14 @@ impl LowerCtx<'_, '_, '_> {
         self.record_memory_with_snapshot(word_offset, kind, access, flag_snapshot)?;
         let point = self
             .emitter
+            .metadata
             .statepoints
             .last()
             .copied()
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let inherited = self
             .emitter
+            .metadata
             .recovery_values
             .iter()
             .copied()
@@ -180,13 +184,14 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             point.at(word_offset)
         };
-        self.emitter.statepoints.push(point);
-        self.emitter.recovery_values.extend(
+        self.emitter.metadata.statepoints.push(point);
+        self.emitter.metadata.recovery_values.extend(
             inherited
                 .into_iter()
                 .map(|value| CompiledRecoveryValue::new(word_offset, value.slot(), value.value())),
         );
         self.emitter
+            .metadata
             .recovery_values
             .extend(progress.iter().map(|&(slot, register, width)| {
                 let bits = match width {
@@ -275,7 +280,7 @@ impl LowerCtx<'_, '_, '_> {
             .and_then(|source| self.emitter.superblock.source(source))
             .map(|source| source.ip())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        self.emitter.faults.push(CompiledFault {
+        self.emitter.metadata.faults.push(CompiledFault {
             word_offset,
             guest_ip,
             kind: CompiledFaultKind::Trap(aarch64_ir::TrapKind::GeneralProtection {
@@ -1931,11 +1936,14 @@ impl LowerCtx<'_, '_, '_> {
             let barrier_word_offset = self.position()?;
             let writer = &mut self.emitter.writer;
             jit!(writer; nop)?;
-            self.emitter.tso_patches.push(CompiledTsoPatch::Load {
-                fault_word_offset: fault,
-                barrier_word_offset,
-                relaxed_word: size.load(result, address),
-            });
+            self.emitter
+                .metadata
+                .tso_patches
+                .push(CompiledTsoPatch::Load {
+                    fault_word_offset: fault,
+                    barrier_word_offset,
+                    relaxed_word: size.load(result, address),
+                });
         }
         Ok(fault)
     }
@@ -1965,11 +1973,14 @@ impl LowerCtx<'_, '_, '_> {
             fault
         };
         if needs_alignment_patch(access) {
-            self.emitter.tso_patches.push(CompiledTsoPatch::Store {
-                fault_word_offset: fault,
-                resume_word_offset: self.position()?,
-                relaxed_word: size.store(value, address),
-            });
+            self.emitter
+                .metadata
+                .tso_patches
+                .push(CompiledTsoPatch::Store {
+                    fault_word_offset: fault,
+                    resume_word_offset: self.position()?,
+                    relaxed_word: size.store(value, address),
+                });
         }
         Ok(fault)
     }
@@ -3301,7 +3312,7 @@ impl LowerCtx<'_, '_, '_> {
             .and_then(|source| self.emitter.superblock.source(source))
             .map(|source| source.ip())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        self.emitter.faults.push(CompiledFault {
+        self.emitter.metadata.faults.push(CompiledFault {
             word_offset,
             guest_ip,
             kind: CompiledFaultKind::Memory(CompiledMemoryFault::new(kind, access, flag_snapshot)),
@@ -3309,6 +3320,7 @@ impl LowerCtx<'_, '_, '_> {
         if let Some(origin) = self.recovery_origin {
             let point = self
                 .emitter
+                .metadata
                 .statepoints
                 .iter()
                 .copied()
@@ -3316,13 +3328,17 @@ impl LowerCtx<'_, '_, '_> {
                 .ok_or(CompileError::InvalidInstruction(self.inst))?;
             let inherited = self
                 .emitter
+                .metadata
                 .recovery_values
                 .iter()
                 .copied()
                 .filter(|value| value.word_offset() == origin)
                 .collect::<alloc::vec::Vec<_>>();
-            self.emitter.statepoints.push(point.at(word_offset));
-            self.emitter.recovery_values.extend(
+            self.emitter
+                .metadata
+                .statepoints
+                .push(point.at(word_offset));
+            self.emitter.metadata.recovery_values.extend(
                 inherited.into_iter().map(|value| {
                     CompiledRecoveryValue::new(word_offset, value.slot(), value.value())
                 }),

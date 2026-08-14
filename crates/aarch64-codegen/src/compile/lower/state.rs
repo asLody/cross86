@@ -22,8 +22,7 @@ pub(super) fn read_batch<B: StateBindings>(
 ) -> Result<(), CompileError> {
     let mut copies = ParallelCopy::new();
     for &(position, inst) in reads {
-        emitter.current_inst = Some(inst);
-        emitter.current_position = Some(position);
+        emitter.enter_instruction(position, inst);
         let instruction = emitter
             .superblock
             .instruction(inst)
@@ -58,8 +57,7 @@ pub(super) fn read_batch<B: StateBindings>(
         }
     }
     copies.emit(emitter)?;
-    emitter.current_inst = None;
-    emitter.current_position = None;
+    emitter.enter_terminator();
     Ok(())
 }
 
@@ -70,8 +68,7 @@ pub(super) fn write_batch<B: StateBindings>(
 ) -> Result<(), CompileError> {
     let mut vector_stores = Vec::new();
     for &(position, inst) in writes {
-        emitter.current_inst = Some(inst);
-        emitter.current_position = Some(position);
+        emitter.enter_instruction(position, inst);
         let instruction = emitter
             .superblock
             .instruction(inst)
@@ -121,8 +118,7 @@ pub(super) fn write_batch<B: StateBindings>(
         }
     }
     emit_vector_store_run(emitter, &mut vector_stores)?;
-    emitter.current_inst = None;
-    emitter.current_position = None;
+    emitter.enter_terminator();
     Ok(())
 }
 

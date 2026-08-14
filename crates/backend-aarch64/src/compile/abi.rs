@@ -586,7 +586,6 @@ impl RuntimeAbi {
             body_word_offset,
             spill_bytes,
             literal_pool_offset,
-            entry_nzcv_live,
             block_entries,
             exits,
             faults,
@@ -609,7 +608,6 @@ impl RuntimeAbi {
             frame,
             guard.as_ref(),
         )?;
-        let _ = entry_nzcv_live;
         let body_word_offset =
             u32::try_from(body_word_offset).map_err(|_| BackendError::CodeTooLarge)?;
         if !source_map.shift_words(body_word_offset) {

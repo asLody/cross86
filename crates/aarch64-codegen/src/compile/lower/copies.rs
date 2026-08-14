@@ -42,7 +42,7 @@ impl ParallelCopy {
                 .map(Source::Immediate)
                 .ok_or_else(|| {
                     let error = emitter.missing_location(value);
-                    match emitter.current_block {
+                    match emitter.point.block() {
                         Some(block) => error.at(super::LoweringSite::Terminator(block)),
                         None => error,
                     }

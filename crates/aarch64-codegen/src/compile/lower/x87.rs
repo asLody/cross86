@@ -1570,7 +1570,7 @@ impl LowerCtx<'_, '_, '_> {
             .and_then(|source| self.emitter.superblock.source(source))
             .map(|source| source.ip())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        self.emitter.faults.push(CompiledFault {
+        self.emitter.metadata.faults.push(CompiledFault {
             word_offset,
             guest_ip,
             kind: CompiledFaultKind::X87FloatingPoint { active },
