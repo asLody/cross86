@@ -49,12 +49,11 @@ pub use recovery::{FlagArithmetic, RecoveryFlags, RecoverySource, RecoveryValue}
 pub use source::GuestSource;
 #[doc(hidden)]
 pub use state::StateWriteRange;
-pub use state::{StateSlot, StateWrite};
+pub use state::{FlagValue, StateSlot, StateWrite};
 pub use superblock::{
     Block, BranchCondition, BranchTarget, Edge, ExitReason, ExitTarget, Instruction,
     LegacyStateFormat, SuperBlock, SyscallAbi, Terminator, TerminatorKind, TrapKind, Value,
-    XsaveFormat,
-    ValueDef, X87Exception,
+    ValueDef, X87Exception, XsaveFormat,
 };
 pub use types::{GuestMode, MemoryOrder, Signedness, Type};
 pub use verify::{VerifyError, verify};

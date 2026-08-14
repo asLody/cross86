@@ -134,8 +134,10 @@ pub(super) fn visit_terminator_inputs(
         push(write.value())?;
     }
     for taken in [true, false] {
-        for (_, value) in superblock.branch_flags(block, taken) {
-            push(value)?;
+        for (_, source) in superblock.branch_flags(block, taken) {
+            for value in source.values().into_iter().flatten() {
+                push(value)?;
+            }
         }
     }
     Ok(())

@@ -171,8 +171,10 @@ fn verify_use_counts(superblock: &SuperBlock) -> Result<(), VerifyError> {
             retain(write.value())?;
         }
         for taken in [true, false] {
-            for (_, value) in superblock.branch_flags(block_id, taken) {
-                retain(value)?;
+            for (_, source) in superblock.branch_flags(block_id, taken) {
+                for value in source.values().into_iter().flatten() {
+                    retain(value)?;
+                }
             }
         }
     }

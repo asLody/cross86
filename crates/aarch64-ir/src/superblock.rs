@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
+use crate::FlagValue;
 use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
@@ -267,10 +268,10 @@ pub struct Block {
     pub(crate) inst_count: u32,
     pub(crate) entry_source: Option<SourceId>,
     pub(crate) terminator: Option<Terminator>,
-    pub(crate) taken_pf: Option<ValueId>,
-    pub(crate) taken_af: Option<ValueId>,
-    pub(crate) skipped_pf: Option<ValueId>,
-    pub(crate) skipped_af: Option<ValueId>,
+    pub(crate) taken_pf: Option<FlagValue>,
+    pub(crate) taken_af: Option<FlagValue>,
+    pub(crate) skipped_pf: Option<FlagValue>,
+    pub(crate) skipped_af: Option<FlagValue>,
 }
 
 impl Block {
@@ -632,7 +633,7 @@ impl SuperBlock {
         &self,
         block: BlockId,
         taken: bool,
-    ) -> impl Iterator<Item = (FlagMask, ValueId)> + use<> {
+    ) -> impl Iterator<Item = (FlagMask, FlagValue)> + use<> {
         let flags = self.blocks.get(block).map_or((None, None), |block| {
             if taken {
                 (block.taken_pf, block.taken_af)
@@ -653,7 +654,7 @@ impl SuperBlock {
         block: BlockId,
         taken: bool,
         flag: FlagMask,
-        value: ValueId,
+        value: FlagValue,
     ) {
         let block = self
             .blocks

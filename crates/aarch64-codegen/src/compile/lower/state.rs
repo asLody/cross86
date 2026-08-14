@@ -121,7 +121,8 @@ pub(super) fn write_branch_flags(
     taken: bool,
 ) -> Result<(), CompileError> {
     let mut copies = ParallelCopy::new();
-    for (flag, value) in emitter.superblock.branch_flags(block, taken) {
+    let mut xor_af = false;
+    for (flag, source) in emitter.superblock.branch_flags(block, taken) {
         let destination = if flag == aarch64_ir::FlagMask::PF {
             emitter.config.flags().pf()
         } else if flag == aarch64_ir::FlagMask::AF {
@@ -129,9 +130,29 @@ pub(super) fn write_branch_flags(
         } else {
             return Err(CompileError::InvalidBlock(block));
         };
-        copies.push(emitter, Location::Gpr(destination), value)?;
+        match source {
+            aarch64_ir::FlagValue::Value(value) => {
+                copies.push(emitter, Location::Gpr(destination), value)?;
+            }
+            aarch64_ir::FlagValue::Xor { lhs, rhs }
+                if flag == aarch64_ir::FlagMask::AF && !xor_af =>
+            {
+                copies.push(emitter, Location::Gpr(emitter.config.result), lhs)?;
+                copies.push(emitter, Location::Gpr(destination), rhs)?;
+                xor_af = true;
+            }
+            aarch64_ir::FlagValue::Xor { .. } => {
+                return Err(CompileError::InvalidBlock(block));
+            }
+        }
     }
-    copies.emit(emitter)
+    copies.emit(emitter)?;
+    if xor_af {
+        let result = emitter.config.result;
+        let af = emitter.config.flags().af();
+        jit!(&mut emitter.writer; eor X(af.index()), X(result.index()), X(af.index()))?;
+    }
+    Ok(())
 }
 
 pub(super) fn load_entry<B: StateBindings>(

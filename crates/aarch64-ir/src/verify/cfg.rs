@@ -160,8 +160,10 @@ pub(super) fn verify(superblock: &SuperBlock, ownership: &Ownership) -> Result<(
             return Err(VerifyError::BadTerminator(block_id));
         }
         for taken in [true, false] {
-            for (_, value) in superblock.branch_flags(block_id, taken) {
-                check_use(superblock, ownership, &dominators, block_id, value, None)?;
+            for (_, source) in superblock.branch_flags(block_id, taken) {
+                for value in source.values().into_iter().flatten() {
+                    check_use(superblock, ownership, &dominators, block_id, value, None)?;
+                }
             }
         }
     }

@@ -910,15 +910,30 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
     }
     for (block, _) in superblock.blocks() {
         for taken in [true, false] {
-            for (flag, value) in superblock.branch_flags(block, taken) {
-                let ty = superblock
-                    .value(value)
-                    .map(|value| value.ty())
-                    .ok_or(VerifyError::InvalidValue(value))?;
-                let valid = if flag == FlagMask::PF {
-                    ty.is_integer()
-                } else {
-                    flag == FlagMask::AF && ty == Type::I32
+            for (flag, source) in superblock.branch_flags(block, taken) {
+                let valid = match source {
+                    crate::FlagValue::Value(value) => {
+                        let ty = superblock
+                            .value(value)
+                            .map(|value| value.ty())
+                            .ok_or(VerifyError::InvalidValue(value))?;
+                        if flag == FlagMask::PF {
+                            ty.is_integer()
+                        } else {
+                            flag == FlagMask::AF && ty == Type::I32
+                        }
+                    }
+                    crate::FlagValue::Xor { lhs, rhs } => {
+                        let lhs_ty = superblock
+                            .value(lhs)
+                            .map(|value| value.ty())
+                            .ok_or(VerifyError::InvalidValue(lhs))?;
+                        let rhs_ty = superblock
+                            .value(rhs)
+                            .map(|value| value.ty())
+                            .ok_or(VerifyError::InvalidValue(rhs))?;
+                        flag == FlagMask::AF && lhs_ty == rhs_ty && lhs_ty.is_integer()
+                    }
                 };
                 if !valid {
                     return Err(VerifyError::BadExitState);
