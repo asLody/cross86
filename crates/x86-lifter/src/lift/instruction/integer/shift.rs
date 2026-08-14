@@ -20,6 +20,7 @@ impl LiftCtx<'_, '_> {
             operand: 0,
         })?;
         let mask = if bits == 64 { 0x3f } else { 0x1f };
+        let input = dst.read(self)?;
         let Some(MaskedCount {
             effective: _count,
             data: data_count,
@@ -29,7 +30,6 @@ impl LiftCtx<'_, '_> {
         else {
             return Ok(());
         };
-        let input = dst.read_if(self, active)?;
         let shift = match op {
             ShiftSem::Left => ShiftType::Lsl,
             ShiftSem::Right => ShiftType::Lsr,
@@ -82,6 +82,7 @@ impl LiftCtx<'_, '_> {
             operand: 0,
         })?;
         let mask = if bits == 64 { 0x3f } else { 0x1f };
+        let input = dst.read(self)?;
         let Some(MaskedCount {
             effective: count,
             data: data_count,
@@ -91,7 +92,6 @@ impl LiftCtx<'_, '_> {
         else {
             return Ok(());
         };
-        let input = dst.read_if(self, active)?;
         let source = self.read_operand(1, dst.ty())?;
         let (value, zero_count_is_identity) = if bits < 32 {
             let width = self
@@ -167,6 +167,7 @@ impl LiftCtx<'_, '_> {
             ip: self.inst.ip(),
             operand: 0,
         })?;
+        let input = dst.read(self)?;
         let Some(MaskedCount {
             effective: count,
             data: flag_count,
@@ -176,7 +177,6 @@ impl LiftCtx<'_, '_> {
         else {
             return Ok(());
         };
-        let input = dst.read_if(self, active)?;
         let (value, direction) = match op {
             RotateSem::Left => (
                 self.block
@@ -219,6 +219,7 @@ impl LiftCtx<'_, '_> {
             ip: self.inst.ip(),
             operand: 0,
         })? as u8;
+        let input = dst.read(self)?;
         let Some(MaskedCount {
             effective: count,
             active,
@@ -227,7 +228,6 @@ impl LiftCtx<'_, '_> {
         else {
             return Ok(());
         };
-        let input = dst.read_if(self, active)?;
 
         let carry =
             self.state
