@@ -1,4 +1,7 @@
-use super::*;
+use crate::x87_softfloat;
+
+pub(super) const CANONICAL_CONTROL_WORD: u16 = 0x037f;
+pub(super) const F64_INDEFINITE_BITS: u64 = 0xfff8_0000_0000_0000;
 
 #[inline]
 pub(super) unsafe fn read_parts(ptr: *const u8) -> (u64, u16) {
@@ -30,9 +33,9 @@ pub(super) unsafe fn to_f64_bits(ptr: *const u8) -> u64 {
     let exponent = signexp & 0x7fff;
     let integer_bit = (significand >> 63) & 1;
     if exponent != 0 && integer_bit == 0 {
-        return X87_F64_INDEFINITE_BITS;
+        return F64_INDEFINITE_BITS;
     }
-    x87_softfloat::store_f64_from_ext80(significand, signexp, X87_CANONICAL_FCW).value
+    x87_softfloat::store_f64_from_ext80(significand, signexp, CANONICAL_CONTROL_WORD).value
 }
 
 /// Converts f64 to the little-endian 80-bit format used by x87 state images.

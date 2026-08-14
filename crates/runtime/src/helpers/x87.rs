@@ -1,4 +1,15 @@
-use super::*;
+use crate::context::GuestContext;
+use crate::x87_softfloat;
+
+use super::bytes::{
+    read_u16 as read_le16, write_u16 as write_le16, write_u32 as write_le32,
+    write_u64 as write_le64,
+};
+use super::ext80::{
+    CANONICAL_CONTROL_WORD as X87_CANONICAL_FCW, F64_INDEFINITE_BITS as X87_F64_INDEFINITE_BITS,
+    from_f64 as f64_to_st80, read_parts as ld80_parts, to_f64_bits as ld80_to_f64_bits,
+    write_parts as write_st80_parts,
+};
 
 // ---------------------------------------------------------------------------
 // x87 transcendental / complex helper
@@ -76,7 +87,6 @@ const X87_SW_C1: u16 = 1 << 9;
 const X87_SW_C2: u16 = 1 << 10;
 const X87_SW_C3: u16 = 1 << 14;
 const X87_SW_COMPARE_UNORDERED: u16 = X87_SW_C0 | X87_SW_C2 | X87_SW_C3;
-pub(super) const X87_F64_INDEFINITE_BITS: u64 = 0xFFF8_0000_0000_0000;
 const X87_F32_INDEFINITE_BITS: u32 = 0xFFC0_0000;
 const X87_BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0xFF];
 

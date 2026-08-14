@@ -1,4 +1,16 @@
-use super::*;
+use crate::block::LegacyStateFormat;
+use crate::context::{Gpr, GuestContext};
+use crate::fault::{SynchronousFault, TrapVector};
+
+use super::bytes::{
+    read_u16 as read_le16, read_u32 as read_le32, read_u64 as read_le64, write_u16 as write_le16,
+    write_u32 as write_le32, write_u64 as write_le64,
+};
+use super::ext80::{
+    from_f64 as f64_to_st80, read_parts as ld80_parts, to_f64_bits as ld80_to_f64_bits,
+    write_parts as write_st80_parts,
+};
+use super::x87::{canonical_x87_control_word, cross86_x87_op, x87_sub};
 
 pub(super) const XSTATE_X87: u64 = 1 << 0;
 pub(super) const XSTATE_SSE: u64 = 1 << 1;

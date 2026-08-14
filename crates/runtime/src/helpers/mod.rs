@@ -1,6 +1,7 @@
-use crate::block::{IntegerDivide, LegacyStateFormat};
+use crate::block::IntegerDivide;
 use crate::context::{Gpr, GuestContext};
 use crate::fault::{SynchronousFault, TrapVector};
+#[cfg(test)]
 use crate::x87_softfloat;
 #[cfg(test)]
 use core::mem::offset_of;
@@ -10,6 +11,7 @@ mod sse_estimate_tables;
 use self::sse_estimate_tables::{RCP_TABLE, RSQRT_TABLE0, RSQRT_TABLE1};
 
 mod abi;
+mod bytes;
 mod ext80;
 mod x87;
 mod xstate;
@@ -18,14 +20,14 @@ pub use abi::{CpuidResult, HelperPair128, HelperTable, HelperTableLayout};
 pub use x87::*;
 pub use xstate::*;
 
+#[cfg(test)]
 use self::ext80::{
-    from_f64 as f64_to_st80, read_parts as ld80_parts, to_f64_bits as ld80_to_f64_bits,
-    write_parts as write_st80_parts,
+    CANONICAL_CONTROL_WORD as X87_CANONICAL_FCW, F64_INDEFINITE_BITS as X87_F64_INDEFINITE_BITS,
 };
-use self::x87::{X87_F64_INDEFINITE_BITS, canonical_x87_control_word};
 #[cfg(test)]
 use self::x87::{
-    X87_SW_PE, x87_invalid_fld_sti_empty_result_st0, x87_pop, x87_synthesized_status_word,
+    X87_SW_PE, canonical_x87_control_word, x87_invalid_fld_sti_empty_result_st0, x87_pop,
+    x87_synthesized_status_word,
 };
 #[cfg(test)]
 use self::xstate::{
@@ -211,8 +213,6 @@ pub unsafe extern "C" fn cross86_rdrand_fallback(ctx: *mut GuestContext, _arg: u
 
 const MXCSR_DE: u32 = 0x0000_0002;
 const MXCSR_DAZ: u32 = 0x0000_0040;
-const X87_CANONICAL_FCW: u16 = 0x037F;
-
 const F32_SIGN_MASK: u32 = 0x8000_0000;
 const F32_EXP_MASK: u32 = 0x7f80_0000;
 const F32_FRAC_MASK: u32 = 0x007f_ffff;
@@ -831,51 +831,6 @@ pub unsafe extern "C" fn cross86_sse_pcmpestrx(
     let valid_lhs = sse42_get_explicit_length(rax, control) - 1;
     let valid_rhs = sse42_get_explicit_length(rdx, control) - 1;
     u64::from(sse42_main_body(&lhs, valid_lhs, &rhs, valid_rhs, control))
-}
-
-#[inline]
-unsafe fn read_le16(ptr: *const u8) -> u16 {
-    let lo = unsafe { *ptr } as u16;
-    let hi = unsafe { *ptr.add(1) } as u16;
-    lo | (hi << 8)
-}
-
-#[inline]
-unsafe fn read_le32(ptr: *const u8) -> u32 {
-    let mut bytes = [0_u8; 4];
-    for (idx, byte) in bytes.iter_mut().enumerate() {
-        *byte = unsafe { *ptr.add(idx) };
-    }
-    u32::from_le_bytes(bytes)
-}
-
-#[inline]
-unsafe fn read_le64(ptr: *const u8) -> u64 {
-    let mut bytes = [0_u8; 8];
-    for (idx, byte) in bytes.iter_mut().enumerate() {
-        *byte = unsafe { *ptr.add(idx) };
-    }
-    u64::from_le_bytes(bytes)
-}
-
-#[inline]
-unsafe fn write_le16(ptr: *mut u8, val: u16) {
-    unsafe { *ptr = val as u8 };
-    unsafe { *ptr.add(1) = (val >> 8) as u8 };
-}
-
-#[inline]
-unsafe fn write_le32(ptr: *mut u8, val: u32) {
-    for (idx, byte) in val.to_le_bytes().into_iter().enumerate() {
-        unsafe { *ptr.add(idx) = byte };
-    }
-}
-
-#[inline]
-unsafe fn write_le64(ptr: *mut u8, val: u64) {
-    for (idx, byte) in val.to_le_bytes().into_iter().enumerate() {
-        unsafe { *ptr.add(idx) = byte };
-    }
 }
 
 #[cfg(test)]
