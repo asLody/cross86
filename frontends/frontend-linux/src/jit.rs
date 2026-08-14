@@ -97,18 +97,16 @@ fn sync_icache_range(start_addr: usize, end_addr: usize) {
 
     let geometry = cache_geometry();
 
-    // CTR_EL0.IDC: instruction fetch already observes data-cache contents at
-    // the point of unification, so the per-line clean loop is unnecessary.
-    // The dsb still orders the code stores before the icache invalidation.
-    if !geometry.idc {
-        let mut daddr = align_down(start_addr, geometry.dcache_line);
-        while daddr < end_addr {
-            unsafe {
-                // SAFETY: cache maintenance targets the freshly written executable range.
-                asm!("dc cvau, {addr}", addr = in(reg) daddr, options(nostack, preserves_flags));
-            }
-            daddr = daddr.saturating_add(geometry.dcache_line);
+    // Some virtualized hosts report IDC even though executable mappings still
+    // require an explicit clean after self-modification. Always clean the
+    // written range before invalidating instructions.
+    let mut daddr = align_down(start_addr, geometry.dcache_line);
+    while daddr < end_addr {
+        unsafe {
+            // SAFETY: cache maintenance targets the freshly written executable range.
+            asm!("dc cvau, {addr}", addr = in(reg) daddr, options(nostack, preserves_flags));
         }
+        daddr = daddr.saturating_add(geometry.dcache_line);
     }
     unsafe {
         // SAFETY: completes/orders the code writes before icache invalidation.
@@ -138,19 +136,16 @@ fn sync_icache_range(start_addr: usize, end_addr: usize) {
 struct CacheGeometry {
     dcache_line: usize,
     icache_line: usize,
-    idc: bool,
     dic: bool,
 }
 
 fn cache_geometry() -> CacheGeometry {
-    const IDC_FLAG: u32 = 1 << 15;
     const DIC_FLAG: u32 = 1 << 14;
     static CACHE_GEOMETRY: AtomicU32 = AtomicU32::new(0);
 
     let unpack = |packed: u32| CacheGeometry {
         dcache_line: (packed >> 16) as usize,
         icache_line: (packed & 0x3FFF) as usize,
-        idc: packed & IDC_FLAG != 0,
         dic: packed & DIC_FLAG != 0,
     };
 
@@ -168,9 +163,6 @@ fn cache_geometry() -> CacheGeometry {
     let dcache_shift = ((ctr_el0 >> 16) & 0xF) as usize;
     let icache_shift = (ctr_el0 & 0xF) as usize;
     let mut packed = (((4u32) << dcache_shift) << 16) | ((4u32) << icache_shift);
-    if (ctr_el0 >> 28) & 1 != 0 {
-        packed |= IDC_FLAG;
-    }
     if (ctr_el0 >> 29) & 1 != 0 {
         packed |= DIC_FLAG;
     }
@@ -186,6 +178,8 @@ fn align_down(addr: usize, line: usize) -> usize {
 mod tests {
     use super::*;
     use runtime::code::{CodeHeap, CodeHeapConfig};
+    #[cfg(target_arch = "aarch64")]
+    use runtime::code::{HostAddr, patch_code_word};
 
     #[test]
     fn page_size_is_non_zero() {
@@ -218,5 +212,25 @@ mod tests {
             .unwrap_or_else(|err| panic!("publish failed: {err:?}"));
         assert_ne!(entry.entry.get(), 0);
         assert_eq!(entry.len_bytes, 4);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn patched_code_is_immediately_executable() {
+        const MOV_W0_1: u32 = 0x5280_0020;
+        const MOV_W0_2: u32 = 0x5280_0040;
+        const RET: u32 = 0xD65F_03C0;
+
+        let platform = linux_code_heap_platform();
+        let heap = CodeHeap::new(CodeHeapConfig::default(), platform);
+        let entry = heap
+            .publish(&[MOV_W0_1, RET])
+            .unwrap_or_else(|err| panic!("publish failed: {err:?}"));
+        let function: extern "C" fn() -> u32 =
+            unsafe { core::mem::transmute(entry.entry.get() as usize) };
+
+        assert_eq!(function(), 1);
+        patch_code_word(&platform, HostAddr::new(entry.entry.get()), MOV_W0_2);
+        assert_eq!(function(), 2);
     }
 }
