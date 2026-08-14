@@ -1,10 +1,10 @@
 use alloc::vec::Vec;
 
-use aarch64_asm::{enc, jit, AssembleError, CodeWriter};
+use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
-    emit_preserving_call_stub, Aarch64Features, CallClobbers, CompileConfig, CompiledCode,
+    Aarch64Features, CallClobbers, CompileConfig, CompiledBlockEntry, CompiledCode,
     CompiledCodeParts, CompiledExit, CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass,
-    RegisterBank, RegisterSet, VectorClass,
+    RegisterBank, RegisterSet, VectorClass, emit_preserving_call_stub,
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
@@ -19,8 +19,8 @@ use runtime::code::{
 use runtime::compile::{CodeSource, CompileRequest, StaticTarget};
 use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
 use runtime::execution::{
-    encode_host_exit, ExitTag, IntegerDivide, LegacyStateFormat, EXIT_NEXT_RIP_IN_ARG0,
-    EXIT_RECORD_VALID,
+    EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitTag, IntegerDivide, LegacyStateFormat,
+    encode_host_exit,
 };
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::ret_cache::{RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_SHIFT};
@@ -314,8 +314,6 @@ impl RuntimeStubs {
         emit_shared_tail(&mut words, GuestContextLayout::NATIVE_EXIT)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let native_resume = words.len();
-        let native_resume_offset =
-            byte_offset(native_resume).unwrap_or_else(|_| unreachable!("shared code is small"));
         words[resume_address] = enc::adr(
             ABI_SCRATCH.into(),
             adr_delta(resume_address, native_resume)
@@ -645,17 +643,13 @@ impl RuntimeAbi {
                 let stub = words.len();
                 words[branch] = enc::b(branch_delta(branch, stub)?);
                 if exit.reason() == ExitReason::Call {
-                    let return_rip = decoded
-                        .next_ip(exit.guest_ip())
-                        .ok_or(BackendError::EmptyBlock)?;
-                    let continuation = if return_rip == request.guest_rip {
-                        Some(body_start)
-                    } else {
-                        block_entries
-                            .iter()
-                            .find(|entry| entry.guest_ip() == return_rip)
-                            .map(|entry| body_start + entry.word_offset() as usize)
-                    };
+                    let continuation = continuation_for(
+                        decoded,
+                        &block_entries,
+                        request.guest_rip,
+                        body_start,
+                        *exit,
+                    )?;
                     emit_native_call(
                         &mut words,
                         *exit,
@@ -679,17 +673,13 @@ impl RuntimeAbi {
             if exit.reason() == ExitReason::Call
                 && matches!(exit.target(), CompiledExitTarget::Register(_))
             {
-                let return_rip = decoded
-                    .next_ip(exit.guest_ip())
-                    .ok_or(BackendError::EmptyBlock)?;
-                let continuation = if return_rip == request.guest_rip {
-                    Some(body_start)
-                } else {
-                    block_entries
-                        .iter()
-                        .find(|entry| entry.guest_ip() == return_rip)
-                        .map(|entry| body_start + entry.word_offset() as usize)
-                };
+                let continuation = continuation_for(
+                    decoded,
+                    &block_entries,
+                    request.guest_rip,
+                    body_start,
+                    *exit,
+                )?;
                 if try_emit_inline_call(
                     &mut words,
                     &mut pending_links,
@@ -722,17 +712,13 @@ impl RuntimeAbi {
             let stub = words.len();
             words[branch] = enc::b(branch_delta(branch, stub)?);
             if exit.reason() == ExitReason::Call {
-                let return_rip = decoded
-                    .next_ip(exit.guest_ip())
-                    .ok_or(BackendError::EmptyBlock)?;
-                let continuation = if return_rip == request.guest_rip {
-                    Some(body_start)
-                } else {
-                    block_entries
-                        .iter()
-                        .find(|entry| entry.guest_ip() == return_rip)
-                        .map(|entry| body_start + entry.word_offset() as usize)
-                };
+                let continuation = continuation_for(
+                    decoded,
+                    &block_entries,
+                    request.guest_rip,
+                    body_start,
+                    *exit,
+                )?;
                 emit_call(
                     &mut words,
                     *exit,
@@ -858,6 +844,30 @@ impl RuntimeAbi {
             code_version: guard.map(|guard| guard.version),
         })
     }
+}
+
+fn continuation_for(
+    decoded: &DecodedSuperBlock,
+    entries: &[CompiledBlockEntry],
+    primary_rip: u64,
+    body_start: usize,
+    exit: CompiledExit,
+) -> Result<Option<usize>, BackendError> {
+    let return_rip = decoded
+        .next_ip(exit.guest_ip())
+        .ok_or(BackendError::EmptyBlock)?;
+    if return_rip == primary_rip {
+        return Ok(Some(body_start));
+    }
+    entries
+        .iter()
+        .find(|entry| entry.guest_ip() == return_rip)
+        .map(|entry| {
+            body_start
+                .checked_add(entry.word_offset() as usize)
+                .ok_or(BackendError::CodeTooLarge)
+        })
+        .transpose()
 }
 
 fn emit_block_prologue(

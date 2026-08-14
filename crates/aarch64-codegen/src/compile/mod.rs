@@ -20,10 +20,10 @@ use crate::{Gpr, GprClass, RegisterClass, RegisterSet, VectorClass, VectorRegist
 use self::allocation::Allocation;
 use self::layout::Layout;
 pub use self::output::{
-    CodeBufferState, CodegenTiming, CompiledCode, CompiledCodeParts, CompiledExit,
-    CompiledExitTarget, CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlagSnapshot,
-    CompiledFlags, CompiledMemoryFault, CompiledRecoveryValue, CompiledStatepoint,
-    CompiledTsoPatch, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
+    CodeBufferState, CodegenTiming, CompiledBlockEntry, CompiledCode, CompiledCodeParts,
+    CompiledExit, CompiledExitTarget, CompiledFault, CompiledFaultKind, CompiledFlagRef,
+    CompiledFlagSnapshot, CompiledFlags, CompiledMemoryFault, CompiledRecoveryValue,
+    CompiledStatepoint, CompiledTsoPatch, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
 };
 pub use self::source_map::{CompiledSourceMap, CompiledSourceMapEntry};
 
