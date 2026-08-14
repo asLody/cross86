@@ -1,7 +1,10 @@
 use alloc::vec::Vec;
 
 use aarch64_asm::mov_imm_word_count;
-use aarch64_ir::{ArenaId, BlockId, InstId, OpProperties, Opcode, SuperBlock, ValueId};
+use aarch64_ir::{
+    ArenaId, BlockId, BranchTarget, InstId, OpProperties, Opcode, SuperBlock, TerminatorKind,
+    ValueId,
+};
 
 use super::CompileError;
 use super::scratch::BufferPool;
@@ -39,6 +42,7 @@ impl Layout {
         let mut blocks = pool.take_blocks();
         blocks.reserve(block_count);
         blocks.extend(superblock.blocks().map(|(block, _)| block));
+        rotate_entry_loop(superblock, &mut blocks);
         let mut instructions = pool.take_insts();
         let mut block_ranges = pool.take_block_ranges();
         block_ranges.resize(block_count, (0, 0));
@@ -120,6 +124,40 @@ impl Layout {
     }
 }
 
+fn rotate_entry_loop(superblock: &SuperBlock, blocks: &mut [BlockId]) {
+    let entry = superblock.entry();
+    let Some(entry_index) = blocks.iter().position(|&block| block == entry) else {
+        return;
+    };
+    let Some(&candidate) = blocks.get(entry_index + 1) else {
+        return;
+    };
+    let Some(TerminatorKind::Branch { taken, skipped, .. }) = superblock
+        .block(entry)
+        .and_then(|block| block.terminator())
+        .map(|terminator| terminator.kind())
+    else {
+        return;
+    };
+    if ![taken, skipped]
+        .into_iter()
+        .any(|target| matches!(target, BranchTarget::Block(edge) if edge.block() == candidate))
+        || superblock.is_cfg_root(candidate)
+    {
+        return;
+    }
+    let Some(TerminatorKind::Jump(backedge)) = superblock
+        .block(candidate)
+        .and_then(|block| block.terminator())
+        .map(|terminator| terminator.kind())
+    else {
+        return;
+    };
+    if backedge.block() == entry {
+        blocks.swap(entry_index, entry_index + 1);
+    }
+}
+
 fn reusable_immediate(
     superblock: &SuperBlock,
     inst: InstId,
@@ -198,5 +236,59 @@ mod tests {
             .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
 
         assert_eq!(layout.blocks(), &[entry, taken, skipped]);
+    }
+
+    #[test]
+    fn places_an_unconditional_loop_edge_on_fallthrough() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let entry = builder.entry();
+        let loop_head = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("loop head must build: {error:?}"));
+        let exit = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let condition = block
+            .immediate(source, Type::I32, 1)
+            .unwrap_or_else(|error| panic!("condition must build: {error:?}"));
+        let loop_edge = block
+            .edge(loop_head)
+            .unwrap_or_else(|error| panic!("loop edge must build: {error:?}"));
+        let exit_edge = block
+            .edge(exit)
+            .unwrap_or_else(|error| panic!("exit edge must build: {error:?}"));
+        block
+            .branch(Some(source), condition, loop_edge, exit_edge)
+            .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
+
+        let mut block = builder
+            .block(loop_head)
+            .unwrap_or_else(|error| panic!("loop head must open: {error:?}"));
+        let backedge = block
+            .edge(entry)
+            .unwrap_or_else(|error| panic!("backedge must build: {error:?}"));
+        block
+            .jump(Some(source), backedge)
+            .unwrap_or_else(|error| panic!("loop head must close: {error:?}"));
+        builder
+            .block(exit)
+            .unwrap_or_else(|error| panic!("exit must open: {error:?}"))
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must close: {error:?}"));
+
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let layout = Layout::new(&superblock, None, &BufferPool::default())
+            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+
+        assert_eq!(layout.blocks(), &[loop_head, entry, exit]);
     }
 }

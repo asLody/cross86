@@ -105,6 +105,10 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_blocks(&mut self) -> Result<(), CompileError> {
         let block_count = self.emitter.layout.blocks().len();
+        let entry = self.emitter.superblock.entry();
+        if self.emitter.layout.blocks().first().copied() != Some(entry) {
+            self.reserve(Branch::Always, Label::Block(entry))?;
+        }
         for layout_index in 0..block_count {
             let block = self.emitter.layout.blocks()[layout_index];
             self.emitter.prepare_block(block)?;
