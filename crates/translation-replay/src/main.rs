@@ -39,6 +39,10 @@ struct Args {
     #[arg(long, value_parser = parse_integer)]
     rip: Option<u64>,
 
+    /// Replay only units whose source map contains this guest RIP.
+    #[arg(long, value_parser = parse_integer)]
+    contains_rip: Option<u64>,
+
     /// List matching units and their recorded IR/code sizes.
     #[arg(long)]
     list: bool,
@@ -293,12 +297,7 @@ fn run() -> Result<(), String> {
         {
             match record {
                 Record::Header(recorded) => header = Some(recorded),
-                Record::Unit(unit)
-                    if args.unit.is_none_or(|sequence| sequence == unit.sequence)
-                        && args
-                            .rip
-                            .is_none_or(|guest_rip| guest_rip == unit.request.guest_rip) =>
-                {
+                Record::Unit(unit) if matches_unit(&args, &unit) => {
                     let captured = replay_unit(
                         path,
                         header.as_ref(),
@@ -398,12 +397,7 @@ fn export_corpus(args: &Args, root: &Path) -> Result<(), String> {
             };
             match record {
                 Record::Header(recorded) => header = Some(recorded),
-                Record::Unit(unit)
-                    if args.unit.is_none_or(|sequence| sequence == unit.sequence)
-                        && args
-                            .rip
-                            .is_none_or(|guest_rip| guest_rip == unit.request.guest_rip) =>
-                {
+                Record::Unit(unit) if matches_unit(args, &unit) => {
                     exporter.add(path, header.as_ref(), &unit)?;
                 }
                 Record::Unit(_) => {}
@@ -443,6 +437,18 @@ fn parse_integer(value: &str) -> Result<u64, String> {
                     .map_err(|error| format!("invalid hexadecimal integer: {error}"))
             },
         )
+}
+
+fn matches_unit(args: &Args, unit: &Unit) -> bool {
+    args.unit.is_none_or(|sequence| sequence == unit.sequence)
+        && args
+            .rip
+            .is_none_or(|guest_rip| guest_rip == unit.request.guest_rip)
+        && args.contains_rip.is_none_or(|guest_rip| {
+            unit.code_map
+                .iter()
+                .any(|mapping| mapping.guest_rip == guest_rip)
+        })
 }
 
 #[derive(Default)]
@@ -848,5 +854,47 @@ fn dummy_code_heap_platform() -> CodeHeapPlatform {
         begin_write_window: || {},
         end_write_window: || {},
         sync_instruction_visibility: |_, _| {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit() -> Unit {
+        let mut unit = Unit::default();
+        unit.sequence = 7;
+        unit.request.guest_rip = 0x1000;
+        unit.code_map = vec![
+            translation_trace::CodeMapping {
+                guest_rip: 0x1000,
+                host_word: 0,
+            },
+            translation_trace::CodeMapping {
+                guest_rip: 0x1010,
+                host_word: 4,
+            },
+        ];
+        unit
+    }
+
+    #[test]
+    fn distinguishes_entry_and_source_map_rip_filters() {
+        let entry = Args::try_parse_from(["translation-replay", "trace.bin", "--rip", "0x1000"])
+            .expect("entry filter");
+        let internal = Args::try_parse_from([
+            "translation-replay",
+            "trace.bin",
+            "--contains-rip",
+            "0x1010",
+        ])
+        .expect("source-map filter");
+        let internal_as_entry =
+            Args::try_parse_from(["translation-replay", "trace.bin", "--rip", "0x1010"])
+                .expect("internal entry filter");
+
+        assert!(matches_unit(&entry, &unit()));
+        assert!(matches_unit(&internal, &unit()));
+        assert!(!matches_unit(&internal_as_entry, &unit()));
     }
 }
