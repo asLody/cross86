@@ -787,6 +787,7 @@ impl RuntimeAbi {
             code_storage: storage,
             code_word_offset,
             guest_start: request.guest_rip,
+            guest_base: decoded.guest_start(),
             guest_end: decoded.guest_end(),
             instruction_count: u16::try_from(decoded.instruction_count()).unwrap_or(u16::MAX),
             exit_count,

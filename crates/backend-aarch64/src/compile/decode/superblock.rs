@@ -14,6 +14,7 @@ use super::address_set::AddressSet;
 use super::block::{BlockDecoder, DecodeStop, DecodedBlock};
 
 const MAX_FORWARD_BRANCH_DISTANCE: u64 = 16 * 1024;
+const MAX_BACKEDGE_DISTANCE: u64 = 128;
 
 pub(in crate::compile) struct DecodedSuperBlock {
     blocks: Vec<DecodedBlock>,
@@ -221,13 +222,18 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         }
         self.blocks.sort_unstable_by_key(DecodedBlock::start);
         let covered_ranges = covered_ranges(&self.blocks);
-        if self
+        if !self
             .blocks
-            .first()
-            .is_none_or(|block| block.start() != self.request.guest_rip)
+            .iter()
+            .any(|block| block.start() == self.request.guest_rip)
         {
             return Err(BackendError::EmptyBlock);
         }
+        let guest_start = self
+            .blocks
+            .first()
+            .map(DecodedBlock::start)
+            .ok_or(BackendError::EmptyBlock)?;
         let guest_end = self
             .blocks
             .iter()
@@ -238,7 +244,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             blocks: self.blocks,
             instructions: self.instructions,
             entrypoints: self.entrypoints,
-            guest_start: self.request.guest_rip,
+            guest_start,
             guest_end,
             instruction_count: self.instruction_count,
             covered_ranges,
@@ -306,10 +312,15 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             DecodeStop::ExternalFallthrough | DecodeStop::EndOfRange => {}
             DecodeStop::Control => match last.flow_control() {
                 FlowControl::ConditionalBranch => {
-                    // Keep cold compilation on one linear path. A taken target
-                    // already covered by that path is split into an internal block.
                     self.add_successor(next_ip, next_ip);
-                    self.split_covered_target(next_ip, last.near_branch_target());
+                    let target = last.near_branch_target();
+                    if target < self.request.guest_rip {
+                        self.add_successor(next_ip, target);
+                    } else {
+                        // Keep forward discovery linear. A target already
+                        // covered by that path still becomes an internal block.
+                        self.split_covered_target(next_ip, target);
+                    }
                 }
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                     self.add_successor(next_ip, last.near_branch_target());
@@ -344,7 +355,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
     }
 
     fn accepts_successor(&self, source_end: u64, target: u64) -> bool {
-        target >= self.request.guest_rip
+        target >= self.request.guest_rip.saturating_sub(MAX_BACKEDGE_DISTANCE)
             && target <= source_end.saturating_add(MAX_FORWARD_BRANCH_DISTANCE)
             && !self.rejected.contains(target)
     }
@@ -381,6 +392,7 @@ fn covered_ranges(blocks: &[DecodedBlock]) -> Vec<GuestRange> {
 
 #[cfg(test)]
 mod tests {
+    use runtime::code::BlockBudget;
     use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
     use super::*;
@@ -430,6 +442,33 @@ mod tests {
 
     fn decode_bytes(bytes: &[u8]) -> DecodedSuperBlock {
         try_decode_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn hot_decode_includes_a_nearby_backedge_before_the_primary() {
+        let start = 0x1000;
+        let bytes = &[
+            0xff, 0xc0, // inc eax
+            0x83, 0xf8, 0x0a, // cmp eax,10
+            0x75, 0xf9, // jne 0x1000
+            0xc3, // ret
+        ];
+        let decoded = decode(
+            CompileRequest::new(0x1002).with_budget(BlockBudget {
+                instruction_limit: 32,
+                block_limit: 8,
+            }),
+            &Code { start, bytes },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.guest_start(), 0x1000);
+        assert_eq!(decoded.guest_end(), 0x1008);
+        assert_eq!(decoded.blocks.len(), 3);
+        assert!(decoded.entrypoints.contains(0x1002));
+        assert!(!decoded.entrypoints.contains(0x1000));
     }
 
     #[test]

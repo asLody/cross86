@@ -20,6 +20,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) code_storage: CodeBufferState,
     pub(crate) code_word_offset: usize,
     pub guest_start: u64,
+    pub(crate) guest_base: u64,
     pub guest_end: u64,
     pub instruction_count: u16,
     pub(crate) exit_count: u16,

@@ -1134,6 +1134,40 @@ fn compiles_flag_backedge_with_pinned_gprs() {
 }
 
 #[test]
+fn compiles_hot_backedge_whose_target_precedes_the_primary() {
+    let output = compile_with(
+        &[
+            0x8b, 0x07, // mov eax,[rdi]
+            0x85, 0xc9, // test ecx,ecx
+            0x75, 0xfa, // jne 0x1000
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1002).with_budget(BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        }),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+
+    assert_eq!(output.guest_start(), 0x1002);
+    assert!(
+        output
+            .covered_ranges()
+            .iter()
+            .any(|range| range.start == 0x1000 && range.end == 0x1007)
+    );
+    assert_eq!(output.guest_base, 0x1000);
+    assert!(output.faults.iter().any(|fault| fault.guest_ip() == 0x1000));
+    assert!(
+        output
+            .entrypoints()
+            .iter()
+            .any(|entry| entry.guest_rip == 0x1002 && entry.is_primary())
+    );
+}
+
+#[test]
 fn fault_after_unique_flag_edge_uses_cold_arithmetic_operands() {
     let output = compile_multiblock(&[
         0x41, 0x83, 0xf9, 0x05, // cmp r9d, 5

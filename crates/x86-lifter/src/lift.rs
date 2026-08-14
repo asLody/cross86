@@ -90,9 +90,13 @@ pub fn lift_pooled_timed(
     }
     let input_at = read_counter(timer);
     let cfg = Cfg::build(blocks, mode, options.software_interrupt_abi)?;
+    let primary_index = blocks
+        .iter()
+        .position(|block| block.is_entrypoint())
+        .unwrap_or(0);
     let mut interrupt_blocks = vec![false; blocks.len()];
     if options.interrupt_polling {
-        if let Some(primary) = interrupt_blocks.first_mut() {
+        if let Some(primary) = interrupt_blocks.get_mut(primary_index) {
             *primary = true;
         }
         for (index, block) in blocks.iter().enumerate() {
@@ -110,9 +114,12 @@ pub fn lift_pooled_timed(
     let state_layout = GuestStateLayout::new(mode);
     let entry = builder.entry();
     let mut body_blocks = Vec::with_capacity(blocks.len());
-    body_blocks.push(entry);
-    for _ in 1..blocks.len() {
-        body_blocks.push(builder.create_block()?);
+    for index in 0..blocks.len() {
+        body_blocks.push(if index == primary_index {
+            entry
+        } else {
+            builder.create_block()?
+        });
     }
     builder.set_primary_block(entry)?;
     let setup_at = read_counter(timer);

@@ -155,7 +155,7 @@ fn publish_exceptions(
             body_word_offset: output.body_word_offset,
             frame_bytes: output.frame_bytes,
             return_byte_offset: output.epilogue_offset,
-            guest_start: output.guest_start,
+            guest_start: output.guest_base,
             guest_end: output.guest_end,
             instruction_count: output.instruction_count,
             faults: mem::take(&mut output.faults),
