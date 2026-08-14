@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
+use aarch64_ir::FlagArithmetic;
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
@@ -1130,6 +1131,50 @@ fn compiles_flag_backedge_with_pinned_gprs() {
     ]);
 
     assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn fault_after_unique_flag_edge_uses_cold_arithmetic_operands() {
+    let output = compile_multiblock(&[
+        0x41, 0x83, 0xf9, 0x05, // cmp r9d, 5
+        0x7d, 0x06, // jge exit
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0xa8, 0x01, // test al, 1
+        0xc3, // ret
+        0xc3, // exit: ret
+    ]);
+
+    assert!(output.flag_recipes().iter().any(|recipe| matches!(
+        recipe,
+        CompiledFlags::ArithmeticOperands {
+            operation: FlagArithmetic::Sub,
+            bits: 32,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn fault_after_unique_flag_edge_captures_overwritten_operand() {
+    let output = compile_multiblock(&[
+        0x41, 0x83, 0xf9, 0x05, // cmp r9d, 5
+        0x7d, 0x0c, // jge exit
+        0x41, 0xb9, 0x09, 0x00, 0x00, 0x00, // mov r9d, 9
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0xa8, 0x01, // test al, 1
+        0xc3, // ret
+        0xc3, // exit: ret
+    ]);
+
+    assert!(output.flag_recipes().iter().any(|recipe| matches!(
+        recipe,
+        CompiledFlags::ArithmeticOperands {
+            operation: FlagArithmetic::Sub,
+            lhs,
+            bits: 32,
+            ..
+        } if lhs.as_guest_gpr().is_none()
+    )));
 }
 
 #[test]

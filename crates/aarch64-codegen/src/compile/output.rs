@@ -487,6 +487,12 @@ pub enum CompiledFlags {
         preserve: FlagMask,
         native_carry_inverted: bool,
     },
+    ArithmeticOperands {
+        operation: FlagArithmetic,
+        lhs: RecoveryScalar,
+        rhs: RecoveryScalar,
+        bits: u8,
+    },
     Neg {
         result: RecoveryScalar,
         bits: u8,

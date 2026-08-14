@@ -365,6 +365,17 @@ impl<S: MachineState> RecoveryReader<'_, S> {
         if let Some((value, _)) = value.as_immediate(self.immediates) {
             return Ok(value);
         }
+        if let Some(index) = value.as_guest_gpr() {
+            let register = *crate::shared::abi::JIT_ABI
+                .guest
+                .gprs
+                .get(index as usize)
+                .ok_or(RecoveryError::InvalidMetadata)?;
+            return self
+                .machine
+                .gpr(register)
+                .ok_or(RecoveryError::MissingGpr(register));
+        }
         let (value, lsb, bits) = if let Some((register, lsb, bits)) = value.as_register() {
             (
                 self.machine

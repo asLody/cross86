@@ -17,9 +17,10 @@ use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuild
 use crate::LiftError;
 use crate::support::{is_terminator, requires_statepoint};
 
-use cfg::{Cfg, ExitValue, Transfer};
+use cfg::{Cfg, ExitValue, Flow, Target, Transfer};
 use context::LiftCtx;
 use edges::{Destination, Terminator, resolve_flow};
+use flags::FlagState;
 pub use input::DecodedBlock;
 use state::{GuestState, GuestStateLayout};
 
@@ -102,6 +103,8 @@ pub fn lift_pooled_timed(
         cfg.mark_backedge_targets(&mut interrupt_blocks)?;
     }
     let cfg_at = read_counter(timer);
+    let predecessor_counts = predecessor_counts(&cfg, blocks.len())?;
+    let mut entry_flags = vec![None; blocks.len()];
 
     let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
     let state_layout = GuestStateLayout::new(mode);
@@ -126,7 +129,8 @@ pub fn lift_pooled_timed(
             instructions.len()
         };
 
-        let mut state = GuestState::new(state_layout);
+        let flags = entry_flags[block_index].unwrap_or_else(FlagState::new);
+        let mut state = GuestState::new(state_layout, flags);
         let mut block = builder.block(body_blocks[block_index])?;
         let mut expected_ip = instructions[0].ip();
         let mut last_source = None;
@@ -200,6 +204,15 @@ pub fn lift_pooled_timed(
                 };
                 state.flags_mut().finish(&mut block, source)?;
                 state.flush(&mut block)?;
+                let edge_flags = state.edge_flags(&block);
+                propagate_flags(
+                    block_index,
+                    flow,
+                    edge_flags,
+                    blocks,
+                    &predecessor_counts,
+                    &mut entry_flags,
+                );
                 block.clear_statepoint();
                 match target {
                     Destination::Block(target) => {
@@ -227,6 +240,15 @@ pub fn lift_pooled_timed(
                     ctx.branch_condition()?
                 };
                 state.flush(&mut block)?;
+                let edge_flags = state.edge_flags(&block);
+                propagate_flags(
+                    block_index,
+                    flow,
+                    edge_flags,
+                    blocks,
+                    &predecessor_counts,
+                    &mut entry_flags,
+                );
                 block.clear_statepoint();
                 let taken = branch_target(&mut block, taken, transfer_value)?;
                 let skipped = branch_target(&mut block, skipped, transfer_value)?;
@@ -255,6 +277,65 @@ pub fn lift_pooled_timed(
             finish_detail: [0; 6],
         },
     ))
+}
+
+fn predecessor_counts(cfg: &Cfg<'_>, block_count: usize) -> Result<Vec<u16>, LiftError> {
+    let mut counts = vec![0_u16; block_count];
+    for source in 0..block_count {
+        match cfg.flow(source)? {
+            Flow::Jump { target, .. } => count_predecessor(target, &mut counts),
+            Flow::Branch { taken, skipped } => {
+                count_predecessor(taken, &mut counts);
+                if !same_block(taken, skipped) {
+                    count_predecessor(skipped, &mut counts);
+                }
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn count_predecessor(target: Target, counts: &mut [u16]) {
+    if let Target::Block(block) = target {
+        counts[block] = counts[block].saturating_add(1);
+    }
+}
+
+const fn same_block(lhs: Target, rhs: Target) -> bool {
+    matches!((lhs, rhs), (Target::Block(lhs), Target::Block(rhs)) if lhs == rhs)
+}
+
+fn propagate_flags(
+    source: usize,
+    flow: Flow,
+    flags: Option<FlagState>,
+    blocks: &[DecodedBlock<'_>],
+    predecessor_counts: &[u16],
+    entry_flags: &mut [Option<FlagState>],
+) {
+    let Some(flags) = flags else {
+        return;
+    };
+    let mut propagate = |target| {
+        let Target::Block(target) = target else {
+            return;
+        };
+        if target > source && predecessor_counts[target] == 1 && !blocks[target].is_entrypoint() {
+            entry_flags[target] = Some(flags);
+        }
+    };
+
+    match flow {
+        Flow::Jump {
+            target,
+            transfer: Transfer::None,
+        } => propagate(target),
+        Flow::Branch { taken, skipped } => {
+            propagate(taken);
+            propagate(skipped);
+        }
+        Flow::Jump { .. } => {}
+    }
 }
 
 #[inline]

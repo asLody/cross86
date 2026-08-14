@@ -1,6 +1,7 @@
 use aarch64_ir::{
     BranchCondition, ConditionCode, FlagArithmetic, FlagMask, FpCompareOp, IntegerSize,
-    NzcvCondition, ParityControl, RecoveryFlags, RmifControl, SourceId, Type, ValueId,
+    NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl, SourceId, StateSlot,
+    Type, ValueId,
 };
 
 use crate::LiftError;
@@ -35,6 +36,43 @@ impl FlagState {
 
     pub(super) const fn recovery(&self) -> RecoveryFlags {
         self.recovery
+    }
+
+    pub(super) const fn with_recovery(self, recovery: RecoveryFlags) -> Self {
+        Self { recovery, ..self }
+    }
+
+    pub(super) const fn uses_gpr(&self, index: u8) -> bool {
+        let RecoveryFlags::ArithmeticOperands { lhs, rhs, .. } = self.recovery else {
+            return false;
+        };
+        matches!(lhs, RecoverySource::State(StateSlot::Gpr(slot)) if slot == index)
+            || matches!(rhs, RecoverySource::State(StateSlot::Gpr(slot)) if slot == index)
+    }
+
+    pub(super) fn capture_gpr(&mut self, index: u8, value: ValueId) {
+        let RecoveryFlags::ArithmeticOperands {
+            operation,
+            mut lhs,
+            mut rhs,
+            bits,
+        } = self.recovery
+        else {
+            return;
+        };
+        let slot = StateSlot::Gpr(index);
+        if lhs == RecoverySource::State(slot) {
+            lhs = RecoverySource::value(value);
+        }
+        if rhs == RecoverySource::State(slot) {
+            rhs = RecoverySource::value(value);
+        }
+        self.recovery = RecoveryFlags::ArithmeticOperands {
+            operation,
+            lhs,
+            rhs,
+            bits,
+        };
     }
 
     pub(super) fn condition(

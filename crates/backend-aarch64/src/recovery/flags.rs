@@ -43,6 +43,20 @@ impl<S: MachineState> RecoveryReader<'_, S> {
                     (computed & !preserve) | (native & preserve)
                 }
             }
+            CompiledFlags::ArithmeticOperands {
+                operation,
+                lhs,
+                rhs,
+                bits,
+            } => {
+                let lhs = self.scalar(lhs)?;
+                let rhs = self.scalar(rhs)?;
+                let result = match operation {
+                    FlagArithmetic::Add => lhs.wrapping_add(rhs),
+                    FlagArithmetic::Sub => lhs.wrapping_sub(rhs),
+                };
+                arithmetic(operation, lhs, rhs, result, bits)?
+            }
             CompiledFlags::Neg { result, bits } => neg(self.scalar(result)?, bits)?,
             CompiledFlags::Logic { value, bits } => logic(self.scalar(value)?, bits)?,
             CompiledFlags::SignedMultiply { lhs, rhs, bits } => {

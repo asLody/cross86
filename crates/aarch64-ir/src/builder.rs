@@ -602,6 +602,12 @@ impl<'a> BlockBuilder<'a, Open> {
         (opcode == Opcode::Immediate).then(|| self.owner.superblock.instructions[inst].aux())
     }
 
+    #[must_use]
+    pub fn defining_operands(&self, value: ValueId) -> Option<&[ValueId]> {
+        let (_, inst) = self.defining_instruction(value)?;
+        self.owner.superblock.operands(inst)
+    }
+
     fn defining_instruction(&self, value: ValueId) -> Option<(Opcode, InstId)> {
         let ValueDef::Instruction { inst, result: 0 } =
             self.owner.superblock.value(value)?.definition()

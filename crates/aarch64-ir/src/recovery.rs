@@ -1,10 +1,36 @@
-use crate::{FlagMask, ShiftType, StateSlot, ValueId};
+use crate::{FlagMask, ShiftType, StateSlot, Type, ValueId};
 
 /// Source used to reconstruct guest state after a fault.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RecoverySource {
     Value(ValueId),
     State(StateSlot),
+    Immediate { value: u64, ty: Type },
+}
+
+impl RecoverySource {
+    #[must_use]
+    pub const fn value(value: ValueId) -> Self {
+        Self::Value(value)
+    }
+
+    #[must_use]
+    pub const fn state(slot: StateSlot) -> Self {
+        Self::State(slot)
+    }
+
+    #[must_use]
+    pub const fn immediate(value: u64, ty: Type) -> Self {
+        Self::Immediate { value, ty }
+    }
+
+    #[must_use]
+    pub const fn as_value(self) -> Option<ValueId> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::State(_) | Self::Immediate { .. } => None,
+        }
+    }
 }
 
 /// Guest state value reconstructed after a fault.
@@ -86,6 +112,12 @@ pub enum RecoveryFlags {
         preserve: FlagMask,
         native_carry_inverted: bool,
     },
+    ArithmeticOperands {
+        operation: FlagArithmetic,
+        lhs: RecoverySource,
+        rhs: RecoverySource,
+        bits: u8,
+    },
     Neg {
         result: ValueId,
         bits: u8,
@@ -120,6 +152,7 @@ impl RecoveryFlags {
         match self {
             Self::Native { .. } => FlagMask::ARITHMETIC,
             Self::Arithmetic { preserve, .. } => preserve,
+            Self::ArithmeticOperands { .. } => FlagMask::NONE,
             Self::Neg { .. } => FlagMask::NONE,
             Self::Logic { .. } => FlagMask::NONE,
             // The remaining arithmetic flags are architecturally undefined.
@@ -136,6 +169,14 @@ impl RecoveryFlags {
             Self::Arithmetic { result, rhs, .. } => {
                 visit(result);
                 visit(rhs);
+            }
+            Self::ArithmeticOperands { lhs, rhs, .. } => {
+                if let Some(value) = lhs.as_value() {
+                    visit(value);
+                }
+                if let Some(value) = rhs.as_value() {
+                    visit(value);
+                }
             }
             Self::Neg { result, .. } => visit(result),
             Self::Logic { value, .. } => visit(value),
@@ -162,6 +203,7 @@ impl RecoveryFlags {
         match self {
             Self::Native { .. } => [None, None, None],
             Self::Arithmetic { result, rhs, .. } => [Some(result), Some(rhs), None],
+            Self::ArithmeticOperands { lhs, rhs, .. } => [lhs.as_value(), rhs.as_value(), None],
             Self::Neg { result, .. } => [Some(result), None, None],
             Self::Logic { value, .. } => [Some(value), None, None],
             Self::SignedMultiply { lhs, rhs, .. } => [Some(lhs), Some(rhs), None],

@@ -259,6 +259,9 @@ fn verify_recoveries(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 crate::RecoverySource::State(_) => {
                     return Err(VerifyError::BadRecoveryTable);
                 }
+                crate::RecoverySource::Immediate { .. } => {
+                    return Err(VerifyError::BadRecoveryTable);
+                }
             }
         }
     }

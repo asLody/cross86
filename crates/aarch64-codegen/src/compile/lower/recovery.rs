@@ -26,7 +26,9 @@ pub(super) fn record(
         let value = match recovery.source() {
             RecoverySource::Value(value) => scalar(ctx, value)?,
             RecoverySource::State(StateSlot::Gpr(index)) => RecoveryScalar::guest_gpr(index),
-            RecoverySource::State(_) => return Err(CompileError::InvalidInstruction(ctx.inst)),
+            RecoverySource::State(_) | RecoverySource::Immediate { .. } => {
+                return Err(CompileError::InvalidInstruction(ctx.inst));
+            }
         };
         ctx.emitter.recovery_values.push(CompiledRecoveryValue::new(
             word_offset,
@@ -61,6 +63,17 @@ fn compile_flags(
             bits,
             preserve,
             native_carry_inverted,
+        },
+        RecoveryFlags::ArithmeticOperands {
+            operation,
+            lhs,
+            rhs,
+            bits,
+        } => CompiledFlags::ArithmeticOperands {
+            operation,
+            lhs: recovery_source(ctx, lhs)?,
+            rhs: recovery_source(ctx, rhs)?,
+            bits,
         },
         RecoveryFlags::Neg { result, bits } => CompiledFlags::Neg {
             result: scalar(ctx, result)?,
@@ -115,6 +128,21 @@ fn compile_flags(
             native_carry_inverted,
         },
     })
+}
+
+fn recovery_source(
+    ctx: &mut LowerCtx<'_, '_, '_>,
+    source: RecoverySource,
+) -> Result<RecoveryScalar, CompileError> {
+    match source {
+        RecoverySource::Value(value) => scalar(ctx, value),
+        RecoverySource::State(StateSlot::Gpr(index)) => Ok(RecoveryScalar::guest_gpr(index)),
+        RecoverySource::State(_) => Err(CompileError::InvalidInstruction(ctx.inst)),
+        RecoverySource::Immediate { value, ty } => {
+            RecoveryScalar::immediate(value, ty, &mut ctx.emitter.recovery_immediates)
+                .map_err(|()| CompileError::CodeTooLarge)
+        }
+    }
 }
 
 fn producer_is_hot(ctx: &LowerCtx<'_, '_, '_>, word: ValueId) -> bool {

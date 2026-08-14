@@ -1,5 +1,6 @@
 use aarch64_ir::{
-    GuestMode, RecoveryValue, SourceId, StateSlot, Type, ValueId, VectorConstantKind,
+    FlagMask, GuestMode, RecoveryFlags, RecoverySource, RecoveryValue, SourceId, StateSlot, Type,
+    ValueId, VectorConstantKind,
 };
 use iced_x86::Register;
 
@@ -71,7 +72,7 @@ pub(super) struct GuestState {
 }
 
 impl GuestState {
-    pub(super) const fn new(layout: GuestStateLayout) -> Self {
+    pub(super) const fn new(layout: GuestStateLayout, flags: FlagState) -> Self {
         Self {
             layout,
             source: None,
@@ -84,7 +85,7 @@ impl GuestState {
             ymm_high: [None; 16],
             zero_vector: None,
             vector_constants: [None; VectorConstantKind::COUNT],
-            flags: FlagState::new(),
+            flags,
             mxcsr: None,
             x87_control: None,
             fs_base: None,
@@ -101,6 +102,55 @@ impl GuestState {
 
     pub(super) const fn flags_mut(&mut self) -> &mut FlagState {
         &mut self.flags
+    }
+
+    pub(super) fn edge_flags(&self, block: &BlockBuilder<'_>) -> Option<FlagState> {
+        let RecoveryFlags::Arithmetic {
+            operation,
+            result,
+            rhs,
+            bits,
+            preserve,
+            ..
+        } = self.flags.recovery()
+        else {
+            return None;
+        };
+        if preserve != FlagMask::NONE {
+            return None;
+        }
+        let [lhs, defined_rhs] = block.defining_operands(result)? else {
+            return None;
+        };
+        if *defined_rhs != rhs {
+            return None;
+        }
+        let recovery = RecoveryFlags::ArithmeticOperands {
+            operation,
+            lhs: self.recovery_source(block, *lhs)?,
+            rhs: self.recovery_source(block, rhs)?,
+            bits,
+        };
+        Some(self.flags.with_recovery(recovery))
+    }
+
+    fn recovery_source(&self, block: &BlockBuilder<'_>, value: ValueId) -> Option<RecoverySource> {
+        if let Some(index) = self
+            .gprs
+            .iter()
+            .position(|&candidate| candidate == Some(value))
+        {
+            return Some(RecoverySource::state(StateSlot::Gpr(index as u8)));
+        }
+        if let Some(index) = self.subregisters.iter().position(|views| {
+            views[0] == Some(value) || views[2] == Some(value) || views[3] == Some(value)
+        }) {
+            return Some(RecoverySource::state(StateSlot::Gpr(index as u8)));
+        }
+        Some(RecoverySource::immediate(
+            block.immediate_value(value)?,
+            block.value_type(value)?,
+        ))
     }
 
     fn write_state(
@@ -252,7 +302,7 @@ impl GuestState {
                 block.insert(source, full, value, view.state_ty(), index)?
             }
         };
-        self.commit_gpr(block, view, value)
+        self.commit_gpr(block, source, view, value)
     }
 
     pub(super) fn write_gpr_if(
@@ -275,15 +325,20 @@ impl GuestState {
             }
         };
         let value = block.select(source, condition, written, previous, view.state_ty())?;
-        self.commit_gpr(block, view, value)
+        self.commit_gpr(block, source, view, value)
     }
 
     fn commit_gpr(
         &mut self,
         block: &mut BlockBuilder<'_>,
+        source: SourceId,
         view: GprView,
         value: ValueId,
     ) -> Result<(), LiftError> {
+        if self.flags.uses_gpr(view.index()) {
+            let previous = self.full_gpr(block, source, view.full())?;
+            self.flags.capture_gpr(view.index(), previous);
+        }
         self.subregisters[usize::from(view.index())] = [None; 4];
         let index = view.index() as usize;
         self.gprs[index] = Some(value);
