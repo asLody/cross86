@@ -2,7 +2,7 @@ use aarch64_asm::{AssembleError, BranchRelocKind, CodeWriter, enc, jit, patch_re
 use core::num::NonZeroU32;
 
 use aarch64_ir::{
-    AccessSize, Alignment, ArenaId, CacheLineAccess, CacheLineOp, CachePolicy, ElementSize, FaultMode,
+    AccessSize, Alignment, CacheLineAccess, CacheLineOp, CachePolicy, ElementSize, FaultMode,
     FenceKind, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand,
     MemoryOrder, PrefetchKind, RestartMode, StateSlot, StringCompareAccess, StringRepeat,
     StringScanAccess, ValueId, VectorElementMemory,
@@ -2056,202 +2056,6 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn push_pair(
-        &mut self,
-        next_address: ValueId,
-        first_next: ValueId,
-        first_stored: ValueId,
-        second_stored: ValueId,
-        first_value: ValueId,
-        second_value: ValueId,
-        address: ValueId,
-        first_position: usize,
-    ) -> Result<(), CompileError> {
-        let access = self.memory_access()?;
-        let size = ScalarSize::from_access(access.size())
-            .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !matches!(size, ScalarSize::Dword | ScalarSize::Qword) {
-            return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        let address_width = width(self.value_type(next_address)?)?;
-        let value_width = width(self.value_type(first_value)?)?;
-        let pair_offset = -i32::from(access.size().bytes()) * 2;
-        let (dst, spill) = self.output_or_scratch(next_address)?;
-        let second_position = self.position;
-        self.position = first_position;
-        self.rewind_inputs();
-        let address = self.input(address, address_width)?;
-        let first = self.input(first_value, value_width)?;
-        self.position = second_position;
-        self.rewind_inputs();
-        let second = self.input(second_value, value_width)?;
-        let mut first = first;
-        let mut second = second;
-        if first == address {
-            let copy = self.scratch.take()?;
-            emit_move(&mut self.emitter.writer, value_width, copy, first)?;
-            first = copy;
-        }
-        if second == address || second == first {
-            let copy = self.scratch.take()?;
-            emit_move(&mut self.emitter.writer, value_width, copy, second)?;
-            second = copy;
-        }
-
-        let fault = if dst == address {
-            self.emit_stp_pre(value_width, second, first, dst, pair_offset)?
-        } else if dst == first || dst == second {
-            let fault =
-                self.emit_stp_unscaled(value_width, second, first, address, pair_offset)?;
-            let amount = i64::from(-pair_offset);
-            let writer = &mut self.emitter.writer;
-            match address_width {
-                Width::W32 => jit!(writer; sub W(dst.index()), W(address.index()), amount)?,
-                Width::X64 => jit!(writer; sub X(dst.index()), X(address.index()), amount)?,
-            }
-            fault
-        } else {
-            emit_move(&mut self.emitter.writer, address_width, dst, address)?;
-            self.emit_stp_pre(value_width, second, first, dst, pair_offset)?
-        };
-        self.record_memory(fault, MemoryAccessKind::Store, access)?;
-        self.finish(dst, spill)?;
-
-        if first_next_is_live_after_pair(self.emitter, first_next, self.inst) {
-            let (out, spill) = self.output(first_next)?;
-            let step = i64::from(access.size().bytes());
-            let writer = &mut self.emitter.writer;
-            match address_width {
-                Width::W32 => jit!(writer; add W(out.index()), W(dst.index()), step)?,
-                Width::X64 => jit!(writer; add X(out.index()), X(dst.index()), step)?,
-            }
-            self.finish(out, spill)?;
-        }
-        if self.needed(first_stored) {
-            let (out, spill) = self.output(first_stored)?;
-            emit_move(&mut self.emitter.writer, value_width, out, first)?;
-            self.finish(out, spill)?;
-        }
-        if self.needed(second_stored) {
-            let (out, spill) = self.output(second_stored)?;
-            emit_move(&mut self.emitter.writer, value_width, out, second)?;
-            self.finish(out, spill)?;
-        }
-        Ok(())
-    }
-
-    fn emit_stp_pre(
-        &mut self,
-        width: Width,
-        low: Gpr,
-        high: Gpr,
-        base: Gpr,
-        offset: i32,
-    ) -> Result<u32, CompileError> {
-        let fault = self.position()?;
-        let writer = &mut self.emitter.writer;
-        let offset = i64::from(offset);
-        match width {
-            Width::W32 => {
-                jit!(writer; stp W(low.index()), W(high.index()), [X(base.index()), #offset]!)
-            }
-            Width::X64 => {
-                jit!(writer; stp X(low.index()), X(high.index()), [X(base.index()), #offset]!)
-            }
-        }?;
-        Ok(fault)
-    }
-
-    fn emit_stp_unscaled(
-        &mut self,
-        width: Width,
-        low: Gpr,
-        high: Gpr,
-        base: Gpr,
-        offset: i32,
-    ) -> Result<u32, CompileError> {
-        let fault = self.position()?;
-        let writer = &mut self.emitter.writer;
-        let offset = i64::from(offset);
-        match width {
-            Width::W32 => {
-                jit!(writer; stp W(low.index()), W(high.index()), [X(base.index()), #offset])
-            }
-            Width::X64 => {
-                jit!(writer; stp X(low.index()), X(high.index()), [X(base.index()), #offset])
-            }
-        }?;
-        Ok(fault)
-    }
-
-    pub(super) fn pop_pair(
-        &mut self,
-        next_address: ValueId,
-        _first_next: ValueId,
-        first_value: ValueId,
-        second_value: ValueId,
-        address: ValueId,
-        first_position: usize,
-        first_inst: InstId,
-    ) -> Result<(), CompileError> {
-        let access = self.memory_access()?;
-        let size = ScalarSize::from_access(access.size())
-            .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !matches!(size, ScalarSize::Dword | ScalarSize::Qword) {
-            return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        let address_width = width(self.value_type(next_address)?)?;
-        let value_width = width(self.value_type(first_value)?)?;
-        let pair_offset = i32::from(access.size().bytes()) * 2;
-        let (dst, spill) = self.output_or_scratch(next_address)?;
-        let second_position = self.position;
-        let second_inst = self.inst;
-        self.position = first_position;
-        self.inst = first_inst;
-        self.emitter.current_inst = Some(first_inst);
-        self.emitter.current_position = Some(first_position);
-        self.rewind_inputs();
-        let address = self.input(address, address_width)?;
-        let (first, first_spill) = self.output_or_scratch(first_value)?;
-        self.position = second_position;
-        self.inst = second_inst;
-        self.emitter.current_inst = Some(second_inst);
-        self.emitter.current_position = Some(second_position);
-        self.rewind_inputs();
-        let (second, second_spill) = self.output_or_scratch(second_value)?;
-        if first == second || dst != address || dst == first || dst == second {
-            return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        let fault = self.emit_ldp_post(value_width, first, second, dst, pair_offset)?;
-        self.record_memory(fault, MemoryAccessKind::Load, access)?;
-        self.finish(dst, spill)?;
-        self.finish(first, first_spill)?;
-        self.finish(second, second_spill)?;
-        Ok(())
-    }
-
-    fn emit_ldp_post(
-        &mut self,
-        width: Width,
-        low: Gpr,
-        high: Gpr,
-        base: Gpr,
-        offset: i32,
-    ) -> Result<u32, CompileError> {
-        let fault = self.position()?;
-        let writer = &mut self.emitter.writer;
-        let offset = i64::from(offset);
-        match width {
-            Width::W32 => {
-                jit!(writer; ldp W(low.index()), W(high.index()), [X(base.index())], #offset)
-            }
-            Width::X64 => {
-                jit!(writer; ldp X(low.index()), X(high.index()), [X(base.index())], #offset)
-            }
-        }?;
-        Ok(fault)
-    }
-
     pub(super) fn pop(
         &mut self,
         next_address: ValueId,
@@ -3528,54 +3332,16 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     fn memory_access(&self) -> Result<MemoryAccess, CompileError> {
-        instruction_access(self.emitter, self.inst)
-    }
-}
-
-pub(super) fn first_next_is_live_after_pair(
-    emitter: &super::Emitter<'_, '_>,
-    first_next: ValueId,
-    second_inst: InstId,
-) -> bool {
-    emitter.superblock.instruction_slice().iter().enumerate().any(|(index, instruction)| {
-        let inst = InstId::from_index(index).unwrap_or(second_inst);
-        if inst == second_inst {
-            return false;
-        }
-        if instruction.opcode() == aarch64_ir::Opcode::WriteState {
-            let slot = StateSlot::decode(instruction.aux());
-            let value = emitter
-                .superblock
-                .operands(inst)
-                .and_then(|operands| operands.first().copied());
-            if value == Some(first_next) && slot == Some(StateSlot::Gpr(4)) {
-                return false;
-            }
-        }
-        emitter
+        let raw = u32::try_from(self.aux())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        self.emitter
             .superblock
-            .operands(inst)
-            .is_some_and(|operands| operands.contains(&first_next))
-    })
-}
-
-pub(super) fn instruction_access(
-    emitter: &super::Emitter<'_, '_>,
-    inst: InstId,
-) -> Result<MemoryAccess, CompileError> {
-    let instruction = emitter
-        .superblock
-        .instruction(inst)
-        .ok_or(CompileError::InvalidInstruction(inst))?;
-    let raw = u32::try_from(instruction.aux())
-        .ok()
-        .and_then(NonZeroU32::new)
-        .ok_or(CompileError::InvalidInstruction(inst))?;
-    emitter
-        .superblock
-        .memory_access(MemoryId::from_raw(raw))
-        .copied()
-        .ok_or(CompileError::InvalidInstruction(inst))
+            .memory_access(MemoryId::from_raw(raw))
+            .copied()
+            .ok_or(CompileError::InvalidInstruction(self.inst))
+    }
 }
 
 fn needs_alignment_patch(access: MemoryAccess) -> bool {
