@@ -347,7 +347,7 @@ fn emit_block_instructions<B: StateBindings>(
             emitter.emit_allocation_moves(position)?;
             continue;
         }
-        let grouped = instruction.opcode() == Opcode::ReadState
+        let grouped = matches!(instruction.opcode(), Opcode::ReadState | Opcode::WriteState)
             && !emitter.allocation.has_moves_before(position)
             && instructions
                 .peek()
@@ -385,7 +385,11 @@ fn emit_block_instructions<B: StateBindings>(
             writes.push((next_position, next));
         }
         emitter.mark_source(instruction.source())?;
-        state::read_batch(emitter, bindings, &writes)?;
+        if instruction.opcode() == Opcode::ReadState {
+            state::read_batch(emitter, bindings, &writes)?;
+        } else {
+            state::write_batch(emitter, bindings, &writes)?;
+        }
     }
     Ok(())
 }

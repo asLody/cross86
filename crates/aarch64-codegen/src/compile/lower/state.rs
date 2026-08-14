@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use aarch64_asm::{CodeWriter, jit};
 use aarch64_ir::{InstId, StateSlot, Type, ValueId};
 
@@ -61,12 +63,76 @@ pub(super) fn read_batch<B: StateBindings>(
     Ok(())
 }
 
+pub(super) fn write_batch<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    writes: &[(usize, InstId)],
+) -> Result<(), CompileError> {
+    let mut vector_stores = Vec::new();
+    for &(position, inst) in writes {
+        emitter.current_inst = Some(inst);
+        emitter.current_position = Some(position);
+        let instruction = emitter
+            .superblock
+            .instruction(inst)
+            .ok_or(CompileError::InvalidInstruction(inst))?;
+        let value = *emitter
+            .superblock
+            .operands(inst)
+            .and_then(|operands| operands.first())
+            .ok_or(CompileError::InvalidInstruction(inst))?;
+        let ty = emitter
+            .superblock
+            .value(value)
+            .map(|record| record.ty())
+            .ok_or(CompileError::InvalidValue(value))?;
+        let slot =
+            StateSlot::decode(instruction.aux()).ok_or(CompileError::InvalidInstruction(inst))?;
+        if slot == StateSlot::Flags || ty == Type::Flags {
+            return Err(CompileError::UnsupportedType(ty));
+        }
+        match ty {
+            Type::V128 => match vector_binding(bindings, slot, ty)? {
+                StateBinding::Register(destination) => {
+                    emit_vector_store_run(emitter, &mut vector_stores)?;
+                    let source = resolve_vector(emitter, value)?;
+                    vector::emit_move(&mut emitter.writer, destination, source)?;
+                }
+                StateBinding::Memory(offset) => {
+                    let source = resolve_vector(emitter, value)?;
+                    vector_stores.push(VectorStore { offset, source });
+                }
+            },
+            _ => {
+                emit_vector_store_run(emitter, &mut vector_stores)?;
+                match gpr_binding(bindings, slot, ty)? {
+                    StateBinding::Register(destination) => {
+                        write_gpr_register(emitter, value, ty, destination)?;
+                    }
+                    StateBinding::Memory(offset) => publish(
+                        emitter,
+                        value,
+                        ty,
+                        offset,
+                        emitter.config.gprs.scratch,
+                    )?,
+                }
+            }
+        }
+    }
+    emit_vector_store_run(emitter, &mut vector_stores)?;
+    emitter.current_inst = None;
+    emitter.current_position = None;
+    Ok(())
+}
+
 pub(super) fn write_exit_state<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,
     block: aarch64_ir::BlockId,
 ) -> Result<(), CompileError> {
     let superblock = emitter.superblock;
+    let mut vector_stores = Vec::new();
     for &write in superblock.exit_state(block) {
         let value = write.value();
         let ty = emitter
@@ -74,20 +140,25 @@ pub(super) fn write_exit_state<B: StateBindings>(
             .value(value)
             .map(|value| value.ty())
             .ok_or(CompileError::InvalidValue(value))?;
-        let memory = match ty {
+        match ty {
             Type::V128 => match vector_binding(bindings, write.slot(), ty)? {
-                StateBinding::Register(_) => None,
-                StateBinding::Memory(offset) => Some(offset),
+                StateBinding::Register(_) => {
+                    emit_vector_store_run(emitter, &mut vector_stores)?;
+                }
+                StateBinding::Memory(offset) => {
+                    let source = resolve_vector(emitter, value)?;
+                    vector_stores.push(VectorStore { offset, source });
+                }
             },
-            _ => match gpr_binding(bindings, write.slot(), ty)? {
-                StateBinding::Register(_) => None,
-                StateBinding::Memory(offset) => Some(offset),
-            },
-        };
-        if let Some(offset) = memory {
-            publish(emitter, value, ty, offset, emitter.config.gprs.scratch)?;
+            _ => {
+                emit_vector_store_run(emitter, &mut vector_stores)?;
+                if let StateBinding::Memory(offset) = gpr_binding(bindings, write.slot(), ty)? {
+                    publish(emitter, value, ty, offset, emitter.config.gprs.scratch)?;
+                }
+            }
         }
     }
+    emit_vector_store_run(emitter, &mut vector_stores)?;
 
     let mut copies = ParallelCopy::new();
     for &write in superblock.exit_state(block) {
@@ -490,7 +561,7 @@ pub(super) fn publish(
     let stored = emitter.storage(value);
     let location = emitter.location(stored);
     match ty {
-        Type::V128 => publish_vector(emitter, value, location, offset),
+        Type::V128 => publish_vector(emitter, value, offset),
         _ => publish_gpr(emitter, stored, ty, location, offset, gpr_scratch),
     }
 }
@@ -539,14 +610,19 @@ fn publish_gpr(
     )
 }
 
-fn publish_vector(
+#[derive(Copy, Clone)]
+struct VectorStore {
+    offset: StateOffset,
+    source: VectorRegister,
+}
+
+fn resolve_vector(
     emitter: &mut Emitter<'_, '_>,
     value: ValueId,
-    location: Option<Location>,
-    offset: StateOffset,
-) -> Result<(), CompileError> {
-    let source = match location {
-        Some(Location::Vector(register)) => register,
+) -> Result<VectorRegister, CompileError> {
+    let stored = emitter.storage(value);
+    match emitter.location(stored) {
+        Some(Location::Vector(register)) => Ok(register),
         Some(Location::Spill(slot)) => {
             let mut scratch = emitter.config.vectors.scratch;
             let register = scratch
@@ -558,10 +634,134 @@ fn publish_vector(
                 register,
                 slot,
             )?;
-            register
+            Ok(register)
         }
-        Some(Location::Gpr(_)) | None => return Err(CompileError::InvalidValue(value)),
-    };
+        Some(Location::Gpr(_)) | None => Err(CompileError::InvalidValue(value)),
+    }
+}
+
+fn write_gpr_register(
+    emitter: &mut Emitter<'_, '_>,
+    value: ValueId,
+    ty: Type,
+    destination: Gpr,
+) -> Result<(), CompileError> {
+    let width = width(ty)?;
+    let stored = emitter.storage(value);
+    match emitter.location(stored) {
+        Some(Location::Gpr(source)) => {
+            emit_gpr_move(&mut emitter.writer, width, destination, source)
+        }
+        Some(Location::Spill(spill)) => emit_spill_load(
+            &mut emitter.writer,
+            emitter.config.spill_offset,
+            destination,
+            spill,
+        ),
+        Some(Location::Vector(_)) => Err(CompileError::UnsupportedType(ty)),
+        None => {
+            let constant = immediate(emitter.superblock, stored)
+                .ok_or_else(|| emitter.missing_location(value))?;
+            emit_constant(&mut emitter.writer, width, destination, constant).map_err(Into::into)
+        }
+    }
+}
+
+fn simd_stp_offset_ok(byte_offset: u32) -> bool {
+    byte_offset % 16 == 0 && byte_offset / 16 <= 63
+}
+
+fn emit_vector_store_run(
+    emitter: &mut Emitter<'_, '_>,
+    stores: &mut Vec<VectorStore>,
+) -> Result<(), CompileError> {
+    if stores.is_empty() {
+        return Ok(());
+    }
+    stores.sort_by_key(|store| store.offset.get());
+    let base = emitter.config.state_base;
+    let mut index = 0;
+    while index < stores.len() {
+        let first = stores[index];
+        let pair = stores.get(index + 1).copied().filter(|next| {
+            next.offset
+                .get()
+                .checked_sub(first.offset.get())
+                .is_some_and(|delta| delta == 16)
+        });
+        if let Some(second) = pair {
+            if simd_stp_offset_ok(first.offset.get()) {
+                let offset = i64::from(first.offset.get());
+                jit!(&mut emitter.writer;
+                    stp Q(first.source.index()), Q(second.source.index()), [X(base.index()), #offset]
+                )?;
+                index += 2;
+                continue;
+            }
+            let remaining = stores.len() - index;
+            if remaining >= 4 {
+                let tmp = emitter
+                    .config
+                    .gprs
+                    .scratch
+                    .iter()
+                    .next()
+                    .ok_or_else(CompileError::insufficient_scratch)?;
+                add_state_base(
+                    &mut emitter.writer,
+                    tmp,
+                    base,
+                    first.offset.get(),
+                )?;
+                let origin = first.offset.get();
+                while index + 1 < stores.len() {
+                    let left = stores[index];
+                    let right = stores[index + 1];
+                    let relative = match left.offset.get().checked_sub(origin) {
+                        Some(offset) if simd_stp_offset_ok(offset) => offset,
+                        _ => break,
+                    };
+                    if right.offset.get().checked_sub(left.offset.get()) != Some(16) {
+                        break;
+                    }
+                    let offset = i64::from(relative);
+                    jit!(&mut emitter.writer;
+                        stp Q(left.source.index()), Q(right.source.index()), [X(tmp.index()), #offset]
+                    )?;
+                    index += 2;
+                }
+                continue;
+            }
+        }
+        store_vector(&mut emitter.writer, base, first.offset, first.source)?;
+        index += 1;
+    }
+    stores.clear();
+    Ok(())
+}
+
+fn add_state_base(
+    writer: &mut CodeWriter<'_>,
+    dst: Gpr,
+    base: Gpr,
+    offset: u32,
+) -> Result<(), CompileError> {
+    if offset <= 4_095 {
+        let offset = i64::from(offset);
+        jit!(writer; add X(dst.index()), X(base.index()), #offset)?;
+        return Ok(());
+    }
+    emit_constant(writer, Width::X64, dst, i64::from(offset))?;
+    jit!(writer; add X(dst.index()), X(base.index()), X(dst.index()))?;
+    Ok(())
+}
+
+fn publish_vector(
+    emitter: &mut Emitter<'_, '_>,
+    value: ValueId,
+    offset: StateOffset,
+) -> Result<(), CompileError> {
+    let source = resolve_vector(emitter, value)?;
     store_vector(
         &mut emitter.writer,
         emitter.config.state_base,
