@@ -1131,54 +1131,83 @@ impl LowerCtx<'_, '_, '_> {
             (self.scratch.take()?, None)
         };
 
-        self.emit_fp_to_int(operation, RoundForm::Scalar, width, input, |this| {
-            if this
+        if self.emitter.config.fp_exception_mask.is_none() {
+            let saved_nzcv = if self
                 .emitter
                 .config
                 .features
                 .contains(Aarch64Features::FRINTTS)
             {
-                let rounded = this.vector_scratch.take()?;
-                emit_sized_round(this.writer(), operation, width, rounded, input)?;
-                emit_fp_to_signed(this.writer(), operation.size(), width, dst, rounded)?;
+                None
             } else {
-                let input = match operation.rounding() {
-                    FpRoundingMode::TowardZero => input,
-                    FpRoundingMode::Current => {
-                        let rounded = this.vector_scratch.take()?;
-                        emit_current_round(this.writer(), operation.size(), rounded, input)?;
-                        rounded
-                    }
-                };
-                let limit = this.vector_scratch.take()?;
-                let bits = this.scratch.take()?;
-                let bits_width = match operation.size() {
-                    FpSize::F32 => Width::W32,
-                    FpSize::F64 => Width::X64,
-                };
-                emit_constant(
-                    this.writer(),
-                    bits_width,
-                    bits,
-                    signed_limit_bits(operation.size(), width),
-                )?;
-                emit_bits_to_fp(this.writer(), operation.size(), limit, bits)?;
-                emit_fp_to_signed(this.writer(), operation.size(), width, dst, input)?;
-                emit_compare(
-                    this.writer(),
-                    operation.size(),
-                    FpCompareKind::Quiet,
-                    limit,
-                    input,
-                )?;
-                emit_constant(this.writer(), width, bits, signed_indefinite(width))?;
-                emit_valid_or_indefinite(this.writer(), width, dst, bits)?;
+                let saved = self.scratch.take()?;
+                jit!(self.writer(); mrs X(saved.index()), S3_3_C4_C2_0)?;
+                Some(saved)
+            };
+            self.emit_fp_to_signed_result(operation, width, input, dst)?;
+            if let Some(saved) = saved_nzcv {
+                jit!(self.writer(); msr S3_3_C4_C2_0, X(saved.index()))?;
             }
-            Ok(())
+            return self.finish(dst, spill);
+        }
+
+        self.emit_fp_to_int(operation, RoundForm::Scalar, width, input, |this| {
+            this.emit_fp_to_signed_result(operation, width, input, dst)
         })?;
 
         self.check_fp_exception()?;
         self.finish(dst, spill)
+    }
+
+    fn emit_fp_to_signed_result(
+        &mut self,
+        operation: FpToIntOp,
+        width: Width,
+        input: VectorRegister,
+        dst: Gpr,
+    ) -> Result<(), CompileError> {
+        if self
+            .emitter
+            .config
+            .features
+            .contains(Aarch64Features::FRINTTS)
+        {
+            let rounded = self.vector_scratch.take()?;
+            emit_sized_round(self.writer(), operation, width, rounded, input)?;
+            return emit_fp_to_signed(self.writer(), operation.size(), width, dst, rounded);
+        }
+
+        let input = match operation.rounding() {
+            FpRoundingMode::TowardZero => input,
+            FpRoundingMode::Current => {
+                let rounded = self.vector_scratch.take()?;
+                emit_current_round(self.writer(), operation.size(), rounded, input)?;
+                rounded
+            }
+        };
+        let limit = self.vector_scratch.take()?;
+        let bits = self.scratch.take()?;
+        let bits_width = match operation.size() {
+            FpSize::F32 => Width::W32,
+            FpSize::F64 => Width::X64,
+        };
+        emit_constant(
+            self.writer(),
+            bits_width,
+            bits,
+            signed_limit_bits(operation.size(), width),
+        )?;
+        emit_bits_to_fp(self.writer(), operation.size(), limit, bits)?;
+        emit_fp_to_signed(self.writer(), operation.size(), width, dst, input)?;
+        emit_compare(
+            self.writer(),
+            operation.size(),
+            FpCompareKind::Quiet,
+            limit,
+            input,
+        )?;
+        emit_constant(self.writer(), width, bits, signed_indefinite(width))?;
+        emit_valid_or_indefinite(self.writer(), width, dst, bits)
     }
 
     pub(in crate::compile::lower) fn fp_compare(
