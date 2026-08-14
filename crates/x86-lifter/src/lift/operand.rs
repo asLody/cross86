@@ -1,7 +1,7 @@
 use aarch64_ir::{
-    AccessSize, Alignment, FaultMode, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand,
-    MemoryOrder, RestartMode, Shift, ShiftType, StateSlot, Type, ValueId, VectorElementMemory,
-    VectorLane,
+    AccessSize, Alignment, AtomicCompareExchangeMemOperands, AtomicCompareExchangePairMemOperands,
+    FaultMode, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand, MemoryOrder, RestartMode,
+    Shift, ShiftType, StateSlot, Type, ValueId, VectorElementMemory, VectorLane,
 };
 use iced_x86::{CodeSize, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
@@ -208,10 +208,12 @@ impl Destination {
         ctx.block
             .atomic_compare_exchange_mem(
                 ctx.source,
-                expected,
-                replacement,
-                memory.address.base,
-                memory.address.index,
+                AtomicCompareExchangeMemOperands {
+                    expected,
+                    replacement,
+                    base: memory.address.base,
+                    index: memory.address.index,
+                },
                 memory.ty,
                 memory.address.operand,
             )
@@ -229,12 +231,14 @@ impl Destination {
         };
         let results = ctx.block.atomic_compare_exchange_pair_mem(
             ctx.source,
-            expected[0],
-            expected[1],
-            replacement[0],
-            replacement[1],
-            memory.address.base,
-            memory.address.index,
+            AtomicCompareExchangePairMemOperands {
+                expected_low: expected[0],
+                expected_high: expected[1],
+                replacement_low: replacement[0],
+                replacement_high: replacement[1],
+                base: memory.address.base,
+                index: memory.address.index,
+            },
             memory.address.operand,
         )?;
         Ok(results.into_array())

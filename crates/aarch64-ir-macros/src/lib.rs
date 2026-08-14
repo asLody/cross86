@@ -39,6 +39,14 @@ struct TypeVariable {
     types: Vec<Ident>,
 }
 
+struct BuilderExpansion {
+    operand_struct: Option<proc_macro2::TokenStream>,
+    method: proc_macro2::TokenStream,
+}
+
+// `&mut self` occupies the seventh conventional method parameter.
+const MAX_FLAT_BUILDER_PARAMETERS: usize = 6;
+
 impl Parse for Aux {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         Ok(Self {
@@ -196,8 +204,14 @@ fn expand_ops(input: OpSet) -> Result<proc_macro2::TokenStream> {
         .filter(|op| !op.attrs.iter().any(|attr| attr.path().is_ident("variadic")))
         .map(builder)
         .collect::<Result<Vec<_>>>()?;
+    let operand_structs = builders
+        .iter()
+        .filter_map(|builder| builder.operand_struct.as_ref());
+    let builder_methods = builders.iter().map(|builder| &builder.method);
 
     Ok(quote! {
+        #(#operand_structs)*
+
         #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
         #[repr(u16)]
         pub enum Opcode {
@@ -262,7 +276,7 @@ fn expand_ops(input: OpSet) -> Result<proc_macro2::TokenStream> {
         }
 
         impl<'a> crate::builder::BlockBuilder<'a, crate::builder::Open> {
-            #(#builders)*
+            #(#builder_methods)*
         }
     })
 }
@@ -512,7 +526,7 @@ fn coalesced_operand_indices(op: &Op) -> Result<Vec<Option<usize>>> {
     Ok(affinities)
 }
 
-fn builder(op: &Op) -> Result<proc_macro2::TokenStream> {
+fn builder(op: &Op) -> Result<BuilderExpansion> {
     let variant = &op.name;
     let method = format_ident!(
         "{}",
@@ -628,12 +642,36 @@ fn builder(op: &Op) -> Result<proc_macro2::TokenStream> {
             )
         }
     };
+    let parameter_count =
+        1 + operands.len() + usize::from(result_parameter.is_some()) + usize::from(aux.is_some());
+    let grouped = parameter_count > MAX_FLAT_BUILDER_PARAMETERS;
+    let operand_type = format_ident!("{variant}Operands");
+    let operand_struct = grouped.then(|| {
+        let doc = format!("Operands for [`Opcode::{variant}`].");
+        quote! {
+            #[doc = #doc]
+            #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+            pub struct #operand_type {
+                #(pub #operands: crate::ValueId),*
+            }
+        }
+    });
+    let unpack = grouped.then(|| {
+        quote! {
+            let #operand_type { #(#operands),* } = operands;
+        }
+    });
+
     let mut parameters = vec![quote!(source: crate::SourceId)];
-    parameters.extend(
-        operands
-            .iter()
-            .map(|operand| quote!(#operand: crate::ValueId)),
-    );
+    if grouped {
+        parameters.push(quote!(operands: #operand_type));
+    } else {
+        parameters.extend(
+            operands
+                .iter()
+                .map(|operand| quote!(#operand: crate::ValueId)),
+        );
+    }
     parameters.extend(result_parameter);
     if let Some(aux) = aux {
         let name = aux.name;
@@ -641,14 +679,18 @@ fn builder(op: &Op) -> Result<proc_macro2::TokenStream> {
         parameters.push(quote!(#name: #ty));
     }
 
-    Ok(quote! {
-        #[inline]
-        pub fn #method(
-            &mut self,
-            #(#parameters),*
-        ) -> #return_type {
-            #finish
-        }
+    Ok(BuilderExpansion {
+        operand_struct,
+        method: quote! {
+            #[inline]
+            pub fn #method(
+                &mut self,
+                #(#parameters),*
+            ) -> #return_type {
+                #unpack
+                #finish
+            }
+        },
     })
 }
 

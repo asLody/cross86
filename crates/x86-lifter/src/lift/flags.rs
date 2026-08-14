@@ -1,7 +1,7 @@
 use aarch64_ir::{
     BranchCondition, ConditionCode, FlagArithmetic, FlagMask, FlagRecovery, FpCompareOp,
     IntegerSize, NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl,
-    SourceId, StateSlot, Type, ValueId,
+    SelectCmpOperands, SourceId, StateSlot, Type, ValueId,
 };
 
 use crate::LiftError;
@@ -142,7 +142,17 @@ impl FlagState {
                 rhs,
                 condition,
             } => block
-                .select_cmp(source, lhs, rhs, taken, skipped, ty, condition)
+                .select_cmp(
+                    source,
+                    SelectCmpOperands {
+                        lhs,
+                        rhs,
+                        taken,
+                        skipped,
+                    },
+                    ty,
+                    condition,
+                )
                 .map_err(Into::into),
         }
     }

@@ -1,6 +1,6 @@
 use aarch64_ir::{
     FpBinaryOp, FpCompareOp, FpDotOp, FpFmaOp, FpMaskCompareOp, FpPredicate, FpRoundMode,
-    FpRoundOp, FpSize, FpToIntOp, Type, VectorHalf,
+    FpRoundOp, FpSize, FpToIntOp, Type, VectorFpFmaPairOperands, VectorHalf,
 };
 use iced_x86::{EncodingKind, OpKind};
 
@@ -80,12 +80,14 @@ impl LiftCtx<'_, '_> {
                     .block
                     .vector_fp_fma_pair(
                         self.source,
-                        lhs.low,
-                        rhs.low,
-                        addend.low,
-                        upper_lhs,
-                        upper_rhs,
-                        upper_addend,
+                        VectorFpFmaPairOperands {
+                            lower_lhs: lhs.low,
+                            lower_rhs: rhs.low,
+                            lower_addend: addend.low,
+                            upper_lhs,
+                            upper_rhs,
+                            upper_addend,
+                        },
                         operation,
                     )?
                     .into_array();
