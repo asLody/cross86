@@ -77,6 +77,17 @@ fn compile_request(bytes: &[u8], request: CompileRequest) -> super::output::Aarc
     )
 }
 
+fn compile_precise_fault_flags(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    let mut options = TranslationOptions::default();
+    options.precise_fault_flags = true;
+    compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    )
+}
+
 fn compile_with(
     bytes: &[u8],
     request: CompileRequest,
@@ -687,7 +698,7 @@ fn production_entry_compiles_implicit_masked_byte_store() {
 
 #[test]
 fn rep_stos_fault_flags_survive_fixed_rdi_rebinding() {
-    let output = compile(&[
+    let output = compile_precise_fault_flags(&[
         0x85, 0xff, // test edi,edi
         0x48, 0x8d, 0xbb, 0x50, 0x0f, 0x00, 0x00, // lea rdi,[rbx+0xf50]
         0xb9, 0x14, 0x00, 0x00, 0x00, // mov ecx,20

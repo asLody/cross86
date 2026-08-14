@@ -5,9 +5,9 @@ use crate::FlagValue;
 use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
-    AccessSize, Arena, ArenaId, BlockId, FlagMask, GuestMode, GuestSource, IcmpControl, InstId,
-    MemoryAccess, MemoryId, OpProperties, Opcode, RecoveryFlags, RecoverySource, RecoveryValue,
-    SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
+    AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, GuestMode, GuestSource,
+    IcmpControl, InstId, MemoryAccess, MemoryId, OpProperties, Opcode, RecoverySource,
+    RecoveryValue, SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
 };
 
 /// One control-flow edge.
@@ -553,7 +553,7 @@ pub struct SuperBlock {
     pub(crate) mode: GuestMode,
     pub(crate) blocks: Arena<Block, BlockId>,
     pub(crate) instructions: Arena<Instruction, InstId>,
-    pub(crate) recoveries: Vec<Option<RecoveryFlags>>,
+    pub(crate) recoveries: Vec<Option<FlagRecovery>>,
     pub(crate) recovery_ranges: Vec<RecoveryRange>,
     pub(crate) recovery_values: Vec<RecoveryValue>,
     pub(crate) exit_state_ranges: Vec<StateWriteRange>,
@@ -725,7 +725,7 @@ impl SuperBlock {
 
     /// Arithmetic flags visible when `id` raises a precise exception.
     #[must_use]
-    pub fn recovery_flags(&self, id: InstId) -> Option<RecoveryFlags> {
+    pub fn recovery_flags(&self, id: InstId) -> Option<FlagRecovery> {
         let source = self.recovery_source(id)?;
         self.source_recovery(source)
     }
@@ -748,7 +748,7 @@ impl SuperBlock {
     }
 
     #[must_use]
-    pub(crate) fn source_recovery(&self, source: SourceId) -> Option<RecoveryFlags> {
+    pub(crate) fn source_recovery(&self, source: SourceId) -> Option<FlagRecovery> {
         self.recoveries.get(source.index()).copied().flatten()
     }
 

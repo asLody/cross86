@@ -1,7 +1,7 @@
 use aarch64_ir::{
-    BranchCondition, ConditionCode, FlagArithmetic, FlagMask, FpCompareOp, IntegerSize,
-    NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl, SourceId, StateSlot,
-    Type, ValueId,
+    BranchCondition, ConditionCode, FlagArithmetic, FlagMask, FlagRecovery, FpCompareOp,
+    IntegerSize, NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl,
+    SourceId, StateSlot, Type, ValueId,
 };
 
 use crate::LiftError;
@@ -34,7 +34,11 @@ impl FlagState {
         }
     }
 
-    pub(super) const fn recovery(&self) -> RecoveryFlags {
+    pub(super) const fn recovery(&self) -> FlagRecovery {
+        FlagRecovery::new(self.recovery, self.cf_inverted)
+    }
+
+    pub(super) const fn recovery_recipe(&self) -> RecoveryFlags {
         self.recovery
     }
 

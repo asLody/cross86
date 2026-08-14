@@ -7,11 +7,11 @@ use crate::recovery::RecoveryRange;
 #[cfg(debug_assertions)]
 use crate::verify;
 use crate::{
-    Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, GuestMode,
-    GuestSource, IcmpControl, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
-    NzcvCondition, OpProperties, OpSignature, Opcode, RecoveryFlags, RecoverySource, RecoveryValue,
-    Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef,
-    ValueId, VerifyError,
+    Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
+    GuestMode, GuestSource, IcmpControl, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
+    NzcvCondition, OpProperties, OpSignature, Opcode, RecoverySource, RecoveryValue, Shift,
+    ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef, ValueId,
+    VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
@@ -324,7 +324,7 @@ impl<'a> BlockBuilder<'a, Open> {
     pub fn set_statepoint(
         &mut self,
         source: SourceId,
-        flags: RecoveryFlags,
+        flags: FlagRecovery,
         values: impl IntoIterator<Item = RecoveryValue>,
     ) -> Result<(), BuildError> {
         if self.owner.superblock.sources.get(source).is_none() {

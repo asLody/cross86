@@ -1,4 +1,4 @@
-use aarch64_ir::{RecoveryFlags, RecoverySource, StateSlot, ValueId};
+use aarch64_ir::{FlagRecovery, RecoveryFlags, RecoverySource, StateSlot, ValueId};
 
 use super::super::allocation::Location;
 use super::super::output::{
@@ -9,7 +9,7 @@ use super::{CompileError, LowerCtx};
 
 pub(super) fn record(
     ctx: &mut LowerCtx<'_, '_, '_>,
-    flags: RecoveryFlags,
+    flags: FlagRecovery,
 ) -> Result<(), CompileError> {
     let word_offset =
         u32::try_from(ctx.emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
@@ -19,7 +19,13 @@ pub(super) fn record(
         .and_then(|source| ctx.emitter.superblock.source(source))
         .map(|source| source.ip())
         .ok_or(CompileError::InvalidInstruction(ctx.inst))?;
-    let flags = compile_flags(ctx, flags)?;
+    let flags = if flags.uses_pstate_nzcv() {
+        CompiledFlags::Nzcv {
+            carry_inverted: flags.carry_inverted(),
+        }
+    } else {
+        compile_flags(ctx, flags.recipe())?
+    };
     let recovery_count = ctx.emitter.superblock.recovery_values(ctx.inst).len();
     for index in 0..recovery_count {
         let recovery = ctx.emitter.superblock.recovery_values(ctx.inst)[index];

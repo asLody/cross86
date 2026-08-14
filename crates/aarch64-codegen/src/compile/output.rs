@@ -250,6 +250,7 @@ impl CompiledStatepoint {
     ) -> Result<Self, ()> {
         let flags = match flags {
             CompiledFlags::Native { carry_inverted } => CompiledFlagRef::native(carry_inverted),
+            CompiledFlags::Nzcv { carry_inverted } => CompiledFlagRef::nzcv(carry_inverted),
             recipe => {
                 let index = match recipes.iter().position(|&candidate| candidate == recipe) {
                     Some(index) => index,

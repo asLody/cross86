@@ -418,7 +418,7 @@ impl LowerCtx<'_, '_, '_> {
             && immediate(self.emitter.superblock, rhs).is_none()
         {
             let rhs = self.input(rhs, width)?;
-            if !self.needed(result) {
+            if self.result_location(result).is_none() {
                 return emit_negate(&mut self.emitter.writer, width, None, rhs, true)
                     .map_err(Into::into);
             }
@@ -441,7 +441,7 @@ impl LowerCtx<'_, '_, '_> {
             Some((op, value)) => (op, Operand::Immediate(value)),
             None => (op, Operand::Register(self.input(rhs, width)?)),
         };
-        if !self.needed(result) {
+        if self.result_location(result).is_none() {
             return emit_nzcv(&mut self.emitter.writer, op, width, lhs, rhs).map_err(Into::into);
         }
         let (dst, spill) = self.output(result)?;

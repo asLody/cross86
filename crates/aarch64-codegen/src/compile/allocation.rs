@@ -1795,7 +1795,7 @@ impl<'a> BlockAllocator<'a> {
             let native_mask = self
                 .superblock
                 .recovery_flags(inst)
-                .map_or(FlagMask::NONE, aarch64_ir::RecoveryFlags::native_mask);
+                .map_or(FlagMask::NONE, aarch64_ir::FlagRecovery::native_mask);
             let mut protected_gprs = RegisterSet::EMPTY;
             if native_mask.contains(FlagMask::PF) {
                 protected_gprs.insert(self.native_flags.pf());

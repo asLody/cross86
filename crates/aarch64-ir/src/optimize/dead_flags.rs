@@ -1,15 +1,12 @@
 use crate::{
-    ArenaId, BlockId, BranchTarget, FlagMask, FlagValue, InstId, IntegerSize, NzcvCondition,
-    Opcode, ParityControl, RecoveryFlags, RmifControl, SuperBlock, TerminatorKind, ValueDef,
-    ValueId, op::AuxValue, pool::BufferPool,
+    ArenaId, BlockId, BranchTarget, FlagMask, FlagRecovery, FlagValue, InstId, IntegerSize,
+    NzcvCondition, OpProperties, Opcode, ParityControl, RecoveryFlags, RmifControl, SourceId,
+    SuperBlock, TerminatorKind, ValueDef, ValueId, op::AuxValue, pool::BufferPool,
 };
 
 use super::visit_successors;
 
-const NZCV: FlagMask = FlagMask::CF
-    .union(FlagMask::ZF)
-    .union(FlagMask::SF)
-    .union(FlagMask::OF);
+const NZCV: FlagMask = FlagMask::NZCV;
 
 #[derive(Copy, Clone)]
 struct FlagInfo {
@@ -76,6 +73,9 @@ pub(super) fn eliminate(
     forward: bool,
     precise_fault_flags: bool,
 ) {
+    if !precise_fault_flags {
+        use_pstate_nzcv(superblock, pool);
+    }
     let block_count = superblock.blocks().count();
     let mut live_in = pool.take_flag_masks();
     live_in.resize(block_count, FlagMask::ARITHMETIC);
@@ -222,7 +222,7 @@ fn scan_block<const REVISIT: bool>(
             required = required.union(if precise_fault_flags {
                 recovery
             } else {
-                recovery.intersect(NZCV)
+                recovery.intersect(FlagMask::NZCV)
             });
         }
         let instruction = superblock.instructions[inst];
@@ -251,6 +251,8 @@ fn scan_block<const REVISIT: bool>(
             } else if let Some(replacement) = effects.replacement {
                 superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
             }
+        } else if results_unused(superblock, inst) {
+            discard_flag_result(superblock, inst, instruction);
         }
 
         if superblock.instructions[inst].opcode() == Opcode::TestNz
@@ -275,6 +277,89 @@ fn scan_block<const REVISIT: bool>(
         required = required.without(effects.write).union(effects.read);
     }
     required
+}
+
+fn discard_flag_result(superblock: &mut SuperBlock, inst: InstId, instruction: crate::Instruction) {
+    let opcode = match instruction.opcode() {
+        Opcode::AddWithFlags => Opcode::AddNzcv,
+        Opcode::SubWithFlags => Opcode::SubNzcv,
+        Opcode::AndWithFlags => Opcode::TestNz,
+        Opcode::AdcWithFlags => Opcode::AdcNzcv,
+        Opcode::SbbWithFlags => Opcode::SbbNzcv,
+        _ => return,
+    };
+    let Some(lhs) = superblock
+        .operands(inst)
+        .and_then(|operands| operands.first())
+        .copied()
+    else {
+        return;
+    };
+    let Some(size) = superblock
+        .value(lhs)
+        .and_then(|value| IntegerSize::from_type(value.ty()))
+    else {
+        return;
+    };
+    superblock.instructions[inst].discard_results(opcode, size.encode());
+}
+
+fn use_pstate_nzcv(superblock: &mut SuperBlock, pool: &BufferPool) {
+    let source_count = superblock.source_count();
+    let mut eligible = pool.take_flags();
+    eligible.resize(source_count, true);
+    let mut seen = pool.take_flags();
+    seen.resize(source_count, false);
+
+    for (block, _) in superblock.blocks() {
+        let mut pstate_is_guest_nzcv = false;
+        let Some(range) = superblock.block_instruction_range(block) else {
+            continue;
+        };
+        for index in range {
+            let inst = InstId::from_index(index)
+                .unwrap_or_else(|| unreachable!("instruction indices are representable"));
+            let instruction = superblock.instructions[inst];
+            if instruction.properties().contains(OpProperties::MAY_FAULT)
+                && let Some(source) = instruction.source()
+            {
+                let index = source.index();
+                seen[index] = true;
+                eligible[index] &= pstate_is_guest_nzcv
+                    && !instruction
+                        .properties()
+                        .contains(OpProperties::CLOBBERS_NZCV)
+                    && !instruction
+                        .properties()
+                        .contains(OpProperties::IMPLICIT_NZCV_CLOBBER);
+            }
+            if instruction
+                .properties()
+                .contains(OpProperties::CLOBBERS_NZCV)
+            {
+                pstate_is_guest_nzcv = true;
+            }
+        }
+    }
+
+    for index in 0..source_count {
+        if !seen[index] || !eligible[index] {
+            continue;
+        }
+        let source = SourceId::from_index(index)
+            .unwrap_or_else(|| unreachable!("source indices are representable"));
+        let Some(recovery) = superblock.source_recovery(source) else {
+            continue;
+        };
+        let values = recovery.values();
+        superblock.recoveries[index] = Some(recovery.with_pstate_nzcv());
+        for value in values.into_iter().flatten() {
+            superblock.release_value(value);
+        }
+    }
+
+    pool.give_flags(eligible);
+    pool.give_flags(seen);
 }
 
 fn sink_exit_carry_inverts(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
@@ -538,11 +623,15 @@ fn branch_flag_target(target: BranchTarget, next: Option<BlockId>) -> bool {
 
 fn use_native_multiply_recovery(superblock: &mut SuperBlock) {
     for index in 0..superblock.recoveries.len() {
-        let word = match superblock.recoveries[index] {
-            Some(
-                RecoveryFlags::SignedMultiply { word, .. }
-                | RecoveryFlags::UnsignedMultiply { word, .. },
-            ) => word,
+        let Some(recovery) = superblock.recoveries[index] else {
+            continue;
+        };
+        if recovery.uses_pstate_nzcv() {
+            continue;
+        }
+        let word = match recovery.recipe() {
+            RecoveryFlags::SignedMultiply { word, .. }
+            | RecoveryFlags::UnsignedMultiply { word, .. } => word,
             _ => continue,
         };
         let hot = superblock
@@ -550,9 +639,12 @@ fn use_native_multiply_recovery(superblock: &mut SuperBlock) {
             .and_then(|(inst, _)| superblock.instruction(inst))
             .is_some();
         if hot {
-            superblock.recoveries[index] = Some(RecoveryFlags::Native {
-                carry_inverted: true,
-            });
+            superblock.recoveries[index] = Some(FlagRecovery::new(
+                RecoveryFlags::Native {
+                    carry_inverted: true,
+                },
+                true,
+            ));
         }
     }
 }
@@ -827,9 +919,12 @@ mod tests {
         block
             .set_statepoint(
                 fault_source,
-                RecoveryFlags::Native {
-                    carry_inverted: false,
-                },
+                FlagRecovery::new(
+                    RecoveryFlags::Native {
+                        carry_inverted: false,
+                    },
+                    false,
+                ),
                 [],
             )
             .unwrap_or_else(|error| panic!("statepoint must build: {error:?}"));
@@ -874,6 +969,94 @@ mod tests {
 
         assert_eq!(auxiliary_stores(&precise), 4);
         assert_eq!(auxiliary_stores(&nzcv_only), 2);
+    }
+
+    #[test]
+    fn fault_recovery_reuses_dominating_pstate_nzcv() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let fault_source = builder
+            .add_source(GuestSource::new(0x1004))
+            .unwrap_or_else(|error| panic!("fault source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let lhs = block
+            .immediate(source, Type::I32, 7)
+            .unwrap_or_else(|error| panic!("lhs must build: {error:?}"));
+        let rhs = block
+            .immediate(source, Type::I32, 3)
+            .unwrap_or_else(|error| panic!("rhs must build: {error:?}"));
+        let result = block
+            .sub_with_flags(source, lhs, rhs)
+            .unwrap_or_else(|error| panic!("subtraction must build: {error:?}"));
+        let address = block
+            .immediate(source, Type::Address64, 0x2000)
+            .unwrap_or_else(|error| panic!("address must build: {error:?}"));
+        let access = MemoryAccess::temporal(
+            AccessSize::Byte,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .unwrap_or_else(|error| panic!("memory access must build: {error:?}"));
+        let access = block
+            .add_memory(access)
+            .unwrap_or_else(|error| panic!("memory access must intern: {error:?}"));
+        block
+            .set_statepoint(
+                fault_source,
+                FlagRecovery::new(
+                    RecoveryFlags::Arithmetic {
+                        operation: crate::FlagArithmetic::Sub,
+                        result,
+                        rhs,
+                        bits: 32,
+                        preserve: FlagMask::NONE,
+                        native_carry_inverted: true,
+                    },
+                    true,
+                ),
+                [],
+            )
+            .unwrap_or_else(|error| panic!("statepoint must build: {error:?}"));
+        block
+            .load_mem(
+                fault_source,
+                address,
+                address,
+                Type::I8,
+                MemoryOperand::new(access, MemoryOffset::Base),
+            )
+            .unwrap_or_else(|error| panic!("faulting load must build: {error:?}"));
+        block.clear_statepoint();
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+        eliminate(&mut superblock, &BufferPool::default(), true, false);
+
+        assert!(
+            superblock
+                .source_recovery(fault_source)
+                .is_some_and(FlagRecovery::uses_pstate_nzcv)
+        );
+        assert!(superblock.instructions().any(|(_, instruction)| {
+            instruction.opcode() == Opcode::SubNzcv && instruction.result_count() == 0
+        }));
+        assert!(
+            superblock
+                .instructions()
+                .all(|(_, instruction)| instruction.opcode() != Opcode::SubWithFlags)
+        );
     }
 
     #[test]

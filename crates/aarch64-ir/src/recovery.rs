@@ -146,6 +146,74 @@ pub enum RecoveryFlags {
     },
 }
 
+/// Flag state visible at one guest instruction boundary.
+///
+/// `recipe` reconstructs the complete architectural flag word. When an
+/// optimization proves that PSTATE still contains the same guest NZCV, the
+/// recovery can use that value directly and stop retaining recipe operands.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FlagRecovery {
+    recipe: RecoveryFlags,
+    carry_inverted: bool,
+    pstate_nzcv: bool,
+}
+
+impl FlagRecovery {
+    #[must_use]
+    pub const fn new(recipe: RecoveryFlags, carry_inverted: bool) -> Self {
+        Self {
+            recipe,
+            carry_inverted,
+            pstate_nzcv: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn recipe(self) -> RecoveryFlags {
+        self.recipe
+    }
+
+    #[must_use]
+    pub const fn carry_inverted(self) -> bool {
+        self.carry_inverted
+    }
+
+    #[must_use]
+    pub const fn uses_pstate_nzcv(self) -> bool {
+        self.pstate_nzcv
+    }
+
+    #[must_use]
+    pub(crate) const fn with_pstate_nzcv(mut self) -> Self {
+        self.pstate_nzcv = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn native_mask(self) -> FlagMask {
+        if self.pstate_nzcv {
+            FlagMask::NZCV
+        } else {
+            self.recipe.native_mask()
+        }
+    }
+
+    pub fn visit_values(self, visit: impl FnMut(ValueId)) {
+        if !self.pstate_nzcv {
+            self.recipe.visit_values(visit);
+        }
+    }
+
+    #[must_use]
+    pub const fn values(self) -> [Option<ValueId>; 3] {
+        if self.pstate_nzcv {
+            [None; 3]
+        } else {
+            self.recipe.values()
+        }
+    }
+}
+
 impl RecoveryFlags {
     #[must_use]
     pub const fn native_mask(self) -> FlagMask {

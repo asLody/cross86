@@ -1542,6 +1542,7 @@ impl FlagMask {
     pub const ZF: Self = Self(1 << 3);
     pub const SF: Self = Self(1 << 4);
     pub const OF: Self = Self(1 << 5);
+    pub const NZCV: Self = Self::CF.union(Self::ZF).union(Self::SF).union(Self::OF);
     pub const ARITHMETIC: Self = Self((1 << 6) - 1);
 
     #[must_use]

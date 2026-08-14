@@ -45,7 +45,7 @@ pub use op::{
 pub use optimize::{optimize, optimize_pooled};
 pub use pool::BufferPool;
 pub use printer::SuperBlockDisplay;
-pub use recovery::{FlagArithmetic, RecoveryFlags, RecoverySource, RecoveryValue};
+pub use recovery::{FlagArithmetic, FlagRecovery, RecoveryFlags, RecoverySource, RecoveryValue};
 pub use source::GuestSource;
 #[doc(hidden)]
 pub use state::StateWriteRange;

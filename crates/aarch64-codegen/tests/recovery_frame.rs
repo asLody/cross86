@@ -5,9 +5,10 @@ use aarch64_codegen::{
     StateBindings, StateOffset, VectorClass, VectorRegister, compile,
 };
 use aarch64_ir::{
-    AccessSize, Alignment, ExitReason, ExitTarget, FaultMode, GuestMode, GuestSource, MemoryAccess,
-    MemoryOffset, MemoryOperand, MemoryOrder, PackedStringControl, RecoveryFlags, RecoveryValue,
-    RestartMode, StateSlot, StringCompareAccess, StringRepeat, SuperBlockBuilder, Type, optimize,
+    AccessSize, Alignment, ExitReason, ExitTarget, FaultMode, FlagRecovery, GuestMode, GuestSource,
+    MemoryAccess, MemoryOffset, MemoryOperand, MemoryOrder, PackedStringControl, RecoveryFlags,
+    RecoveryValue, RestartMode, StateSlot, StringCompareAccess, StringRepeat, SuperBlockBuilder,
+    Type, optimize,
 };
 
 struct MemoryBindings;
@@ -80,9 +81,12 @@ fn spill_frame_is_known_before_exit_patchpoints_are_emitted() {
     block
         .set_statepoint(
             source,
-            RecoveryFlags::Native {
-                carry_inverted: false,
-            },
+            FlagRecovery::new(
+                RecoveryFlags::Native {
+                    carry_inverted: false,
+                },
+                false,
+            ),
             values
                 .iter()
                 .copied()
@@ -145,9 +149,12 @@ fn recovery_aliases_read_the_original_guest_register() {
     block
         .set_statepoint(
             source,
-            RecoveryFlags::Native {
-                carry_inverted: false,
-            },
+            FlagRecovery::new(
+                RecoveryFlags::Native {
+                    carry_inverted: false,
+                },
+                false,
+            ),
             [RecoveryValue::from_state(
                 StateSlot::Gpr(0),
                 StateSlot::Gpr(1),
@@ -218,9 +225,12 @@ fn string_compare_fits_two_vector_scratch_registers() {
     block
         .set_statepoint(
             source,
-            RecoveryFlags::Native {
-                carry_inverted: false,
-            },
+            FlagRecovery::new(
+                RecoveryFlags::Native {
+                    carry_inverted: false,
+                },
+                false,
+            ),
             [],
         )
         .unwrap_or_else(|error| panic!("{error:?}"));

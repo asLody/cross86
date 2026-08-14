@@ -112,7 +112,7 @@ impl GuestState {
             bits,
             preserve,
             ..
-        } = self.flags.recovery()
+        } = self.flags.recovery_recipe()
         else {
             return None;
         };

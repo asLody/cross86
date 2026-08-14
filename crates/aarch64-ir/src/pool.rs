@@ -5,8 +5,8 @@ use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::superblock::Block;
 use crate::{
-    BlockId, FlagMask, GuestSource, InstId, Instruction, MemoryAccess, RecoveryFlags,
-    RecoveryValue, StateWrite, Value, ValueId,
+    BlockId, FlagMask, FlagRecovery, GuestSource, InstId, Instruction, MemoryAccess, RecoveryValue,
+    StateWrite, Value, ValueId,
 };
 
 /// Buffers recycled across IR constructions.
@@ -58,7 +58,7 @@ pools! {
     (block_slots, take_block_slots, give_block_slots, Option<BlockId>),
     (ir_blocks, take_ir_blocks, give_ir_blocks, Block),
     (ir_instructions, take_ir_instructions, give_ir_instructions, Instruction),
-    (ir_recoveries, take_ir_recoveries, give_ir_recoveries, Option<RecoveryFlags>),
+    (ir_recoveries, take_ir_recoveries, give_ir_recoveries, Option<FlagRecovery>),
     (ir_recovery_ranges, take_ir_recovery_ranges, give_ir_recovery_ranges, RecoveryRange),
     (ir_recovery_values, take_ir_recovery_values, give_ir_recovery_values, RecoveryValue),
     (ir_exit_state_ranges, take_ir_exit_state_ranges, give_ir_exit_state_ranges, StateWriteRange),
