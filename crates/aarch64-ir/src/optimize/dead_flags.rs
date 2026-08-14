@@ -351,6 +351,9 @@ fn use_pstate_nzcv(superblock: &mut SuperBlock, pool: &BufferPool) {
         let Some(recovery) = superblock.source_recovery(source) else {
             continue;
         };
+        if recovery_has_architectural_result(superblock, recovery) {
+            continue;
+        }
         let values = recovery.values();
         superblock.recoveries[index] = Some(recovery.with_pstate_nzcv());
         for value in values.into_iter().flatten() {
@@ -360,6 +363,23 @@ fn use_pstate_nzcv(superblock: &mut SuperBlock, pool: &BufferPool) {
 
     pool.give_flags(eligible);
     pool.give_flags(seen);
+}
+
+fn recovery_has_architectural_result(superblock: &SuperBlock, recovery: FlagRecovery) -> bool {
+    let result = match recovery.recipe() {
+        RecoveryFlags::Arithmetic { result, .. }
+        | RecoveryFlags::Neg { result, .. }
+        | RecoveryFlags::Shift { result, .. } => result,
+        RecoveryFlags::Logic { value, .. } => value,
+        RecoveryFlags::Native { .. }
+        | RecoveryFlags::ArithmeticOperands { .. }
+        | RecoveryFlags::SignedMultiply { .. }
+        | RecoveryFlags::UnsignedMultiply { .. } => return false,
+    };
+    superblock.is_state_bound(result)
+        || superblock
+            .resolve_alias(result)
+            .is_some_and(|result| superblock.is_state_bound(result))
 }
 
 fn sink_exit_carry_inverts(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
@@ -876,7 +896,7 @@ mod tests {
     use crate::{
         AccessSize, Alignment, BranchCondition, ExitReason, ExitTarget, FaultMode, GuestMode,
         GuestSource, MemoryAccess, MemoryOffset, MemoryOperand, MemoryOrder, RestartMode,
-        SuperBlockBuilder, Type, verify,
+        StateSlot, SuperBlockBuilder, Type, verify,
     };
 
     #[test]
@@ -1056,6 +1076,105 @@ mod tests {
             superblock
                 .instructions()
                 .all(|(_, instruction)| instruction.opcode() != Opcode::SubWithFlags)
+        );
+    }
+
+    #[test]
+    fn fault_recovery_keeps_a_free_arithmetic_recipe() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1100))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let fault_source = builder
+            .add_source(GuestSource::new(0x1104))
+            .unwrap_or_else(|error| panic!("fault source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let lhs = block
+            .immediate(source, Type::I64, 7)
+            .unwrap_or_else(|error| panic!("lhs must build: {error:?}"));
+        let rhs = block
+            .immediate(source, Type::I64, 3)
+            .unwrap_or_else(|error| panic!("rhs must build: {error:?}"));
+        let result = block
+            .add_with_flags(source, lhs, rhs)
+            .unwrap_or_else(|error| panic!("addition must build: {error:?}"));
+        block
+            .write_state(source, result, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("architectural result must build: {error:?}"));
+        let address = block
+            .immediate(source, Type::Address64, 0x2000)
+            .unwrap_or_else(|error| panic!("address must build: {error:?}"));
+        let access = MemoryAccess::temporal(
+            AccessSize::Byte,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .unwrap_or_else(|error| panic!("memory access must build: {error:?}"));
+        let access = block
+            .add_memory(access)
+            .unwrap_or_else(|error| panic!("memory access must intern: {error:?}"));
+        block
+            .set_statepoint(
+                fault_source,
+                FlagRecovery::new(
+                    RecoveryFlags::Arithmetic {
+                        operation: crate::FlagArithmetic::Add,
+                        result,
+                        rhs,
+                        bits: 64,
+                        preserve: FlagMask::NONE,
+                        native_carry_inverted: false,
+                    },
+                    false,
+                ),
+                [],
+            )
+            .unwrap_or_else(|error| panic!("statepoint must build: {error:?}"));
+        block
+            .load_mem(
+                fault_source,
+                address,
+                address,
+                Type::I8,
+                MemoryOperand::new(access, MemoryOffset::Base),
+            )
+            .unwrap_or_else(|error| panic!("faulting load must build: {error:?}"));
+        block.clear_statepoint();
+        let live = block
+            .add(source, result, rhs, Type::I64)
+            .unwrap_or_else(|error| panic!("live result must build: {error:?}"));
+        block
+            .sub_nzcv(source, live, rhs, IntegerSize::I64)
+            .unwrap_or_else(|error| panic!("flag replacement must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Value(live))
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+        eliminate(&mut superblock, &BufferPool::default(), true, false);
+
+        assert!(
+            superblock
+                .source_recovery(fault_source)
+                .is_some_and(|recovery| !recovery.uses_pstate_nzcv())
+        );
+        assert!(
+            superblock
+                .instructions()
+                .any(|(_, instruction)| instruction.opcode() == Opcode::Add)
+        );
+        assert!(
+            superblock
+                .instructions()
+                .all(|(_, instruction)| instruction.opcode() != Opcode::AddWithFlags)
         );
     }
 
