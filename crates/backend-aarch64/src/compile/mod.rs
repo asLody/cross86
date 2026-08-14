@@ -76,7 +76,11 @@ impl<'ctx> BlockCompiler<'ctx> {
         let (mut ir, lift_timing) =
             self.lift_decoded(request, &decoded, source, &buffers.ir, timed)?;
         let lifted_at = read_counter(timed);
-        aarch64_ir::optimize_pooled(&mut ir, &buffers.ir);
+        aarch64_ir::optimize_pooled(
+            &mut ir,
+            &buffers.ir,
+            self.context.translation_options().precise_fault_flags,
+        );
         let optimized_at = read_counter(timed);
         let guard = if request.code_validation == CodeValidation::Entry {
             let version = decoded

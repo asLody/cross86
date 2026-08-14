@@ -131,6 +131,7 @@ fn translation_options() -> TranslationOptions {
     let mut options = TranslationOptions {
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
+        precise_fault_flags: true,
         ..TranslationOptions::default()
     };
     if ntdll::enable_hardware_tso() {

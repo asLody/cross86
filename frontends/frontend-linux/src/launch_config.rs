@@ -84,6 +84,9 @@ impl LinuxLaunchConfig {
         if let Some(enabled) = env_bool(environment, b"CROSS86_STRICT_SIMD_ALIGNMENT")? {
             self.translation_options.strict_simd_alignment = enabled;
         }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULT_FLAGS")? {
+            self.translation_options.precise_fault_flags = enabled;
+        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_DUMP_COMPILES")? {
             self.dump_compiles = enabled;
         }

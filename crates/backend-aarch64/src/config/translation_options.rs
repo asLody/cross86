@@ -222,6 +222,9 @@ pub struct TranslationOptions {
     pub software_interrupt_abi: SoftwareInterruptAbi,
     /// Guest-visible progress published when a REP string operation faults.
     pub string_fault_semantics: StringFaultSemantics,
+    /// Preserve PF and AF exactly at translated fault boundaries. Disabling
+    /// this retains NZCV while allowing dead PF/AF producers to disappear.
+    pub precise_fault_flags: bool,
 }
 
 macro_rules! impl_option_scalars {
@@ -268,6 +271,7 @@ impl TranslationOptions {
             interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
             string_fault_semantics: StringFaultSemantics::Architectural,
+            precise_fault_flags: false,
         }
     }
 }

@@ -326,6 +326,7 @@ impl CompilerObserver {
                 pause_mode: options.pause_mode as u8,
                 fixed_tsc: options.fixed_tsc,
                 strict_simd_alignment: options.strict_simd_alignment,
+                precise_fault_flags: options.precise_fault_flags,
                 callret_guard_pages: options.callret_guard_pages,
                 interrupt_polling: options.interrupt_polling,
                 software_interrupt_abi: options.software_interrupt_abi as u8,

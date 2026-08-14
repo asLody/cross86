@@ -103,7 +103,7 @@ fn spill_frame_is_known_before_exit_patchpoints_are_emitted() {
         .unwrap_or_else(|error| panic!("{error:?}"));
 
     let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
-    optimize(&mut superblock);
+    optimize(&mut superblock, true);
     let code = compile(
         &superblock,
         &MemoryBindings,
@@ -173,7 +173,7 @@ fn recovery_aliases_read_the_original_guest_register() {
         .unwrap_or_else(|error| panic!("{error:?}"));
 
     let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
-    optimize(&mut superblock);
+    optimize(&mut superblock, true);
     let code =
         compile(&superblock, &MemoryBindings, config()).unwrap_or_else(|error| panic!("{error:?}"));
 
@@ -245,7 +245,7 @@ fn string_compare_fits_two_vector_scratch_registers() {
         .unwrap_or_else(|error| panic!("{error:?}"));
 
     let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
-    optimize(&mut superblock);
+    optimize(&mut superblock, true);
     let gprs = RegisterBank::new(
         RegisterSet::from_bits(0xff).unwrap_or_else(|| unreachable!()),
         RegisterSet::from_bits(0xf00).unwrap_or_else(|| unreachable!()),
@@ -323,7 +323,7 @@ fn compile_packed_string(control: u8, explicit: bool) {
         .unwrap_or_else(|error| panic!("{error:?}"));
 
     let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
-    optimize(&mut superblock);
+    optimize(&mut superblock, true);
     let gprs = RegisterBank::new(
         RegisterSet::from_bits(0x4000_7c00).unwrap_or_else(|| unreachable!()),
         RegisterSet::from_bits(0x0001_0320).unwrap_or_else(|| unreachable!()),

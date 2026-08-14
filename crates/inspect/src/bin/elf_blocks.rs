@@ -707,7 +707,10 @@ fn inspect_ir(
         .lift(request, frontend)
         .map_err(|error| format!("lift failed: {error}"))?;
     let mut optimized = lifted.clone();
-    let _ = aarch64_ir::optimize(&mut optimized);
+    aarch64_ir::optimize(
+        &mut optimized,
+        backend.translation_options().precise_fault_flags,
+    );
     Ok(IrDump {
         lifted: lifted.display_with_ids().to_string(),
         optimized: optimized.display_with_ids().to_string(),

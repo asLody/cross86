@@ -251,7 +251,10 @@ fn compile_snippet(asm_body: &str, config: &InspectConfig) -> Result<SnippetReco
             .lift(request, &InspectFrontend)
             .map_err(|err| format!("lift failed: {err:?}"))?;
         let mut optimized = lifted.clone();
-        let _ = aarch64_ir::optimize(&mut optimized);
+        aarch64_ir::optimize(
+            &mut optimized,
+            config.translation_options().precise_fault_flags,
+        );
         Some(IrRecord {
             lifted: lifted.display_with_ids().to_string(),
             optimized: optimized.display_with_ids().to_string(),

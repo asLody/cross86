@@ -70,7 +70,12 @@ impl Default for FlagInfo {
 ///
 /// Each block summarizes the flags required on entry. A reverse scan computes
 /// the summary, and a predecessor worklist propagates changes through loops.
-pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward: bool) {
+pub(super) fn eliminate(
+    superblock: &mut SuperBlock,
+    pool: &BufferPool,
+    forward: bool,
+    precise_fault_flags: bool,
+) {
     let block_count = superblock.blocks().count();
     let mut live_in = pool.take_flag_masks();
     live_in.resize(block_count, FlagMask::ARITHMETIC);
@@ -84,8 +89,14 @@ pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward:
             let block = BlockId::from_index(index)
                 .unwrap_or_else(|| unreachable!("block indices are representable"));
             let required = live_out(superblock, block, &live_in);
-            live_in[index] =
-                scan_block::<false>(superblock, block, required, &mut unused, &mut has_parity);
+            live_in[index] = scan_block::<false>(
+                superblock,
+                block,
+                required,
+                &mut unused,
+                &mut has_parity,
+                precise_fault_flags,
+            );
         }
     } else {
         let mut dead = pool.take_flags();
@@ -99,8 +110,14 @@ pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward:
         while let Some(block) = worklist.pop() {
             queued[block.index()] = false;
             let required = live_out(superblock, block, &live_in);
-            let required =
-                scan_block::<true>(superblock, block, required, &mut dead, &mut has_parity);
+            let required = scan_block::<true>(
+                superblock,
+                block,
+                required,
+                &mut dead,
+                &mut has_parity,
+                precise_fault_flags,
+            );
             if required == live_in[block.index()] {
                 continue;
             }
@@ -187,6 +204,7 @@ fn scan_block<const REVISIT: bool>(
     mut required: FlagMask,
     dead: &mut [bool],
     has_parity: &mut bool,
+    precise_fault_flags: bool,
 ) -> FlagMask {
     let Some(range) = superblock.block_instruction_range(block) else {
         return required;
@@ -200,7 +218,12 @@ fn scan_block<const REVISIT: bool>(
         }
 
         if let Some(flags) = superblock.recovery_flags(inst) {
-            required = required.union(flags.native_mask());
+            let recovery = flags.native_mask();
+            required = required.union(if precise_fault_flags {
+                recovery
+            } else {
+                recovery.intersect(NZCV)
+            });
         }
         let instruction = superblock.instructions[inst];
         let effects = classify(instruction.opcode(), instruction.aux());
@@ -652,9 +675,99 @@ mod tests {
 
     use super::*;
     use crate::{
-        BranchCondition, ExitReason, ExitTarget, GuestMode, GuestSource, SuperBlockBuilder, Type,
-        verify,
+        AccessSize, Alignment, BranchCondition, ExitReason, ExitTarget, FaultMode, GuestMode,
+        GuestSource, MemoryAccess, MemoryOffset, MemoryOperand, MemoryOrder, RestartMode,
+        SuperBlockBuilder, Type, verify,
     };
+
+    #[test]
+    fn fault_flag_precision_controls_auxiliary_flag_liveness() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let fault_source = builder
+            .add_source(GuestSource::new(0x1001))
+            .unwrap_or_else(|error| panic!("fault source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let old = block
+            .immediate(source, Type::I32, 0x12)
+            .unwrap_or_else(|error| panic!("old flags must build: {error:?}"));
+        block
+            .store_af(source, old)
+            .unwrap_or_else(|error| panic!("old AF must build: {error:?}"));
+        block
+            .store_pf(source, old)
+            .unwrap_or_else(|error| panic!("old PF must build: {error:?}"));
+        let address = block
+            .immediate(source, Type::Address64, 0x1000)
+            .unwrap_or_else(|error| panic!("address must build: {error:?}"));
+        let access = MemoryAccess::temporal(
+            AccessSize::Byte,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .unwrap_or_else(|error| panic!("memory access must build: {error:?}"));
+        let access = block
+            .add_memory(access)
+            .unwrap_or_else(|error| panic!("memory access must intern: {error:?}"));
+        block
+            .set_statepoint(
+                fault_source,
+                RecoveryFlags::Native {
+                    carry_inverted: false,
+                },
+                [],
+            )
+            .unwrap_or_else(|error| panic!("statepoint must build: {error:?}"));
+        block
+            .load_mem(
+                fault_source,
+                address,
+                address,
+                Type::I8,
+                MemoryOperand::new(access, MemoryOffset::Base),
+            )
+            .unwrap_or_else(|error| panic!("faulting load must build: {error:?}"));
+        block.clear_statepoint();
+        let new = block
+            .immediate(source, Type::I32, 0x34)
+            .unwrap_or_else(|error| panic!("new flags must build: {error:?}"));
+        block
+            .store_af(source, new)
+            .unwrap_or_else(|error| panic!("new AF must build: {error:?}"));
+        block
+            .store_pf(source, new)
+            .unwrap_or_else(|error| panic!("new PF must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+        let mut precise = superblock.clone();
+        eliminate(&mut precise, &BufferPool::default(), true, true);
+        let mut nzcv_only = superblock;
+        eliminate(&mut nzcv_only, &BufferPool::default(), true, false);
+        let auxiliary_stores = |superblock: &SuperBlock| {
+            superblock
+                .instructions()
+                .filter(|(_, instruction)| {
+                    matches!(instruction.opcode(), Opcode::StorePf | Opcode::StoreAf)
+                })
+                .count()
+        };
+
+        assert_eq!(auxiliary_stores(&precise), 4);
+        assert_eq!(auxiliary_stores(&nzcv_only), 2);
+    }
 
     #[test]
     fn sinks_auxiliary_flags_to_only_observing_fallthrough() {
@@ -706,7 +819,7 @@ mod tests {
         let mut superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
-        eliminate(&mut superblock, &BufferPool::default(), false);
+        eliminate(&mut superblock, &BufferPool::default(), false, true);
 
         assert!(superblock.instructions().all(|(_, instruction)| !matches!(
             instruction.opcode(),

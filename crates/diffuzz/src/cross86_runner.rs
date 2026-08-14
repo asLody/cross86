@@ -122,6 +122,7 @@ impl Cross86Runner {
             tso_mode: runner_options.tso_mode,
             fp_accuracy: runner_options.fp_accuracy,
             strict_simd_alignment: runner_options.strict_simd_alignment,
+            precise_fault_flags: true,
             ..TranslationOptions::default()
         };
         let platform = code_heap_platform();
@@ -693,6 +694,7 @@ fn compile_block(request: &TestRequest, guest_rip: u64) -> Result<FuzzEngine, Cr
     let options = TranslationOptions {
         tso_mode: TsoMode::Relaxed,
         strict_simd_alignment: true,
+        precise_fault_flags: true,
         ..TranslationOptions::default()
     };
     let platform = code_heap_platform();

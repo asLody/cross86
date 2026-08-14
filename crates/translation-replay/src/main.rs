@@ -759,6 +759,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             value => return Err(format!("invalid software interrupt ABI {value}")),
         },
         string_fault_semantics: StringFaultSemantics::Architectural,
+        precise_fault_flags: config.precise_fault_flags,
     })
 }
 

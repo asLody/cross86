@@ -58,7 +58,7 @@ fn sinks_carry_normalization_to_an_exit_only_edge() {
     let mut superblock = builder
         .finish()
         .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-    optimize(&mut superblock);
+    optimize(&mut superblock, true);
 
     assert!(
         !superblock
@@ -132,7 +132,7 @@ fn sinks_state_killed_by_the_internal_successor() {
     let mut superblock = builder
         .finish()
         .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-    optimize(&mut superblock);
+    optimize(&mut superblock, true);
 
     assert_eq!(superblock.exit_state(entry).len(), 1);
     assert_eq!(superblock.exit_state(entry)[0].slot(), StateSlot::Gpr(0));
