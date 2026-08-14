@@ -1,8 +1,8 @@
-use crate::block::IntegerDivide;
-use crate::context::{Gpr, GuestContext};
-use crate::fault::{SynchronousFault, TrapVector};
+use crate::context::GuestContext;
 #[cfg(test)]
 use crate::x87_softfloat;
+#[cfg(test)]
+use crate::{block::IntegerDivide, context::Gpr, fault::TrapVector};
 #[cfg(test)]
 use core::mem::offset_of;
 
@@ -12,11 +12,17 @@ use self::sse_estimate_tables::{RCP_TABLE, RSQRT_TABLE0, RSQRT_TABLE1};
 
 mod abi;
 mod bytes;
+mod defaults;
+mod divide;
 mod ext80;
+mod random;
 mod x87;
 mod xstate;
 
 pub use abi::{CpuidResult, HelperPair128, HelperTable, HelperTableLayout};
+pub use defaults::{cross86_cpuid_noop, cross86_environment_call_noop};
+pub use divide::{cross86_idiv128, cross86_udiv128, integer_divide};
+pub use random::cross86_rdrand_fallback;
 pub use x87::*;
 pub use xstate::*;
 
@@ -34,182 +40,6 @@ use self::xstate::{
     FXSAVE_FCW_OFFSET, FXSAVE_FSW_OFFSET, FXSAVE_MXCSR_OFFSET_USIZE, FXSAVE_XMM_OFFSET,
     XCOMP_BV_COMPACTION, XSTATE_AVX, XSTATE_SSE, XSTATE_SUPPORTED, XSTATE_X87,
 };
-
-/// Default no-op CPUID helper — returns all zeros.
-///
-/// # Safety
-///
-/// `ctx` must point to a valid, aligned `GuestContext`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_cpuid_noop(ctx: *mut GuestContext, _arg: u64) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.gpr[Gpr::Rax.index()] = 0;
-    ctx.gpr[Gpr::Rbx.index()] = 0;
-    ctx.gpr[Gpr::Rcx.index()] = 0;
-    ctx.gpr[Gpr::Rdx.index()] = 0;
-}
-
-/// Default vDSO thunk helper used by non-Linux frontends.
-///
-/// # Safety
-///
-/// `ctx` must point to a valid, aligned `GuestContext`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_environment_call_noop(ctx: *mut GuestContext, _arg: u64) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.gpr[Gpr::Rax.index()] = (-38_i64) as u64;
-}
-
-/// Unsigned 128÷64 division helper, called from JIT slow path.
-///
-/// Reads RDX:RAX from `ctx.gpr` as a 128-bit unsigned dividend, divides by
-/// `divisor`, and writes quotient → RAX, remainder → RDX. Sets `ctx.runtime.fault`
-/// (#DE) on division by zero or quotient overflow (> u64::MAX).
-///
-/// # Safety
-///
-/// `ctx` must point to a valid, aligned `GuestContext`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_udiv128(ctx: *mut GuestContext, divisor: u64) {
-    let operation =
-        IntegerDivide::new(8, false).unwrap_or_else(|| unreachable!("qword division is valid"));
-    unsafe { integer_divide(ctx, divisor, operation) }
-}
-
-/// Executes x86 integer division at a scalar operand width.
-///
-/// # Safety
-///
-/// `ctx` must point to a valid, aligned `GuestContext`.
-pub unsafe fn integer_divide(ctx: *mut GuestContext, divisor: u64, operation: IntegerDivide) {
-    let ctx = unsafe { &mut *ctx };
-    let rax = ctx.gpr[Gpr::Rax.index()];
-    let rdx = ctx.gpr[Gpr::Rdx.index()];
-    let bits = u32::from(operation.bytes()) * 8;
-    let mask = u64::MAX >> (64 - bits);
-    let dividend = if bits == 8 {
-        u128::from(rax & 0xffff)
-    } else {
-        (u128::from(rdx & mask) << bits) | u128::from(rax & mask)
-    };
-
-    let result = if operation.is_signed() {
-        signed_quotient(dividend, divisor & mask, bits)
-    } else {
-        unsigned_quotient(dividend, divisor & mask, mask)
-    };
-    let Some((quotient, remainder)) = result else {
-        divide_error(ctx);
-        return;
-    };
-
-    write_divide_result(ctx, rax, rdx, bits, mask, quotient, remainder);
-}
-
-fn unsigned_quotient(dividend: u128, divisor: u64, mask: u64) -> Option<(u64, u64)> {
-    if divisor == 0 {
-        return None;
-    }
-    let divisor = u128::from(divisor);
-    let quotient = dividend / divisor;
-    if quotient > u128::from(mask) {
-        return None;
-    }
-    Some((quotient as u64, (dividend % divisor) as u64))
-}
-
-fn signed_quotient(dividend: u128, divisor: u64, bits: u32) -> Option<(u64, u64)> {
-    let dividend_bits = if bits == 8 { 16 } else { bits * 2 };
-    let dividend = sign_extend_u128(dividend, dividend_bits);
-    let divisor = sign_extend_u128(u128::from(divisor), bits);
-    if divisor == 0 || (dividend == i128::MIN && divisor == -1) {
-        return None;
-    }
-
-    let quotient = dividend / divisor;
-    let minimum = -(1_i128 << (bits - 1));
-    let maximum = (1_i128 << (bits - 1)) - 1;
-    if !(minimum..=maximum).contains(&quotient) {
-        return None;
-    }
-    Some((quotient as u64, (dividend % divisor) as u64))
-}
-
-fn sign_extend_u128(value: u128, bits: u32) -> i128 {
-    let shift = 128 - bits;
-    ((value << shift) as i128) >> shift
-}
-
-fn write_divide_result(
-    ctx: &mut GuestContext,
-    rax: u64,
-    rdx: u64,
-    bits: u32,
-    mask: u64,
-    quotient: u64,
-    remainder: u64,
-) {
-    match bits {
-        8 => {
-            let ax = quotient & 0xff | (remainder & 0xff) << 8;
-            ctx.gpr[Gpr::Rax.index()] = rax & !0xffff | ax;
-        }
-        16 => {
-            ctx.gpr[Gpr::Rax.index()] = rax & !mask | quotient & mask;
-            ctx.gpr[Gpr::Rdx.index()] = rdx & !mask | remainder & mask;
-        }
-        32 | 64 => {
-            ctx.gpr[Gpr::Rax.index()] = quotient & mask;
-            ctx.gpr[Gpr::Rdx.index()] = remainder & mask;
-        }
-        _ => unreachable!("integer division descriptor has a valid width"),
-    }
-}
-
-fn divide_error(ctx: &mut GuestContext) {
-    ctx.runtime.fault = SynchronousFault::exception(TrapVector::De);
-}
-
-/// Signed 128÷64 division helper, called from JIT slow path.
-///
-/// Reads RDX:RAX from `ctx.gpr` as a 128-bit signed dividend, divides by
-/// `divisor` (treated as signed i64), and writes quotient → RAX,
-/// remainder → RDX. Sets `ctx.runtime.fault` (#DE) on division by zero or quotient
-/// overflow (outside [i64::MIN, i64::MAX]).
-///
-/// # Safety
-///
-/// `ctx` must point to a valid, aligned `GuestContext`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_idiv128(ctx: *mut GuestContext, divisor: u64) {
-    let operation =
-        IntegerDivide::new(8, true).unwrap_or_else(|| unreachable!("qword division is valid"));
-    unsafe { integer_divide(ctx, divisor, operation) }
-}
-
-/// RDRAND fallback helper — generates a 64-bit random number via a simple
-/// xorshift PRNG backed by a persistent guest-context state slot. Frontends
-/// can replace this with a proper OS random source (e.g. getrandom/arc4random).
-///
-/// Writes result to `gpr[RAX]`.
-///
-/// # Safety
-///
-/// `ctx` must point to a valid, aligned `GuestContext`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_rdrand_fallback(ctx: *mut GuestContext, _arg: u64) {
-    let ctx = unsafe { &mut *ctx };
-    let mut s = ctx.runtime.rng_state;
-    if s == 0 {
-        s = 0x5851_F42D_4C95_7F2D; // arbitrary non-zero seed
-    }
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    s = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
-    ctx.runtime.rng_state = s;
-    ctx.gpr[Gpr::Rax.index()] = s;
-}
 
 const MXCSR_DE: u32 = 0x0000_0002;
 const MXCSR_DAZ: u32 = 0x0000_0040;
