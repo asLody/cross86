@@ -17,6 +17,7 @@ pub struct Comparison {
     report: PathBuf,
     fex: BTreeMap<String, FexResult>,
     rows: Vec<Row>,
+    require_complete: bool,
 }
 
 struct FexResult {
@@ -50,11 +51,12 @@ impl Row {
 }
 
 impl Comparison {
-    pub fn new(results: &Path, report: &Path) -> Result<Self, String> {
+    pub fn new(results: &Path, report: &Path, require_complete: bool) -> Result<Self, String> {
         Ok(Self {
             report: report.to_owned(),
             fex: parse_results(results)?,
             rows: Vec::new(),
+            require_complete,
         })
     }
 
@@ -119,7 +121,7 @@ impl Comparison {
     }
 
     pub fn finish(mut self) -> Result<(), String> {
-        if !self.fex.is_empty() {
+        if self.require_complete && !self.fex.is_empty() {
             return Err(format!(
                 "{} FEX exact results were not matched to trace units",
                 self.fex.len()

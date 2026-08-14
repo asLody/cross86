@@ -26,6 +26,7 @@ use translation_trace::{
 };
 
 use crate::compare::Comparison;
+use crate::fex::unit_blocks;
 
 #[derive(Debug, Parser)]
 #[command(about = "Replay cross86 translation traces")]
@@ -303,10 +304,12 @@ fn run() -> Result<(), String> {
         .as_ref()
         .map(|fex| Comparison::new(fex, &args.report))
         .transpose()?;
+    let filtered_units =
+        args.unit.is_some() || args.rip.is_some() || args.contains_rip.is_some();
     let mut exact_comparison = args
         .compare_fex_exact
         .as_ref()
-        .map(|results| exact::Comparison::new(results, &args.report))
+        .map(|results| exact::Comparison::new(results, &args.report, !filtered_units))
         .transpose()?;
     if comparison.is_some() && exact_comparison.is_some() {
         return Err("--compare-fex and --compare-fex-exact are mutually exclusive".to_owned());
@@ -323,48 +326,51 @@ fn run() -> Result<(), String> {
         {
             match record {
                 Record::Header(recorded) => header = Some(recorded),
-                Record::Unit(unit) if matches_unit(&args, &unit) => {
-                    let captured = replay_unit(
-                        path,
-                        header.as_ref(),
-                        &unit,
-                        dump.as_mut(),
-                        args.allow_output_changes,
-                    )?;
-                    if let Some(comparison) = exact_comparison.as_mut() {
-                        exact_index +=
+                Record::Unit(unit) => {
+                    if matches_unit(&args, &unit) {
+                        let captured = replay_unit(
+                            path,
+                            header.as_ref(),
+                            &unit,
+                            dump.as_mut(),
+                            args.allow_output_changes,
+                        )?;
+                        if let Some(comparison) = exact_comparison.as_mut() {
                             comparison.add(exact_index, header.as_ref(), &unit, &captured)?;
+                        }
+                        let mut replayed = (*unit).clone();
+                        replayed.ir = captured.ir;
+                        replayed.metrics = captured.metrics;
+                        replayed.code_words = captured.code_words;
+                        analysis.add(header.as_ref(), &replayed);
+                        if let Some(comparison) = comparison.as_mut() {
+                            comparison.add_cross(&replayed);
+                        }
+                        if args.list {
+                            let source = source_location(&replayed);
+                            println!(
+                                "pid={} program={} unit={} rip={:#x} source={} guest={} ir={} blocks={} body_words={} code_words={}",
+                                header.as_ref().map_or(0, |header| header.process_id),
+                                header
+                                    .as_ref()
+                                    .map(|header| String::from_utf8_lossy(&header.program))
+                                    .unwrap_or_default(),
+                                replayed.sequence,
+                                replayed.request.guest_rip,
+                                source,
+                                replayed.metrics.guest_instructions,
+                                replayed.metrics.ir_instructions,
+                                replayed.metrics.ir_blocks,
+                                code_layout(&replayed).1,
+                                replayed.code_words.len(),
+                            );
+                        }
+                        total += 1;
                     }
-                    let mut replayed = (*unit).clone();
-                    replayed.ir = captured.ir;
-                    replayed.metrics = captured.metrics;
-                    replayed.code_words = captured.code_words;
-                    analysis.add(header.as_ref(), &replayed);
-                    if let Some(comparison) = comparison.as_mut() {
-                        comparison.add_cross(&replayed);
+                    if exact_comparison.is_some() {
+                        exact_index += unit_blocks(&unit)?.len();
                     }
-                    if args.list {
-                        let source = source_location(&replayed);
-                        println!(
-                            "pid={} program={} unit={} rip={:#x} source={} guest={} ir={} blocks={} body_words={} code_words={}",
-                            header.as_ref().map_or(0, |header| header.process_id),
-                            header
-                                .as_ref()
-                                .map(|header| String::from_utf8_lossy(&header.program))
-                                .unwrap_or_default(),
-                            replayed.sequence,
-                            replayed.request.guest_rip,
-                            source,
-                            replayed.metrics.guest_instructions,
-                            replayed.metrics.ir_instructions,
-                            replayed.metrics.ir_blocks,
-                            code_layout(&replayed).1,
-                            replayed.code_words.len(),
-                        );
-                    }
-                    total += 1;
                 }
-                Record::Unit(_) => {}
             }
         }
     }
