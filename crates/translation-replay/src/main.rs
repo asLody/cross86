@@ -2,6 +2,8 @@
 
 mod compare;
 mod corpus;
+mod exact;
+mod fex;
 
 use std::fs;
 use std::io::{self, BufReader, Write as _};
@@ -67,6 +69,10 @@ struct Args {
     #[arg(long, value_name = "DIR", default_value = "translation-comparison")]
     report: PathBuf,
 
+    /// Compare trace-defined units with matching CodeSizeValidation JSON results.
+    #[arg(long, value_name = "FILE")]
+    compare_fex_exact: Option<PathBuf>,
+
     /// Recompile every unit without requiring recorded IR and code to remain identical.
     #[arg(long)]
     allow_output_changes: bool,
@@ -74,6 +80,10 @@ struct Args {
     /// Export real instruction windows as diffuzz request files.
     #[arg(long, value_name = "DIR")]
     export_corpus: Option<PathBuf>,
+
+    /// Export exact recorded translation units for FEX CodeSizeValidation.
+    #[arg(long, value_name = "FILE")]
+    export_fex_tests: Option<PathBuf>,
 
     /// Maximum guest instructions in an exported trace-guided window.
     #[arg(long, default_value_t = 8)]
@@ -272,6 +282,9 @@ fn run() -> Result<(), String> {
     if let Some(root) = args.export_corpus.as_deref() {
         return export_corpus(&args, root);
     }
+    if let Some(output) = args.export_fex_tests.as_deref() {
+        return export_fex_tests(&args, output);
+    }
     let mut dump = match args.dump.as_deref() {
         Some(path) if path == Path::new("-") => Some(Dump::Stdout),
         Some(path) => Some(Dump::File(fs::File::create(path).map_err(|error| {
@@ -286,6 +299,15 @@ fn run() -> Result<(), String> {
         .as_ref()
         .map(|fex| Comparison::new(fex, &args.report))
         .transpose()?;
+    let mut exact_comparison = args
+        .compare_fex_exact
+        .as_ref()
+        .map(|results| exact::Comparison::new(results, &args.report))
+        .transpose()?;
+    if comparison.is_some() && exact_comparison.is_some() {
+        return Err("--compare-fex and --compare-fex-exact are mutually exclusive".to_owned());
+    }
+    let mut exact_index = 0;
     for path in &args.traces {
         let file = fs::File::open(path)
             .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
@@ -305,6 +327,10 @@ fn run() -> Result<(), String> {
                         dump.as_mut(),
                         args.allow_output_changes,
                     )?;
+                    if let Some(comparison) = exact_comparison.as_mut() {
+                        exact_index +=
+                            comparison.add(exact_index, header.as_ref(), &unit, &captured)?;
+                    }
                     let mut replayed = (*unit).clone();
                     replayed.ir = captured.ir;
                     replayed.metrics = captured.metrics;
@@ -348,6 +374,12 @@ fn run() -> Result<(), String> {
             "compared {total} cross86 translation units; report={}",
             args.report.display()
         );
+    } else if let Some(comparison) = exact_comparison {
+        comparison.finish()?;
+        println!(
+            "compared {total} exact translation units; report={}",
+            args.report.display()
+        );
     } else {
         println!("replayed {total} translation units");
     }
@@ -360,6 +392,7 @@ fn export_corpus(args: &Args, root: &Path) -> Result<(), String> {
         || args.top != 0
         || args.dump.is_some()
         || args.compare_fex.is_some()
+        || args.compare_fex_exact.is_some()
         || args.allow_output_changes
     {
         return Err(
@@ -420,6 +453,52 @@ fn export_corpus(args: &Args, root: &Path) -> Result<(), String> {
         stats.coverage_skipped_windows,
         stats.conflicting_units,
         root.display(),
+    );
+    Ok(())
+}
+
+fn export_fex_tests(args: &Args, output: &Path) -> Result<(), String> {
+    if args.list
+        || args.summary
+        || args.top != 0
+        || args.dump.is_some()
+        || args.compare_fex.is_some()
+        || args.compare_fex_exact.is_some()
+        || args.allow_output_changes
+        || args.export_corpus.is_some()
+    {
+        return Err(
+            "--export-fex-tests cannot be combined with replay or reporting options".to_owned(),
+        );
+    }
+    let mut exporter = fex::Exporter::create(output)?;
+    for path in &args.traces {
+        let file = fs::File::open(path)
+            .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+        let mut reader = TraceReader::new(BufReader::new(file));
+        let mut header = None;
+        while let Some(record) = reader
+            .next_record()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            match record {
+                Record::Header(recorded) => header = Some(recorded),
+                Record::Unit(unit) if matches_unit(args, &unit) => {
+                    exporter.add(path, header.as_ref(), &unit)?;
+                }
+                Record::Unit(_) => {}
+            }
+        }
+    }
+    let stats = exporter.finish()?;
+    println!(
+        "exported {} of {} exact units to {} (conflicting_code={}, missing_entry={}, oversized_code={})",
+        stats.tests,
+        stats.units,
+        output.display(),
+        stats.conflicting_code,
+        stats.missing_entry,
+        stats.oversized_code,
     );
     Ok(())
 }

@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 backend-aarch64 = { path = "../backend-aarch64" }
+capstone = "0.12"
 clap = { version = "4", features = ["derive"] }
 diffuzz = { path = "../diffuzz" }
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "no_std"] }

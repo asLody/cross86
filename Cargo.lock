@@ -535,6 +535,7 @@ name = "translation-replay"
 version = "0.1.0"
 dependencies = [
  "backend-aarch64",
+ "capstone",
  "clap",
  "diffuzz",
  "iced-x86",

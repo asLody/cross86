@@ -1,0 +1,399 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use capstone::arch;
+use capstone::prelude::*;
+use translation_trace::{SourceLocation, TraceHeader, Unit};
+
+use crate::Captured;
+use crate::fex::{test_name, unit_blocks};
+
+const ASSEMBLY_REPORT_LIMIT: usize = 100;
+
+pub struct Comparison {
+    report: PathBuf,
+    fex: BTreeMap<String, FexResult>,
+    rows: Vec<Row>,
+}
+
+struct FexResult {
+    instructions: Vec<String>,
+}
+
+struct Row {
+    test: String,
+    pid: u32,
+    unit: u64,
+    guest_rip: u64,
+    guest_instructions: u16,
+    cross_words: u32,
+    fex_words: u32,
+    image: String,
+    file_offset: Option<u64>,
+    cross_assembly: Vec<String>,
+    fex_assembly: Vec<String>,
+}
+
+impl Row {
+    fn delta(&self) -> i64 {
+        i64::from(self.cross_words) - i64::from(self.fex_words)
+    }
+}
+
+impl Comparison {
+    pub fn new(results: &Path, report: &Path) -> Result<Self, String> {
+        Ok(Self {
+            report: report.to_owned(),
+            fex: parse_results(results)?,
+            rows: Vec::new(),
+        })
+    }
+
+    pub fn add(
+        &mut self,
+        index: usize,
+        header: Option<&TraceHeader>,
+        unit: &Unit,
+        captured: &Captured,
+    ) -> Result<usize, String> {
+        let blocks = unit_blocks(unit)?;
+        let mut fex_words = 0_u32;
+        let mut fex_assembly = Vec::new();
+        for (block_index, block) in blocks.iter().enumerate() {
+            let test = test_name(index + block_index, header, unit, block_index);
+            let fex = self
+                .fex
+                .remove(&test)
+                .ok_or_else(|| format!("FEX result is missing exact block {test}"))?;
+            fex_words = fex_words.saturating_add(fex.instructions.len() as u32);
+            fex_assembly.push(format!(
+                "; block {block_index} guest={:#x} instructions={}",
+                block.guest_rip, block.instructions
+            ));
+            fex_assembly.extend(fex.instructions);
+        }
+        let body_start = captured.metrics.body_word_offset as usize;
+        let body_end = (captured.metrics.epilogue_byte_offset / 4) as usize;
+        let body = captured
+            .code_words
+            .get(body_start..body_end)
+            .ok_or_else(|| format!("invalid cross86 body range for unit {}", unit.sequence))?;
+        let pid = header.map_or(0, |header| header.process_id);
+        self.rows.push(Row {
+            test: format!("p{pid}-u{}", unit.sequence),
+            pid,
+            unit: unit.sequence,
+            guest_rip: unit.request.guest_rip,
+            guest_instructions: captured.metrics.guest_instructions,
+            cross_words: body.len() as u32,
+            fex_words,
+            image: source_text(unit.source.as_ref()),
+            file_offset: unit.source.as_ref().map(|source| source.file_offset),
+            cross_assembly: disassemble(body)?,
+            fex_assembly,
+        });
+        Ok(blocks.len())
+    }
+
+    pub fn finish(mut self) -> Result<(), String> {
+        if !self.fex.is_empty() {
+            return Err(format!(
+                "{} FEX exact results were not matched to trace units",
+                self.fex.len()
+            ));
+        }
+        if self.report.exists() {
+            fs::remove_dir_all(&self.report).map_err(|error| {
+                format!(
+                    "failed to replace exact comparison report {}: {error}",
+                    self.report.display()
+                )
+            })?;
+        }
+        fs::create_dir_all(&self.report).map_err(|error| {
+            format!(
+                "failed to create exact comparison report {}: {error}",
+                self.report.display()
+            )
+        })?;
+        self.rows.sort_by_key(|row| {
+            (
+                Reverse(row.delta()),
+                Reverse(row.cross_words),
+                row.test.clone(),
+            )
+        });
+        write_units(&self.report.join("units.tsv"), &self.rows)?;
+        write_summary(&self.report.join("summary.txt"), &self.rows)?;
+        write_assembly(&self.report.join("largest-differences.txt"), &self.rows)?;
+        Ok(())
+    }
+}
+
+fn parse_results(path: &Path) -> Result<BTreeMap<String, FexResult>, String> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "failed to read FEX exact results {}: {error}",
+            path.display()
+        )
+    })?;
+    let mut results = BTreeMap::new();
+    let mut current = None;
+    let mut assembly = Vec::new();
+    let mut in_assembly = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if current.is_none()
+            && trimmed.starts_with('"')
+            && trimmed.ends_with("{")
+            && let Some((name, _)) = trimmed[1..].split_once('"')
+            && !name.is_empty()
+        {
+            current = Some(name.to_owned());
+            assembly.clear();
+            in_assembly = false;
+            continue;
+        }
+        if current.is_some() && trimmed.starts_with("\"ExpectedArm64ASM\"") {
+            in_assembly = true;
+            continue;
+        }
+        if in_assembly && trimmed == "]" {
+            in_assembly = false;
+            continue;
+        }
+        if in_assembly {
+            let line = trimmed
+                .strip_prefix('"')
+                .and_then(|line| line.strip_suffix(',').or(Some(line)))
+                .and_then(|line| line.strip_suffix('"'))
+                .ok_or_else(|| format!("invalid FEX assembly line {trimmed:?}"))?;
+            assembly.push(unescape_json(line)?);
+            continue;
+        }
+        if current.is_some()
+            && (trimmed == "}," || trimmed == "}")
+            && let Some(name) = current.take()
+        {
+            if results
+                .insert(
+                    name.clone(),
+                    FexResult {
+                        instructions: assembly.clone(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate FEX exact result {name}"));
+            }
+        }
+    }
+    if let Some(name) = current {
+        return Err(format!("unterminated FEX exact result {name}"));
+    }
+    if results.is_empty() {
+        return Err("FEX exact result file contained no tests".to_owned());
+    }
+    Ok(results)
+}
+
+fn unescape_json(text: &str) -> Result<String, String> {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            output.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => output.push('"'),
+            Some('\\') => output.push('\\'),
+            Some('/') => output.push('/'),
+            Some('b') => output.push('\u{0008}'),
+            Some('f') => output.push('\u{000c}'),
+            Some('n') => output.push('\n'),
+            Some('r') => output.push('\r'),
+            Some('t') => output.push('\t'),
+            Some(escape) => return Err(format!("unsupported JSON escape \\{escape}")),
+            None => return Err("trailing JSON escape".to_owned()),
+        }
+    }
+    Ok(output)
+}
+
+fn disassemble(words: &[u32]) -> Result<Vec<String>, String> {
+    let capstone = Capstone::new()
+        .arm64()
+        .mode(arch::arm64::ArchMode::Arm)
+        .build()
+        .map_err(|error| format!("capstone init failed: {error}"))?;
+    words
+        .iter()
+        .map(|word| {
+            let bytes = word.to_le_bytes();
+            let instructions = capstone
+                .disasm_count(&bytes, 0, 1)
+                .map_err(|error| format!("capstone disassembly failed: {error}"))?;
+            let Some(instruction) = instructions.as_ref().first() else {
+                return Ok(format!(".inst 0x{word:08x}"));
+            };
+            let mnemonic = instruction.mnemonic().unwrap_or("???");
+            let operands = instruction.op_str().unwrap_or("");
+            Ok(if operands.is_empty() {
+                mnemonic.to_owned()
+            } else {
+                format!("{mnemonic} {operands}")
+            })
+        })
+        .collect()
+}
+
+fn write_units(path: &Path, rows: &[Row]) -> Result<(), String> {
+    let mut output = BufWriter::new(
+        File::create(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?,
+    );
+    writeln!(
+        output,
+        "test\tpid\tunit\tguest_rip\tguest_instructions\tcross_words\tfex_words\tdelta\tratio\timage\tfile_offset"
+    )
+    .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    for row in rows {
+        writeln!(
+            output,
+            "{}\t{}\t{}\t{:#x}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
+            row.test,
+            row.pid,
+            row.unit,
+            row.guest_rip,
+            row.guest_instructions,
+            row.cross_words,
+            row.fex_words,
+            row.delta(),
+            f64::from(row.cross_words) / f64::from(row.fex_words.max(1)),
+            clean(&row.image),
+            row.file_offset
+                .map_or_else(String::new, |offset| format!("{offset:#x}")),
+        )
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    }
+    output
+        .flush()
+        .map_err(|error| format!("failed to flush {}: {error}", path.display()))
+}
+
+fn write_summary(path: &Path, rows: &[Row]) -> Result<(), String> {
+    let mut output = BufWriter::new(
+        File::create(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?,
+    );
+    let cross: u64 = rows.iter().map(|row| u64::from(row.cross_words)).sum();
+    let fex: u64 = rows.iter().map(|row| u64::from(row.fex_words)).sum();
+    let longer = rows.iter().filter(|row| row.delta() > 0).count();
+    let equal = rows.iter().filter(|row| row.delta() == 0).count();
+    let shorter = rows.len().saturating_sub(longer + equal);
+    writeln!(output, "units={}", rows.len())
+        .and_then(|()| writeln!(output, "cross_body_words={cross}"))
+        .and_then(|()| writeln!(output, "fex_body_words={fex}"))
+        .and_then(|()| writeln!(output, "ratio={:.6}", cross as f64 / (fex.max(1) as f64)))
+        .and_then(|()| writeln!(output, "cross_longer={longer}"))
+        .and_then(|()| writeln!(output, "equal={equal}"))
+        .and_then(|()| writeln!(output, "cross_shorter={shorter}"))
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    output
+        .flush()
+        .map_err(|error| format!("failed to flush {}: {error}", path.display()))
+}
+
+fn write_assembly(path: &Path, rows: &[Row]) -> Result<(), String> {
+    let mut output = BufWriter::new(
+        File::create(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?,
+    );
+    for row in rows.iter().take(ASSEMBLY_REPORT_LIMIT) {
+        writeln!(
+            output,
+            "======== {} unit={} rip={:#x} guest={} cross={} fex={} delta={} source={}+{}",
+            row.test,
+            row.unit,
+            row.guest_rip,
+            row.guest_instructions,
+            row.cross_words,
+            row.fex_words,
+            row.delta(),
+            row.image,
+            row.file_offset
+                .map_or_else(|| "?".to_owned(), |offset| format!("{offset:#x}")),
+        )
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        writeln!(output, "---- cross86")
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        for (offset, instruction) in row.cross_assembly.iter().enumerate() {
+            writeln!(output, "{:04x}  {instruction}", offset * 4)
+                .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        }
+        writeln!(output, "---- FEX")
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        let mut offset = 0;
+        for instruction in &row.fex_assembly {
+            if instruction.starts_with("; block ") {
+                writeln!(output, "{instruction}")
+                    .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+                continue;
+            }
+            writeln!(output, "{:04x}  {instruction}", offset * 4)
+                .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+            offset += 1;
+        }
+        writeln!(output).map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    }
+    output
+        .flush()
+        .map_err(|error| format!("failed to flush {}: {error}", path.display()))
+}
+
+fn source_text(source: Option<&SourceLocation>) -> String {
+    source
+        .map(|source| String::from_utf8_lossy(&source.image).into_owned())
+        .unwrap_or_default()
+}
+
+fn clean(text: &str) -> String {
+    text.replace(['\t', '\n', '\r'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::parse_results;
+
+    #[test]
+    fn parses_code_size_results() {
+        let path =
+            std::env::temp_dir().join(format!("cross86-exact-results-{}.json", std::process::id()));
+        fs::write(
+            &path,
+            r#"{
+  "u00000000-p1-s2": {
+    "ExpectedInstructionCount": 2,
+    "ExpectedArm64ASM": [
+      "add x0, x0, #1",
+      "b.eq #0x10"
+    ]
+  },
+  "": ""
+}"#,
+        )
+        .unwrap();
+        let results = parse_results(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            results["u00000000-p1-s2"].instructions,
+            ["add x0, x0, #1", "b.eq #0x10"]
+        );
+    }
+}
