@@ -109,6 +109,19 @@ impl Aarch64CompileOutput {
     pub const fn exit_count(&self) -> u16 {
         self.exit_count
     }
+
+    /// Byte offset where fault-only atomic fallback code starts.
+    ///
+    /// Atomic fallbacks are emitted after all normal control-flow blocks. Tools
+    /// can use this boundary to keep cold correctness code out of hot-path
+    /// instruction-count comparisons.
+    #[must_use]
+    pub fn atomic_fallback_offset(&self) -> Option<u32> {
+        self.atomic_slow_paths
+            .iter()
+            .map(|path| path.entry_offset)
+            .min()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]

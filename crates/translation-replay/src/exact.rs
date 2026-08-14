@@ -30,6 +30,8 @@ struct Row {
     guest_rip: u64,
     guest_instructions: u16,
     cross_words: u32,
+    cross_hot_words: u32,
+    cross_fault_words: u32,
     fex_words: u32,
     image: String,
     file_offset: Option<u64>,
@@ -40,6 +42,10 @@ struct Row {
 impl Row {
     fn delta(&self) -> i64 {
         i64::from(self.cross_words) - i64::from(self.fex_words)
+    }
+
+    fn hot_delta(&self) -> i64 {
+        i64::from(self.cross_hot_words) - i64::from(self.fex_words)
     }
 }
 
@@ -81,6 +87,13 @@ impl Comparison {
             .code_words
             .get(body_start..body_end)
             .ok_or_else(|| format!("invalid cross86 body range for unit {}", unit.sequence))?;
+        let hot_end = captured
+            .atomic_fallback_offset
+            .and_then(|offset| usize::try_from(offset / 4).ok())
+            .unwrap_or(body_end)
+            .clamp(body_start, body_end);
+        let cross_hot_words = u32::try_from(hot_end - body_start).unwrap_or(u32::MAX);
+        let cross_fault_words = u32::try_from(body_end - hot_end).unwrap_or(u32::MAX);
         let pid = header.map_or(0, |header| header.process_id);
         self.rows.push(Row {
             test: format!("p{pid}-u{}", unit.sequence),
@@ -89,6 +102,8 @@ impl Comparison {
             guest_rip: unit.request.guest_rip,
             guest_instructions: captured.metrics.guest_instructions,
             cross_words: body.len() as u32,
+            cross_hot_words,
+            cross_fault_words,
             fex_words,
             image: source_text(unit.source.as_ref()),
             file_offset: unit.source.as_ref().map(|source| source.file_offset),
@@ -121,8 +136,8 @@ impl Comparison {
         })?;
         self.rows.sort_by_key(|row| {
             (
-                Reverse(row.delta()),
-                Reverse(row.cross_words),
+                Reverse(row.hot_delta()),
+                Reverse(row.cross_hot_words),
                 row.test.clone(),
             )
         });
@@ -258,21 +273,25 @@ fn write_units(path: &Path, rows: &[Row]) -> Result<(), String> {
     );
     writeln!(
         output,
-        "test\tpid\tunit\tguest_rip\tguest_instructions\tcross_words\tfex_words\tdelta\tratio\timage\tfile_offset"
+        "test\tpid\tunit\tguest_rip\tguest_instructions\tcross_hot_words\tcross_fault_words\tcross_words\tfex_words\thot_delta\tdelta\thot_ratio\tratio\timage\tfile_offset"
     )
     .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
     for row in rows {
         writeln!(
             output,
-            "{}\t{}\t{}\t{:#x}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
+            "{}\t{}\t{}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}",
             row.test,
             row.pid,
             row.unit,
             row.guest_rip,
             row.guest_instructions,
+            row.cross_hot_words,
+            row.cross_fault_words,
             row.cross_words,
             row.fex_words,
+            row.hot_delta(),
             row.delta(),
+            f64::from(row.cross_hot_words) / f64::from(row.fex_words.max(1)),
             f64::from(row.cross_words) / f64::from(row.fex_words.max(1)),
             clean(&row.image),
             row.file_offset
@@ -291,14 +310,28 @@ fn write_summary(path: &Path, rows: &[Row]) -> Result<(), String> {
             .map_err(|error| format!("failed to create {}: {error}", path.display()))?,
     );
     let cross: u64 = rows.iter().map(|row| u64::from(row.cross_words)).sum();
+    let cross_hot: u64 = rows.iter().map(|row| u64::from(row.cross_hot_words)).sum();
+    let cross_fault: u64 = rows
+        .iter()
+        .map(|row| u64::from(row.cross_fault_words))
+        .sum();
     let fex: u64 = rows.iter().map(|row| u64::from(row.fex_words)).sum();
-    let longer = rows.iter().filter(|row| row.delta() > 0).count();
-    let equal = rows.iter().filter(|row| row.delta() == 0).count();
+    let longer = rows.iter().filter(|row| row.hot_delta() > 0).count();
+    let equal = rows.iter().filter(|row| row.hot_delta() == 0).count();
     let shorter = rows.len().saturating_sub(longer + equal);
     writeln!(output, "units={}", rows.len())
         .and_then(|()| writeln!(output, "cross_body_words={cross}"))
+        .and_then(|()| writeln!(output, "cross_hot_words={cross_hot}"))
+        .and_then(|()| writeln!(output, "cross_fault_words={cross_fault}"))
         .and_then(|()| writeln!(output, "fex_body_words={fex}"))
         .and_then(|()| writeln!(output, "ratio={:.6}", cross as f64 / (fex.max(1) as f64)))
+        .and_then(|()| {
+            writeln!(
+                output,
+                "hot_ratio={:.6}",
+                cross_hot as f64 / (fex.max(1) as f64)
+            )
+        })
         .and_then(|()| writeln!(output, "cross_longer={longer}"))
         .and_then(|()| writeln!(output, "equal={equal}"))
         .and_then(|()| writeln!(output, "cross_shorter={shorter}"))
@@ -316,13 +349,16 @@ fn write_assembly(path: &Path, rows: &[Row]) -> Result<(), String> {
     for row in rows.iter().take(ASSEMBLY_REPORT_LIMIT) {
         writeln!(
             output,
-            "======== {} unit={} rip={:#x} guest={} cross={} fex={} delta={} source={}+{}",
+            "======== {} unit={} rip={:#x} guest={} cross_hot={} cross_fault={} cross={} fex={} hot_delta={} delta={} source={}+{}",
             row.test,
             row.unit,
             row.guest_rip,
             row.guest_instructions,
+            row.cross_hot_words,
+            row.cross_fault_words,
             row.cross_words,
             row.fex_words,
+            row.hot_delta(),
             row.delta(),
             row.image,
             row.file_offset
@@ -332,6 +368,10 @@ fn write_assembly(path: &Path, rows: &[Row]) -> Result<(), String> {
         writeln!(output, "---- cross86")
             .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
         for (offset, instruction) in row.cross_assembly.iter().enumerate() {
+            if offset == row.cross_hot_words as usize && row.cross_fault_words != 0 {
+                writeln!(output, "---- cross86 fault-only atomic fallbacks")
+                    .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+            }
             writeln!(output, "{:04x}  {instruction}", offset * 4)
                 .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
         }
