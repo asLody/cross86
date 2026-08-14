@@ -752,22 +752,24 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
             Opcode::StringLoad => string_load(
                 superblock,
                 instruction.aux(),
-                operand_types(0),
-                operand_types(1),
-                operand_types(2),
-                operand_types(3),
-                result_types(0),
-                result_types(1),
+                [
+                    operand_types(0),
+                    operand_types(1),
+                    operand_types(2),
+                    operand_types(3),
+                ],
+                [result_types(0), result_types(1)],
             ),
             Opcode::StringStore => string_store(
                 superblock,
                 instruction.aux(),
-                operand_types(0),
-                operand_types(1),
-                operand_types(2),
-                operand_types(3),
-                result_types(0),
-                result_types(1),
+                [
+                    operand_types(0),
+                    operand_types(1),
+                    operand_types(2),
+                    operand_types(3),
+                ],
+                [result_types(0), result_types(1)],
             ),
             Opcode::StringCopy => string_copy(
                 superblock,
@@ -1264,17 +1266,13 @@ fn state_type(mode: GuestMode, slot: StateSlot) -> Option<Type> {
 fn string_store(
     superblock: &SuperBlock,
     aux: u64,
-    address: Option<Type>,
-    value: Option<Type>,
-    count: Option<Type>,
-    step: Option<Type>,
-    next_address: Option<Type>,
-    next_count: Option<Type>,
+    operands: [Option<Type>; 4],
+    results: [Option<Type>; 2],
 ) -> bool {
+    let [address, value, count, step] = operands;
     matches!(address, Some(Type::I32 | Type::I64))
         && address == count
-        && address == next_address
-        && address == next_count
+        && results.iter().all(|&ty| ty == address)
         && step == Some(Type::I32)
         && aux_id::<MemoryId>(aux)
             .and_then(|id| superblock.memory.get(id))
@@ -1284,18 +1282,15 @@ fn string_store(
 fn string_load(
     superblock: &SuperBlock,
     aux: u64,
-    address: Option<Type>,
-    previous: Option<Type>,
-    count: Option<Type>,
-    step: Option<Type>,
-    next_address: Option<Type>,
-    value: Option<Type>,
+    operands: [Option<Type>; 4],
+    results: [Option<Type>; 2],
 ) -> bool {
+    let [address, previous, count, step] = operands;
     matches!(address, Some(Type::I32 | Type::I64))
         && address == count
-        && address == next_address
+        && address == results[0]
         && matches!(previous, Some(Type::I32 | Type::I64))
-        && previous == value
+        && previous == results[1]
         && step == Some(Type::I32)
         && aux_id::<MemoryId>(aux)
             .and_then(|id| superblock.memory.get(id))
