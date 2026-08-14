@@ -83,17 +83,22 @@ impl Comparison {
         }
         let body_start = captured.metrics.body_word_offset as usize;
         let body_end = (captured.metrics.epilogue_byte_offset / 4) as usize;
+        let data_end = captured
+            .literal_pool_offset
+            .and_then(|offset| usize::try_from(offset / 4).ok())
+            .unwrap_or(body_end)
+            .clamp(body_start, body_end);
         let body = captured
             .code_words
-            .get(body_start..body_end)
+            .get(body_start..data_end)
             .ok_or_else(|| format!("invalid cross86 body range for unit {}", unit.sequence))?;
         let hot_end = captured
             .atomic_fallback_offset
             .and_then(|offset| usize::try_from(offset / 4).ok())
-            .unwrap_or(body_end)
-            .clamp(body_start, body_end);
+            .unwrap_or(data_end)
+            .clamp(body_start, data_end);
         let cross_hot_words = u32::try_from(hot_end - body_start).unwrap_or(u32::MAX);
-        let cross_fault_words = u32::try_from(body_end - hot_end).unwrap_or(u32::MAX);
+        let cross_fault_words = u32::try_from(data_end - hot_end).unwrap_or(u32::MAX);
         let pid = header.map_or(0, |header| header.process_id);
         self.rows.push(Row {
             test: format!("p{pid}-u{}", unit.sequence),

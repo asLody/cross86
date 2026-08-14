@@ -147,7 +147,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             layout,
             allocation,
             config,
-            writer: CodeWriter::new(code),
+            writer: CodeWriter::with_literal_pool(code),
             entry_nzcv_live: false,
             faults: Vec::new(),
             atomic_slow_paths: Vec::new(),
@@ -178,9 +178,9 @@ impl<'a, 'code> Emitter<'a, 'code> {
             emit_block_instructions(&mut self, bindings, block, 0)?;
         }
         self.emit_result(root)?;
-        let writer = &mut self.writer;
-        jit!(writer; ret)?;
-        Ok(self.finish(Vec::new(), Vec::new()))
+        jit!(&mut self.writer; ret)?;
+        let literal_pool_offset = self.flush_literal_pool()?;
+        Ok(self.finish(Vec::new(), Vec::new(), literal_pool_offset))
     }
 
     #[inline(never)]
@@ -190,12 +190,26 @@ impl<'a, 'code> Emitter<'a, 'code> {
     ) -> Result<Emission, CompileError> {
         let control = control::emit(&mut self, bindings)?;
         self.emit_atomic_fallbacks()?;
-        Ok(self.finish(control.exits, control.block_entries))
+        let literal_pool_offset = self.flush_literal_pool()?;
+        Ok(self.finish(control.exits, control.block_entries, literal_pool_offset))
     }
 
-    fn finish(self, exits: Vec<CompiledExit>, block_entries: Vec<CompiledBlockEntry>) -> Emission {
+    fn flush_literal_pool(&mut self) -> Result<Option<u32>, CompileError> {
+        self.writer
+            .flush_literal_pool()?
+            .map(|offset| u32::try_from(offset).map_err(|_| CompileError::CodeTooLarge))
+            .transpose()
+    }
+
+    fn finish(
+        self,
+        exits: Vec<CompiledExit>,
+        block_entries: Vec<CompiledBlockEntry>,
+        literal_pool_offset: Option<u32>,
+    ) -> Emission {
         Emission {
             words: self.writer.pos(),
+            literal_pool_offset,
             entry_nzcv_live: self.entry_nzcv_live,
             block_entries,
             exits,

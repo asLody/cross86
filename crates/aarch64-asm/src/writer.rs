@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,10 @@ pub enum AssembleError {
     },
     MovPseudoImmediateOutOfRange {
         value: i64,
+    },
+    LiteralOutOfRange {
+        from: usize,
+        to: usize,
     },
     InvalidImmediate {
         mnemonic: &'static str,
@@ -105,19 +110,46 @@ impl fmt::Display for AssembleError {
                 f,
                 "{mnemonic} vector register list entry {index} is V{register}; expected V{expected}"
             ),
+            Self::LiteralOutOfRange { from, to } => {
+                write!(f, "literal pool entry at {to} is out of range from {from}")
+            }
         }
     }
+}
+
+struct PendingLiteral {
+    ldr_pos: usize,
+    rd: u8,
+    value: u64,
 }
 
 pub struct CodeWriter<'a> {
     buf: &'a mut [u32],
     pos: usize,
+    literals: Option<Vec<PendingLiteral>>,
 }
 
 impl<'a> CodeWriter<'a> {
     #[must_use]
     pub fn new(buf: &'a mut [u32]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            literals: None,
+        }
+    }
+
+    /// Builds a writer that may emit `LDR Xt, literal` for 64-bit immediates
+    /// that would otherwise take three or four MOVZ/MOVK instructions.
+    ///
+    /// Patch-site buffers that must stay sequential should keep using [`new`].
+    #[must_use]
+    pub fn with_literal_pool(buf: &'a mut [u32]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            literals: Some(Vec::new()),
+        }
     }
 
     #[must_use]
@@ -136,6 +168,9 @@ impl<'a> CodeWriter<'a> {
                 position,
                 len: self.pos,
             });
+        }
+        if let Some(literals) = &mut self.literals {
+            literals.retain(|literal| literal.ldr_pos < position);
         }
         self.pos = position;
         Ok(())
@@ -188,6 +223,12 @@ impl<'a> CodeWriter<'a> {
         sf64: bool,
         immediate: i64,
     ) -> Result<(), AssembleError> {
+        if self.literals.is_some()
+            && sf64
+            && mov_imm_word_count(true, immediate)? >= 3
+        {
+            return self.emit_literal64(rd, immediate as u64);
+        }
         write_mov_imm(self, rd, sf64, immediate)
     }
 
@@ -207,6 +248,73 @@ impl<'a> CodeWriter<'a> {
         }
         let word = staging.read_u32_at(0)?;
         self.emit_word(word)
+    }
+
+    fn emit_literal64(&mut self, rd: u8, value: u64) -> Result<(), AssembleError> {
+        let ldr_pos = self.pos;
+        self.emit_word(crate::enc::ldr_literal(1, u32::from(rd), 0))?;
+        if let Some(literals) = &mut self.literals {
+            literals.push(PendingLiteral { ldr_pos, rd, value });
+        }
+        Ok(())
+    }
+
+    /// Writes pending 64-bit constants after the last emitted instruction and
+    /// patches each `LDR` with a PC-relative offset.
+    ///
+    /// Returns the word index of the first pool word, or `None` when no
+    /// immediates were pooled. The pool is never executed; callers should keep
+    /// it out of hot-path size accounting.
+    pub fn flush_literal_pool(&mut self) -> Result<Option<usize>, AssembleError> {
+        let Some(literals) = self.literals.as_mut() else {
+            return Ok(None);
+        };
+        if literals.is_empty() {
+            return Ok(None);
+        }
+        let pending = core::mem::take(literals);
+        let pool_start = self.pos;
+        if pool_start % 2 == 1 {
+            self.emit_word(crate::enc::nop())?;
+        }
+
+        let mut entries = Vec::<(u64, usize)>::new();
+        for literal in &pending {
+            let pool_pos = if let Some((_, pos)) = entries
+                .iter()
+                .copied()
+                .find(|(value, _)| *value == literal.value)
+            {
+                pos
+            } else {
+                if self.pos % 2 == 1 {
+                    self.emit_word(crate::enc::nop())?;
+                }
+                let pos = self.pos;
+                self.emit_word(literal.value as u32)?;
+                self.emit_word((literal.value >> 32) as u32)?;
+                entries.push((literal.value, pos));
+                pos
+            };
+            let delta = i32::try_from(pool_pos)
+                .ok()
+                .and_then(|to| i32::try_from(literal.ldr_pos).ok().map(|from| to - from))
+                .ok_or(AssembleError::LiteralOutOfRange {
+                    from: literal.ldr_pos,
+                    to: pool_pos,
+                })?;
+            if !(-0x4_0000..0x4_0000).contains(&delta) {
+                return Err(AssembleError::LiteralOutOfRange {
+                    from: literal.ldr_pos,
+                    to: pool_pos,
+                });
+            }
+            self.write_u32_at(
+                literal.ldr_pos,
+                crate::enc::ldr_literal(1, u32::from(literal.rd), delta),
+            )?;
+        }
+        Ok(Some(pool_start))
     }
 }
 

@@ -792,6 +792,29 @@ mod macro_tests {
     }
 
     #[test]
+    fn literal_pool_collapses_wide_immediates() {
+        const RIP: i64 = 0x7000_007d_e010;
+        assert_eq!(crate::mov_imm_word_count(true, RIP).unwrap(), 3);
+
+        let mut words = [0_u32; 8];
+        let mut writer = CodeWriter::with_literal_pool(&mut words);
+        writer.emit_mov_imm(20, true, RIP).unwrap();
+        writer.emit_mov_imm(7, true, RIP).unwrap();
+        writer.emit_mov_imm(0, true, 1).unwrap();
+        assert_eq!(writer.pos(), 3);
+
+        let pool = writer.flush_literal_pool().unwrap();
+        assert_eq!(pool, Some(3));
+        assert_eq!(writer.pos(), 6);
+        assert_eq!(words[0], crate::enc::ldr_literal(1, 20, 4));
+        assert_eq!(words[1], crate::enc::ldr_literal(1, 7, 3));
+        assert_eq!(words[2], crate::enc::movz(1, 0, 1, 0));
+        assert_eq!(words[3], crate::enc::nop());
+        assert_eq!(words[4], 0x007d_e010);
+        assert_eq!(words[5], 0x0000_7000);
+    }
+
+    #[test]
     fn jit_rejects_immediates_that_do_not_fit_one_instruction() {
         let mut words = [0_u32; 4];
         let mut writer = CodeWriter::new(&mut words);

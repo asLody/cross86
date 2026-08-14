@@ -124,6 +124,7 @@ struct Captured {
     code_words: Vec<u32>,
     metrics: UnitMetrics,
     atomic_fallback_offset: Option<u32>,
+    literal_pool_offset: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -145,6 +146,7 @@ impl CompileObserver for CaptureObserver {
                 exit_count: record.output.exit_count(),
             },
             atomic_fallback_offset: record.output.atomic_fallback_offset(),
+            literal_pool_offset: record.output.literal_pool_offset(),
         };
         if let Ok(mut slot) = self.captured.lock() {
             *slot = Some(captured);

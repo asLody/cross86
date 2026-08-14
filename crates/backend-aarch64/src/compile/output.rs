@@ -29,6 +29,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) epilogue_offset: u32,
     pub(crate) entrypoints: Vec<EntrypointTemplate>,
     pub(crate) body_word_offset: u32,
+    pub(crate) literal_pool_offset: Option<u32>,
     pub(crate) frame_bytes: u32,
     pub(crate) faults: Vec<CompiledFault>,
     pub(crate) atomic_slow_paths: Vec<AtomicSlowPath>,
@@ -121,6 +122,15 @@ impl Aarch64CompileOutput {
             .iter()
             .map(|path| path.entry_offset)
             .min()
+    }
+
+    /// Byte offset where the cold constant pool starts, if one was emitted.
+    ///
+    /// Pooled immediates are data, not executed instructions. Tools should keep
+    /// them out of hot-path instruction-count comparisons.
+    #[must_use]
+    pub const fn literal_pool_offset(&self) -> Option<u32> {
+        self.literal_pool_offset
     }
 }
 

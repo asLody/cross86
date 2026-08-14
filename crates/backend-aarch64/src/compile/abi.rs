@@ -1,10 +1,10 @@
 use alloc::vec::Vec;
 
-use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
+use aarch64_asm::{enc, jit, AssembleError, CodeWriter};
 use aarch64_codegen::{
-    Aarch64Features, CallClobbers, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
-    CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, RegisterBank, RegisterSet, VectorClass,
-    emit_preserving_call_stub,
+    emit_preserving_call_stub, Aarch64Features, CallClobbers, CompileConfig, CompiledCode,
+    CompiledCodeParts, CompiledExit, CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass,
+    RegisterBank, RegisterSet, VectorClass,
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
@@ -19,8 +19,8 @@ use runtime::code::{
 use runtime::compile::{CodeSource, CompileRequest, StaticTarget};
 use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
 use runtime::execution::{
-    EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitTag, IntegerDivide, LegacyStateFormat,
-    encode_host_exit,
+    encode_host_exit, ExitTag, IntegerDivide, LegacyStateFormat, EXIT_NEXT_RIP_IN_ARG0,
+    EXIT_RECORD_VALID,
 };
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::ret_cache::{RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_SHIFT};
@@ -587,6 +587,7 @@ impl RuntimeAbi {
             code_word_offset,
             body_word_offset,
             spill_bytes,
+            literal_pool_offset,
             entry_nzcv_live,
             block_entries,
             exits,
@@ -824,6 +825,11 @@ impl RuntimeAbi {
             )?);
         }
         storage.update(&words);
+        let literal_pool_offset = literal_pool_offset
+            .map(|offset| {
+                published_byte_offset(code_word_offset, add_word_offset(body_start, offset)?)
+            })
+            .transpose()?;
         Ok(Aarch64CompileOutput {
             code_words: words,
             code_storage: storage,
@@ -838,6 +844,7 @@ impl RuntimeAbi {
             epilogue_offset,
             entrypoints,
             body_word_offset,
+            literal_pool_offset,
             frame_bytes: spill_frame,
             faults,
             atomic_slow_paths,
