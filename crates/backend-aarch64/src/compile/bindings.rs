@@ -1,12 +1,9 @@
 use aarch64_codegen::{
     Gpr, GprClass, HelperBinding, NativeFlags, RegisterSet, RuntimeCallBinding, StateBinding,
-    StateBindings, StateOffset, VectorClass, VectorRegister, WideDivideBinding, X87Helper,
-    X87StateBinding,
+    StateBindings, StateOffset, VectorClass, VectorRegister, X87Helper, X87StateBinding,
 };
-use aarch64_ir::{
-    AccessSize, Signedness, StateSlot, Type, VectorConstantKind, X87ComplexOp, X87PopCount,
-};
-use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
+use aarch64_ir::{AccessSize, StateSlot, Type, VectorConstantKind, X87ComplexOp, X87PopCount};
+use runtime::context::GuestContextLayout;
 use runtime::helpers::{HelperTableLayout, x87_sub};
 
 use crate::shared::abi::JIT_ABI;
@@ -226,19 +223,6 @@ impl StateBindings for ContextBindings {
                 binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
             }
         })
-    }
-
-    fn wide_divide(&self, signedness: Signedness) -> Option<WideDivideBinding> {
-        let entry = match signedness {
-            Signedness::Unsigned => HelperTableLayout::UDIV128,
-            Signedness::Signed => HelperTableLayout::IDIV128,
-        };
-        Some(WideDivideBinding::new(
-            state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
-            state_offset(entry)?,
-            state_offset(GuestContextLayout::gpr(GuestGpr::Rax))?,
-            state_offset(GuestContextLayout::gpr(GuestGpr::Rdx))?,
-        ))
     }
 
     fn segment_limit(&self) -> Option<RuntimeCallBinding> {

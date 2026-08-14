@@ -85,7 +85,7 @@ impl LiftCtx<'_, '_> {
         bits: u32,
         quotient: ValueId,
         remainder: ValueId,
-        ok: ValueId,
+        guard: Option<ValueId>,
     ) -> Result<(), LiftError> {
         let (quotient_reg, remainder_reg, narrow) = match bits {
             8 => (Register::AL, Register::AH, Type::I8),
@@ -100,8 +100,12 @@ impl LiftCtx<'_, '_> {
             } else {
                 self.block.truncate(self.source, value, narrow)?
             };
-            self.state
-                .write_gpr_if(self.block, self.source, view, ok, value)?;
+            if let Some(ok) = guard {
+                self.state
+                    .write_gpr_if(self.block, self.source, view, ok, value)?;
+            } else {
+                self.state.write_gpr(self.block, self.source, view, value)?;
+            }
         }
         Ok(())
     }
@@ -196,45 +200,49 @@ impl LiftCtx<'_, '_> {
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
 
         let (dividend, upper) = self.divide_dividend(bits, wide, signedness)?;
-        let (quotient, remainder, mut fault) = if bits == 64 && signedness == Signedness::Unsigned {
-            let upper = upper.ok_or(LiftError::UnsupportedInstruction {
-                ip: self.inst.ip(),
-                code: self.inst.code(),
-            })?;
-            let results = self
-                .block
-                .unsigned_divide_wide(self.source, dividend, upper, divisor)?;
-            (results[0], results[1], results[2])
-        } else {
-            let results = match signedness {
-                Signedness::Unsigned => {
+        let (quotient, remainder, mut fault, results_are_guarded) =
+            if bits == 64 && signedness == Signedness::Unsigned {
+                let upper = upper.ok_or(LiftError::UnsupportedInstruction {
+                    ip: self.inst.ip(),
+                    code: self.inst.code(),
+                })?;
+                let results =
                     self.block
-                        .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
-                }
-                Signedness::Signed => {
-                    self.block
-                        .signed_divide(self.source, dividend, divisor, [wide, wide])?
-                }
-            };
-            let mut fault = self.is_zero(divisor, wide)?;
-            if let Some(upper) = upper {
-                let runtime = if bits == 64 && signedness == Signedness::Signed {
-                    self.signed_wide_runtime_condition(dividend, upper, divisor)?
-                } else {
-                    self.is_nonzero(upper, wide)?
+                        .unsigned_divide_wide(self.source, dividend, upper, divisor)?;
+                (results[0], results[1], results[2], true)
+            } else {
+                let results = match signedness {
+                    Signedness::Unsigned => {
+                        self.block
+                            .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
+                    }
+                    Signedness::Signed => {
+                        self.block
+                            .signed_divide(self.source, dividend, divisor, [wide, wide])?
+                    }
                 };
-                fault = self.any(fault, runtime)?;
-            }
-            (results[0], results[1], fault)
-        };
+                let mut fault = self.is_zero(divisor, wide)?;
+                if let Some(upper) = upper {
+                    let runtime = if bits == 64 && signedness == Signedness::Signed {
+                        self.signed_wide_runtime_condition(dividend, upper, divisor)?
+                    } else {
+                        self.is_nonzero(upper, wide)?
+                    };
+                    fault = self.any(fault, runtime)?;
+                }
+                (results[0], results[1], fault, false)
+            };
 
         if bits != 64 {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }
-        let ok = self.is_zero(fault, Type::I32)?;
-
-        self.write_divide_result(bits, quotient, remainder, ok)?;
+        let guard = if results_are_guarded {
+            None
+        } else {
+            Some(self.is_zero(fault, Type::I32)?)
+        };
+        self.write_divide_result(bits, quotient, remainder, guard)?;
         Ok(Some(fault))
     }
 

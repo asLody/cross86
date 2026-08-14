@@ -101,7 +101,6 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         {
             (1, 0)
         }
-        Opcode::UnsignedDivideWide => (1, 0),
         Opcode::LoadSegmentLimit => (1, 2),
         _ => (0, 0),
     };
@@ -645,9 +644,9 @@ fn emit_instruction<B: StateBindings>(
             SignedDivide(dividend, divisor) -> (quotient, remainder) {
                 ctx.signed_divide(quotient, remainder, dividend, divisor)
             }
-            UnsignedDivideWide(low, high, divisor) -> (quotient, remainder, fault) {
+            UnsignedDivideWide(low, high, divisor) -> (quotient, remainder, runtime) {
                 ctx.unsigned_divide_wide(
-                    bindings, quotient, remainder, fault, low, high, divisor,
+                    quotient, remainder, runtime, low, high, divisor,
                 )
             }
             And(lhs, rhs) -> (value) { ctx.bitwise(vector::BitwiseOp::And, value, lhs, rhs) }

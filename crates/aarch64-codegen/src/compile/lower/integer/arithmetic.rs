@@ -1,11 +1,9 @@
-use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
-use aarch64_ir::{Signedness, Type, ValueId};
+use aarch64_asm::jit;
+use aarch64_ir::{Type, ValueId};
 
-use crate::StateBindings;
 use crate::compile::selection::{has_zero_upper, known_zero_bits};
 
 use super::super::super::condition::Cond;
-use super::super::call::CallFrame;
 use super::{
     AluOp, CompileError, LowerCtx, Operand, Width, canonicalize, emit_binary, emit_carry,
     emit_constant, emit_extract, emit_flagged, emit_move, emit_negate, emit_nzcv, emit_shifted,
@@ -97,83 +95,36 @@ impl LowerCtx<'_, '_, '_> {
         self.divide(quotient, remainder, dividend, divisor, true)
     }
 
-    pub(in crate::compile::lower) fn unsigned_divide_wide<B: StateBindings>(
+    pub(in crate::compile::lower) fn unsigned_divide_wide(
         &mut self,
-        bindings: &B,
         quotient: ValueId,
         remainder: ValueId,
-        fault: ValueId,
+        runtime: ValueId,
         low: ValueId,
         high: ValueId,
         divisor: ValueId,
     ) -> Result<(), CompileError> {
-        let binding = bindings
-            .wide_divide(Signedness::Unsigned)
-            .ok_or(CompileError::InvalidStateRegisters)?;
         let low = self.input(low, Width::X64)?;
         let high = self.input(high, Width::X64)?;
         let divisor = self.input(divisor, Width::X64)?;
         let (quotient, quotient_spill) = self.output(quotient)?;
         let (remainder, remainder_spill) = self.output(remainder)?;
-        let (fault, fault_spill) = self.output(fault)?;
-        let state = self.emitter.config.state_base;
-        let table_offset = i64::from(binding.table().get());
-        let entry_offset = i64::from(binding.entry().get());
-        let low_offset = i64::from(binding.low().get());
-        let high_offset = i64::from(binding.high().get());
-        let call_clobbers = self.emitter.config.call_clobbers();
+        let (runtime, runtime_spill) = self.output(runtime)?;
         let writer = self.writer();
 
         jit!(writer;
-            mov W(fault.index()), #0;
-            cmp X(high.index()), X(divisor.index())
-        )?;
-        let fault_branch = writer.pos();
-        writer.emit_word(enc::b_cond(2, 0))?;
-        let helper_branch = writer.pos();
-        writer.emit_word(enc::cbnz(1, u32::from(high.index()), 0))?;
-
-        jit!(writer;
+            cmp X(high.index()), #0;
+            ccmp X(divisor.index()), #0, eq, #4;
+            cset W(runtime.index()), eq;
             udiv X(quotient.index()), X(low.index()), X(divisor.index());
-            msub X(remainder.index()), X(quotient.index()), X(divisor.index()), X(low.index())
+            msub X(remainder.index()), X(quotient.index()), X(divisor.index()), X(low.index());
+            csel X(quotient.index()), X(quotient.index()), X(low.index()), ne;
+            csel X(remainder.index()), X(remainder.index()), X(high.index()), ne
         )?;
-        let fast_done = writer.pos();
-        writer.emit_word(enc::b(0))?;
-
-        let helper = writer.pos();
-        let call = CallFrame::open(writer, call_clobbers)?;
-        jit!(writer;
-            str X(low.index()), [X(state.index()), #low_offset];
-            str X(high.index()), [X(state.index()), #high_offset];
-            mov X(1), X(divisor.index());
-            mov X(0), X(state.index());
-            ldr X(2), [X(state.index()), #table_offset];
-            ldr X(2), [X(2), #entry_offset]
-        )?;
-        call.invoke(writer, 2, &[])?;
-        jit!(writer;
-            ldr X(quotient.index()), [X(state.index()), #low_offset];
-            ldr X(remainder.index()), [X(state.index()), #high_offset]
-        )?;
-        let helper_done = writer.pos();
-        writer.emit_word(enc::b(0))?;
-
-        let faulted = writer.pos();
-        jit!(writer;
-            mov X(quotient.index()), #0;
-            mov X(remainder.index()), #0;
-            mov W(fault.index()), #1
-        )?;
-        let done = writer.pos();
-
-        patch_relocation(writer, fault_branch, faulted, BranchRelocKind::BCond19)?;
-        patch_relocation(writer, helper_branch, helper, BranchRelocKind::Cbz19)?;
-        patch_relocation(writer, fast_done, done, BranchRelocKind::B26)?;
-        patch_relocation(writer, helper_done, done, BranchRelocKind::B26)?;
 
         self.finish(quotient, quotient_spill)?;
         self.finish(remainder, remainder_spill)?;
-        self.finish(fault, fault_spill)
+        self.finish(runtime, runtime_spill)
     }
 
     /// Emits `udiv`/`sdiv` and derives the remainder with `msub`.

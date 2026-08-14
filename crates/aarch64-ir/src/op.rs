@@ -1760,13 +1760,14 @@ aarch64_ir_macros::define_ops! {
     #[late_use(dividend, divisor)]
     SignedDivide(dividend, divisor) -> (quotient, remainder);
 
-    // Full-width x86 division. The lowering keeps the upper-zero case native
-    // and uses the configured helper only when the quotient can fit.
+    // Full-width x86 division. The upper-zero case stays native; every other
+    // case is handed to the runtime. Quotient and remainder retain low and
+    // high respectively when runtime is set, keeping guest state unchanged.
     #[pure]
     #[implicit_nzcv_clobber]
     #[late_use(low, high, divisor)]
     UnsignedDivideWide(low: I64, high: I64, divisor: I64)
-        -> (quotient: I64, remainder: I64, fault: I32);
+        -> (quotient: I64, remainder: I64, runtime: I32);
 
     #[pure]
     #[commutative]

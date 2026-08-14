@@ -11,8 +11,8 @@ use alloc::vec;
 
 use aarch64_asm::AssembleError;
 use aarch64_ir::{
-    BlockId, InstId, Opcode, Signedness, StateSlot, SuperBlock, Type, ValueDef, ValueId,
-    VectorConstantKind, X87ComplexOp, X87PopCount,
+    BlockId, InstId, Opcode, StateSlot, SuperBlock, Type, ValueDef, ValueId, VectorConstantKind,
+    X87ComplexOp, X87PopCount,
 };
 
 use crate::{Gpr, GprClass, RegisterClass, RegisterSet, VectorClass, VectorRegister};
@@ -162,15 +162,6 @@ pub struct HelperBinding {
     context_arguments: [Option<StateOffset>; 2],
 }
 
-/// Runtime target and context storage used by a 128-by-64 integer divide helper.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct WideDivideBinding {
-    table: StateOffset,
-    entry: StateOffset,
-    low: StateOffset,
-    high: StateOffset,
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeCallBinding {
     table: StateOffset,
@@ -213,43 +204,6 @@ impl RuntimeCallBinding {
     #[must_use]
     pub const fn entry(self) -> StateOffset {
         self.entry
-    }
-}
-
-impl WideDivideBinding {
-    #[must_use]
-    pub const fn new(
-        table: StateOffset,
-        entry: StateOffset,
-        low: StateOffset,
-        high: StateOffset,
-    ) -> Self {
-        Self {
-            table,
-            entry,
-            low,
-            high,
-        }
-    }
-
-    #[must_use]
-    pub const fn table(self) -> StateOffset {
-        self.table
-    }
-
-    #[must_use]
-    pub const fn entry(self) -> StateOffset {
-        self.entry
-    }
-
-    #[must_use]
-    pub const fn low(self) -> StateOffset {
-        self.low
-    }
-
-    #[must_use]
-    pub const fn high(self) -> StateOffset {
-        self.high
     }
 }
 
@@ -380,10 +334,6 @@ pub trait StateBindings {
     }
 
     fn x87_helper(&self, _helper: X87Helper) -> Option<HelperBinding> {
-        None
-    }
-
-    fn wide_divide(&self, _signedness: Signedness) -> Option<WideDivideBinding> {
         None
     }
 
