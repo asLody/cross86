@@ -468,7 +468,7 @@ fn flags_phi_compiles_across_narrow_compare_backedge() {
 }
 
 #[test]
-fn unsupported_cold_frontier_remains_an_external_exit() {
+fn forward_invalid_target_is_compiled_as_a_trap() {
     let output = compile(&[
         0x85, 0xc0, // test eax,eax
         0x74, 0x01, // je 0x1005
@@ -477,11 +477,12 @@ fn unsupported_cold_frontier_remains_an_external_exit() {
         0xc3, // ret
     ]);
 
+    assert_eq!(output.instruction_count, 4);
     assert!(
         output
             .pending_links
             .iter()
-            .any(|link| link.target_rip == 0x1005)
+            .all(|link| link.target_rip != 0x1005)
     );
 }
 
@@ -505,7 +506,7 @@ fn call_continuation_is_resolved_after_the_call_returns() {
         CompileOutput::covered_ranges(&output),
         &[runtime::memory::GuestRange {
             start: 0x1000,
-            end: 0x1009,
+            end: 0x100a,
         }]
     );
     let call = output

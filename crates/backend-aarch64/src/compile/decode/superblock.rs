@@ -314,13 +314,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                 FlowControl::ConditionalBranch => {
                     self.add_successor(next_ip, next_ip);
                     let target = last.near_branch_target();
-                    if target < self.request.guest_rip {
-                        self.add_successor(next_ip, target);
-                    } else {
-                        // Keep forward discovery linear. A target already
-                        // covered by that path still becomes an internal block.
-                        self.split_covered_target(next_ip, target);
-                    }
+                    self.add_successor(next_ip, target);
                 }
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                     self.add_successor(next_ip, last.near_branch_target());
@@ -343,15 +337,6 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             return;
         }
         self.pending.insert(target);
-    }
-
-    fn split_covered_target(&mut self, source_end: u64, target: u64) {
-        if !self.accepts_successor(source_end, target) {
-            return;
-        }
-        if self.blocks.iter().any(|block| block.contains(target)) {
-            self.pending.insert(target);
-        }
     }
 
     fn accepts_successor(&self, source_end: u64, target: u64) -> bool {
@@ -469,6 +454,21 @@ mod tests {
         assert_eq!(decoded.blocks.len(), 3);
         assert!(decoded.entrypoints.contains(0x1002));
         assert!(!decoded.entrypoints.contains(0x1000));
+    }
+
+    #[test]
+    fn conditional_decode_includes_both_forward_successors() {
+        let decoded = decode_bytes(&[
+            0x75, 0x06, // jne 0x1008
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax,1
+            0xc3, // ret
+            0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax,2
+            0xc3, // ret
+        ]);
+
+        assert_eq!(decoded.instruction_count, 5);
+        assert_eq!(decoded.blocks.len(), 3);
+        assert!(decoded.blocks.iter().any(|block| block.start() == 0x1008));
     }
 
     #[test]
