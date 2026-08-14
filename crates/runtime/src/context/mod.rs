@@ -127,24 +127,13 @@ pub struct GuestState {
     pub ymm_hi: [[u8; VECTOR_REG_SIZE]; VECTOR_REG_COUNT],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[repr(C, align(16))]
 pub struct RuntimeScratch {
     pub xmm_valid_mask: u32,
     pub interrupt_doorbell: u32,
     pub simd_cache_descriptor: u64,
     pub segment_limit_fn: u64,
-}
-
-impl Default for RuntimeScratch {
-    fn default() -> Self {
-        Self {
-            xmm_valid_mask: 0,
-            interrupt_doorbell: 0,
-            simd_cache_descriptor: 0,
-            segment_limit_fn: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

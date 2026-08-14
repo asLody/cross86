@@ -571,7 +571,7 @@ fn decode_execution_result<E>(
             code_len,
         });
     }
-    let exit_record = take_exit_record(guest_context).expect("exit record was checked above");
+    let exit_record = core::mem::take(&mut guest_context.runtime.exit);
     let Some(exit_tag) = exit_record.exit_tag() else {
         return Err(EngineError::InvalidExitTag {
             raw: exit_record.tag,
@@ -592,12 +592,6 @@ fn decode_execution_result<E>(
         exit_record,
         synchronous_fault,
     })
-}
-
-#[inline]
-fn take_exit_record(guest_context: &mut GuestContext) -> Option<ExitRecord> {
-    let record = core::mem::take(&mut guest_context.runtime.exit);
-    record.is_valid().then_some(record)
 }
 
 #[inline]

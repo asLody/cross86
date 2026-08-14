@@ -586,8 +586,9 @@ impl CompiledUnit {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum UnitEntries {
+    #[default]
     PrimaryOnly,
     Multiple(Box<[CompiledBlock]>),
 }
@@ -620,12 +621,6 @@ impl UnitEntries {
             Self::PrimaryOnly => core::slice::from_ref(primary),
             Self::Multiple(entries) => entries,
         }
-    }
-}
-
-impl Default for UnitEntries {
-    fn default() -> Self {
-        Self::PrimaryOnly
     }
 }
 
