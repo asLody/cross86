@@ -1,4 +1,6 @@
-use aarch64_ir::{FlagRecovery, RecoveryFlags, RecoverySource, StateSlot, ValueId};
+use aarch64_ir::{
+    FlagRecovery, Opcode, RecoveryFlags, RecoverySource, StateSlot, Type, ValueId,
+};
 
 use super::super::allocation::Location;
 use super::super::output::{
@@ -24,7 +26,10 @@ pub(super) fn record(
     for index in 0..recovery_count {
         let recovery = ctx.emitter.superblock.recovery_values(ctx.inst)[index];
         let value = match recovery.source() {
-            RecoverySource::Value(value) => scalar(ctx, value)?,
+            RecoverySource::Value(value) => match ctx.value_type(value)? {
+                Type::V128 => vector(ctx, value)?,
+                _ => scalar(ctx, value)?,
+            },
             RecoverySource::State(StateSlot::Gpr(index)) => RecoveryScalar::guest_gpr(index),
             RecoverySource::State(_) | RecoverySource::Immediate { .. } => {
                 return Err(CompileError::InvalidInstruction(ctx.inst));
@@ -151,6 +156,38 @@ fn producer_is_hot(ctx: &LowerCtx<'_, '_, '_>, word: ValueId) -> bool {
         .defining_instruction(word)
         .and_then(|(inst, _)| ctx.emitter.superblock.instruction(inst))
         .is_some()
+}
+
+fn vector(ctx: &mut LowerCtx<'_, '_, '_>, value: ValueId) -> Result<RecoveryScalar, CompileError> {
+    match ctx.input_location(value) {
+        Some(Location::Vector(register)) => Ok(RecoveryScalar::vector_register(register.index())),
+        Some(Location::Spill(slot)) => {
+            let offset = ctx
+                .emitter
+                .config
+                .spill_offset
+                .checked_add(slot.offset())
+                .ok_or(CompileError::SpillFrameTooLarge(slot))?;
+            Ok(RecoveryScalar::vector_spill(offset))
+        }
+        Some(Location::Gpr(_)) => Err(CompileError::UnsupportedType(Type::V128)),
+        None if is_vector_zero(ctx, value) => {
+            RecoveryScalar::immediate(0, Type::V128, &mut ctx.emitter.recovery_immediates)
+                .map_err(|()| CompileError::CodeTooLarge)
+        }
+        None => Err(ctx.emitter.missing_location(value)),
+    }
+}
+
+fn is_vector_zero(ctx: &LowerCtx<'_, '_, '_>, value: ValueId) -> bool {
+    let value = ctx.emitter.superblock.resolve_alias(value).unwrap_or(value);
+    let Some((inst, 0)) = ctx.emitter.superblock.defining_instruction(value) else {
+        return false;
+    };
+    ctx.emitter
+        .superblock
+        .instruction(inst)
+        .is_some_and(|inst| inst.opcode() == Opcode::VectorZero)
 }
 
 fn scalar(ctx: &mut LowerCtx<'_, '_, '_>, value: ValueId) -> Result<RecoveryScalar, CompileError> {

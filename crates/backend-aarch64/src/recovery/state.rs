@@ -80,19 +80,27 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
         context.xmm = guest_vectors;
         context.arithmetic_flags = arithmetic_flags;
         for recovery in recovery_values {
-            let StateSlot::Gpr(index) = recovery.slot() else {
-                return Err(RecoveryError::InvalidMetadata);
-            };
-            let Some(destination) = context.gpr.get_mut(index as usize) else {
-                return Err(RecoveryError::InvalidMetadata);
-            };
-            *destination = if let Some(source) = recovery.value().as_guest_gpr() {
-                *guest_gprs
-                    .get(source as usize)
-                    .ok_or(RecoveryError::InvalidMetadata)?
-            } else {
-                self.scalar(recovery.value())?
-            };
+            match recovery.slot() {
+                StateSlot::Gpr(index) => {
+                    let Some(destination) = context.gpr.get_mut(index as usize) else {
+                        return Err(RecoveryError::InvalidMetadata);
+                    };
+                    *destination = if let Some(source) = recovery.value().as_guest_gpr() {
+                        *guest_gprs
+                            .get(source as usize)
+                            .ok_or(RecoveryError::InvalidMetadata)?
+                    } else {
+                        self.scalar(recovery.value())?
+                    };
+                }
+                StateSlot::YmmHigh(index) => {
+                    let Some(destination) = context.ymm_hi.get_mut(index as usize) else {
+                        return Err(RecoveryError::InvalidMetadata);
+                    };
+                    *destination = self.vector(recovery.value())?;
+                }
+                _ => return Err(RecoveryError::InvalidMetadata),
+            }
         }
         Ok(())
     }
@@ -245,6 +253,38 @@ mod tests {
 
         assert_eq!(context.gpr[0], 0x1001);
         assert_eq!(context.gpr[1], 0x1000);
+    }
+
+    #[test]
+    fn fault_recovery_writes_ymm_high_from_a_host_vector_register() {
+        let machine = Registers {
+            gprs: [0; 31],
+            vectors: core::array::from_fn(|index| [index as u8; 16]),
+            pstate: 0,
+        };
+        let reader = RecoveryReader {
+            machine: &machine,
+            immediates: &[],
+        };
+        let recoveries = [CompiledRecoveryValue::new(
+            0,
+            StateSlot::YmmHigh(3),
+            RecoveryScalar::vector_register(7),
+        )];
+        let mut context = GuestContext::default();
+
+        reader
+            .apply(
+                CompiledFlags::Native {
+                    carry_inverted: false,
+                },
+                None,
+                &recoveries,
+                &mut context,
+            )
+            .unwrap_or_else(|error| panic!("ymm-high recovery failed: {error:?}"));
+
+        assert_eq!(context.ymm_hi[3], [7; 16]);
     }
 
     #[test]

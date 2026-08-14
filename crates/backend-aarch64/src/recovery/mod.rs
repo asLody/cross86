@@ -377,6 +377,38 @@ struct RecoveryReader<'a, S> {
 }
 
 impl<S: MachineState> RecoveryReader<'_, S> {
+    fn vector(&self, value: RecoveryScalar) -> Result<[u8; 16], RecoveryError> {
+        if let Some((0, aarch64_ir::Type::V128)) = value.as_immediate(self.immediates) {
+            return Ok([0; 16]);
+        }
+        if let Some(index) = value.as_vector_register() {
+            return self
+                .machine
+                .vector(index)
+                .ok_or(RecoveryError::MissingVector(index));
+        }
+        if let Some(offset) = value.as_vector_spill() {
+            let base = self
+                .machine
+                .stack_pointer()
+                .and_then(|base| base.checked_add(u64::from(offset)))
+                .ok_or(RecoveryError::MissingSpill(offset))?;
+            let low = self
+                .machine
+                .memory_u64(base)
+                .ok_or(RecoveryError::MissingSpill(offset))?;
+            let high = self
+                .machine
+                .memory_u64(base.checked_add(8).ok_or(RecoveryError::MissingSpill(offset))?)
+                .ok_or(RecoveryError::MissingSpill(offset))?;
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&low.to_le_bytes());
+            bytes[8..].copy_from_slice(&high.to_le_bytes());
+            return Ok(bytes);
+        }
+        Err(RecoveryError::InvalidMetadata)
+    }
+
     fn scalar(&self, value: RecoveryScalar) -> Result<u64, RecoveryError> {
         if let Some((value, _)) = value.as_immediate(self.immediates) {
             return Ok(value);

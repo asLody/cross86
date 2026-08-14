@@ -249,21 +249,18 @@ fn verify_recoveries(superblock: &SuperBlock) -> Result<(), VerifyError> {
             return Err(VerifyError::UnexpectedRecovery(inst));
         }
         for recovery in superblock.recovery_values(inst) {
-            if !matches!(recovery.slot(), crate::StateSlot::Gpr(0..=15)) {
-                return Err(VerifyError::BadRecoveryTable);
-            }
-            match recovery.source() {
-                crate::RecoverySource::Value(value) if superblock.value(value).is_none() => {
-                    return Err(VerifyError::BadRecoveryTable);
-                }
-                crate::RecoverySource::State(crate::StateSlot::Gpr(0..=15))
-                | crate::RecoverySource::Value(_) => {}
-                crate::RecoverySource::State(_) => {
-                    return Err(VerifyError::BadRecoveryTable);
-                }
-                crate::RecoverySource::Immediate { .. } => {
-                    return Err(VerifyError::BadRecoveryTable);
-                }
+            match (recovery.slot(), recovery.source()) {
+                (
+                    crate::StateSlot::Gpr(0..=15),
+                    crate::RecoverySource::State(crate::StateSlot::Gpr(0..=15)),
+                ) => {}
+                (crate::StateSlot::Gpr(0..=15), crate::RecoverySource::Value(value))
+                    if superblock.value(value).is_some() => {}
+                (crate::StateSlot::YmmHigh(0..=15), crate::RecoverySource::Value(value))
+                    if superblock
+                        .value(value)
+                        .is_some_and(|value| value.ty() == crate::Type::V128) => {}
+                _ => return Err(VerifyError::BadRecoveryTable),
             }
         }
     }

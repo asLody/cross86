@@ -177,7 +177,9 @@ impl GuestState {
         block: &mut BlockBuilder<'_>,
         source: SourceId,
     ) -> Result<(), LiftError> {
-        let mut aliases: Option<[Option<u8>; 16]> = None;
+        let mut gpr_aliases = [None; 16];
+        let mut ymm_highs = [None; 16];
+        let mut has_recovery = false;
         let mut dirty = self.dirty;
         while dirty != 0 {
             let index = dirty.trailing_zeros() as usize;
@@ -186,14 +188,20 @@ impl GuestState {
             if index < 16
                 && let Some(source) = self.clean_gpr_alias(index)
             {
-                aliases.get_or_insert([None; 16])[index] = Some(source);
+                gpr_aliases[index] = Some(source);
+                has_recovery = true;
+            } else if (32..48).contains(&index) {
+                // Keep the high half in a host vreg until the terminator flush.
+                // Recovery reads that vreg if this memory op faults.
+                ymm_highs[index - 32] = self.pending[index];
+                has_recovery = true;
             } else {
                 self.flush_slot(block, index)?;
             }
         }
         let flags = self.flags.recovery();
-        if let Some(aliases) = aliases {
-            let values = aliases
+        if has_recovery {
+            let values = gpr_aliases
                 .into_iter()
                 .enumerate()
                 .filter_map(|(index, source)| {
@@ -203,7 +211,10 @@ impl GuestState {
                             StateSlot::Gpr(source),
                         )
                     })
-                });
+                })
+                .chain(ymm_highs.into_iter().enumerate().filter_map(|(index, value)| {
+                    value.map(|value| RecoveryValue::new(StateSlot::YmmHigh(index as u8), value))
+                }));
             block.set_statepoint(source, flags, values)?;
         } else {
             block.set_statepoint(source, flags, core::iter::empty())?;

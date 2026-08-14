@@ -403,12 +403,24 @@ impl RecoveryScalar {
     const GUEST_GPR: u64 = 3 << Self::KIND_SHIFT;
     const PAYLOAD_MASK: u64 = (1 << Self::KIND_SHIFT) - 1;
 
+    const VECTOR_BITS: u8 = 128;
+
     pub(super) const fn register(register: Gpr, lsb: u8, bits: u8) -> Self {
         Self(Self::REGISTER | register.index() as u64 | (lsb as u64) << 8 | (bits as u64) << 16)
     }
 
+    #[must_use]
+    pub const fn vector_register(index: u8) -> Self {
+        Self(Self::REGISTER | index as u64 | (Self::VECTOR_BITS as u64) << 16)
+    }
+
     pub(super) const fn spill(offset: u32, lsb: u8, bits: u8) -> Self {
         Self(Self::SPILL | offset as u64 | (lsb as u64) << 32 | (bits as u64) << 40)
+    }
+
+    #[must_use]
+    pub const fn vector_spill(offset: u32) -> Self {
+        Self(Self::SPILL | offset as u64 | (Self::VECTOR_BITS as u64) << 40)
     }
 
     pub(super) fn immediate(
@@ -439,17 +451,40 @@ impl RecoveryScalar {
 
     #[must_use]
     pub fn as_register(self) -> Option<(Gpr, u8, u8)> {
-        (self.0 & Self::KIND_MASK == Self::REGISTER).then(|| {
-            let register = Gpr::new((self.0 & 0x1f) as u8)
-                .unwrap_or_else(|| unreachable!("encoded recovery register is valid"));
-            (register, (self.0 >> 8) as u8, (self.0 >> 16) as u8)
-        })
+        if self.0 & Self::KIND_MASK != Self::REGISTER {
+            return None;
+        }
+        let bits = (self.0 >> 16) as u8;
+        if bits == Self::VECTOR_BITS {
+            return None;
+        }
+        let register = Gpr::new((self.0 & 0x1f) as u8)
+            .unwrap_or_else(|| unreachable!("encoded recovery register is valid"));
+        Some((register, (self.0 >> 8) as u8, bits))
+    }
+
+    #[must_use]
+    pub const fn as_vector_register(self) -> Option<u8> {
+        if self.0 & Self::KIND_MASK == Self::REGISTER && (self.0 >> 16) as u8 == Self::VECTOR_BITS {
+            Some((self.0 & 0x1f) as u8)
+        } else {
+            None
+        }
     }
 
     #[must_use]
     pub const fn as_spill(self) -> Option<(u32, u8, u8)> {
-        if self.0 & Self::KIND_MASK == Self::SPILL {
+        if self.0 & Self::KIND_MASK == Self::SPILL && (self.0 >> 40) as u8 != Self::VECTOR_BITS {
             Some((self.0 as u32, (self.0 >> 32) as u8, (self.0 >> 40) as u8))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn as_vector_spill(self) -> Option<u32> {
+        if self.0 & Self::KIND_MASK == Self::SPILL && (self.0 >> 40) as u8 == Self::VECTOR_BITS {
+            Some(self.0 as u32)
         } else {
             None
         }
