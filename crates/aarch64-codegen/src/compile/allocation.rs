@@ -104,10 +104,18 @@ impl AllocatedOperand {
     const REGISTER_MASK: u32 = 0x7f << Self::REGISTER_SHIFT;
     const IMMEDIATE: u32 = 65;
 
-    fn pending(value: ValueId, late: bool, recovery: bool) -> Self {
+    fn pending(value: ValueId, role: OperandRole) -> Self {
         let value = value.raw().get();
         debug_assert!(value <= Self::VALUE_MASK);
-        Self(value | if recovery { Self::RECOVERY } else { 0 } | if late { Self::LATE } else { 0 })
+        Self(
+            value
+                | if role.is_recovery() {
+                    Self::RECOVERY
+                } else {
+                    0
+                }
+                | if role.is_late() { Self::LATE } else { 0 },
+        )
     }
 
     fn value(self) -> ValueId {
@@ -164,6 +172,33 @@ impl AllocatedOperand {
 }
 
 const _: () = assert!(core::mem::size_of::<AllocatedOperand>() == 4);
+
+#[derive(Copy, Clone)]
+enum OperandRole {
+    Input { late: bool },
+    Recovery { early_clobber: bool },
+}
+
+impl OperandRole {
+    const fn input(late: bool) -> Self {
+        Self::Input { late }
+    }
+
+    const fn recovery(early_clobber: bool) -> Self {
+        Self::Recovery { early_clobber }
+    }
+
+    const fn is_recovery(self) -> bool {
+        matches!(self, Self::Recovery { .. })
+    }
+
+    const fn is_late(self) -> bool {
+        match self {
+            Self::Input { late } => late,
+            Self::Recovery { early_clobber } => early_clobber,
+        }
+    }
+}
 
 pub(super) struct Allocation {
     representatives: Vec<ValueId>,
@@ -682,18 +717,12 @@ impl OperandInfo {
                     let value = representatives[value.index()];
                     info.first_next[value.index()] = next_uses[value.index()];
                 }
-                let input_start = info.allocations.len();
+                let mut operands =
+                    InstructionOperands::new(&mut info.allocations, &mut last_inputs);
                 visit_inputs(superblock, representatives, inst, |value, late| {
-                    push_operand(
-                        &mut info.allocations,
-                        &mut last_inputs,
-                        input_start,
-                        value,
-                        late,
-                        false,
-                    );
+                    operands.push(value, OperandRole::input(late));
                 })?;
-                let recovery_late = instruction
+                let recovery_early_clobber = instruction
                     .properties()
                     .contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if let Some(flags) = superblock.recovery_flags(inst) {
@@ -728,14 +757,7 @@ impl OperandInfo {
                         // operand never needs to reserve a register. If the same
                         // value is also consumed by the instruction, that normal
                         // operand carries the operation's late-use constraint.
-                        push_operand(
-                            &mut info.allocations,
-                            &mut last_inputs,
-                            input_start,
-                            value,
-                            recovery_late,
-                            true,
-                        );
+                        operands.push(value, OperandRole::recovery(recovery_early_clobber));
                     }
                 }
                 for recovery in superblock.recovery_values(inst) {
@@ -744,16 +766,9 @@ impl OperandInfo {
                     };
                     let value = read_view(superblock, value)?;
                     let value = representatives[value.index()];
-                    push_operand(
-                        &mut info.allocations,
-                        &mut last_inputs,
-                        input_start,
-                        value,
-                        recovery_late,
-                        true,
-                    );
+                    operands.push(value, OperandRole::recovery(recovery_early_clobber));
                 }
-                let input_end = info.allocations.len();
+                let (input_start, input_end) = operands.finish();
                 info.next.resize(input_end, 0);
                 for input in (input_start..input_end).rev() {
                     let operand = info.allocations[input];
@@ -820,11 +835,7 @@ impl OperandInfo {
                         continue;
                     }
                     let producer = if vector_home {
-                        previous_real_instruction(
-                            superblock,
-                            instructions,
-                            instruction_index,
-                        )
+                        previous_real_instruction(superblock, instructions, instruction_index)
                     } else {
                         instruction_index
                             .checked_sub(1)
@@ -864,8 +875,7 @@ impl OperandInfo {
                             .contains(OpProperties::MAY_FAULT)
                         || instruction.source().is_none()
                         || producer_instruction.source().is_none()
-                        || (!vector_home
-                            && instruction.source() == producer_instruction.source())
+                        || (!vector_home && instruction.source() == producer_instruction.source())
                         || info.preferences[input.index()]
                             .is_some_and(|register| register != preferred)
                     {
@@ -882,41 +892,55 @@ impl OperandInfo {
     }
 }
 
-#[inline(always)]
-fn push_operand(
-    allocations: &mut Vec<AllocatedOperand>,
-    last_inputs: &mut [u32],
-    input_start: usize,
-    value: ValueId,
-    late: bool,
-    recovery: bool,
-) {
-    if recovery
-        && let Some(operand) = allocations[input_start..]
-            .iter_mut()
-            .find(|operand| operand.is_recovery() && operand.value() == value)
-    {
-        if late {
-            operand.mark_late();
+struct InstructionOperands<'a> {
+    allocations: &'a mut Vec<AllocatedOperand>,
+    last_inputs: &'a mut [u32],
+    start: usize,
+}
+
+impl<'a> InstructionOperands<'a> {
+    fn new(allocations: &'a mut Vec<AllocatedOperand>, last_inputs: &'a mut [u32]) -> Self {
+        let start = allocations.len();
+        Self {
+            allocations,
+            last_inputs,
+            start,
         }
-        return;
     }
 
-    let index = allocations.len();
-    let last = last_inputs[value.index()];
-    let mut operand = AllocatedOperand::pending(value, late, recovery);
-    if last == 0 {
-        operand.mark_kill();
-    } else if last != TERMINATOR_USE
-        && last as usize > input_start
-        && allocations[last as usize - 1].kills()
-    {
-        allocations[last as usize - 1].clear_kill();
-        operand.mark_kill();
+    #[inline(always)]
+    fn push(&mut self, value: ValueId, role: OperandRole) {
+        if role.is_recovery()
+            && let Some(operand) = self.allocations[self.start..]
+                .iter_mut()
+                .find(|operand| operand.is_recovery() && operand.value() == value)
+        {
+            if role.is_late() {
+                operand.mark_late();
+            }
+            return;
+        }
+
+        let index = self.allocations.len();
+        let last = self.last_inputs[value.index()];
+        let mut operand = AllocatedOperand::pending(value, role);
+        if last == 0 {
+            operand.mark_kill();
+        } else if last != TERMINATOR_USE
+            && last as usize > self.start
+            && self.allocations[last as usize - 1].kills()
+        {
+            self.allocations[last as usize - 1].clear_kill();
+            operand.mark_kill();
+        }
+        self.allocations.push(operand);
+        self.last_inputs[value.index()] = u32::try_from(index + 1)
+            .unwrap_or_else(|_| unreachable!("operand index is representable"));
     }
-    allocations.push(operand);
-    last_inputs[value.index()] =
-        u32::try_from(index + 1).unwrap_or_else(|_| unreachable!("operand index is representable"));
+
+    fn finish(self) -> (usize, usize) {
+        (self.start, self.allocations.len())
+    }
 }
 
 const TERMINATOR_USE: u32 = u32::MAX;
@@ -2172,8 +2196,8 @@ mod tests {
     fn input_verifier_rejects_register_aliases_between_distinct_values() {
         let lhs = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
         let rhs = ValueId::from_index(1).unwrap_or_else(|| unreachable!());
-        let mut lhs_input = AllocatedOperand::pending(lhs, false, false);
-        let mut rhs_input = AllocatedOperand::pending(rhs, false, false);
+        let mut lhs_input = AllocatedOperand::pending(lhs, OperandRole::input(false));
+        let mut rhs_input = AllocatedOperand::pending(rhs, OperandRole::input(false));
         lhs_input.assign(PhysicalRegister(1));
         rhs_input.assign(PhysicalRegister(1));
 
@@ -2183,8 +2207,8 @@ mod tests {
     #[test]
     fn input_verifier_allows_repeated_uses_of_one_value() {
         let value = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
-        let mut first = AllocatedOperand::pending(value, false, false);
-        let mut second = AllocatedOperand::pending(value, false, false);
+        let mut first = AllocatedOperand::pending(value, OperandRole::input(false));
+        let mut second = AllocatedOperand::pending(value, OperandRole::input(false));
         first.assign(PhysicalRegister(1));
         second.assign(PhysicalRegister(1));
 
