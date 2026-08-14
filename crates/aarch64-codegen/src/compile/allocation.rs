@@ -811,23 +811,44 @@ impl OperandInfo {
                             .is_some_and(|(producer, input, register)| {
                                 producer == inst && input == value && register == preferred
                             });
-                    if next_static(&next_gpr, &next_vector, preferred)
-                        .is_some_and(|next| next != value)
+                    let vector_home = matches!(preferred, StaticRegister::Vector(_));
+                    let later = next_static(&next_gpr, &next_vector, preferred);
+                    let later_same_vector_home = vector_home
+                        && later.is_some_and(|next| {
+                            next != value
+                                && info.preferences.get(next.index()).copied().flatten()
+                                    == Some(preferred)
+                        });
+                    if later.is_some_and(|next| next != value)
                         && !inherited
+                        && !later_same_vector_home
                     {
                         info.preferences[value.index()] = None;
                         continue;
                     }
-                    if inherited
+                    // GPR chains stay one hop. Vector chains continue: AESENC
+                    // is AESE+AESMC+XOR under one guest IP, and each step
+                    // must claim the xmm SRA home.
+                    if (!vector_home && inherited)
                         || instruction.result_count() != 1
                         || instruction.properties().contains(OpProperties::MAY_FAULT)
                     {
                         continue;
                     }
-                    let Some(producer_index) = instruction_index.checked_sub(1) else {
+                    let producer = if vector_home {
+                        previous_real_instruction(
+                            superblock,
+                            instructions,
+                            instruction_index,
+                        )
+                    } else {
+                        instruction_index
+                            .checked_sub(1)
+                            .map(|index| instructions[index])
+                    };
+                    let Some(producer) = producer else {
                         continue;
                     };
-                    let producer = instructions[producer_index];
                     let Some(operand) = instruction.opcode().coalesced_operand(result) else {
                         continue;
                     };
@@ -859,7 +880,8 @@ impl OperandInfo {
                             .contains(OpProperties::MAY_FAULT)
                         || instruction.source().is_none()
                         || producer_instruction.source().is_none()
-                        || instruction.source() == producer_instruction.source()
+                        || (!vector_home
+                            && instruction.source() == producer_instruction.source())
                         || info.preferences[input.index()]
                             .is_some_and(|register| register != preferred)
                     {
@@ -2126,6 +2148,23 @@ fn next_static(
         StaticRegister::Gpr(register) => gprs[register.index() as usize],
         StaticRegister::Vector(register) => vectors[register.index() as usize],
     }
+}
+
+fn previous_real_instruction(
+    superblock: &SuperBlock,
+    instructions: &[aarch64_ir::InstId],
+    index: usize,
+) -> Option<aarch64_ir::InstId> {
+    let mut index = index;
+    while index != 0 {
+        index -= 1;
+        let inst = instructions[index];
+        let opcode = superblock.instruction(inst)?.opcode();
+        if opcode != Opcode::Nop {
+            return Some(inst);
+        }
+    }
+    None
 }
 
 fn is_immediate(superblock: &SuperBlock, value: ValueId) -> bool {

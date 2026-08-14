@@ -773,6 +773,45 @@ fn production_entry_compiles_legacy_byte_shuffle() {
 }
 
 #[test]
+fn aesenc_rewrites_the_guest_xmm_home_in_place() {
+    let output = compile_with(
+        &[
+            0x66, 0x0f, 0x38, 0xdc, 0xc1, // aesenc xmm0, xmm1
+            0x66, 0x0f, 0x7f, 0x02,       // movdqa [rdx], xmm0
+            0xc3,                         // ret
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::AES,
+        TranslationOptions::default(),
+    );
+    let xmm0 = u32::from(JIT_ABI.guest.vectors[0]);
+    let aese = output
+        .code_words()
+        .iter()
+        .copied()
+        .filter(|word| word & 0xffff_fc00 == 0x4e28_4800)
+        .collect::<Vec<_>>();
+    let aesmc = output
+        .code_words()
+        .iter()
+        .copied()
+        .filter(|word| word & 0xffff_fc00 == 0x4e28_6800)
+        .collect::<Vec<_>>();
+    assert_eq!(aese.len(), 1, "AESENC lowers to one AESE");
+    assert_eq!(aesmc.len(), 1, "AESENC lowers to one AESMC");
+    assert!(
+        aese.iter().chain(aesmc.iter()).all(|word| word & 0x1f == xmm0),
+        "AESE/AESMC must dest the xmm0 SRA home, not a copied temp: aese={aese:#x?} aesmc={aesmc:#x?}",
+    );
+    assert!(
+        !output.code_words().iter().any(|&word| {
+            word & 0xffe0_fc00 == 0x4ea0_1c00 && ((word >> 16) & 0x1f) == ((word >> 5) & 0x1f)
+        }),
+        "in-place AESENC must not copy the running state between AESE/AESMC",
+    );
+}
+
+#[test]
 fn production_entry_compiles_exchange_and_flag_pressure_sequence() {
     let bytes = [
         0x87, 0x07, 0x48, 0x0f, 0xc9, 0x49, 0xb8, 0xa9, 0xe5, 0x2c, 0x09, 0x5a, 0xed, 0xdd, 0x16,
