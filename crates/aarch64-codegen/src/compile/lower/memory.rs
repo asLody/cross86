@@ -2184,6 +2184,74 @@ impl LowerCtx<'_, '_, '_> {
         Ok(fault)
     }
 
+    pub(super) fn pop_pair(
+        &mut self,
+        next_address: ValueId,
+        _first_next: ValueId,
+        first_value: ValueId,
+        second_value: ValueId,
+        address: ValueId,
+        first_position: usize,
+        first_inst: InstId,
+    ) -> Result<(), CompileError> {
+        let access = self.memory_access()?;
+        let size = ScalarSize::from_access(access.size())
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        if !matches!(size, ScalarSize::Dword | ScalarSize::Qword) {
+            return Err(CompileError::InvalidInstruction(self.inst));
+        }
+        let address_width = width(self.value_type(next_address)?)?;
+        let value_width = width(self.value_type(first_value)?)?;
+        let pair_offset = i32::from(access.size().bytes()) * 2;
+        let (dst, spill) = self.output_or_scratch(next_address)?;
+        let second_position = self.position;
+        let second_inst = self.inst;
+        self.position = first_position;
+        self.inst = first_inst;
+        self.emitter.current_inst = Some(first_inst);
+        self.emitter.current_position = Some(first_position);
+        self.rewind_inputs();
+        let address = self.input(address, address_width)?;
+        let (first, first_spill) = self.output_or_scratch(first_value)?;
+        self.position = second_position;
+        self.inst = second_inst;
+        self.emitter.current_inst = Some(second_inst);
+        self.emitter.current_position = Some(second_position);
+        self.rewind_inputs();
+        let (second, second_spill) = self.output_or_scratch(second_value)?;
+        if first == second || dst != address || dst == first || dst == second {
+            return Err(CompileError::InvalidInstruction(self.inst));
+        }
+        let fault = self.emit_ldp_post(value_width, first, second, dst, pair_offset)?;
+        self.record_memory(fault, MemoryAccessKind::Load, access)?;
+        self.finish(dst, spill)?;
+        self.finish(first, first_spill)?;
+        self.finish(second, second_spill)?;
+        Ok(())
+    }
+
+    fn emit_ldp_post(
+        &mut self,
+        width: Width,
+        low: Gpr,
+        high: Gpr,
+        base: Gpr,
+        offset: i32,
+    ) -> Result<u32, CompileError> {
+        let fault = self.position()?;
+        let writer = &mut self.emitter.writer;
+        let offset = i64::from(offset);
+        match width {
+            Width::W32 => {
+                jit!(writer; ldp W(low.index()), W(high.index()), [X(base.index())], #offset)
+            }
+            Width::X64 => {
+                jit!(writer; ldp X(low.index()), X(high.index()), [X(base.index())], #offset)
+            }
+        }?;
+        Ok(fault)
+    }
+
     pub(super) fn pop(
         &mut self,
         next_address: ValueId,
