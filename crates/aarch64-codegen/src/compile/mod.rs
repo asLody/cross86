@@ -984,7 +984,7 @@ pub fn compile_value<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, false)?;
     let pool = BufferPool::default();
-    let layout = Layout::new(superblock, &pool)?;
+    let layout = Layout::new(superblock, Some(root), &pool)?;
     let mut allocation = Allocation::for_value(superblock, &layout, bindings, root, config)?;
     allocation.allocate(superblock, &layout, config)?;
     let retained = allocation.retained_count();
@@ -1034,7 +1034,7 @@ pub fn compile_with<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, true)?;
     let started = read_counter(config.timer);
-    let layout = Layout::new(superblock, pool)?;
+    let layout = Layout::new(superblock, None, pool)?;
     let scheduled_at = read_counter(config.timer);
     let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
     let allocated_at = read_counter(config.timer);

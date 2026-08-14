@@ -363,6 +363,9 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let ty = self.value_type(result)?;
         let width = width(ty)?;
+        let bits = integer_bits(ty)?;
+        let lhs = low_input(self.emitter.superblock, lhs, bits)?;
+        let rhs = low_input(self.emitter.superblock, rhs, bits)?;
         if op == AluOp::Sub && lhs == rhs {
             let (dst, spill) = self.output(result)?;
             emit_constant(&mut self.emitter.writer, width, dst, 0)?;

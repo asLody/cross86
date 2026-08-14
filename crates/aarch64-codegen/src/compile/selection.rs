@@ -1,7 +1,8 @@
 use alloc::vec::Vec;
 
 use aarch64_ir::{
-    ArenaId, ElementSize, InstId, IntegerSize, MemoryAccess, NzcvCondition, Opcode, SuperBlock,
+    ArenaId, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget, InstId, IntegerSize,
+    MemoryAccess, NzcvCondition, OpProperties, Opcode, RecoverySource, SuperBlock, TerminatorKind,
     Type, ValueDef, ValueId, VectorLane,
 };
 
@@ -71,10 +72,125 @@ pub(super) fn visit_inputs(
     )
 }
 
+pub(super) fn visit_terminator_inputs(
+    superblock: &SuperBlock,
+    block: BlockId,
+    mut visit: impl FnMut(ValueId) -> Result<(), CompileError>,
+) -> Result<(), CompileError> {
+    let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
+        return Err(CompileError::InvalidBlock(block));
+    };
+    let mut push = |value| visit(read_view(superblock, value)?);
+    match terminator.kind() {
+        TerminatorKind::Jump(_) => {}
+        TerminatorKind::Branch {
+            condition,
+            taken,
+            skipped,
+        } => {
+            match condition {
+                BranchCondition::Value(value) => push(value)?,
+                BranchCondition::Compare {
+                    lhs,
+                    rhs,
+                    condition,
+                } => {
+                    if constant_compare(superblock, lhs, rhs, condition).is_some() {
+                    } else if let Some(slice) = zero_test(superblock, lhs, rhs, condition)? {
+                        push(slice.value())?;
+                    } else {
+                        push(lhs)?;
+                        push(rhs)?;
+                    }
+                }
+                BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => {}
+            }
+            for target in [taken, skipped] {
+                if let BranchTarget::Exit {
+                    target: ExitTarget::Value(value),
+                    ..
+                } = target
+                {
+                    push(value)?;
+                }
+            }
+        }
+        TerminatorKind::Call {
+            target,
+            return_address,
+        } => {
+            if let ExitTarget::Value(value) = target {
+                push(value)?;
+            }
+            push(return_address)?;
+        }
+        TerminatorKind::Exit {
+            target: ExitTarget::Value(value),
+            ..
+        } => push(value)?,
+        TerminatorKind::Exit { .. } => {}
+    }
+    for write in superblock.exit_state(block) {
+        push(write.value())?;
+    }
+    Ok(())
+}
+
+pub(super) fn machine_uses(
+    superblock: &SuperBlock,
+    representatives: &[ValueId],
+    root: Option<ValueId>,
+    uses: &mut [u32],
+) -> Result<(), CompileError> {
+    let mut count = |value: ValueId| {
+        let value = representatives[value.index()];
+        uses[value.index()] = uses[value.index()].saturating_add(1);
+    };
+    for (block, _) in superblock.blocks() {
+        visit_terminator_inputs(superblock, block, |value| {
+            count(value);
+            Ok(())
+        })?;
+    }
+    if let Some(root) = root {
+        count(root);
+    }
+    for (inst, instruction) in superblock.instructions() {
+        if is_tombstone(instruction.opcode())
+            || (instruction.properties().contains(OpProperties::PURE)
+                && superblock.result_ids(inst).is_none())
+        {
+            continue;
+        }
+        visit_inputs(superblock, representatives, inst, |value, _| count(value))?;
+        if let Some(flags) = superblock.recovery_flags(inst) {
+            for value in flags.values().into_iter().flatten() {
+                count(read_view(superblock, value)?);
+            }
+        }
+        for recovery in superblock.recovery_values(inst) {
+            if let RecoverySource::Value(value) = recovery.source() {
+                count(read_view(superblock, value)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) const fn is_tombstone(opcode: Opcode) -> bool {
+    matches!(opcode, Opcode::Nop | Opcode::InvalidateFlags)
+}
+
 const fn needs_operand_selection(opcode: Opcode) -> bool {
     matches!(
         opcode,
-        Opcode::ShiftLeft
+        Opcode::Add
+            | Opcode::Sub
+            | Opcode::And
+            | Opcode::AndNot
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::ShiftLeft
             | Opcode::ShiftRight
             | Opcode::ShiftRightSigned
             | Opcode::RotateLeft
@@ -121,6 +237,26 @@ fn visit_selected_inputs(
     };
 
     match instruction.opcode() {
+        Opcode::Add | Opcode::Sub | Opcode::And | Opcode::AndNot | Opcode::Or | Opcode::Xor => {
+            let ty = superblock
+                .result_id(inst, 0)
+                .and_then(|value| superblock.value(value))
+                .map(|value| value.ty())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            if !ty.is_integer() && !ty.is_address() {
+                for (index, &value) in operands.iter().enumerate() {
+                    selected(index, value)?;
+                }
+                return Ok(());
+            }
+            let bits = ty
+                .bit_width()
+                .and_then(|bits| u8::try_from(bits).ok())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            for (index, &value) in operands.iter().enumerate() {
+                selected(index, low_input(superblock, value, bits)?)?;
+            }
+        }
         Opcode::ShiftLeft
         | Opcode::ShiftRight
         | Opcode::ShiftRightSigned
@@ -214,7 +350,15 @@ pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<Value
         .value(value)
         .map(|record| record.ty())
         .ok_or(CompileError::InvalidValue(value))?;
-    word_input(superblock, value, ty)
+    if !matches!(ty, Type::I32 | Type::Address32) {
+        return Ok(value);
+    }
+    let slice = BitSlice::direct(superblock, value)?.resolve_views(superblock, false)?;
+    Ok(if slice.lsb() == 0 && slice.bits() == 32 {
+        slice.value()
+    } else {
+        value
+    })
 }
 
 /// Returns the bit slice consumed by an equality comparison against zero.
@@ -538,14 +682,29 @@ impl BitSlice {
     }
 
     pub(super) fn resolve(superblock: &SuperBlock, value: ValueId) -> Result<Self, CompileError> {
-        let mut slice = Self::direct(superblock, value)?;
+        let slice = Self::direct(superblock, value)?;
+        slice.resolve_views(superblock, false)
+    }
 
+    fn resolve_views(
+        mut self,
+        superblock: &SuperBlock,
+        aliases: bool,
+    ) -> Result<Self, CompileError> {
         loop {
             let record = superblock
-                .value(slice.value)
-                .ok_or(CompileError::InvalidValue(slice.value))?;
-            let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-                break;
+                .value(self.value)
+                .ok_or(CompileError::InvalidValue(self.value))?;
+            let inst = match record.definition() {
+                ValueDef::Alias { value }
+                    if aliases && self.end() <= value_bits(superblock, value)? =>
+                {
+                    self.value = value;
+                    continue;
+                }
+                ValueDef::Alias { .. } => break,
+                ValueDef::Instruction { inst, result: 0 } => inst,
+                ValueDef::Instruction { .. } => break,
             };
             let instruction = superblock
                 .instruction(inst)
@@ -576,22 +735,22 @@ impl BitSlice {
                 )
                 .map_err(|_| CompileError::InvalidInstruction(inst))?,
                 Opcode::ZeroExtend | Opcode::SignExtend
-                    if u16::from(slice.lsb) + u16::from(slice.bits) <= u16::from(input_bits) =>
+                    if u16::from(self.lsb) + u16::from(self.bits) <= u16::from(input_bits) =>
                 {
                     0
                 }
                 _ => break,
             };
-            let Some(lsb) = slice.lsb.checked_add(offset) else {
+            let Some(lsb) = self.lsb.checked_add(offset) else {
                 return Err(CompileError::InvalidInstruction(inst));
             };
-            if u16::from(lsb) + u16::from(slice.bits) > u16::from(input_bits) {
+            if u16::from(lsb) + u16::from(self.bits) > u16::from(input_bits) {
                 return Err(CompileError::InvalidInstruction(inst));
             }
-            slice.value = input;
-            slice.lsb = lsb;
+            self.value = input;
+            self.lsb = lsb;
         }
-        Ok(slice)
+        Ok(self)
     }
 
     pub(super) const fn value(self) -> ValueId {
@@ -627,7 +786,7 @@ pub(super) fn low_input(
     input: ValueId,
     bits: u8,
 ) -> Result<ValueId, CompileError> {
-    let slice = BitSlice::resolve(superblock, input)?;
+    let slice = BitSlice::direct(superblock, input)?.resolve_views(superblock, true)?;
     Ok(if slice.lsb() == 0 && slice.bits() == bits {
         slice.value()
     } else {

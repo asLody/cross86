@@ -1,10 +1,11 @@
 use alloc::vec::Vec;
 
 use aarch64_asm::mov_imm_word_count;
-use aarch64_ir::{ArenaId, BlockId, InstId, Opcode, SuperBlock};
+use aarch64_ir::{ArenaId, BlockId, InstId, OpProperties, Opcode, SuperBlock, ValueId};
 
 use super::CompileError;
 use super::scratch::BufferPool;
+use super::selection::{is_tombstone, machine_uses, value_representatives};
 
 /// Emission order and compact instruction ranges for one superblock.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12,6 +13,7 @@ pub(super) struct Layout {
     blocks: Vec<BlockId>,
     instructions: Vec<InstId>,
     block_ranges: Vec<(u32, u32)>,
+    machine_uses: Vec<u32>,
 }
 
 impl Layout {
@@ -20,11 +22,20 @@ impl Layout {
         pool.give_blocks(self.blocks);
         pool.give_insts(self.instructions);
         pool.give_block_ranges(self.block_ranges);
+        pool.give_positions(self.machine_uses);
     }
 
     #[inline(never)]
-    pub(super) fn new(superblock: &SuperBlock, pool: &BufferPool) -> Result<Self, CompileError> {
+    pub(super) fn new(
+        superblock: &SuperBlock,
+        root: Option<ValueId>,
+        pool: &BufferPool,
+    ) -> Result<Self, CompileError> {
         let block_count = superblock.blocks().count();
+        let representatives = value_representatives(superblock, pool.take_values());
+        let mut uses = pool.take_positions();
+        uses.resize(superblock.value_count(), 0);
+        machine_uses(superblock, &representatives, root, &mut uses)?;
         let mut blocks = pool.take_blocks();
         blocks.reserve(block_count);
         blocks.extend(superblock.blocks().map(|(block, _)| block));
@@ -39,11 +50,18 @@ impl Layout {
                 .ok_or(CompileError::InvalidBlock(block))?;
             for (offset, instruction) in block_instructions.iter().enumerate() {
                 let keep = match instruction.opcode() {
-                    Opcode::Nop | Opcode::InvalidateFlags => false,
+                    opcode if is_tombstone(opcode) => false,
                     Opcode::Immediate => {
                         let inst =
                             InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                         reusable_immediate(superblock, inst, instruction)
+                    }
+                    _ if instruction.properties().contains(OpProperties::PURE) => {
+                        let inst =
+                            InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
+                        superblock.result_ids(inst).is_some_and(|mut results| {
+                            results.any(|value| uses[representatives[value.index()].index()] != 0)
+                        })
                     }
                     _ => true,
                 };
@@ -61,7 +79,9 @@ impl Layout {
             blocks,
             instructions,
             block_ranges,
+            machine_uses: uses,
         };
+        pool.give_values(representatives);
         Ok(layout)
     }
 
@@ -71,6 +91,10 @@ impl Layout {
 
     pub(super) fn instruction_count(&self) -> usize {
         self.instructions.len()
+    }
+
+    pub(super) fn use_count(&self, value: ValueId) -> u32 {
+        self.machine_uses.get(value.index()).copied().unwrap_or(0)
     }
 
     pub(super) fn instructions(
@@ -170,7 +194,7 @@ mod tests {
         let superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-        let layout = Layout::new(&superblock, &BufferPool::default())
+        let layout = Layout::new(&superblock, None, &BufferPool::default())
             .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
 
         assert_eq!(layout.blocks(), &[entry, taken, skipped]);

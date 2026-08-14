@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
 
 use aarch64_ir::{
-    ArenaId, BlockId, BranchCondition, BranchTarget, ExitTarget, FlagMask, OpProperties, Opcode,
-    StateSlot, SuperBlock, TerminatorKind, Type, ValueDef, ValueId,
+    ArenaId, BlockId, FlagMask, OpProperties, Opcode, StateSlot, SuperBlock, Type, ValueDef,
+    ValueId,
 };
 
 use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, VectorRegister};
@@ -10,8 +10,8 @@ use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, Ve
 use super::layout::Layout;
 use super::scratch::BufferPool;
 use super::selection::{
-    constant_compare, is_scalar, read_view, uses_vector_register, value_representatives,
-    visit_inputs, zero_test,
+    is_scalar, read_view, uses_vector_register, value_representatives, visit_inputs,
+    visit_terminator_inputs,
 };
 use super::{CompileConfig, CompileError, RegisterBank, StateBindings};
 
@@ -646,7 +646,7 @@ impl OperandInfo {
         for &block in layout.blocks() {
             let mut next_gpr = [None; 32];
             let mut next_vector = [None; 32];
-            visit_terminator_values(superblock, block, |value| {
+            visit_terminator_inputs(superblock, block, |value| {
                 let value = representatives[value.index()];
                 let slot = last_inputs
                     .get_mut(value.index())
@@ -1048,8 +1048,7 @@ impl<C: AllocClass> RegisterFile<C> {
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
         let value = state.representatives[value.index()];
-        if state.superblock.use_count(value) == Some(0)
-            && state.result.is_none_or(|(root, _)| root != value)
+        if state.layout.use_count(value) == 0 && state.result.is_none_or(|(root, _)| root != value)
         {
             return Ok(());
         }
@@ -1062,12 +1061,7 @@ impl<C: AllocClass> RegisterFile<C> {
             return Ok(());
         }
         let active = ActiveValue { value };
-        if is_immediate(state.superblock, value)
-            && state
-                .superblock
-                .use_count(value)
-                .is_none_or(|uses| uses <= 1)
-        {
+        if is_immediate(state.superblock, value) && state.layout.use_count(value) <= 1 {
             return Ok(());
         }
         self.allocate(state, active, inst)
@@ -1923,7 +1917,7 @@ impl<'a> BlockAllocator<'a> {
     }
 
     fn record_terminator(&mut self) -> Result<(), CompileError> {
-        visit_terminator_values(self.superblock, self.block, |value| {
+        visit_terminator_inputs(self.superblock, self.block, |value| {
             self.state.record_terminator_value(value);
             Ok(())
         })?;
@@ -2057,73 +2051,6 @@ const fn is_static_access(opcode: Opcode) -> bool {
             | Opcode::ReadState
             | Opcode::WriteState
     )
-}
-
-fn visit_terminator_values(
-    superblock: &SuperBlock,
-    block: BlockId,
-    mut visit: impl FnMut(ValueId) -> Result<(), CompileError>,
-) -> Result<(), CompileError> {
-    let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
-        return Err(CompileError::InvalidBlock(block));
-    };
-    let mut push = |value| -> Result<(), CompileError> {
-        visit(super::selection::read_view(superblock, value)?)
-    };
-    match terminator.kind() {
-        TerminatorKind::Jump(_) => {}
-        TerminatorKind::Branch {
-            condition,
-            taken,
-            skipped,
-        } => {
-            match condition {
-                BranchCondition::Value(value) => push(value)?,
-                BranchCondition::Compare {
-                    lhs,
-                    rhs,
-                    condition,
-                } => {
-                    if constant_compare(superblock, lhs, rhs, condition).is_some() {
-                        // The terminator folds without reading either SSA value.
-                    } else if let Some(slice) = zero_test(superblock, lhs, rhs, condition)? {
-                        push(slice.value())?;
-                    } else {
-                        push(lhs)?;
-                        push(rhs)?;
-                    }
-                }
-                BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => {}
-            }
-            for target in [taken, skipped] {
-                if let BranchTarget::Exit {
-                    target: ExitTarget::Value(value),
-                    ..
-                } = target
-                {
-                    push(value)?;
-                }
-            }
-        }
-        TerminatorKind::Call {
-            target,
-            return_address,
-        } => {
-            if let ExitTarget::Value(value) = target {
-                push(value)?;
-            }
-            push(return_address)?;
-        }
-        TerminatorKind::Exit {
-            target: ExitTarget::Value(value),
-            ..
-        } => push(value)?,
-        TerminatorKind::Exit { .. } => {}
-    }
-    for write in superblock.exit_state(block) {
-        push(write.value())?;
-    }
-    Ok(())
 }
 
 fn set_next_static(

@@ -307,6 +307,40 @@ fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
 }
 
 #[test]
+fn selected_low_word_view_emits_no_host_instruction() {
+    let output = compile(&[
+        0x31, 0xc0, // xor eax,eax
+        0xb9, 0x00, 0xca, 0x9a, 0x3b, // mov ecx,1000000000
+        0x89, 0xca, // mov edx,ecx
+        0x83, 0xe2, 0x01, // and edx,1
+        0x01, 0xd0, // add eax,edx
+        0x83, 0xe9, 0x01, // sub ecx,1
+        0x75, 0xf4, // jne to mov edx,ecx
+        0xc3, // ret
+    ]);
+
+    assert!(
+        output
+            .source_map()
+            .iter()
+            .all(|source| source.guest_ip() != 0x1007),
+        "a selected W-register view must not emit a standalone zero extension",
+    );
+}
+
+#[test]
+fn selected_scalar_input_stops_at_widening_register_view() {
+    let output = compile(&[
+        0xb8, 0x78, 0x56, 0x34, 0x12, // mov eax,0x12345678
+        0xb0, 0x12, // mov al,0x12
+        0x83, 0xc0, 0x01, // add eax,1
+        0xc3, // ret
+    ]);
+
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
 fn strict_simd_alignment_emits_general_protection_check() {
     let bytes = [0x0f, 0x29, 0x45, 0x90]; // movaps [rbp - 0x70], xmm0
     let request = CompileRequest::new(0x1000);
