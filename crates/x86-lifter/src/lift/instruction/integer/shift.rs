@@ -5,6 +5,7 @@ use crate::{LiftError, RotateSem, ShiftSem, lift::context::LiftCtx};
 
 #[derive(Copy, Clone)]
 struct MaskedCount {
+    raw: ValueId,
     effective: ValueId,
     data: ValueId,
     active: Option<ValueId>,
@@ -22,6 +23,7 @@ impl LiftCtx<'_, '_> {
         let mask = if bits == 64 { 0x3f } else { 0x1f };
         let input = dst.read(self)?;
         let Some(MaskedCount {
+            raw: shift_count,
             effective: _count,
             data: data_count,
             active,
@@ -38,13 +40,13 @@ impl LiftCtx<'_, '_> {
         let value = match shift {
             ShiftType::Lsl => self
                 .block
-                .shift_left(self.source, input, data_count, dst.ty())?,
+                .shift_left(self.source, input, shift_count, dst.ty())?,
             ShiftType::Lsr => self
                 .block
-                .shift_right(self.source, input, data_count, dst.ty())?,
+                .shift_right(self.source, input, shift_count, dst.ty())?,
             ShiftType::Asr => {
                 self.block
-                    .shift_right_signed(self.source, input, data_count, dst.ty())?
+                    .shift_right_signed(self.source, input, shift_count, dst.ty())?
             }
             ShiftType::Ror => unreachable!("x86 scalar shifts do not rotate"),
         };
@@ -173,6 +175,7 @@ impl LiftCtx<'_, '_> {
             data: flag_count,
             active,
             immediate,
+            ..
         }) = self.masked_count(1, if bits == 64 { 0x3f } else { 0x1f }, u64::from(bits - 1))?
         else {
             return Ok(());
@@ -273,6 +276,7 @@ impl LiftCtx<'_, '_> {
                     .block
                     .immediate(self.source, Type::I8, u64::from(effective))?;
                 Ok(Some(MaskedCount {
+                    raw: count,
                     effective: count,
                     data: count,
                     active: None,
@@ -301,6 +305,7 @@ impl LiftCtx<'_, '_> {
                 let zero = self.block.immediate(self.source, Type::I8, 0)?;
                 let active = self.icmp(effective, zero, aarch64_ir::NzcvCondition::NotEqual)?;
                 Ok(Some(MaskedCount {
+                    raw,
                     effective,
                     data: effective,
                     active: Some(active),
@@ -327,6 +332,7 @@ impl LiftCtx<'_, '_> {
                     self.block
                         .immediate(self.source, Type::I8, active_count & value_mask)?;
                 Ok(Some(MaskedCount {
+                    raw: count,
                     effective: count,
                     data: count,
                     active: None,
@@ -348,6 +354,7 @@ impl LiftCtx<'_, '_> {
                         .and(self.source, active_count, value_mask, Type::I8)?
                 };
                 Ok(Some(MaskedCount {
+                    raw,
                     effective: value,
                     data: active_count,
                     active: Some(active),
