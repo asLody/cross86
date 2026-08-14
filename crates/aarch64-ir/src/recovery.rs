@@ -148,14 +148,12 @@ pub enum RecoveryFlags {
 
 /// Flag state visible at one guest instruction boundary.
 ///
-/// `recipe` reconstructs the complete architectural flag word. When an
-/// optimization proves that PSTATE still contains the same guest NZCV, the
-/// recovery can use that value directly and stop retaining recipe operands.
+/// `recipe` reconstructs the complete architectural flag word on the cold
+/// fault path without imposing extra PSTATE work on normal execution.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct FlagRecovery {
     recipe: RecoveryFlags,
     carry_inverted: bool,
-    pstate_nzcv: bool,
 }
 
 impl FlagRecovery {
@@ -164,7 +162,6 @@ impl FlagRecovery {
         Self {
             recipe,
             carry_inverted,
-            pstate_nzcv: false,
         }
     }
 
@@ -179,38 +176,17 @@ impl FlagRecovery {
     }
 
     #[must_use]
-    pub const fn uses_pstate_nzcv(self) -> bool {
-        self.pstate_nzcv
-    }
-
-    #[must_use]
-    pub(crate) const fn with_pstate_nzcv(mut self) -> Self {
-        self.pstate_nzcv = true;
-        self
-    }
-
-    #[must_use]
     pub const fn native_mask(self) -> FlagMask {
-        if self.pstate_nzcv {
-            FlagMask::NZCV
-        } else {
-            self.recipe.native_mask()
-        }
+        self.recipe.native_mask()
     }
 
     pub fn visit_values(self, visit: impl FnMut(ValueId)) {
-        if !self.pstate_nzcv {
-            self.recipe.visit_values(visit);
-        }
+        self.recipe.visit_values(visit);
     }
 
     #[must_use]
     pub const fn values(self) -> [Option<ValueId>; 3] {
-        if self.pstate_nzcv {
-            [None; 3]
-        } else {
-            self.recipe.values()
-        }
+        self.recipe.values()
     }
 }
 

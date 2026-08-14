@@ -19,13 +19,7 @@ pub(super) fn record(
         .and_then(|source| ctx.emitter.superblock.source(source))
         .map(|source| source.ip())
         .ok_or(CompileError::InvalidInstruction(ctx.inst))?;
-    let flags = if flags.uses_pstate_nzcv() {
-        CompiledFlags::Nzcv {
-            carry_inverted: flags.carry_inverted(),
-        }
-    } else {
-        compile_flags(ctx, flags.recipe())?
-    };
+    let flags = compile_flags(ctx, flags.recipe())?;
     let recovery_count = ctx.emitter.superblock.recovery_values(ctx.inst).len();
     for index in 0..recovery_count {
         let recovery = ctx.emitter.superblock.recovery_values(ctx.inst)[index];

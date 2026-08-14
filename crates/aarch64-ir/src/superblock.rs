@@ -801,6 +801,13 @@ impl SuperBlock {
     }
 
     #[must_use]
+    pub(crate) fn immediate_value(&self, value: ValueId) -> Option<u64> {
+        let (inst, result) = self.defining_instruction(value)?;
+        let instruction = self.instruction(inst)?;
+        (result == 0 && instruction.opcode() == Opcode::Immediate).then(|| instruction.aux())
+    }
+
+    #[must_use]
     pub fn is_state_bound(&self, id: ValueId) -> bool {
         self.values
             .get(id)
@@ -832,6 +839,39 @@ impl SuperBlock {
     pub fn operands(&self, inst: InstId) -> Option<&[ValueId]> {
         let instruction = self.instructions.get(inst)?;
         instruction.operands(&self.operands)
+    }
+
+    pub(crate) fn replace_operand(
+        &mut self,
+        inst: InstId,
+        index: usize,
+        replacement: ValueId,
+    ) -> bool {
+        let Some(instruction) = self.instructions.get(inst).copied() else {
+            return false;
+        };
+        let Some(&previous) = instruction
+            .operands(&self.operands)
+            .and_then(|x| x.get(index))
+        else {
+            return false;
+        };
+        if previous == replacement {
+            return true;
+        }
+
+        self.retain_value(replacement);
+        self.release_value(previous);
+        let instruction = self
+            .instructions
+            .get_mut(inst)
+            .unwrap_or_else(|| unreachable!("validated instruction remains present"));
+        if instruction.operand_start == Instruction::INLINE_OPERANDS {
+            instruction.inline_operands[index] = replacement;
+        } else {
+            self.operands[instruction.operand_start as usize + index] = replacement;
+        }
+        true
     }
 
     pub(crate) fn retain_value(&mut self, value: ValueId) {
