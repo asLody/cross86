@@ -50,6 +50,14 @@ impl Gpr {
 pub struct GuestContext {
     pub runtime: RuntimeState,
     pub guest: GuestState,
+    pub backend: BackendState,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C, align(16))]
+pub struct BackendState {
+    pub helper_call_entry: u64,
+    reserved: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -263,6 +271,7 @@ impl Default for GuestContext {
         Self {
             runtime: RuntimeState::default(),
             guest: GuestState::default(),
+            backend: BackendState::default(),
         }
     }
 }
@@ -509,6 +518,9 @@ impl GuestContextLayout {
     pub const JIT_RETURN_ENTRY: usize = Self::RUNTIME + offset_of!(RuntimeState, jit_return_entry);
     pub const JIT_RECOVERY_ENTRY: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_recovery_entry);
+    pub const BACKEND: usize = offset_of!(GuestContext, backend);
+    pub const JIT_HELPER_CALL_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, helper_call_entry);
     pub const JIT_MISS_LINK_SITE: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_miss_link_site);
     pub const RNG_STATE: usize = Self::RUNTIME + offset_of!(RuntimeState, rng_state);

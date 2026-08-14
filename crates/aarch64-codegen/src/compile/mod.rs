@@ -160,6 +160,7 @@ pub struct HelperBinding {
     entry: StateOffset,
     argument: u64,
     context_arguments: [Option<StateOffset>; 2],
+    preserving_entry: Option<StateOffset>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -215,6 +216,7 @@ impl HelperBinding {
             entry,
             argument,
             context_arguments: [None; 2],
+            preserving_entry: None,
         }
     }
 
@@ -222,6 +224,12 @@ impl HelperBinding {
     pub const fn with_context_argument(mut self, index: usize, slot: StateOffset) -> Self {
         assert!(index < self.context_arguments.len());
         self.context_arguments[index] = Some(slot);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_preserving_entry(mut self, entry: StateOffset) -> Self {
+        self.preserving_entry = Some(entry);
         self
     }
 
@@ -244,6 +252,18 @@ impl HelperBinding {
     pub const fn context_argument(self, index: usize) -> Option<StateOffset> {
         self.context_arguments[index]
     }
+
+    #[must_use]
+    pub const fn preserving_entry(self) -> Option<StateOffset> {
+        self.preserving_entry
+    }
+}
+
+pub fn emit_preserving_call_stub(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    clobbers: CallClobbers,
+) -> Result<(), CompileError> {
+    lower::emit_preserving_stub(writer, clobbers)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

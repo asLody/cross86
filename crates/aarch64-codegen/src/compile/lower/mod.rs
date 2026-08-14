@@ -10,6 +10,8 @@ mod system;
 mod vector;
 mod x87;
 
+pub(super) use call::emit_preserving_stub;
+
 use alloc::vec::Vec;
 
 use aarch64_asm::{CodeWriter, jit};

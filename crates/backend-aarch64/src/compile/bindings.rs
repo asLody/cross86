@@ -192,7 +192,7 @@ impl StateBindings for ContextBindings {
             state_offset(HelperTableLayout::X87_OP)?,
             argument,
         );
-        Some(match helper {
+        let binding = match helper {
             X87Helper::Complex(_) => binding,
             X87Helper::InvalidResult => {
                 binding.with_context_argument(1, state_offset(GuestContextLayout::EXIT_ARG1)?)
@@ -222,7 +222,10 @@ impl StateBindings for ContextBindings {
             X87Helper::StoreFloat { .. } => {
                 binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
             }
-        })
+        };
+        Some(
+            binding.with_preserving_entry(state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)?),
+        )
     }
 
     fn segment_limit(&self) -> Option<RuntimeCallBinding> {

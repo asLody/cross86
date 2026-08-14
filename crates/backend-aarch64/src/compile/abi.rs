@@ -4,6 +4,7 @@ use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
     Aarch64Features, CallClobbers, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
     CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, RegisterBank, RegisterSet, VectorClass,
+    emit_preserving_call_stub,
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
@@ -252,6 +253,7 @@ pub(crate) struct RuntimeStubs {
     return_miss_offset: u32,
     return_offset: u32,
     recovery_offset: u32,
+    helper_call_offset: u32,
 }
 
 impl RuntimeStubs {
@@ -374,6 +376,14 @@ impl RuntimeStubs {
                     .unwrap_or_else(|_| unreachable!("shared code is small")),
             );
         }
+        let helper_call_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        let mut helper_call = [0_u32; 256];
+        let mut writer = CodeWriter::new(&mut helper_call);
+        emit_preserving_call_stub(&mut writer, helper_call_clobbers())
+            .unwrap_or_else(|_| unreachable!("helper call stub is encodable"));
+        let helper_call_words = writer.pos();
+        words.extend_from_slice(&helper_call[..helper_call_words]);
         Self {
             words,
             dispatch_offset,
@@ -386,6 +396,7 @@ impl RuntimeStubs {
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             return_offset,
             recovery_offset,
+            helper_call_offset,
         }
     }
 
@@ -428,6 +439,37 @@ impl RuntimeStubs {
     pub(crate) const fn recovery_entry(&self, base: u64) -> u64 {
         base + self.recovery_offset as u64
     }
+
+    #[inline]
+    pub(crate) const fn helper_call_entry(&self, base: u64) -> u64 {
+        base + self.helper_call_offset as u64
+    }
+}
+
+fn helper_call_clobbers() -> CallClobbers {
+    let fixed_gprs = JIT_ABI
+        .guest
+        .gprs
+        .iter()
+        .fold(0_u32, |mask, register| mask | (1_u32 << *register))
+        | (1 << JIT_ABI.context)
+        | (1 << JIT_ABI.shadow_stack)
+        | (1 << JIT_ABI.flags.pf)
+        | (1 << JIT_ABI.flags.af)
+        | (1 << JIT_ABI.codegen.result);
+    let fixed_vectors = JIT_ABI
+        .guest
+        .vectors
+        .iter()
+        .fold(0_u32, |mask, register| mask | (1_u32 << *register));
+    CallClobbers::new(
+        register_set::<GprClass>(
+            fixed_gprs | JIT_ABI.codegen.allocatable_gprs | JIT_ABI.codegen.scratch_gprs,
+        ),
+        register_set::<VectorClass>(
+            fixed_vectors | JIT_ABI.codegen.allocatable_vectors | JIT_ABI.codegen.scratch_vectors,
+        ),
+    )
 }
 
 impl RuntimeAbi {

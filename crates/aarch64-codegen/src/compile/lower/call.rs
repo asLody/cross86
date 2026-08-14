@@ -163,6 +163,23 @@ impl CallFrame {
     }
 }
 
+pub(crate) fn emit_preserving_stub(
+    writer: &mut CodeWriter<'_>,
+    clobbers: CallClobbers,
+) -> Result<(), CompileError> {
+    let arguments = [0_u8, 1, 2]
+        .into_iter()
+        .filter_map(Gpr::new)
+        .fold(crate::RegisterSet::EMPTY, |set, register| {
+            set.with(register)
+        });
+    let clobbers = CallClobbers::new(clobbers.gprs.difference(arguments), clobbers.vectors);
+    let frame = CallFrame::open(writer, clobbers)?;
+    frame.invoke(writer, 2, &[])?;
+    writer.emit_word(enc::ret(30))?;
+    Ok(())
+}
+
 fn emit_results(
     writer: &mut CodeWriter<'_>,
     results: &[CallResult],

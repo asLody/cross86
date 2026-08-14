@@ -1853,6 +1853,30 @@ fn emit_x87_helper(
     let entry_offset = i64::from(helper.entry().get());
     let operation =
         i64::try_from(helper.argument()).map_err(|_| CompileError::MissingX87StateBinding)?;
+    if let Some(preserving_entry) = helper.preserving_entry() {
+        let preserving_entry = preserving_entry.get();
+        if preserving_entry % 8 != 0 {
+            return Err(CompileError::MissingX87StateBinding);
+        }
+        writer.emit_word(enc::stp_pre(1, 0, 1, 31, -4))?;
+        writer.emit_word(enc::stp_off(1, 2, 30, 31, 2))?;
+        jit!(writer;
+            mov X(0), X(state.index());
+            mov X(1), #operation;
+            ldr X(2), [X(state.index()), #table_offset];
+            ldr X(2), [X(2), #entry_offset]
+        )?;
+        writer.emit_word(enc::ldr_uoff(
+            1,
+            30,
+            u32::from(state.index()),
+            preserving_entry / 8,
+        ))?;
+        writer.emit_word(enc::blr(30))?;
+        writer.emit_word(enc::ldp_off(1, 2, 30, 31, 2))?;
+        writer.emit_word(enc::ldp_post(1, 0, 1, 31, 4))?;
+        return Ok(());
+    }
     let call = CallFrame::open(writer, call_clobbers)?;
     jit!(writer;
         mov X(0), X(state.index());

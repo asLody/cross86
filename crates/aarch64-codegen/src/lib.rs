@@ -15,7 +15,7 @@ pub use compile::{
     CompiledStatepoint, CompiledTsoPatch, CounterScale, HelperBinding, InterruptPoll,
     MemoryAccessKind, NativeFlags, RecoveryImmediate, RecoveryScalar, RegisterBank,
     RuntimeCallBinding, StateBinding, StateBindings, StateOffset, StringFaultSemantics, X87Helper,
-    X87Precision, X87StateBinding, compile, compile_value, compile_with,
+    X87Precision, X87StateBinding, compile, compile_value, compile_with, emit_preserving_call_stub,
 };
 pub use register::{
     Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, VectorRegister,
