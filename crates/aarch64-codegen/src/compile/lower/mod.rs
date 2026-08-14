@@ -15,7 +15,7 @@ pub(super) use call::emit_preserving_stub;
 use alloc::vec::Vec;
 
 use aarch64_asm::{CodeWriter, jit};
-use aarch64_ir::{BlockId, InstId, Instruction, Opcode, SuperBlock, ValueId};
+use aarch64_ir::{BlockId, InstId, Instruction, Opcode, StateSlot, SuperBlock, ValueId};
 
 use super::allocation::Allocation;
 use super::layout::Layout;
@@ -320,6 +320,150 @@ impl<'a, 'code> Emitter<'a, 'code> {
     }
 }
 
+struct PushPair {
+    reads: Vec<(usize, InstId, Instruction)>,
+    second_position: usize,
+    second_inst: InstId,
+    second_instruction: Instruction,
+}
+
+fn push_values(
+    emitter: &Emitter<'_, '_>,
+    inst: InstId,
+) -> Result<(ValueId, ValueId, ValueId, ValueId), CompileError> {
+    let operands = emitter
+        .superblock
+        .operands(inst)
+        .and_then(|operands| <[ValueId; 2]>::try_from(operands).ok())
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    let next = emitter
+        .superblock
+        .result_id(inst, 0)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    let stored = emitter
+        .superblock
+        .result_id(inst, 1)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    Ok((operands[0], operands[1], next, stored))
+}
+
+fn find_push_pair(
+    emitter: &Emitter<'_, '_>,
+    block: BlockId,
+    position: usize,
+    first: InstId,
+) -> Result<Option<PushPair>, CompileError> {
+    let (_, _, first_next, _) = push_values(emitter, first)?;
+    let first_access = memory::instruction_access(emitter, first)?;
+    if !matches!(
+        first_access.size(),
+        aarch64_ir::AccessSize::Dword | aarch64_ir::AccessSize::Qword
+    ) {
+        return Ok(None);
+    }
+    let Some(scheduled) = emitter.layout.instructions(block) else {
+        return Ok(None);
+    };
+    let mut reads = Vec::new();
+    for (next_position, next_inst) in scheduled {
+        if next_position <= position {
+            continue;
+        }
+        let instruction = *emitter
+            .superblock
+            .instruction(next_inst)
+            .ok_or(CompileError::InvalidInstruction(next_inst))?;
+        match instruction.opcode() {
+            Opcode::WriteState => {
+                let value = *emitter
+                    .superblock
+                    .operands(next_inst)
+                    .and_then(|operands| operands.first())
+                    .ok_or(CompileError::InvalidInstruction(next_inst))?;
+                let slot = StateSlot::decode(instruction.aux())
+                    .ok_or(CompileError::InvalidInstruction(next_inst))?;
+                if value == first_next && slot == StateSlot::Gpr(4) {
+                    continue;
+                }
+                return Ok(None);
+            }
+            Opcode::ReadState => {
+                reads.push((next_position, next_inst, instruction));
+            }
+            Opcode::Push => {
+                let (value, address, _, _) = push_values(emitter, next_inst)?;
+                let access = memory::instruction_access(emitter, next_inst)?;
+                if address != first_next || access.size() != first_access.size() {
+                    return Ok(None);
+                }
+                if memory::first_next_is_live_after_pair(emitter, first_next, next_inst) {
+                    return Ok(None);
+                }
+                let _ = value;
+                return Ok(Some(PushPair {
+                    reads,
+                    second_position: next_position,
+                    second_inst: next_inst,
+                    second_instruction: instruction,
+                }));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn emit_paired_pushes<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    instructions: &mut core::iter::Peekable<
+        impl Iterator<Item = (usize, InstId, Instruction)>,
+    >,
+    position: usize,
+    inst: InstId,
+    instruction: Instruction,
+    pair: PushPair,
+) -> Result<(), CompileError> {
+    for &(read_position, read_inst, read_instruction) in &pair.reads {
+        emit_instruction(emitter, bindings, read_position, read_inst, read_instruction)?;
+    }
+    while let Some(&(next_position, _, _)) = instructions.peek() {
+        if next_position > pair.second_position {
+            break;
+        }
+        instructions.next();
+    }
+
+    let (first_value, first_address, first_next, first_stored) = push_values(emitter, inst)?;
+    let (second_value, _, second_next, second_stored) = push_values(emitter, pair.second_inst)?;
+    emitter.emit_allocation_moves(position)?;
+    emitter.emit_allocation_moves(pair.second_position)?;
+    emitter.mark_source(instruction.source())?;
+    emitter.mark_source(pair.second_instruction.source())?;
+    emitter.current_inst = Some(pair.second_inst);
+    emitter.current_position = Some(pair.second_position);
+    let scratch = emitter
+        .allocation
+        .scratch_gprs(pair.second_inst, emitter.config);
+    let mut ctx = LowerCtx::new(
+        emitter,
+        pair.second_position,
+        pair.second_inst,
+        pair.second_instruction,
+        scratch,
+    );
+    ctx.push_pair(
+        second_next,
+        first_next,
+        first_stored,
+        second_stored,
+        first_value,
+        second_value,
+        first_address,
+        position,
+    )
+}
+
 #[inline(never)]
 fn emit_block_instructions<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
@@ -345,6 +489,21 @@ fn emit_block_instructions<B: StateBindings>(
     while let Some((position, inst, instruction)) = instructions.next() {
         if emitter.allocation.is_redundant_state_access(position) {
             emitter.emit_allocation_moves(position)?;
+            continue;
+        }
+        if instruction.opcode() == Opcode::Push
+            && let Some(pair) =
+                find_push_pair(emitter, block, position, inst)?
+        {
+            emit_paired_pushes(
+                emitter,
+                bindings,
+                &mut instructions,
+                position,
+                inst,
+                instruction,
+                pair,
+            )?;
             continue;
         }
         let grouped = matches!(instruction.opcode(), Opcode::ReadState | Opcode::WriteState)
