@@ -250,7 +250,7 @@ impl LiftCtx<'_, '_> {
                 self.logic_flags(value, dst.ty())?;
             }
             BinarySem::Cmp => {
-                let _ = self.sub_with_flags(lhs, rhs, dst.ty())?;
+                self.compare_flags(lhs, rhs, dst.ty())?;
             }
             BinarySem::Test => {
                 let value = self.block.and(self.source, lhs, rhs, dst.ty())?;

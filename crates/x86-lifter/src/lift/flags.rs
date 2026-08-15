@@ -314,6 +314,24 @@ impl FlagState {
         Ok(result)
     }
 
+    pub(super) fn compare(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        let _ = self.sub(block, source, lhs, rhs, ty)?;
+        self.recovery = RecoveryFlags::ArithmeticOperands {
+            operation: FlagArithmetic::Sub,
+            lhs: RecoverySource::value(lhs),
+            rhs: RecoverySource::value(rhs),
+            bits: ty.bit_width().unwrap_or(0) as u8,
+        };
+        Ok(())
+    }
+
     pub(super) fn neg(
         &mut self,
         block: &mut BlockBuilder<'_>,

@@ -1,7 +1,7 @@
 use crate::{
     ArenaId, BlockId, BranchTarget, FlagMask, FlagRecovery, FlagValue, InstId, IntegerSize,
     NzcvCondition, Opcode, ParityControl, RecoveryFlags, RmifControl, SuperBlock, TerminatorKind,
-    ValueDef, ValueId, op::AuxValue, pool::BufferPool,
+    ValueId, op::AuxValue, pool::BufferPool,
 };
 
 use super::visit_successors;
@@ -765,18 +765,6 @@ const fn fp_condition(condition: NzcvCondition) -> Option<NzcvCondition> {
         NzcvCondition::LowerOrSame | NzcvCondition::LessOrEqual => Some(NzcvCondition::LessOrEqual),
         _ => None,
     }
-}
-
-fn is_zero(superblock: &SuperBlock, value: ValueId) -> bool {
-    let Some(record) = superblock.value(value) else {
-        return false;
-    };
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return false;
-    };
-    superblock.instruction(inst).is_some_and(|instruction| {
-        instruction.opcode() == Opcode::Immediate && instruction.aux() == 0
-    })
 }
 
 fn live_out(superblock: &SuperBlock, block: BlockId, live_in: &[FlagMask]) -> FlagMask {

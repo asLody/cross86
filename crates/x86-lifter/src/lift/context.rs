@@ -106,6 +106,17 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             .sub(self.block, self.source, lhs, rhs, ty)
     }
 
+    pub(super) fn compare_flags(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .compare(self.block, self.source, lhs, rhs, ty)
+    }
+
     pub(super) fn neg_with_flags(
         &mut self,
         input: ValueId,
