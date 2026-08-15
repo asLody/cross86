@@ -1495,10 +1495,8 @@ mod tests {
     #[test]
     fn smc_reset_writes_only_backend_callret_sp() {
         let state = LinuxHostFaultThreadState::default();
-        let mut guest = GuestContext {
-            callret_stack_end: 0x1234_5678_9abc_def0,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.runtime.callret_stack_end = 0x1234_5678_9abc_def0;
         state
             .active_guest_context
             .store(&mut guest, Ordering::Release);

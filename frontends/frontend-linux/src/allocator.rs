@@ -37,6 +37,7 @@ const GLOBAL_LARGE_CACHE_DEPTH: u32 = 32;
 const THREAD_CACHE_COUNT: usize = 128;
 const THREAD_CACHE_DEPTH: u32 = 64;
 const THREAD_LARGE_CACHE_DEPTH: u32 = 8;
+#[cfg(not(test))]
 const THREAD_CACHE_POINTER_TAG: usize = 1;
 const HOST_HEAP_MIN_ADDR: usize = 0x8000_0000_0000;
 const HOST_HEAP_BASE: usize = 0xc000_0000_0000;
@@ -272,6 +273,7 @@ impl LinuxHostAllocator {
         self.mutex.lock()
     }
 
+    #[cfg(not(test))]
     fn thread_cache(&self) -> Option<&mut SizeClassCache> {
         let thread_pointer = host_thread_pointer();
         if thread_pointer & THREAD_CACHE_POINTER_TAG != 0 {
@@ -306,6 +308,12 @@ impl LinuxHostAllocator {
                 return Some(unsafe { &mut *blocks });
             }
         }
+        None
+    }
+
+    #[cfg(test)]
+    const fn thread_cache(&self) -> Option<&mut SizeClassCache> {
+        // Hosted tests share TPIDR_EL0 with the Rust/libc TLS runtime.
         None
     }
 
@@ -352,7 +360,7 @@ impl LinuxHostAllocator {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(test), target_arch = "aarch64"))]
 fn host_thread_pointer() -> usize {
     let value: usize;
     unsafe {
@@ -365,12 +373,12 @@ fn host_thread_pointer() -> usize {
     value
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(not(test), not(target_arch = "aarch64")))]
 const fn host_thread_pointer() -> usize {
     0
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(test), target_arch = "aarch64"))]
 fn host_stack_pointer() -> usize {
     let value: usize;
     unsafe {
@@ -383,7 +391,7 @@ fn host_stack_pointer() -> usize {
     value
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(not(test), not(target_arch = "aarch64")))]
 const fn host_stack_pointer() -> usize {
     0
 }
@@ -414,7 +422,7 @@ pub const fn new_linux_host_allocator() -> LinuxHostAllocator {
     LinuxHostAllocator::new()
 }
 
-#[global_allocator]
+#[cfg_attr(not(test), global_allocator)]
 static GLOBAL_ALLOCATOR: LinuxHostAllocator = LinuxHostAllocator::new();
 
 pub(crate) fn reset_global_allocator_after_process_clone() {

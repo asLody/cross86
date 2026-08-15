@@ -19,8 +19,7 @@ use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, GuestMode};
 use runtime::helpers::{
     XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, cross86_xsavec, integer_divide,
-    restore_legacy_state,
-    save_legacy_state, xsave_area_size,
+    restore_legacy_state, save_legacy_state, xsave_area_size,
 };
 
 use crate::{
@@ -1284,21 +1283,26 @@ mod tests {
         LinuxCloneFlags, LinuxInvocation, LinuxMainImageInfo, LinuxRuntime, LinuxTlsImageInfo,
         SegmentBaseRegister,
     };
-    use alloc::boxed::Box;
     use alloc::ffi::CString;
     use backend_aarch64::{HostFeatures, TranslationOptions};
     use runtime::code::CodeHeapConfig;
     use runtime::execution::EngineConfig;
     use runtime::frontend::GuestMode;
 
-    fn test_runner(process: LinuxProcess) -> LinuxProcessRunner<'static, LinuxBackend> {
-        let runtime = Box::leak(Box::new(LinuxRuntime::new(
+    fn test_runtime(process: LinuxProcess) -> LinuxRuntime {
+        LinuxRuntime::new(
             process.clone(),
             HostFeatures::default(),
             TranslationOptions::default(),
             EngineConfig::default(),
             CodeHeapConfig::default(),
-        )));
+        )
+    }
+
+    fn test_runner<'a>(
+        runtime: &'a LinuxRuntime,
+        process: LinuxProcess,
+    ) -> LinuxProcessRunner<'a, LinuxBackend> {
         LinuxProcessRunner::new(runtime.engine(), runtime.backend().as_ref(), process)
     }
 
@@ -1315,7 +1319,8 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("exec mapping failed: {err}"));
 
-        let runner = test_runner(process);
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
         let args =
             CapturedX64SyscallArgs::new_for_test(X64Sysno::mprotect.nr(), 0x7000_0123, 1, 0, 0, 0);
 
@@ -1343,7 +1348,8 @@ mod tests {
                 .unwrap_or_else(|err| panic!("exec mapping failed: {err}"));
         }
 
-        let runner = test_runner(process);
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
         let args = CapturedX64SyscallArgs::new_for_test(
             X64Sysno::mremap.nr(),
             0x7100_0000,
@@ -1375,7 +1381,8 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("exec mapping failed: {err}"));
 
-        let runner = test_runner(process);
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
         let args = CapturedX86SyscallArgs::new_for_test(
             X86Sysno::mmap2.nr(),
             0x7600_0123,
@@ -1399,14 +1406,13 @@ mod tests {
     fn x64_clone_settls_sets_child_fs_base() {
         let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
             .unwrap_or_else(|err| panic!("process creation failed: {err}"));
-        let runner = test_runner(process);
-        let parent_guest = GuestContext {
-            cs: 0x23,
-            fs: 0x63,
-            fs_base: 0x7000,
-            segment_base_dirty: runtime::context::SEGMENT_BASE_DIRTY_FS,
-            ..GuestContext::default()
-        };
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
+        let mut parent_guest = GuestContext::default();
+        parent_guest.cs = 0x23;
+        parent_guest.fs = 0x63;
+        parent_guest.fs_base = 0x7000;
+        parent_guest.segment_base_dirty = runtime::context::SEGMENT_BASE_DIRTY_FS;
         let request = LinuxCloneRequest {
             source: crate::LinuxCloneSource::Clone,
             raw_flags: LinuxCloneFlags::SETTLS.bits(),
@@ -1453,18 +1459,19 @@ mod tests {
             entry_number: 12,
             base_addr: 0x2468_9000,
             limit: 0x000f_ffff,
-            flags: 0,
+            flags: crate::tls32::UserDesc::SEG_32BIT
+                | crate::tls32::UserDesc::LIMIT_IN_PAGES
+                | crate::tls32::UserDesc::USEABLE,
         };
         crate::tls32::write_user_desc(&process, desc_addr, desc)
             .unwrap_or_else(|errno| panic!("tls desc write failed: {errno}"));
 
-        let runner = test_runner(process);
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
         let selector = desc.selector();
-        let parent_guest = GuestContext {
-            cs: 0x23,
-            fs: selector,
-            ..GuestContext::default()
-        };
+        let mut parent_guest = GuestContext::default();
+        parent_guest.cs = 0x23;
+        parent_guest.fs = selector;
         let request = LinuxCloneRequest {
             source: crate::LinuxCloneSource::Clone,
             raw_flags: LinuxCloneFlags::SETTLS.bits(),
@@ -1516,17 +1523,18 @@ mod tests {
             entry_number: 12,
             base_addr: 0x1357_9000,
             limit: 0x000f_ffff,
-            flags: 0,
+            flags: crate::tls32::UserDesc::SEG_32BIT
+                | crate::tls32::UserDesc::LIMIT_IN_PAGES
+                | crate::tls32::UserDesc::USEABLE,
         };
         crate::tls32::write_user_desc(&process, desc_addr, desc)
             .unwrap_or_else(|errno| panic!("tls desc write failed: {errno}"));
 
-        let runner = test_runner(process);
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
         let selector = desc.selector();
-        let parent_guest = GuestContext {
-            fs: selector,
-            ..GuestContext::default()
-        };
+        let mut parent_guest = GuestContext::default();
+        parent_guest.fs = selector;
         let request = LinuxCloneRequest {
             source: crate::LinuxCloneSource::Clone,
             raw_flags: LinuxCloneFlags::SETTLS.bits(),
@@ -1599,7 +1607,8 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("rw mapping failed: {err}"));
 
-        let runner = test_runner(process);
+        let runtime = test_runtime(process.clone());
+        let runner = test_runner(&runtime, process);
         let args =
             CapturedX64SyscallArgs::new_for_test(X64Sysno::mprotect.nr(), 0x7400_0000, 1, 0, 0, 0);
 

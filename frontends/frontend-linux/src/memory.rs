@@ -32,6 +32,8 @@ static MM_VALIDATE_HOST_MAPPINGS: AtomicBool = AtomicBool::new(false);
 static TEST_X86_MMAP_SLOT: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_X64_MMAP_SLOT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_ADDRESS_SPACE_IN_USE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn configure(environment: &crate::LinuxHostEnvironment) {
     MM_VALIDATE_HOST_MAPPINGS.store(
@@ -224,6 +226,8 @@ pub struct GuestMemoryMap {
     /// guest start. Lets SMC write-alias queries iterate only the regions of
     /// one file instead of the whole map.
     shared_write_regions: BTreeMap<FileIdentity, Vec<SharedWriteRegion>>,
+    #[cfg(test)]
+    test_address_space_lease: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +284,10 @@ impl Drop for GuestMemoryMap {
             if matches!(region.backing, RegionBacking::Managed) {
                 let _ = self.unmap_host_range(region.guest_start, region.guest_len);
             }
+        }
+        #[cfg(test)]
+        if self.test_address_space_lease.load(Ordering::Relaxed) {
+            TEST_ADDRESS_SPACE_IN_USE.store(false, Ordering::Release);
         }
     }
 }
@@ -423,6 +431,8 @@ impl GuestMemoryMap {
             regions: BTreeMap::new(),
             shared_exec_ranges: BTreeMap::new(),
             shared_write_regions: BTreeMap::new(),
+            #[cfg(test)]
+            test_address_space_lease: AtomicBool::new(false),
         }
     }
 
@@ -1946,6 +1956,8 @@ impl GuestMemoryMap {
         shared: bool,
         mode: FixedMapMode,
     ) -> Result<*mut u8, MemoryOpError> {
+        #[cfg(test)]
+        self.acquire_test_address_space();
         let host_addr = self.guest_to_host_range(guest_start, guest_len)?;
         if matches!(mode, FixedMapMode::Replace) {
             self.ensure_fixed_replace_target_is_guest_owned(guest_start, guest_len)?;
@@ -1985,6 +1997,8 @@ impl GuestMemoryMap {
         file_offset: i64,
         mode: FixedMapMode,
     ) -> Result<*mut u8, MemoryOpError> {
+        #[cfg(test)]
+        self.acquire_test_address_space();
         let host_addr = self.guest_to_host_range(guest_start, guest_len)?;
         if matches!(mode, FixedMapMode::Replace) {
             self.ensure_fixed_replace_target_is_guest_owned(guest_start, guest_len)?;
@@ -2018,6 +2032,20 @@ impl GuestMemoryMap {
         }
 
         Ok(ptr as *mut u8)
+    }
+
+    #[cfg(test)]
+    fn acquire_test_address_space(&self) {
+        if self.test_address_space_lease.load(Ordering::Relaxed) {
+            return;
+        }
+        while TEST_ADDRESS_SPACE_IN_USE
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+        self.test_address_space_lease.store(true, Ordering::Relaxed);
     }
 
     fn protect_host_range(

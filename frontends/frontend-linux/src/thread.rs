@@ -563,12 +563,10 @@ mod tests {
         thread.set_segment_selector_base(SegmentBaseRegister::Fs, 0x33, 0xAAAA);
         thread.set_segment_selector_base(SegmentBaseRegister::Gs, 0x44, 0xBBBB);
 
-        let mut guest = GuestContext {
-            fs: 0x33,
-            gs: 0x44,
-            segment_base_dirty: SEGMENT_BASE_DIRTY_FS | SEGMENT_BASE_DIRTY_GS,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.fs = 0x33;
+        guest.gs = 0x44;
+        guest.segment_base_dirty = SEGMENT_BASE_DIRTY_FS | SEGMENT_BASE_DIRTY_GS;
 
         thread.prepare_guest_context_for_mode(&mut guest, GuestMode::X86);
 
@@ -602,10 +600,8 @@ mod tests {
     #[test]
     fn long_mode_context_allows_linked_transfers() {
         let thread = LinuxThread::default();
-        let guest = GuestContext {
-            cs: 0x33,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.cs = 0x33;
 
         assert!(thread.can_link_transfer(&guest, GuestMode::X86_64, GuestMode::X86_64));
     }
@@ -613,11 +609,9 @@ mod tests {
     #[test]
     fn wow64_selector_context_blocks_linked_transfers() {
         let thread = LinuxThread::default();
-        let mut guest = GuestContext {
-            cs: 0x33,
-            fs: 0x63,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.cs = 0x33;
+        guest.fs = 0x63;
 
         assert!(!thread.can_link_transfer(&guest, GuestMode::X86_64, GuestMode::X86_64));
 
@@ -632,11 +626,9 @@ mod tests {
         thread.set_gs_base(0x2222);
         thread.set_segment_selector_base(SegmentBaseRegister::Gs, 0x44, 0xBBBB);
 
-        let mut guest = GuestContext {
-            gs: 0x44,
-            segment_base_dirty: SEGMENT_BASE_DIRTY_GS,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.gs = 0x44;
+        guest.segment_base_dirty = SEGMENT_BASE_DIRTY_GS;
 
         thread.prepare_guest_context_for_mode(&mut guest, GuestMode::X86);
         assert_eq!(guest.gs_base, 0xBBBB);
@@ -655,15 +647,13 @@ mod tests {
         thread.set_segment_selector_base(SegmentBaseRegister::Fs, 0x63, 0xAAAA);
         thread.set_segment_selector_base(SegmentBaseRegister::Gs, 0x6b, 0xBBBB);
 
-        let mut guest = GuestContext {
-            cs: 0x33,
-            fs: 0x63,
-            gs: 0x6b,
-            fs_base: 0x7777,
-            gs_base: 0x8888,
-            segment_base_dirty: SEGMENT_BASE_DIRTY_FS | SEGMENT_BASE_DIRTY_GS,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.cs = 0x33;
+        guest.fs = 0x63;
+        guest.gs = 0x6b;
+        guest.fs_base = 0x7777;
+        guest.gs_base = 0x8888;
+        guest.segment_base_dirty = SEGMENT_BASE_DIRTY_FS | SEGMENT_BASE_DIRTY_GS;
 
         thread.prepare_guest_context_for_mode(&mut guest, GuestMode::X86_64);
 
@@ -678,13 +668,11 @@ mod tests {
         thread.set_fs_base(0x7000_102a_41c0);
         thread.set_segment_selector_base(SegmentBaseRegister::Fs, 0x63, 0x7ffd_6000);
 
-        let mut guest = GuestContext {
-            cs: 0x23,
-            fs: 0x63,
-            fs_base: 0x7000_102a_41c0,
-            segment_base_dirty: 0,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.cs = 0x23;
+        guest.fs = 0x63;
+        guest.fs_base = 0x7000_102a_41c0;
+        guest.segment_base_dirty = 0;
 
         thread.prepare_guest_context_for_mode(&mut guest, GuestMode::X86);
 
@@ -696,13 +684,11 @@ mod tests {
     fn compat_selector_base_does_not_publish_as_hidden_base() {
         let mut thread = LinuxThread::default();
         thread.set_fs_base(0x7000_102a_41c0);
-        let guest = GuestContext {
-            cs: 0x23,
-            fs: 0x63,
-            fs_base: 0x7ffd_6000,
-            segment_base_dirty: 0,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.cs = 0x23;
+        guest.fs = 0x63;
+        guest.fs_base = 0x7ffd_6000;
+        guest.segment_base_dirty = 0;
 
         thread.sync_segment_bases_from_guest_for_mode(&guest, GuestMode::X86);
 
@@ -713,13 +699,11 @@ mod tests {
     fn long_mode_nonzero_selector_base_does_not_publish_as_hidden_base() {
         let mut thread = LinuxThread::default();
         thread.set_fs_base(0x7000_102a_41c0);
-        let guest = GuestContext {
-            cs: 0x33,
-            fs: 0x63,
-            fs_base: 0x7ffd_6000,
-            segment_base_dirty: 0,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.cs = 0x33;
+        guest.fs = 0x63;
+        guest.fs_base = 0x7ffd_6000;
+        guest.segment_base_dirty = 0;
 
         thread.sync_segment_bases_from_guest_for_mode(&guest, GuestMode::X86_64);
 
@@ -731,13 +715,11 @@ mod tests {
         let mut thread = LinuxThread::default();
         thread.set_fs_base(0x1111);
         thread.set_gs_base(0x2222);
-        let mut guest = GuestContext {
-            fs: 0,
-            gs: 0x6b,
-            fs_base: 0xAAAA,
-            gs_base: 0xBBBB,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.fs = 0;
+        guest.gs = 0x6b;
+        guest.fs_base = 0xAAAA;
+        guest.gs_base = 0xBBBB;
 
         thread.sync_segment_bases_from_guest(&guest);
         assert_eq!(thread.fs_base(), 0xAAAA);
@@ -756,11 +738,9 @@ mod tests {
     fn sync_segment_bases_ignores_dirty_selector_writes() {
         let mut thread = LinuxThread::default();
         thread.set_fs_base(0x1111);
-        let mut guest = GuestContext {
-            fs_base: 0xAAAA,
-            segment_base_dirty: SEGMENT_BASE_DIRTY_FS,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.fs_base = 0xAAAA;
+        guest.segment_base_dirty = SEGMENT_BASE_DIRTY_FS;
 
         thread.sync_segment_bases_from_guest(&guest);
         assert_eq!(thread.fs_base(), 0x1111);
@@ -776,11 +756,9 @@ mod tests {
         let descriptor = 0x12_u64 << 56 | 1_u64 << 47 | 0x34_u64 << 32 | 0x5678_u64 << 16;
         thread.write_ldt_entry(7, descriptor);
 
-        let mut guest = GuestContext {
-            fs: (7 << 3) | 0x7,
-            segment_base_dirty: SEGMENT_BASE_DIRTY_FS,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.fs = (7 << 3) | 0x7;
+        guest.segment_base_dirty = SEGMENT_BASE_DIRTY_FS;
 
         thread.prepare_guest_context_for_mode(&mut guest, GuestMode::X86);
 
@@ -898,11 +876,9 @@ mod tests {
     #[test]
     fn clone_child_guest_context_sets_rsp_rax_and_rip() {
         let thread = LinuxThread::default();
-        let parent = GuestContext {
-            rip: 0x400000,
-            fs_base: 0x1111,
-            ..GuestContext::default()
-        };
+        let mut parent = GuestContext::default();
+        parent.rip = 0x400000;
+        parent.fs_base = 0x1111;
         let request = LinuxCloneRequest {
             source: LinuxCloneSource::Clone3,
             raw_flags: 0,
@@ -936,7 +912,7 @@ mod tests {
         parent.runtime.callret_stack_ptr = 0x4000;
         parent.runtime.callret_stack_base = 0x4100;
         parent.runtime.callret_stack_end = 0x4200;
-        parent.runtime.callret_host_sp_base = 0x4300;
+        parent.runtime.native_exit = 0x4300;
         parent.runtime.helper_table_ptr = 0x5000;
         parent.runtime.cpuid_table_ptr = 0x6000;
         parent.runtime.jit_runtime_context = 0x7000;
@@ -951,7 +927,7 @@ mod tests {
         assert_eq!(child.runtime.callret_stack_ptr, 0);
         assert_eq!(child.runtime.callret_stack_base, 0);
         assert_eq!(child.runtime.callret_stack_end, 0);
-        assert_eq!(child.runtime.callret_host_sp_base, 0);
+        assert_eq!(child.runtime.native_exit, 0);
         assert_eq!(child.runtime.helper_table_ptr, 0);
         assert_eq!(child.runtime.cpuid_table_ptr, 0);
         assert_eq!(child.runtime.jit_runtime_context, 0);

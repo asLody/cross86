@@ -271,11 +271,9 @@ fn arch_prctl_set_fs_updates_hidden_base_with_selector_loaded() {
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));
     let dispatcher = LinuxSyscallDispatcher::new(process.clone());
     let mut thread = process.new_thread();
-    let mut guest = GuestContext {
-        fs: 0x63,
-        fs_base: 0x7000,
-        ..GuestContext::default()
-    };
+    let mut guest = GuestContext::default();
+    guest.fs = 0x63;
+    guest.fs_base = 0x7000;
     let fs_base = 0x0000_7000_1020_3040;
 
     guest.gpr[Gpr::Rax.index()] = X64Sysno::arch_prctl.nr();

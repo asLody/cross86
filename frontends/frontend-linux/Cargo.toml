@@ -8,15 +8,14 @@ publish.workspace = true
 autolib = false
 autobins = false
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "loader-linux"
 path = "src/main.rs"
 test = false
 bench = false
-
-[[test]]
-name = "frontend-linux-tests"
-path = "src/main.rs"
 
 [dependencies]
 backend-aarch64 = { path = "../../crates/backend-aarch64" }

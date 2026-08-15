@@ -827,16 +827,14 @@ mod tests {
         let mut thread = LinuxThread::default();
         thread.set_signal_mask((1_u64 << 4) | (1_u64 << 40));
 
-        let mut guest = GuestContext {
-            rip: 0x804_1000,
-            es: 0x23,
-            cs: 0x1b,
-            ss: 0x23,
-            ds: 0x23,
-            fs: 0x33,
-            gs: 0x43,
-            ..GuestContext::default()
-        };
+        let mut guest = GuestContext::default();
+        guest.rip = 0x804_1000;
+        guest.es = 0x23;
+        guest.cs = 0x1b;
+        guest.ss = 0x23;
+        guest.ds = 0x23;
+        guest.fs = 0x33;
+        guest.gs = 0x43;
         guest.gpr[Gpr::Rax.index()] = 0x1111_2222;
         guest.gpr[Gpr::Rbx.index()] = 0x3333_4444;
         guest.gpr[Gpr::Rcx.index()] = 0x5555_6666;
