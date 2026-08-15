@@ -23,7 +23,7 @@ use runtime::execution::{
     encode_host_exit,
 };
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
-use runtime::ret_cache::{RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_SHIFT};
+use runtime::ret_cache::RET_CACHE_ENTRY_SHIFT;
 
 use crate::config::{FpAccuracy, HostFeatures, RegisterConstraints};
 use crate::link::PendingLink;
@@ -1752,16 +1752,10 @@ fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, 
     )) {
         return Err(BackendError::CodeTooLarge);
     }
-    let cache_shift = i64::from(RET_CACHE_ENTRY_SHIFT - RET_CACHE_INDEX_SHIFT);
-    let hash = if target.index() == TRANSFER_VALUE {
-        CODEGEN_RESULT
-    } else {
-        TRANSFER_VALUE
-    };
+    let cache_shift = i64::from(RET_CACHE_ENTRY_SHIFT);
     words.emit(|writer| {
         jit!(writer;
-            eor X(hash), X(target.index()), X(target.index()), lsr #16;
-            and X(ABI_SCRATCH), X(ABI_SCRATCH), X(hash), lsl #cache_shift;
+            and X(ABI_SCRATCH), X(ABI_SCRATCH), X(target.index()), lsl #cache_shift;
             add X(CACHE_ADDR), X(CACHE_ADDR), X(ABI_SCRATCH);
             ldp X(CACHE_ADDR), X(ABI_SCRATCH), [X(CACHE_ADDR)];
             eor X(CACHE_ADDR), X(CACHE_ADDR), X(target.index())

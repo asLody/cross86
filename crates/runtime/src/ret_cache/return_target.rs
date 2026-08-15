@@ -3,8 +3,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::{
-    AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_BITS, RET_CACHE_INDEX_SHIFT,
-    RetCacheEntry,
+    AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_BITS, RetCacheEntry,
 };
 
 pub const RET_CACHE_SIZE: usize = 65_536;
@@ -135,8 +134,7 @@ pub const fn target_cache_index(guest_rip: u64) -> usize {
 
 #[inline]
 const fn index_with_mask(guest_rip: u64, mask: usize) -> usize {
-    let folded = guest_rip ^ (guest_rip >> 16);
-    ((folded >> RET_CACHE_INDEX_SHIFT) as usize) & mask
+    (guest_rip as usize) & mask
 }
 
 impl core::fmt::Debug for ReturnTargetCache {
@@ -199,14 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn folding_separates_low_bit_aliases() {
+    fn indexing_uses_every_low_address_bit() {
         let first = 0x0000_7fff_0000_1000;
-        let alias = first + ((RET_CACHE_SIZE as u64) << RET_CACHE_INDEX_SHIFT);
+        let adjacent = first + 1;
 
         assert_ne!(
             target_cache_index(first),
-            target_cache_index(alias),
-            "high address bits must participate in the direct-map index"
+            target_cache_index(adjacent),
+            "adjacent x86 instruction addresses must occupy distinct entries"
         );
     }
 }

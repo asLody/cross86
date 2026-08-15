@@ -3,7 +3,6 @@ mod return_target;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use return_target::{RET_CACHE_SIZE, ReturnTargetCache, target_cache_index};
 
-pub const RET_CACHE_INDEX_SHIFT: u32 = 1;
 pub const RET_CACHE_INDEX_BITS: u32 = RET_CACHE_SIZE.trailing_zeros();
 pub const RET_CACHE_ENTRY_SHIFT: u32 = core::mem::size_of::<RetCacheEntry>().trailing_zeros();
 
