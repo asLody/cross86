@@ -187,6 +187,10 @@ pub(super) fn write_branch_flags(
     block: aarch64_ir::BlockId,
     taken: bool,
 ) -> Result<(), CompileError> {
+    if write_flag_expressions(emitter, block, taken)? {
+        return Ok(());
+    }
+
     let mut copies = ParallelCopy::new();
     let mut expression_lhs = None;
     let mut xor_af = false;
@@ -249,6 +253,80 @@ pub(super) fn write_branch_flags(
         }
     }
     Ok(())
+}
+
+fn write_flag_expressions(
+    emitter: &mut Emitter<'_, '_>,
+    block: aarch64_ir::BlockId,
+    taken: bool,
+) -> Result<bool, CompileError> {
+    let mut operands = None;
+    let mut pf = None;
+    let mut af = false;
+    for (flag, source) in emitter.superblock.branch_flags(block, taken) {
+        let (lhs, rhs, operation) = match (flag, source) {
+            (
+                aarch64_ir::FlagMask::PF,
+                aarch64_ir::FlagValue::Arithmetic {
+                    operation,
+                    lhs,
+                    rhs,
+                },
+            ) if pf.is_none() => (lhs, rhs, Some(operation)),
+            (aarch64_ir::FlagMask::AF, aarch64_ir::FlagValue::Xor { lhs, rhs }) if !af => {
+                (lhs, rhs, None)
+            }
+            _ => return Ok(false),
+        };
+        match operands {
+            Some(existing) if existing != (lhs, rhs) => return Ok(false),
+            Some(_) => {}
+            None => operands = Some((lhs, rhs)),
+        }
+        if let Some(operation) = operation {
+            pf = Some(operation);
+        } else {
+            af = true;
+        }
+    }
+    let Some((lhs, rhs)) = operands else {
+        return Ok(false);
+    };
+    let lhs = emitter.storage(lhs);
+    let rhs = emitter.storage(rhs);
+    let (Some(Location::Gpr(lhs)), Some(Location::Gpr(rhs))) =
+        (emitter.location(lhs), emitter.location(rhs))
+    else {
+        return Ok(false);
+    };
+    let flags = emitter.config.flags();
+    if [lhs, rhs]
+        .into_iter()
+        .any(|source| source == flags.pf() || source == flags.af())
+    {
+        return Ok(false);
+    }
+
+    if af {
+        jit!(&mut emitter.writer;
+            eor X(flags.af().index()), X(lhs.index()), X(rhs.index())
+        )?;
+    }
+    if let Some(operation) = pf {
+        match operation {
+            aarch64_ir::FlagArithmetic::Add => {
+                jit!(&mut emitter.writer;
+                    add X(flags.pf().index()), X(lhs.index()), X(rhs.index())
+                )?;
+            }
+            aarch64_ir::FlagArithmetic::Sub => {
+                jit!(&mut emitter.writer;
+                    sub X(flags.pf().index()), X(lhs.index()), X(rhs.index())
+                )?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn set_expression_lhs(

@@ -716,8 +716,11 @@ fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             superblock.remove_instruction(producer);
             continue;
         }
-        if !matches!(instruction.opcode(), Opcode::SubWithFlags | Opcode::SubNzcv)
-            || !matches!(condition, NzcvCondition::Equal | NzcvCondition::NotEqual)
+        if !matches!(instruction.opcode(), Opcode::SubWithFlags | Opcode::SubNzcv) {
+            continue;
+        }
+        if instruction.opcode() == Opcode::SubNzcv
+            && IntegerSize::decode(instruction.aux()).is_none_or(|size| size.bits() < 32)
         {
             continue;
         }
@@ -725,9 +728,6 @@ fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             continue;
         };
         let (lhs, rhs) = (*lhs, *rhs);
-        if !is_zero(superblock, rhs) {
-            continue;
-        }
         if instruction.result_count() != 0 && !results_unused(superblock, producer) {
             continue;
         }
