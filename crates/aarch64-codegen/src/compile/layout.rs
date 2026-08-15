@@ -183,13 +183,15 @@ fn reusable_immediate(
     } else {
         instruction.aux() & u64::from(u32::MAX)
     };
-    mov_imm_word_count(bits == 64, value as i64).is_ok_and(|words| words >= 3)
+    mov_imm_word_count(bits == 64, value as i64).is_ok_and(|words| words >= 2)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aarch64_ir::{ExitReason, ExitTarget, GuestMode, GuestSource, SuperBlockBuilder, Type};
+    use aarch64_ir::{
+        ExitReason, ExitTarget, GuestMode, GuestSource, StateSlot, SuperBlockBuilder, Type,
+    };
 
     #[test]
     fn preserves_frontend_block_order() {
@@ -290,5 +292,49 @@ mod tests {
             .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
 
         assert_eq!(layout.blocks(), &[loop_head, entry, exit]);
+    }
+
+    #[test]
+    fn schedules_a_reused_two_word_immediate() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let base = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("base must build: {error:?}"));
+        let displacement = block
+            .immediate(source, Type::I64, 0x1_4280)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+        let _ = block
+            .add(source, base, displacement, Type::I64)
+            .unwrap_or_else(|error| panic!("first use must build: {error:?}"));
+        let _ = block
+            .add(source, base, displacement, Type::I64)
+            .unwrap_or_else(|error| panic!("second use must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
+
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let layout = Layout::new(&superblock, None, &BufferPool::default())
+            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+        let scheduled = layout
+            .instructions(entry)
+            .unwrap_or_else(|| panic!("entry instructions must exist"))
+            .any(|(_, inst)| {
+                superblock
+                    .instruction(inst)
+                    .is_some_and(|instruction| instruction.opcode() == Opcode::Immediate)
+            });
+
+        assert!(scheduled);
     }
 }

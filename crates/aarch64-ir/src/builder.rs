@@ -413,6 +413,12 @@ impl<'a> BlockBuilder<'a, Open> {
         let unary = || operands.first().copied();
         let binary = || operands.first().copied().zip(operands.get(1).copied());
 
+        if opcode == Opcode::Immediate
+            && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
+        {
+            return Ok(Some(value));
+        }
+
         if opcode == Opcode::VectorExtend
             && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
         {
@@ -1266,6 +1272,55 @@ mod memory_selection_tests {
                 MemoryOffset::Register { scaled: false }
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod immediate_tests {
+    use super::*;
+
+    #[test]
+    fn reuses_same_typed_immediate_within_a_block() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+
+        let first = block
+            .immediate(source, Type::I64, 0x1_4280)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+        let second = block
+            .immediate(source, Type::I64, 0x1_4280)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn preserves_immediate_type_distinctions() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+
+        let word = block
+            .immediate(source, Type::I32, 1)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+        let quad = block
+            .immediate(source, Type::I64, 1)
+            .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
+
+        assert_ne!(word, quad);
     }
 }
 
