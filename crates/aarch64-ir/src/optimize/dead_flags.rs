@@ -142,7 +142,7 @@ pub(super) fn eliminate(
             predecessor_graph.get_or_insert_with(|| build_predecessors(superblock, pool));
         optimize_parity(superblock, predecessor_offsets, predecessors, pool);
     }
-    sink_exit_flag_stores(superblock, &live_in);
+    sink_path_flag_stores(superblock, &live_in);
     if let Some(dead) = removed {
         pool.give_flags(dead);
     }
@@ -392,7 +392,7 @@ fn internal_target_flags(target: BranchTarget, live_in: &[FlagMask]) -> FlagMask
     }
 }
 
-fn sink_exit_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+fn sink_path_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
     for index in 0..superblock.blocks().count() {
         let block = BlockId::from_index(index)
             .unwrap_or_else(|| unreachable!("block indices are representable"));
@@ -412,7 +412,6 @@ fn sink_exit_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
         }
         let taken_flags = target_flags(taken, live_in);
         let skipped_flags = target_flags(skipped, live_in);
-        let next = BlockId::from_index(index + 1);
         let mut movable = FlagMask::NONE;
         for flag in [FlagMask::PF, FlagMask::AF] {
             let taken_needs = taken_flags.contains(flag);
@@ -420,10 +419,7 @@ fn sink_exit_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             if taken_needs == skipped_needs {
                 continue;
             }
-            let target = if taken_needs { taken } else { skipped };
-            if branch_flag_target(target, next) {
-                movable = movable.union(flag);
-            }
+            movable = movable.union(flag);
         }
         let Some(range) = superblock.block_instruction_range(block) else {
             continue;
@@ -572,13 +568,6 @@ impl ProducerRewrite {
         match self {
             Self::Remove(instruction) | Self::DiscardResults { instruction, .. } => instruction,
         }
-    }
-}
-
-fn branch_flag_target(target: BranchTarget, next: Option<BlockId>) -> bool {
-    match target {
-        BranchTarget::Exit { .. } => true,
-        BranchTarget::Block(edge) => Some(edge.block()) == next,
     }
 }
 
@@ -1157,10 +1146,13 @@ mod tests {
     }
 
     #[test]
-    fn sinks_auxiliary_flags_to_only_observing_fallthrough() {
+    fn sinks_auxiliary_flags_to_only_observing_taken_edge() {
         let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
             .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
         let loop_block = builder.entry();
+        let hot_block = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("hot block must build: {error:?}"));
         let exit_block = builder
             .create_block()
             .unwrap_or_else(|error| panic!("exit block must build: {error:?}"));
@@ -1181,22 +1173,42 @@ mod tests {
             block
                 .store_pf(source, value)
                 .unwrap_or_else(|error| panic!("PF store must build: {error:?}"));
-            let repeat = block
-                .edge(loop_block)
-                .unwrap_or_else(|error| panic!("repeat edge must build: {error:?}"));
             let leave = block
                 .edge(exit_block)
                 .unwrap_or_else(|error| panic!("exit edge must build: {error:?}"));
+            let repeat = block
+                .edge(hot_block)
+                .unwrap_or_else(|error| panic!("hot edge must build: {error:?}"));
             block
                 .branch(
                     Some(source),
                     BranchCondition::Nzcv(NzcvCondition::NotEqual),
-                    repeat,
                     leave,
+                    repeat,
                 )
                 .unwrap_or_else(|error| panic!("branch must build: {error:?}"));
             value
         };
+        {
+            let mut block = builder
+                .block(hot_block)
+                .unwrap_or_else(|error| panic!("hot block must open: {error:?}"));
+            let replacement = block
+                .immediate(source, Type::I32, 0x34)
+                .unwrap_or_else(|error| panic!("replacement value must build: {error:?}"));
+            block
+                .store_af(source, replacement)
+                .unwrap_or_else(|error| panic!("replacement AF must build: {error:?}"));
+            block
+                .store_pf(source, replacement)
+                .unwrap_or_else(|error| panic!("replacement PF must build: {error:?}"));
+            let leave = block
+                .edge(exit_block)
+                .unwrap_or_else(|error| panic!("exit edge must build: {error:?}"));
+            block
+                .jump(Some(source), leave)
+                .unwrap_or_else(|error| panic!("hot jump must build: {error:?}"));
+        }
         builder
             .block(exit_block)
             .unwrap_or_else(|error| panic!("exit block must open: {error:?}"))
@@ -1208,20 +1220,26 @@ mod tests {
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
         eliminate(&mut superblock, &BufferPool::default(), false, true);
 
-        assert!(superblock.instructions().all(|(_, instruction)| !matches!(
-            instruction.opcode(),
-            Opcode::StorePf | Opcode::StoreAf
-        )));
         assert_eq!(
             superblock
-                .branch_flags(loop_block, false)
+                .instructions()
+                .filter(|(_, instruction)| matches!(
+                    instruction.opcode(),
+                    Opcode::StorePf | Opcode::StoreAf
+                ))
+                .count(),
+            2
+        );
+        assert_eq!(
+            superblock
+                .branch_flags(loop_block, true)
                 .collect::<Vec<_>>(),
             [
                 (FlagMask::PF, FlagValue::Value(value)),
                 (FlagMask::AF, FlagValue::Value(value)),
             ]
         );
-        assert!(superblock.branch_flags(loop_block, true).next().is_none());
+        assert!(superblock.branch_flags(loop_block, false).next().is_none());
         verify(&superblock).unwrap_or_else(|error| panic!("optimized IR must verify: {error:?}"));
     }
 

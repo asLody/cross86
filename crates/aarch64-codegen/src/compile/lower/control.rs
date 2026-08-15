@@ -36,7 +36,9 @@ struct ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
     bindings: &'bindings B,
     block_offsets: Vec<Option<usize>>,
     poll_offsets: Vec<Option<usize>>,
+    edge_stub_offsets: Vec<Option<usize>>,
     exit_stub_offsets: Vec<Option<usize>>,
+    edge_stubs: Vec<EdgeStub>,
     exit_stubs: Vec<ExitStub>,
     fixups: Vec<Fixup>,
     exits: Vec<CompiledExit>,
@@ -47,7 +49,9 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         Self {
             block_offsets: vec![None; emitter.superblock.blocks().count()],
             poll_offsets: vec![None; emitter.superblock.blocks().count()],
+            edge_stub_offsets: Vec::new(),
             exit_stub_offsets: Vec::new(),
+            edge_stubs: Vec::new(),
             exit_stubs: Vec::new(),
             fixups: Vec::new(),
             exits: Vec::new(),
@@ -58,6 +62,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_all(mut self) -> Result<ControlOutput, CompileError> {
         self.emit_blocks()?;
+        self.emit_edge_stubs()?;
         self.emit_exit_stubs()?;
         let block_entries = self.emit_runtime_entries()?;
         self.resolve_fixups()?;
@@ -271,9 +276,30 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         } else {
             (branch, taken, skipped, false)
         };
-        self.reserve(branch, self.edge_label(target.block()))?;
+        let target_taken = !fallthrough_taken;
+        let target = self.branch_edge_label(source, target_taken, target.block());
+        self.reserve(branch, target)?;
         state::write_branch_flags(self.emitter, source, fallthrough_taken)?;
         self.emit_edge(fallthrough, next)
+    }
+
+    fn branch_edge_label(&mut self, source: BlockId, taken: bool, target: BlockId) -> Label {
+        if self
+            .emitter
+            .superblock
+            .branch_flags(source, taken)
+            .next()
+            .is_none()
+        {
+            return self.edge_label(target);
+        }
+        let id = EdgeStubId(self.edge_stubs.len());
+        self.edge_stubs.push(EdgeStub {
+            source,
+            taken,
+            target,
+        });
+        Label::EdgeStub(id)
     }
 
     fn edge_label(&self, block: BlockId) -> Label {
@@ -547,6 +573,18 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         Ok(())
     }
 
+    fn emit_edge_stubs(&mut self) -> Result<(), CompileError> {
+        let stubs = core::mem::take(&mut self.edge_stubs);
+        self.edge_stub_offsets.resize(stubs.len(), None);
+        for (index, stub) in stubs.into_iter().enumerate() {
+            self.emitter.enter_block(stub.source);
+            self.edge_stub_offsets[index] = Some(self.emitter.writer.pos());
+            state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
+            self.reserve(Branch::Always, self.edge_label(stub.target))?;
+        }
+        Ok(())
+    }
+
     fn reserve(&mut self, branch: Branch, target: Label) -> Result<(), CompileError> {
         let (from, kind) = match branch {
             Branch::Always => {
@@ -612,6 +650,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             let target = match fixup.target {
                 Label::Block(block) => self.block_offsets.get(block.index()).copied().flatten(),
                 Label::Poll(block) => self.poll_offsets.get(block.index()).copied().flatten(),
+                Label::EdgeStub(id) => self.edge_stub_offsets.get(id.0).copied().flatten(),
                 Label::ExitStub(id) => self.exit_stub_offsets.get(id.0).copied().flatten(),
             }
             .ok_or(CompileError::InvalidBlock(self.emitter.superblock.entry()))?;
@@ -620,6 +659,16 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         Ok(())
     }
 }
+
+#[derive(Copy, Clone)]
+struct EdgeStub {
+    source: BlockId,
+    taken: bool,
+    target: BlockId,
+}
+
+#[derive(Copy, Clone)]
+struct EdgeStubId(usize);
 
 #[derive(Copy, Clone)]
 struct ExitStub {
@@ -644,6 +693,7 @@ struct Fixup {
 enum Label {
     Block(BlockId),
     Poll(BlockId),
+    EdgeStub(EdgeStubId),
     ExitStub(ExitStubId),
 }
 
