@@ -7,7 +7,7 @@ use crate::{LiftError, RotateSem, ShiftSem, lift::context::LiftCtx};
 struct MaskedCount {
     raw: ValueId,
     effective: ValueId,
-    data: ValueId,
+    masked: ValueId,
     active: Option<ValueId>,
     immediate: Option<u8>,
 }
@@ -25,7 +25,7 @@ impl LiftCtx<'_, '_> {
         let Some(MaskedCount {
             raw: shift_count,
             effective: _count,
-            data: data_count,
+            masked: flag_count,
             active,
             immediate,
         }) = self.masked_count(1, mask, mask)?
@@ -67,7 +67,8 @@ impl LiftCtx<'_, '_> {
             self.source,
             input,
             value,
-            data_count,
+            flag_count,
+            shift_count,
             dst.ty(),
             shift,
         )
@@ -86,8 +87,9 @@ impl LiftCtx<'_, '_> {
         let mask = if bits == 64 { 0x3f } else { 0x1f };
         let input = dst.read(self)?;
         let Some(MaskedCount {
+            raw,
             effective: count,
-            data: data_count,
+            masked: flag_count,
             active,
             ..
         }) = self.masked_count(2, mask, mask)?
@@ -147,7 +149,8 @@ impl LiftCtx<'_, '_> {
             self.source,
             input,
             value,
-            data_count,
+            flag_count,
+            raw,
             dst.ty(),
             direction,
         )
@@ -172,7 +175,7 @@ impl LiftCtx<'_, '_> {
         let input = dst.read(self)?;
         let Some(MaskedCount {
             effective: count,
-            data: flag_count,
+            masked: flag_count,
             active,
             immediate,
             ..
@@ -278,7 +281,7 @@ impl LiftCtx<'_, '_> {
                 Ok(Some(MaskedCount {
                     raw: count,
                     effective: count,
-                    data: count,
+                    masked: count,
                     active: None,
                     immediate: Some(effective),
                 }))
@@ -307,7 +310,7 @@ impl LiftCtx<'_, '_> {
                 Ok(Some(MaskedCount {
                     raw,
                     effective,
-                    data: effective,
+                    masked,
                     active: Some(active),
                     immediate: None,
                 }))
@@ -334,7 +337,7 @@ impl LiftCtx<'_, '_> {
                 Ok(Some(MaskedCount {
                     raw: count,
                     effective: count,
-                    data: count,
+                    masked: count,
                     active: None,
                     immediate: Some(active_count as u8),
                 }))
@@ -356,7 +359,7 @@ impl LiftCtx<'_, '_> {
                 Ok(Some(MaskedCount {
                     raw,
                     effective: value,
-                    data: active_count,
+                    masked: active_count,
                     active: Some(active),
                     immediate: None,
                 }))

@@ -306,3 +306,23 @@ fn native_flags(pf: u64, af: u64, nzcv: u64, inverted: bool) -> u32 {
 const fn flag(bit: u32, set: bool) -> u32 {
     if set { bit } else { 0 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::shifted;
+    use aarch64_ir::ShiftType;
+
+    #[test]
+    fn shift_recovery_masks_raw_register_counts() {
+        let native = 0x8d5;
+
+        assert_eq!(
+            shifted(0x8000_0000_0000_0001, 2, 0x41, 64, ShiftType::Lsl, native),
+            shifted(0x8000_0000_0000_0001, 2, 1, 64, ShiftType::Lsl, native)
+        );
+        assert_eq!(
+            shifted(0x8000_0001, 0x4000_0000, 0x21, 32, ShiftType::Lsr, native),
+            shifted(0x8000_0001, 0x4000_0000, 1, 32, ShiftType::Lsr, native)
+        );
+    }
+}

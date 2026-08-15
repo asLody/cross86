@@ -1385,6 +1385,33 @@ fn fault_after_unique_flag_edge_captures_overwritten_operand() {
 }
 
 #[test]
+fn shift_fault_recipe_uses_raw_cl() {
+    let output = compile_precise_fault_flags(&[
+        0x48, 0xd3, 0xe0, // shl rax,cl
+        0x48, 0x8b, 0x17, // mov rdx,[rdi]
+        0xc3, // ret
+    ]);
+    let statepoint = output
+        .statepoints()
+        .iter()
+        .find(|statepoint| statepoint.guest_ip() == 0x1003)
+        .copied()
+        .expect("faulting load must have a precise statepoint");
+    let Some(CompiledFlags::Shift {
+        count, bits: 64, ..
+    }) = statepoint.flags(output.flag_recipes())
+    else {
+        panic!("shift flags must remain recoverable at the load");
+    };
+
+    let raw_rcx = count.as_guest_gpr() == Some(1)
+        || count.as_register().is_some_and(|(register, lsb, bits)| {
+            register.index() == JIT_ABI.guest.gprs[1] && lsb == 0 && bits == 8
+        });
+    assert!(raw_rcx, "recipe must reference raw CL, got {count:?}");
+}
+
+#[test]
 fn compiles_constant_carry_merged_with_deferred_flags() {
     let output = compile(&[
         0x48, 0x31, 0xc0, // xor rax, rax

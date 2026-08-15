@@ -1004,6 +1004,7 @@ impl FlagState {
         input: ValueId,
         result: ValueId,
         count: ValueId,
+        recovery_count: ValueId,
         ty: Type,
         shift: aarch64_ir::ShiftType,
     ) -> Result<(), LiftError> {
@@ -1017,7 +1018,7 @@ impl FlagState {
         self.recovery = RecoveryFlags::Shift {
             input,
             result,
-            count,
+            count: recovery_count,
             bits,
             shift,
             native_carry_inverted,
