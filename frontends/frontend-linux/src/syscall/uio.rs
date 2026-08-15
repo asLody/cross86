@@ -7,10 +7,10 @@ use core::mem::size_of;
 use crate::abi::{GuestIovec32, GuestIovec64, HostIovec};
 use crate::{LinuxProcess, MappingPerms};
 
+use super::buffer::{guest_range_has_perms, host_output_address_for_guest_range};
 use super::{
     ERRNO_EFAULT, ERRNO_EINVAL, TASK_SIZE_X64, guest_iov_count_usize, guest_len_usize,
-    guest_range_has_perms, host_output_address_for_guest_range, map_frontend_memory_error,
-    map_memory_error_for_guest, read_guest_pod,
+    map_frontend_memory_error, map_memory_error_for_guest, read_guest_pod,
 };
 
 pub(super) trait GuestIovec {
