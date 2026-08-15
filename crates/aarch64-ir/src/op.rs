@@ -2445,7 +2445,8 @@ aarch64_ir_macros::define_ops! {
 
     #[pure]
     #[typevar(T: I8 | I16 | I32 | I64)]
-    SignedMulRflags(lhs: T, rhs: T) -> (value: I32);
+    #[typevar(L: I8 | I16 | I32 | I64)]
+    SignedMulRflags(lhs: T, rhs: T, low: L) -> (value: I32);
 
     #[clobbers_nzcv]
     #[typevar(T: I8 | I16 | I32 | I64)]

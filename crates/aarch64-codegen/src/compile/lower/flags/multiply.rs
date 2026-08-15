@@ -11,9 +11,10 @@ impl FlagEmitter<'_, '_, '_> {
     pub(super) fn emit_multiply_word(
         &mut self,
         expression: MulExpr,
+        low: aarch64_ir::ValueId,
         dst: Gpr,
     ) -> Result<(), CompileError> {
-        self.emit_multiply_overflow(expression, dst)?;
+        self.emit_multiply_overflow(expression, low, dst)?;
         let writer = &mut self.emitter.writer;
         jit!(writer; orr W(dst.index()), W(dst.index()), W(dst.index()), lsl #11)?;
         Ok(())
@@ -22,6 +23,7 @@ impl FlagEmitter<'_, '_, '_> {
     fn emit_multiply_overflow(
         &mut self,
         expression: MulExpr,
+        low: aarch64_ir::ValueId,
         dst: Gpr,
     ) -> Result<(), CompileError> {
         if let Some(overflow) = self.constant_overflow(expression) {
@@ -29,11 +31,19 @@ impl FlagEmitter<'_, '_, '_> {
         }
         let lhs = self.multiply_input(expression.lhs)?;
         let rhs = self.multiply_input(expression.rhs)?;
+        let low = (expression.bits == 64)
+            .then(|| self.multiply_input(low))
+            .transpose()?;
         match expression.bits {
             8 => self.emit_byte_overflow(dst, lhs, rhs),
             16 => self.emit_word_overflow(dst, lhs, rhs),
             32 => self.emit_dword_overflow(dst, lhs, rhs),
-            64 => self.emit_qword_overflow(dst, lhs, rhs),
+            64 => self.emit_qword_overflow(
+                dst,
+                lhs,
+                rhs,
+                low.unwrap_or_else(|| unreachable!("64-bit multiply has a low result")),
+            ),
             _ => Err(CompileError::UnsupportedType(expression.ty)),
         }
     }
@@ -103,13 +113,18 @@ impl FlagEmitter<'_, '_, '_> {
         Ok(())
     }
 
-    fn emit_qword_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr) -> Result<(), CompileError> {
+    fn emit_qword_overflow(
+        &mut self,
+        dst: Gpr,
+        lhs: Gpr,
+        rhs: Gpr,
+        low: Gpr,
+    ) -> Result<(), CompileError> {
         let high = self.scratch.take()?;
         let writer = &mut self.emitter.writer;
         jit!(writer;
             smulh X(high.index()), X(lhs.index()), X(rhs.index());
-            mul X(dst.index()), X(lhs.index()), X(rhs.index());
-            cmp X(high.index()), X(dst.index()), asr #63
+            cmp X(high.index()), X(low.index()), asr #63
         )?;
         emit_cset(writer, dst, Cond::Ne)?;
         Ok(())

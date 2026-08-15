@@ -200,6 +200,7 @@ impl LowerCtx<'_, '_, '_> {
         result: ValueId,
         lhs: ValueId,
         rhs: ValueId,
+        low: ValueId,
     ) -> Result<(), CompileError> {
         let ty = self.value_type(lhs)?;
         let expression = MulExpr {
@@ -209,7 +210,7 @@ impl LowerCtx<'_, '_, '_> {
             bits: integer_bits(ty)?,
         };
         let (dst, spill) = self.output(result)?;
-        FlagEmitter::new(self.emitter, self.scratch).emit_multiply_word(expression, dst)?;
+        FlagEmitter::new(self.emitter, self.scratch).emit_multiply_word(expression, low, dst)?;
         self.finish(dst, spill)
     }
 

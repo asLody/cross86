@@ -2,8 +2,8 @@ use super::VerifyError;
 use super::structure::aux_id;
 use crate::{
     AccessSize, CacheLineAccess, ElementSize, FlagMask, FpBinaryOp, FpCompareOp, FpDotOp,
-    FpEstimateKind, FpFmaOp, FpMaskCompareOp, FpRoundOp, FpSize, FpToIntOp, GuestMode, NzcvControl,
-    IntegerSize, MemoryId, MemoryOperand, MmxRegister, NzcvCondition, Opcode, PackedStringControl,
+    FpEstimateKind, FpFmaOp, FpMaskCompareOp, FpRoundOp, FpSize, FpToIntOp, GuestMode, IntegerSize,
+    MemoryId, MemoryOperand, MmxRegister, NzcvCondition, NzcvControl, Opcode, PackedStringControl,
     PrefetchKind, RotateDirection, Sha1RoundKind, Shift, ShiftFlagsControl, ShiftType, StateSlot,
     SuperBlock, TrapKind, Type, VectorBinaryOp, VectorBlendMask, VectorConstantKind,
     VectorElementMemory, VectorExtendOp, VectorExtractOffset, VectorHalf, VectorHorizontalOp,
@@ -584,6 +584,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 let ty = operand_types(0);
                 ty == operand_types(1)
                     && ty.is_some_and(Type::is_integer)
+                    && operand_types(2).is_some_and(Type::is_integer)
                     && result_types(0) == Some(Type::I32)
             }
             Opcode::ShiftFlags => {

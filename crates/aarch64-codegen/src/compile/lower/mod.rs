@@ -1013,7 +1013,9 @@ fn emit_instruction<B: StateBindings>(
             InvalidateFlags() -> () { Ok(()) }
             WriteRflags(value, condition) -> () { ctx.write_rflags(value, condition) }
             Icmp(lhs, rhs) -> (value) { ctx.icmp(value, lhs, rhs) }
-            SignedMulRflags(lhs, rhs) -> (value) { ctx.signed_mul_rflags(value, lhs, rhs) }
+            SignedMulRflags(lhs, rhs, low) -> (value) {
+                ctx.signed_mul_rflags(value, lhs, rhs, low)
+            }
             ShiftFlags(result, input, count, previous_pf) -> (pf) {
                 ctx.shift_flags(pf, result, input, count, previous_pf)
             }
