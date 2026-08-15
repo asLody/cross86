@@ -730,9 +730,9 @@ impl Compiler for CacheOnlyAliasBackend {
                 EntrypointTemplate::primary(
                     self.entry_rip,
                     4,
-                    8,
+                    if self.alias_allow_direct_link { 0 } else { 8 },
                     if self.alias_allow_direct_link {
-                        8
+                        0
                     } else {
                         4 | 2
                     },
@@ -1332,7 +1332,9 @@ fn direct_primary_entry_is_an_exact_and_direct_link_target() {
                 guest_rip: entry_rip,
                 domain: engine.config.domain,
             })
-            .is_some()
+            .is_some_and(
+                |entry| entry.block.chained_entry_addr() == entry.block.code_start.get().get()
+            )
     );
     assert!(
         engine

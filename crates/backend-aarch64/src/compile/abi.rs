@@ -2,9 +2,9 @@ use alloc::vec::Vec;
 
 use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
-    Aarch64Features, CallClobbers, CompileConfig, CompiledCode,
-    CompiledCodeParts, CompiledExit, CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass,
-    RegisterBank, RegisterSet, VectorClass, emit_preserving_call_stub,
+    Aarch64Features, CallClobbers, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
+    CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, RegisterBank, RegisterSet, VectorClass,
+    emit_preserving_call_stub,
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
@@ -775,13 +775,12 @@ impl RuntimeAbi {
             let body = body_start
                 .checked_add(entry.word_offset() as usize)
                 .ok_or(BackendError::CodeTooLarge)?;
-            entrypoints.push(emit_runtime_entry(
-                &mut words,
-                entry.guest_ip(),
-                body,
-                frame,
-                code_word_offset,
-            )?);
+            let linked = prepare_block_entry(&mut words, entry, body_start, frame)?;
+            entrypoints.push(if let Some(linked) = linked {
+                emit_runtime_entry(&mut words, entry.guest_ip(), linked, code_word_offset)?
+            } else {
+                emit_framed_entry(&mut words, entry.guest_ip(), body, frame, code_word_offset)?
+            });
         }
         storage.update(&words);
         let literal_pool_offset = literal_pool_offset
@@ -848,6 +847,25 @@ fn emit_block_prologue(
 fn emit_runtime_entry(
     words: &mut Vec<u32>,
     guest_rip: u64,
+    linked: usize,
+    code_start: usize,
+) -> Result<EntrypointTemplate, BackendError> {
+    let dispatcher = words.len();
+    words.extend_from_slice(&dispatch_words(dispatcher, linked)?);
+    let dispatcher_offset = published_byte_offset(code_start, dispatcher)?;
+    let linked_offset = published_byte_offset(code_start, linked)?;
+    Ok(EntrypointTemplate::primary(
+        guest_rip,
+        dispatcher_offset,
+        linked_offset,
+        linked_offset,
+        true,
+    ))
+}
+
+fn emit_framed_entry(
+    words: &mut Vec<u32>,
+    guest_rip: u64,
     body: usize,
     frame: u32,
     code_start: usize,
@@ -869,6 +887,33 @@ fn emit_runtime_entry(
         linked_offset,
         true,
     ))
+}
+
+fn prepare_block_entry(
+    words: &mut [u32],
+    entry: aarch64_codegen::CompiledBlockEntry,
+    body_start: usize,
+    frame: u32,
+) -> Result<Option<usize>, BackendError> {
+    let body = body_start
+        .checked_add(entry.word_offset() as usize)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if frame == 0 {
+        return Ok(Some(body));
+    }
+    if frame > 4095 {
+        return Ok(None);
+    }
+    let prefix = body_start
+        .checked_add(entry.prefix_word_offset() as usize)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if prefix.checked_add(1).is_none_or(|next| next != body)
+        || words.get(prefix) != Some(&enc::nop())
+    {
+        return Err(BackendError::CodeTooLarge);
+    }
+    words[prefix] = enc::sub_imm(1, 31, 31, frame, 0);
+    Ok(Some(prefix))
 }
 
 fn dispatch_words(dispatcher: usize, linked: usize) -> Result<[u32; 3], BackendError> {

@@ -376,6 +376,7 @@ pub struct CompileConfig {
     timer: Option<fn() -> u64>,
     fp_exception_mask: Option<StateOffset>,
     interrupt_poll: Option<InterruptPoll>,
+    block_entry_words: u8,
     indirect_exit_patch_words: u8,
     call_exit_patch_words: u8,
     prologue_words: Option<fn(u32) -> Option<usize>>,
@@ -534,6 +535,7 @@ impl CompileConfig {
                 timer: None,
                 fp_exception_mask: None,
                 interrupt_poll: None,
+                block_entry_words: 0,
                 indirect_exit_patch_words: 1,
                 call_exit_patch_words: 1,
                 prologue_words: None,
@@ -671,6 +673,19 @@ impl CompileConfig {
     pub const fn with_interrupt_poll(mut self, poll: InterruptPoll) -> Self {
         self.interrupt_poll = Some(poll);
         self
+    }
+
+    /// Reserves code immediately before externally addressable block entries.
+    ///
+    /// Internal CFG edges target the block body after this prefix.
+    #[must_use]
+    pub const fn with_block_entry_words(mut self, words: u8) -> Self {
+        self.block_entry_words = words;
+        self
+    }
+
+    pub(super) const fn block_entry_words(self) -> usize {
+        self.block_entry_words as usize
     }
 
     #[must_use]

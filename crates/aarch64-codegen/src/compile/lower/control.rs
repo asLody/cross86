@@ -34,6 +34,7 @@ pub(super) fn emit<B: StateBindings>(
 struct ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
     emitter: &'a mut Emitter<'ir, 'code>,
     bindings: &'bindings B,
+    entry_prefix_offsets: Vec<Option<usize>>,
     block_offsets: Vec<Option<usize>>,
     poll_offsets: Vec<Option<usize>>,
     edge_stub_offsets: Vec<Option<usize>>,
@@ -47,6 +48,7 @@ struct ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
 impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
     fn new(emitter: &'a mut Emitter<'ir, 'code>, bindings: &'bindings B) -> Self {
         Self {
+            entry_prefix_offsets: vec![None; emitter.superblock.blocks().count()],
             block_offsets: vec![None; emitter.superblock.blocks().count()],
             poll_offsets: vec![None; emitter.superblock.blocks().count()],
             edge_stub_offsets: Vec::new(),
@@ -103,7 +105,18 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                 .or_else(|| self.block_offsets.get(block.index()).copied().flatten())
                 .and_then(|offset| u32::try_from(offset).ok())
                 .ok_or(CompileError::CodeTooLarge)?;
-            entries.push(CompiledBlockEntry::new(guest_ip, word_offset));
+            let prefix_word_offset = self
+                .entry_prefix_offsets
+                .get(block.index())
+                .copied()
+                .flatten()
+                .and_then(|offset| u32::try_from(offset).ok())
+                .unwrap_or(word_offset);
+            entries.push(CompiledBlockEntry::new(
+                guest_ip,
+                prefix_word_offset,
+                word_offset,
+            ));
         }
         Ok(entries)
     }
@@ -117,6 +130,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         for layout_index in 0..block_count {
             let block = self.emitter.layout.blocks()[layout_index];
             self.emitter.prepare_block(block)?;
+            self.emit_entry_prefix(block)?;
             let polled = self.emit_interrupt_poll(block)?;
             if polled {
                 self.poll_offsets[block.index()] = self.block_offsets[block.index()];
@@ -130,6 +144,24 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             )?;
             let next = self.emitter.layout.blocks().get(layout_index + 1).copied();
             self.emit_terminator(block, next)?;
+        }
+        Ok(())
+    }
+
+    fn emit_entry_prefix(&mut self, block: BlockId) -> Result<(), CompileError> {
+        if block == self.emitter.superblock.primary_block()
+            || self
+                .emitter
+                .superblock
+                .block(block)
+                .and_then(aarch64_ir::Block::entry_source)
+                .is_none()
+        {
+            return Ok(());
+        }
+        self.entry_prefix_offsets[block.index()] = Some(self.emitter.writer.pos());
+        for _ in 0..self.emitter.config.block_entry_words() {
+            self.emitter.writer.emit_word(enc::nop())?;
         }
         Ok(())
     }
@@ -190,7 +222,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
     }
 
     fn emit_edge(&mut self, edge: Edge, next: Option<BlockId>) -> Result<(), CompileError> {
-        if next != Some(edge.block()) || self.has_interrupt_poll(edge.block()) {
+        if next != Some(edge.block()) || self.requires_entry_branch(edge.block()) {
             self.reserve(Branch::Always, self.edge_label(edge.block()))?;
         }
         Ok(())
@@ -321,6 +353,18 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             .and_then(|mut instructions| instructions.next())
             .and_then(|(_, inst)| self.emitter.superblock.instruction(inst))
             .is_some_and(|instruction| instruction.opcode() == Opcode::InterruptPoll)
+    }
+
+    fn requires_entry_branch(&self, block: BlockId) -> bool {
+        self.has_interrupt_poll(block)
+            || (self.emitter.config.block_entry_words() != 0
+                && block != self.emitter.superblock.primary_block()
+                && self
+                    .emitter
+                    .superblock
+                    .block(block)
+                    .and_then(aarch64_ir::Block::entry_source)
+                    .is_some())
     }
 
     fn emit_constant_target(

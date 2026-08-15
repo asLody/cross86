@@ -186,14 +186,16 @@ impl CodeBufferState {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CompiledBlockEntry {
     guest_ip: u64,
+    prefix_word_offset: u32,
     word_offset: u32,
 }
 
 impl CompiledBlockEntry {
     #[must_use]
-    pub const fn new(guest_ip: u64, word_offset: u32) -> Self {
+    pub const fn new(guest_ip: u64, prefix_word_offset: u32, word_offset: u32) -> Self {
         Self {
             guest_ip,
+            prefix_word_offset,
             word_offset,
         }
     }
@@ -203,6 +205,13 @@ impl CompiledBlockEntry {
         self.guest_ip
     }
 
+    /// First reserved word in the externally addressable entry prefix.
+    #[must_use]
+    pub const fn prefix_word_offset(self) -> u32 {
+        self.prefix_word_offset
+    }
+
+    /// First instruction after the reserved prefix.
     #[must_use]
     pub const fn word_offset(self) -> u32 {
         self.word_offset

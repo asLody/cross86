@@ -555,6 +555,29 @@ fn call_continuation_is_resolved_after_the_call_returns() {
 }
 
 #[test]
+fn call_continuation_links_to_its_inline_block_entry() {
+    let output = compile_multiblock(&[
+        0x85, 0xc0, // test eax,eax
+        0x74, 0x05, // je 0x1009
+        0xe8, 0x17, 0x00, 0x00, 0x00, // call 0x1020
+        0xc3, // ret
+    ]);
+    let continuation = CompileOutput::entrypoints(&output)
+        .iter()
+        .find(|entry| entry.guest_rip == 0x1009)
+        .unwrap_or_else(|| panic!("call continuation must be externally addressable"));
+
+    assert!(
+        continuation.linked_offset < output.epilogue_offset,
+        "linked transfers must enter the inline block prefix instead of an out-of-line branch"
+    );
+    assert!(
+        continuation.dispatcher_offset >= output.epilogue_offset,
+        "runtime dispatch keeps a distinct cold entry"
+    );
+}
+
+#[test]
 fn variable_shift_flags_compile_under_call_pressure() {
     let output = compile(&[
         0x48, 0x8b, 0x16, // mov rdx, [rsi]

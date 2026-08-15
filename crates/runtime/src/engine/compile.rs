@@ -62,12 +62,6 @@ fn valid_entry_offset(offset: u32, code_len_bytes: u32) -> Option<u32> {
     (offset < code_len_bytes).then_some(offset)
 }
 
-#[inline]
-fn valid_relative_entry_offset(offset: u32, base: u32, entry_span_bytes: u32) -> Option<u32> {
-    let relative = offset.checked_sub(base)?;
-    (relative < entry_span_bytes).then_some(relative)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PublishedUnit {
     pub(super) unit: CompiledUnit,
@@ -156,17 +150,8 @@ where
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
-            let entry_span_bytes = published.len_bytes - dispatcher_offset;
-            let linked_offset = valid_relative_entry_offset(
-                template.linked_offset,
-                dispatcher_offset,
-                entry_span_bytes,
-            );
-            let cache_offset = valid_relative_entry_offset(
-                template.cache_offset,
-                dispatcher_offset,
-                entry_span_bytes,
-            );
+            let linked_offset = valid_entry_offset(template.linked_offset, published.len_bytes);
+            let cache_offset = valid_entry_offset(template.cache_offset, published.len_bytes);
             if entries.is_empty() {
                 entries.push(block);
             }

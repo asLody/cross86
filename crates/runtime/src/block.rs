@@ -364,11 +364,13 @@ pub struct CompiledBlock {
     /// Size of the complete code allocation starting at `code_start`.
     pub code_len_bytes: u32,
     pub instruction_count: u16,
+    /// Direct-link entry relative to `code_start`.
     pub chained_entry_offset: u32,
     /// Whether external direct branches/calls may enter `chained_entry_offset`.
     pub direct_link_valid: bool,
     /// Safe cache target used by RET/page-cache fast paths.
     pub cache_entry_valid: bool,
+    /// Cache entry relative to `code_start`.
     pub cache_entry_offset: u32,
     /// The decode budget cut this unit short; a complete competitor at the
     /// same entry is preferred over it at publish time.
@@ -415,7 +417,7 @@ impl CompiledBlock {
     #[must_use]
     #[inline]
     pub const fn contains_host_offset(self, offset: u32) -> bool {
-        match self.entry_addr().checked_add(offset as u64) {
+        match self.code_start.get().get().checked_add(offset as u64) {
             Some(host_pc) => self.contains_host_pc(host_pc),
             None => false,
         }
@@ -424,14 +426,18 @@ impl CompiledBlock {
     #[must_use]
     #[inline]
     pub const fn cache_entry_addr(self) -> u64 {
-        self.entry_addr()
+        self.code_start
+            .get()
+            .get()
             .wrapping_add(self.cache_entry_offset as u64)
     }
 
     #[must_use]
     #[inline]
     pub const fn chained_entry_addr(self) -> u64 {
-        self.entry_addr()
+        self.code_start
+            .get()
+            .get()
             .wrapping_add(self.chained_entry_offset as u64)
     }
 
