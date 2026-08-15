@@ -2132,6 +2132,7 @@ aarch64_ir_macros::define_ops! {
     VectorShuffle2(lhs: V128, rhs: V128) -> (value: V128);
 
     #[pure]
+    #[coalesce(value: lhs)]
     #[aux(mask: crate::VectorBlendMask)]
     VectorBlend(lhs, rhs) -> (value);
 

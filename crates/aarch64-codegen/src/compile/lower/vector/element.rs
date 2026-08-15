@@ -8,6 +8,8 @@ use crate::compile::selection::low_input;
 use super::super::integer::{Width, immediate};
 use super::{CompileError, LowerCtx, emit_move};
 
+const ODD_WORD_INDICES: [u8; 16] = [16, 16, 2, 3, 16, 16, 6, 7, 16, 16, 10, 11, 16, 16, 14, 15];
+
 impl LowerCtx<'_, '_, '_> {
     pub(in crate::compile::lower) fn vector_zero(
         &mut self,
@@ -516,12 +518,32 @@ impl LowerCtx<'_, '_, '_> {
         let lane_count = mask.lane_count();
         let full = ((1_u32 << lane_count) - 1) as u16;
         let selector = mask.selector();
+        let alternating_words = match (mask.element(), selector) {
+            (ElementSize::I16, 0xAA) => Some((lhs, rhs)),
+            (ElementSize::I16, 0x55) => Some((rhs, lhs)),
+            _ => None,
+        };
         let (base, mut source, mut lanes) = if selector.count_ones() <= u32::from(lane_count / 2) {
             (lhs, rhs, selector)
         } else {
             (rhs, lhs, full ^ selector)
         };
         let (dst, spill) = self.output_vector(result)?;
+
+        if let Some((base, source)) = alternating_words
+            && dst != source
+            && let Some(indices) = self.vector_scratch.try_take()
+        {
+            if dst != base {
+                emit_move(self.writer(), dst, base)?;
+            }
+            self.writer()
+                .emit_vector_literal(indices.index(), ODD_WORD_INDICES)?;
+            jit!(self.writer();
+                tbx V(dst.index()).b16, { V(source.index()).b16 }, V(indices.index()).b16
+            )?;
+            return self.finish_vector(dst, spill);
+        }
 
         if dst == source && source != base && lanes != 0 {
             let preserved = self.vector_scratch.take()?;

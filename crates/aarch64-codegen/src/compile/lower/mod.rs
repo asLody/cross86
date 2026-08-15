@@ -611,6 +611,10 @@ impl<C: RegisterClass> Scratch<C> {
         })
     }
 
+    pub(super) fn try_take(&mut self) -> Option<Register<C>> {
+        self.free.take_first()
+    }
+
     pub(super) fn take_pair(&mut self) -> Result<[Register<C>; 2], CompileError> {
         for first in self.free.iter() {
             let Some(index) = first.index().checked_add(1) else {

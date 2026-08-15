@@ -1702,7 +1702,7 @@ fn emit_simd_or_fp(
         ("sxtl" | "sxtl2", 2) if is_vreg(&ops[0]) => emit_vec_long("sxtl_vec", m, ops, w),
         ("uxtl" | "uxtl2", 2) if is_vreg(&ops[0]) => emit_vec_long("uxtl_vec", m, ops, w),
 
-        ("tbl", 3) if is_vreg(&ops[0]) => emit_tbl(ops, w),
+        ("tbl" | "tbx", 3) if is_vreg(&ops[0]) => emit_table(m, ops, w),
         ("trn1", 3) if is_vreg(&ops[0]) => emit_vec_perm("trn1_vec", ops, w),
         ("trn2", 3) if is_vreg(&ops[0]) => emit_vec_perm("trn2_vec", ops, w),
         ("uzp1", 3) if is_vreg(&ops[0]) => emit_vec_perm("uzp1_vec", ops, w),
@@ -2201,7 +2201,16 @@ fn emit_vec_long(func: &str, m: &str, ops: &[Operand], w: &syn::Ident) -> Result
     Ok(quote!(#w.emit_word(aarch64_asm::enc::#f(#q, #immh_immb, #rd, #rn))?;))
 }
 
-fn emit_tbl(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
+fn emit_table(mnemonic: &str, ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
+    let instruction = syn::Ident::new(
+        match mnemonic {
+            "tbl" => "tbl_vec",
+            "tbx" => "tbx_vec",
+            _ => unreachable!(),
+        },
+        Span::call_site(),
+    );
+    let mnemonic = syn::LitStr::new(mnemonic, Span::call_site());
     let destination_arrangement = match &ops[0] {
         Operand::VReg {
             arr: Some(arr @ (VecArr::B8 | VecArr::B16)),
@@ -2211,7 +2220,7 @@ fn emit_tbl(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
         _ => {
             return Err(Error::new(
                 Span::call_site(),
-                "tbl destination expects Vd.8B or Vd.16B",
+                "table lookup destination expects Vd.8B or Vd.16B",
             ));
         }
     };
@@ -2224,27 +2233,27 @@ fn emit_tbl(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
         _ => {
             return Err(Error::new(
                 Span::call_site(),
-                "tbl indices expect Vm.8B or Vm.16B",
+                "table lookup indices expect Vm.8B or Vm.16B",
             ));
         }
     };
     if destination_arrangement != index_arrangement {
         return Err(Error::new(
             Span::call_site(),
-            "tbl destination and index arrangements must match",
+            "table lookup destination and index arrangements must match",
         ));
     }
 
     let Operand::VectorRegisterList(table) = &ops[1] else {
         return Err(Error::new(
             Span::call_site(),
-            "tbl expects a vector register list",
+            "table lookup expects a vector register list",
         ));
     };
     if table.iter().any(|register| register.arr != VecArr::B16) {
         return Err(Error::new(
             Span::call_site(),
-            "tbl table registers must use the .16B arrangement",
+            "table lookup registers must use the .16B arrangement",
         ));
     }
 
@@ -2257,14 +2266,14 @@ fn emit_tbl(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
             let __register = __table_registers[#index];
             if __register >= 32 {
                 return Err(aarch64_asm::AssembleError::InvalidVectorRegister {
-                    mnemonic: "tbl",
+                    mnemonic: #mnemonic,
                     register: __register,
                 });
             }
             let __expected = (__table_registers[0] + #index as u32) & 31;
             if __register != __expected {
                 return Err(aarch64_asm::AssembleError::InvalidVectorRegisterList {
-                    mnemonic: "tbl",
+                    mnemonic: #mnemonic,
                     index: #entry,
                     register: __register,
                     expected: __expected,
@@ -2276,7 +2285,7 @@ fn emit_tbl(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     Ok(quote!({
         let __table_registers = [#((#registers) as u32),*];
         #(#checks)*
-        #w.emit_word(aarch64_asm::enc::tbl_vec(
+        #w.emit_word(aarch64_asm::enc::#instruction(
             #q,
             #rm,
             #len,

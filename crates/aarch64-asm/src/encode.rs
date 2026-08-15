@@ -495,6 +495,12 @@ pub fn ldr_literal(sf: u32, rt: u32, imm19: i32) -> u32 {
     ((sf & 1) << 30) | 0x1800_0000 | (((imm19 as u32) & 0x7_FFFF) << 5) | r(rt)
 }
 
+/// Encode `LDR St/Dt/Qt, label` from a signed word displacement.
+#[inline(always)]
+pub fn ldr_simd_literal(opc: u32, rt: u32, imm19: i32) -> u32 {
+    ((opc & 3) << 30) | 0x1C00_0000 | (((imm19 as u32) & 0x7_FFFF) << 5) | r(rt)
+}
+
 // === Branch ===
 
 #[inline(always)]
@@ -1482,6 +1488,11 @@ pub fn movi_word_vec(q: u32, imm8: u32, shift: u32, rd: u32) -> u32 {
 #[inline(always)]
 pub fn tbl_vec(q: u32, rm: u32, len: u32, rn: u32, rd: u32) -> u32 {
     (q << 30) | 0x0E000000 | (r(rm) << 16) | ((len & 3) << 13) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
+pub fn tbx_vec(q: u32, rm: u32, len: u32, rn: u32, rd: u32) -> u32 {
+    (q << 30) | 0x0E001000 | (r(rm) << 16) | ((len & 3) << 13) | (r(rn) << 5) | r(rd)
 }
 
 #[inline(always)]

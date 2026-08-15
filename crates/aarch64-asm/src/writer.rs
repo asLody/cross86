@@ -34,6 +34,7 @@ pub enum AssembleError {
         from: usize,
         to: usize,
     },
+    LiteralPoolUnavailable,
     InvalidImmediate {
         mnemonic: &'static str,
         value: u64,
@@ -113,6 +114,24 @@ impl fmt::Display for AssembleError {
             Self::LiteralOutOfRange { from, to } => {
                 write!(f, "literal pool entry at {to} is out of range from {from}")
             }
+            Self::LiteralPoolUnavailable => {
+                write!(f, "literal pool is not enabled for this writer")
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Literal {
+    U64(u64),
+    U128([u8; 16]),
+}
+
+impl Literal {
+    const fn alignment(self) -> usize {
+        match self {
+            Self::U64(_) => 2,
+            Self::U128(_) => 4,
         }
     }
 }
@@ -120,7 +139,7 @@ impl fmt::Display for AssembleError {
 struct PendingLiteral {
     ldr_pos: usize,
     rd: u8,
-    value: u64,
+    value: Literal,
 }
 
 pub struct CodeWriter<'a> {
@@ -223,10 +242,7 @@ impl<'a> CodeWriter<'a> {
         sf64: bool,
         immediate: i64,
     ) -> Result<(), AssembleError> {
-        if self.literals.is_some()
-            && sf64
-            && mov_imm_word_count(true, immediate)? >= 3
-        {
+        if self.literals.is_some() && sf64 && mov_imm_word_count(true, immediate)? >= 3 {
             return self.emit_literal64(rd, immediate as u64);
         }
         write_mov_imm(self, rd, sf64, immediate)
@@ -254,12 +270,34 @@ impl<'a> CodeWriter<'a> {
         let ldr_pos = self.pos;
         self.emit_word(crate::enc::ldr_literal(1, u32::from(rd), 0))?;
         if let Some(literals) = &mut self.literals {
-            literals.push(PendingLiteral { ldr_pos, rd, value });
+            literals.push(PendingLiteral {
+                ldr_pos,
+                rd,
+                value: Literal::U64(value),
+            });
         }
         Ok(())
     }
 
-    /// Writes pending 64-bit constants after the last emitted instruction and
+    /// Emits `LDR Qt, literal` and schedules one immutable 128-bit value for
+    /// the cold pool. Equal values share one pool entry.
+    pub fn emit_vector_literal(&mut self, rd: u8, value: [u8; 16]) -> Result<(), AssembleError> {
+        if self.literals.is_none() {
+            return Err(AssembleError::LiteralPoolUnavailable);
+        }
+        let ldr_pos = self.pos;
+        self.emit_word(crate::enc::ldr_simd_literal(2, u32::from(rd), 0))?;
+        if let Some(literals) = &mut self.literals {
+            literals.push(PendingLiteral {
+                ldr_pos,
+                rd,
+                value: Literal::U128(value),
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes pending constants after the last emitted instruction and
     /// patches each `LDR` with a PC-relative offset.
     ///
     /// Returns the word index of the first pool word, or `None` when no
@@ -278,7 +316,7 @@ impl<'a> CodeWriter<'a> {
             self.emit_word(crate::enc::nop())?;
         }
 
-        let mut entries = Vec::<(u64, usize)>::new();
+        let mut entries = Vec::<(Literal, usize)>::new();
         for literal in &pending {
             let pool_pos = if let Some((_, pos)) = entries
                 .iter()
@@ -287,12 +325,23 @@ impl<'a> CodeWriter<'a> {
             {
                 pos
             } else {
-                if self.pos % 2 == 1 {
+                while !self.pos.is_multiple_of(literal.value.alignment()) {
                     self.emit_word(crate::enc::nop())?;
                 }
                 let pos = self.pos;
-                self.emit_word(literal.value as u32)?;
-                self.emit_word((literal.value >> 32) as u32)?;
+                match literal.value {
+                    Literal::U64(value) => {
+                        self.emit_word(value as u32)?;
+                        self.emit_word((value >> 32) as u32)?;
+                    }
+                    Literal::U128(value) => {
+                        for word in value.chunks_exact(4) {
+                            self.emit_word(u32::from_le_bytes([
+                                word[0], word[1], word[2], word[3],
+                            ]))?;
+                        }
+                    }
+                }
                 entries.push((literal.value, pos));
                 pos
             };
@@ -309,10 +358,11 @@ impl<'a> CodeWriter<'a> {
                     to: pool_pos,
                 });
             }
-            self.write_u32_at(
-                literal.ldr_pos,
-                crate::enc::ldr_literal(1, u32::from(literal.rd), delta),
-            )?;
+            let instruction = match literal.value {
+                Literal::U64(_) => crate::enc::ldr_literal(1, u32::from(literal.rd), delta),
+                Literal::U128(_) => crate::enc::ldr_simd_literal(2, u32::from(literal.rd), delta),
+            };
+            self.write_u32_at(literal.ldr_pos, instruction)?;
         }
         Ok(Some(pool_start))
     }

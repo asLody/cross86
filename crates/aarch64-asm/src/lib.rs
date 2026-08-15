@@ -398,19 +398,21 @@ mod macro_tests {
 
     #[test]
     fn jit_encodes_tbl_register_lists() {
-        let mut words = [0u32; 4];
+        let mut words = [0u32; 5];
         let mut writer = CodeWriter::new(&mut words);
         jit!(writer
             ; tbl V(1).b16, { V(2).b16 }, V(3).b16
             ; tbl V(4).b8, { V(5).b16 }, V(6).b8
             ; tbl V(7).b16, { V(8).b16, V(9).b16 }, V(10).b16
             ; tbl V(11).b16, { V(31).b16, V(0).b16, V(1).b16, V(2).b16 }, V(12).b16
+            ; tbx V(13).b16, { V(14).b16 }, V(15).b16
         )
         .unwrap();
         assert_eq!(words[0], crate::enc::tbl_vec(1, 3, 0, 2, 1));
         assert_eq!(words[1], crate::enc::tbl_vec(0, 6, 0, 5, 4));
         assert_eq!(words[2], crate::enc::tbl_vec(1, 10, 1, 8, 7));
         assert_eq!(words[3], crate::enc::tbl_vec(1, 12, 3, 31, 11));
+        assert_eq!(words[4], crate::enc::tbx_vec(1, 15, 0, 14, 13));
     }
 
     #[test]
@@ -812,6 +814,25 @@ mod macro_tests {
         assert_eq!(words[3], crate::enc::nop());
         assert_eq!(words[4], 0x007d_e010);
         assert_eq!(words[5], 0x0000_7000);
+    }
+
+    #[test]
+    fn literal_pool_aligns_and_shares_vectors() {
+        const VALUE: [u8; 16] = [16, 16, 2, 3, 16, 16, 6, 7, 16, 16, 10, 11, 16, 16, 14, 15];
+
+        let mut words = [0_u32; 12];
+        let mut writer = CodeWriter::with_literal_pool(&mut words);
+        writer.emit_vector_literal(3, VALUE).unwrap();
+        writer.emit_vector_literal(7, VALUE).unwrap();
+        assert_eq!(writer.flush_literal_pool().unwrap(), Some(2));
+        assert_eq!(writer.pos(), 8);
+        assert_eq!(words[0], crate::enc::ldr_simd_literal(2, 3, 4));
+        assert_eq!(words[1], crate::enc::ldr_simd_literal(2, 7, 3));
+        assert_eq!(words[2..4], [crate::enc::nop(); 2]);
+        assert_eq!(
+            words[4..8],
+            [0x0302_1010, 0x0706_1010, 0x0b0a_1010, 0x0f0e_1010]
+        );
     }
 
     #[test]
