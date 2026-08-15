@@ -777,6 +777,39 @@ fn production_entry_compiles_one_operand_signed_multiply() {
 }
 
 #[test]
+fn idiv_shares_one_nzcv_save_across_internal_predicates() {
+    const MRS_NZCV: u32 = 0xd53b_4200;
+    const MSR_NZCV: u32 = 0xd51b_4200;
+    const REGISTER_MASK: u32 = 0x1f;
+
+    let output = compile(&[
+        0x4d, 0x39, 0xc0, // cmp r8,r8
+        0x4c, 0x89, 0xc8, // mov rax,r9
+        0x89, 0xf1, // mov ecx,esi
+        0x48, 0x99, // cqo
+        0x48, 0xf7, 0xf9, // idiv rcx
+        0x49, 0x89, 0xc1, // mov r9,rax
+        0x74, 0x00, // je next instruction
+    ]);
+    let words = output.code_words();
+
+    assert_eq!(
+        words
+            .iter()
+            .filter(|&&word| word & !REGISTER_MASK == MRS_NZCV)
+            .count(),
+        1
+    );
+    assert_eq!(
+        words
+            .iter()
+            .filter(|&&word| word & !REGISTER_MASK == MSR_NZCV)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1

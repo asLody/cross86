@@ -15,7 +15,7 @@ pub(super) use call::emit_preserving_stub;
 use alloc::vec::Vec;
 
 use aarch64_asm::{CodeWriter, jit};
-use aarch64_ir::{BlockId, InstId, Instruction, Opcode, SuperBlock, ValueId};
+use aarch64_ir::{BlockId, InstId, Instruction, OpProperties, Opcode, SuperBlock, ValueId};
 
 use super::allocation::Allocation;
 use super::layout::Layout;
@@ -45,6 +45,12 @@ enum EmissionPoint {
         position: usize,
         inst: InstId,
     },
+}
+
+#[derive(Copy, Clone)]
+struct NzcvInterval {
+    end: usize,
+    register: Register<GprClass>,
 }
 
 impl EmissionPoint {
@@ -399,6 +405,7 @@ fn emit_block_instructions<B: StateBindings>(
             (position, inst, instruction)
         })
         .peekable();
+    let mut nzcv = None;
 
     while let Some((position, inst, instruction)) = instructions.next() {
         if emitter.allocation.is_redundant_state_access(position) {
@@ -443,6 +450,17 @@ fn emit_block_instructions<B: StateBindings>(
             }
             continue;
         }
+        let start_nzcv = nzcv.is_none();
+        if start_nzcv {
+            nzcv = nzcv_interval(emitter, block, position, instruction);
+        }
+        if start_nzcv && let Some(interval) = nzcv {
+            emitter.mark_source(instruction.source())?;
+            jit!(
+                &mut emitter.writer;
+                mrs X(interval.register.index()), S3_3_C4_C2_0
+            )?;
+        }
         let grouped = matches!(instruction.opcode(), Opcode::ReadState | Opcode::WriteState)
             && !emitter.allocation.has_moves_before(position)
             && instructions
@@ -457,7 +475,23 @@ fn emit_block_instructions<B: StateBindings>(
                         && next_instruction.source() == instruction.source()
                 });
         if !grouped {
-            emit_instruction(emitter, bindings, position, inst, instruction)?;
+            emit_instruction(
+                emitter,
+                bindings,
+                position,
+                inst,
+                instruction,
+                nzcv.map(|interval| interval.register),
+            )?;
+            if let Some(interval) = nzcv
+                && interval.end == position
+            {
+                jit!(
+                    &mut emitter.writer;
+                    msr S3_3_C4_C2_0, X(interval.register.index())
+                )?;
+                nzcv = None;
+            }
             continue;
         }
 
@@ -487,7 +521,66 @@ fn emit_block_instructions<B: StateBindings>(
             state::write_batch(emitter, bindings, &writes)?;
         }
     }
+    debug_assert!(nzcv.is_none());
     Ok(())
+}
+
+fn nzcv_interval(
+    emitter: &Emitter<'_, '_>,
+    block: BlockId,
+    start: usize,
+    first: Instruction,
+) -> Option<NzcvInterval> {
+    if !first
+        .properties()
+        .contains(OpProperties::IMPLICIT_NZCV_CLOBBER)
+    {
+        return None;
+    }
+    let source = first.source()?;
+    let barriers = OpProperties::MAY_FAULT
+        .union(OpProperties::BARRIER)
+        .union(OpProperties::STATE)
+        .union(OpProperties::CLOBBERS_NZCV)
+        .union(OpProperties::FAULT_EARLY_CLOBBER);
+    let mut available = RegisterSet::<GprClass>::all();
+    let mut clobbers = 0;
+    let mut best = None;
+    let (block_start, instructions) = emitter.layout.instruction_slice(block)?;
+    let offset = start.checked_sub(block_start)?;
+
+    for (relative, &inst) in instructions.get(offset..)?.iter().enumerate() {
+        let position = start + relative;
+        let instruction = *emitter.superblock.instruction(inst)?;
+        if instruction.source() != Some(source)
+            || emitter.has_effective_moves_before(position)
+            || instruction.properties().intersects(barriers)
+        {
+            break;
+        }
+        if emitter.allocation.is_redundant_state_access(position) {
+            continue;
+        }
+
+        let scratch = emitter.allocation.scratch_gprs(inst, emitter.config);
+        available = RegisterSet::from_bits(available.bits() & scratch.bits())?;
+        if available.is_empty() {
+            break;
+        }
+        if instruction
+            .properties()
+            .contains(OpProperties::IMPLICIT_NZCV_CLOBBER)
+        {
+            clobbers += 1;
+            if clobbers >= 2 {
+                best = Some(NzcvInterval {
+                    end: position,
+                    register: available.iter().next()?,
+                });
+            }
+        }
+    }
+    best
 }
 
 pub(super) struct LowerCtx<'a, 'ir, 'code> {
@@ -687,14 +780,20 @@ fn emit_instruction<B: StateBindings>(
     position: usize,
     inst: InstId,
     instruction: Instruction,
+    preserved_nzcv: Option<Register<GprClass>>,
 ) -> Result<(), CompileError> {
     emitter.emit_allocation_moves(position)?;
     emitter.mark_source(instruction.source())?;
     emitter.enter_instruction(position, inst);
     let mut scratch = emitter.allocation.scratch_gprs(inst, emitter.config);
-    let saved_nzcv = if instruction
-        .properties()
-        .contains(aarch64_ir::OpProperties::IMPLICIT_NZCV_CLOBBER)
+    if let Some(register) = preserved_nzcv {
+        debug_assert!(scratch.contains(register));
+        scratch = scratch.without(register);
+    }
+    let saved_nzcv = if preserved_nzcv.is_none()
+        && instruction
+            .properties()
+            .contains(aarch64_ir::OpProperties::IMPLICIT_NZCV_CLOBBER)
     {
         let register = scratch.take_first().ok_or_else(|| {
             CompileError::insufficient_scratch_for(ScratchRequest::Register, scratch.bits())

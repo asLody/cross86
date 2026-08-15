@@ -186,7 +186,14 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             return Ok(false);
         }
         self.block_offsets[block.index()] = Some(self.emitter.writer.pos());
-        super::emit_instruction(self.emitter, self.bindings, position, inst, instruction)?;
+        super::emit_instruction(
+            self.emitter,
+            self.bindings,
+            position,
+            inst,
+            instruction,
+            None,
+        )?;
         Ok(true)
     }
 
