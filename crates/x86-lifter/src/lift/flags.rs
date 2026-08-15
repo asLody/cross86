@@ -253,14 +253,16 @@ impl FlagState {
         let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
         let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
         let af = raw_byte(block, source, af, native_type(ty))?;
-        let result = if ty.bit_width().is_some_and(|bits| bits >= 32) {
-            block.add_with_flags(source, lhs, rhs)?
+        let (result, raw_result) = if ty.bit_width().is_some_and(|bits| bits >= 32) {
+            let result = block.add_with_flags(source, lhs, rhs)?;
+            (result, result)
         } else {
             block.add_nzcv(source, lhs, rhs, size)?;
-            let result = block.add(source, lhs, rhs, Type::I32)?;
-            block.truncate(source, result, ty)?
+            let raw_result = block.add(source, lhs, rhs, Type::I32)?;
+            let result = block.truncate(source, raw_result, ty)?;
+            (result, raw_result)
         };
-        let pf = raw_byte(block, source, result, ty)?;
+        let pf = raw_byte(block, source, raw_result, native_type(ty))?;
         block.store_af(source, af)?;
         block.store_pf(source, pf)?;
         self.cf_inverted = false;
@@ -286,14 +288,16 @@ impl FlagState {
         let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
         let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
         let af = raw_byte(block, source, af, native_type(ty))?;
-        let result = if ty.bit_width().is_some_and(|bits| bits >= 32) {
-            block.sub_with_flags(source, lhs, rhs)?
+        let (result, raw_result) = if ty.bit_width().is_some_and(|bits| bits >= 32) {
+            let result = block.sub_with_flags(source, lhs, rhs)?;
+            (result, result)
         } else {
             block.sub_nzcv(source, lhs, rhs, size)?;
-            let result = block.sub(source, lhs, rhs, Type::I32)?;
-            block.truncate(source, result, ty)?
+            let raw_result = block.sub(source, lhs, rhs, Type::I32)?;
+            let result = block.truncate(source, raw_result, ty)?;
+            (result, raw_result)
         };
-        let pf = raw_byte(block, source, result, ty)?;
+        let pf = raw_byte(block, source, raw_result, native_type(ty))?;
         block.store_af(source, af)?;
         block.store_pf(source, pf)?;
         self.cf_inverted = true;
