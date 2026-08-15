@@ -1,6 +1,4 @@
-use aarch64_ir::{
-    FlagRecovery, Opcode, RecoveryFlags, RecoverySource, StateSlot, Type, ValueId,
-};
+use aarch64_ir::{FlagRecovery, Opcode, RecoveryFlags, RecoverySource, StateSlot, Type, ValueId};
 
 use super::super::allocation::Location;
 use super::super::output::{
@@ -93,6 +91,15 @@ fn compile_flags(
         },
         RecoveryFlags::Logic { value, bits } => CompiledFlags::Logic {
             value: scalar(ctx, value)?,
+            bits,
+        },
+        RecoveryFlags::Bzhi {
+            result,
+            index,
+            bits,
+        } => CompiledFlags::Bzhi {
+            result: scalar(ctx, result)?,
+            index: scalar(ctx, index)?,
             bits,
         },
         RecoveryFlags::SignedMultiply {

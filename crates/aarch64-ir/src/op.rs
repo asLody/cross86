@@ -1153,12 +1153,12 @@ impl AuxValue for NzcvCondition {
     }
 }
 
-/// Integer comparison condition and whether lowering must retain the incoming PSTATE.
+/// NZCV condition and whether lowering must retain the incoming PSTATE.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
-pub struct IcmpControl(u8);
+pub struct NzcvControl(u8);
 
-impl IcmpControl {
+impl NzcvControl {
     const PRESERVE_NZCV: u8 = 1 << 4;
 
     #[must_use]
@@ -1197,7 +1197,7 @@ impl IcmpControl {
     }
 }
 
-impl AuxValue for IcmpControl {
+impl AuxValue for NzcvControl {
     #[inline]
     fn encode(self) -> u64 {
         self.0 as u64
@@ -2440,7 +2440,7 @@ aarch64_ir_macros::define_ops! {
     #[pure]
     #[typevar(T: I8 | I16 | I32 | I64)]
     #[implicit_nzcv_clobber]
-    #[aux(control: crate::IcmpControl)]
+    #[aux(control: crate::NzcvControl)]
     Icmp(lhs: T, rhs: T) -> (value: I32);
 
     #[pure]
@@ -2490,8 +2490,13 @@ aarch64_ir_macros::define_ops! {
 
     #[pure]
     #[implicit_nzcv_clobber]
-    #[aux(condition: crate::NzcvCondition)]
+    #[aux(control: crate::NzcvControl)]
     SelectCmp(lhs, rhs, taken, skipped) -> (value);
+
+    #[pure]
+    #[implicit_nzcv_clobber]
+    #[aux(control: crate::NzcvControl)]
+    SelectTest(lhs, rhs, taken, skipped) -> (value);
 
     #[pure]
     #[aux(condition: crate::NzcvCondition)]

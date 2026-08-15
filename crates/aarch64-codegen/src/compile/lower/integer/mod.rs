@@ -210,7 +210,8 @@ impl LowerCtx<'_, '_, '_> {
         taken: ValueId,
         skipped: ValueId,
     ) -> Result<(), CompileError> {
-        let condition = aarch64_ir::NzcvCondition::decode(self.aux())
+        let condition = aarch64_ir::NzcvControl::decode(self.aux())
+            .map(aarch64_ir::NzcvControl::condition)
             .map(Cond::from_nzcv)
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         self.select_resolved(
@@ -237,6 +238,30 @@ impl LowerCtx<'_, '_, '_> {
         self.select_resolved(result, SelectCondition::Pstate(condition), taken, skipped)
     }
 
+    pub(super) fn select_test(
+        &mut self,
+        result: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        taken: ValueId,
+        skipped: ValueId,
+    ) -> Result<(), CompileError> {
+        let condition = aarch64_ir::NzcvControl::decode(self.aux())
+            .map(aarch64_ir::NzcvControl::condition)
+            .map(Cond::from_nzcv)
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        self.select_resolved(
+            result,
+            SelectCondition::Test {
+                lhs,
+                rhs,
+                condition,
+            },
+            taken,
+            skipped,
+        )
+    }
+
     fn select_resolved(
         &mut self,
         result: ValueId,
@@ -245,7 +270,7 @@ impl LowerCtx<'_, '_, '_> {
         skipped: ValueId,
     ) -> Result<(), CompileError> {
         let ty = self.value_type(result)?;
-        let width = width(ty)?;
+        let result_width = width(ty)?;
         if let SelectCondition::Pstate(mut predicate) = condition {
             let taken = immediate(self.emitter.superblock, taken);
             let skipped = immediate(self.emitter.superblock, skipped);
@@ -260,8 +285,8 @@ impl LowerCtx<'_, '_, '_> {
         }
 
         let (dst, spill) = self.output(result)?;
-        let taken = self.input(taken, width)?;
-        let skipped = self.input(skipped, width)?;
+        let taken = self.input(taken, result_width)?;
+        let skipped = self.input(skipped, result_width)?;
         let predicate = match condition {
             SelectCondition::Compare {
                 lhs,
@@ -269,6 +294,22 @@ impl LowerCtx<'_, '_, '_> {
                 condition,
             } => {
                 super::flags::emit_compare(self.emitter, self.scratch, lhs, rhs)?;
+                condition
+            }
+            SelectCondition::Test {
+                lhs,
+                rhs,
+                condition,
+            } => {
+                let test_width = width(self.value_type(lhs)?)?;
+                let lhs = self.input(lhs, test_width)?;
+                let rhs = match immediate(self.emitter.superblock, rhs)
+                    .and_then(|value| AluOp::And.select_immediate(test_width, value))
+                {
+                    Some((AluOp::And, value)) => Operand::Immediate(value),
+                    _ => Operand::Register(self.input(rhs, test_width)?),
+                };
+                emit_nzcv(self.writer(), AluOp::And, test_width, lhs, rhs)?;
                 condition
             }
             SelectCondition::Pstate(condition) => condition,
@@ -280,7 +321,7 @@ impl LowerCtx<'_, '_, '_> {
         };
         {
             let writer = &mut self.emitter.writer;
-            match width {
+            match result_width {
                 Width::W32 => jit!(writer;
                     csel W(dst.index()), W(taken.index()), W(skipped.index()), Cond(predicate as u8)
                 )?,

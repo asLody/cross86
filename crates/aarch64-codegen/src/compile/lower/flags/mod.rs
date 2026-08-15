@@ -186,8 +186,8 @@ impl LowerCtx<'_, '_, '_> {
         if !self.needed(result) {
             return Ok(());
         }
-        let condition = aarch64_ir::IcmpControl::decode(self.aux())
-            .map(aarch64_ir::IcmpControl::condition)
+        let condition = aarch64_ir::NzcvControl::decode(self.aux())
+            .map(aarch64_ir::NzcvControl::condition)
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         emit_compare(self.emitter, self.scratch, lhs, rhs)?;
         let (dst, spill) = self.output(result)?;

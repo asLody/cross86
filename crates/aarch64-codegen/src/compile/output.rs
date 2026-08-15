@@ -541,6 +541,11 @@ pub enum CompiledFlags {
         value: RecoveryScalar,
         bits: u8,
     },
+    Bzhi {
+        result: RecoveryScalar,
+        index: RecoveryScalar,
+        bits: u8,
+    },
     SignedMultiply {
         lhs: RecoveryScalar,
         rhs: RecoveryScalar,

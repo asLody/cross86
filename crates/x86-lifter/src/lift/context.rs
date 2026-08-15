@@ -289,6 +289,18 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             .logic(self.block, self.source, value, ty)
     }
 
+    pub(super) fn bzhi_flags(
+        &mut self,
+        result: ValueId,
+        index: ValueId,
+        carry: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .bzhi(self.block, self.source, result, index, carry, ty)
+    }
+
     pub(super) fn zero_with_flags(&mut self, input: ValueId) -> Result<ValueId, LiftError> {
         self.state.flags_mut().zero(self.block, self.source, input)
     }
@@ -375,7 +387,7 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
                 self.source,
                 lhs,
                 rhs,
-                aarch64_ir::IcmpControl::new(condition),
+                aarch64_ir::NzcvControl::new(condition),
             )
             .map_err(Into::into)
     }

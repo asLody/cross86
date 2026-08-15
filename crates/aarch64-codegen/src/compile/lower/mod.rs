@@ -1030,6 +1030,9 @@ fn emit_instruction<B: StateBindings>(
             SelectCmp(lhs, rhs, taken, skipped) -> (value) {
                 ctx.select_cmp(value, lhs, rhs, taken, skipped)
             }
+            SelectTest(lhs, rhs, taken, skipped) -> (value) {
+                ctx.select_test(value, lhs, rhs, taken, skipped)
+            }
             SelectNzcv(taken, skipped) -> (value) {
                 ctx.select_nzcv(value, taken, skipped)
             }

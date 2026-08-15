@@ -74,6 +74,11 @@ pub(super) enum SelectCondition {
         rhs: ValueId,
         condition: Cond,
     },
+    Test {
+        lhs: ValueId,
+        rhs: ValueId,
+        condition: Cond,
+    },
     Pstate(Cond),
     Value(ValueId),
 }

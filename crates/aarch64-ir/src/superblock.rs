@@ -6,7 +6,7 @@ use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
     AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, GuestMode, GuestSource,
-    IcmpControl, InstId, MemoryAccess, MemoryId, OpProperties, Opcode, RecoverySource,
+    InstId, MemoryAccess, MemoryId, NzcvControl, OpProperties, Opcode, RecoverySource,
     RecoveryValue, SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
 };
 
@@ -366,8 +366,10 @@ impl Instruction {
     #[inline]
     pub const fn properties(self) -> OpProperties {
         let properties = self.opcode.properties();
-        if matches!(self.opcode, Opcode::Icmp)
-            && let Some(control) = IcmpControl::decode(self.aux)
+        if matches!(
+            self.opcode,
+            Opcode::Icmp | Opcode::SelectCmp | Opcode::SelectTest
+        ) && let Some(control) = NzcvControl::decode(self.aux)
             && !control.preserve_nzcv()
         {
             return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);

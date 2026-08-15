@@ -1,7 +1,7 @@
 use aarch64_ir::{
     BranchCondition, ConditionCode, FlagArithmetic, FlagMask, FlagRecovery, FpCompareOp,
     IntegerSize, NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl,
-    SelectCmpOperands, SourceId, StateSlot, Type, ValueId,
+    SourceId, StateSlot, Type, ValueId,
 };
 
 use crate::LiftError;
@@ -95,7 +95,7 @@ impl FlagState {
                 rhs,
                 condition,
             } => block
-                .icmp(source, lhs, rhs, aarch64_ir::IcmpControl::new(condition))
+                .icmp(source, lhs, rhs, aarch64_ir::NzcvControl::new(condition))
                 .map_err(Into::into),
         }
     }
@@ -141,19 +141,13 @@ impl FlagState {
                 lhs,
                 rhs,
                 condition,
-            } => block
-                .select_cmp(
-                    source,
-                    SelectCmpOperands {
-                        lhs,
-                        rhs,
-                        taken,
-                        skipped,
-                    },
-                    ty,
-                    condition,
-                )
-                .map_err(Into::into),
+            } => {
+                let condition =
+                    block.icmp(source, lhs, rhs, aarch64_ir::NzcvControl::new(condition))?;
+                block
+                    .select(source, condition, taken, skipped, ty)
+                    .map_err(Into::into)
+            }
         }
     }
 
@@ -892,6 +886,25 @@ impl FlagState {
         block.invalidate_flags(source, FlagMask::AF)?;
         self.recovery = RecoveryFlags::Logic {
             value,
+            bits: ty.bit_width().unwrap_or(0) as u8,
+        };
+        Ok(())
+    }
+
+    pub(super) fn bzhi(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        result: ValueId,
+        index: ValueId,
+        carry: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.logic(block, source, result, ty)?;
+        self.set_carry(block, source, carry)?;
+        self.recovery = RecoveryFlags::Bzhi {
+            result,
+            index,
             bits: ty.bit_width().unwrap_or(0) as u8,
         };
         Ok(())

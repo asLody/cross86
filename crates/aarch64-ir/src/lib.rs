@@ -30,7 +30,7 @@ pub use op::{
     AtomicCompareExchangeMemOperands, AtomicCompareExchangePairMemOperands, CarryDomain,
     ConditionCode, ElementSize, FlagMask, FpBinaryForm, FpBinaryKind, FpBinaryOp, FpCompareKind,
     FpCompareOp, FpDotOp, FpEstimateKind, FpFmaKind, FpFmaOp, FpMaskCompareOp, FpPredicate,
-    FpRelation, FpRoundMode, FpRoundOp, FpRoundingMode, FpSize, FpToIntOp, IcmpControl,
+    FpRelation, FpRoundMode, FpRoundOp, FpRoundingMode, FpSize, FpToIntOp, NzcvControl,
     IntegerSize, LoadMemIfOperands, MmxRegister, NzcvCondition, OpProperties, OpSignature, Opcode,
     PackedStringAggregation, PackedStringControl, PackedStringElement, PackedStringPolarity,
     ParityControl, RandomKind, RmifControl, RotateDirection, SelectCmpOperands, Sha1RoundKind,

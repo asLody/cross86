@@ -2,7 +2,7 @@ use super::VerifyError;
 use super::structure::aux_id;
 use crate::{
     AccessSize, CacheLineAccess, ElementSize, FlagMask, FpBinaryOp, FpCompareOp, FpDotOp,
-    FpEstimateKind, FpFmaOp, FpMaskCompareOp, FpRoundOp, FpSize, FpToIntOp, GuestMode, IcmpControl,
+    FpEstimateKind, FpFmaOp, FpMaskCompareOp, FpRoundOp, FpSize, FpToIntOp, GuestMode, NzcvControl,
     IntegerSize, MemoryId, MemoryOperand, MmxRegister, NzcvCondition, Opcode, PackedStringControl,
     PrefetchKind, RotateDirection, Sha1RoundKind, Shift, ShiftFlagsControl, ShiftType, StateSlot,
     SuperBlock, TrapKind, Type, VectorBinaryOp, VectorBlendMask, VectorConstantKind,
@@ -578,7 +578,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 ty == operand_types(1)
                     && ty.is_some_and(Type::is_integer)
                     && result_types(0) == Some(Type::I32)
-                    && IcmpControl::decode(instruction.aux()).is_some()
+                    && NzcvControl::decode(instruction.aux()).is_some()
             }
             Opcode::SignedMulRflags => {
                 let ty = operand_types(0);
@@ -616,14 +616,24 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && operand_types(1) == operand_types(2)
                     && operand_types(1) == result_types(0)
             }
-            Opcode::SelectCmp => {
+            Opcode::SelectCmp | Opcode::SelectTest => {
                 let result = result_types(0);
                 operand_types(0) == operand_types(1)
                     && operand_types(0).is_some_and(Type::is_integer)
+                    && (instruction.opcode() != Opcode::SelectTest
+                        || operand_types(0)
+                            .and_then(Type::bit_width)
+                            .is_some_and(|bits| bits >= 32))
                     && operand_types(2) == operand_types(3)
                     && operand_types(2) == result
                     && result.is_some_and(|ty| ty.is_integer() || ty.is_address())
-                    && NzcvCondition::decode(instruction.aux()).is_some()
+                    && NzcvControl::decode(instruction.aux()).is_some_and(|control| {
+                        instruction.opcode() != Opcode::SelectTest
+                            || matches!(
+                                control.condition(),
+                                NzcvCondition::Equal | NzcvCondition::NotEqual
+                            )
+                    })
             }
             Opcode::SelectNzcv => {
                 let result = result_types(0);

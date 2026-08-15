@@ -126,6 +126,11 @@ pub enum RecoveryFlags {
         value: ValueId,
         bits: u8,
     },
+    Bzhi {
+        result: ValueId,
+        index: ValueId,
+        bits: u8,
+    },
     SignedMultiply {
         word: ValueId,
         lhs: ValueId,
@@ -199,6 +204,7 @@ impl RecoveryFlags {
             Self::ArithmeticOperands { .. } => FlagMask::NONE,
             Self::Neg { .. } => FlagMask::NONE,
             Self::Logic { .. } => FlagMask::NONE,
+            Self::Bzhi { .. } => FlagMask::NONE,
             // The remaining arithmetic flags are architecturally undefined.
             Self::SignedMultiply { .. } | Self::UnsignedMultiply { .. } => FlagMask::NONE,
             // A variable count of zero preserves every arithmetic flag. The
@@ -224,6 +230,10 @@ impl RecoveryFlags {
             }
             Self::Neg { result, .. } => visit(result),
             Self::Logic { value, .. } => visit(value),
+            Self::Bzhi { result, index, .. } => {
+                visit(result);
+                visit(index);
+            }
             Self::SignedMultiply { lhs, rhs, .. } => {
                 visit(lhs);
                 visit(rhs);
@@ -250,6 +260,7 @@ impl RecoveryFlags {
             Self::ArithmeticOperands { lhs, rhs, .. } => [lhs.as_value(), rhs.as_value(), None],
             Self::Neg { result, .. } => [Some(result), None, None],
             Self::Logic { value, .. } => [Some(value), None, None],
+            Self::Bzhi { result, index, .. } => [Some(result), Some(index), None],
             Self::SignedMultiply { lhs, rhs, .. } => [Some(lhs), Some(rhs), None],
             Self::UnsignedMultiply { high, .. } => [Some(high), None, None],
             Self::Shift {

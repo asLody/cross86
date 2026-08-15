@@ -259,12 +259,14 @@ fn scan_block<const REVISIT: bool>(
 
         *has_parity |= superblock.instructions[inst].opcode() == Opcode::Parity;
 
-        if superblock.instructions[inst].opcode() == Opcode::Icmp
-            && required.intersect(NZCV).is_empty()
-            && let Some(control) = crate::IcmpControl::decode(instruction.aux())
+        if matches!(
+            superblock.instructions[inst].opcode(),
+            Opcode::Icmp | Opcode::SelectCmp | Opcode::SelectTest
+        ) && required.intersect(NZCV).is_empty()
+            && let Some(control) = crate::NzcvControl::decode(instruction.aux())
         {
             superblock.instructions[inst]
-                .replace_opcode(Opcode::Icmp, control.discard_nzcv().encode());
+                .replace_opcode(instruction.opcode(), control.discard_nzcv().encode());
         }
 
         required = required.without(effects.write).union(effects.read);

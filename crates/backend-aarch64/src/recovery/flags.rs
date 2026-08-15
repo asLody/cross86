@@ -59,6 +59,11 @@ impl<S: MachineState> RecoveryReader<'_, S> {
             }
             CompiledFlags::Neg { result, bits } => neg(self.scalar(result)?, bits)?,
             CompiledFlags::Logic { value, bits } => logic(self.scalar(value)?, bits)?,
+            CompiledFlags::Bzhi {
+                result,
+                index,
+                bits,
+            } => bzhi(self.scalar(result)?, self.scalar(index)?, bits)?,
             CompiledFlags::SignedMultiply { lhs, rhs, bits } => {
                 let native = self.native_state(snapshot, true)?;
                 signed_multiply(self.scalar(lhs)?, self.scalar(rhs)?, bits, native)?
@@ -212,6 +217,12 @@ fn logic(value: u64, bits: u8) -> Result<u32, RecoveryError> {
     common(value & width_mask(bits)?, bits)
 }
 
+fn bzhi(result: u64, index: u64, bits: u8) -> Result<u32, RecoveryError> {
+    let result = result & width_mask(bits)?;
+    let index = index as u8;
+    Ok(flag(CF, u16::from(index) >= u16::from(bits)) | flag(ZF, result == 0))
+}
+
 fn neg(result: u64, bits: u8) -> Result<u32, RecoveryError> {
     let mask = width_mask(bits)?;
     let result = result & mask;
@@ -309,7 +320,7 @@ const fn flag(bit: u32, set: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::shifted;
+    use super::{CF, ZF, bzhi, shifted};
     use aarch64_ir::ShiftType;
 
     #[test]
@@ -324,5 +335,13 @@ mod tests {
             shifted(0x8000_0001, 0x4000_0000, 0x21, 32, ShiftType::Lsr, native),
             shifted(0x8000_0001, 0x4000_0000, 1, 32, ShiftType::Lsr, native)
         );
+    }
+
+    #[test]
+    fn bzhi_recovery_uses_the_low_index_byte() {
+        assert_eq!(bzhi(0, 0, 32), Ok(ZF));
+        assert_eq!(bzhi(1, 31, 32), Ok(0));
+        assert_eq!(bzhi(1, 32, 32), Ok(CF));
+        assert_eq!(bzhi(0, 0x100, 64), Ok(ZF));
     }
 }

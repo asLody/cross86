@@ -2,13 +2,14 @@ use alloc::{vec, vec::Vec};
 use core::marker::PhantomData;
 use core::ops::Index;
 
+use crate::op::AuxValue;
 use crate::pool::BufferPool;
 use crate::recovery::RecoveryRange;
 #[cfg(debug_assertions)]
 use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
-    GuestMode, GuestSource, IcmpControl, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
+    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset, NzcvControl,
     NzcvCondition, OpProperties, OpSignature, Opcode, RecoverySource, RecoveryValue, Shift,
     ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef, ValueId,
     VerifyError,
@@ -533,27 +534,28 @@ impl<'a> BlockBuilder<'a, Open> {
             if taken == skipped {
                 return Ok(Some(*taken));
             }
+            if let Some((lhs, rhs, control)) = self.canonical_compare(*condition) {
+                let (opcode, lhs, rhs) = match self.canonical_test(lhs, rhs, control) {
+                    Some((lhs, rhs)) => (Opcode::SelectTest, lhs, rhs),
+                    None => (Opcode::SelectCmp, lhs, rhs),
+                };
+                return self
+                    .append(
+                        opcode,
+                        Some(source),
+                        &[lhs, rhs, *taken, *skipped],
+                        &[result_type],
+                        control.encode(),
+                    )?
+                    .get(0)
+                    .ok_or(BuildError::OpcodeArity(opcode))
+                    .map(Some);
+            }
             match self.canonical_condition(*condition) {
                 crate::BranchCondition::Constant(condition) => {
                     return Ok(Some(if condition { *taken } else { *skipped }));
                 }
-                crate::BranchCondition::Compare {
-                    lhs,
-                    rhs,
-                    condition,
-                } => {
-                    return self
-                        .append(
-                            Opcode::SelectCmp,
-                            Some(source),
-                            &[lhs, rhs, *taken, *skipped],
-                            &[result_type],
-                            condition as u64,
-                        )?
-                        .get(0)
-                        .ok_or(BuildError::OpcodeArity(Opcode::SelectCmp))
-                        .map(Some);
-                }
+                crate::BranchCondition::Compare { .. } => unreachable!(),
                 crate::BranchCondition::Nzcv(condition) => {
                     return self
                         .append(
@@ -663,19 +665,13 @@ impl<'a> BlockBuilder<'a, Open> {
                 self.owner.superblock.instructions[inst].aux() != 0,
             ),
             Opcode::Icmp => {
-                let Some(condition) =
-                    IcmpControl::decode(self.owner.superblock.instructions[inst].aux())
-                        .map(IcmpControl::condition)
-                else {
-                    return crate::BranchCondition::Value(value);
-                };
-                let Some([lhs, rhs]) = self.owner.superblock.operands(inst) else {
+                let Some((lhs, rhs, control)) = self.canonical_compare(value) else {
                     return crate::BranchCondition::Value(value);
                 };
                 crate::BranchCondition::Compare {
-                    lhs: *lhs,
-                    rhs: *rhs,
-                    condition,
+                    lhs,
+                    rhs,
+                    condition: control.condition(),
                 }
             }
             Opcode::NzcvSelect => self
@@ -684,6 +680,52 @@ impl<'a> BlockBuilder<'a, Open> {
                 .unwrap_or(crate::BranchCondition::Value(value)),
             _ => crate::BranchCondition::Value(value),
         }
+    }
+
+    fn canonical_compare(&self, value: ValueId) -> Option<(ValueId, ValueId, NzcvControl)> {
+        let (Opcode::Icmp, inst) = self.defining_instruction(value)? else {
+            return None;
+        };
+        let control = NzcvControl::decode(self.owner.superblock.instructions[inst].aux())?;
+        let [lhs, rhs] = self.owner.superblock.operands(inst)? else {
+            return None;
+        };
+        Some((*lhs, *rhs, control))
+    }
+
+    fn canonical_test(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        control: NzcvControl,
+    ) -> Option<(ValueId, ValueId)> {
+        if !matches!(
+            control.condition(),
+            NzcvCondition::Equal | NzcvCondition::NotEqual
+        ) {
+            return None;
+        }
+        let value = if self.immediate_value(rhs) == Some(0) {
+            lhs
+        } else if self.immediate_value(lhs) == Some(0) {
+            rhs
+        } else {
+            return None;
+        };
+        let (Opcode::And, inst) = self.defining_instruction(value)? else {
+            return None;
+        };
+        if !self
+            .value_type(value)
+            .and_then(Type::bit_width)
+            .is_some_and(|bits| bits >= 32)
+        {
+            return None;
+        }
+        let [lhs, rhs] = self.owner.superblock.operands(inst)? else {
+            return None;
+        };
+        Some((*lhs, *rhs))
     }
 
     fn pstate_condition(&self, producer: InstId) -> Option<NzcvCondition> {
@@ -1408,6 +1450,64 @@ mod immediate_tests {
             .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
 
         assert_ne!(word, quad);
+    }
+}
+
+#[cfg(test)]
+mod condition_selection_tests {
+    use super::*;
+    use crate::StateSlot;
+
+    #[test]
+    fn folds_and_zero_compare_into_select_test() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let input = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("input must build: {error:?}"));
+        let mask = block
+            .immediate(source, Type::I64, 0xc0)
+            .unwrap_or_else(|error| panic!("mask must build: {error:?}"));
+        let masked = block
+            .and(source, input, mask, Type::I64)
+            .unwrap_or_else(|error| panic!("and must build: {error:?}"));
+        let zero = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("zero must build: {error:?}"));
+        let control = NzcvControl::new(NzcvCondition::NotEqual);
+        let condition = block
+            .icmp(source, masked, zero, control)
+            .unwrap_or_else(|error| panic!("compare must build: {error:?}"));
+        let selected = block
+            .select(source, condition, input, zero, Type::I64)
+            .unwrap_or_else(|error| panic!("select must build: {error:?}"));
+
+        let (opcode, inst) = block
+            .defining_instruction(selected)
+            .unwrap_or_else(|| panic!("select result must have a definition"));
+        assert_eq!(opcode, Opcode::SelectTest);
+        assert_eq!(
+            NzcvControl::decode(block.owner.superblock.instructions[inst].aux()),
+            Some(control)
+        );
+
+        block
+            .exit(
+                Some(source),
+                ExitReason::Direct,
+                ExitTarget::Value(selected),
+            )
+            .unwrap_or_else(|error| panic!("entry must seal: {error:?}"));
+        builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
     }
 }
 
