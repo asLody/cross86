@@ -2794,16 +2794,16 @@ fn getdents32_uses_i386_dirent_layout() {
     let mut offset = 0_usize;
     let mut found_entry = false;
     while offset < count {
-        assert!(count - offset >= GUEST_LINUX_DIRENT32_NAME_OFFSET + 2);
+        assert!(count - offset >= super::dirent::GUEST_DIRENT32_NAME + 2);
         let reclen = u16::from_le_bytes([
-            bytes[offset + GUEST_LINUX_DIRENT32_RECLEN_OFFSET],
-            bytes[offset + GUEST_LINUX_DIRENT32_RECLEN_OFFSET + 1],
+            bytes[offset + super::dirent::GUEST_DIRENT32_RECLEN],
+            bytes[offset + super::dirent::GUEST_DIRENT32_RECLEN + 1],
         ]) as usize;
-        assert!(reclen >= GUEST_LINUX_DIRENT32_NAME_OFFSET + 2);
+        assert!(reclen >= super::dirent::GUEST_DIRENT32_NAME + 2);
         assert_eq!(reclen % 4, 0);
         assert!(offset + reclen <= count);
 
-        let name_start = offset + GUEST_LINUX_DIRENT32_NAME_OFFSET;
+        let name_start = offset + super::dirent::GUEST_DIRENT32_NAME;
         let name_end = bytes[name_start..offset + reclen - 1]
             .iter()
             .position(|byte| *byte == 0)
