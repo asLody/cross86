@@ -1040,80 +1040,16 @@ impl LowerCtx<'_, '_, '_> {
         {
             let (dst, spill) = self.output_vector(result)?;
             emit_signed_to_fp(self.writer(), width, size, dst, input)?;
-            self.mark_int_to_fp_inexact(width, size, input)?;
             return self.finish_vector(dst, spill);
         }
         let scalar = self.vector_scratch.take()?;
         emit_signed_to_fp(self.writer(), width, size, scalar, input)?;
-        self.mark_int_to_fp_inexact(width, size, input)?;
         self.check_fp_exception()?;
         if !self.needed(result) {
             return Ok(());
         }
         let merge = self.input_vector(merge)?;
         self.insert_scalar(result, merge, scalar, size)
-    }
-
-    /// `SCVTF` does not report the x86 precision sticky bit. Detect discarded
-    /// integer bits directly so saturated FP-to-int conversions cannot hide
-    /// inexact values at the signed limits.
-    fn mark_int_to_fp_inexact(
-        &mut self,
-        width: Width,
-        size: FpSize,
-        input: Gpr,
-    ) -> Result<(), CompileError> {
-        let discarded = match (width, size) {
-            (Width::W32, FpSize::F64) => return Ok(()),
-            (Width::W32, FpSize::F32) => 32 - 24,
-            (Width::X64, FpSize::F32) => 64 - 24,
-            (Width::X64, FpSize::F64) => 64 - 53,
-        };
-        let magnitude = self.scratch.take()?;
-        let shift = self.scratch.take()?;
-        let work = self.scratch.take()?;
-        match width {
-            Width::W32 => jit!(self.writer();
-                asr W(shift.index()), W(input.index()), #31;
-                eor W(magnitude.index()), W(input.index()), W(shift.index());
-                sub W(magnitude.index()), W(magnitude.index()), W(shift.index());
-                clz W(shift.index()), W(magnitude.index());
-                mov W(work.index()), #discarded;
-                sub W(shift.index()), W(work.index()), W(shift.index());
-                asr W(work.index()), W(shift.index()), #31;
-                bic W(shift.index()), W(shift.index()), W(work.index());
-                lsr W(work.index()), W(magnitude.index()), W(shift.index());
-                lsl W(work.index()), W(work.index()), W(shift.index());
-                eor W(work.index()), W(work.index()), W(magnitude.index())
-            )?,
-            Width::X64 => jit!(self.writer();
-                asr X(shift.index()), X(input.index()), #63;
-                eor X(magnitude.index()), X(input.index()), X(shift.index());
-                sub X(magnitude.index()), X(magnitude.index()), X(shift.index());
-                clz X(shift.index()), X(magnitude.index());
-                mov X(work.index()), #discarded;
-                sub X(shift.index()), X(work.index()), X(shift.index());
-                asr X(work.index()), X(shift.index()), #63;
-                bic X(shift.index()), X(shift.index()), X(work.index());
-                lsr X(work.index()), X(magnitude.index()), X(shift.index());
-                lsl X(work.index()), X(work.index()), X(shift.index());
-                eor X(work.index()), X(work.index()), X(magnitude.index())
-            )?,
-        }
-        let exact = self.writer().pos();
-        self.writer().emit_word(enc::cbz(
-            u32::from(matches!(width, Width::X64)),
-            work.index().into(),
-            0,
-        ))?;
-        jit!(self.writer();
-            mrs X(magnitude.index()), S3_3_C4_C4_1;
-            orr W(magnitude.index()), W(magnitude.index()), #0x10;
-            msr S3_3_C4_C4_1, X(magnitude.index())
-        )?;
-        let done = self.writer().pos();
-        patch_relocation(self.writer(), exact, done, BranchRelocKind::Cbz19)?;
-        Ok(())
     }
 
     pub(in crate::compile::lower) fn scalar_fp_to_signed(
