@@ -606,6 +606,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         for (index, stub) in stubs.into_iter().enumerate() {
             self.emitter.enter_block(stub.source);
             self.exit_stub_offsets[index] = Some(self.emitter.writer.pos());
+            self.emitter.mark_source(stub.terminator.source())?;
             state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
             state::write_exit_state(self.emitter, self.bindings, stub.source)?;
             if stub.terminator.exit_carry_inverted() {
@@ -623,6 +624,13 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         for (index, stub) in stubs.into_iter().enumerate() {
             self.emitter.enter_block(stub.source);
             self.edge_stub_offsets[index] = Some(self.emitter.writer.pos());
+            let source = self
+                .emitter
+                .superblock
+                .block(stub.source)
+                .and_then(aarch64_ir::Block::terminator)
+                .and_then(Terminator::source);
+            self.emitter.mark_source(source)?;
             state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
             self.reserve(Branch::Always, self.edge_label(stub.target))?;
         }

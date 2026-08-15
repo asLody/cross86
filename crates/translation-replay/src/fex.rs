@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use backend_aarch64::HostFeatures;
-use iced_x86::{Decoder, DecoderOptions, FlowControl};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, NasmFormatter};
 use translation_trace::{BackendConfig, FrontendEvent, SourceLocation, TraceHeader, Unit};
 
 const MAX_TEST_NAME: usize = 127;
@@ -68,10 +68,12 @@ struct CodeImage {
     gaps: usize,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
     pub guest_rip: u64,
+    pub guest_end: u64,
     pub instructions: u16,
+    pub assembly: Vec<String>,
 }
 
 impl Exporter {
@@ -332,6 +334,8 @@ fn blocks_from_image(unit: &Unit, image: &CodeImage) -> Result<Vec<Block>, Strin
         };
         let mut rip = entry;
         let mut instructions = 0_u16;
+        let mut guest_end = entry;
+        let mut assembly = Vec::new();
         while visited.len() < target && !visited.contains(&rip) {
             let Ok(instruction) = decode(unit, image, rip) else {
                 break;
@@ -341,6 +345,8 @@ fn blocks_from_image(unit: &Unit, image: &CodeImage) -> Result<Vec<Block>, Strin
                 .checked_add(1)
                 .ok_or_else(|| "basic block instruction count overflow".to_owned())?;
             let next = instruction.next_ip();
+            guest_end = next;
+            assembly.push(format_instruction(&instruction));
             match instruction.flow_control() {
                 FlowControl::Next => rip = next,
                 FlowControl::ConditionalBranch => {
@@ -392,7 +398,9 @@ fn blocks_from_image(unit: &Unit, image: &CodeImage) -> Result<Vec<Block>, Strin
         if instructions != 0 {
             blocks.push(Block {
                 guest_rip: entry,
+                guest_end,
                 instructions,
+                assembly,
             });
         }
     }
@@ -406,6 +414,13 @@ fn blocks_from_image(unit: &Unit, image: &CodeImage) -> Result<Vec<Block>, Strin
         ));
     }
     Ok(blocks)
+}
+
+fn format_instruction(instruction: &iced_x86::Instruction) -> String {
+    let mut formatter = NasmFormatter::new();
+    let mut output = String::new();
+    formatter.format(instruction, &mut output);
+    output
 }
 
 fn pop_unvisited(
@@ -619,17 +634,11 @@ mod tests {
         };
         let blocks = unit_blocks(&unit).unwrap();
         assert_eq!(
-            blocks,
-            [
-                super::Block {
-                    guest_rip: 0x1000,
-                    instructions: 2,
-                },
-                super::Block {
-                    guest_rip: 0x1004,
-                    instructions: 2,
-                },
-            ]
+            blocks
+                .iter()
+                .map(|block| (block.guest_rip, block.guest_end, block.instructions))
+                .collect::<Vec<_>>(),
+            [(0x1000, 0x1004, 2), (0x1004, 0x1006, 2),]
         );
     }
 

@@ -22,8 +22,8 @@ use runtime::compile::{CodeSource, CompileRequest, TranslationContext};
 use runtime::frontend::{Frontend, GuestMode};
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 use translation_trace::{
-    BackendConfig, FRAME_HEADER_BYTES, FrameDecoder, FrontendEvent, MemoryError, Record,
-    TraceHeader, Unit, UnitMetrics, frame_size,
+    BackendConfig, CodeMapping, FRAME_HEADER_BYTES, FrameDecoder, FrontendEvent, MemoryError,
+    Record, TraceHeader, Unit, UnitMetrics, frame_size,
 };
 
 use crate::compare::Comparison;
@@ -128,6 +128,7 @@ struct Args {
 struct Captured {
     ir: Vec<u8>,
     code_words: Vec<u32>,
+    code_map: Vec<CodeMapping>,
     metrics: UnitMetrics,
     atomic_fallback_offset: Option<u32>,
     literal_pool_offset: Option<u32>,
@@ -143,6 +144,15 @@ impl CompileObserver for CaptureObserver {
         let captured = Captured {
             ir: format!("{}", record.ir.display_with_ids()).into_bytes(),
             code_words: record.output.code_words().to_vec(),
+            code_map: record
+                .output
+                .source_map()
+                .iter()
+                .map(|entry| CodeMapping {
+                    guest_rip: entry.guest_ip(),
+                    host_word: entry.word_offset(),
+                })
+                .collect(),
             metrics: UnitMetrics {
                 guest_instructions: record.output.instruction_count,
                 ir_instructions: u32::try_from(record.ir.instruction_count()).unwrap_or(u32::MAX),
@@ -312,8 +322,7 @@ fn run() -> Result<(), String> {
         .as_ref()
         .map(|fex| Comparison::new(fex, &args.report))
         .transpose()?;
-    let filtered_units =
-        args.unit.is_some() || args.rip.is_some() || args.contains_rip.is_some();
+    let filtered_units = args.unit.is_some() || args.rip.is_some() || args.contains_rip.is_some();
     let mut exact_comparison = args
         .compare_fex_exact
         .as_ref()
@@ -350,14 +359,16 @@ fn run() -> Result<(), String> {
                         replayed.ir = captured.ir;
                         replayed.metrics = captured.metrics;
                         replayed.code_words = captured.code_words;
+                        replayed.code_map = captured.code_map;
                         analysis.add(header.as_ref(), &replayed);
                         if let Some(comparison) = comparison.as_mut() {
                             comparison.add_cross(&replayed);
                         }
                         if args.list {
                             let source = source_location(&replayed);
+                            let (prologue_words, body_words, glue_words) = code_layout(&replayed);
                             println!(
-                                "pid={} program={} unit={} rip={:#x} source={} guest={} ir={} blocks={} body_words={} code_words={}",
+                                "pid={} program={} unit={} rip={:#x} source={} guest={} ir={} blocks={} prologue_words={} body_words={} glue_words={} code_words={}",
                                 header.as_ref().map_or(0, |header| header.process_id),
                                 header
                                     .as_ref()
@@ -369,7 +380,9 @@ fn run() -> Result<(), String> {
                                 replayed.metrics.guest_instructions,
                                 replayed.metrics.ir_instructions,
                                 replayed.metrics.ir_blocks,
-                                code_layout(&replayed).1,
+                                prologue_words,
+                                body_words,
+                                glue_words,
                                 replayed.code_words.len(),
                             );
                         }

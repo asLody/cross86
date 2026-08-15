@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use capstone::arch;
 use capstone::prelude::*;
-use translation_trace::{SourceLocation, TraceHeader, Unit};
+use translation_trace::{CodeMapping, SourceLocation, TraceHeader, Unit};
 
 use crate::Captured;
-use crate::fex::{test_name, unit_blocks};
+use crate::fex::{Block, test_name, unit_blocks};
 
 const ASSEMBLY_REPORT_LIMIT: usize = 100;
 
@@ -17,6 +17,7 @@ pub struct Comparison {
     report: PathBuf,
     fex: BTreeMap<String, FexResult>,
     rows: Vec<Row>,
+    blocks: Vec<BlockRow>,
     require_complete: bool,
 }
 
@@ -40,6 +41,30 @@ struct Row {
     fex_assembly: Vec<String>,
 }
 
+struct BlockRow {
+    test: String,
+    pid: u32,
+    unit: u64,
+    block: usize,
+    guest_rip: u64,
+    guest_end: u64,
+    guest_instructions: u16,
+    mapped: bool,
+    cross_words: u32,
+    fex_words: u32,
+    image: String,
+    file_offset: Option<u64>,
+    x86_assembly: Vec<String>,
+    cross_assembly: Vec<String>,
+    fex_assembly: Vec<String>,
+}
+
+impl BlockRow {
+    fn delta(&self) -> i64 {
+        i64::from(self.cross_words) - i64::from(self.fex_words)
+    }
+}
+
 impl Row {
     fn delta(&self) -> i64 {
         i64::from(self.cross_words) - i64::from(self.fex_words)
@@ -56,6 +81,7 @@ impl Comparison {
             report: report.to_owned(),
             fex: parse_results(results)?,
             rows: Vec::new(),
+            blocks: Vec::new(),
             require_complete,
         })
     }
@@ -68,6 +94,25 @@ impl Comparison {
         captured: &Captured,
     ) -> Result<usize, String> {
         let blocks = unit_blocks(unit)?;
+        let body_start = captured.metrics.body_word_offset as usize;
+        let body_end = (captured.metrics.epilogue_byte_offset / 4) as usize;
+        let data_end = captured
+            .literal_pool_offset
+            .and_then(|offset| usize::try_from(offset / 4).ok())
+            .unwrap_or(body_end)
+            .clamp(body_start, body_end);
+        let hot_end = captured
+            .atomic_fallback_offset
+            .and_then(|offset| usize::try_from(offset / 4).ok())
+            .unwrap_or(data_end)
+            .clamp(body_start, data_end);
+        let block_ranges = block_ranges(
+            &blocks,
+            &captured.code_map,
+            body_start,
+            hot_end,
+            unit.sequence,
+        )?;
         let mut fex_words = 0_u32;
         let mut fex_assembly = Vec::new();
         for (block_index, block) in blocks.iter().enumerate() {
@@ -81,24 +126,42 @@ impl Comparison {
                 "; block {block_index} guest={:#x} instructions={}",
                 block.guest_rip, block.instructions
             ));
-            fex_assembly.extend(fex.instructions);
+            fex_assembly.extend(fex.instructions.iter().cloned());
+            let ranges = &block_ranges[block_index];
+            let mut cross = Vec::new();
+            for range in ranges {
+                cross.extend_from_slice(captured.code_words.get(range.clone()).ok_or_else(
+                    || {
+                        format!(
+                            "invalid cross86 block range for unit {} block {block_index}",
+                            unit.sequence
+                        )
+                    },
+                )?);
+            }
+            let pid = header.map_or(0, |header| header.process_id);
+            self.blocks.push(BlockRow {
+                test,
+                pid,
+                unit: unit.sequence,
+                block: block_index,
+                guest_rip: block.guest_rip,
+                guest_end: block.guest_end,
+                guest_instructions: block.instructions,
+                mapped: !ranges.is_empty(),
+                cross_words: u32::try_from(cross.len()).unwrap_or(u32::MAX),
+                fex_words: u32::try_from(fex.instructions.len()).unwrap_or(u32::MAX),
+                image: source_text(unit.source.as_ref()),
+                file_offset: block_file_offset(unit, block),
+                x86_assembly: block.assembly.clone(),
+                cross_assembly: disassemble(&cross)?,
+                fex_assembly: fex.instructions,
+            });
         }
-        let body_start = captured.metrics.body_word_offset as usize;
-        let body_end = (captured.metrics.epilogue_byte_offset / 4) as usize;
-        let data_end = captured
-            .literal_pool_offset
-            .and_then(|offset| usize::try_from(offset / 4).ok())
-            .unwrap_or(body_end)
-            .clamp(body_start, body_end);
         let body = captured
             .code_words
             .get(body_start..data_end)
             .ok_or_else(|| format!("invalid cross86 body range for unit {}", unit.sequence))?;
-        let hot_end = captured
-            .atomic_fallback_offset
-            .and_then(|offset| usize::try_from(offset / 4).ok())
-            .unwrap_or(data_end)
-            .clamp(body_start, data_end);
         let cross_hot_words = u32::try_from(hot_end - body_start).unwrap_or(u32::MAX);
         let cross_fault_words = u32::try_from(data_end - hot_end).unwrap_or(u32::MAX);
         let pid = header.map_or(0, |header| header.process_id);
@@ -148,10 +211,69 @@ impl Comparison {
                 row.test.clone(),
             )
         });
+        self.blocks.sort_by_key(|row| {
+            (
+                Reverse(row.delta()),
+                Reverse(row.cross_words),
+                row.test.clone(),
+            )
+        });
         write_units(&self.report.join("units.tsv"), &self.rows)?;
+        write_blocks(&self.report.join("blocks.tsv"), &self.blocks)?;
         write_summary(&self.report.join("summary.txt"), &self.rows)?;
         write_assembly(&self.report.join("largest-differences.txt"), &self.rows)?;
+        write_block_assembly(
+            &self.report.join("largest-block-differences.txt"),
+            &self.blocks,
+        )?;
         Ok(())
+    }
+}
+
+fn block_ranges(
+    blocks: &[Block],
+    code_map: &[CodeMapping],
+    body_start: usize,
+    hot_end: usize,
+    _unit: u64,
+) -> Result<Vec<Vec<std::ops::Range<usize>>>, String> {
+    let mut ranges = vec![Vec::new(); blocks.len()];
+    for (index, mapping) in code_map.iter().enumerate() {
+        let start = (mapping.host_word as usize).max(body_start);
+        let end = code_map
+            .get(index + 1)
+            .map_or(hot_end, |next| next.host_word as usize)
+            .min(hot_end);
+        if start >= hot_end || start >= end {
+            continue;
+        }
+        let Some(block_index) = blocks.iter().position(|block| {
+            block.guest_rip <= mapping.guest_rip && mapping.guest_rip < block.guest_end
+        }) else {
+            continue;
+        };
+        ranges[block_index].push(start..end);
+    }
+    if let Some(first) = ranges
+        .iter_mut()
+        .filter_map(|ranges| ranges.first_mut())
+        .min_by_key(|range| range.start)
+    {
+        first.start = body_start;
+    }
+    Ok(ranges)
+}
+
+fn block_file_offset(unit: &Unit, block: &Block) -> Option<u64> {
+    let source = unit.source.as_ref()?;
+    if block.guest_rip >= unit.request.guest_rip {
+        source
+            .file_offset
+            .checked_add(block.guest_rip - unit.request.guest_rip)
+    } else {
+        source
+            .file_offset
+            .checked_sub(unit.request.guest_rip - block.guest_rip)
     }
 }
 
@@ -311,6 +433,43 @@ fn write_units(path: &Path, rows: &[Row]) -> Result<(), String> {
         .map_err(|error| format!("failed to flush {}: {error}", path.display()))
 }
 
+fn write_blocks(path: &Path, rows: &[BlockRow]) -> Result<(), String> {
+    let mut output = BufWriter::new(
+        File::create(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?,
+    );
+    writeln!(
+        output,
+        "test\tpid\tunit\tblock\tguest_rip\tguest_end\tguest_instructions\tmapped\tcross_words\tfex_words\tdelta\tratio\timage\tfile_offset"
+    )
+    .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    for row in rows {
+        writeln!(
+            output,
+            "{}\t{}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
+            row.test,
+            row.pid,
+            row.unit,
+            row.block,
+            row.guest_rip,
+            row.guest_end,
+            row.guest_instructions,
+            row.mapped,
+            row.cross_words,
+            row.fex_words,
+            row.delta(),
+            f64::from(row.cross_words) / f64::from(row.fex_words.max(1)),
+            clean(&row.image),
+            row.file_offset
+                .map_or_else(String::new, |offset| format!("{offset:#x}")),
+        )
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    }
+    output
+        .flush()
+        .map_err(|error| format!("failed to flush {}: {error}", path.display()))
+}
+
 fn write_summary(path: &Path, rows: &[Row]) -> Result<(), String> {
     let mut output = BufWriter::new(
         File::create(path)
@@ -394,6 +553,54 @@ fn write_assembly(path: &Path, rows: &[Row]) -> Result<(), String> {
             writeln!(output, "{:04x}  {instruction}", offset * 4)
                 .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
             offset += 1;
+        }
+        writeln!(output).map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    }
+    output
+        .flush()
+        .map_err(|error| format!("failed to flush {}: {error}", path.display()))
+}
+
+fn write_block_assembly(path: &Path, rows: &[BlockRow]) -> Result<(), String> {
+    let mut output = BufWriter::new(
+        File::create(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?,
+    );
+    for row in rows.iter().take(ASSEMBLY_REPORT_LIMIT) {
+        writeln!(
+            output,
+            "======== {} unit={} block={} guest={:#x}..{:#x} instructions={} cross={} fex={} delta={} source={}+{}",
+            row.test,
+            row.unit,
+            row.block,
+            row.guest_rip,
+            row.guest_end,
+            row.guest_instructions,
+            row.cross_words,
+            row.fex_words,
+            row.delta(),
+            row.image,
+            row.file_offset
+                .map_or_else(|| "?".to_owned(), |offset| format!("{offset:#x}")),
+        )
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        writeln!(output, "---- x86")
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        for instruction in &row.x86_assembly {
+            writeln!(output, "{instruction}")
+                .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        }
+        writeln!(output, "---- cross86")
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        for (offset, instruction) in row.cross_assembly.iter().enumerate() {
+            writeln!(output, "{:04x}  {instruction}", offset * 4)
+                .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        }
+        writeln!(output, "---- FEX")
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+        for (offset, instruction) in row.fex_assembly.iter().enumerate() {
+            writeln!(output, "{:04x}  {instruction}", offset * 4)
+                .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
         }
         writeln!(output).map_err(|error| format!("failed to write {}: {error}", path.display()))?;
     }
