@@ -620,3 +620,16 @@ fn classifies_scalar_and_control_families_exactly() {
         InstClass::Unsupported
     );
 }
+
+#[test]
+fn rejects_interrupt_returns_from_the_wrong_guest_mode() {
+    let mut iretd = Instruction::default();
+    iretd.set_code(Code::Iretd);
+    let mut iretq = Instruction::default();
+    iretq.set_code(Code::Iretq);
+
+    assert!(supports_in_mode(GuestMode::X86, &iretd));
+    assert!(!supports_in_mode(GuestMode::X86_64, &iretd));
+    assert!(supports_in_mode(GuestMode::X86_64, &iretq));
+    assert!(!supports_in_mode(GuestMode::X86, &iretq));
+}

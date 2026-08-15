@@ -2,6 +2,8 @@
 
 use iced_x86::{Code, Instruction, OpKind};
 
+use aarch64_ir::GuestMode;
+
 use crate::{BinarySem, BitTestSem, CODE_CLASSES, InstClass};
 
 #[must_use]
@@ -104,6 +106,16 @@ pub fn supports_instruction(inst: &Instruction) -> bool {
         return supports_code(inst.code());
     }
     supports_lock(inst)
+}
+
+#[must_use]
+pub fn supports_in_mode(mode: GuestMode, inst: &Instruction) -> bool {
+    supports_instruction(inst)
+        && match inst.code() {
+            Code::Iretd => mode == GuestMode::X86,
+            Code::Iretq => mode == GuestMode::X86_64,
+            _ => true,
+        }
 }
 
 fn supports_lock(inst: &Instruction) -> bool {

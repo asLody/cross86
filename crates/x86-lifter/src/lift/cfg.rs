@@ -543,7 +543,10 @@ mod tests {
         };
         let instruction = Decoder::with_ip(bitness, bytes, 0x1000, DecoderOptions::NONE).decode();
         let instructions = [instruction];
-        let blocks = [DecodedBlock::new(&instructions, true)];
+        let blocks = [DecodedBlock::new(
+            &instructions,
+            crate::lift::BlockEntry::Primary,
+        )];
         Cfg::build(&blocks, mode, software_interrupt_abi)
             .unwrap()
             .flow(0)

@@ -31,6 +31,14 @@ impl AddressSet {
         true
     }
 
+    pub(super) fn remove(&mut self, value: u64) -> bool {
+        let Ok(index) = self.search(value) else {
+            return false;
+        };
+        self.values.remove(index);
+        true
+    }
+
     pub(super) fn pop_first(&mut self) -> Option<u64> {
         self.values.pop()
     }
@@ -60,10 +68,13 @@ mod tests {
             set.values.iter().copied().collect::<Vec<_>>(),
             (0..10).rev().collect::<Vec<_>>()
         );
+        assert!(set.remove(5));
+        assert!(!set.remove(5));
+        assert!(!set.contains(5));
         assert_eq!(set.pop_first(), Some(0));
         assert_eq!(
             set.values.iter().copied().collect::<Vec<_>>(),
-            vec![9, 8, 7, 6, 5, 4, 3, 2, 1]
+            vec![9, 8, 7, 6, 4, 3, 2, 1]
         );
     }
 }

@@ -69,10 +69,14 @@ impl DecodedBlock {
             .map(|index| &self.instructions(instructions)[index])
     }
 
-    pub(super) fn is_supported(&self, instructions: &[Instruction]) -> bool {
+    pub(super) fn is_supported(
+        &self,
+        instructions: &[Instruction],
+        mode: aarch64_ir::GuestMode,
+    ) -> bool {
         self.instructions(instructions)
             .iter()
-            .all(x86_lifter::supports_instruction)
+            .all(|instruction| x86_lifter::supports_in_mode(mode, instruction))
     }
 
     pub(super) fn split(&mut self, instructions: &[Instruction], guest_rip: u64) -> Option<Self> {
@@ -109,6 +113,7 @@ impl DecodedBlock {
 
 pub(super) struct BlockDecoder<'source, 'buffer> {
     source: &'source dyn CodeSource,
+    mode: aarch64_ir::GuestMode,
     bitness: u32,
     window_start: u64,
     window: &'buffer mut Vec<u8>,
@@ -126,6 +131,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         };
         Self {
             source,
+            mode: crate::compile::guest_mode(mode),
             bitness,
             window_start: 0,
             window,
@@ -203,7 +209,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 let candidate = decode_instruction(&mut decoder, bytes, self.bitness);
                 let supported = candidate
                     .as_ref()
-                    .is_ok_and(|instruction| x86_lifter::supports_instruction(instruction));
+                    .is_ok_and(|instruction| x86_lifter::supports_in_mode(self.mode, instruction));
                 if !supported && instructions.len() != instruction_start {
                     // Commit the compilable prefix and leave its fallthrough external.
                     // The following bytes may change before execution reaches them.

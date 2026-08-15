@@ -6,7 +6,7 @@ use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileRequest};
 use runtime::frontend::GuestMode;
 use runtime::memory::GuestRange;
-use x86_lifter::DecodedBlock as LiftBlock;
+use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock};
 
 use crate::shared::error::BackendError;
 
@@ -20,6 +20,7 @@ pub(in crate::compile) struct DecodedSuperBlock {
     blocks: Vec<DecodedBlock>,
     instructions: Vec<Instruction>,
     entrypoints: AddressSet,
+    primary: u64,
     guest_start: u64,
     guest_end: u64,
     instruction_count: usize,
@@ -33,10 +34,14 @@ impl DecodedSuperBlock {
         self.blocks
             .iter()
             .map(|block| {
-                LiftBlock::new(
-                    block.instructions(&self.instructions),
-                    self.entrypoints.contains(block.start()),
-                )
+                let entry = if block.start() == self.primary {
+                    BlockEntry::Primary
+                } else if self.entrypoints.contains(block.start()) {
+                    BlockEntry::Alternate
+                } else {
+                    BlockEntry::Internal
+                };
+                LiftBlock::new(block.instructions(&self.instructions), entry)
             })
             .collect()
     }
@@ -197,7 +202,12 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                 }
                 Err(error) => return Err(error),
             };
-            if !block.is_supported(&self.instructions) && guest_rip != self.request.guest_rip {
+            if !block.is_supported(
+                &self.instructions,
+                crate::compile::guest_mode(self.request.guest_mode),
+            )
+                && guest_rip != self.request.guest_rip
+            {
                 self.instructions.truncate(instruction_start);
                 self.reject(guest_rip);
                 continue;
@@ -244,6 +254,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             blocks: self.blocks,
             instructions: self.instructions,
             entrypoints: self.entrypoints,
+            primary: self.request.guest_rip,
             guest_start,
             guest_end,
             instruction_count: self.instruction_count,
@@ -319,10 +330,17 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                     self.add_successor(next_ip, last.near_branch_target());
                 }
-                FlowControl::Call | FlowControl::IndirectCall => {}
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    self.add_entrypoint_successor(next_ip);
+                }
                 _ => {}
             },
         }
+    }
+
+    fn add_entrypoint_successor(&mut self, target: u64) {
+        self.entrypoints.insert(target);
+        self.add_successor(target, target);
     }
 
     fn add_successor(&mut self, source_end: u64, target: u64) {
@@ -346,6 +364,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
     }
 
     fn reject(&mut self, guest_rip: u64) {
+        self.entrypoints.remove(guest_rip);
         self.rejected.insert(guest_rip);
     }
 }
@@ -484,20 +503,20 @@ mod tests {
     }
 
     #[test]
-    fn call_continuation_remains_external_until_return() {
+    fn call_continuation_is_an_independent_entrypoint() {
         let decoded = decode_bytes(&[
             0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
             0x90, // nop
             0xc3, // ret
         ]);
 
-        assert_eq!(decoded.instruction_count, 1);
-        assert_eq!(decoded.blocks.len(), 1);
-        assert!(!decoded.entrypoints.contains(0x1005));
+        assert_eq!(decoded.instruction_count, 3);
+        assert_eq!(decoded.blocks.len(), 2);
+        assert!(decoded.entrypoints.contains(0x1005));
     }
 
     #[test]
-    fn call_continuation_with_a_supported_prefix_remains_external() {
+    fn call_continuation_keeps_a_supported_prefix() {
         let decoded = decode_bytes(&[
             0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
             0xb0, 0x9a, // mov al,0x9a
@@ -505,9 +524,9 @@ mod tests {
             0xc4, 0x30, 0x89, // invalid VEX sequence
         ]);
 
-        assert_eq!(decoded.instruction_count, 1);
-        assert_eq!(decoded.blocks.len(), 1);
-        assert!(!decoded.entrypoints.contains(0x1005));
+        assert_eq!(decoded.instruction_count, 3);
+        assert_eq!(decoded.blocks.len(), 2);
+        assert!(decoded.entrypoints.contains(0x1005));
     }
 
     #[test]

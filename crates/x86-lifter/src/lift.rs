@@ -21,7 +21,7 @@ use cfg::{Cfg, ExitValue, Flow, Target, Transfer};
 use context::LiftCtx;
 use edges::{Destination, Terminator, resolve_flow};
 use flags::FlagState;
-pub use input::DecodedBlock;
+pub use input::{BlockEntry, DecodedBlock};
 use state::{GuestState, GuestStateLayout};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -92,7 +92,7 @@ pub fn lift_pooled_timed(
     let cfg = Cfg::build(blocks, mode, options.software_interrupt_abi)?;
     let primary_index = blocks
         .iter()
-        .position(|block| block.is_entrypoint())
+        .position(|block| block.is_primary())
         .unwrap_or(0);
     let mut interrupt_blocks = vec![false; blocks.len()];
     if options.interrupt_polling {

@@ -1,9 +1,23 @@
 use iced_x86::{Instruction, OpKind};
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BlockEntry {
+    Internal,
+    Primary,
+    Alternate,
+}
+
+impl BlockEntry {
+    #[must_use]
+    pub const fn is_entrypoint(self) -> bool {
+        !matches!(self, Self::Internal)
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct DecodedBlock<'a> {
     instructions: &'a [Instruction],
-    entrypoint: bool,
+    entry: BlockEntry,
 }
 
 pub(super) const fn is_near_branch(kind: OpKind) -> bool {
@@ -15,10 +29,10 @@ pub(super) const fn is_near_branch(kind: OpKind) -> bool {
 
 impl<'a> DecodedBlock<'a> {
     #[must_use]
-    pub const fn new(instructions: &'a [Instruction], entrypoint: bool) -> Self {
+    pub const fn new(instructions: &'a [Instruction], entry: BlockEntry) -> Self {
         Self {
             instructions,
-            entrypoint,
+            entry,
         }
     }
 
@@ -29,7 +43,12 @@ impl<'a> DecodedBlock<'a> {
 
     #[must_use]
     pub const fn is_entrypoint(self) -> bool {
-        self.entrypoint
+        self.entry.is_entrypoint()
+    }
+
+    #[must_use]
+    pub const fn is_primary(self) -> bool {
+        matches!(self.entry, BlockEntry::Primary)
     }
 
     #[must_use]

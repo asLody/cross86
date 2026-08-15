@@ -305,7 +305,10 @@ mod tests {
     fn lift_bytes(bytes: &[u8]) -> aarch64_ir::SuperBlock {
         let instruction = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD).decode();
         let instructions = [instruction];
-        let blocks = [DecodedBlock::new(&instructions, true)];
+        let blocks = [DecodedBlock::new(
+            &instructions,
+            crate::lift::BlockEntry::Primary,
+        )];
         lift(
             GuestMode::X86_64,
             LiftOptions {

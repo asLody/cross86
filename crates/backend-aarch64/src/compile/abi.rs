@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
-    Aarch64Features, CallClobbers, CompileConfig, CompiledBlockEntry, CompiledCode,
+    Aarch64Features, CallClobbers, CompileConfig, CompiledCode,
     CompiledCodeParts, CompiledExit, CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass,
     RegisterBank, RegisterSet, VectorClass, emit_preserving_call_stub,
 };
@@ -92,7 +92,6 @@ struct CallPatch<'a> {
     decoded: &'a DecodedSuperBlock,
     frame: u32,
     start: usize,
-    continuation: Option<usize>,
     code_start: usize,
 }
 
@@ -641,20 +640,12 @@ impl RuntimeAbi {
                 let stub = words.len();
                 words[branch] = enc::b(branch_delta(branch, stub)?);
                 if exit.reason() == ExitReason::Call {
-                    let continuation = continuation_for(
-                        decoded,
-                        &block_entries,
-                        request.guest_rip,
-                        body_start,
-                        *exit,
-                    )?;
                     emit_native_call(
                         &mut words,
                         *exit,
                         decoded,
                         target,
                         frame,
-                        continuation,
                         &mut pending_links,
                         code_word_offset,
                     )?;
@@ -671,13 +662,6 @@ impl RuntimeAbi {
             if exit.reason() == ExitReason::Call
                 && matches!(exit.target(), CompiledExitTarget::Register(_))
             {
-                let continuation = continuation_for(
-                    decoded,
-                    &block_entries,
-                    request.guest_rip,
-                    body_start,
-                    *exit,
-                )?;
                 if try_emit_inline_call(
                     &mut words,
                     &mut pending_links,
@@ -686,7 +670,6 @@ impl RuntimeAbi {
                         decoded,
                         frame,
                         start: branch,
-                        continuation,
                         code_start: code_word_offset,
                     },
                 )? {
@@ -710,19 +693,11 @@ impl RuntimeAbi {
             let stub = words.len();
             words[branch] = enc::b(branch_delta(branch, stub)?);
             if exit.reason() == ExitReason::Call {
-                let continuation = continuation_for(
-                    decoded,
-                    &block_entries,
-                    request.guest_rip,
-                    body_start,
-                    *exit,
-                )?;
                 emit_call(
                     &mut words,
                     *exit,
                     decoded,
                     frame,
-                    continuation,
                     &mut pending_links,
                     code_word_offset,
                 )?;
@@ -842,30 +817,6 @@ impl RuntimeAbi {
             code_version: guard.map(|guard| guard.version),
         })
     }
-}
-
-fn continuation_for(
-    decoded: &DecodedSuperBlock,
-    entries: &[CompiledBlockEntry],
-    primary_rip: u64,
-    body_start: usize,
-    exit: CompiledExit,
-) -> Result<Option<usize>, BackendError> {
-    let return_rip = decoded
-        .next_ip(exit.guest_ip())
-        .ok_or(BackendError::EmptyBlock)?;
-    if return_rip == primary_rip {
-        return Ok(Some(body_start));
-    }
-    entries
-        .iter()
-        .find(|entry| entry.guest_ip() == return_rip)
-        .map(|entry| {
-            body_start
-                .checked_add(entry.word_offset() as usize)
-                .ok_or(BackendError::CodeTooLarge)
-        })
-        .transpose()
 }
 
 fn emit_block_prologue(
@@ -1203,7 +1154,6 @@ fn try_emit_inline_call(
         decoded,
         frame,
         start: patch_start,
-        continuation: local_continuation,
         code_start,
     } = site;
     let patch_words = usize::from(exit.patch_words());
@@ -1264,21 +1214,8 @@ fn try_emit_inline_call(
         return Ok(false);
     }
 
-    let continuation = match local_continuation {
-        Some(target) if frame == 0 => target,
-        Some(target) => {
-            let continuation = words.len();
-            emit_frame_open(words, frame);
-            let branch = words.len();
-            words.push(enc::b(branch_delta(branch, target)?));
-            continuation
-        }
-        None => {
-            let continuation = words.len();
-            links.push(emit_continuation(words, return_rip, code_start)?);
-            continuation
-        }
-    };
+    let continuation = words.len();
+    links.push(emit_continuation(words, return_rip, code_start)?);
     hot.set(
         tag_miss,
         enc::cbz(
@@ -1461,7 +1398,6 @@ fn emit_call(
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
     frame: u32,
-    local_continuation: Option<usize>,
     links: &mut Vec<PendingLink>,
     code_start: usize,
 ) -> Result<(), BackendError> {
@@ -1494,21 +1430,9 @@ fn emit_call(
         }
     }
 
-    let continuation = match local_continuation {
-        Some(target) if frame == 0 => target,
-        Some(target) => {
-            let continuation = words.len();
-            emit_frame_open(words, frame);
-            let branch = words.len();
-            words.push(enc::b(branch_delta(branch, target)?));
-            continuation
-        }
-        None => words.len(),
-    };
+    let continuation = words.len();
     words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
-    if local_continuation.is_none() {
-        links.push(emit_continuation(words, return_rip, code_start)?);
-    }
+    links.push(emit_continuation(words, return_rip, code_start)?);
     Ok(())
 }
 
@@ -1518,7 +1442,6 @@ fn emit_native_call(
     decoded: &DecodedSuperBlock,
     target: u64,
     frame: u32,
-    local_continuation: Option<usize>,
     links: &mut Vec<PendingLink>,
     code_start: usize,
 ) -> Result<(), BackendError> {
@@ -1542,21 +1465,9 @@ fn emit_native_call(
     words.push(enc::movz(1, 30, 1, 0));
     emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
 
-    let continuation = match local_continuation {
-        Some(target) if frame == 0 => target,
-        Some(target) => {
-            let continuation = words.len();
-            emit_frame_open(words, frame);
-            let branch = words.len();
-            words.push(enc::b(branch_delta(branch, target)?));
-            continuation
-        }
-        None => words.len(),
-    };
+    let continuation = words.len();
     words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
-    if local_continuation.is_none() {
-        links.push(emit_continuation(words, return_rip, code_start)?);
-    }
+    links.push(emit_continuation(words, return_rip, code_start)?);
     Ok(())
 }
 

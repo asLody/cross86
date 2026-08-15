@@ -1282,6 +1282,50 @@ fn compiles_hot_backedge_whose_target_precedes_the_primary() {
             .iter()
             .any(|entry| entry.guest_rip == 0x1002 && entry.is_primary())
     );
+    assert_eq!(
+        output
+            .entrypoints()
+            .iter()
+            .filter(|entry| entry.guest_rip == 0x1002)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn keeps_the_requested_entry_primary_with_an_earlier_call_continuation() {
+    let output = compile_with(
+        &[
+            0xe8, 0xfb, 0x0f, 0x00, 0x00, // call 0x2000
+            0x90, // nop
+            0xeb, 0x00, // jmp 0x1008
+            0x39, 0xc0, // cmp eax,eax
+            0x75, 0xf4, // jne 0x1000
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1008).with_budget(BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        }),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+
+    assert_eq!(output.guest_start(), 0x1008);
+    assert_eq!(
+        output
+            .entrypoints()
+            .iter()
+            .filter(|entry| entry.guest_rip == 0x1008)
+            .count(),
+        1
+    );
+    assert!(
+        output
+            .entrypoints()
+            .iter()
+            .any(|entry| entry.guest_rip == 0x1005 && entry.is_primary())
+    );
 }
 
 #[test]
