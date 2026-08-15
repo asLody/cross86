@@ -818,6 +818,52 @@ fn production_entry_compiles_legacy_byte_shuffle() {
 }
 
 #[test]
+fn loop_carried_high_half_shuffle_keeps_both_operands() {
+    const EXT_Q8_MASK: u32 = 0xbfe0_fc00;
+    const EXT_Q8: u32 = 0x2e00_4000;
+
+    let output = compile_multiblock(&[
+        0x66, 0x0f, 0x6e, 0x02, // movd xmm0,[rdx]
+        0x66, 0x0f, 0x62, 0xc0, // punpckldq xmm0,xmm0
+        0x66, 0x0f, 0x38, 0x00, 0xc4, // pshufb xmm0,xmm4
+        0x66, 0x0f, 0x38, 0x04, 0xc5, // pmaddubsw xmm0,xmm5
+        0x66, 0x0f, 0x6e, 0x0c, 0x0a, // movd xmm1,[rdx+rcx]
+        0x48, 0x8d, 0x14, 0x4a, // lea rdx,[rdx+rcx*2]
+        0x66, 0x0f, 0x6e, 0x12, // movd xmm2,[rdx]
+        0x66, 0x0f, 0x62, 0xca, // punpckldq xmm1,xmm2
+        0x66, 0x0f, 0x38, 0x00, 0xcc, // pshufb xmm1,xmm4
+        0x66, 0x0f, 0x38, 0x04, 0xcd, // pmaddubsw xmm1,xmm5
+        0x0f, 0x28, 0xd0, // movaps xmm2,xmm0
+        0x0f, 0xc6, 0xd1, 0x4e, // shufps xmm2,xmm1,0x4e
+        0x66, 0x0f, 0x6f, 0xc1, // movdqa xmm0,xmm1
+        0x66, 0x0f, 0xf9, 0xca, // psubw xmm1,xmm2
+        0x48, 0x8d, 0x3c, 0x77, // lea rdi,[rdi+rsi*2]
+        0x41, 0x83, 0xe9, 0x02, // sub r9d,2
+        0x7f, 0xce, // jg back to movd xmm1
+    ]);
+
+    let ext = output
+        .code_words()
+        .iter()
+        .copied()
+        .filter(|&word| word & EXT_Q8_MASK == EXT_Q8)
+        .collect::<Vec<_>>();
+    assert!(
+        !ext.is_empty(),
+        "SHUFPS 0x4e must lower to at least one EXT #8; words={:08x?}",
+        output.code_words()
+    );
+    for word in ext {
+        let lhs = (word >> 5) & 0x1f;
+        let rhs = (word >> 16) & 0x1f;
+        assert_ne!(
+            lhs, rhs,
+            "loop-carried SHUFPS must keep the previous XMM high half distinct from the new row ({word:08x})"
+        );
+    }
+}
+
+#[test]
 fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     let output = compile_with(
         &[

@@ -265,6 +265,12 @@ pub(super) struct StaticAccess {
     register: StaticRegister,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum StaticAccessKind {
+    Read,
+    Write,
+}
+
 impl Allocation {
     pub(super) fn for_value<B: StateBindings>(
         superblock: &SuperBlock,
@@ -1037,6 +1043,8 @@ struct RegisterFile<C: RegisterClass> {
     allocatable: RegisterSet<C>,
     assigned: [Option<ActiveValue>; 32],
     static_values: [Option<ValueId>; 32],
+    // Fixed homes read before their first block-local definition.
+    live_in: [Option<ValueId>; 32],
 }
 
 impl<C: AllocClass> RegisterFile<C> {
@@ -1046,13 +1054,17 @@ impl<C: AllocClass> RegisterFile<C> {
             allocatable: C::bank(config).allocatable,
             assigned: [None; 32],
             static_values: [None; 32],
+            live_in: [None; 32],
         }
     }
 
     fn occupied(&self) -> RegisterSet<C> {
         self.allocatable
             .iter()
-            .filter(|register| self.assigned[register.index() as usize].is_some())
+            .filter(|register| {
+                let index = register.index() as usize;
+                self.assigned[index].is_some() || self.live_in[index].is_some()
+            })
             .fold(RegisterSet::EMPTY, RegisterSet::with)
     }
 
@@ -1065,6 +1077,7 @@ impl<C: AllocClass> RegisterFile<C> {
             return;
         };
         self.static_values[register.index() as usize] = Some(access.value);
+        self.live_in[register.index() as usize] = None;
     }
 
     fn commit_static_write(
@@ -1085,7 +1098,26 @@ impl<C: AllocClass> RegisterFile<C> {
             }
         }
         self.static_values[register.index() as usize] = Some(access.value);
+        self.live_in[register.index() as usize] = None;
         Ok(())
+    }
+
+    fn track_static_access(
+        &mut self,
+        defined: &mut RegisterSet<C>,
+        access: StaticAccess,
+        kind: StaticAccessKind,
+    ) {
+        let Some(register) = C::static_register(access.register) else {
+            return;
+        };
+        match kind {
+            StaticAccessKind::Read if !defined.contains(register) => {
+                self.live_in[register.index() as usize].get_or_insert(access.value);
+            }
+            StaticAccessKind::Write => defined.insert(register),
+            StaticAccessKind::Read => {}
+        }
     }
 
     fn allocate_value(
@@ -1152,7 +1184,7 @@ impl<C: AllocClass> RegisterFile<C> {
         let active = ActiveValue { value };
         let register = self
             .preferred_register(state, value)
-            .filter(|&register| self.register_is_free(register))
+            .filter(|&register| self.register_is_free_for(register, value))
             .or_else(|| self.free_register(state, active));
         let register = if let Some(register) = register {
             register
@@ -1185,11 +1217,13 @@ impl<C: AllocClass> RegisterFile<C> {
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
         if let Some(register) = self.preferred_register(state, active.value) {
-            if self.register_is_free(register) {
+            if self.register_is_free_for(register, active.value) {
                 self.assign(state, active, register);
                 return Ok(());
             }
-            if self.claim_preferred(state, active, register, inst)? {
+            if !self.live_in_conflicts(register, active.value)
+                && self.claim_preferred(state, active, register, inst)?
+            {
                 return Ok(());
             }
         }
@@ -1426,7 +1460,7 @@ impl<C: AllocClass> RegisterFile<C> {
             .and_then(C::register)?;
         (self.allocatable.contains(register)
             && !self.preferred_conflicts(state, register, active)
-            && self.register_is_free(register))
+            && self.register_is_free_for(register, active.value))
         .then_some(register)
     }
 
@@ -1473,7 +1507,20 @@ impl<C: AllocClass> RegisterFile<C> {
 
     fn register_is_free(&self, register: Register<C>) -> bool {
         let index = register.index() as usize;
-        self.assigned[index].is_none() && self.static_values[index].is_none()
+        self.assigned[index].is_none()
+            && self.static_values[index].is_none()
+            && self.live_in[index].is_none()
+    }
+
+    fn register_is_free_for(&self, register: Register<C>, value: ValueId) -> bool {
+        let index = register.index() as usize;
+        self.assigned[index].is_none()
+            && self.static_values[index].is_none()
+            && !self.live_in_conflicts(register, value)
+    }
+
+    fn live_in_conflicts(&self, register: Register<C>, value: ValueId) -> bool {
+        self.live_in[register.index() as usize].is_some_and(|live_in| live_in != value)
     }
 
     #[cfg(debug_assertions)]
@@ -1500,9 +1547,13 @@ impl<C: AllocClass> RegisterFile<C> {
         register: Register<C>,
     ) {
         state.assign(active.value, C::location(register));
-        self.assigned[register.index() as usize] = Some(active);
+        let index = register.index() as usize;
+        self.assigned[index] = Some(active);
+        if self.live_in[index] == Some(active.value) {
+            self.live_in[index] = None;
+        }
         if self.fixed.contains(register) {
-            self.static_values[register.index() as usize] = Some(active.value);
+            self.static_values[index] = Some(active.value);
         }
     }
 
@@ -1845,8 +1896,40 @@ impl<'a> BlockAllocator<'a> {
         }
     }
 
+    fn reserve_live_ins(&mut self) -> Result<(), CompileError> {
+        let (block_start, instructions) = self
+            .layout
+            .instruction_slice(self.block)
+            .ok_or(CompileError::InvalidBlock(self.block))?;
+        let mut defined_gprs = RegisterSet::EMPTY;
+        let mut defined_vectors = RegisterSet::EMPTY;
+        for (offset, &inst) in instructions.iter().enumerate() {
+            let position = block_start + offset;
+            let Some(access) = self.state.static_accesses.get(position).copied().flatten() else {
+                continue;
+            };
+            let kind = self
+                .superblock
+                .instruction(inst)
+                .and_then(|instruction| static_access_kind(instruction.opcode()))
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            match access.register {
+                StaticRegister::Gpr(_) => {
+                    self.gprs
+                        .track_static_access(&mut defined_gprs, access, kind);
+                }
+                StaticRegister::Vector(_) => {
+                    self.vectors
+                        .track_static_access(&mut defined_vectors, access, kind);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn run(mut self) -> Result<(), CompileError> {
+        self.reserve_live_ins()?;
         let instructions = self
             .layout
             .instructions(self.block)
@@ -1951,15 +2034,19 @@ impl<'a> BlockAllocator<'a> {
                 self.release_late(input_start, input_end);
             }
             if let Some(access) = static_access {
-                match (access.register, instruction.opcode() == Opcode::WriteState) {
-                    (StaticRegister::Gpr(_), true) => {
+                let kind = static_access_kind(instruction.opcode())
+                    .ok_or(CompileError::InvalidInstruction(inst))?;
+                match (access.register, kind) {
+                    (StaticRegister::Gpr(_), StaticAccessKind::Write) => {
                         self.gprs.commit_static_write(&mut self.state, access)?;
                     }
-                    (StaticRegister::Vector(_), true) => {
+                    (StaticRegister::Vector(_), StaticAccessKind::Write) => {
                         self.vectors.commit_static_write(&mut self.state, access)?;
                     }
-                    (StaticRegister::Gpr(_), false) => self.gprs.commit_static_access(access),
-                    (StaticRegister::Vector(_), false) => {
+                    (StaticRegister::Gpr(_), StaticAccessKind::Read) => {
+                        self.gprs.commit_static_access(access);
+                    }
+                    (StaticRegister::Vector(_), StaticAccessKind::Read) => {
                         self.vectors.commit_static_access(access);
                     }
                 }
@@ -2107,16 +2194,16 @@ fn static_access<B: StateBindings>(
     Ok(Some(StaticAccess { value, register }))
 }
 
+const fn static_access_kind(opcode: Opcode) -> Option<StaticAccessKind> {
+    match opcode {
+        Opcode::LoadPf | Opcode::LoadAf | Opcode::ReadState => Some(StaticAccessKind::Read),
+        Opcode::StorePf | Opcode::StoreAf | Opcode::WriteState => Some(StaticAccessKind::Write),
+        _ => None,
+    }
+}
+
 const fn is_static_access(opcode: Opcode) -> bool {
-    matches!(
-        opcode,
-        Opcode::LoadPf
-            | Opcode::StorePf
-            | Opcode::LoadAf
-            | Opcode::StoreAf
-            | Opcode::ReadState
-            | Opcode::WriteState
-    )
+    static_access_kind(opcode).is_some()
 }
 
 fn set_next_static(
