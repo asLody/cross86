@@ -379,6 +379,16 @@ impl CompilerObserver {
         let mut text = String::new();
         let body = u64::from(output.body_word_offset()).saturating_mul(4);
         let epilogue = u64::from(output.epilogue_offset());
+        let end = u64::try_from(output.code_words().len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(4);
+        if body != 0 {
+            let _ = writeln!(
+                text,
+                "{entry_addr:x} {body:x} cross86_prologue_{:x}",
+                output.guest_start(),
+            );
+        }
         let sources = output.source_map();
         for (index, source) in sources.iter().enumerate() {
             let start_offset = u64::from(source.word_offset()).saturating_mul(4);
@@ -410,6 +420,15 @@ impl CompilerObserver {
                 end - start,
                 output.guest_start(),
                 output.guest_end(),
+            );
+        }
+        if epilogue < end {
+            let _ = writeln!(
+                text,
+                "{:x} {:x} cross86_glue_{:x}",
+                entry_addr.saturating_add(epilogue),
+                end - epilogue,
+                output.guest_start(),
             );
         }
         let _guard = self.output.lock();
