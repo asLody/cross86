@@ -107,33 +107,56 @@ impl GuestState {
     }
 
     pub(super) fn edge_flags(&self, block: &BlockBuilder<'_>) -> Option<FlagState> {
-        let RecoveryFlags::Arithmetic {
-            operation,
-            result,
-            rhs,
-            bits,
-            preserve,
-            ..
-        } = self.flags.recovery_recipe()
-        else {
-            return None;
-        };
-        if preserve != FlagMask::NONE {
-            return None;
-        }
-        let [lhs, defined_rhs] = block.defining_operands(result)? else {
-            return None;
-        };
-        if *defined_rhs != rhs {
-            return None;
-        }
-        let recovery = RecoveryFlags::ArithmeticOperands {
-            operation,
-            lhs: self.recovery_source(block, *lhs)?,
-            rhs: self.recovery_source(block, rhs)?,
-            bits,
+        let recovery = match self.flags.recovery_recipe() {
+            RecoveryFlags::Arithmetic {
+                operation,
+                result,
+                rhs,
+                bits,
+                preserve,
+                ..
+            } => {
+                if preserve != FlagMask::NONE {
+                    return None;
+                }
+                let [lhs, defined_rhs] = block.defining_operands(result)? else {
+                    return None;
+                };
+                if *defined_rhs != rhs {
+                    return None;
+                }
+                RecoveryFlags::ArithmeticOperands {
+                    operation,
+                    lhs: self.recovery_source(block, *lhs)?,
+                    rhs: self.recovery_source(block, rhs)?,
+                    bits,
+                }
+            }
+            RecoveryFlags::ArithmeticOperands {
+                operation,
+                lhs,
+                rhs,
+                bits,
+            } => RecoveryFlags::ArithmeticOperands {
+                operation,
+                lhs: self.edge_recovery_source(block, lhs)?,
+                rhs: self.edge_recovery_source(block, rhs)?,
+                bits,
+            },
+            _ => return None,
         };
         Some(self.flags.with_recovery(recovery))
+    }
+
+    fn edge_recovery_source(
+        &self,
+        block: &BlockBuilder<'_>,
+        source: RecoverySource,
+    ) -> Option<RecoverySource> {
+        match source {
+            RecoverySource::Value(value) => self.recovery_source(block, value),
+            RecoverySource::State(_) | RecoverySource::Immediate { .. } => Some(source),
+        }
     }
 
     fn recovery_source(&self, block: &BlockBuilder<'_>, value: ValueId) -> Option<RecoverySource> {
