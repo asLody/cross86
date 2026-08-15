@@ -79,6 +79,10 @@ struct Args {
     #[arg(long)]
     allow_output_changes: bool,
 
+    /// Permit adjacent guest memory operations to share one host access.
+    #[arg(long)]
+    fuse_memory_across_instructions: bool,
+
     /// Export real instruction windows as diffuzz request files.
     #[arg(long, value_name = "DIR")]
     export_corpus: Option<PathBuf>,
@@ -351,6 +355,7 @@ fn run() -> Result<(), String> {
                             &unit,
                             dump.as_mut(),
                             args.allow_output_changes,
+                            args.fuse_memory_across_instructions,
                         )?;
                         if let Some(comparison) = exact_comparison.as_mut() {
                             comparison.add(exact_index, header.as_ref(), &unit, &captured)?;
@@ -787,8 +792,13 @@ fn replay_unit(
     unit: &Unit,
     dump: Option<&mut Dump>,
     allow_output_changes: bool,
+    fuse_memory_across_instructions: bool,
 ) -> Result<Captured, String> {
-    let config = backend_config(unit.config)?;
+    let mut config = backend_config(unit.config)?;
+    if fuse_memory_across_instructions {
+        config.semantics.precise_faults = false;
+        config.semantics.fuse_memory_across_instructions = true;
+    }
     let observer = Arc::new(CaptureObserver::default());
     let backend = Aarch64Backend::new(
         HostFeatures::from_bits_retain(unit.config.host_features),
@@ -925,7 +935,10 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             value => return Err(format!("invalid software interrupt ABI {value}")),
         },
         string_fault_semantics: StringFaultSemantics::Architectural,
-        precise_fault_flags: config.precise_fault_flags,
+        semantics: backend_aarch64::SemanticPolicy {
+            precise_faults: config.precise_faults,
+            fuse_memory_across_instructions: config.fuse_memory_across_instructions,
+        },
     })
 }
 

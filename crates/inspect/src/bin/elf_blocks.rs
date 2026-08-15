@@ -709,7 +709,7 @@ fn inspect_ir(
     let mut optimized = lifted.clone();
     aarch64_ir::optimize(
         &mut optimized,
-        backend.translation_options().precise_fault_flags,
+        backend.translation_options().semantics.precise_faults,
     );
     Ok(IrDump {
         lifted: lifted.display_with_ids().to_string(),

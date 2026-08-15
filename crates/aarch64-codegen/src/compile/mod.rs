@@ -387,6 +387,7 @@ pub struct CompileConfig {
     host_page_size: u64,
     string_fault_semantics: StringFaultSemantics,
     x87_precision: X87Precision,
+    fuse_memory_across_instructions: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -546,6 +547,7 @@ impl CompileConfig {
                 host_page_size: 4096,
                 string_fault_semantics: StringFaultSemantics::Architectural,
                 x87_precision: X87Precision::Extended,
+                fuse_memory_across_instructions: false,
             })
         }
     }
@@ -581,6 +583,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_string_fault_semantics(mut self, semantics: StringFaultSemantics) -> Self {
         self.string_fault_semantics = semantics;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_cross_instruction_memory_fusion(mut self, enabled: bool) -> Self {
+        self.fuse_memory_across_instructions = enabled;
         self
     }
 

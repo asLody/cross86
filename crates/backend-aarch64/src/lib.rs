@@ -25,7 +25,7 @@ pub use crate::api::{
     CompileTiming,
 };
 pub use crate::config::{
-    FpAccuracy, HostFeatures, PauseMode, RegisterConstraints, SoftwareInterruptAbi,
+    FpAccuracy, HostFeatures, PauseMode, RegisterConstraints, SemanticPolicy, SoftwareInterruptAbi,
     StringFaultSemantics, TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
     X87Precision,
 };

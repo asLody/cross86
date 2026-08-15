@@ -84,8 +84,13 @@ impl LinuxLaunchConfig {
         if let Some(enabled) = env_bool(environment, b"CROSS86_STRICT_SIMD_ALIGNMENT")? {
             self.translation_options.strict_simd_alignment = enabled;
         }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULT_FLAGS")? {
-            self.translation_options.precise_fault_flags = enabled;
+        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULTS")? {
+            self.translation_options.semantics.precise_faults = enabled;
+        }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
+            self.translation_options
+                .semantics
+                .fuse_memory_across_instructions = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_DUMP_COMPILES")? {
             self.dump_compiles = enabled;
@@ -126,6 +131,16 @@ impl LinuxLaunchConfig {
             .transpose()?
         {
             self.translation_options.x87_precision = x87_precision;
+        }
+        if self.translation_options.semantics.precise_faults
+            && self
+                .translation_options
+                .semantics
+                .fuse_memory_across_instructions
+        {
+            return Err(
+                "cross-instruction memory fusion requires imprecise fault state".to_owned(),
+            );
         }
 
         apply_block_budget_env_overrides(environment, &mut self)?;

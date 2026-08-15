@@ -79,7 +79,7 @@ fn compile_request(bytes: &[u8], request: CompileRequest) -> super::output::Aarc
 
 fn compile_precise_fault_flags(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
     let mut options = TranslationOptions::default();
-    options.precise_fault_flags = true;
+    options.semantics.precise_faults = true;
     compile_with(
         bytes,
         CompileRequest::new(0x1000),
@@ -789,8 +789,8 @@ fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     let output = compile_with(
         &[
             0x66, 0x0f, 0x38, 0xdc, 0xc1, // aesenc xmm0, xmm1
-            0x66, 0x0f, 0x7f, 0x02,       // movdqa [rdx], xmm0
-            0xc3,                         // ret
+            0x66, 0x0f, 0x7f, 0x02, // movdqa [rdx], xmm0
+            0xc3, // ret
         ],
         CompileRequest::new(0x1000),
         HostFeatures::AES,
@@ -812,7 +812,9 @@ fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     assert_eq!(aese.len(), 1, "AESENC lowers to one AESE");
     assert_eq!(aesmc.len(), 1, "AESENC lowers to one AESMC");
     assert!(
-        aese.iter().chain(aesmc.iter()).all(|word| word & 0x1f == xmm0),
+        aese.iter()
+            .chain(aesmc.iter())
+            .all(|word| word & 0x1f == xmm0),
         "AESE/AESMC must dest the xmm0 SRA home, not a copied temp: aese={aese:#x?} aesmc={aesmc:#x?}",
     );
     assert!(
@@ -1460,6 +1462,41 @@ fn compiles_selected_shift_flags_under_register_pressure() {
     ]);
 
     assert!(!output.code_words().is_empty());
+}
+
+#[test]
+fn performance_semantics_pair_adjacent_stack_pops() {
+    let bytes = &[
+        0x41, 0x5c, // pop r12
+        0x41, 0x5d, // pop r13
+        0xc3, // ret
+    ];
+    let precise = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        },
+    );
+    let fused = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert_eq!(fused.code_words().len() + 1, precise.code_words().len());
+    assert!(
+        fused.code_words()[fused.body_word_offset() as usize..]
+            .iter()
+            .any(|word| word & 0xffc0_0000 == 0xa8c0_0000)
+    );
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

@@ -336,6 +336,12 @@ impl<'a, 'code> Emitter<'a, 'code> {
         copies.emit(self)
     }
 
+    fn has_effective_moves_before(&self, position: usize) -> bool {
+        self.allocation
+            .moves_before(position)
+            .any(|movement| movement.source != movement.destination)
+    }
+
     fn location(&self, value: ValueId) -> Option<super::allocation::Location> {
         let block = self.point.block()?;
         self.allocation
@@ -397,6 +403,44 @@ fn emit_block_instructions<B: StateBindings>(
     while let Some((position, inst, instruction)) = instructions.next() {
         if emitter.allocation.is_redundant_state_access(position) {
             emitter.emit_allocation_moves(position)?;
+            continue;
+        }
+        let next_pop = (emitter.config.fuse_memory_across_instructions
+            && instruction.opcode() == Opcode::Pop)
+            .then(|| {
+                let mut lookahead = emitter
+                    .layout
+                    .instructions(block)?
+                    .skip_while(|&(next_position, _)| next_position <= position);
+                let mut skipped = 0;
+                loop {
+                    let (next_position, next_inst) = lookahead.next()?;
+                    let next_instruction = *emitter
+                        .superblock
+                        .instruction(next_inst)
+                        .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+                    let next = (next_position, next_inst, next_instruction);
+                    if !emitter.allocation.is_redundant_state_access(next.0) {
+                        return (next.2.opcode() == Opcode::Pop).then_some((skipped, next));
+                    }
+                    if emitter.has_effective_moves_before(next.0) {
+                        return None;
+                    }
+                    skipped += 1;
+                }
+            })
+            .flatten();
+        if let Some((skipped, (next_position, next_inst, next_instruction))) = next_pop
+            && !emitter.has_effective_moves_before(next_position)
+            && memory::pop_pair(
+                emitter,
+                (position, inst, instruction),
+                (next_position, next_inst, next_instruction),
+            )?
+        {
+            for _ in 0..=skipped {
+                let _ = instructions.next();
+            }
             continue;
         }
         let grouped = matches!(instruction.opcode(), Opcode::ReadState | Opcode::WriteState)

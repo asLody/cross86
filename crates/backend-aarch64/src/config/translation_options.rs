@@ -183,6 +183,43 @@ impl TscClock {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SemanticPolicy {
+    /// Preserve the complete guest state expected at synchronous fault boundaries.
+    pub precise_faults: bool,
+    /// Allow memory operations from adjacent guest instructions to share one host access.
+    pub fuse_memory_across_instructions: bool,
+}
+
+impl SemanticPolicy {
+    #[must_use]
+    #[inline]
+    pub const fn default() -> Self {
+        Self {
+            precise_faults: false,
+            fuse_memory_across_instructions: false,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn precise() -> Self {
+        Self {
+            precise_faults: true,
+            fuse_memory_across_instructions: false,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn performance() -> Self {
+        Self {
+            precise_faults: false,
+            fuse_memory_across_instructions: true,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TranslationOptions {
     pub tso_mode: TsoMode,
     /// Vector memory ops need their own switch so experiments can decouple
@@ -222,9 +259,7 @@ pub struct TranslationOptions {
     pub software_interrupt_abi: SoftwareInterruptAbi,
     /// Guest-visible progress published when a REP string operation faults.
     pub string_fault_semantics: StringFaultSemantics,
-    /// Preserve arithmetic flags exactly at translated fault boundaries.
-    /// Disabling this prevents fault-only flag state from affecting hot code.
-    pub precise_fault_flags: bool,
+    pub semantics: SemanticPolicy,
 }
 
 macro_rules! impl_option_scalars {
@@ -271,7 +306,7 @@ impl TranslationOptions {
             interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
             string_fault_semantics: StringFaultSemantics::Architectural,
-            precise_fault_flags: false,
+            semantics: SemanticPolicy::default(),
         }
     }
 }

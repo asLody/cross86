@@ -41,7 +41,8 @@ pub struct BackendConfig {
     pub pause_mode: u8,
     pub fixed_tsc: bool,
     pub strict_simd_alignment: bool,
-    pub precise_fault_flags: bool,
+    pub precise_faults: bool,
+    pub fuse_memory_across_instructions: bool,
     pub callret_guard_pages: bool,
     pub interrupt_polling: bool,
     pub software_interrupt_abi: u8,
@@ -449,8 +450,9 @@ fn encode_config(output: &mut Vec<u8>, config: BackendConfig) {
     output.push(config.counter_to_guest_shift);
     output.push(config.software_interrupt_abi);
     output.push(config.x87_precision);
-    output.push(config.precise_fault_flags.into());
-    output.extend_from_slice(&[0; 4]);
+    output.push(config.precise_faults.into());
+    output.push(config.fuse_memory_across_instructions.into());
+    output.extend_from_slice(&[0; 3]);
     put_u64(output, config.guest_to_counter_multiplier);
     output.push(config.guest_to_counter_shift);
     output.extend_from_slice(&[0; 3]);
@@ -478,9 +480,10 @@ fn decode_config(input: &mut Reader<'_>) -> Result<BackendConfig, DecodeError> {
         counter_to_guest_shift: input.u8()?,
         software_interrupt_abi: input.u8()?,
         x87_precision: input.u8()?,
-        precise_fault_flags: input.boolean()?,
+        precise_faults: input.boolean()?,
+        fuse_memory_across_instructions: input.boolean()?,
         guest_to_counter_multiplier: {
-            input.skip(4)?;
+            input.skip(3)?;
             input.u64()?
         },
         guest_to_counter_shift: input.u8()?,

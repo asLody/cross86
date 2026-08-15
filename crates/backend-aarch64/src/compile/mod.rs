@@ -79,7 +79,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         aarch64_ir::optimize_pooled(
             &mut ir,
             &buffers.ir,
-            self.context.translation_options().precise_fault_flags,
+            self.context.translation_options().semantics.precise_faults,
         );
         let optimized_at = read_counter(timed);
         let guard = if request.code_validation == CodeValidation::Entry {
@@ -100,6 +100,13 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.context.register_constraints(),
         )
         .with_host_page_size(self.context.host_page_size())
+        .with_cross_instruction_memory_fusion(
+            self.context
+                .translation_options()
+                .semantics
+                .fuse_memory_across_instructions
+                && !self.context.translation_options().semantics.precise_faults,
+        )
         .with_block_entry_words(1)
         .with_prologue_words(RuntimeAbi::prologue_words)
         .with_prologue_extra_words(guard_words)

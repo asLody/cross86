@@ -31,6 +31,157 @@ mod string;
 pub(super) use atomic::{AtomicFallback, AtomicOp};
 use scalar::*;
 
+#[derive(Copy, Clone)]
+struct ScheduledPop {
+    position: usize,
+    inst: InstId,
+    instruction: Instruction,
+    address: ValueId,
+    next: ValueId,
+    value: ValueId,
+    access: MemoryAccess,
+}
+
+impl ScheduledPop {
+    fn new(
+        superblock: &aarch64_ir::SuperBlock,
+        scheduled: (usize, InstId, Instruction),
+    ) -> Option<Self> {
+        let (position, inst, instruction) = scheduled;
+        let operands = superblock.operands(inst)?;
+        if operands.len() != 1 {
+            return None;
+        }
+        Some(Self {
+            position,
+            inst,
+            instruction,
+            address: operands[0],
+            next: superblock.result_id(inst, 0)?,
+            value: superblock.result_id(inst, 1)?,
+            access: pop_access(superblock, instruction)?,
+        })
+    }
+
+    fn pairs_with(self, next: Self) -> bool {
+        self.next == next.address
+            && self.access == next.access
+            && matches!(self.access.size(), AccessSize::Qword)
+            && matches!(self.access.order(), MemoryOrder::Relaxed)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct PopRegisters {
+    base: Gpr,
+    first: Gpr,
+    second: Gpr,
+}
+
+impl PopRegisters {
+    fn resolve(
+        emitter: &Emitter<'_, '_>,
+        first: ScheduledPop,
+        second: ScheduledPop,
+    ) -> Option<Self> {
+        let block = emitter.point.block()?;
+        let location = |pop: ScheduledPop, value| {
+            emitter.allocation.location(
+                emitter.superblock,
+                block,
+                Some((pop.position, pop.inst)),
+                value,
+            )
+        };
+        let (
+            Location::Gpr(base),
+            Location::Gpr(first_base),
+            Location::Gpr(first),
+            Location::Gpr(second_input),
+            Location::Gpr(second_base),
+            Location::Gpr(second),
+        ) = (
+            location(first, first.address)?,
+            location(first, first.next)?,
+            location(first, first.value)?,
+            location(second, second.address)?,
+            location(second, second.next)?,
+            location(second, second.value)?,
+        )
+        else {
+            return None;
+        };
+        (base == first_base
+            && base == second_input
+            && base == second_base
+            && first != second
+            && first != base
+            && second != base)
+            .then_some(Self {
+                base,
+                first,
+                second,
+            })
+    }
+}
+
+pub(super) fn pop_pair(
+    emitter: &mut Emitter<'_, '_>,
+    first: (usize, InstId, Instruction),
+    second: (usize, InstId, Instruction),
+) -> Result<bool, CompileError> {
+    let Some(first) = ScheduledPop::new(emitter.superblock, first) else {
+        return Ok(false);
+    };
+    let Some(second) = ScheduledPop::new(emitter.superblock, second) else {
+        return Ok(false);
+    };
+    let Some(registers) = first
+        .pairs_with(second)
+        .then(|| PopRegisters::resolve(emitter, first, second))
+        .flatten()
+    else {
+        return Ok(false);
+    };
+
+    emitter.emit_allocation_moves(first.position)?;
+    emitter.mark_source(first.instruction.source())?;
+    emitter.enter_instruction(first.position, first.inst);
+    let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+    jit!(&mut emitter.writer;
+        ldp X(registers.first.index()), X(registers.second.index()),
+            [X(registers.base.index())], #16
+    )?;
+
+    let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
+    let mut ctx = LowerCtx::new(
+        emitter,
+        first.position,
+        first.inst,
+        first.instruction,
+        scratch,
+    );
+    if let Some(flags) = ctx.emitter.superblock.recovery_flags(first.inst) {
+        super::recovery::record(&mut ctx, flags)?;
+        ctx.rewind_inputs();
+    }
+    ctx.record_memory(fault, MemoryAccessKind::Load, first.access)?;
+
+    emitter.mark_source(second.instruction.source())?;
+    emitter.enter_instruction(second.position, second.inst);
+    Ok(true)
+}
+
+fn pop_access(
+    superblock: &aarch64_ir::SuperBlock,
+    instruction: Instruction,
+) -> Option<MemoryAccess> {
+    let raw = u32::try_from(instruction.aux())
+        .ok()
+        .and_then(NonZeroU32::new)?;
+    superblock.memory_access(MemoryId::from_raw(raw)).copied()
+}
+
 impl LowerCtx<'_, '_, '_> {
     fn copy_inputs(&mut self, inputs: &[(Gpr, ValueId)]) -> Result<(), CompileError> {
         let mut copies = ParallelCopy::new();
@@ -1010,7 +1161,7 @@ impl LowerCtx<'_, '_, '_> {
         u32::try_from(self.emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)
     }
 
-    fn record_memory(
+    pub(super) fn record_memory(
         &mut self,
         word_offset: u32,
         kind: MemoryAccessKind,
