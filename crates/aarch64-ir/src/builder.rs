@@ -1031,23 +1031,34 @@ fn select_memory(
             let base = storage_value(superblock, *lhs);
             return (base, base, offset);
         }
-        return fallback();
+        let Some(scaled) = register_offset(shift, access.size().bytes()) else {
+            return fallback();
+        };
+        return (
+            storage_value(superblock, *lhs),
+            storage_value(superblock, *rhs),
+            MemoryOffset::Register { scaled },
+        );
     }
 
-    let shift = match shift {
-        None => 0,
-        Some(shift) if shift.ty() == ShiftType::Lsl => shift.amount(),
-        Some(_) => return fallback(),
-    };
-    let access_shift = access.size().bytes().trailing_zeros() as u8;
-    if shift != 0 && shift != access_shift {
+    let Some(scaled) = register_offset(shift, access.size().bytes()) else {
         return fallback();
-    }
+    };
     (
         storage_value(superblock, *lhs),
         storage_value(superblock, *rhs),
-        MemoryOffset::Register { scaled: shift != 0 },
+        MemoryOffset::Register { scaled },
     )
+}
+
+fn register_offset(shift: Option<Shift>, access_bytes: u16) -> Option<bool> {
+    let shift = match shift {
+        None => 0,
+        Some(shift) if shift.ty() == ShiftType::Lsl => shift.amount(),
+        Some(_) => return None,
+    };
+    let access_shift = access_bytes.trailing_zeros() as u8;
+    (shift == 0 || shift == access_shift).then_some(shift != 0)
 }
 
 fn memory_offset(displacement: i64, bytes: u16) -> Option<MemoryOffset> {
@@ -1211,6 +1222,51 @@ fn all_ones(ty: Type) -> Option<u64> {
             u64::MAX
         }
     })
+}
+
+#[cfg(test)]
+mod memory_selection_tests {
+    use super::*;
+    use crate::{AccessSize, Alignment, FaultMode, MemoryOrder, RestartMode, StateSlot};
+
+    #[test]
+    fn large_constant_displacement_uses_register_offset() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let base = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("base must build: {error:?}"));
+        let displacement = block
+            .immediate(source, Type::I64, 0x1_4280)
+            .unwrap_or_else(|error| panic!("displacement must build: {error:?}"));
+        let address = block
+            .add(source, base, displacement, Type::I64)
+            .unwrap_or_else(|error| panic!("address must build: {error:?}"));
+        let access = MemoryAccess::temporal(
+            AccessSize::Qword,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .unwrap_or_else(|error| panic!("access must build: {error:?}"));
+
+        assert_eq!(
+            block.select_memory(address, access),
+            (
+                base,
+                displacement,
+                MemoryOffset::Register { scaled: false }
+            )
+        );
+    }
 }
 
 /// Handle returned after a block has been closed with a terminator.
