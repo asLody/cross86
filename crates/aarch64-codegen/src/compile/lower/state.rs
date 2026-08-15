@@ -9,8 +9,8 @@ use super::super::allocation::Location;
 use super::super::{CompileError, StateBinding, StateBindings, StateOffset};
 use super::copies::ParallelCopy;
 use super::integer::{
-    Width, emit_constant, emit_move as emit_gpr_move, emit_spill_load, emit_spill_store, immediate,
-    width,
+    AluOp, Operand, Width, emit_binary, emit_constant, emit_move as emit_gpr_move, emit_spill_load,
+    emit_spill_store, immediate, width,
 };
 use super::vector;
 use super::{Emitter, LowerCtx};
@@ -260,73 +260,143 @@ fn write_flag_expressions(
     block: aarch64_ir::BlockId,
     taken: bool,
 ) -> Result<bool, CompileError> {
-    let mut operands = None;
-    let mut pf = None;
-    let mut af = false;
+    let mut writes = [None, None];
     for (flag, source) in emitter.superblock.branch_flags(block, taken) {
-        let (lhs, rhs, operation) = match (flag, source) {
-            (
-                aarch64_ir::FlagMask::PF,
-                aarch64_ir::FlagValue::Arithmetic {
-                    operation,
-                    lhs,
-                    rhs,
-                },
-            ) if pf.is_none() => (lhs, rhs, Some(operation)),
-            (aarch64_ir::FlagMask::AF, aarch64_ir::FlagValue::Xor { lhs, rhs }) if !af => {
-                (lhs, rhs, None)
-            }
-            _ => return Ok(false),
-        };
-        match operands {
-            Some(existing) if existing != (lhs, rhs) => return Ok(false),
-            Some(_) => {}
-            None => operands = Some((lhs, rhs)),
-        }
-        if let Some(operation) = operation {
-            pf = Some(operation);
+        let (index, destination) = if flag == aarch64_ir::FlagMask::PF {
+            (0, emitter.config.flags().pf())
+        } else if flag == aarch64_ir::FlagMask::AF {
+            (1, emitter.config.flags().af())
         } else {
-            af = true;
+            return Ok(false);
+        };
+        if writes[index].is_some() {
+            return Ok(false);
         }
-    }
-    let Some((lhs, rhs)) = operands else {
-        return Ok(false);
-    };
-    let lhs = emitter.storage(lhs);
-    let rhs = emitter.storage(rhs);
-    let (Some(Location::Gpr(lhs)), Some(Location::Gpr(rhs))) =
-        (emitter.location(lhs), emitter.location(rhs))
-    else {
-        return Ok(false);
-    };
-    let flags = emitter.config.flags();
-    if [lhs, rhs]
-        .into_iter()
-        .any(|source| source == flags.pf() || source == flags.af())
-    {
-        return Ok(false);
+        let Some(write) = direct_flag_write(emitter, destination, source) else {
+            return Ok(false);
+        };
+        writes[index] = Some(write);
     }
 
-    if af {
-        jit!(&mut emitter.writer;
-            eor X(flags.af().index()), X(lhs.index()), X(rhs.index())
-        )?;
+    if writes.iter().all(Option::is_none) {
+        return Ok(false);
     }
-    if let Some(operation) = pf {
-        match operation {
-            aarch64_ir::FlagArithmetic::Add => {
-                jit!(&mut emitter.writer;
-                    add X(flags.pf().index()), X(lhs.index()), X(rhs.index())
-                )?;
-            }
-            aarch64_ir::FlagArithmetic::Sub => {
-                jit!(&mut emitter.writer;
-                    sub X(flags.pf().index()), X(lhs.index()), X(rhs.index())
-                )?;
-            }
+    for write in writes.into_iter().flatten().rev() {
+        match write {
+            DirectFlagWrite::Move {
+                destination,
+                source,
+            } => emit_gpr_move(
+                &mut emitter.writer,
+                Width::X64,
+                destination,
+                source,
+            )?,
+            DirectFlagWrite::Binary {
+                operation,
+                destination,
+                lhs,
+                rhs,
+            } => emit_binary(
+                &mut emitter.writer,
+                operation,
+                Width::X64,
+                destination,
+                lhs,
+                rhs,
+            )?,
         }
     }
     Ok(true)
+}
+
+#[derive(Copy, Clone)]
+enum DirectFlagWrite {
+    Move {
+        destination: Gpr,
+        source: Gpr,
+    },
+    Binary {
+        operation: AluOp,
+        destination: Gpr,
+        lhs: Gpr,
+        rhs: Operand,
+    },
+}
+
+fn direct_flag_write(
+    emitter: &Emitter<'_, '_>,
+    destination: Gpr,
+    source: aarch64_ir::FlagValue,
+) -> Option<DirectFlagWrite> {
+    match source {
+        aarch64_ir::FlagValue::Value(value) => Some(DirectFlagWrite::Move {
+            destination,
+            source: direct_flag_register(emitter, value)?,
+        }),
+        aarch64_ir::FlagValue::Xor { lhs, rhs } => {
+            direct_flag_binary(emitter, destination, AluOp::Xor, lhs, rhs)
+        }
+        aarch64_ir::FlagValue::Arithmetic {
+            operation,
+            lhs,
+            rhs,
+        } => direct_flag_binary(
+            emitter,
+            destination,
+            match operation {
+                aarch64_ir::FlagArithmetic::Add => AluOp::Add,
+                aarch64_ir::FlagArithmetic::Sub => AluOp::Sub,
+            },
+            lhs,
+            rhs,
+        ),
+    }
+}
+
+fn direct_flag_binary(
+    emitter: &Emitter<'_, '_>,
+    destination: Gpr,
+    operation: AluOp,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Option<DirectFlagWrite> {
+    let lhs = direct_flag_register(emitter, lhs)?;
+    let (operation, rhs) = match immediate(emitter.superblock, rhs)
+        .and_then(|value| operation.select_immediate(Width::X64, value))
+    {
+        Some((operation, immediate)) => (operation, Operand::Immediate(immediate)),
+        None => (
+            operation,
+            Operand::Register(direct_flag_register(emitter, rhs)?),
+        ),
+    };
+    let flags = emitter.config.flags();
+    let rhs_register = match rhs {
+        Operand::Register(register) => Some(register),
+        Operand::Immediate(_) => None,
+    };
+    let sources = [Some(lhs), rhs_register];
+    if sources
+        .into_iter()
+        .flatten()
+        .any(|source| source == flags.pf() || source == flags.af())
+    {
+        return None;
+    }
+    Some(DirectFlagWrite::Binary {
+        operation,
+        destination,
+        lhs,
+        rhs,
+    })
+}
+
+fn direct_flag_register(emitter: &Emitter<'_, '_>, value: ValueId) -> Option<Gpr> {
+    match emitter.location(emitter.storage(value)) {
+        Some(Location::Gpr(register)) => Some(register),
+        Some(Location::Vector(_) | Location::Spill(_)) | None => None,
+    }
 }
 
 fn set_expression_lhs(

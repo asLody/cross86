@@ -62,7 +62,7 @@ impl AluOp {
     }
 }
 
-pub(super) fn emit_binary(
+pub(in crate::compile::lower) fn emit_binary(
     writer: &mut CodeWriter<'_>,
     op: AluOp,
     width: Width,
