@@ -15,8 +15,12 @@ pub(crate) fn configure_for_guest(
     let Ok(host_mode) = hostcalls::prctl(host_abi::PR_GET_MEM_MODEL, 0, 0, 0, 0) else {
         return false;
     };
-    if tso_mode_from_env {
-        if host_mode == host_abi::PR_SET_MEM_MODEL_TSO {
+
+    // Relaxed and Barriered ask for a software memory model. Drop hardware
+    // TSO so those knobs stay observable. AcqRel is the guest TSO contract:
+    // keep or enable the host TSO mode and emit relaxed loads/stores.
+    if matches!(options.tso_mode, TsoMode::Relaxed | TsoMode::Barriered) {
+        if tso_mode_from_env && host_mode == host_abi::PR_SET_MEM_MODEL_TSO {
             let _ = hostcalls::prctl(
                 host_abi::PR_SET_MEM_MODEL,
                 host_abi::PR_SET_MEM_MODEL_DEFAULT as usize,
@@ -27,9 +31,7 @@ pub(crate) fn configure_for_guest(
         }
         return false;
     }
-    if !matches!(options.tso_mode, TsoMode::AcqRel) {
-        return false;
-    }
+
     if host_mode == host_abi::PR_SET_MEM_MODEL_TSO {
         options.tso_mode = TsoMode::Relaxed;
         return true;
