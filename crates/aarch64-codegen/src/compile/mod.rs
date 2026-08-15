@@ -1049,7 +1049,7 @@ pub fn compile_with<B: StateBindings>(
         )
         .max(1);
     let mut words = pool.take_code(capacity);
-    let fast_config = config.with_spill_frame(0)?;
+    let fast_config = config.with_spill_frame(0)?.with_block_entry_words(0);
     let emission = lower::Emitter::new(
         superblock,
         &layout,
