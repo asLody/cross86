@@ -5,6 +5,7 @@ mod corpus;
 mod exact;
 mod fex;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -85,6 +86,10 @@ struct Args {
     /// Export exact recorded translation units for FEX CodeSizeValidation.
     #[arg(long, value_name = "FILE")]
     export_fex_tests: Option<PathBuf>,
+
+    /// Export runtime guest addresses and their image-relative locations.
+    #[arg(long, value_name = "FILE")]
+    export_addresses: Option<PathBuf>,
 
     /// Maximum guest instructions in an exported trace-guided window.
     #[arg(long, default_value_t = 8)]
@@ -290,6 +295,9 @@ fn run() -> Result<(), String> {
     if let Some(output) = args.export_fex_tests.as_deref() {
         return export_fex_tests(&args, output);
     }
+    if let Some(output) = args.export_addresses.as_deref() {
+        return export_addresses(&args, output);
+    }
     let mut dump = match args.dump.as_deref() {
         Some(path) if path == Path::new("-") => Some(Dump::Stdout),
         Some(path) => Some(Dump::File(fs::File::create(path).map_err(|error| {
@@ -393,6 +401,62 @@ fn run() -> Result<(), String> {
     } else {
         println!("replayed {total} translation units");
     }
+    Ok(())
+}
+
+fn export_addresses(args: &Args, output: &Path) -> Result<(), String> {
+    let mut addresses = BTreeMap::<u64, BTreeSet<(String, u64)>>::new();
+    for path in &args.traces {
+        let file = fs::File::open(path)
+            .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+        let mut reader = TraceReader::new(BufReader::new(file));
+        while let Some(record) = reader
+            .next_record()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            let Record::Unit(unit) = record else {
+                continue;
+            };
+            if !matches_unit(args, &unit) {
+                continue;
+            }
+            let Some(source) = &unit.source else {
+                continue;
+            };
+            let image = String::from_utf8_lossy(&source.image).into_owned();
+            for mapping in &unit.code_map {
+                let Some(delta) = mapping.guest_rip.checked_sub(unit.request.guest_rip) else {
+                    continue;
+                };
+                addresses
+                    .entry(mapping.guest_rip)
+                    .or_default()
+                    .insert((image.clone(), source.file_offset.saturating_add(delta)));
+            }
+        }
+    }
+
+    let file = fs::File::create(output)
+        .map_err(|error| format!("failed to create {}: {error}", output.display()))?;
+    let mut writer = io::BufWriter::new(file);
+    writeln!(writer, "guest_rip\timage\tfile_offset")
+        .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+    let mut rows = 0_u64;
+    for (guest_rip, locations) in addresses {
+        for (image, file_offset) in locations {
+            writeln!(
+                writer,
+                "{guest_rip:#x}\t{}\t{file_offset:#x}",
+                image.replace(['\t', '\r', '\n'], " "),
+            )
+            .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+            rows += 1;
+        }
+    }
+    println!(
+        "exported {rows} guest address mappings to {}",
+        output.display()
+    );
     Ok(())
 }
 
