@@ -1821,6 +1821,7 @@ aarch64_ir_macros::define_ops! {
     VectorUqshl(input: V128, count: I8) -> (value: V128);
 
     #[pure]
+    #[late_use(input)]
     VectorMinPosition(input: V128) -> (value: V128);
 
     // Produces the CF/ZF bits for x86 PTEST over one 128-bit slice.

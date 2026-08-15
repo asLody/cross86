@@ -122,6 +122,7 @@ const LEGACY_SSE_COMPARE_SINGLE_CODES: &[Code] = &[
 ];
 const TARGETED_LEGACY_SIMD_DIRTY_COPY_CODES: &[Code] =
     &[Code::Movdqa_xmm_xmmm128, Code::Pcmpeqd_xmm_xmmm128];
+const TARGETED_IN_PLACE_MIN_POSITION_CODES: &[Code] = &[Code::Phminposuw_xmm_xmmm128];
 const TARGETED_LEGACY_SCALAR_ZERO_WIDTH_CODES: &[Code] =
     &[Code::Movsd_xmm_xmmm64, Code::Addss_xmm_xmmm32];
 const AVX_COMPARE_XMM_SINGLE_CODES: &[Code] = &[
@@ -2767,6 +2768,12 @@ fn deterministic_case_for_code(
     if TARGETED_LEGACY_SIMD_DIRTY_COPY_CODES.contains(&code)
         && let Some(case) =
             build_targeted_legacy_simd_dirty_copy_case(rng, guest_mode, allow_memory)
+        && requested_code_matches_program(code, &case.instructions)
+    {
+        return Some(case);
+    }
+    if TARGETED_IN_PLACE_MIN_POSITION_CODES.contains(&code)
+        && let Some(case) = build_targeted_in_place_min_position_case(rng, guest_mode)
         && requested_code_matches_program(code, &case.instructions)
     {
         return Some(case);
@@ -6718,6 +6725,37 @@ fn build_targeted_atomic_memory_case(
     rebuild_case_from_request(request, base_case.instructions, CaseKind::FocusedSequence)
 }
 
+fn build_targeted_in_place_min_position_case(
+    rng: &mut impl Rng,
+    guest_mode: GuestMode,
+) -> Option<GeneratedCase> {
+    let instructions = vec![
+        Instruction::with2(Code::Phminposuw_xmm_xmmm128, Register::XMM0, Register::XMM0).ok()?,
+    ];
+    let encoded = encode_generated_instructions_for_mode(guest_mode, &instructions)?;
+    let decoded = decode_program_for_mode(guest_mode, &encoded)?;
+    let base_case = build_case(
+        rng,
+        decoded,
+        &encoded,
+        CaseKind::FocusedSequence,
+        BuildOptions {
+            guest_mode,
+            memory_setup: MemorySetup::None,
+            seed_frame_pointer: false,
+        },
+    )?;
+
+    let mut request = base_case.request;
+    // Min is the 1 at word 6, not the 0 that a self-zeroed source would invent.
+    request.xmm[0] = [
+        0x05, 0x00, 0x04, 0x00, 0x03, 0x00, 0x07, 0x00, 0x08, 0x00, 0x09, 0x00, 0x01, 0x00, 0x02,
+        0x00,
+    ];
+    request.ymm_hi[0] = [0; VECTOR_REG_SIZE];
+    rebuild_case_from_request(request, base_case.instructions, CaseKind::FocusedSequence)
+}
+
 fn build_targeted_legacy_simd_dirty_copy_case(
     rng: &mut impl Rng,
     guest_mode: GuestMode,
@@ -8469,6 +8507,7 @@ fn build_focused_sequence_case(
         AtomicMemory,
         MultiResultPressure,
         LegacySimdDirtyCopy,
+        InPlaceMinPosition,
         LegacyScalarZeroWidth,
         X87Observable,
         X87Control,
@@ -8480,6 +8519,8 @@ fn build_focused_sequence_case(
         FocusKind::AtomicMemory,
         FocusKind::LegacySimdDirtyCopy,
         FocusKind::LegacySimdDirtyCopy,
+        FocusKind::InPlaceMinPosition,
+        FocusKind::InPlaceMinPosition,
         FocusKind::LegacyScalarZeroWidth,
         FocusKind::LegacyScalarZeroWidth,
         FocusKind::PackedFpToIntException,
@@ -8588,6 +8629,9 @@ fn build_focused_sequence_case(
                 options.guest_mode,
                 options.allow_memory,
             ),
+            FocusKind::InPlaceMinPosition => {
+                build_targeted_in_place_min_position_case(rng, options.guest_mode)
+            }
             FocusKind::LegacyScalarZeroWidth => {
                 build_targeted_legacy_scalar_zero_width_case(rng, options.guest_mode)
             }
@@ -8616,6 +8660,7 @@ fn build_focused_sequence_case(
                 | FocusKind::LazyFlagFault
                 | FocusKind::LockPrefixFault
                 | FocusKind::MultiResultPressure
+                | FocusKind::InPlaceMinPosition
         ) {
             return Some(base_case);
         }
@@ -22545,6 +22590,42 @@ mod tests {
             .expect("spawn legacy simd dirty-copy deterministic test")
             .join()
             .expect("join legacy simd dirty-copy deterministic test");
+    }
+
+    #[test]
+    fn deterministic_case_builder_covers_in_place_min_position() {
+        std::thread::Builder::new()
+            .stack_size(GENERATOR_TEST_STACK_SIZE)
+            .spawn(|| {
+                for guest_mode in [GuestMode::X86_64, GuestMode::X86] {
+                    let case = stable_deterministic_case_for_code(
+                        guest_mode,
+                        false,
+                        X86Features::all_known(),
+                        Code::Phminposuw_xmm_xmmm128,
+                    )
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing deterministic in-place min-position case for {guest_mode:?}"
+                        )
+                    });
+                    assert_eq!(case.kind, CaseKind::FocusedSequence);
+                    assert_eq!(case.instructions.len(), 1);
+                    assert_eq!(case.instructions[0].code(), Code::Phminposuw_xmm_xmmm128);
+                    assert_eq!(case.instructions[0].op0_register(), Register::XMM0);
+                    assert_eq!(case.instructions[0].op1_register(), Register::XMM0);
+                    assert_eq!(
+                        case.request.xmm[0],
+                        [
+                            0x05, 0x00, 0x04, 0x00, 0x03, 0x00, 0x07, 0x00, 0x08, 0x00, 0x09, 0x00,
+                            0x01, 0x00, 0x02, 0x00,
+                        ]
+                    );
+                }
+            })
+            .expect("spawn in-place min-position deterministic test")
+            .join()
+            .expect("join in-place min-position deterministic test");
     }
 
     #[test]
