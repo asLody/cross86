@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
 use aarch64_ir::FlagArithmetic;
 use runtime::code::{BlockBudget, EntrypointAccess};
@@ -113,6 +114,32 @@ fn compile_error(bytes: &[u8]) -> crate::BackendError {
         .compiler()
         .compile(CompileRequest::new(rip), &Code { rip, bytes })
         .expect_err("truncated instruction must not compile")
+}
+
+#[test]
+fn encodes_vector_pairs_with_direct_offsets() {
+    let output = compile(&[
+        0xc5, 0xfe, 0x6f, 0x80, 0xe0, 0x01, 0x00, 0x00, // vmovdqu ymm0,[rax+0x1e0]
+        0xc5, 0xfe, 0x7f, 0x80, 0x00, 0x02, 0x00, 0x00, // vmovdqu [rax+0x200],ymm0
+        0xc3, // ret
+    ]);
+    let base = u32::from(JIT_ABI.guest.gprs[0]);
+    let registers = 0x1f | (0x1f << 10);
+    let load = enc::ldp_simd_off(2, 0, 0, base, 0x1e0 / 16) & !registers;
+    let store = enc::stp_simd_off(2, 0, 0, base, 0x200 / 16) & !registers;
+
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .any(|word| word & !registers == load)
+    );
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .any(|word| word & !registers == store)
+    );
 }
 
 #[test]

@@ -151,14 +151,28 @@ impl HostAddress {
         Ok(address)
     }
 
-    pub(super) fn pair_base(self, ctx: &mut LowerCtx<'_, '_, '_>) -> Result<Gpr, CompileError> {
-        if let Self::Base(base) = self {
-            return Ok(base);
+    pub(super) fn pair_address(
+        self,
+        ctx: &mut LowerCtx<'_, '_, '_>,
+    ) -> Result<(Gpr, i16), CompileError> {
+        let direct = match self {
+            Self::Base(base) => Some((base, 0)),
+            Self::Scaled { base, offset } => {
+                pair_offset(i32::from(offset) << 5).map(|offset| (base, offset))
+            }
+            Self::Unscaled { base, offset } => {
+                pair_offset(i32::from(offset)).map(|offset| (base, offset))
+            }
+            Self::Register { .. } => None,
+        };
+        if let Some(address) = direct {
+            return Ok(address);
         }
+
         let address = ctx.scratch.take()?;
         let writer = &mut ctx.emitter.writer;
         match self {
-            Self::Base(_) => unreachable!(),
+            Self::Base(_) => unreachable!("base pair address was handled directly"),
             Self::Scaled { base, offset } => {
                 emit_address(writer, address, base, i64::from(offset) << 5)?;
             }
@@ -176,7 +190,7 @@ impl HostAddress {
                 )?;
             }
         }
-        Ok(address)
+        Ok((address, 0))
     }
 
     pub(super) fn atomic_address(
@@ -332,6 +346,14 @@ impl HostAddress {
                 u32::from(scaled),
             ),
         }
+    }
+}
+
+const fn pair_offset(offset: i32) -> Option<i16> {
+    if offset % 16 == 0 && offset >= -1_024 && offset <= 1_008 {
+        Some(offset as i16)
+    } else {
+        None
     }
 }
 

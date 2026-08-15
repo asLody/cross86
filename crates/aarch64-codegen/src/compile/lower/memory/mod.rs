@@ -328,7 +328,9 @@ impl LowerCtx<'_, '_, '_> {
         if access.size() != AccessSize::Vec256 {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
-        let address = HostAddress::resolve(self, selected.address())?.pair_base(self)?;
+        let (address, offset) =
+            HostAddress::resolve(self, selected.address())?.pair_address(self)?;
+        let offset = i64::from(offset);
         let (low_reg, low_spill) = self.pair_output(low)?;
         let (high_reg, high_spill) = self.pair_output(high)?;
         let fault = self.position()?;
@@ -336,12 +338,14 @@ impl LowerCtx<'_, '_, '_> {
         match access.cache() {
             CachePolicy::Temporal => {
                 jit!(writer;
-                    ldp Q(low_reg.index()), Q(high_reg.index()), [X(address.index())]
+                    ldp Q(low_reg.index()), Q(high_reg.index()),
+                        [X(address.index()), #offset]
                 )?;
             }
             CachePolicy::NonTemporal => {
                 jit!(writer;
-                    ldnp Q(low_reg.index()), Q(high_reg.index()), [X(address.index())]
+                    ldnp Q(low_reg.index()), Q(high_reg.index()),
+                        [X(address.index()), #offset]
                 )?;
             }
         }
@@ -374,7 +378,9 @@ impl LowerCtx<'_, '_, '_> {
         if access.size() != AccessSize::Vec256 {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
-        let address = HostAddress::resolve(self, selected.address())?.pair_base(self)?;
+        let (address, offset) =
+            HostAddress::resolve(self, selected.address())?.pair_address(self)?;
+        let offset = i64::from(offset);
         let low = self.input_vector(low)?;
         let high = self.input_vector(high)?;
         let writer = &mut self.emitter.writer;
@@ -386,12 +392,12 @@ impl LowerCtx<'_, '_, '_> {
         match access.cache() {
             CachePolicy::Temporal => {
                 jit!(writer;
-                    stp Q(low.index()), Q(high.index()), [X(address.index())]
+                    stp Q(low.index()), Q(high.index()), [X(address.index()), #offset]
                 )?;
             }
             CachePolicy::NonTemporal => {
                 jit!(writer;
-                    stnp Q(low.index()), Q(high.index()), [X(address.index())]
+                    stnp Q(low.index()), Q(high.index()), [X(address.index()), #offset]
                 )?;
             }
         }
