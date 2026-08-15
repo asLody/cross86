@@ -426,6 +426,13 @@ impl LowerCtx<'_, '_, '_> {
             let sign_is_zero = same_input
                 && known_zero_bits(self.emitter.superblock, lhs)? & sign != 0
                 && has_zero_upper(self.emitter.superblock, lhs)?;
+            if op == AluOp::Sub && immediate(self.emitter.superblock, lhs) == Some(0) {
+                let rhs = self.input(rhs, Width::W32)?;
+                jit!(self.writer();
+                    subs WZR, WZR, W(rhs.index()), lsl #shift
+                )?;
+                return Ok(());
+            }
             let lhs = self.input(lhs, Width::W32)?;
             let rhs = self.input(rhs, Width::W32)?;
             match op {
