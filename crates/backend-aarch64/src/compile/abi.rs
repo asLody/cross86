@@ -90,9 +90,17 @@ struct PatchWords {
 struct CallPatch<'a> {
     exit: CompiledExit,
     decoded: &'a DecodedSuperBlock,
+    block_entries: &'a [BlockEntryLayout],
     frame: u32,
     start: usize,
     code_start: usize,
+}
+
+#[derive(Copy, Clone)]
+struct BlockEntryLayout {
+    guest_rip: u64,
+    body: usize,
+    linked: Option<usize>,
 }
 
 const LINK_VENEER_WORDS: usize = 4;
@@ -612,6 +620,10 @@ impl RuntimeAbi {
         if !source_map.shift_words(body_word_offset) {
             return Err(BackendError::CodeTooLarge);
         }
+        let block_entries = block_entries
+            .into_iter()
+            .map(|entry| layout_block_entry(&mut words, entry, body_start, frame))
+            .collect::<Result<Vec<_>, _>>()?;
         let epilogue_offset = published_byte_offset(code_word_offset, words.len())?;
         if !faults.is_empty() {
             emit_frame_close(&mut words, frame);
@@ -647,6 +659,7 @@ impl RuntimeAbi {
                         target,
                         frame,
                         &mut pending_links,
+                        &block_entries,
                         code_word_offset,
                     )?;
                 } else {
@@ -668,6 +681,7 @@ impl RuntimeAbi {
                     CallPatch {
                         exit: *exit,
                         decoded,
+                        block_entries: &block_entries,
                         frame,
                         start: branch,
                         code_start: code_word_offset,
@@ -699,6 +713,7 @@ impl RuntimeAbi {
                     decoded,
                     frame,
                     &mut pending_links,
+                    &block_entries,
                     code_word_offset,
                 )?;
             } else if exit.reason() == ExitReason::Return {
@@ -772,14 +787,16 @@ impl RuntimeAbi {
             prologue,
         ));
         for entry in block_entries {
-            let body = body_start
-                .checked_add(entry.word_offset() as usize)
-                .ok_or(BackendError::CodeTooLarge)?;
-            let linked = prepare_block_entry(&mut words, entry, body_start, frame)?;
-            entrypoints.push(if let Some(linked) = linked {
-                emit_runtime_entry(&mut words, entry.guest_ip(), linked, code_word_offset)?
+            entrypoints.push(if let Some(linked) = entry.linked {
+                emit_runtime_entry(&mut words, entry.guest_rip, linked, code_word_offset)?
             } else {
-                emit_framed_entry(&mut words, entry.guest_ip(), body, frame, code_word_offset)?
+                emit_framed_entry(
+                    &mut words,
+                    entry.guest_rip,
+                    entry.body,
+                    frame,
+                    code_word_offset,
+                )?
             });
         }
         storage.update(&words);
@@ -889,31 +906,36 @@ fn emit_framed_entry(
     ))
 }
 
-fn prepare_block_entry(
+fn layout_block_entry(
     words: &mut [u32],
     entry: aarch64_codegen::CompiledBlockEntry,
     body_start: usize,
     frame: u32,
-) -> Result<Option<usize>, BackendError> {
+) -> Result<BlockEntryLayout, BackendError> {
     let body = body_start
         .checked_add(entry.word_offset() as usize)
         .ok_or(BackendError::CodeTooLarge)?;
-    if frame == 0 {
-        return Ok(Some(body));
-    }
-    if frame > 4095 {
-        return Ok(None);
-    }
-    let prefix = body_start
-        .checked_add(entry.prefix_word_offset() as usize)
-        .ok_or(BackendError::CodeTooLarge)?;
-    if prefix.checked_add(1).is_none_or(|next| next != body)
-        || words.get(prefix) != Some(&enc::nop())
-    {
-        return Err(BackendError::CodeTooLarge);
-    }
-    words[prefix] = enc::sub_imm(1, 31, 31, frame, 0);
-    Ok(Some(prefix))
+    let linked = match frame {
+        0 => Some(body),
+        1..=4095 => {
+            let prefix = body_start
+                .checked_add(entry.prefix_word_offset() as usize)
+                .ok_or(BackendError::CodeTooLarge)?;
+            if prefix.checked_add(1).is_none_or(|next| next != body)
+                || words.get(prefix) != Some(&enc::nop())
+            {
+                return Err(BackendError::CodeTooLarge);
+            }
+            words[prefix] = enc::sub_imm(1, 31, 31, frame, 0);
+            Some(prefix)
+        }
+        _ => None,
+    };
+    Ok(BlockEntryLayout {
+        guest_rip: entry.guest_ip(),
+        body,
+        linked,
+    })
 }
 
 fn dispatch_words(dispatcher: usize, linked: usize) -> Result<[u32; 3], BackendError> {
@@ -1197,6 +1219,7 @@ fn try_emit_inline_call(
     let CallPatch {
         exit,
         decoded,
+        block_entries,
         frame,
         start: patch_start,
         code_start,
@@ -1259,8 +1282,7 @@ fn try_emit_inline_call(
         return Ok(false);
     }
 
-    let continuation = words.len();
-    links.push(emit_continuation(words, return_rip, code_start)?);
+    let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
     hot.set(
         tag_miss,
         enc::cbz(
@@ -1444,6 +1466,7 @@ fn emit_call(
     decoded: &DecodedSuperBlock,
     frame: u32,
     links: &mut Vec<PendingLink>,
+    block_entries: &[BlockEntryLayout],
     code_start: usize,
 ) -> Result<(), BackendError> {
     emit_exit_prefix(words, frame);
@@ -1475,9 +1498,8 @@ fn emit_call(
         }
     }
 
-    let continuation = words.len();
+    let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
     words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
-    links.push(emit_continuation(words, return_rip, code_start)?);
     Ok(())
 }
 
@@ -1488,6 +1510,7 @@ fn emit_native_call(
     target: u64,
     frame: u32,
     links: &mut Vec<PendingLink>,
+    block_entries: &[BlockEntryLayout],
     code_start: usize,
 ) -> Result<(), BackendError> {
     emit_exit_prefix(words, frame);
@@ -1510,9 +1533,8 @@ fn emit_native_call(
     words.push(enc::movz(1, 30, 1, 0));
     emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
 
-    let continuation = words.len();
+    let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
     words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
-    links.push(emit_continuation(words, return_rip, code_start)?);
     Ok(())
 }
 
@@ -1575,6 +1597,27 @@ fn emit_continuation(
         exit_rip: return_rip,
         exit_tag: ExitTag::Fallthrough,
     })
+}
+
+fn continuation_target(
+    words: &mut Vec<u32>,
+    links: &mut Vec<PendingLink>,
+    return_rip: u64,
+    block_entries: &[BlockEntryLayout],
+    code_start: usize,
+) -> Result<usize, BackendError> {
+    // Code invalidation clears every callret entry before retiring this unit,
+    // so an in-unit return PC cannot survive a callee's SMC write.
+    if let Some(target) = block_entries
+        .iter()
+        .find(|entry| entry.guest_rip == return_rip)
+        .and_then(|entry| entry.linked)
+    {
+        return Ok(target);
+    }
+    let target = words.len();
+    links.push(emit_continuation(words, return_rip, code_start)?);
+    Ok(target)
 }
 
 fn emit_runtime_exit(

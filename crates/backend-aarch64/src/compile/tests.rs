@@ -523,7 +523,7 @@ fn forward_invalid_target_is_compiled_as_a_trap() {
 }
 
 #[test]
-fn call_continuation_is_resolved_after_the_call_returns() {
+fn call_continuation_uses_its_inline_external_entry() {
     let output = compile_multiblock(&[
         0x85, 0xc0, // test eax,eax
         0x74, 0x05, // je 0x1009
@@ -535,8 +535,20 @@ fn call_continuation_is_resolved_after_the_call_returns() {
         output
             .pending_links
             .iter()
-            .any(|link| link.target_rip == 0x1009),
-        "a call continuation must observe code changes made by the callee"
+            .all(|link| link.target_rip != 0x1009),
+        "a continuation already present in the unit must not need another link site"
+    );
+    let continuation = CompileOutput::entrypoints(&output)
+        .iter()
+        .find(|entry| entry.guest_rip == 0x1009)
+        .unwrap_or_else(|| panic!("call continuation must be externally addressable"));
+    assert!(
+        continuation.linked_offset < output.epilogue_offset,
+        "the return PC must use the inline external block entry"
+    );
+    assert!(
+        continuation.dispatcher_offset >= output.epilogue_offset,
+        "runtime dispatch keeps a distinct cold entry"
     );
     assert_eq!(
         CompileOutput::covered_ranges(&output),
@@ -552,29 +564,6 @@ fn call_continuation_is_resolved_after_the_call_returns() {
         .unwrap_or_else(|| panic!("direct call must remain linkable"));
 
     assert_eq!(call.exit_rip, 0x1004);
-}
-
-#[test]
-fn call_continuation_links_to_its_inline_block_entry() {
-    let output = compile_multiblock(&[
-        0x85, 0xc0, // test eax,eax
-        0x74, 0x05, // je 0x1009
-        0xe8, 0x17, 0x00, 0x00, 0x00, // call 0x1020
-        0xc3, // ret
-    ]);
-    let continuation = CompileOutput::entrypoints(&output)
-        .iter()
-        .find(|entry| entry.guest_rip == 0x1009)
-        .unwrap_or_else(|| panic!("call continuation must be externally addressable"));
-
-    assert!(
-        continuation.linked_offset < output.epilogue_offset,
-        "linked transfers must enter the inline block prefix instead of an out-of-line branch"
-    );
-    assert!(
-        continuation.dispatcher_offset >= output.epilogue_offset,
-        "runtime dispatch keeps a distinct cold entry"
-    );
 }
 
 #[test]
