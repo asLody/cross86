@@ -987,6 +987,26 @@ fn expanded_vector_bank_bounds_high_pressure_avx_spills() {
 }
 
 #[test]
+fn vex_zero_reuses_the_low_vector_for_ymm_high_publication() {
+    let output = compile(&[
+        0xc4, 0x41, 0x01, 0xef, 0xff, // vpxor xmm15,xmm15,xmm15
+        0xc3, // ret
+    ]);
+    const REGISTER_MASK: u32 = 0x001f_03ff;
+    let eor = enc::eor_vec(1, 0, 0, 0) & !REGISTER_MASK;
+    let zero_vector_count = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !REGISTER_MASK == eor)
+        .count();
+
+    assert_eq!(
+        zero_vector_count, 1,
+        "one zero vector should serve both XMM15 and its cleared YMM high half"
+    );
+}
+
+#[test]
 fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     let output = compile_with(
         &[

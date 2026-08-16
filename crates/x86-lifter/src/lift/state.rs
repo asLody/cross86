@@ -490,6 +490,21 @@ impl GuestState {
         self.write_ymm_high(block, view, zero)
     }
 
+    pub(super) fn write_zero_ymm_high(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        view: VectorView,
+        zero: ValueId,
+    ) -> Result<(), LiftError> {
+        let index = view.index() as usize;
+        if self.ymm_high_is_zero(index) {
+            return Ok(());
+        }
+        self.ymm_high[index] = Some(zero);
+        self.ymm_high_known_zero |= 1 << index;
+        self.write_state(block, StateSlot::YmmHigh(view.index()), zero)
+    }
+
     /// Marks YMM high halves as already zero in context without publishing.
     ///
     /// Used when a unique forward predecessor flushed those zeros, so this

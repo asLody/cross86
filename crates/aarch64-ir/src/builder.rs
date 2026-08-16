@@ -316,6 +316,20 @@ impl<'a> BlockBuilder<'a, Open> {
         is_zero_extended(&self.owner.superblock, value)
     }
 
+    /// Returns whether a vector value is the canonical all-zero producer.
+    #[must_use]
+    pub fn is_vector_zero(&self, value: ValueId) -> bool {
+        self.owner
+            .superblock
+            .defining_instruction(value)
+            .and_then(|(inst, result)| {
+                (result == 0)
+                    .then(|| self.owner.superblock.instruction(inst))
+                    .flatten()
+            })
+            .is_some_and(|instruction| instruction.opcode() == Opcode::VectorZero)
+    }
+
     /// Promotes a plain `and` producer into its NZCV-setting form when the
     /// producer belongs to the guest instruction currently being appended
     /// (`source`). The flag publication for a 32/64-bit logic result otherwise

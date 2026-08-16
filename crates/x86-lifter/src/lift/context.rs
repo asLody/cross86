@@ -66,7 +66,12 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
     ) -> Result<(), LiftError> {
         self.state.write_vector(self.block, view, value)?;
         if self.inst.encoding() == EncodingKind::VEX {
-            self.state.zero_ymm_high(self.block, self.source, view)?;
+            if self.block.is_vector_zero(value) {
+                self.state
+                    .write_zero_ymm_high(self.block, view, value)?;
+            } else {
+                self.state.zero_ymm_high(self.block, self.source, view)?;
+            }
         }
         Ok(())
     }
