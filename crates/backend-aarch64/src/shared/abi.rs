@@ -57,8 +57,8 @@ const AAPCS64_JIT_ABI: JitCallingConvention = JitCallingConvention {
         result: 0,
         allocatable_gprs: register_mask(&[20, 21, 22, 23, 24, 30]),
         scratch_gprs: register_mask(&[0, 1, 2, 3, 18]),
-        allocatable_vectors: 0x0000_ff00,
-        scratch_vectors: 0x0000_00ff,
+        allocatable_vectors: 0x0000_ffe0,
+        scratch_vectors: 0x0000_001f,
     },
     runtime: RuntimeRegisters {
         cache_address: 1,

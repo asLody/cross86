@@ -946,6 +946,47 @@ fn loop_carried_high_half_shuffle_keeps_both_operands() {
 }
 
 #[test]
+fn expanded_vector_bank_bounds_high_pressure_avx_spills() {
+    let output = compile(&[
+        0xc5, 0xfd, 0x6f, 0x07, // vmovdqa ymm0,[rdi]
+        0xc5, 0xfd, 0x6f, 0x57, 0x20, // vmovdqa ymm2,[rdi+0x20]
+        0xc5, 0xfd, 0x6f, 0x67, 0x40, // vmovdqa ymm4,[rdi+0x40]
+        0xc5, 0xfd, 0x6f, 0x77, 0x60, // vmovdqa ymm6,[rdi+0x60]
+        0xc5, 0xfd, 0x74, 0x0e, // vpcmpeqb ymm1,ymm0,[rsi]
+        0xc5, 0xed, 0x74, 0x5e, 0x20, // vpcmpeqb ymm3,ymm2,[rsi+0x20]
+        0xc5, 0xdd, 0x74, 0x6e, 0x40, // vpcmpeqb ymm5,ymm4,[rsi+0x40]
+        0xc5, 0xcd, 0x74, 0x7e, 0x60, // vpcmpeqb ymm7,ymm6,[rsi+0x60]
+        0xc5, 0xf5, 0xdb, 0xc8, // vpand ymm1,ymm1,ymm0
+        0xc5, 0xe5, 0xdb, 0xda, // vpand ymm3,ymm3,ymm2
+        0xc5, 0xd5, 0xdb, 0xec, // vpand ymm5,ymm5,ymm4
+        0xc5, 0xc5, 0xdb, 0xfe, // vpand ymm7,ymm7,ymm6
+        0xc5, 0xe5, 0xda, 0xd9, // vpminub ymm3,ymm3,ymm1
+        0xc5, 0xc5, 0xda, 0xfd, // vpminub ymm7,ymm7,ymm5
+        0xc5, 0xc5, 0xda, 0xfb, // vpminub ymm7,ymm7,ymm3
+        0xc5, 0x85, 0x74, 0xff, // vpcmpeqb ymm7,ymm15,ymm7
+        0xc5, 0x7d, 0xd7, 0xcf, // vpmovmskb r9d,ymm7
+        0x45, 0x85, 0xc9, // test r9d,r9d
+        0x74, 0x93, // je outside the supplied window
+    ]);
+    const OPERAND_MASK: u32 = 0x1f | (0xfff << 10);
+    let spill_load = enc::ldr_simd_uoff(0, 2, 0, 31, 0) & !OPERAND_MASK;
+    let spill_store = enc::str_simd_uoff(0, 2, 0, 31, 0) & !OPERAND_MASK;
+
+    let spill_accesses = output
+        .code_words()
+        .iter()
+        .filter(|word| {
+            let opcode = **word & !OPERAND_MASK;
+            opcode == spill_load || opcode == spill_store
+        })
+        .count();
+    assert!(
+        spill_accesses <= 6,
+        "the expanded vector bank should keep AVX spill traffic bounded, got {spill_accesses}"
+    );
+}
+
+#[test]
 fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     let output = compile_with(
         &[
