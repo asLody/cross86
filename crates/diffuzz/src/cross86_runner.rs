@@ -316,6 +316,7 @@ fn run_on_engine(
     guest.ymm_hi = request.ymm_hi;
     guest.rip = guest_rip;
     guest.runtime.cpuid_table_ptr = (&cpuid_table as *const CpuidTable) as u64;
+    guest.backend.xcr0 = cpuid_table.xgetbv_xcr0();
 
     let stack_base = crate::generate::guest_stack_base(request.guest_mode);
     let stack_top = crate::generate::guest_rsp(request.guest_mode);
@@ -338,7 +339,6 @@ fn run_on_engine(
         backend,
         &mut thread_engine,
         &mut guest,
-        &cpuid_table,
         &stack_region,
         mem_region.as_ref(),
         request.guest_mode,
@@ -874,7 +874,6 @@ fn execute_program(
     backend: &Aarch64Backend,
     engine: &mut EngineThread<'_, Arc<Aarch64Backend>, FuzzFrontend, FuzzFrontend>,
     guest: &mut GuestContext,
-    cpuid_table: &CpuidTable,
     stack_region: &GuestMemRegion,
     mem_region: Option<&GuestMemRegion>,
     guest_mode: GuestMode,
@@ -883,7 +882,6 @@ fn execute_program(
 ) -> Result<ExecutionOutcome, Cross86Error> {
     use backend_aarch64::BackendError;
     use isa_tests::backpatch_signal::BackpatchSignalGuard;
-    use runtime::context::Gpr;
     use runtime::execution::{EngineError, ExitTag, IntegerDivide, LegacyStateFormat};
     use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
     use runtime::helpers::{
@@ -986,30 +984,6 @@ fn execute_program(
                 // stack-local CPUID table lives until execution completes.
                 cross86_cpuid_helper(guest, 0);
             }
-            if guest.rip == inst_end_rip {
-                return Ok(ExecutionOutcome::Completed);
-            }
-            continue;
-        }
-
-        if exit_tag == ExitTag::Xgetbv {
-            if guest.gpr[Gpr::Rcx.index()] != 0 {
-                let fault =
-                    runtime::fault::SynchronousFault::exception(runtime::fault::TrapVector::Gp);
-                guest.rip = result.exit_record.rip;
-                return Ok(ExecutionOutcome::Fault {
-                    signal: isa_tests::linux_exception::signal(fault).unwrap_or(0),
-                    generated: fault.is_generated(),
-                    trap_number: fault.trap_number,
-                    si_code: isa_tests::linux_exception::si_code(fault),
-                    error_code: fault.error_code,
-                    fault_rip: result.exit_record.rip,
-                    fault_addr: 0,
-                });
-            }
-            let xcr0 = cpuid_table.xcr0();
-            guest.gpr[Gpr::Rax.index()] = xcr0 & 0xffff_ffff;
-            guest.gpr[Gpr::Rdx.index()] = xcr0 >> 32;
             if guest.rip == inst_end_rip {
                 return Ok(ExecutionOutcome::Completed);
             }
@@ -3852,7 +3826,7 @@ mod tests {
     }
 
     #[test]
-    fn xgetbv_exit_overwrites_result_registers_at_window_end() {
+    fn xgetbv_writes_result_registers_at_window_end() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {
             guest_mode: GuestMode::X86_64,
@@ -3873,7 +3847,7 @@ mod tests {
             1,
             TscClock::raw(),
         )
-        .xcr0();
+        .xgetbv_xcr0();
         assert!(!response.faulted);
         assert_eq!(response.gpr[Gpr::Rax.index()], xcr0 & 0xffff_ffff);
         assert_eq!(response.gpr[Gpr::Rdx.index()], xcr0 >> 32);

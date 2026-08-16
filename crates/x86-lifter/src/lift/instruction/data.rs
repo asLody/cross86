@@ -189,6 +189,41 @@ impl LiftCtx<'_, '_> {
         Ok(())
     }
 
+    pub(super) fn xgetbv(&mut self) -> Result<(), LiftError> {
+        self.require_operands(0)?;
+        let xcr0 = self.block.read_xcr0(self.source)?;
+        let zero64 = self.block.immediate(self.source, Type::I64, 0)?;
+        let unavailable = self.icmp(xcr0, zero64, NzcvCondition::Equal)?;
+        self.block.trap_if(
+            self.source,
+            unavailable,
+            aarch64_ir::TrapKind::InvalidOpcode,
+        )?;
+
+        // Only XCR0 is architecturally defined here. Invalid selectors raise
+        // #GP after the OSXSAVE availability check and before result writes.
+        let selector = self
+            .state
+            .read_gpr(self.block, self.source, self.gpr(Register::ECX)?)?;
+        let zero = self.block.immediate(self.source, Type::I32, 0)?;
+        let invalid = self.icmp(selector, zero, NzcvCondition::NotEqual)?;
+        self.block.trap_if(
+            self.source,
+            invalid,
+            aarch64_ir::TrapKind::GeneralProtection { error_code: 0 },
+        )?;
+        let count = self.block.immediate(self.source, Type::I8, 32)?;
+        let high = self
+            .block
+            .shift_right(self.source, xcr0, count, Type::I64)?;
+        let low = self.block.truncate(self.source, xcr0, Type::I32)?;
+        let high = self.block.truncate(self.source, high, Type::I32)?;
+        let eax = self.gpr(Register::EAX)?;
+        let edx = self.gpr(Register::EDX)?;
+        self.state.write_gpr(self.block, self.source, eax, low)?;
+        self.state.write_gpr(self.block, self.source, edx, high)
+    }
+
     pub(super) fn read_processor_id(&mut self) -> Result<(), LiftError> {
         self.require_operands(1)?;
         let dst = self.register_view(0)?;

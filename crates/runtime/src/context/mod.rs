@@ -57,7 +57,9 @@ pub struct GuestContext {
 #[repr(C, align(16))]
 pub struct BackendState {
     pub helper_call_entry: u64,
-    reserved: u64,
+    /// XCR0 image published before guest entry. Zero denotes unavailable
+    /// OSXSAVE and makes XGETBV raise #UD.
+    pub xcr0: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -486,6 +488,7 @@ impl GuestContextLayout {
     pub const NATIVE_EXIT: usize = Self::RUNTIME + offset_of!(RuntimeState, native_exit);
     pub const HELPER_TABLE_PTR: usize = Self::RUNTIME + offset_of!(RuntimeState, helper_table_ptr);
     pub const CPUID_TABLE_PTR: usize = Self::RUNTIME + offset_of!(RuntimeState, cpuid_table_ptr);
+    pub const XCR0: usize = Self::BACKEND + offset_of!(BackendState, xcr0);
     pub const JIT_RUNTIME_CONTEXT: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_runtime_context);
     pub const JIT_MISS_RESOLVER_FN: usize =

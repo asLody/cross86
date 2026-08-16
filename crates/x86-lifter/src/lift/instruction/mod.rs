@@ -72,6 +72,7 @@ pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
         InstClass::Leave => ctx.leave(),
         InstClass::Enter => ctx.enter(),
         InstClass::ReadTimestamp(kind) => ctx.read_timestamp(kind),
+        InstClass::Xgetbv => ctx.xgetbv(),
         InstClass::ReadProcessorId => ctx.read_processor_id(),
         InstClass::Xlat => ctx.xlat(),
         InstClass::ReadSegmentBase(slot) => ctx.read_segment_base(slot),
@@ -248,7 +249,6 @@ pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
         | InstClass::InterruptReturn
         | InstClass::Syscall
         | InstClass::Cpuid
-        | InstClass::Xgetbv
         | InstClass::Xsave(_)
         | InstClass::Xrstor
         | InstClass::StateSave(_)

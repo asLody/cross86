@@ -346,6 +346,10 @@ pub trait StateBindings {
         None
     }
 
+    fn xcr0(&self) -> Option<StateOffset> {
+        None
+    }
+
     fn x87(&self) -> Option<X87StateBinding> {
         None
     }

@@ -155,6 +155,7 @@ impl ThreadState {
         let mut context = GuestContext::default();
         initialize_guest_state(&mut context);
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
+        context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         Self {
             runner: process.engine.new_thread(Arm64EcThread),
             context,
@@ -410,7 +411,6 @@ impl ThreadState {
                     ExitTag::Trap
                         | ExitTag::Syscall
                         | ExitTag::Cpuid
-                        | ExitTag::Xgetbv
                         | ExitTag::Xsave
                         | ExitTag::Xrstor
                         | ExitTag::StateSave
@@ -443,19 +443,6 @@ impl ThreadState {
             Some(ExitTag::Cpuid) => unsafe {
                 cross86_cpuid_helper(&mut self.context, 0);
             },
-            Some(ExitTag::Xgetbv) if self.context.gpr[1] == 0 => {
-                self.context.gpr[0] = process::initialize().cpuid.xcr0();
-                self.context.gpr[2] = 0;
-            }
-            Some(ExitTag::Xgetbv) => {
-                self.context.rip = result.exit_record.rip;
-                let fault = SynchronousFault::exception(TrapVector::Gp);
-                self.context.runtime.fault = fault;
-                self.context.runtime.exit =
-                    ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
-                let target = exception::prepare_guest_fault(self, fault);
-                return ControlFlow::Break(DispatchTarget::native(target));
-            }
             Some(ExitTag::IntegerDivide) => {
                 let operation = IntegerDivide::decode(result.exit_record.reserved)
                     .unwrap_or_else(|| unreachable!("backend emitted a valid divide exit"));

@@ -152,6 +152,7 @@ impl ThreadState {
         context.es = 0x2b;
         context.fs_base = wow_teb;
         context.runtime.cpuid_table_ptr = (&process.cpuid as *const _) as u64;
+        context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         control.bind(&mut context.runtime.scratch.interrupt_doorbell);
         Self {
             control,
@@ -286,7 +287,6 @@ impl ThreadState {
                     ExitTag::Trap
                         | ExitTag::Syscall
                         | ExitTag::Cpuid
-                        | ExitTag::Xgetbv
                         | ExitTag::Xsave
                         | ExitTag::Xrstor
                         | ExitTag::StateSave
@@ -320,16 +320,6 @@ impl ThreadState {
                 unsafe {
                     cross86_cpuid_helper(&mut *self.context, 0);
                 }
-                true
-            }
-            Some(ExitTag::Xgetbv) => {
-                let value = if self.context.gpr[Gpr::Rcx.index()] as u32 == 0 {
-                    process().cpuid.xcr0()
-                } else {
-                    0
-                };
-                self.context.gpr[Gpr::Rax.index()] = value as u32 as u64;
-                self.context.gpr[Gpr::Rdx.index()] = (value >> 32) as u32 as u64;
                 true
             }
             Some(ExitTag::IntegerDivide) => {

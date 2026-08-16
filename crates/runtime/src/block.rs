@@ -50,8 +50,6 @@ pub enum ExitTag {
     Syscall = 10,
     /// Backend requests frontend CPUID emulation with EAX/ECX as inputs.
     Cpuid = 11,
-    /// Backend requests frontend XGETBV emulation with ECX as the index.
-    Xgetbv = 12,
     /// Backend requests exact integer division by `arg1`, described by `reserved`.
     IntegerDivide = 13,
     /// Backend requests an environment-defined operation. The operation identifier is in
@@ -92,7 +90,6 @@ impl ExitTag {
             9 => Some(Self::Debug),
             10 => Some(Self::Syscall),
             11 => Some(Self::Cpuid),
-            12 => Some(Self::Xgetbv),
             13 => Some(Self::IntegerDivide),
             14 => Some(Self::EnvironmentCall),
             15 => Some(Self::Xsave),

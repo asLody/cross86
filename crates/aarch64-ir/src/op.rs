@@ -2905,6 +2905,11 @@ aarch64_ir_macros::define_ops! {
     #[aux(order: crate::TimestampOrder)]
     ReadTimestamp() -> (value);
 
+    // Process-wide XCR0 image published by the runtime before guest entry, so
+    // XGETBV can read it without returning to the frontend.
+    #[state]
+    ReadXcr0() -> (value: I64);
+
     #[state]
     #[implicit_nzcv_clobber]
     #[aux(kind: crate::RandomKind)]

@@ -308,13 +308,6 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             },
             transfer: Transfer::None,
         },
-        InstClass::Xgetbv => Flow::Jump {
-            target: Target::Exit {
-                reason: ExitReason::Xgetbv,
-                value: ExitValue::Guest(last.next_ip()),
-            },
-            transfer: Transfer::None,
-        },
         InstClass::Xsave(format) => Flow::Jump {
             target: Target::Exit {
                 reason: ExitReason::Xsave(format),

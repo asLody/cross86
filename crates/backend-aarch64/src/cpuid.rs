@@ -301,6 +301,16 @@ impl CpuidTable {
         u64::from(self.run(0x0d, 0).eax & 0b111)
     }
 
+    /// XCR0 value exposed through XGETBV, or zero when OSXSAVE is unavailable.
+    ///
+    /// A valid XCR0 always has the x87 bit set, so zero is an unambiguous
+    /// sentinel for the instruction's #UD condition.
+    #[must_use]
+    pub fn xgetbv_xcr0(&self) -> u64 {
+        let osxsave = self.run(0x01, 0).ecx & (1 << 27) != 0;
+        if osxsave { self.xcr0() } else { 0 }
+    }
+
     fn has(&self, f: HostFeatures) -> u32 {
         u32::from(self.features.contains(f))
     }
@@ -841,6 +851,15 @@ mod tests {
     }
 
     #[test]
+    fn xgetbv_value_follows_osxsave_exposure() {
+        let baseline = CpuidTable::new(HostFeatures::empty(), 1, TscClock::raw());
+        assert_eq!(baseline.xgetbv_xcr0(), 0);
+
+        let avx = CpuidTable::new(HostFeatures::AVX, 1, TscClock::raw());
+        assert_eq!(avx.xgetbv_xcr0(), 0b111);
+    }
+
+    #[test]
     fn guest_feature_overrides_clear_fixed_sse_bits() {
         let overrides = CpuidFeatureOverrides::parse(b"-SSSE3,-SSE4.1,-SSE2").unwrap();
         let table =
@@ -887,6 +906,7 @@ mod tests {
         assert_eq!(leaf0d2.ecx, 0);
         assert_eq!(leaf0d2.edx, 0);
         assert_eq!(table.xcr0(), 0b011);
+        assert_eq!(table.xgetbv_xcr0(), 0b011);
     }
 
     #[test]

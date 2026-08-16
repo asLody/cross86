@@ -144,6 +144,7 @@ where
     /// Immutable per-process values cached at construction so the hot loop
     /// does not take the process lock every block/syscall.
     cpuid_table_ptr: u64,
+    xcr0: u64,
     guest_mode: GuestMode,
     trace_shared: Option<alloc::sync::Arc<snap::TraceShared>>,
 }
@@ -427,6 +428,7 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
         thread: LinuxThread,
     ) -> Self {
         let cpuid_table_ptr = process.cpuid_table_ptr();
+        let xcr0 = unsafe { &*(cpuid_table_ptr as *const CpuidTable) }.xgetbv_xcr0();
         let guest_mode = process.guest_mode();
         let trace_shared = process.trace_shared();
         Self {
@@ -436,6 +438,7 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
             thread_engine: engine.new_thread_with_callret(thread, guarded_callret_stack()),
             host_fault_thread: LinuxHostFaultThread::default(),
             cpuid_table_ptr,
+            xcr0,
             guest_mode,
             trace_shared,
         }
@@ -679,6 +682,7 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 }
             }
             guest_context.runtime.cpuid_table_ptr = self.cpuid_table_ptr;
+            guest_context.backend.xcr0 = self.xcr0;
             let fault_scope = self
                 .host_fault_thread
                 .enter_guest_execution_scope(
@@ -747,7 +751,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                     ExitTag::Trap
                         | ExitTag::Syscall
                         | ExitTag::Cpuid
-                        | ExitTag::Xgetbv
                         | ExitTag::Xsave
                         | ExitTag::Xrstor
                         | ExitTag::StateSave
@@ -777,7 +780,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                     ExitTag::Trap
                         | ExitTag::Syscall
                         | ExitTag::Cpuid
-                        | ExitTag::Xgetbv
                         | ExitTag::Xsave
                         | ExitTag::Xrstor
                         | ExitTag::StateSave
@@ -799,20 +801,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         cross86_cpuid_helper(guest_context, 0);
                     }
                     continue;
-                }
-                ExitTag::Xgetbv => {
-                    if guest_context.gpr[Gpr::Rcx.index()] == 0 {
-                        let table = unsafe { &*(self.cpuid_table_ptr as *const CpuidTable) };
-                        guest_context.gpr[Gpr::Rax.index()] = table.xcr0();
-                        guest_context.gpr[Gpr::Rdx.index()] = 0;
-                        continue;
-                    }
-                    let fault = SynchronousFault::exception(TrapVector::Gp);
-                    guest_context.rip = execution.exit_record.rip;
-                    execution.exit_record =
-                        ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
-                    execution.synchronous_fault = Some(fault);
-                    return Ok(LinuxRunState::Fault(execution));
                 }
                 ExitTag::Xsave | ExitTag::Xrstor => {
                     let address = execution.exit_record.arg1;

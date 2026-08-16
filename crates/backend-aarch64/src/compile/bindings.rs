@@ -226,6 +226,10 @@ impl StateBindings for ContextBindings {
         )
     }
 
+    fn xcr0(&self) -> Option<StateOffset> {
+        state_offset(GuestContextLayout::XCR0)
+    }
+
     fn segment_limit(&self) -> Option<RuntimeCallBinding> {
         Some(RuntimeCallBinding::new(
             state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,

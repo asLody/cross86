@@ -902,6 +902,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 .is_some_and(|slot| state_type(superblock.mode, slot) == operand_types(0)),
             Opcode::SetFpMode => operand_types(0) == Some(Type::I32),
             Opcode::ReadTimestamp => result_types(0) == Some(Type::I64),
+            Opcode::ReadXcr0 => result_types(0) == Some(Type::I64),
             Opcode::ReadRandom => {
                 result_types(0) == Some(Type::I64) && result_types(1) == Some(Type::I32)
             }

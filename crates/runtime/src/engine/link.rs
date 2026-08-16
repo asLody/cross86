@@ -113,7 +113,6 @@ where
             exit_tag,
             ExitTag::Syscall
                 | ExitTag::Cpuid
-                | ExitTag::Xgetbv
                 | ExitTag::Xsave
                 | ExitTag::Xrstor
                 | ExitTag::StateSave

@@ -110,7 +110,6 @@ pub enum ExitReason {
     Return,
     Syscall(SyscallAbi),
     Cpuid,
-    Xgetbv,
     Xsave(XsaveFormat),
     Xrstor,
     StateSave(LegacyStateFormat),

@@ -728,6 +728,7 @@ fn run_single_case(
     {
         let cpuid = CpuidTable::new(profile.host_features, 1, profile.options.tsc);
         guest.runtime.cpuid_table_ptr = (&cpuid as *const CpuidTable) as u64;
+        guest.backend.xcr0 = cpuid.xgetbv_xcr0();
         let stop_on_first_exit = config.expect_exit.is_some();
         let mut report = None;
         for step in 0..MAX_CASE_BLOCK_EXECUTIONS {

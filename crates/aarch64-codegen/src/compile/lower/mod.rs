@@ -1196,6 +1196,7 @@ fn emit_instruction<B: StateBindings>(
             WriteState(value) -> () { ctx.write_state(bindings, value) }
             SetFpMode(mxcsr) -> () { ctx.set_fp_mode(mxcsr) }
             ReadTimestamp() -> (value) { ctx.read_timestamp(value) }
+            ReadXcr0() -> (value) { ctx.read_xcr0(bindings, value) }
             ReadRandom() -> (value, success) { ctx.read_random(value, success) }
             LoadSegmentLimit(selector) -> (limit, success) {
                 ctx.load_segment_limit(bindings, limit, success, selector)

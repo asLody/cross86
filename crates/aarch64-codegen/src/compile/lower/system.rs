@@ -123,6 +123,24 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(dst, spill)
     }
 
+    pub(super) fn read_xcr0<B: StateBindings>(
+        &mut self,
+        bindings: &B,
+        result: ValueId,
+    ) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            return Ok(());
+        }
+        let offset = bindings.xcr0().ok_or(CompileError::InvalidStateRegisters)?;
+        let offset = i64::from(offset.get());
+        let (dst, spill) = self.output(result)?;
+        let state = self.emitter.config.state_base;
+        jit!(self.writer();
+            ldr X(dst.index()), [X(state.index()), #offset]
+        )?;
+        self.finish(dst, spill)
+    }
+
     pub(super) fn read_random(
         &mut self,
         value: ValueId,

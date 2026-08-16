@@ -1728,7 +1728,6 @@ fn emit_exit_record(
     let has_continuation = matches!(
         exit.reason(),
         ExitReason::Cpuid
-            | ExitReason::Xgetbv
             | ExitReason::Xsave(_)
             | ExitReason::Xrstor
             | ExitReason::StateSave(_)
@@ -1994,7 +1993,6 @@ fn exit_tag(exit: CompiledExit, decoded: &DecodedSuperBlock) -> ExitTag {
         ExitReason::Return => ExitTag::Ret,
         ExitReason::Syscall(_) => ExitTag::Syscall,
         ExitReason::Cpuid => ExitTag::Cpuid,
-        ExitReason::Xgetbv => ExitTag::Xgetbv,
         ExitReason::Xsave(_) => ExitTag::Xsave,
         ExitReason::Xrstor => ExitTag::Xrstor,
         ExitReason::StateSave(_) => ExitTag::StateSave,
