@@ -60,8 +60,11 @@ const ABI_ARG1: u8 = 1;
 const ABI_ARG2: u8 = 2;
 const ALLOCATABLE_GPRS: u32 = JIT_ABI.codegen.allocatable_gprs;
 const SCRATCH_GPRS: u32 = JIT_ABI.codegen.scratch_gprs;
-const INLINE_CACHE_PATCH_WORDS: u8 = 8;
-const INLINE_CALL_PATCH_WORDS: u8 = 12;
+// Six cache-probe instructions plus the terminal BR. Spill-frame closure
+// instructions are added separately once allocation determines the frame.
+const INLINE_CACHE_PATCH_WORDS: u8 = 7;
+// Dynamic calls add STR, LDR, ADR, STP, and BLR after the cache probe.
+const INLINE_CALL_PATCH_WORDS: u8 = 11;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
 
