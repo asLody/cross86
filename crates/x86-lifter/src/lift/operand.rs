@@ -377,6 +377,14 @@ impl LiftCtx<'_, '_> {
     }
 
     pub(super) fn effective_offset(&mut self, operand: u32) -> Result<(ValueId, Type), LiftError> {
+        self.effective_offset_as(operand, None)
+    }
+
+    pub(super) fn effective_offset_as(
+        &mut self,
+        operand: u32,
+        preferred: Option<Type>,
+    ) -> Result<(ValueId, Type), LiftError> {
         if self.inst.op_kind(operand) == OpKind::MemorySegRDI {
             let register = match self.mode {
                 aarch64_ir::GuestMode::X86 => Register::EDI,
@@ -390,7 +398,14 @@ impl LiftCtx<'_, '_> {
         if self.inst.op_kind(operand) != OpKind::Memory || self.inst.vsib().is_some() {
             return self.unsupported_operand(operand);
         }
-        let ty = self.address_int_type(operand)?;
+        let address_ty = self.address_int_type(operand)?;
+        let ty = match (address_ty, preferred) {
+            (Type::I64, Some(Type::I32)) => Type::I32,
+            (_, Some(preferred)) if preferred != address_ty => {
+                return Err(LiftError::UnsupportedType(preferred));
+            }
+            _ => address_ty,
+        };
         if self.inst.is_ip_rel_memory_operand() {
             let value = address_constant(self.inst.ip_rel_memory_address(), ty);
             return Ok((self.block.immediate(self.source, ty, value)?, ty));
@@ -404,10 +419,12 @@ impl LiftCtx<'_, '_> {
                     ip: self.inst.ip(),
                     operand,
                 })?;
-            if view.ty() != ty {
-                return self.unsupported_operand(operand);
-            }
-            value = Some(self.state.read_gpr(self.block, self.source, view)?);
+            let component = self.state.read_gpr(self.block, self.source, view)?;
+            value = Some(match (view.ty(), ty) {
+                (actual, expected) if actual == expected => component,
+                (Type::I64, Type::I32) => self.block.truncate(self.source, component, Type::I32)?,
+                _ => return self.unsupported_operand(operand),
+            });
         }
 
         let mut displacement = address_constant(self.inst.memory_displacement64(), ty);
@@ -418,10 +435,14 @@ impl LiftCtx<'_, '_> {
                     ip: self.inst.ip(),
                     operand,
                 })?;
-            if view.ty() != ty {
-                return self.unsupported_operand(operand);
-            }
             let index_value = self.state.read_gpr(self.block, self.source, view)?;
+            let index_value = match (view.ty(), ty) {
+                (actual, expected) if actual == expected => index_value,
+                (Type::I64, Type::I32) => {
+                    self.block.truncate(self.source, index_value, Type::I32)?
+                }
+                _ => return self.unsupported_operand(operand),
+            };
             let scale = self.inst.memory_index_scale();
             if !matches!(scale, 1 | 2 | 4 | 8) {
                 return self.unsupported_operand(operand);

@@ -289,6 +289,12 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             .logic(self.block, self.source, value, ty)
     }
 
+    pub(super) fn count_zero_flags(&mut self, value: ValueId, ty: Type) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .count_zeros(self.block, self.source, value, ty)
+    }
+
     pub(super) fn bzhi_flags(
         &mut self,
         result: ValueId,

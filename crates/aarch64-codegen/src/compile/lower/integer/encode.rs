@@ -195,37 +195,38 @@ pub(super) fn emit_carry(
     width: Width,
     dst: Option<Gpr>,
     lhs: Gpr,
-    rhs: Gpr,
+    rhs: Option<Gpr>,
 ) -> Result<(), AssembleError> {
+    let rhs = rhs.map_or(31, |register| u32::from(register.index()));
     match (subtract, set_flags, width, dst) {
         (false, false, Width::W32, Some(dst)) => {
-            jit!(writer; adc W(dst.index()), W(lhs.index()), W(rhs.index()))
+            jit!(writer; adc W(dst.index()), W(lhs.index()), W(rhs))
         }
         (false, false, Width::X64, Some(dst)) => {
-            jit!(writer; adc X(dst.index()), X(lhs.index()), X(rhs.index()))
+            jit!(writer; adc X(dst.index()), X(lhs.index()), X(rhs))
         }
         (true, false, Width::W32, Some(dst)) => {
-            jit!(writer; sbc W(dst.index()), W(lhs.index()), W(rhs.index()))
+            jit!(writer; sbc W(dst.index()), W(lhs.index()), W(rhs))
         }
         (true, false, Width::X64, Some(dst)) => {
-            jit!(writer; sbc X(dst.index()), X(lhs.index()), X(rhs.index()))
+            jit!(writer; sbc X(dst.index()), X(lhs.index()), X(rhs))
         }
         (false, true, Width::W32, Some(dst)) => {
-            jit!(writer; adcs W(dst.index()), W(lhs.index()), W(rhs.index()))
+            jit!(writer; adcs W(dst.index()), W(lhs.index()), W(rhs))
         }
         (false, true, Width::X64, Some(dst)) => {
-            jit!(writer; adcs X(dst.index()), X(lhs.index()), X(rhs.index()))
+            jit!(writer; adcs X(dst.index()), X(lhs.index()), X(rhs))
         }
         (true, true, Width::W32, Some(dst)) => {
-            jit!(writer; sbcs W(dst.index()), W(lhs.index()), W(rhs.index()))
+            jit!(writer; sbcs W(dst.index()), W(lhs.index()), W(rhs))
         }
         (true, true, Width::X64, Some(dst)) => {
-            jit!(writer; sbcs X(dst.index()), X(lhs.index()), X(rhs.index()))
+            jit!(writer; sbcs X(dst.index()), X(lhs.index()), X(rhs))
         }
-        (false, true, Width::W32, None) => jit!(writer; adcs WZR, W(lhs.index()), W(rhs.index())),
-        (false, true, Width::X64, None) => jit!(writer; adcs XZR, X(lhs.index()), X(rhs.index())),
-        (true, true, Width::W32, None) => jit!(writer; sbcs WZR, W(lhs.index()), W(rhs.index())),
-        (true, true, Width::X64, None) => jit!(writer; sbcs XZR, X(lhs.index()), X(rhs.index())),
+        (false, true, Width::W32, None) => jit!(writer; adcs WZR, W(lhs.index()), W(rhs)),
+        (false, true, Width::X64, None) => jit!(writer; adcs XZR, X(lhs.index()), X(rhs)),
+        (true, true, Width::W32, None) => jit!(writer; sbcs WZR, W(lhs.index()), W(rhs)),
+        (true, true, Width::X64, None) => jit!(writer; sbcs XZR, X(lhs.index()), X(rhs)),
         (_, false, _, None) => unreachable!("a flagless carry operation needs a result"),
     }
 }
@@ -537,5 +538,28 @@ mod tests {
             AluOp::Bic.select_immediate(Width::W32, 0x3f_fe00),
             Some((AluOp::And, i64::from(!0x3f_fe00_u32)))
         );
+    }
+
+    #[test]
+    fn carry_with_zero_rhs_uses_the_zero_register() {
+        let mut actual = [0; 1];
+        let mut writer = CodeWriter::new(&mut actual);
+        emit_carry(
+            &mut writer,
+            false,
+            false,
+            Width::W32,
+            Gpr::new(2),
+            Gpr::new(3).unwrap_or_else(|| panic!("w3 must exist")),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("ADC with WZR must encode: {error:?}"));
+
+        let mut expected = [0; 1];
+        let mut writer = CodeWriter::new(&mut expected);
+        jit!(writer; adc W(2), W(3), WZR)
+            .unwrap_or_else(|error| panic!("expected ADC must encode: {error:?}"));
+
+        assert_eq!(actual, expected);
     }
 }

@@ -873,6 +873,33 @@ fn production_entry_compiles_legacy_byte_shuffle() {
 }
 
 #[test]
+fn halfword_broadcast_shuffles_use_transpose_pairs() {
+    const VECTOR_REGISTER_MASK: u32 = 0x1f | (0x1f << 5) | (0x1f << 16);
+
+    let low = compile(&[
+        0xf2, 0x0f, 0x70, 0xc0, 0x00, // pshuflw xmm0,xmm0,0
+    ]);
+    let trn2_d = enc::trn2_vec(1, 3, 0, 0, 0) & !VECTOR_REGISTER_MASK;
+    assert!(
+        low.code_words()
+            .iter()
+            .any(|word| word & !VECTOR_REGISTER_MASK == trn2_d),
+        "low-half broadcast should merge the broadcast with the untouched high half using TRN2"
+    );
+
+    let high = compile(&[
+        0xf3, 0x0f, 0x70, 0xc0, 0xff, // pshufhw xmm0,xmm0,0xff
+    ]);
+    let trn1_d = enc::trn1_vec(1, 3, 0, 0, 0) & !VECTOR_REGISTER_MASK;
+    assert!(
+        high.code_words()
+            .iter()
+            .any(|word| word & !VECTOR_REGISTER_MASK == trn1_d),
+        "high-half broadcast should merge the untouched low half with the broadcast using TRN1"
+    );
+}
+
+#[test]
 fn loop_carried_high_half_shuffle_keeps_both_operands() {
     const EXT_Q8_MASK: u32 = 0xbfe0_fc00;
     const EXT_Q8: u32 = 0x2e00_4000;

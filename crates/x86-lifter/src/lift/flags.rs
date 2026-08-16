@@ -902,6 +902,31 @@ impl FlagState {
         Ok(())
     }
 
+    pub(super) fn count_zeros(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        value: ValueId,
+        ty: Type,
+    ) -> Result<(), LiftError> {
+        self.logic(block, source, value, ty)?;
+        let bits = ty.bit_width().ok_or(LiftError::UnsupportedType(ty))?;
+        let carry_bit = bits.trailing_zeros() as u8;
+        let width = block.immediate(source, ty, u64::from(bits))?;
+        let inverted = block.xor(source, value, width, ty)?;
+        let inverted = if ty == Type::I64 {
+            inverted
+        } else {
+            block.zero_extend(source, inverted, Type::I64)?
+        };
+        let control = RmifControl::new(carry_bit.wrapping_sub(1) & 63, 0b0010)
+            .unwrap_or_else(|| unreachable!("count-zero carry RMIF control is valid"));
+        block.rmif_nzcv(source, inverted, control)?;
+        self.cf_inverted = true;
+        self.use_native_recovery();
+        Ok(())
+    }
+
     pub(super) fn bzhi(
         &mut self,
         block: &mut BlockBuilder<'_>,

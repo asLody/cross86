@@ -486,7 +486,8 @@ impl LiftCtx<'_, '_> {
     pub(super) fn lea(&mut self) -> Result<(), LiftError> {
         self.require_operands(2)?;
         let dst = self.register_view(0)?;
-        let (value, ty) = self.effective_offset(1)?;
+        let preferred = (dst.ty() == Type::I32).then_some(Type::I32);
+        let (value, ty) = self.effective_offset_as(1, preferred)?;
         let value = self.resize(value, ty, dst.ty())?;
         self.state.write_gpr(self.block, self.source, dst, value)
     }

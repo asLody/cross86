@@ -45,11 +45,8 @@ impl LiftCtx<'_, '_> {
             }
         };
 
-        let zero = self.block.immediate(self.source, dst.ty(), 0)?;
-        let carry = self.icmp(input, zero, aarch64_ir::NzcvCondition::Equal)?;
         self.state.write_gpr(self.block, self.source, dst, value)?;
-        self.logic_flags(value, dst.ty())?;
-        self.write_carry(carry)
+        self.count_zero_flags(value, dst.ty())
     }
 
     pub(in crate::lift::instruction) fn population_count(&mut self) -> Result<(), LiftError> {

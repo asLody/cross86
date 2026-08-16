@@ -551,7 +551,11 @@ impl LowerCtx<'_, '_, '_> {
             .map(|value| self.output(value))
             .transpose()?;
         let lhs = self.input(lhs, width)?;
-        let rhs = self.input(rhs, width)?;
+        let rhs = if immediate(self.emitter.superblock, rhs) == Some(0) {
+            None
+        } else {
+            Some(self.input(rhs, width)?)
+        };
         emit_carry(
             &mut self.emitter.writer,
             subtract,

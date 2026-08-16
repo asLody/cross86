@@ -223,6 +223,43 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish_vector(dst, spill);
         }
 
+        if mask.element() == ElementSize::I16 {
+            let low_source = mask.lane(0);
+            let low_broadcast = low_source.is_some()
+                && (1..4).all(|lane| mask.lane(lane) == low_source)
+                && (4..8).all(|lane| mask.lane(lane) == Some(lane));
+            let high_source = mask.lane(4);
+            let high_broadcast = high_source.is_some()
+                && (0..4).all(|lane| mask.lane(lane) == Some(lane))
+                && (5..8).all(|lane| mask.lane(lane) == high_source);
+            if low_broadcast || high_broadcast {
+                let source_lane = if low_broadcast {
+                    low_source.unwrap_or_else(|| unreachable!("broadcast source exists"))
+                } else {
+                    high_source.unwrap_or_else(|| unreachable!("broadcast source exists"))
+                };
+                let fill = if dst == input {
+                    self.vector_scratch.take()?
+                } else {
+                    dst
+                };
+                let writer = self.writer();
+                jit!(writer;
+                    dup V(fill.index()).h8, V(input.index()).h8[source_lane]
+                )?;
+                if low_broadcast {
+                    jit!(writer;
+                        trn2 V(dst.index()).d2, V(fill.index()).d2, V(input.index()).d2
+                    )?;
+                } else {
+                    jit!(writer;
+                        trn1 V(dst.index()).d2, V(input.index()).d2, V(fill.index()).d2
+                    )?;
+                }
+                return self.finish_vector(dst, spill);
+            }
+        }
+
         let source_lane = mask
             .lane(0)
             .unwrap_or_else(|| unreachable!("shuffle masks contain at least two lanes"));

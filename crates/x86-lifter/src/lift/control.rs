@@ -28,9 +28,24 @@ impl LiftCtx<'_, '_> {
             let value = self.state.read_gpr(self.block, self.source, view)?;
             return Ok((self.widen(value, Type::I16, wide, signedness)?, None));
         }
+        if bits == 32 {
+            // Inserting EDX over the upper half of RAX forms EDX:EAX directly.
+            // The old high half of RAX is fully overwritten, avoiding separate
+            // zero-extension, shift, OR, and no-op sign-extension operations.
+            let low_register = match self.mode {
+                GuestMode::X86 => Register::EAX,
+                GuestMode::X86_64 => Register::RAX,
+            };
+            let low_view = self.gpr(low_register)?;
+            let high_view = self.gpr(Register::EDX)?;
+            let low = self.state.read_gpr(self.block, self.source, low_view)?;
+            let low = self.widen(low, low_view.ty(), Type::I64, Signedness::Unsigned)?;
+            let high = self.state.read_gpr(self.block, self.source, high_view)?;
+            let dividend = self.block.insert(self.source, low, high, Type::I64, 4)?;
+            return Ok((dividend, None));
+        }
         let (low, high, narrow) = match bits {
             16 => (Register::AX, Register::DX, Type::I16),
-            32 => (Register::EAX, Register::EDX, Type::I32),
             _ => (Register::RAX, Register::RDX, Type::I64),
         };
         debug_assert!(narrow == wide || bits < 64);
@@ -690,4 +705,40 @@ fn stack_view(mode: GuestMode) -> Result<GprView, LiftError> {
         GuestMode::X86_64 => Register::RSP,
     };
     GprView::from_register(mode, register).ok_or(LiftError::StateInvariant(StateSlot::Gpr(4)))
+}
+
+#[cfg(test)]
+mod tests {
+    use aarch64_ir::{GuestMode, MemoryOrder, Opcode};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    use crate::{DecodedBlock, LiftOptions, lift};
+
+    #[test]
+    fn x86_div_rm32_assembles_edx_eax_without_a_64_bit_guest_view() {
+        let instruction =
+            Decoder::with_ip(32, &[0xf7, 0xf1], 0x1000, DecoderOptions::NONE).decode();
+        let instructions = [instruction];
+        let blocks = [DecodedBlock::new(
+            &instructions,
+            crate::lift::BlockEntry::Primary,
+        )];
+        let ir = lift(
+            GuestMode::X86,
+            LiftOptions {
+                memory_order: MemoryOrder::Relaxed,
+                processor_id: 0,
+                strict_simd_alignment: false,
+                interrupt_polling: false,
+                software_interrupt_abi: crate::SoftwareInterruptAbi::Linux,
+            },
+            &blocks,
+        )
+        .unwrap_or_else(|error| panic!("32-bit DIV must lift: {error:?}"));
+
+        assert!(
+            ir.instructions()
+                .any(|(_, instruction)| instruction.opcode() == Opcode::UnsignedDivide)
+        );
+    }
 }
