@@ -1,6 +1,6 @@
 use aarch64_asm::{CodeWriter, enc};
 
-use crate::Gpr;
+use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass};
 
 use super::super::{CallClobbers, CompileError};
 
@@ -43,7 +43,9 @@ impl CallFrame {
             _ => unreachable!("native helpers return at most two GPR values"),
         };
 
-        15 + clobbers.gprs.len() as usize * 2 + clobbers.vectors.len() as usize * 2 + result_moves
+        15 + paired_transfer_words(clobbers.gprs.len())
+            + paired_transfer_words(clobbers.vectors.len())
+            + result_moves
     }
 
     pub(super) fn open(
@@ -62,24 +64,8 @@ impl CallFrame {
         debug_assert!(frame_size <= 4_095);
 
         writer.emit_word(enc::sub_imm(1, 31, 31, frame_size, 0))?;
-        for (slot, register) in clobbers.gprs.iter().enumerate() {
-            writer.emit_word(enc::str_uoff(
-                1,
-                u32::from(register.index()),
-                31,
-                u32::try_from(slot).unwrap_or_else(|_| unreachable!("GPR slot fits")),
-            ))?;
-        }
-        for (slot, register) in clobbers.vectors.iter().enumerate() {
-            writer.emit_word(enc::str_simd_uoff(
-                0,
-                2,
-                u32::from(register.index()),
-                31,
-                vector_offset / 16
-                    + u32::try_from(slot).unwrap_or_else(|_| unreachable!("vector slot fits")),
-            ))?;
-        }
+        save_gprs(writer, clobbers.gprs)?;
+        save_vectors(writer, clobbers.vectors, vector_offset)?;
         writer.emit_word(enc::mrs(30, NZCV))?;
         writer.emit_word(enc::str_uoff(1, 30, 31, nzcv_offset / 8))?;
         writer.emit_word(enc::mrs(30, FPCR))?;
@@ -138,29 +124,122 @@ impl CallFrame {
         ))?;
         writer.emit_word(enc::msr(FPSR, u32::from(work.index())))?;
 
-        for (slot, register) in self.clobbers.vectors.iter().enumerate() {
-            writer.emit_word(enc::ldr_simd_uoff(
-                0,
-                2,
-                u32::from(register.index()),
-                31,
-                self.vector_offset / 16
-                    + u32::try_from(slot).unwrap_or_else(|_| unreachable!("vector slot fits")),
-            ))?;
-        }
-        for (slot, register) in self.clobbers.gprs.iter().enumerate() {
-            if result_registers & (1 << register.index()) == 0 {
-                writer.emit_word(enc::ldr_uoff(
-                    1,
-                    u32::from(register.index()),
-                    31,
-                    u32::try_from(slot).unwrap_or_else(|_| unreachable!("GPR slot fits")),
-                ))?;
-            }
-        }
+        restore_vectors(writer, self.clobbers.vectors, self.vector_offset)?;
+        restore_gprs(writer, self.clobbers.gprs, result_registers)?;
         writer.emit_word(enc::add_imm(1, 31, 31, self.frame_size, 0))?;
         Ok(())
     }
+}
+
+fn save_gprs(
+    writer: &mut CodeWriter<'_>,
+    registers: RegisterSet<GprClass>,
+) -> Result<(), CompileError> {
+    for_register_pairs(registers, |slot, first, second| match second {
+        Some(second) => writer.emit_word(enc::stp_off(
+            1,
+            u32::from(first.index()),
+            u32::from(second.index()),
+            31,
+            slot as i32,
+        )),
+        None => writer.emit_word(enc::str_uoff(1, u32::from(first.index()), 31, slot)),
+    })
+}
+
+fn restore_gprs(
+    writer: &mut CodeWriter<'_>,
+    registers: RegisterSet<GprClass>,
+    results: u32,
+) -> Result<(), CompileError> {
+    for_register_pairs(registers, |slot, first, second| {
+        let first_result = results & (1 << first.index()) != 0;
+        let second_result = second.is_some_and(|register| results & (1 << register.index()) != 0);
+        match (first_result, second, second_result) {
+            (false, Some(second), false) => writer.emit_word(enc::ldp_off(
+                1,
+                u32::from(first.index()),
+                u32::from(second.index()),
+                31,
+                slot as i32,
+            )),
+            (false, _, _) => writer.emit_word(enc::ldr_uoff(1, u32::from(first.index()), 31, slot)),
+            (true, Some(second), false) => {
+                writer.emit_word(enc::ldr_uoff(1, u32::from(second.index()), 31, slot + 1))
+            }
+            _ => Ok(()),
+        }
+    })
+}
+
+fn save_vectors(
+    writer: &mut CodeWriter<'_>,
+    registers: RegisterSet<VectorClass>,
+    offset: u32,
+) -> Result<(), CompileError> {
+    let base = offset / 16;
+    for_register_pairs(registers, |slot, first, second| match second {
+        Some(second) => writer.emit_word(enc::stp_simd_off(
+            2,
+            u32::from(first.index()),
+            u32::from(second.index()),
+            31,
+            (base + slot) as i32,
+        )),
+        None => writer.emit_word(enc::str_simd_uoff(
+            0,
+            2,
+            u32::from(first.index()),
+            31,
+            base + slot,
+        )),
+    })
+}
+
+fn restore_vectors(
+    writer: &mut CodeWriter<'_>,
+    registers: RegisterSet<VectorClass>,
+    offset: u32,
+) -> Result<(), CompileError> {
+    let base = offset / 16;
+    for_register_pairs(registers, |slot, first, second| match second {
+        Some(second) => writer.emit_word(enc::ldp_simd_off(
+            2,
+            u32::from(first.index()),
+            u32::from(second.index()),
+            31,
+            (base + slot) as i32,
+        )),
+        None => writer.emit_word(enc::ldr_simd_uoff(
+            0,
+            2,
+            u32::from(first.index()),
+            31,
+            base + slot,
+        )),
+    })
+}
+
+fn for_register_pairs<C: RegisterClass>(
+    registers: RegisterSet<C>,
+    mut emit: impl FnMut(
+        u32,
+        Register<C>,
+        Option<Register<C>>,
+    ) -> Result<(), aarch64_asm::AssembleError>,
+) -> Result<(), CompileError> {
+    let mut registers = registers.iter();
+    let mut slot = 0;
+    while let Some(first) = registers.next() {
+        let second = registers.next();
+        emit(slot, first, second)?;
+        slot += if second.is_some() { 2 } else { 1 };
+    }
+    Ok(())
+}
+
+const fn paired_transfer_words(registers: u32) -> usize {
+    (registers as usize).div_ceil(2) * 2
 }
 
 pub(crate) fn emit_preserving_stub(
