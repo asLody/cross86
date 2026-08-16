@@ -106,23 +106,15 @@ impl Destination {
         }
     }
 
+    /// Store a read-modify-write result. Memory destinations always write back:
+    /// x86 performs the architectural RMW access even when the shift or rotate
+    /// count is zero, so a conditional store would skip fault and dirty-bit
+    /// side effects real hardware produces.
     pub(super) fn write_rmw(
         self,
         ctx: &mut LiftCtx<'_, '_>,
         result: ValueId,
-        active: Option<ValueId>,
     ) -> Result<(), LiftError> {
-        if let (Self::Memory(memory), Some(active)) = (self, active) {
-            ctx.block.store_mem_if(
-                ctx.source,
-                active,
-                result,
-                memory.address.base,
-                memory.address.index,
-                memory.address.operand,
-            )?;
-            return Ok(());
-        }
         self.write(ctx, result)
     }
 

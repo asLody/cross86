@@ -13,6 +13,22 @@ struct MaskedCount {
 }
 
 impl LiftCtx<'_, '_> {
+    /// Complete a zero-effective-count shift, rotate, or double shift.
+    ///
+    /// x86 still performs the architectural destination write at count zero:
+    /// memory destinations take the full read-modify-write access (verified on
+    /// real hardware: read-only destinations fault), and 32-bit register
+    /// destinations still write back and zero-extend. Only the value and flags
+    /// are unaffected, so the unchanged input is written through the normal
+    /// destination path.
+    fn write_zero_count(
+        &mut self,
+        dst: crate::lift::operand::Destination,
+        input: ValueId,
+    ) -> Result<(), LiftError> {
+        dst.write(self, input)
+    }
+
     pub(in crate::lift::instruction) fn shift(&mut self, op: ShiftSem) -> Result<(), LiftError> {
         self.require_operands(2)?;
         let dst = self.destination(0)?;
@@ -26,10 +42,11 @@ impl LiftCtx<'_, '_> {
             raw: shift_count,
             effective: _count,
             masked: flag_count,
-            active,
+            active: _,
             immediate,
         }) = self.masked_count(1, mask, mask)?
         else {
+            self.write_zero_count(dst, input)?;
             return Ok(());
         };
         let shift = match op {
@@ -50,7 +67,7 @@ impl LiftCtx<'_, '_> {
             }
             ShiftType::Ror => unreachable!("x86 scalar shifts do not rotate"),
         };
-        dst.write_rmw(self, value, active)?;
+        dst.write_rmw(self, value)?;
         if let Some(count) = immediate {
             return self.state.flags_mut().shift_immediate(
                 self.block,
@@ -94,6 +111,7 @@ impl LiftCtx<'_, '_> {
             ..
         }) = self.masked_count(2, mask, mask)?
         else {
+            self.write_zero_count(dst, input)?;
             return Ok(());
         };
         let source = self.read_operand(1, dst.ty())?;
@@ -143,7 +161,7 @@ impl LiftCtx<'_, '_> {
             ShiftSem::Right => ShiftType::Lsr,
             ShiftSem::RightSigned => unreachable!(),
         };
-        dst.write_rmw(self, value, active)?;
+        dst.write_rmw(self, value)?;
         self.state.flags_mut().shift_variable(
             self.block,
             self.source,
@@ -176,11 +194,12 @@ impl LiftCtx<'_, '_> {
         let Some(MaskedCount {
             effective: count,
             masked: flag_count,
-            active,
+            active: _,
             immediate,
             ..
         }) = self.masked_count(1, if bits == 64 { 0x3f } else { 0x1f }, u64::from(bits - 1))?
         else {
+            self.write_zero_count(dst, input)?;
             return Ok(());
         };
         let (value, direction) = match op {
@@ -196,7 +215,7 @@ impl LiftCtx<'_, '_> {
             ),
             RotateSem::ThroughCarryLeft | RotateSem::ThroughCarryRight => unreachable!(),
         };
-        dst.write_rmw(self, value, active)?;
+        dst.write_rmw(self, value)?;
         if let Some(count) = immediate {
             self.state.flags_mut().rotate_immediate(
                 self.block,
@@ -232,6 +251,7 @@ impl LiftCtx<'_, '_> {
             ..
         }) = self.rotate_carry_count(1, bits)?
         else {
+            self.write_zero_count(dst, input)?;
             return Ok(());
         };
 
@@ -243,7 +263,7 @@ impl LiftCtx<'_, '_> {
             self.block
                 .rotate_through_carry(self.source, input, count, carry, direction)?;
         let value = results[0];
-        dst.write_rmw(self, value, active)?;
+        dst.write_rmw(self, value)?;
 
         let condition = match active {
             Some(condition) => condition,
