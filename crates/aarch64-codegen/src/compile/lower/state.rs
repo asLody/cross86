@@ -3,9 +3,9 @@ use alloc::vec::Vec;
 use aarch64_asm::{CodeWriter, jit};
 use aarch64_ir::{InstId, StateSlot, Type, ValueId};
 
-use crate::{Gpr, GprClass, RegisterSet, VectorRegister};
+use crate::{Gpr, GprClass, RegisterSet, VectorClass, VectorRegister};
 
-use super::super::allocation::Location;
+use super::super::allocation::{Location, SpillSlot};
 use super::super::{CompileError, StateBinding, StateBindings, StateOffset};
 use super::copies::ParallelCopy;
 use super::integer::{
@@ -92,11 +92,12 @@ pub(super) fn write_batch<B: StateBindings>(
             Type::V128 => match vector_binding(bindings, slot, ty)? {
                 StateBinding::Register(destination) => {
                     emit_vector_store_run(emitter, &mut vector_stores)?;
-                    let source = resolve_vector(emitter, value)?;
+                    let source = resolve_vector_source(emitter, value)?;
+                    let source = load_vector_source(emitter, source, RegisterSet::EMPTY)?;
                     vector::emit_move(&mut emitter.writer, destination, source)?;
                 }
                 StateBinding::Memory(offset) => {
-                    let source = resolve_vector(emitter, value)?;
+                    let source = resolve_vector_source(emitter, value)?;
                     vector_stores.push(VectorStore { offset, source });
                 }
             },
@@ -142,7 +143,7 @@ pub(super) fn write_exit_state<B: StateBindings>(
                     emit_vector_store_run(emitter, &mut vector_stores)?;
                 }
                 StateBinding::Memory(offset) => {
-                    let source = resolve_vector(emitter, value)?;
+                    let source = resolve_vector_source(emitter, value)?;
                     vector_stores.push(VectorStore { offset, source });
                 }
             },
@@ -755,20 +756,47 @@ fn publish_gpr(
 }
 
 #[derive(Copy, Clone)]
-struct VectorStore {
-    offset: StateOffset,
-    source: VectorRegister,
+enum VectorSource {
+    Register(VectorRegister),
+    Spill(SpillSlot),
 }
 
-fn resolve_vector(
-    emitter: &mut Emitter<'_, '_>,
+#[derive(Copy, Clone)]
+struct VectorStore {
+    offset: StateOffset,
+    source: VectorSource,
+}
+
+/// Classifies the exit/batch store source without emitting any code. Spilled
+/// values keep their slot identity so the store run can place each reload
+/// immediately before the store that consumes it; resolving eagerly into a
+/// scratch register here would let a later reload of the same scratch
+/// register clobber an earlier, not-yet-stored value.
+fn resolve_vector_source(
+    emitter: &Emitter<'_, '_>,
     value: ValueId,
-) -> Result<VectorRegister, CompileError> {
+) -> Result<VectorSource, CompileError> {
     let stored = emitter.storage(value);
     match emitter.location(stored) {
-        Some(Location::Vector(register)) => Ok(register),
-        Some(Location::Spill(slot)) => {
-            let mut scratch = emitter.config.vectors.scratch;
+        Some(Location::Vector(register)) => Ok(VectorSource::Register(register)),
+        Some(Location::Spill(slot)) => Ok(VectorSource::Spill(slot)),
+        Some(Location::Gpr(_)) | None => Err(CompileError::InvalidValue(value)),
+    }
+}
+
+/// Returns the register used by a vector store, reloading a spilled source
+/// immediately before its consumer. `reserved` excludes the scratch already
+/// holding the paired value so one store run can fuse two spills into `stp`.
+/// Allocated and fixed-home registers never overlap the scratch bank.
+fn load_vector_source(
+    emitter: &mut Emitter<'_, '_>,
+    source: VectorSource,
+    reserved: RegisterSet<VectorClass>,
+) -> Result<VectorRegister, CompileError> {
+    match source {
+        VectorSource::Register(register) => Ok(register),
+        VectorSource::Spill(slot) => {
+            let mut scratch = emitter.config.vectors.scratch.difference(reserved);
             let register = scratch
                 .take_first()
                 .ok_or_else(CompileError::insufficient_scratch)?;
@@ -780,7 +808,6 @@ fn resolve_vector(
             )?;
             Ok(register)
         }
-        Some(Location::Gpr(_)) | None => Err(CompileError::InvalidValue(value)),
     }
 }
 
@@ -835,9 +862,10 @@ fn emit_vector_store_run(
         });
         if let Some(second) = pair {
             if simd_stp_offset_ok(first.offset.get()) {
+                let (left, right) = load_vector_pair(emitter, first.source, second.source)?;
                 let offset = i64::from(first.offset.get());
                 jit!(&mut emitter.writer;
-                    stp Q(first.source.index()), Q(second.source.index()), [X(base.index()), #offset]
+                    stp Q(left.index()), Q(right.index()), [X(base.index()), #offset]
                 )?;
                 index += 2;
                 continue;
@@ -868,20 +896,39 @@ fn emit_vector_store_run(
                     if right.offset.get().checked_sub(left.offset.get()) != Some(16) {
                         break;
                     }
+                    let (left, right) = load_vector_pair(emitter, left.source, right.source)?;
                     let offset = i64::from(relative);
                     jit!(&mut emitter.writer;
-                        stp Q(left.source.index()), Q(right.source.index()), [X(tmp.index()), #offset]
+                        stp Q(left.index()), Q(right.index()), [X(tmp.index()), #offset]
                     )?;
                     index += 2;
                 }
                 continue;
             }
         }
-        store_vector(&mut emitter.writer, base, first.offset, first.source)?;
+        let source = load_vector_source(emitter, first.source, RegisterSet::EMPTY)?;
+        store_vector(&mut emitter.writer, base, first.offset, source)?;
         index += 1;
     }
     stores.clear();
     Ok(())
+}
+
+/// Resolves both sources of a store pair into distinct registers. Two spilled
+/// sources take two different scratch registers; anything else needs at most
+/// one scratch reload.
+fn load_vector_pair(
+    emitter: &mut Emitter<'_, '_>,
+    left: VectorSource,
+    right: VectorSource,
+) -> Result<(VectorRegister, VectorRegister), CompileError> {
+    let left_register = load_vector_source(emitter, left, RegisterSet::EMPTY)?;
+    let reserved = match left {
+        VectorSource::Spill(_) => RegisterSet::EMPTY.with(left_register),
+        VectorSource::Register(_) => RegisterSet::EMPTY,
+    };
+    let right_register = load_vector_source(emitter, right, reserved)?;
+    Ok((left_register, right_register))
 }
 
 fn add_state_base(
@@ -905,7 +952,8 @@ fn publish_vector(
     value: ValueId,
     offset: StateOffset,
 ) -> Result<(), CompileError> {
-    let source = resolve_vector(emitter, value)?;
+    let source = resolve_vector_source(emitter, value)?;
+    let source = load_vector_source(emitter, source, RegisterSet::EMPTY)?;
     store_vector(
         &mut emitter.writer,
         emitter.config.state_base,

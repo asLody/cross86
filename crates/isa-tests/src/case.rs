@@ -44,6 +44,7 @@ pub struct CaseConfig {
     pub expect_fault: Option<FaultExpectation>,
     pub expect_exit: Option<String>,
     pub check_all: bool,
+    pub block_budget: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -248,6 +249,11 @@ fn parse_config_lines(lines: &[&str]) -> Result<CaseConfig, String> {
                 continue;
             }
 
+            if let Some(rest) = directive.strip_prefix("block_budget ") {
+                config.block_budget = Some(parse_block_budget(line_no, rest.trim())?);
+                continue;
+            }
+
             if let Some(rest) = directive.strip_prefix("guest_mode ") {
                 config.guest_mode = parse_guest_mode(line_no, rest.trim())?;
                 continue;
@@ -402,6 +408,25 @@ fn parse_guest_mode(line_no: usize, raw: &str) -> Result<GuestModeConfig, String
             "guest mode must be one of: x86, x86_64",
         )),
     }
+}
+
+fn parse_block_budget(line_no: usize, raw: &str) -> Result<(u16, u16), String> {
+    let (instructions, blocks) = raw
+        .split_once(',')
+        .ok_or_else(|| line_error(line_no, "block budget must be <instructions>,<blocks>"))?;
+    let parse = |value: &str, what: &str| {
+        let parsed = value.trim().parse::<u16>().map_err(|_| {
+            line_error(line_no, format!("block budget {what} must be a u16").as_str())
+        })?;
+        if parsed == 0 {
+            return Err(line_error(
+                line_no,
+                format!("block budget {what} must be non-zero").as_str(),
+            ));
+        }
+        Ok(parsed)
+    };
+    Ok((parse(instructions, "instructions")?, parse(blocks, "blocks")?))
 }
 
 fn parse_profile_predicate(line_no: usize, line: &str) -> Result<ProfilePredicate, String> {

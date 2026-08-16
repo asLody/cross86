@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{Aarch64Backend, HostFeatures, TranslationOptions, TsoMode};
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Instruction};
-use runtime::code::{CodeHeap, CodeHeapConfig, CodeHeapPlatform};
+use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig, CodeHeapPlatform};
 use runtime::compile::CodeSource;
 use runtime::context::{Gpr, GuestContext, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
 use runtime::execution::{Engine, EngineConfig, EngineThread, ExecutionResult, ExitRecord};
@@ -708,6 +708,13 @@ fn run_single_case(
         1,
         0,
     ));
+    let engine_config = match config.block_budget {
+        Some((instruction_limit, block_limit)) => engine_config.with_block_budget(BlockBudget {
+            instruction_limit,
+            block_limit,
+        }),
+        None => engine_config,
+    };
     let code_heap = CodeHeap::new(CodeHeapConfig::default(), platform);
     let engine: Engine<Arc<Aarch64Backend>, IsaTestsFrontend> =
         Engine::new(Arc::clone(&backend), frontend, engine_config, code_heap);
