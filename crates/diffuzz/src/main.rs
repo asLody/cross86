@@ -29,6 +29,7 @@ use iced_x86::{
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use runtime::code::BlockBudget;
 use runtime::frontend::GuestMode;
 
 const SSE_ESTIMATE_REL_TOLERANCE: f64 = 1.5 / 4096.0;
@@ -89,6 +90,10 @@ struct Cli {
     /// Maximum instructions per generated program.
     #[arg(long, default_value_t = 4)]
     max_insts: usize,
+
+    /// Override the cross86 JIT instruction budget for each compiled unit.
+    #[arg(long)]
+    block_instruction_limit: Option<u16>,
 
     /// Only run cross86 (no reference comparison).
     #[arg(long)]
@@ -222,6 +227,29 @@ enum TsoModeArg {
     Relaxed,
     Acqrel,
     Barriered,
+}
+
+fn replay_tso_mode(cli: &Cli) -> TsoMode {
+    match cli.tso_mode {
+        Some(TsoModeArg::Relaxed) => TsoMode::Relaxed,
+        Some(TsoModeArg::Acqrel) => TsoMode::AcqRel,
+        Some(TsoModeArg::Barriered) => TsoMode::Barriered,
+        None => TsoMode::Relaxed,
+    }
+}
+
+fn cross86_runner_options(cli: &Cli, tso_mode: TsoMode) -> Cross86RunnerOptions {
+    let block_budget =
+        cli.block_instruction_limit
+            .map_or(BlockBudget::DEFAULT, |instruction_limit| BlockBudget {
+                instruction_limit: instruction_limit.max(1),
+                ..BlockBudget::DEFAULT
+            });
+    Cross86RunnerOptions {
+        block_budget,
+        tso_mode,
+        ..Cross86RunnerOptions::default()
+    }
 }
 
 fn parse_bits(value: &str) -> Result<u32, String> {
@@ -961,10 +989,7 @@ fn main_inner() {
     };
     let effective_persistent =
         cli.persistent || cli.continuous || cli.preset == Some(Preset::StressGeneral);
-    let runner_options = Cross86RunnerOptions {
-        tso_mode: effective_tso,
-        ..Cross86RunnerOptions::default()
-    };
+    let runner_options = cross86_runner_options(&cli, effective_tso);
     let cross86_runner =
         diffuzz::cross86_runner::Cross86Runner::new_with_options(guest_mode, runner_options)
             .unwrap_or_else(|e| panic!("failed to initialize cross86 runner: {e}"));
@@ -2393,15 +2418,7 @@ fn replay_request(path: &Path, cli: &Cli, guest_mode: GuestMode, disasm: &Option
     eprintln!("program: {}", fmt_bytes_with_disasm(disasm, request_bytes));
     print_request_state(disasm, &request);
 
-    let runner_options = Cross86RunnerOptions {
-        tso_mode: match cli.tso_mode {
-            Some(TsoModeArg::Relaxed) => TsoMode::Relaxed,
-            Some(TsoModeArg::Acqrel) => TsoMode::AcqRel,
-            Some(TsoModeArg::Barriered) => TsoMode::Barriered,
-            None => TsoMode::Relaxed,
-        },
-        ..Cross86RunnerOptions::default()
-    };
+    let runner_options = cross86_runner_options(cli, replay_tso_mode(cli));
     let cross86_runner = Cross86Runner::new_with_options(guest_mode, runner_options)
         .unwrap_or_else(|e| panic!("failed to initialize cross86 runner: {e}"));
     let cross86 = cross86_runner
@@ -2764,15 +2781,7 @@ fn replay_corpus_mode(
         });
     }
 
-    let runner_options = Cross86RunnerOptions {
-        tso_mode: match cli.tso_mode {
-            Some(TsoModeArg::Relaxed) => TsoMode::Relaxed,
-            Some(TsoModeArg::Acqrel) => TsoMode::AcqRel,
-            Some(TsoModeArg::Barriered) => TsoMode::Barriered,
-            None => TsoMode::Relaxed,
-        },
-        ..Cross86RunnerOptions::default()
-    };
+    let runner_options = cross86_runner_options(cli, replay_tso_mode(cli));
     let cross86_runner = Cross86Runner::new_with_options(guest_mode, runner_options)
         .unwrap_or_else(|error| panic!("failed to initialize cross86 runner: {error}"));
     let mut cross86_cold_results = Vec::with_capacity(cases.len());
