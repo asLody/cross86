@@ -248,25 +248,27 @@ fn scan_block<const REVISIT: bool>(
             discard_flag_result(superblock, inst, instruction);
         }
 
-        if superblock.instructions[inst].opcode() == Opcode::TestNz
-            && IntegerSize::decode(instruction.aux()).is_some_and(|size| size.bits() < 32)
+        let current = superblock.instructions[inst];
+        if current.opcode() == Opcode::TestNz
+            && IntegerSize::decode(current.aux()).is_some_and(|size| size.bits() < 32)
             && required
                 .intersect(FlagMask::SF.union(FlagMask::CF))
                 .is_empty()
         {
-            superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
+            superblock.instructions[inst].replace_opcode(Opcode::TestZ, current.aux());
         }
 
-        *has_parity |= superblock.instructions[inst].opcode() == Opcode::Parity;
+        let current = superblock.instructions[inst];
+        *has_parity |= current.opcode() == Opcode::Parity;
 
         if matches!(
-            superblock.instructions[inst].opcode(),
+            current.opcode(),
             Opcode::Icmp | Opcode::SelectCmp | Opcode::SelectTest
         ) && required.intersect(NZCV).is_empty()
-            && let Some(control) = crate::NzcvControl::decode(instruction.aux())
+            && let Some(control) = crate::NzcvControl::decode(current.aux())
         {
             superblock.instructions[inst]
-                .replace_opcode(instruction.opcode(), control.discard_nzcv().encode());
+                .replace_opcode(current.opcode(), control.discard_nzcv().encode());
         }
 
         required = required.without(effects.write).union(effects.read);

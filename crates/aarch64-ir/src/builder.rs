@@ -316,6 +316,36 @@ impl<'a> BlockBuilder<'a, Open> {
         is_zero_extended(&self.owner.superblock, value)
     }
 
+    /// Promotes a plain `and` producer into its NZCV-setting form when the
+    /// producer belongs to the guest instruction currently being appended
+    /// (`source`). The flag publication for a 32/64-bit logic result otherwise
+    /// emits a compare against zero next to the operation; with the producer
+    /// itself flag-setting, that compare is redundant. Restricted to the same
+    /// guest instruction so the new NZCV clobber cannot cross another flag
+    /// producer within the block.
+    pub fn promote_and_with_flags(&mut self, value: ValueId, source: SourceId) -> bool {
+        let Some(record) = self.owner.superblock.values.get(value) else {
+            return false;
+        };
+        if !matches!(record.ty(), Type::I32 | Type::I64) {
+            return false;
+        }
+        let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+            return false;
+        };
+        let Some(instruction) = self.owner.superblock.instructions.get_mut(inst) else {
+            return false;
+        };
+        if instruction.opcode() != Opcode::And || instruction.source() != Some(source) {
+            return false;
+        }
+        instruction.replace_opcode(Opcode::AndWithFlags, instruction.aux());
+        self.properties = self
+            .properties
+            .union(Opcode::AndWithFlags.properties());
+        true
+    }
+
     /// Selects the AArch64 addressing form while the guest memory operation is built.
     #[must_use]
     pub fn select_memory(

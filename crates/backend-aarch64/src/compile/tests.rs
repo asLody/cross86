@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
-use aarch64_ir::FlagArithmetic;
+use aarch64_ir::{FlagArithmetic, Opcode};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
@@ -103,6 +103,19 @@ fn compile_with(
         .unwrap_or_else(|error| panic!("production compilation failed: {error}"))
 }
 
+fn lift(bytes: &[u8]) -> aarch64_ir::SuperBlock {
+    let rip = 0x1000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    backend
+        .compiler()
+        .lift(CompileRequest::new(rip), &Code { rip, bytes })
+        .unwrap_or_else(|error| panic!("production lifting failed: {error}"))
+}
+
 fn compile_error(bytes: &[u8]) -> crate::BackendError {
     let rip = 0x1000;
     let backend = Aarch64Backend::new(
@@ -114,6 +127,21 @@ fn compile_error(bytes: &[u8]) -> crate::BackendError {
         .compiler()
         .compile(CompileRequest::new(rip), &Code { rip, bytes })
         .expect_err("truncated instruction must not compile")
+}
+
+#[test]
+fn and_result_sets_native_flags_without_a_zero_compare() {
+    let ir = lift(&[
+        0x21, 0xd8, // and eax,ebx
+        0xc3, // ret
+    ]);
+    let opcodes = ir
+        .instructions()
+        .map(|(_, instruction)| instruction.opcode())
+        .collect::<Vec<_>>();
+
+    assert!(opcodes.contains(&Opcode::AndWithFlags));
+    assert!(!opcodes.contains(&Opcode::SubNzcv));
 }
 
 #[test]

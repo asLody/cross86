@@ -878,9 +878,16 @@ impl FlagState {
             value = block.truncate(source, value, Type::I32)?;
         }
         let pf = if matches!(ty, Type::I32 | Type::I64) && block.value_type(value) == Some(ty) {
-            let zero = block.immediate(source, ty, 0)?;
-            self.cf_inverted = true;
-            block.sub_with_flags(source, value, zero)?
+            if block.promote_and_with_flags(value, source) {
+                // ands leaves machine C at the architectural CF=0 of a logic
+                // operation, so the tracked carry is not inverted.
+                self.cf_inverted = false;
+                value
+            } else {
+                let zero = block.immediate(source, ty, 0)?;
+                self.cf_inverted = true;
+                block.sub_with_flags(source, value, zero)?
+            }
         } else {
             block.test_nz(source, value, value, integer_size(ty)?)?;
             self.cf_inverted = false;
