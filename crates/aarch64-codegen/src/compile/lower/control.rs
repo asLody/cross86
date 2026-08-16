@@ -399,12 +399,12 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
     ) -> Result<(), CompileError> {
         match (taken, skipped) {
             (BranchTarget::Exit { reason, target }, BranchTarget::Block(edge)) => {
-                let label = self.exit_label(block, true, terminator, reason, target);
+                let label = self.exit_label(block, true, terminator, reason, target, true);
                 self.reserve(branch, label)?;
                 self.emit_edge(edge, next)
             }
             (BranchTarget::Block(edge), BranchTarget::Exit { reason, target }) => {
-                let label = self.exit_label(block, false, terminator, reason, target);
+                let label = self.exit_label(block, false, terminator, reason, target, true);
                 self.reserve(branch.inverted(), label)?;
                 self.emit_edge(edge, next)
             }
@@ -418,9 +418,42 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                     target: skipped_target,
                 },
             ) => {
-                let taken = self.exit_label(block, true, terminator, taken_reason, taken_target);
-                let skipped =
-                    self.exit_label(block, false, terminator, skipped_reason, skipped_target);
+                let state_published = matches!(branch, Branch::Conditional(_))
+                    && matches!(taken_target, ExitTarget::None | ExitTarget::Guest(_))
+                    && matches!(skipped_target, ExitTarget::None | ExitTarget::Guest(_))
+                    && self
+                        .emitter
+                        .superblock
+                        .branch_flags(block, true)
+                        .next()
+                        .is_none()
+                    && self
+                        .emitter
+                        .superblock
+                        .branch_flags(block, false)
+                        .next()
+                        .is_none();
+                if state_published {
+                    // Register and memory state copies preserve NZCV, so static exits
+                    // can share them before selecting the target-specific stub.
+                    state::write_exit_state(self.emitter, self.bindings, block)?;
+                }
+                let taken = self.exit_label(
+                    block,
+                    true,
+                    terminator,
+                    taken_reason,
+                    taken_target,
+                    !state_published,
+                );
+                let skipped = self.exit_label(
+                    block,
+                    false,
+                    terminator,
+                    skipped_reason,
+                    skipped_target,
+                    !state_published,
+                );
                 self.reserve(branch, taken)?;
                 self.reserve(Branch::Always, skipped)
             }
@@ -435,6 +468,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         terminator: Terminator,
         reason: ExitReason,
         target: ExitTarget,
+        write_state: bool,
     ) -> Label {
         let id = ExitStubId(self.exit_stubs.len());
         self.exit_stubs.push(ExitStub {
@@ -443,6 +477,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             terminator,
             reason,
             target,
+            write_state,
         });
         Label::ExitStub(id)
     }
@@ -615,7 +650,9 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             self.exit_stub_offsets[index] = Some(self.emitter.writer.pos());
             self.emitter.mark_source(stub.terminator.source())?;
             state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
-            state::write_exit_state(self.emitter, self.bindings, stub.source)?;
+            if stub.write_state {
+                state::write_exit_state(self.emitter, self.bindings, stub.source)?;
+            }
             if stub.terminator.exit_carry_inverted() {
                 flags::emit_carry_invert(self.emitter)?;
             }
@@ -736,6 +773,7 @@ struct ExitStub {
     terminator: Terminator,
     reason: ExitReason,
     target: ExitTarget,
+    write_state: bool,
 }
 
 #[derive(Copy, Clone)]

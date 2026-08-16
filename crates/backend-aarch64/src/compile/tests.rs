@@ -1297,6 +1297,39 @@ fn compiles_libgcc_boolean_normalization_block() {
 }
 
 #[test]
+fn static_conditional_exits_share_guest_state_publication() {
+    let output = compile(&[
+        0x4c, 0x89, 0xe7, // mov rdi,r12
+        0x48, 0x8b, 0x41, 0x10, // mov rax,[rcx+0x10]
+        0x48, 0xc1, 0xef, 0x0c, // shr rdi,0xc
+        0x48, 0x89, 0xfe, // mov rsi,rdi
+        0x48, 0x31, 0xc6, // xor rsi,rax
+        0x48, 0x39, 0xc7, // cmp rdi,rax
+        0x74, 0x10, // je outside the supplied window
+    ]);
+    const MOV_REGISTER_MASK: u32 = 0xffe0_ffe0;
+    const MOV_REGISTER: u32 = 0xaa00_03e0;
+    let state_registers = [
+        JIT_ABI.guest.gprs[0],
+        JIT_ABI.guest.gprs[6],
+        JIT_ABI.guest.gprs[7],
+    ];
+    let state_moves = output
+        .code_words()
+        .iter()
+        .filter(|word| {
+            **word & MOV_REGISTER_MASK == MOV_REGISTER
+                && state_registers.contains(&((**word & 0x1f) as u8))
+        })
+        .count();
+
+    assert_eq!(
+        state_moves, 3,
+        "both static exits should share one publication of modified guest GPRs"
+    );
+}
+
+#[test]
 fn production_entry_preserves_fault_boundary() {
     let output = compile(&[
         0xb8, 7, 0, 0, 0, // mov eax,7
