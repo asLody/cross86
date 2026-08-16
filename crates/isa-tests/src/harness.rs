@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(target_arch = "aarch64")]
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
-use backend_aarch64::{Aarch64Backend, HostFeatures, TranslationOptions, TsoMode};
+use backend_aarch64::{Aarch64Backend, HostFeatures, SemanticPolicy, TranslationOptions, TsoMode};
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Instruction};
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig, CodeHeapPlatform};
 use runtime::compile::CodeSource;
@@ -451,12 +451,15 @@ pub fn supports_low_address_x64_exact_maps() -> bool {
 
 pub fn default_profile_specs() -> Vec<ProfileSpec> {
     let host = detect_host_features();
+    // ISA cases compare complete architectural state, including state
+    // delivered at synchronous fault boundaries.
     vec![
         ProfileSpec {
             id: "acqrel",
             options: TranslationOptions {
                 tso_mode: TsoMode::AcqRel,
                 strict_simd_alignment: true,
+                semantics: SemanticPolicy::precise(),
                 ..TranslationOptions::default()
             },
             host_features: host,
@@ -466,6 +469,7 @@ pub fn default_profile_specs() -> Vec<ProfileSpec> {
             options: TranslationOptions {
                 tso_mode: TsoMode::Barriered,
                 strict_simd_alignment: true,
+                semantics: SemanticPolicy::precise(),
                 ..TranslationOptions::default()
             },
             host_features: host,
@@ -475,6 +479,7 @@ pub fn default_profile_specs() -> Vec<ProfileSpec> {
             options: TranslationOptions {
                 tso_mode: TsoMode::Relaxed,
                 strict_simd_alignment: true,
+                semantics: SemanticPolicy::precise(),
                 ..TranslationOptions::default()
             },
             host_features: host,
