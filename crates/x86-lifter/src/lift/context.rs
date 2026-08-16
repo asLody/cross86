@@ -332,6 +332,12 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             .set_carry(self.block, self.source, value)
     }
 
+    pub(super) fn write_carry_bit_zero(&mut self, value: ValueId) -> Result<(), LiftError> {
+        self.state
+            .flags_mut()
+            .set_carry_bit_zero(self.block, self.source, value)
+    }
+
     pub(super) fn invert_carry(&mut self) -> Result<(), LiftError> {
         self.state.flags_mut().complement_carry()
     }

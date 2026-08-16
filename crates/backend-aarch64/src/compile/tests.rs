@@ -505,6 +505,39 @@ fn overwritten_carry_does_not_need_its_producer_for_recovery() {
 }
 
 #[test]
+fn register_bit_test_uses_native_shift_mask_and_direct_rmif() {
+    let bytes = [
+        0xb9, 0x98, 0xfb, 0xff, 0xff, // mov ecx,0xfffffb98
+        0x0f, 0xa3, 0xc1, // bt ecx,eax
+        0x72, 0x10, // jb outside the supplied window
+    ];
+    let ir = lift(&bytes);
+    assert!(
+        !ir.instructions()
+            .any(|(_, instruction)| instruction.opcode() == Opcode::And),
+        "32-bit BT register indices should use the native variable-shift mask"
+    );
+
+    let output = compile_with(
+        &bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::FLAGM,
+        TranslationOptions::default(),
+    );
+    const RMIF_REGISTER_MASK: u32 = 0x1f << 5;
+    let direct_carry = enc::rmif(0, 63, 0b0010) & !RMIF_REGISTER_MASK;
+    assert_eq!(
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !RMIF_REGISTER_MASK == direct_carry)
+            .count(),
+        1,
+        "BT should transfer shifted bit zero directly into native carry"
+    );
+}
+
+#[test]
 fn mxcsr_read_starts_a_new_compilation_unit() {
     let output = compile(&[
         0x0f, 0x58, 0xc1, // addps xmm0, xmm1

@@ -1252,6 +1252,30 @@ impl FlagState {
         Ok(())
     }
 
+    pub(super) fn set_carry_bit_zero(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        value: ValueId,
+    ) -> Result<(), LiftError> {
+        let ty = block
+            .value_type(value)
+            .ok_or(LiftError::StateInvariant(aarch64_ir::StateSlot::Flags))?;
+        let value = match ty {
+            Type::I8 | Type::I16 | Type::I32 => {
+                block.zero_extend(source, value, Type::I64)?
+            }
+            Type::I64 => value,
+            _ => return Err(LiftError::UnsupportedType(ty)),
+        };
+        let control = RmifControl::new(63, 0b0010)
+            .unwrap_or_else(|| unreachable!("bit-zero carry RMIF control is valid"));
+        block.rmif_nzcv(source, value, control)?;
+        self.cf_inverted = false;
+        self.use_native_recovery();
+        Ok(())
+    }
+
     pub(super) fn complement_carry(&mut self) -> Result<(), LiftError> {
         self.cf_inverted = !self.cf_inverted;
         self.use_native_recovery();

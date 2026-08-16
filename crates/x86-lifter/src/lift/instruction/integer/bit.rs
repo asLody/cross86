@@ -38,8 +38,14 @@ impl LiftCtx<'_, '_> {
             }
             let destination = self.destination(0)?;
             let value = destination.read(self)?;
-            let mask = self.block.immediate(self.source, ty, u64::from(bits - 1))?;
-            let index = self.block.and(self.source, raw_index, mask, ty)?;
+            // AArch64 W/X register shifts already apply the low-5/low-6-bit
+            // masking required by 32- and 64-bit x86 register operands.
+            let index = if bits < 32 {
+                let mask = self.block.immediate(self.source, ty, u64::from(bits - 1))?;
+                self.block.and(self.source, raw_index, mask, ty)?
+            } else {
+                raw_index
+            };
             if let Some(updated) = self.update_bit(operation, value, index, ty)? {
                 destination.write(self, updated)?;
             }
@@ -49,10 +55,7 @@ impl LiftCtx<'_, '_> {
         let shifted = self
             .block
             .shift_right(self.source, value, index, value_ty)?;
-        let one = self.block.immediate(self.source, value_ty, 1)?;
-        let carry = self.block.and(self.source, shifted, one, value_ty)?;
-        let carry = self.resize(carry, value_ty, Type::I32)?;
-        self.write_carry(carry)
+        self.write_carry_bit_zero(shifted)
     }
 
     fn update_memory_bit(
