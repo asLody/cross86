@@ -493,8 +493,37 @@ impl LiftCtx<'_, '_> {
             },
         )?;
         let address = self.effective_address(0)?;
-        self.block
-            .x87_store_environment(self.source, address, field_size)?;
+        let control = self.state.x87_control(self.block)?;
+        let status = self.block.x87_read_status(self.source)?;
+        let tags = self.block.x87_read_tag_word(self.source)?;
+        let zero = self.block.immediate(self.source, Type::I16, 0)?;
+        let mut fields = [control, status, tags, zero, zero, zero, zero];
+        if field_size == AccessSize::Dword {
+            let reserved = self.block.immediate(self.source, Type::I32, 0xffff_0000)?;
+            for field in &mut fields[..3] {
+                let value = self.block.zero_extend(self.source, *field, Type::I32)?;
+                *field = self.block.or(self.source, value, reserved, Type::I32)?;
+            }
+            fields[3] = self.block.immediate(self.source, Type::I32, 0)?;
+            fields[4] = fields[3];
+            fields[5] = fields[3];
+            fields[6] = reserved;
+        }
+        for (index, value) in fields.into_iter().enumerate() {
+            let field_address = if index == 0 {
+                address
+            } else {
+                self.offset_address(address, u64::from(field_size.bytes()) * index as u64)?
+            };
+            let field_address = self.temporal_address_mode(field_address, field_size)?;
+            self.block.store_mem(
+                self.source,
+                value,
+                field_address.base,
+                field_address.index,
+                field_address.operand,
+            )?;
+        }
 
         let control = self.state.x87_control(self.block)?;
         let exception_masks = self.block.immediate(self.source, Type::I16, 0x003f)?;

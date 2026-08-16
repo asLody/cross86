@@ -147,6 +147,7 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::X87ClearTags
         | Opcode::X87ReadStack
         | Opcode::X87ReadStatus
+        | Opcode::X87ReadTagWord
         | Opcode::X87WriteStatus
         | Opcode::X87WriteControl
         | Opcode::X87CheckExceptions
@@ -175,7 +176,6 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::X87StoreExtended
         | Opcode::X87StorePackedBcd
         | Opcode::X87LoadEnvironment
-        | Opcode::X87StoreEnvironment
         | Opcode::X87LoadInteger
         | Opcode::X87StoreInteger
         | Opcode::X87ConditionalMove
@@ -1314,7 +1314,6 @@ fn emit_instruction<B: StateBindings>(
             X87LoadEnvironment(address) -> (control) {
                 ctx.x87_load_environment(bindings, address, control)
             }
-            X87StoreEnvironment(address) -> () { ctx.x87_store_environment(bindings, address) }
             X87LoadInteger(value) -> () { ctx.x87_load_integer(bindings, value) }
             X87StoreInteger(address) -> () { ctx.x87_store_integer(bindings, address) }
             X87Stack() -> () { ctx.x87_stack(bindings) }
@@ -1323,6 +1322,7 @@ fn emit_instruction<B: StateBindings>(
             MmxWrite(value) -> () { ctx.mmx_write(bindings, value) }
             X87ReadStack() -> (value, valid) { ctx.x87_read_stack(bindings, value, valid) }
             X87ReadStatus() -> (value) { ctx.x87_read_status(bindings, value) }
+            X87ReadTagWord() -> (value) { ctx.x87_read_tag_word(bindings, value) }
             X87WriteStatus(value) -> () { ctx.x87_write_status(bindings, value) }
             X87WriteControl(value) -> () { ctx.x87_write_control(bindings, value) }
             X87CheckExceptions(status, control) -> () {

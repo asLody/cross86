@@ -36,11 +36,9 @@ pub mod x87_sub {
     pub const FBLD: u64 = 15;
     pub const FBSTP: u64 = 16;
     pub const FLDENV: u64 = 17; // 28-byte (32/64-bit protected mode)
-    pub const FNSTENV: u64 = 18; // 28-byte
     pub const FRSTOR: u64 = 19; // 108-byte (28 env + 80 ST regs)
     pub const FNSAVE: u64 = 20; // 108-byte
     pub const FLDENV16: u64 = 21; // 14-byte (16-bit real mode)
-    pub const FNSTENV16: u64 = 22;
     pub const FRSTOR16: u64 = 23; // 94-byte (14 env + 80 ST regs)
     pub const FNSAVE16: u64 = 24;
     pub const FLDCW: u64 = 25;
@@ -960,32 +958,6 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             c.x87_top = ((raw_status >> 11) & 7) as u8;
             c.fp_status = x87_synthesized_status_word(raw_status, c.fp_control, c.x87_top);
             c.x87_precise_valid = 0;
-        }
-        x87_sub::FNSTENV | x87_sub::FNSTENV16 => {
-            let addr = unsafe { (*ctx).runtime.exit.arg0 } as *mut u8;
-            let c = unsafe { &mut *ctx };
-            let is32 = sub == x87_sub::FNSTENV;
-            let stride = if is32 { 4usize } else { 2 };
-            let total = if is32 { 28usize } else { 14 };
-            for i in 0..total {
-                unsafe { *addr.add(i) = 0 };
-            }
-            if is32 {
-                for &idx in &[2usize, 3, 6, 7, 10, 11, 26, 27] {
-                    unsafe { *addr.add(idx) = 0xFF };
-                }
-            }
-            unsafe { write_le16(addr, c.fp_control) };
-            let sw = x87_synthesized_status_word(c.fp_status, c.fp_control, c.x87_top);
-            unsafe { write_le16(addr.add(stride), sw) };
-            let mut tw16 = 0u16;
-            for i in 0..8u8 {
-                if (c.x87_tag_abridged >> i) & 1 == 0 {
-                    tw16 |= 3 << (i * 2);
-                }
-            }
-            unsafe { write_le16(addr.add(stride * 2), tw16) };
-            c.fp_control = canonical_x87_control_word(c.fp_control | 0x003F);
         }
         x87_sub::FRSTOR | x87_sub::FRSTOR16 => {
             let addr = unsafe { (*ctx).runtime.exit.arg0 } as *const u8;

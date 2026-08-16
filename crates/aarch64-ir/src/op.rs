@@ -2821,12 +2821,6 @@ aarch64_ir_macros::define_ops! {
     X87StorePackedBcd(address: A) -> ();
 
     #[state]
-    #[writes_memory]
-    #[typevar(A: I32 | I64 | Address32 | Address64)]
-    #[aux(field_size: crate::AccessSize)]
-    X87StoreEnvironment(address: A) -> ();
-
-    #[state]
     #[aux(size: crate::AccessSize)]
     X87LoadInteger(value: I64) -> ();
 
@@ -2857,6 +2851,9 @@ aarch64_ir_macros::define_ops! {
 
     #[state]
     X87ReadStatus() -> (value: I16);
+
+    #[state]
+    X87ReadTagWord() -> (value: I16);
 
     #[state]
     X87WriteStatus(value: I16) -> ();

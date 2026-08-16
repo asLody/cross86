@@ -923,23 +923,6 @@ impl LowerCtx<'_, '_, '_> {
         self.x87_extended_memory(bindings, address, X87Helper::StorePackedBcd)
     }
 
-    pub(super) fn x87_store_environment<B: StateBindings>(
-        &mut self,
-        bindings: &B,
-        address: ValueId,
-    ) -> Result<(), CompileError> {
-        let field_size =
-            AccessSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !matches!(field_size, AccessSize::Word | AccessSize::Dword) {
-            return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        self.x87_extended_memory(
-            bindings,
-            address,
-            X87Helper::StoreEnvironment { field_size },
-        )
-    }
-
     pub(super) fn x87_load_environment<B: StateBindings>(
         &mut self,
         bindings: &B,
@@ -1508,6 +1491,34 @@ impl LowerCtx<'_, '_, '_> {
             eor W(summary.index()), W(summary.index()), #1;
             bfi W(dst.index()), W(summary.index()), #7, #1;
             bfi W(dst.index()), W(summary.index()), #15, #1
+        )?;
+        self.finish(dst, spill)
+    }
+
+    pub(super) fn x87_read_tag_word<B: StateBindings>(
+        &mut self,
+        bindings: &B,
+        result: ValueId,
+    ) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            return Ok(());
+        }
+        let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
+        let (dst, spill) = self.output(result)?;
+        let work = self.scratch.take()?;
+        let state = self.emitter.config.state_base;
+        let metadata_offset = i64::from(layout.metadata().get());
+        jit!(self.writer();
+            ldr W(dst.index()), [X(state.index()), #metadata_offset];
+            ubfx W(dst.index()), W(dst.index()), #8, #8;
+            orr W(work.index()), W(dst.index()), W(dst.index()), lsl #4;
+            and W(dst.index()), W(work.index()), #0x0f0f0f0f;
+            orr W(work.index()), W(dst.index()), W(dst.index()), lsl #2;
+            and W(dst.index()), W(work.index()), #0x33333333;
+            orr W(work.index()), W(dst.index()), W(dst.index()), lsl #1;
+            and W(dst.index()), W(work.index()), #0x55555555;
+            orr W(dst.index()), W(dst.index()), W(dst.index()), lsl #1;
+            eor W(dst.index()), W(dst.index()), #0xffff
         )?;
         self.finish(dst, spill)
     }

@@ -282,9 +282,6 @@ pub enum X87Helper {
     LoadInteger64,
     StoreExtended,
     StorePackedBcd,
-    StoreEnvironment {
-        field_size: aarch64_ir::AccessSize,
-    },
     StoreInteger,
     StoreFloat {
         size: aarch64_ir::AccessSize,

@@ -167,13 +167,6 @@ impl StateBindings for ContextBindings {
             X87Helper::LoadInteger64 => x87_sub::FILD_M64_SOFT,
             X87Helper::StoreExtended => x87_sub::FSTP_M80,
             X87Helper::StorePackedBcd => x87_sub::FBSTP,
-            X87Helper::StoreEnvironment {
-                field_size: AccessSize::Word,
-            } => x87_sub::FNSTENV16,
-            X87Helper::StoreEnvironment {
-                field_size: AccessSize::Dword,
-            } => x87_sub::FNSTENV,
-            X87Helper::StoreEnvironment { .. } => return None,
             X87Helper::StoreInteger => x87_sub::FIST_STORE_SOFT,
             X87Helper::StoreFloat {
                 size: aarch64_ir::AccessSize::Dword,
@@ -215,8 +208,7 @@ impl StateBindings for ContextBindings {
             | X87Helper::LoadPackedBcd
             | X87Helper::LoadEnvironment { .. }
             | X87Helper::StoreExtended
-            | X87Helper::StorePackedBcd
-            | X87Helper::StoreEnvironment { .. } => {
+            | X87Helper::StorePackedBcd => {
                 binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
             }
             X87Helper::LoadInteger64 => {
