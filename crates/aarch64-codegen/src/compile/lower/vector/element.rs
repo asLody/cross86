@@ -153,6 +153,12 @@ impl LowerCtx<'_, '_, '_> {
             }
             return self.finish_vector(dst, spill);
         }
+        if let Some(bytes) = rotation_bytes(mask) {
+            jit!(self.writer();
+                ext V(dst.index()).b16, V(input.index()).b16, V(input.index()).b16, bytes
+            )?;
+            return self.finish_vector(dst, spill);
+        }
         if is_rev64(mask) {
             match mask.element() {
                 ElementSize::I16 => jit!(self.writer();
@@ -793,6 +799,15 @@ fn is_rev64(mask: VectorShuffleMask) -> bool {
         ElementSize::I8 | ElementSize::I64 => return false,
     };
     (0..mask.lane_count()).all(|lane| mask.lane(lane) == Some(lane ^ (group_lanes - 1)))
+}
+
+fn rotation_bytes(mask: VectorShuffleMask) -> Option<u8> {
+    let lanes = mask.lane_count();
+    (1..lanes).find_map(|rotation| {
+        (0..lanes)
+            .all(|lane| mask.lane(lane) == Some((lane + rotation) % lanes))
+            .then_some(rotation << mask.element().log2_bytes())
+    })
 }
 
 fn widest_blend_lane(element: ElementSize, lane: u8, lanes: u16) -> (ElementSize, u8, u16) {

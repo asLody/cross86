@@ -1040,6 +1040,25 @@ fn vex_zero_reuses_the_low_vector_for_ymm_high_publication() {
 }
 
 #[test]
+fn pshufd_half_rotation_lowers_to_one_ext() {
+    let output = compile(&[
+        0x66, 0x0f, 0x70, 0xc1, 0x4e, // pshufd xmm0,xmm1,0x4e
+        0xc3, // ret
+    ]);
+    const REGISTER_MASK: u32 = 0x001f_03ff;
+    let ext = enc::ext_vec(1, 0, 0, 0, 8) & !REGISTER_MASK;
+    assert_eq!(
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !REGISTER_MASK == ext)
+            .count(),
+        1,
+        "PSHUFD 0x4e should rotate the two 64-bit halves with one EXT"
+    );
+}
+
+#[test]
 fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     let output = compile_with(
         &[
