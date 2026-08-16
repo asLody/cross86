@@ -17,10 +17,15 @@ launch_client() {
     local runtime="$client_root/ubuntu12_32/steam-runtime"
     local runtime_bins
     local runtime_libs
+    local guest_host_libs
     local -a cef_args
 
     runtime_bins="$("$runtime/setup.sh" --print-bin-path)"
     runtime_libs="$("$runtime/run.sh" --print-steam-runtime-library-paths)"
+    # The runtime helper inspects the AArch64 host and therefore misses the
+    # multiarch library roots used by cross86's x86 and x86-64 guests.
+    guest_host_libs=/lib/i386-linux-gnu:/usr/lib/i386-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu
+    runtime_libs="$guest_host_libs:$runtime_libs"
     if [[ "$client_full_mode" == 1 ]]; then
         cef_args=()
     else
@@ -108,7 +113,7 @@ kill -0 "$xvfb_pid" 2>/dev/null ||
     { echo "Xvfb failed to start" >&2; tail -40 "$xvfb_log" >&2; exit 1; }
 
 started_ns="$(date +%s%N)"
-setsid sudo -n unshare -n bash -c '
+setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     set -e
     ip link set lo up
     test -z "$(ip -4 route show default)"
@@ -134,7 +139,13 @@ launcher_pid=$!
 
 check_client() {
     if ! kill -0 "$launcher_pid" 2>/dev/null; then
-        echo "Steam exited during the compatibility check" >&2
+        if wait "$launcher_pid"; then
+            launcher_status=0
+        else
+            launcher_status=$?
+        fi
+        launcher_pid=
+        echo "Steam exited during the compatibility check (status $launcher_status)" >&2
         tail -80 "$steam_log" >&2
         exit 1
     fi

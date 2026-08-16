@@ -3836,6 +3836,7 @@ mod tests {
         request.gpr[Gpr::Rcx.index()] = 0;
         request.gpr[Gpr::Rdx.index()] = 0x5555_6666_7777_8888;
         request.gpr[Gpr::Rsp.index()] = guest_rsp(request.guest_mode);
+        request.rflags = 0x8d7;
         request.code_bytes[..2].copy_from_slice(&[0x0f, 0x01]); // xgetbv
         request.code_bytes[2] = 0xd0;
         request.code_len = 3;
@@ -3851,6 +3852,7 @@ mod tests {
         assert!(!response.faulted);
         assert_eq!(response.gpr[Gpr::Rax.index()], xcr0 & 0xffff_ffff);
         assert_eq!(response.gpr[Gpr::Rdx.index()], xcr0 >> 32);
+        assert_eq!(response.rflags & 0x8d5, request.rflags & 0x8d5);
     }
 
     #[test]
