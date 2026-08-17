@@ -605,6 +605,12 @@ impl LowerCtx<'_, '_, '_> {
         work: Gpr,
         update: UnalignedUpdate,
     ) -> Result<Option<CompiledLockScope>, CompileError> {
+        if !self.emitter.config.precise_unaligned_atomics {
+            return self
+                .unaligned_locked(access, size, base, old, work, update)
+                .map(Some);
+        }
+
         let scratch = self.scratch.checkpoint();
         let boundary = self.scratch.take()?;
         self.probe_atomic_write(access, base, old, work)?;
@@ -624,12 +630,6 @@ impl LowerCtx<'_, '_, '_> {
         let probed = self.writer().pos();
         patch_relocation(self.writer(), within_page, probed, BranchRelocKind::Tbz14)?;
         self.scratch.restore(scratch);
-
-        if !self.emitter.config.precise_unaligned_atomics {
-            return self
-                .unaligned_locked(access, size, base, old, work, update)
-                .map(Some);
-        }
 
         jit!(self.writer(); eor X(work.index()), X(base.index()), X(work.index()))?;
         let crossing = self.writer().pos();

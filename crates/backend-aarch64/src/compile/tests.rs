@@ -808,6 +808,7 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
     assert!(!precise.atomic_slow_paths.is_empty());
     assert!(!performance.atomic_slow_paths.is_empty());
     assert!(opt_out.atomic_slow_paths.is_empty());
+    assert!(performance.code_words().len() < precise.code_words().len());
     assert!(opt_out.code_words().len() < performance.code_words().len());
 
     let registers = 0x1f | (0x1f << 5) | (0x1f << 10);
