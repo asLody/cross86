@@ -66,6 +66,8 @@ pub(super) struct GuestState {
     flags: FlagState,
     mxcsr: Option<ValueId>,
     x87_control: Option<ValueId>,
+    previous_x87_status: Option<ValueId>,
+    next_x87_status: Option<ValueId>,
     fs_base: Option<ValueId>,
     gs_base: Option<ValueId>,
     direction_flag: Option<ValueId>,
@@ -92,6 +94,8 @@ impl GuestState {
             flags,
             mxcsr: None,
             x87_control: None,
+            previous_x87_status: None,
+            next_x87_status: None,
             fs_base: None,
             gs_base: None,
             direction_flag: None,
@@ -102,6 +106,7 @@ impl GuestState {
 
     pub(super) fn begin_instruction(&mut self, source: SourceId) {
         self.source = Some(source);
+        self.previous_x87_status = self.next_x87_status.take();
     }
 
     pub(super) const fn flags_mut(&mut self) -> &mut FlagState {
@@ -651,6 +656,14 @@ impl GuestState {
         let control = self.read_state(block, StateSlot::X87Control)?;
         self.x87_control = Some(control);
         Ok(control)
+    }
+
+    pub(super) fn remember_x87_status(&mut self, status: ValueId) {
+        self.next_x87_status = Some(status);
+    }
+
+    pub(super) fn take_previous_x87_status(&mut self) -> Option<ValueId> {
+        self.previous_x87_status.take()
     }
 
     pub(super) fn mxcsr(&mut self, block: &mut BlockBuilder<'_>) -> Result<ValueId, LiftError> {

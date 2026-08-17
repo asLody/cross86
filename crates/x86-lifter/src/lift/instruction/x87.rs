@@ -432,6 +432,9 @@ impl LiftCtx<'_, '_> {
         let control = self.state.x87_control(self.block)?;
         self.block
             .x87_check_exceptions(self.source, status, control)?;
+        if self.inst.mnemonic() == Mnemonic::Wait {
+            self.state.remember_x87_status(status);
+        }
         Ok(())
     }
 
@@ -494,7 +497,10 @@ impl LiftCtx<'_, '_> {
         )?;
         let address = self.effective_address(0)?;
         let control = self.state.x87_control(self.block)?;
-        let status = self.block.x87_read_status(self.source)?;
+        let status = match self.state.take_previous_x87_status() {
+            Some(status) => status,
+            None => self.block.x87_read_status(self.source)?,
+        };
         let tags = self.block.x87_read_tag_word(self.source)?;
         let zero = self.block.immediate(self.source, Type::I16, 0)?;
         let mut fields = [control, status, tags, zero, zero, zero, zero];

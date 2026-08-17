@@ -179,6 +179,20 @@ fn compiles_x87_copy_push() {
 }
 
 #[test]
+fn fstenv_reuses_status_computed_by_wait() {
+    let ir = lift(&[
+        0x9b, 0xd9, 0x34, 0x24, // fstenv [rsp]
+        0xc3, // ret
+    ]);
+    let status_reads = ir
+        .instructions()
+        .filter(|(_, instruction)| instruction.opcode() == Opcode::X87ReadStatus)
+        .count();
+
+    assert_eq!(status_reads, 1);
+}
+
+#[test]
 fn ftst_signals_invalid_and_uses_one_dynamic_exception_site() {
     let output = compile(&[
         0xd9, 0xe4, // ftst
