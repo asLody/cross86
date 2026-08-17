@@ -1231,7 +1231,6 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         self.scratch.restore(reset_scratch);
 
-        let compare_fpsr = self.scratch.take()?;
         let scratch = self.scratch.checkpoint();
         let vectors = self.vector_scratch.checkpoint();
         match predicate.kind() {
@@ -1266,9 +1265,10 @@ impl LowerCtx<'_, '_, '_> {
                 )?;
             }
         }
-        jit!(self.writer(); mrs X(compare_fpsr.index()), S3_3_C4_C4_1)?;
         self.scratch.restore(scratch);
         self.vector_scratch.restore(vectors);
+        let compare_fpsr = self.scratch.take()?;
+        jit!(self.writer(); mrs X(compare_fpsr.index()), S3_3_C4_C4_1)?;
 
         let work = self.vector_scratch.take()?;
         let status = self.scratch.take()?;
