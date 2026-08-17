@@ -140,16 +140,22 @@ impl ScheduledLoad {
         })
     }
 
-    fn pairs_with(self, next: Self) -> bool {
+    fn pairing(self, next: Self) -> Option<(i32, bool)> {
         let bytes = i32::from(self.access.size().bytes());
-        self.resolved_base == next.resolved_base
+        let compatible = self.resolved_base == next.resolved_base
             && self.access == next.access
             && matches!(self.access.size(), AccessSize::Dword | AccessSize::Qword)
             && self.access.order() == MemoryOrder::Relaxed
             && self.access.cache() == CachePolicy::Temporal
-            && self.offset.checked_add(bytes) == Some(next.offset)
-            && self.offset % bytes == 0
-            && (-64..=63).contains(&(self.offset / bytes))
+            && self.offset % bytes == 0;
+        let (offset, reversed) = if self.offset.checked_add(bytes) == Some(next.offset) {
+            (self.offset, false)
+        } else if next.offset.checked_add(bytes) == Some(self.offset) {
+            (next.offset, true)
+        } else {
+            return None;
+        };
+        (compatible && (-64..=63).contains(&(offset / bytes))).then_some((offset, reversed))
     }
 }
 
@@ -186,16 +192,22 @@ impl ScheduledStore {
         })
     }
 
-    fn pairs_with(self, next: Self) -> bool {
+    fn pairing(self, next: Self) -> Option<(i32, bool)> {
         let bytes = i32::from(self.access.size().bytes());
-        self.resolved_base == next.resolved_base
+        let compatible = self.resolved_base == next.resolved_base
             && self.access == next.access
             && matches!(self.access.size(), AccessSize::Dword | AccessSize::Qword)
             && self.access.order() == MemoryOrder::Relaxed
             && self.access.cache() == CachePolicy::Temporal
-            && self.offset.checked_add(bytes) == Some(next.offset)
-            && self.offset % bytes == 0
-            && (-64..=63).contains(&(self.offset / bytes))
+            && self.offset % bytes == 0;
+        let (offset, reversed) = if self.offset.checked_add(bytes) == Some(next.offset) {
+            (self.offset, false)
+        } else if next.offset.checked_add(bytes) == Some(self.offset) {
+            (next.offset, true)
+        } else {
+            return None;
+        };
+        (compatible && (-64..=63).contains(&(offset / bytes))).then_some((offset, reversed))
     }
 }
 
@@ -404,9 +416,9 @@ pub(super) fn store_pair(
     let Some(second) = ScheduledStore::new(emitter.superblock, second) else {
         return Ok(false);
     };
-    if !first.pairs_with(second) {
+    let Some((pair_offset, reversed)) = first.pairing(second) else {
         return Ok(false);
-    }
+    };
     let Some(block) = emitter.point.block() else {
         return Ok(false);
     };
@@ -441,12 +453,17 @@ pub(super) fn store_pair(
     emitter.enter_instruction(first.position, first.inst);
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
     let sf = u32::from(first.access.size() == AccessSize::Qword);
+    let (low, high) = if reversed {
+        (second_value, first_value)
+    } else {
+        (first_value, second_value)
+    };
     emitter.writer.emit_word(enc::stp_off(
         sf,
-        first_value.into(),
-        second_value.into(),
+        low.into(),
+        high.into(),
         first_base.index().into(),
-        first.offset / i32::from(first.access.size().bytes()),
+        pair_offset / i32::from(first.access.size().bytes()),
     ))?;
 
     let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
@@ -479,9 +496,9 @@ pub(super) fn load_pair(
     let Some(second) = ScheduledLoad::new(emitter.superblock, second) else {
         return Ok(false);
     };
-    if !first.pairs_with(second) {
+    let Some((pair_offset, reversed)) = first.pairing(second) else {
         return Ok(false);
-    }
+    };
     let Some(block) = emitter.point.block() else {
         return Ok(false);
     };
@@ -514,12 +531,17 @@ pub(super) fn load_pair(
     emitter.enter_instruction(first.position, first.inst);
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
     let sf = u32::from(first.access.size() == AccessSize::Qword);
+    let (low, high) = if reversed {
+        (second_value, first_value)
+    } else {
+        (first_value, second_value)
+    };
     emitter.writer.emit_word(enc::ldp_off(
         sf,
-        first_value.index().into(),
-        second_value.index().into(),
+        low.index().into(),
+        high.index().into(),
         base.index().into(),
-        first.offset / i32::from(first.access.size().bytes()),
+        pair_offset / i32::from(first.access.size().bytes()),
     ))?;
 
     let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);

@@ -941,6 +941,44 @@ fn performance_pairs_adjacent_register_loads() {
 }
 
 #[test]
+fn performance_pairs_descending_memory_accesses() {
+    let options = |fuse_memory_across_instructions| TranslationOptions {
+        tso_mode: TsoMode::Relaxed,
+        semantics: crate::SemanticPolicy {
+            fuse_memory_across_instructions,
+            ..crate::SemanticPolicy::performance()
+        },
+        ..TranslationOptions::default()
+    };
+    for bytes in [
+        &[
+            0x48, 0x89, 0x44, 0x24, 0x10, // mov [rsp+16],rax
+            0x48, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8],rbx
+            0xc3, // ret
+        ][..],
+        &[
+            0x48, 0x8b, 0x44, 0x24, 0x10, // mov rax,[rsp+16]
+            0x48, 0x8b, 0x5c, 0x24, 0x08, // mov rbx,[rsp+8]
+            0xc3, // ret
+        ][..],
+    ] {
+        let separate = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            options(false),
+        );
+        let paired = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            options(true),
+        );
+        assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
+    }
+}
+
+#[test]
 fn production_entry_compiles_rep_movsq_with_dead_index_results() {
     compile(&[
         0xf3, 0x48, 0xa5, // rep movsq
