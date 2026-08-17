@@ -829,19 +829,15 @@ impl LowerCtx<'_, '_, '_> {
         let retry = self.writer().pos();
         jit!(self.writer(); mov X(data.index()), 0_i64)?;
         ScalarSize::Qword.compare_exchange(self.writer(), data, owner, lock)?;
-        let available = self.writer().pos();
-        jit!(self.writer(); cbz X(data.index()), 0_i64)?;
         jit!(self.writer(); cmp X(data.index()), X(owner.index()))?;
-        let occupied = self.writer().pos();
-        jit!(self.writer(); b.ne 0_i64)?;
         let owned = self.writer().pos();
-        jit!(self.writer(); b 0_i64)?;
-        let acquired = self.writer().pos();
-        patch_relocation(self.writer(), available, acquired, BranchRelocKind::Cbz19)?;
-        patch_relocation(self.writer(), occupied, retry, BranchRelocKind::BCond19)?;
+        jit!(self.writer(); b.eq 0_i64)?;
+        let occupied = self.writer().pos();
+        jit!(self.writer(); cbnz X(data.index()), 0_i64)?;
         jit!(self.writer(); orr X(lock.index()), X(lock.index()), 1_i64)?;
         let done = self.writer().pos();
-        patch_relocation(self.writer(), owned, done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), owned, done, BranchRelocKind::BCond19)?;
+        patch_relocation(self.writer(), occupied, retry, BranchRelocKind::Cbz19)?;
         Ok(())
     }
 
