@@ -385,83 +385,86 @@ impl LowerCtx<'_, '_, '_> {
             .writer
             .emit_word(enc::cbz(0, count.index().into(), 0))?;
 
-        let inverse = self.scratch.take()?;
-        let wrap = self.scratch.take()?;
+        let temporary = self.scratch.take()?;
         jit!(&mut self.emitter.writer;
-            neg W(inverse.index()), W(count.index())
+            neg W(temporary.index()), W(count.index())
         )?;
         if bits < 32 {
             jit!(&mut self.emitter.writer;
-                add W(inverse.index()), W(inverse.index()), #(bits + 1)
+                add W(temporary.index()), W(temporary.index()), #(bits + 1)
             )?;
         }
         match (direction, width) {
             (RotateDirection::Left, Width::W32) => {
                 jit!(&mut self.emitter.writer;
-                    lsr W(wrap.index()), W(input.index()), W(inverse.index())
+                    lsr W(temporary.index()), W(input.index()), W(temporary.index())
                 )?;
                 if bits == 32 {
                     jit!(&mut self.emitter.writer;
-                        lsr W(wrap.index()), W(wrap.index()), #1
+                        lsr W(temporary.index()), W(temporary.index()), #1
                     )?;
                 }
             }
             (RotateDirection::Left, Width::X64) => jit!(&mut self.emitter.writer;
-                lsr X(wrap.index()), X(input.index()), W(inverse.index());
-                lsr X(wrap.index()), X(wrap.index()), #1
+                lsr X(temporary.index()), X(input.index()), W(temporary.index());
+                lsr X(temporary.index()), X(temporary.index()), #1
             )?,
             (RotateDirection::Right, Width::W32) => {
                 jit!(&mut self.emitter.writer;
-                    lsl W(wrap.index()), W(input.index()), W(inverse.index())
+                    lsl W(temporary.index()), W(input.index()), W(temporary.index())
                 )?;
                 if bits == 32 {
                     jit!(&mut self.emitter.writer;
-                        lsl W(wrap.index()), W(wrap.index()), #1
+                        lsl W(temporary.index()), W(temporary.index()), #1
                     )?;
                 }
             }
             (RotateDirection::Right, Width::X64) => jit!(&mut self.emitter.writer;
-                lsl X(wrap.index()), X(input.index()), W(inverse.index());
-                lsl X(wrap.index()), X(wrap.index()), #1
+                lsl X(temporary.index()), X(input.index()), W(temporary.index());
+                lsl X(temporary.index()), X(temporary.index()), #1
             )?,
         }
 
-        let carried = inverse;
-        match direction {
-            RotateDirection::Left => jit!(&mut self.emitter.writer;
-                sub W(carried.index()), W(count.index()), #1
-            )?,
-            RotateDirection::Right => jit!(&mut self.emitter.writer;
-                neg W(carried.index()), W(count.index());
-                add W(carried.index()), W(carried.index()), #bits
-            )?,
-        }
         match (direction, width) {
             (RotateDirection::Left, Width::W32) => jit!(&mut self.emitter.writer;
-                lsl W(carried.index()), W(carry.index()), W(carried.index());
                 lsl W(dst.index()), W(input.index()), W(count.index())
             )?,
             (RotateDirection::Left, Width::X64) => jit!(&mut self.emitter.writer;
-                lsl X(carried.index()), X(carry.index()), W(carried.index());
                 lsl X(dst.index()), X(input.index()), W(count.index())
             )?,
             (RotateDirection::Right, Width::W32) => jit!(&mut self.emitter.writer;
-                lsl W(carried.index()), W(carry.index()), W(carried.index());
                 lsr W(dst.index()), W(input.index()), W(count.index())
             )?,
             (RotateDirection::Right, Width::X64) => jit!(&mut self.emitter.writer;
-                lsl X(carried.index()), X(carry.index()), W(carried.index());
                 lsr X(dst.index()), X(input.index()), W(count.index())
             )?,
         }
         match width {
             Width::W32 => jit!(&mut self.emitter.writer;
-                orr W(dst.index()), W(dst.index()), W(carried.index());
-                orr W(dst.index()), W(dst.index()), W(wrap.index())
+                orr W(dst.index()), W(dst.index()), W(temporary.index())
             )?,
             Width::X64 => jit!(&mut self.emitter.writer;
-                orr X(dst.index()), X(dst.index()), X(carried.index());
-                orr X(dst.index()), X(dst.index()), X(wrap.index())
+                orr X(dst.index()), X(dst.index()), X(temporary.index())
+            )?,
+        }
+
+        match direction {
+            RotateDirection::Left => jit!(&mut self.emitter.writer;
+                sub W(temporary.index()), W(count.index()), #1
+            )?,
+            RotateDirection::Right => jit!(&mut self.emitter.writer;
+                neg W(temporary.index()), W(count.index());
+                add W(temporary.index()), W(temporary.index()), #bits
+            )?,
+        }
+        match width {
+            Width::W32 => jit!(&mut self.emitter.writer;
+                lsl W(temporary.index()), W(carry.index()), W(temporary.index());
+                orr W(dst.index()), W(dst.index()), W(temporary.index())
+            )?,
+            Width::X64 => jit!(&mut self.emitter.writer;
+                lsl X(temporary.index()), X(carry.index()), W(temporary.index());
+                orr X(dst.index()), X(dst.index()), X(temporary.index())
             )?,
         }
         let target = self.emitter.writer.pos();
