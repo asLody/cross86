@@ -16,7 +16,7 @@ use backend_aarch64::{
     RegisterConstraints, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
     TscRatio, TsoMode, VectorTsoMode,
 };
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use runtime::code::CodeHeapPlatform;
 use runtime::compile::{CodeSource, CompileRequest, TranslationContext};
 use runtime::frontend::{Frontend, GuestMode};
@@ -83,6 +83,10 @@ struct Args {
     #[arg(long)]
     fuse_memory_across_instructions: bool,
 
+    /// Override the recorded scalar TSO mode.
+    #[arg(long, value_enum)]
+    tso_mode: Option<TsoOverride>,
+
     /// Export real instruction windows as diffuzz request files.
     #[arg(long, value_name = "DIR")]
     export_corpus: Option<PathBuf>,
@@ -126,6 +130,23 @@ struct Args {
     /// Retain this many windows, prioritizing distinct instruction semantics.
     #[arg(long)]
     corpus_limit: Option<usize>,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum TsoOverride {
+    Barriered,
+    Acqrel,
+    Relaxed,
+}
+
+impl From<TsoOverride> for TsoMode {
+    fn from(value: TsoOverride) -> Self {
+        match value {
+            TsoOverride::Barriered => Self::Barriered,
+            TsoOverride::Acqrel => Self::AcqRel,
+            TsoOverride::Relaxed => Self::Relaxed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -356,6 +377,7 @@ fn run() -> Result<(), String> {
                             dump.as_mut(),
                             args.allow_output_changes,
                             args.fuse_memory_across_instructions,
+                            args.tso_mode,
                         )?;
                         if let Some(comparison) = exact_comparison.as_mut() {
                             comparison.add(exact_index, header.as_ref(), &unit, &captured)?;
@@ -793,8 +815,12 @@ fn replay_unit(
     dump: Option<&mut Dump>,
     allow_output_changes: bool,
     fuse_memory_across_instructions: bool,
+    tso_mode: Option<TsoOverride>,
 ) -> Result<Captured, String> {
     let mut config = backend_config(unit.config)?;
+    if let Some(tso_mode) = tso_mode {
+        config.tso_mode = tso_mode.into();
+    }
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
         config.semantics.precise_divide_overflow = false;
