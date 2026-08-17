@@ -758,7 +758,6 @@ impl OperandInfo {
                         {
                             break_static_preference(
                                 &mut info.preferences,
-                                &info.first_next,
                                 &mut next_gpr,
                                 &mut next_vector,
                                 register,
@@ -2233,7 +2232,6 @@ fn set_next_static(
 
 fn break_static_preference(
     preferences: &mut [Option<StaticRegister>],
-    first_next: &[u32],
     gprs: &mut [Option<ValueId>; 32],
     vectors: &mut [Option<ValueId>; 32],
     register: StaticRegister,
@@ -2243,7 +2241,6 @@ fn break_static_preference(
         StaticRegister::Vector(register) => vectors[register.index() as usize].take(),
     };
     if let Some(value) = value
-        && first_next.get(value.index()).copied().unwrap_or(0) == 0
         && preferences.get(value.index()).copied().flatten() == Some(register)
     {
         preferences[value.index()] = None;
