@@ -238,6 +238,30 @@ impl LowerCtx<'_, '_, '_> {
         self.select_resolved(result, SelectCondition::Pstate(condition), taken, skipped)
     }
 
+    pub(super) fn conditional_increment(
+        &mut self,
+        result: ValueId,
+        input: ValueId,
+    ) -> Result<(), CompileError> {
+        let condition = aarch64_ir::NzcvCondition::decode(self.aux())
+            .map(Cond::from_nzcv)
+            .map(Cond::inverted)
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let ty = self.value_type(result)?;
+        let width = width(ty)?;
+        let input = self.input(input, width)?;
+        let (dst, spill) = self.output(result)?;
+        match width {
+            Width::W32 => jit!(self.writer();
+                csinc W(dst.index()), W(input.index()), W(input.index()), Cond(condition as u8)
+            )?,
+            Width::X64 => jit!(self.writer();
+                csinc X(dst.index()), X(input.index()), X(input.index()), Cond(condition as u8)
+            )?,
+        }
+        self.finish(dst, spill)
+    }
+
     pub(super) fn select_test(
         &mut self,
         result: ValueId,

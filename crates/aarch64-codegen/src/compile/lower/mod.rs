@@ -1230,6 +1230,9 @@ fn emit_instruction<B: StateBindings>(
             SelectNzcv(taken, skipped) -> (value) {
                 ctx.select_nzcv(value, taken, skipped)
             }
+            ConditionalIncrement(input, _zero) -> (value) {
+                ctx.conditional_increment(value, input)
+            }
             IntToAddress(_input) -> (_address) { Ok(()) }
             AddressAdd(base, offset) -> (address) {
                 ctx.binary(integer::AluOp::Add, address, base, offset)

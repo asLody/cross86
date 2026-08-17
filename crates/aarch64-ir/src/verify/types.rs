@@ -648,6 +648,17 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && result.is_some_and(|ty| ty.is_integer() || ty.is_address())
                     && NzcvCondition::decode(instruction.aux()).is_some()
             }
+            Opcode::ConditionalIncrement => {
+                let result = result_types(0);
+                operand_types(0) == result
+                    && operand_types(1) == result
+                    && result.is_some_and(Type::is_integer)
+                    && operands
+                        .get(1)
+                        .and_then(|&value| superblock.immediate_value(value))
+                        == Some(0)
+                    && NzcvCondition::decode(instruction.aux()).is_some()
+            }
             Opcode::IntToAddress => int_to_address(operand_types(0), result_types(0)),
             Opcode::AddressAdd => address_add(operand_types(0), operand_types(1), result_types(0)),
             Opcode::Prefetch => PrefetchKind::decode(instruction.aux()).is_some(),

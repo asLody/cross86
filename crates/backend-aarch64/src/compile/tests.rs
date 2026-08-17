@@ -476,6 +476,29 @@ fn selected_scalar_input_stops_at_widening_register_view() {
 }
 
 #[test]
+fn zero_rhs_adc_uses_one_conditional_increment() {
+    let bytes = [
+        0x3c, 0x02, // cmp al,2
+        0x48, 0x83, 0xd1, 0x00, // adc rcx,0
+        0x84, 0xc0, // test al,al
+        0xc3, // ret
+    ];
+    let output = compile(&bytes);
+    let precise = compile_precise_fault_flags(&bytes);
+    let registers = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let csinc = enc::csinc(1, 0, 0, 0, 2) & !registers;
+    let contains_csinc = |output: &super::output::Aarch64CompileOutput| {
+        output
+            .code_words()
+            .iter()
+            .any(|word| *word & !registers == csinc)
+    };
+
+    assert!(contains_csinc(&output));
+    assert!(!contains_csinc(&precise));
+}
+
+#[test]
 fn strict_simd_alignment_emits_general_protection_check() {
     let bytes = [0x0f, 0x29, 0x45, 0x90]; // movaps [rbp - 0x70], xmm0
     let request = CompileRequest::new(0x1000);

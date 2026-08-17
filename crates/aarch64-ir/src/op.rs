@@ -2506,6 +2506,11 @@ aarch64_ir_macros::define_ops! {
     SelectNzcv(taken, skipped) -> (value);
 
     #[pure]
+    #[coalesce(value: input)]
+    #[aux(condition: crate::NzcvCondition)]
+    ConditionalIncrement(input, zero) -> (value);
+
+    #[pure]
     IntToAddress(input) -> (address);
 
     #[pure]

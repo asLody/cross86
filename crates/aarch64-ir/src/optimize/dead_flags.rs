@@ -210,7 +210,7 @@ fn scan_block<const REVISIT: bool>(
         return required;
     };
 
-    for index in range.rev() {
+    for index in range.clone().rev() {
         let inst = InstId::from_index(index)
             .unwrap_or_else(|| unreachable!("instruction indices are representable"));
         if REVISIT && dead[index] {
@@ -245,7 +245,11 @@ fn scan_block<const REVISIT: bool>(
                 }
                 continue;
             } else if let Some(replacement) = effects.replacement {
-                superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
+                if precise_fault_flags
+                    || !rewrite_zero_adc_increment(superblock, &range, index, inst, instruction)
+                {
+                    superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
+                }
             }
         } else if results_unused(superblock, inst) {
             discard_flag_result(superblock, inst, instruction);
@@ -277,6 +281,42 @@ fn scan_block<const REVISIT: bool>(
         required = required.without(effects.write).union(effects.read);
     }
     required
+}
+
+fn rewrite_zero_adc_increment(
+    superblock: &mut SuperBlock,
+    range: &core::ops::Range<usize>,
+    index: usize,
+    inst: InstId,
+    instruction: crate::Instruction,
+) -> bool {
+    if instruction.opcode() != Opcode::AdcWithFlags {
+        return false;
+    }
+    let Some([_, rhs]) = superblock.operands(inst) else {
+        return false;
+    };
+    if superblock.immediate_value(*rhs) != Some(0) {
+        return false;
+    }
+    let Some(previous_index) = index.checked_sub(1).filter(|index| range.contains(index)) else {
+        return false;
+    };
+    let Some(previous) = InstId::from_index(previous_index) else {
+        return false;
+    };
+    if superblock
+        .instruction(previous)
+        .is_none_or(|instruction| instruction.opcode() != Opcode::CarryInvert)
+    {
+        return false;
+    }
+    superblock.remove_instruction(previous);
+    superblock.instructions[inst].replace_opcode(
+        Opcode::ConditionalIncrement,
+        NzcvCondition::CarryClear.encode(),
+    );
+    true
 }
 
 fn rewrite_narrow_zero_compare(superblock: &mut SuperBlock, inst: InstId, required: FlagMask) {
@@ -1505,6 +1545,7 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         },
         Opcode::NzcvSelect
         | Opcode::SelectNzcv
+        | Opcode::ConditionalIncrement
         | Opcode::RmifNzcv
         | Opcode::InvalidateFlags
         | Opcode::WriteRflags => FlagInfo::special(),
@@ -1519,7 +1560,7 @@ fn classify(opcode: Opcode, aux: u64) -> FlagInfo {
     }
 
     match opcode {
-        Opcode::NzcvSelect | Opcode::SelectNzcv => NzcvCondition::decode(aux)
+        Opcode::NzcvSelect | Opcode::SelectNzcv | Opcode::ConditionalIncrement => NzcvCondition::decode(aux)
             .map(|condition| FlagInfo::read(condition.flag_mask()))
             .unwrap_or_default(),
         Opcode::RmifNzcv => RmifControl::decode(aux)
