@@ -745,17 +745,16 @@ impl LowerCtx<'_, '_, '_> {
         if locks == 0 {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
-        emit_constant(self.writer(), Width::X64, work, locks as i64)?;
+        emit_constant(self.writer(), Width::X64, scratch, locks as i64)?;
         jit!(self.writer(); lsr X(line.index()), X(base.index()), 6_i64)?;
         jit!(self.writer(); and X(line.index()), X(line.index()), 63_i64)?;
-        jit!(self.writer(); add X(line.index()), X(work.index()), X(line.index()), lsl #3)?;
-        jit!(self.writer(); add X(scratch.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
-        jit!(self.writer(); lsr X(scratch.index()), X(scratch.index()), 6_i64)?;
-        jit!(self.writer(); and X(scratch.index()), X(scratch.index()), 63_i64)?;
-        jit!(self.writer(); add X(scratch.index()), X(work.index()), X(scratch.index()), lsl #3)?;
-        jit!(self.writer(); cmp X(line.index()), X(scratch.index()))?;
-        jit!(self.writer(); csel X(work.index()), X(line.index()), X(scratch.index()), lo)?;
-        jit!(self.writer(); csel X(scratch.index()), X(scratch.index()), X(line.index()), lo)?;
+        jit!(self.writer(); add X(line.index()), X(scratch.index()), X(line.index()), lsl #3)?;
+        jit!(self.writer(); lsr X(work.index()), X(work.index()), 6_i64)?;
+        jit!(self.writer(); and X(work.index()), X(work.index()), 63_i64)?;
+        jit!(self.writer(); add X(work.index()), X(scratch.index()), X(work.index()), lsl #3)?;
+        jit!(self.writer(); cmp X(line.index()), X(work.index()))?;
+        jit!(self.writer(); csel X(scratch.index()), X(line.index()), X(work.index()), hs)?;
+        jit!(self.writer(); csel X(work.index()), X(line.index()), X(work.index()), lo)?;
         let critical_start = self.position()?;
         self.acquire_unaligned_lock(work, line, old, owner)?;
         jit!(self.writer(); eor X(line.index()), X(scratch.index()), X(work.index()))?;
