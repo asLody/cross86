@@ -2673,6 +2673,33 @@ fn performance_semantics_pair_adjacent_stack_pushes() {
 }
 
 #[test]
+fn performance_semantics_keep_live_intermediate_stack_pointer() {
+    let bytes = &[
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp,rsp
+        0x53, // push rbx
+        0x48, 0x8d, 0x75, 0xd0, // lea rsi,[rbp-48]
+        0xc3, // ret
+    ];
+    let output = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(
+        output.code_words()[output.body_word_offset() as usize..]
+            .iter()
+            .all(|word| word & 0xffc0_0000 != 0xa980_0000)
+    );
+}
+
+#[test]
 fn performance_semantics_pair_relocated_stack_pushes() {
     let bytes = &[
         0x41, 0x54, // push r12

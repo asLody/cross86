@@ -486,6 +486,9 @@ pub(super) fn push_pair(
     let Some(second) = ScheduledPush::new(emitter.superblock, second) else {
         return Ok(false);
     };
+    if emitter.superblock.use_count(first.next).unwrap_or(u16::MAX) > 2 {
+        return Ok(false);
+    }
     let Some(registers) = first
         .pairs_with(second)
         .then(|| PushRegisters::resolve(emitter, first, second))
@@ -844,6 +847,9 @@ pub(super) fn pop_pair(
     let Some(second) = ScheduledPop::new(emitter.superblock, second) else {
         return Ok(false);
     };
+    if emitter.superblock.use_count(first.next).unwrap_or(u16::MAX) > 2 {
+        return Ok(false);
+    }
     let Some(registers) = first
         .pairs_with(second)
         .then(|| PopRegisters::resolve(emitter, first, second))
