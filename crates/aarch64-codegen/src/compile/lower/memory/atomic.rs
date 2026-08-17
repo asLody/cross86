@@ -757,12 +757,24 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); cmp X(line.index()), X(work.index()))?;
         jit!(self.writer(); csel X(scratch.index()), X(line.index()), X(work.index()), hs)?;
         jit!(self.writer(); csel X(work.index()), X(line.index()), X(work.index()), lo)?;
+        let lse_locks = self
+            .emitter
+            .config
+            .features
+            .contains(Aarch64Features::LSE);
+        if lse_locks {
+            jit!(self.writer(); cset W(line.index()), eq)?;
+        }
         let critical_start = self.position()?;
         self.acquire_unaligned_lock(work, line, old, owner)?;
-        jit!(self.writer(); eor X(line.index()), X(scratch.index()), X(work.index()))?;
-        jit!(self.writer(); and X(line.index()), X(line.index()), -2_i64)?;
         let second = self.writer().pos();
-        jit!(self.writer(); cbz X(line.index()), 0_i64)?;
+        if lse_locks {
+            jit!(self.writer(); cbnz W(line.index()), 0_i64)?;
+        } else {
+            jit!(self.writer(); eor X(line.index()), X(scratch.index()), X(work.index()))?;
+            jit!(self.writer(); and X(line.index()), X(line.index()), -2_i64)?;
+            jit!(self.writer(); cbz X(line.index()), 0_i64)?;
+        }
         self.acquire_unaligned_lock(scratch, line, old, owner)?;
         let locked = self.writer().pos();
         patch_relocation(self.writer(), second, locked, BranchRelocKind::Cbz19)?;
