@@ -438,11 +438,18 @@ fn emit_block_instructions<B: StateBindings>(
                             .is_some_and(|results| {
                                 results.into_iter().all(|result| emitter.location(result).is_none())
                             });
-                    if !emitter.allocation.is_redundant_state_access(next.0) && !unused_noop {
+                    let pop_state_access = instruction.opcode() == Opcode::Pop
+                        && next.2.opcode() == Opcode::WriteState;
+                    if !emitter.allocation.is_redundant_state_access(next.0)
+                        && !unused_noop
+                        && !pop_state_access
+                    {
                         return (next.2.opcode() == instruction.opcode())
                             .then_some((skipped, next));
                     }
-                    if emitter.has_effective_moves_before(next.0) {
+                    if instruction.opcode() != Opcode::Pop
+                        && emitter.has_effective_moves_before(next.0)
+                    {
                         return None;
                     }
                     skipped += 1;
@@ -450,7 +457,7 @@ fn emit_block_instructions<B: StateBindings>(
             })
             .flatten();
         if let Some((skipped, (next_position, next_inst, next_instruction))) = next_pair
-            && (instruction.opcode() == Opcode::StoreMem
+            && (matches!(instruction.opcode(), Opcode::Pop | Opcode::StoreMem)
                 || !emitter.has_effective_moves_before(next_position))
             && match instruction.opcode() {
                 Opcode::Pop => memory::pop_pair(

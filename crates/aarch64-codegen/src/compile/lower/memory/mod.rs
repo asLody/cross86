@@ -260,6 +260,7 @@ struct PopRegisters {
     base: Gpr,
     first: Gpr,
     second: Gpr,
+    relocate: Option<(Gpr, Gpr)>,
 }
 
 impl PopRegisters {
@@ -268,6 +269,8 @@ impl PopRegisters {
         first: ScheduledPop,
         second: ScheduledPop,
     ) -> Option<Self> {
+        let first_position = first.position;
+        let second_position = second.position;
         let block = emitter.point.block()?;
         let location = |pop: ScheduledPop, value| {
             emitter.allocation.location(
@@ -295,16 +298,63 @@ impl PopRegisters {
         else {
             return None;
         };
-        (base == first_base
+        if base == first_base
             && base == second_input
             && base == second_base
             && first != second
             && first != base
-            && second != base)
-            .then_some(Self {
+            && second != base
+        {
+            return Some(Self {
                 base,
                 first,
                 second,
+                relocate: None,
+            });
+        }
+
+        let expected_source = Location::Gpr(first_base);
+        let expected_destination = Location::Gpr(second_base);
+        let mut absorbed = 0;
+        for position in first_position + 1..=second_position {
+            for movement in emitter.allocation.moves_before(position) {
+                if movement.source == movement.destination {
+                    continue;
+                }
+                if movement.source != expected_source
+                    || movement.destination != expected_destination
+                {
+                    return None;
+                }
+                absorbed += 1;
+            }
+        }
+        if absorbed == 0
+            && first_base == second_input
+            && first_base == second_base
+            && base != first_base
+            && first != second
+            && first != first_base
+            && second != first_base
+        {
+            return Some(Self {
+                base: first_base,
+                first,
+                second,
+                relocate: Some((first_base, base)),
+            });
+        }
+        (absorbed == 1
+            && second_input == second_base
+            && first_base != second_base
+            && first != second
+            && first != second_base
+            && second != second_base)
+            .then_some(Self {
+                base: second_base,
+                first,
+                second,
+                relocate: Some((second_base, base)),
             })
     }
 }
@@ -749,6 +799,9 @@ pub(super) fn pop_pair(
     emitter.emit_allocation_moves(first.position)?;
     emitter.mark_source(first.instruction.source())?;
     emitter.enter_instruction(first.position, first.inst);
+    if let Some((destination, source)) = registers.relocate {
+        emit_move(&mut emitter.writer, Width::X64, destination, source)?;
+    }
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
     jit!(&mut emitter.writer;
         ldp X(registers.first.index()), X(registers.second.index()),
