@@ -698,13 +698,11 @@ impl LowerCtx<'_, '_, '_> {
             self.record_memory(load, MemoryAccessKind::Load, access)?;
         }
         let mismatch = self.unaligned_mismatch_branch(size, old, lo, update)?;
-        let updated = self.unaligned_updated_value(size, old, shift, update)?;
+        let updated = self.unaligned_updated_value(size, old, work, update)?;
         jit!(self.writer(); umov X(lo.index()), V(container.index()).d[0])?;
         jit!(self.writer(); umov X(hi.index()), V(container.index()).d[1])?;
-        jit!(self.writer(); and X(work.index()), X(base.index()), 0xf_i64)?;
-        jit!(self.writer(); lsl X(work.index()), X(work.index()), 3_i64)?;
         jit!(self.writer(); ins V(saved_old.index()).d[0], X(old.index()))?;
-        self.insert_into_pair(lo, hi, work, updated, size, old)?;
+        self.insert_into_pair(lo, hi, shift, updated, size, old)?;
         jit!(self.writer(); umov X(old.index()), V(saved_old.index()).d[0])?;
         jit!(self.writer(); bic X(work.index()), X(base.index()), 0xf_i64)?;
         let store = self.position()?;
