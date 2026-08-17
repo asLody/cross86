@@ -528,8 +528,16 @@ fn known_bits(
     let record = superblock
         .value(value)
         .ok_or(CompileError::InvalidValue(value))?;
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return Ok(KnownBits::default());
+    let inst = match record.definition() {
+        ValueDef::Alias { value: source } => {
+            let facts = known_bits(superblock, source, depth + 1)?;
+            return Ok(KnownBits {
+                zero: facts.zero & mask,
+                one: facts.one & mask,
+            });
+        }
+        ValueDef::Instruction { inst, result: 0 } => inst,
+        ValueDef::Instruction { .. } => return Ok(KnownBits::default()),
     };
     let instruction = superblock
         .instruction(inst)
@@ -617,6 +625,21 @@ fn known_bits(
             KnownBits {
                 zero: (input.zero << count) | bit_mask(count as u8),
                 one: input.one << count,
+            }
+        }
+        Opcode::ShiftRight => {
+            let (input, count) = binary()?;
+            let Some(count) = immediate_value(superblock, count)
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|&count| count < u32::from(bits))
+            else {
+                return Ok(KnownBits::default());
+            };
+            let input = known_bits(superblock, input, next)?;
+            let retained = bits - count as u8;
+            KnownBits {
+                zero: (input.zero >> count) | (mask & !bit_mask(retained)),
+                one: input.one >> count,
             }
         }
         _ => KnownBits::default(),

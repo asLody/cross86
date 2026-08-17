@@ -229,10 +229,26 @@ impl LowerCtx<'_, '_, '_> {
             .transpose()?;
         let selected = slice.map_or(input, BitSlice::value);
         let selected_ty = self.value_type(selected)?;
+        let stored = self.emitter.storage(selected);
+        let stored_ty = self.value_type(stored)?;
         let (dst, spill) = self.output(result)?;
         let src = self.input(selected, width(selected_ty)?)?;
         if opcode == Opcode::Truncate
             && upper_bits_are_zero(self.emitter.superblock, input, integer_bits(result_ty)?)?
+        {
+            if dst != src {
+                emit_move(&mut self.emitter.writer, width(result_ty)?, dst, src)?;
+            }
+            return self.finish(dst, spill);
+        }
+        if opcode == Opcode::ZeroExtend
+            && integer_bits(source_ty)? < integer_bits(result_ty)?
+            && integer_bits(stored_ty)? > integer_bits(source_ty)?
+            && upper_bits_are_zero(
+                self.emitter.superblock,
+                stored,
+                integer_bits(source_ty)?,
+            )?
         {
             if dst != src {
                 emit_move(&mut self.emitter.writer, width(result_ty)?, dst, src)?;

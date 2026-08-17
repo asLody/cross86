@@ -1149,6 +1149,23 @@ fn rdtsc_recombination_reuses_the_full_timestamp() {
 }
 
 #[test]
+fn rdtsc_high_half_does_not_retruncate() {
+    let output = compile(&[
+        0x0f, 0x31, // rdtsc
+        0xc3, // ret
+    ]);
+    let registers = 0x1f | (0x1f << 5);
+    let low32 = enc::ubfm(1, 0, 0, 0, 31) & !registers;
+    let truncations = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !registers == low32)
+        .count();
+
+    assert_eq!(truncations, 1, "only EAX needs an explicit low-32 extract");
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1
