@@ -183,14 +183,55 @@ fn reusable_immediate(
     } else {
         instruction.aux() & u64::from(u32::MAX)
     };
-    mov_imm_word_count(bits == 64, value as i64).is_ok_and(|words| words >= 2)
+    let Ok(words) = mov_imm_word_count(bits == 64, value as i64) else {
+        return false;
+    };
+    words >= 2 || (words == 1 && reused_memory_index(superblock, result))
+}
+
+fn reused_memory_index(superblock: &SuperBlock, value: ValueId) -> bool {
+    let mut containing_block = None;
+    let mut loads = 0_u16;
+    let mut stores = 0_u16;
+    for (block, _) in superblock.blocks() {
+        let Some(instructions) = superblock.block_instructions(block) else {
+            return false;
+        };
+        for inst in instructions {
+            let Some(instruction) = superblock.instruction(inst) else {
+                return false;
+            };
+            let Some(operands) = superblock.operands(inst) else {
+                return false;
+            };
+            for (index, &operand) in operands.iter().enumerate() {
+                if operand != value {
+                    continue;
+                }
+                if containing_block.is_some_and(|owner| owner != block) {
+                    return false;
+                }
+                containing_block = Some(block);
+                match (instruction.opcode(), index) {
+                    (Opcode::LoadMem, 1) => loads += 1,
+                    (Opcode::StoreMem, 2) => stores += 1,
+                    _ => return false,
+                }
+            }
+        }
+    }
+    loads != 0
+        && stores != 0
+        && loads.saturating_add(stores) == superblock.use_count(value).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aarch64_ir::{
-        ExitReason, ExitTarget, GuestMode, GuestSource, StateSlot, SuperBlockBuilder, Type,
+        AccessSize, Alignment, ExitReason, ExitTarget, FaultMode, FlagRecovery, GuestMode,
+        GuestSource, MemoryAccess, MemoryOffset, MemoryOperand, MemoryOrder, RecoveryFlags,
+        RestartMode, StateSlot, SuperBlockBuilder, Type,
     };
 
     #[test]
@@ -323,6 +364,74 @@ mod tests {
         block
             .write_state(source, second, StateSlot::Gpr(2))
             .unwrap_or_else(|error| panic!("second result must remain live: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
+
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let layout = Layout::new(&superblock, None, &BufferPool::default())
+            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+        let scheduled = layout
+            .instructions(entry)
+            .unwrap_or_else(|| panic!("entry instructions must exist"))
+            .any(|(_, inst)| {
+                superblock
+                    .instruction(inst)
+                    .is_some_and(|instruction| instruction.opcode() == Opcode::Immediate)
+            });
+
+        assert!(scheduled);
+    }
+
+    #[test]
+    fn schedules_a_reused_memory_index_immediate() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let base = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("base must build: {error:?}"));
+        let index = block
+            .immediate(source, Type::I64, (-0x4b8_i64) as u64)
+            .unwrap_or_else(|error| panic!("index must build: {error:?}"));
+        let access = MemoryAccess::temporal(
+            AccessSize::Dword,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Infallible,
+            RestartMode::None,
+        )
+        .unwrap_or_else(|error| panic!("memory access must build: {error:?}"));
+        let access = block
+            .add_memory(access)
+            .unwrap_or_else(|error| panic!("memory access must intern: {error:?}"));
+        let operand = MemoryOperand::new(access, MemoryOffset::Register { scaled: false });
+        block
+            .set_statepoint(
+                source,
+                FlagRecovery::new(
+                    RecoveryFlags::Native {
+                        carry_inverted: false,
+                    },
+                    false,
+                ),
+                [],
+            )
+            .unwrap_or_else(|error| panic!("statepoint must build: {error:?}"));
+        let value = block
+            .load_mem(source, base, index, Type::I32, operand)
+            .unwrap_or_else(|error| panic!("load must build: {error:?}"));
+        block
+            .store_mem(source, value, base, index, operand)
+            .unwrap_or_else(|error| panic!("store must build: {error:?}"));
         block
             .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
             .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
