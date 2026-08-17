@@ -622,7 +622,7 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); and X(boundary.index()), X(work.index()), page_base_mask)?;
         self.probe_atomic_write(access, boundary, old, work)?;
         let probed = self.writer().pos();
-        patch_relocation(self.writer(), within_page, probed, BranchRelocKind::BCond19)?;
+        patch_relocation(self.writer(), within_page, probed, BranchRelocKind::Tbz14)?;
         self.scratch.restore(scratch);
 
         jit!(self.writer(); eor X(work.index()), X(base.index()), X(work.index()))?;

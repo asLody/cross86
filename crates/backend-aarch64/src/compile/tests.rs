@@ -742,6 +742,14 @@ fn production_entry_compiles_locked_exchange_add() {
             .any(|word| word & !tbz_operands == granule_test),
         "unaligned LOCK fallback must test granule bit four"
     );
+    let page_shift = ((runtime::platform::native_platform().page_size)() as u64).trailing_zeros();
+    let page_test = enc::tbz(page_shift >> 5, page_shift & 31, 0, 0) & !tbz_operands;
+    assert!(
+        words
+            .iter()
+            .any(|word| word & !tbz_operands == page_test),
+        "unaligned LOCK fallback must test the host page bit"
+    );
     assert!(
         words.iter().all(|word| word & 0xfff8_0000 != 0xb600_0000),
         "unaligned LOCK fallback must not test bit 32 when releasing a tagged lock"
