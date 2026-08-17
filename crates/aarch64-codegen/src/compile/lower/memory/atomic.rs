@@ -908,7 +908,7 @@ impl LowerCtx<'_, '_, '_> {
         size: ScalarSize,
         tmp: Gpr,
     ) -> Result<(), CompileError> {
-        if let Some(mask) = size.operand_mask() {
+        if let Some(mask) = size.operand_mask().filter(|_| size != ScalarSize::Dword) {
             jit!(self.writer(); and X(value.index()), X(value.index()), mask)?;
         }
         let high = self.writer().pos();
