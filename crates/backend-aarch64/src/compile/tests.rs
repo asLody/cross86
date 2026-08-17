@@ -1399,6 +1399,21 @@ fn rdtsc_recombination_reuses_the_full_timestamp() {
 }
 
 #[test]
+fn rdtsc_recombination_handles_high_half_destination() {
+    let ir = lift(&[
+        0x0f, 0x31, // rdtsc
+        0x48, 0xc1, 0xe2, 0x20, // shl rdx,32
+        0x48, 0x09, 0xc2, // or rdx,rax
+        0xc3, // ret
+    ]);
+
+    assert!(
+        ir.instructions()
+            .all(|(_, instruction)| instruction.opcode() != Opcode::Or)
+    );
+}
+
+#[test]
 fn rdtsc_high_half_does_not_retruncate() {
     let output = compile(&[
         0x0f, 0x31, // rdtsc

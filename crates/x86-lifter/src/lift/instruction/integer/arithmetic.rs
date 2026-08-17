@@ -242,7 +242,11 @@ impl LiftCtx<'_, '_> {
             BinarySem::And | BinarySem::Or | BinarySem::Xor => {
                 let value = match op {
                     BinarySem::And => self.block.and(self.source, lhs, rhs, dst.ty())?,
-                    BinarySem::Or => match self.block.recombine_u32_halves(lhs, rhs) {
+                    BinarySem::Or => match self
+                        .block
+                        .recombine_u32_halves(lhs, rhs)
+                        .or_else(|| self.block.recombine_u32_halves(rhs, lhs))
+                    {
                         Some(value) => value,
                         None => self.block.or(self.source, lhs, rhs, dst.ty())?,
                     },
