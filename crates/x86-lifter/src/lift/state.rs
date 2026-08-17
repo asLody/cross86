@@ -57,6 +57,7 @@ pub(super) struct GuestState {
     gprs: [Option<ValueId>; 16],
     value_homes: [Option<(ValueId, u8)>; 32],
     subregisters: [[Option<ValueId>; 4]; 16],
+    written_subregisters: u64,
     vectors: [Option<ValueId>; 16],
     ymm_high: [Option<ValueId>; 16],
     ymm_high_known_zero: u16,
@@ -82,6 +83,7 @@ impl GuestState {
             gprs: [None; 16],
             value_homes: [None; 32],
             subregisters: [[None; 4]; 16],
+            written_subregisters: 0,
             vectors: [None; 16],
             ymm_high: [None; 16],
             ymm_high_known_zero: 0,
@@ -308,7 +310,11 @@ impl GuestState {
         let Some(subregister) = view.subregister() else {
             return Err(LiftError::StateInvariant(StateSlot::Gpr(view.index())));
         };
-        if let Some(value) = self.subregisters[usize::from(view.index())][subregister] {
+        let index = usize::from(view.index());
+        let written = 1_u64 << (index * 4 + subregister);
+        if self.written_subregisters & written == 0
+            && let Some(value) = self.subregisters[index][subregister]
+        {
             return Ok(value);
         }
         let value = if view.high_byte() {
@@ -316,8 +322,27 @@ impl GuestState {
         } else {
             block.register_view(full, view.ty())?
         };
-        self.subregisters[usize::from(view.index())][subregister] = Some(value);
+        self.subregisters[index][subregister] = Some(value);
+        self.written_subregisters &= !written;
         Ok(value)
+    }
+
+    pub(super) fn read_recent_gpr_write(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        view: GprView,
+    ) -> Result<ValueId, LiftError> {
+        if let Some(subregister) = view.subregister() {
+            let index = usize::from(view.index());
+            let written = 1_u64 << (index * 4 + subregister);
+            if self.written_subregisters & written != 0
+                && let Some(value) = self.subregisters[index][subregister]
+            {
+                return block.register_view(value, view.ty()).map_err(Into::into);
+            }
+        }
+        self.read_gpr(block, source, view)
     }
 
     pub(super) fn write_gpr(
@@ -327,7 +352,8 @@ impl GuestState {
         view: GprView,
         value: ValueId,
     ) -> Result<(), LiftError> {
-        let value = match view.write() {
+        let cached = view.subregister().map(|subregister| (subregister, value));
+        let full = match view.write() {
             GprWrite::Replace => value,
             GprWrite::ZeroExtend if block.is_zero_extended(value) => {
                 block.register_view(value, view.state_ty())?
@@ -338,7 +364,13 @@ impl GuestState {
                 block.insert(source, full, value, view.state_ty(), index)?
             }
         };
-        self.commit_gpr(block, source, view, value)
+        self.commit_gpr(block, source, view, full)?;
+        if let Some((subregister, value)) = cached {
+            let index = usize::from(view.index());
+            self.subregisters[index][subregister] = Some(value);
+            self.written_subregisters |= 1_u64 << (index * 4 + subregister);
+        }
+        Ok(())
     }
 
     pub(super) fn write_gpr_if(
@@ -375,8 +407,9 @@ impl GuestState {
             let previous = self.full_gpr(block, source, view.full())?;
             self.flags.capture_gpr(view.index(), previous);
         }
-        self.subregisters[usize::from(view.index())] = [None; 4];
         let index = view.index() as usize;
+        self.subregisters[index] = [None; 4];
+        self.written_subregisters &= !(0xf_u64 << (index * 4));
         self.gprs[index] = Some(value);
         self.write_state(block, StateSlot::Gpr(view.index()), value)
     }

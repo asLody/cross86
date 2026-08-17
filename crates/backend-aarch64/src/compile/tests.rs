@@ -1391,6 +1391,18 @@ fn compiles_libgcc_boolean_normalization_block() {
 }
 
 #[test]
+fn reuses_written_subregister_for_following_zero_extend() {
+    let output = compile(&[
+        0x48, 0x85, 0xc0, // test rax,rax
+        0x0f, 0x94, 0xc0, // sete al
+        0x0f, 0xb6, 0xc0, // movzx eax,al
+        0xc3, // ret
+    ]);
+
+    assert_eq!(output.instruction_count(), 4);
+}
+
+#[test]
 fn static_conditional_exits_share_guest_state_publication() {
     let output = compile(&[
         0x4c, 0x89, 0xe7, // mov rdi,r12

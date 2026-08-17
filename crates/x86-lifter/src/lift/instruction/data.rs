@@ -529,7 +529,17 @@ impl LiftCtx<'_, '_> {
         if src_ty.bit_width() > dst.ty().bit_width() {
             return self.unsupported_operand(1);
         }
-        let value = self.read_operand(1, src_ty)?;
+        let value = if self.inst.op_kind(1) == OpKind::Register {
+            let src = self.register_view(1)?;
+            if src.index() == dst.index() {
+                self.state
+                    .read_recent_gpr_write(self.block, self.source, src)?
+            } else {
+                self.read_operand(1, src_ty)?
+            }
+        } else {
+            self.read_operand(1, src_ty)?
+        };
         let value = if src_ty == dst.ty() {
             value
         } else if signed {
