@@ -190,7 +190,7 @@ pub struct SemanticPolicy {
     pub precise_divide_overflow: bool,
     /// Emit software fallbacks for unaligned x86 LOCK operations.
     pub unaligned_atomic_fallbacks: bool,
-    /// Preserve atomic interoperability with overlapping aligned operations.
+    /// Preserve atomic interoperability with overlapping aligned or cross-line operations.
     pub precise_unaligned_atomics: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,

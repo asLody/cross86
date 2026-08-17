@@ -742,44 +742,52 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<CompiledLockScope, CompileError> {
         let line = self.scratch.take()?;
         let scratch = self.scratch.take()?;
-        jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
 
         let locks = self.emitter.config.unaligned_atomic_locks;
         let owner = self.emitter.config.state_base;
+        let precise = self.emitter.config.precise_unaligned_atomics;
         if locks == 0 {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
-        emit_constant(self.writer(), Width::X64, scratch, locks as i64)?;
-        jit!(self.writer(); ubfx X(line.index()), X(base.index()), #6, #6)?;
-        jit!(self.writer(); add X(line.index()), X(scratch.index()), X(line.index()), lsl #3)?;
-        jit!(self.writer(); ubfx X(work.index()), X(work.index()), #6, #6)?;
-        jit!(self.writer(); add X(work.index()), X(scratch.index()), X(work.index()), lsl #3)?;
-        jit!(self.writer(); cmp X(line.index()), X(work.index()))?;
-        jit!(self.writer(); csel X(scratch.index()), X(line.index()), X(work.index()), hs)?;
-        jit!(self.writer(); csel X(work.index()), X(line.index()), X(work.index()), lo)?;
         let lse_locks = self
             .emitter
             .config
             .features
             .contains(Aarch64Features::LSE);
-        if lse_locks {
-            jit!(self.writer(); cset W(line.index()), eq)?;
+        if precise {
+            jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+            emit_constant(self.writer(), Width::X64, scratch, locks as i64)?;
+            jit!(self.writer(); ubfx X(line.index()), X(base.index()), #6, #6)?;
+            jit!(self.writer(); add X(line.index()), X(scratch.index()), X(line.index()), lsl #3)?;
+            jit!(self.writer(); ubfx X(work.index()), X(work.index()), #6, #6)?;
+            jit!(self.writer(); add X(work.index()), X(scratch.index()), X(work.index()), lsl #3)?;
+            jit!(self.writer(); cmp X(line.index()), X(work.index()))?;
+            jit!(self.writer(); csel X(scratch.index()), X(line.index()), X(work.index()), hs)?;
+            jit!(self.writer(); csel X(work.index()), X(line.index()), X(work.index()), lo)?;
+            if lse_locks {
+                jit!(self.writer(); cset W(line.index()), eq)?;
+            }
+        } else {
+            emit_constant(self.writer(), Width::X64, work, locks as i64)?;
+            jit!(self.writer(); ubfx X(line.index()), X(base.index()), #6, #6)?;
+            jit!(self.writer(); add X(work.index()), X(work.index()), X(line.index()), lsl #3)?;
         }
         let critical_start = self.position()?;
         self.acquire_unaligned_lock(work, line, old, owner)?;
-        let second = self.writer().pos();
-        if lse_locks {
-            jit!(self.writer(); cbnz W(line.index()), 0_i64)?;
-        } else {
-            jit!(self.writer(); eor X(line.index()), X(scratch.index()), X(work.index()))?;
-            jit!(self.writer(); and X(line.index()), X(line.index()), -2_i64)?;
-            jit!(self.writer(); cbz X(line.index()), 0_i64)?;
+        if precise {
+            let second = self.writer().pos();
+            if lse_locks {
+                jit!(self.writer(); cbnz W(line.index()), 0_i64)?;
+            } else {
+                jit!(self.writer(); eor X(line.index()), X(scratch.index()), X(work.index()))?;
+                jit!(self.writer(); and X(line.index()), X(line.index()), -2_i64)?;
+                jit!(self.writer(); cbz X(line.index()), 0_i64)?;
+            }
+            self.acquire_unaligned_lock(scratch, line, old, owner)?;
+            let locked = self.writer().pos();
+            patch_relocation(self.writer(), second, locked, BranchRelocKind::Cbz19)?;
         }
-        self.acquire_unaligned_lock(scratch, line, old, owner)?;
-        let locked = self.writer().pos();
-        patch_relocation(self.writer(), second, locked, BranchRelocKind::Cbz19)?;
 
-        let precise = self.emitter.config.precise_unaligned_atomics;
         self.unaligned_atomic_load(access, size, base, old, precise)?;
         let mismatch = self.unaligned_mismatch_branch(size, old, line, update)?;
         let updated = self.unaligned_updated_value(size, old, line, update)?;
@@ -793,13 +801,20 @@ impl LowerCtx<'_, '_, '_> {
             patch_relocation(self.writer(), mismatch, released, BranchRelocKind::Cbz19)?;
         }
 
-        self.release_unaligned_lock(scratch, line)?;
+        if precise {
+            self.release_unaligned_lock(scratch, line)?;
+        }
         self.release_unaligned_lock(work, line)?;
         let critical_end = self.position()?;
+        let lock_registers = if precise {
+            [work.index(), scratch.index()]
+        } else {
+            [work.index(), work.index()]
+        };
         Ok(CompiledLockScope::new(
             critical_start,
             critical_end,
-            [work.index(), scratch.index()],
+            lock_registers,
             owner.index(),
         ))
     }
