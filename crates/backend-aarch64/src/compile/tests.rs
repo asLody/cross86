@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
-use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode};
+use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
@@ -188,8 +188,16 @@ fn fstenv_reuses_status_computed_by_wait() {
         .instructions()
         .filter(|(_, instruction)| instruction.opcode() == Opcode::X87ReadStatus)
         .count();
+    let redundant_control_writes = ir
+        .instructions()
+        .filter(|(_, instruction)| {
+            instruction.opcode() == Opcode::WriteState
+                && StateSlot::decode(instruction.aux()) == Some(StateSlot::X87Control)
+        })
+        .count();
 
     assert_eq!(status_reads, 1);
+    assert_eq!(redundant_control_writes, 0);
 }
 
 #[test]

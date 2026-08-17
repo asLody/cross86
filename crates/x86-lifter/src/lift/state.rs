@@ -751,13 +751,11 @@ impl GuestState {
         Ok(value)
     }
 
-    pub(super) fn set_x87_control(
-        &mut self,
-        block: &mut BlockBuilder<'_>,
-        control: ValueId,
-    ) -> Result<(), LiftError> {
+    pub(super) fn set_committed_x87_control(&mut self, control: ValueId) {
+        let index = StateSlot::X87Control.index();
         self.x87_control = Some(control);
-        self.write_state(block, StateSlot::X87Control, control)
+        self.dirty &= !(1_u64 << index);
+        self.pending[index] = None;
     }
 
     pub(super) fn set_segment_base(

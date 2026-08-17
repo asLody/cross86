@@ -381,8 +381,8 @@ impl LiftCtx<'_, '_> {
     pub(super) fn x87_initialize(&mut self) -> Result<(), LiftError> {
         self.require_operands(0)?;
         let control = self.block.immediate(self.source, Type::I16, 0x037f)?;
-        self.state.set_x87_control(self.block, control)?;
         self.block.x87_write_control(self.source, control)?;
+        self.state.set_committed_x87_control(control);
         self.block.x87_initialize(self.source)?;
         Ok(())
     }
@@ -451,8 +451,8 @@ impl LiftCtx<'_, '_> {
         let control = self.block.and(self.source, control, defined, Type::I16)?;
         let reserved = self.block.immediate(self.source, Type::I16, 0x0040)?;
         let control = self.block.or(self.source, control, reserved, Type::I16)?;
-        self.state.set_x87_control(self.block, control)?;
         self.block.x87_write_control(self.source, control)?;
+        self.state.set_committed_x87_control(control);
         Ok(())
     }
 
@@ -481,7 +481,8 @@ impl LiftCtx<'_, '_> {
         let control = self
             .block
             .x87_load_environment(self.source, address, field_size)?;
-        self.state.set_x87_control(self.block, control)
+        self.state.set_committed_x87_control(control);
+        Ok(())
     }
 
     pub(super) fn store_x87_environment(&mut self) -> Result<(), LiftError> {
@@ -536,8 +537,8 @@ impl LiftCtx<'_, '_> {
         let control = self
             .block
             .or(self.source, control, exception_masks, Type::I16)?;
-        self.state.set_x87_control(self.block, control)?;
         self.block.x87_write_control(self.source, control)?;
+        self.state.set_committed_x87_control(control);
         Ok(())
     }
 
