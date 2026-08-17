@@ -914,6 +914,44 @@ fn performance_pairs_adjacent_register_stores() {
 }
 
 #[test]
+fn repeated_store_addresses_reuse_their_addition() {
+    let bytes = &[
+        0x49, 0x89, 0x7c, 0x00, 0x08, // mov [r8+rax+8],rdi
+        0x49, 0x89, 0x4c, 0x00, 0x10, // mov [r8+rax+16],rcx
+        0xc3, // ret
+    ];
+    let ir = lift(bytes);
+    assert_eq!(
+        ir.instructions()
+            .filter(|(_, instruction)| instruction.opcode() == Opcode::Add)
+            .count(),
+        1
+    );
+
+    let options = |fuse_memory_across_instructions| TranslationOptions {
+        tso_mode: TsoMode::Relaxed,
+        semantics: crate::SemanticPolicy {
+            fuse_memory_across_instructions,
+            ..crate::SemanticPolicy::performance()
+        },
+        ..TranslationOptions::default()
+    };
+    let separate = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options(false),
+    );
+    let paired = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options(true),
+    );
+    assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
+}
+
+#[test]
 fn performance_pairs_adjacent_immediate_stores() {
     let bytes = &[
         0x48, 0xc7, 0x44, 0x24, 0x08, 0x34, 0x12, 0, 0, // mov qword [rsp+8],0x1234

@@ -483,6 +483,12 @@ impl<'a> BlockBuilder<'a, Open> {
             return Ok(Some(value));
         }
 
+        if matches!(opcode, Opcode::Add | Opcode::AddShift)
+            && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
+        {
+            return Ok(Some(value));
+        }
+
         if matches!(opcode, Opcode::Copy)
             && let Some(input) = unary()
             && self.value_type(input) == Some(result_type)
@@ -1174,6 +1180,7 @@ const fn canonical_result_opcode(opcode: Opcode) -> bool {
             | Opcode::Truncate
             | Opcode::IntToAddress
             | Opcode::Add
+            | Opcode::AddShift
             | Opcode::Or
             | Opcode::Xor
             | Opcode::Sub
