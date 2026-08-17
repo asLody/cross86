@@ -364,6 +364,7 @@ struct PushRegisters {
     base: Gpr,
     first: u8,
     second: u8,
+    relocate: Option<(Gpr, Gpr)>,
 }
 
 impl PushRegisters {
@@ -372,6 +373,8 @@ impl PushRegisters {
         first: ScheduledPush,
         second: ScheduledPush,
     ) -> Option<Self> {
+        let first_position = first.position;
+        let second_position = second.position;
         let block = emitter.point.block()?;
         let location = |push: ScheduledPush, value| {
             emitter.allocation.location(
@@ -407,17 +410,67 @@ impl PushRegisters {
             Some(Location::Gpr(register)) => register.index() == value,
             Some(Location::Spill(_) | Location::Vector(_)) => false,
         };
-        (base == first_next
+        if base == first_next
             && base == second_input
             && base == second_next
             && first_value != base.index()
             && second_value != base.index()
             && stored_matches(first, first.stored, first_value)
+            && stored_matches(second, second.stored, second_value)
+        {
+            return Some(Self {
+                base,
+                first: first_value,
+                second: second_value,
+                relocate: None,
+            });
+        }
+
+        let expected_source = Location::Gpr(first_next);
+        let expected_destination = Location::Gpr(second_next);
+        let mut absorbed = 0;
+        for position in first_position + 1..=second_position {
+            for movement in emitter.allocation.moves_before(position) {
+                if movement.source == movement.destination {
+                    continue;
+                }
+                if movement.source != expected_source
+                    || movement.destination != expected_destination
+                {
+                    return None;
+                }
+                absorbed += 1;
+            }
+        }
+        if absorbed == 0
+            && base == first_next
+            && base == second_input
+            && base != second_next
+            && first_value != second_next.index()
+            && second_value != second_next.index()
+            && stored_matches(first, first.stored, first_value)
+            && stored_matches(second, second.stored, second_value)
+        {
+            return Some(Self {
+                base: second_next,
+                first: first_value,
+                second: second_value,
+                relocate: Some((second_next, base)),
+            });
+        }
+        (absorbed == 1
+            && base == first_next
+            && second_input == second_next
+            && first_next != second_next
+            && first_value != second_next.index()
+            && second_value != second_next.index()
+            && stored_matches(first, first.stored, first_value)
             && stored_matches(second, second.stored, second_value))
         .then_some(Self {
-            base,
+            base: second_next,
             first: first_value,
             second: second_value,
+            relocate: Some((second_next, base)),
         })
     }
 }
@@ -444,6 +497,9 @@ pub(super) fn push_pair(
     emitter.emit_allocation_moves(first.position)?;
     emitter.mark_source(first.instruction.source())?;
     emitter.enter_instruction(first.position, first.inst);
+    if let Some((destination, source)) = registers.relocate {
+        emit_move(&mut emitter.writer, Width::X64, destination, source)?;
+    }
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
     jit!(&mut emitter.writer;
         stp X(registers.second), X(registers.first),

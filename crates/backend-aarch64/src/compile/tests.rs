@@ -2582,12 +2582,49 @@ fn performance_semantics_pair_adjacent_stack_pushes() {
         },
     );
 
-    assert_eq!(fused.code_words().len() + 1, precise.code_words().len());
     assert!(
         fused.code_words()[fused.body_word_offset() as usize..]
             .iter()
             .any(|word| word & 0xffc0_0000 == 0xa980_0000)
     );
+    assert_eq!(fused.code_words().len() + 1, precise.code_words().len());
+}
+
+#[test]
+fn performance_semantics_pair_relocated_stack_pushes() {
+    let bytes = &[
+        0x41, 0x54, // push r12
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x10, // sub rsp,16
+        0x48, 0x85, 0xff, // test rdi,rdi
+        0x78, 0x10, // js outside the supplied window
+    ];
+    let precise = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        },
+    );
+    let fused = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(
+        fused.code_words()[fused.body_word_offset() as usize..]
+            .iter()
+            .any(|word| word & 0xffc0_0000 == 0xa980_0000)
+    );
+    assert!(fused.code_words().len() <= precise.code_words().len());
 }
 
 #[test]
