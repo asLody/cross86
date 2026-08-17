@@ -1332,13 +1332,13 @@ fn emit_instruction<B: StateBindings>(
             MmxRead() -> (value) { ctx.mmx_read(bindings, value) }
             MmxWrite(value) -> () { ctx.mmx_write(bindings, value) }
             X87ReadStack() -> (value, valid) { ctx.x87_read_stack(bindings, value, valid) }
-            X87ReadStatus() -> (value) { ctx.x87_read_status(bindings, value) }
+            X87ReadStatus() -> (value, active) {
+                ctx.x87_read_status(bindings, value, active)
+            }
             X87ReadTagWord() -> (value) { ctx.x87_read_tag_word(bindings, value) }
             X87WriteStatus(value) -> () { ctx.x87_write_status(bindings, value) }
             X87WriteControl(value) -> () { ctx.x87_write_control(bindings, value) }
-            X87CheckExceptions(status, control) -> () {
-                ctx.x87_check_exceptions(status, control)
-            }
+            X87CheckExceptions(active) -> () { ctx.x87_check_exceptions(active) }
             X87ClearExceptions() -> () { ctx.x87_clear_exceptions(bindings) }
             X87Initialize() -> () { ctx.x87_initialize(bindings) }
             X87ConditionalMove(condition) -> () { ctx.x87_conditional_move(bindings, condition) }

@@ -888,12 +888,13 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && result_types(1) == Some(Type::I32)
                     && X87StackIndex::decode(instruction.aux()).is_some()
             }
-            Opcode::X87ReadStatus | Opcode::X87ReadTagWord => result_types(0) == Some(Type::I16),
+            Opcode::X87ReadStatus => {
+                result_types(0) == Some(Type::I16) && result_types(1) == Some(Type::I16)
+            }
+            Opcode::X87ReadTagWord => result_types(0) == Some(Type::I16),
             Opcode::X87WriteStatus => operand_types(0) == Some(Type::I16),
             Opcode::X87WriteControl => operand_types(0) == Some(Type::I16),
-            Opcode::X87CheckExceptions => {
-                operand_types(0) == Some(Type::I16) && operand_types(1) == Some(Type::I16)
-            }
+            Opcode::X87CheckExceptions => operand_types(0) == Some(Type::I16),
             Opcode::X87ConditionalMove => {
                 operand_types(0) == Some(Type::I32)
                     && X87StackIndex::decode(instruction.aux()).is_some()

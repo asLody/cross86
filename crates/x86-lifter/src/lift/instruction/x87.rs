@@ -422,16 +422,15 @@ impl LiftCtx<'_, '_> {
         if destination.ty() != Type::I16 {
             return self.unsupported_operand(0);
         }
-        let status = self.block.x87_read_status(self.source)?;
+        let [status, _] = self.block.x87_read_status(self.source)?.into_array();
         destination.write(self, status)
     }
 
     pub(in crate::lift) fn x87_pending_exception(&mut self) -> Result<(), LiftError> {
-        let status = self.block.x87_read_status(self.source)?;
+        let [status, active] = self.block.x87_read_status(self.source)?.into_array();
         self.block.x87_write_status(self.source, status)?;
-        let control = self.state.x87_control(self.block)?;
         self.block
-            .x87_check_exceptions(self.source, status, control)?;
+            .x87_check_exceptions(self.source, active)?;
         if self.inst.mnemonic() == Mnemonic::Wait {
             self.state.remember_x87_status(status);
         }
@@ -500,7 +499,10 @@ impl LiftCtx<'_, '_> {
         let control = self.state.x87_control(self.block)?;
         let status = match self.state.take_previous_x87_status() {
             Some(status) => status,
-            None => self.block.x87_read_status(self.source)?,
+            None => {
+                let [status, _] = self.block.x87_read_status(self.source)?.into_array();
+                status
+            }
         };
         let tags = self.block.x87_read_tag_word(self.source)?;
         let zero = self.block.immediate(self.source, Type::I16, 0)?;

@@ -1471,12 +1471,24 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         bindings: &B,
         result: ValueId,
+        active: ValueId,
     ) -> Result<(), CompileError> {
-        if !self.needed(result) {
+        let need_result = self.needed(result);
+        let need_active = self.needed(active);
+        if !need_result && !need_active {
             return Ok(());
         }
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
-        let (dst, spill) = self.output(result)?;
+        let result_output = need_result.then(|| self.output(result)).transpose()?;
+        let active_output = need_active.then(|| self.output(active)).transpose()?;
+        let dst = match result_output {
+            Some((register, _)) => register,
+            None => self.scratch.take()?,
+        };
+        let active = match active_output {
+            Some((register, _)) => register,
+            None => self.scratch.take()?,
+        };
         let summary = self.scratch.take()?;
         let state = self.emitter.config.state_base;
         let status_offset = i64::from(layout.status().get());
@@ -1484,15 +1496,21 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer();
             ldrh W(dst.index()), [X(state.index()), #status_offset];
             ldrh W(summary.index()), [X(state.index()), #control_offset];
-            bic W(summary.index()), W(dst.index()), W(summary.index());
-            and W(summary.index()), W(summary.index()), #0x3f;
-            clz W(summary.index()), W(summary.index());
+            bic W(active.index()), W(dst.index()), W(summary.index());
+            and W(active.index()), W(active.index()), #0x3f;
+            clz W(summary.index()), W(active.index());
             lsr W(summary.index()), W(summary.index()), #5;
             eor W(summary.index()), W(summary.index()), #1;
             bfi W(dst.index()), W(summary.index()), #7, #1;
             bfi W(dst.index()), W(summary.index()), #15, #1
         )?;
-        self.finish(dst, spill)
+        if let Some((dst, spill)) = result_output {
+            self.finish(dst, spill)?;
+        }
+        if let Some((active, spill)) = active_output {
+            self.finish(active, spill)?;
+        }
+        Ok(())
     }
 
     pub(super) fn x87_read_tag_word<B: StateBindings>(
@@ -1556,17 +1574,10 @@ impl LowerCtx<'_, '_, '_> {
 
     pub(super) fn x87_check_exceptions(
         &mut self,
-        status: ValueId,
-        control: ValueId,
+        active: ValueId,
     ) -> Result<(), CompileError> {
-        let status = self.input(status, Width::W32)?;
-        let control = self.input(control, Width::W32)?;
-        let active = self.scratch.take()?;
+        let active = self.input(active, Width::W32)?;
         let writer = self.writer();
-        jit!(writer;
-            bic W(active.index()), W(status.index()), W(control.index());
-            and W(active.index()), W(active.index()), #0x3f
-        )?;
         let skipped = writer.pos();
         jit!(writer; cbz W(active.index()), 0_i64)?;
         let fault = writer.pos();

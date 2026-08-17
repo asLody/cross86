@@ -2850,7 +2850,7 @@ aarch64_ir_macros::define_ops! {
     X87ReadStack() -> (value: F64, valid: I32);
 
     #[state]
-    X87ReadStatus() -> (value: I16);
+    X87ReadStatus() -> (value: I16, active: I16);
 
     #[state]
     X87ReadTagWord() -> (value: I16);
@@ -2863,7 +2863,7 @@ aarch64_ir_macros::define_ops! {
 
     #[state]
     #[faultable]
-    X87CheckExceptions(status: I16, control: I16) -> ();
+    X87CheckExceptions(active: I16) -> ();
 
     #[state]
     X87ClearExceptions() -> ();
