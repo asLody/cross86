@@ -898,6 +898,28 @@ fn idiv_shares_one_nzcv_save_across_internal_predicates() {
 }
 
 #[test]
+fn cqo_idiv_omits_redundant_high_half_validation() {
+    let output = compile(&[
+        0x4c, 0x89, 0xc8, // mov rax,r9
+        0x89, 0xf1, // mov ecx,esi
+        0x48, 0x99, // cqo
+        0x48, 0xf7, 0xf9, // idiv rcx
+        0x49, 0x89, 0xc1, // mov r9,rax
+    ]);
+    const REGISTER_MASK: u32 = 0x3ff;
+    let asr_sign = enc::sbfm(1, 0, 0, 63, 63) & !REGISTER_MASK;
+    assert_eq!(
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !REGISTER_MASK == asr_sign)
+            .count(),
+        1,
+        "CQO already proves the high half is RAX sign-extension"
+    );
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1

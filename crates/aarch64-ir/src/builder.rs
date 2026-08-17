@@ -691,6 +691,24 @@ impl<'a> BlockBuilder<'a, Open> {
         self.owner.superblock.operands(inst)
     }
 
+    #[must_use]
+    pub fn is_shift_right_signed_by(
+        &self,
+        value: ValueId,
+        input: ValueId,
+        count: u64,
+    ) -> bool {
+        let Some((Opcode::ShiftRightSigned, inst)) = self.defining_instruction(value) else {
+            return false;
+        };
+        let Some([shifted, shift]) = self.owner.superblock.operands(inst) else {
+            return false;
+        };
+        self.owner.superblock.resolve_alias(*shifted)
+            == self.owner.superblock.resolve_alias(input)
+            && self.immediate_value(*shift) == Some(count)
+    }
+
     fn defining_instruction(&self, value: ValueId) -> Option<(Opcode, InstId)> {
         let ValueDef::Instruction { inst, result: 0 } =
             self.owner.superblock.value(value)?.definition()

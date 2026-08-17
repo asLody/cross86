@@ -166,11 +166,15 @@ impl LiftCtx<'_, '_> {
         high: ValueId,
         divisor: ValueId,
     ) -> Result<ValueId, LiftError> {
-        let count = self.block.immediate(self.source, Type::I8, 63)?;
-        let expected_high = self
-            .block
-            .shift_right_signed(self.source, low, count, Type::I64)?;
-        let high_mismatch = self.is_nonequal(high, expected_high, Type::I64)?;
+        let high_mismatch = if self.block.is_shift_right_signed_by(high, low, 63) {
+            None
+        } else {
+            let count = self.block.immediate(self.source, Type::I8, 63)?;
+            let expected_high =
+                self.block
+                    .shift_right_signed(self.source, low, count, Type::I64)?;
+            Some(self.is_nonequal(high, expected_high, Type::I64)?)
+        };
 
         // AArch64 SDIV wraps INT64_MIN / -1, while x86 reports #DE.
         let minimum = self
@@ -186,7 +190,10 @@ impl LiftCtx<'_, '_> {
             divisor_is_negative_one,
             Type::I32,
         )?;
-        self.any(high_mismatch, overflow)
+        match high_mismatch {
+            Some(high_mismatch) => self.any(high_mismatch, overflow),
+            None => Ok(overflow),
+        }
     }
 
     /// Emits an inline integer division and returns the condition under which
