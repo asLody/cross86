@@ -1416,6 +1416,26 @@ fn rdtsc_high_half_does_not_retruncate() {
 }
 
 #[test]
+fn raw_counter_rdtsc_omits_frequency_scaling() {
+    let bytes = &[0x0f, 0x31, 0xc3]; // rdtsc; ret
+    let compile_tsc = |guest_hz| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            TranslationOptions {
+                tsc: crate::TscClock::calibrated(24_000_000, guest_hz),
+                ..TranslationOptions::default()
+            },
+        )
+    };
+    let normalized = compile_tsc(crate::TscClock::DEFAULT_GUEST_HZ);
+    let raw = compile_tsc(24_000_000);
+
+    assert!(raw.code_words().len() < normalized.code_words().len());
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1

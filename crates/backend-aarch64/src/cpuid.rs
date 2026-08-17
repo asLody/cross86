@@ -698,6 +698,16 @@ mod tests {
     }
 
     #[test]
+    fn raw_tsc_frequency_reports_one_to_one_counter_ratio() {
+        let tsc = TscClock::calibrated(24_000_000, 24_000_000);
+        let table = CpuidTable::new(HostFeatures::empty(), 1, tsc);
+        let r = table.run(0x15, 0);
+        assert_eq!(r.eax, 1);
+        assert_eq!(r.ebx, 1);
+        assert_eq!(r.ecx, 24_000_000);
+    }
+
+    #[test]
     fn hypervisor_signature() {
         let table = default_table();
         let r = table.run(0x4000_0000, 0);

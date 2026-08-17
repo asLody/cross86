@@ -192,6 +192,8 @@ pub struct SemanticPolicy {
     pub unaligned_atomic_fallbacks: bool,
     /// Preserve atomic interoperability with overlapping aligned or cross-line operations.
     pub precise_unaligned_atomics: bool,
+    /// Normalize the architectural counter to a conventional guest TSC frequency.
+    pub normalized_tsc: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,
 }
@@ -205,6 +207,7 @@ impl SemanticPolicy {
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
+            normalized_tsc: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -217,6 +220,7 @@ impl SemanticPolicy {
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
+            normalized_tsc: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -229,6 +233,7 @@ impl SemanticPolicy {
             precise_divide_overflow: false,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: false,
+            normalized_tsc: false,
             fuse_memory_across_instructions: true,
         }
     }

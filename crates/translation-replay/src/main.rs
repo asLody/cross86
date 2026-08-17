@@ -825,7 +825,9 @@ fn replay_unit(
         config.semantics.precise_faults = false;
         config.semantics.precise_divide_overflow = false;
         config.semantics.precise_unaligned_atomics = false;
+        config.semantics.normalized_tsc = false;
         config.semantics.fuse_memory_across_instructions = true;
+        config.tsc = TscClock::calibrated(config.tsc.counter_hz, config.tsc.counter_hz);
     }
     let observer = Arc::new(CaptureObserver::default());
     let backend = Aarch64Backend::new(
@@ -968,6 +970,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
+            normalized_tsc: true,
             fuse_memory_across_instructions: config.fuse_memory_across_instructions,
         },
     })
