@@ -1465,6 +1465,19 @@ fn compiles_libgcc_boolean_normalization_block() {
 }
 
 #[test]
+fn narrow_immediate_compare_used_only_for_zf_stays_unshifted() {
+    let output = compile(&[
+        0x31, 0xc0, // xor eax,eax
+        0x66, 0x41, 0x83, 0xfd, 0x20, // cmp r13w,0x20
+        0x0f, 0x95, 0xc0, // setne al
+        0x44, 0x01, 0xe8, // add eax,r13d
+        0xc3, // ret
+    ]);
+
+    assert_eq!(output.instruction_count(), 5);
+}
+
+#[test]
 fn reuses_written_subregister_for_following_zero_extend() {
     let output = compile(&[
         0x48, 0x85, 0xc0, // test rax,rax

@@ -296,7 +296,16 @@ fn rewrite_narrow_zero_compare(superblock: &mut SuperBlock, inst: InstId, requir
     else {
         return;
     };
-    if superblock.immediate_value(rhs) != Some(0) || !superblock.replace_operand(inst, 1, lhs) {
+    match superblock.immediate_value(rhs) {
+        Some(0) => {}
+        Some(_) => {
+            superblock.instructions[inst]
+                .replace_opcode(Opcode::SubNzcv, IntegerSize::I32 as u64);
+            return;
+        }
+        None => return,
+    }
+    if !superblock.replace_operand(inst, 1, lhs) {
         return;
     }
     superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
