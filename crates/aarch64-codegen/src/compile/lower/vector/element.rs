@@ -1,4 +1,4 @@
-use aarch64_asm::jit;
+use aarch64_asm::{enc, jit};
 use aarch64_ir::{
     ElementSize, Type, ValueId, VectorBlendMask, VectorLane, VectorShuffle2Mask, VectorShuffleMask,
 };
@@ -65,6 +65,27 @@ impl LowerCtx<'_, '_, '_> {
                 dup V(dst.index()).d2, X(input.index())
             )?,
         }
+        self.finish_vector(dst, spill)
+    }
+
+    pub(in crate::compile::lower) fn vector_broadcast_lane(
+        &mut self,
+        result: ValueId,
+        input: ValueId,
+    ) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            return Ok(());
+        }
+        let element =
+            ElementSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let input = self.input_vector(input)?;
+        let (dst, spill) = self.output_vector(result)?;
+        self.emitter.writer.emit_word(enc::dup_elem(
+            1,
+            1 << element.log2_bytes(),
+            dst.index().into(),
+            input.index().into(),
+        ))?;
         self.finish_vector(dst, spill)
     }
 

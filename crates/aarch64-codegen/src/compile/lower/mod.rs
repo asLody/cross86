@@ -982,6 +982,7 @@ fn emit_instruction<B: StateBindings>(
             ScalarToVector(input) -> (value) { ctx.scalar_to_vector(value, input) }
             VectorMoveScalar(input) -> (value) { ctx.vector_move_scalar(value, input) }
             VectorBroadcast(input) -> (value) { ctx.vector_broadcast(value, input) }
+            VectorBroadcastLane(input) -> (value) { ctx.vector_broadcast_lane(value, input) }
             VectorZero() -> (value) { ctx.vector_zero(value) }
             AesEncryptRound(state, key) -> (value) {
                 ctx.aes_round(value, state, key, vector::AesRound::Encrypt)

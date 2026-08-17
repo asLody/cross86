@@ -1029,6 +1029,21 @@ fn halfword_broadcast_shuffles_use_transpose_pairs() {
 }
 
 #[test]
+fn wide_scalar_vector_shift_prepares_count_once() {
+    let ir = lift(&[
+        0xc5, 0xed, 0xe1, 0xd3, // vpsraw ymm2,ymm2,xmm3
+        0xc3, // ret
+    ]);
+
+    assert_eq!(
+        ir.instructions()
+            .filter(|(_, instruction)| instruction.opcode() == Opcode::VectorBroadcastLane)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn loop_carried_high_half_shuffle_keeps_both_operands() {
     const EXT_Q8_MASK: u32 = 0xbfe0_fc00;
     const EXT_Q8: u32 = 0x2e00_4000;

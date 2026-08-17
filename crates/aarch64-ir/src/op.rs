@@ -2919,6 +2919,10 @@ aarch64_ir_macros::define_ops! {
     #[late_use(selector)]
     LoadSegmentLimit(selector: I16) -> (limit: I64, success: I32);
 
+    #[pure]
+    #[aux(element: crate::ElementSize)]
+    VectorBroadcastLane(input: V128) -> (value: V128);
+
 }
 
 #[cfg(test)]

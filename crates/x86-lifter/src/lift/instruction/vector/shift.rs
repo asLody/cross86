@@ -57,18 +57,78 @@ impl LiftCtx<'_, '_> {
             OpKind::Register | OpKind::Memory => self.read_operand(count_operand, Type::V128)?,
             _ => return self.unsupported_operand(count_operand),
         };
-        let low = self
-            .block
-            .vector_shift(self.source, input.low, count, Type::V128, operation)?;
-        let high = input
-            .high
-            .map(|input| {
-                self.block
-                    .vector_shift(self.source, input, count, Type::V128, operation)
-                    .map_err(LiftError::from)
-            })
-            .transpose()?;
+        let (low, high) = if input.high.is_some()
+            && self.block.value_type(count) == Some(Type::V128)
+        {
+            let (count, kind) = self.scalar_shift_count(count, operation)?;
+            let operation = VectorBinaryOp::new(kind, operation.element());
+            let low = self
+                .block
+                .vector_binary(self.source, input.low, count, Type::V128, operation)?;
+            let high = input
+                .high
+                .map(|input| {
+                    self.block
+                        .vector_binary(self.source, input, count, Type::V128, operation)
+                        .map_err(LiftError::from)
+                })
+                .transpose()?;
+            (low, high)
+        } else {
+            let low = self
+                .block
+                .vector_shift(self.source, input.low, count, Type::V128, operation)?;
+            let high = input
+                .high
+                .map(|input| {
+                    self.block
+                        .vector_shift(self.source, input, count, Type::V128, operation)
+                        .map_err(LiftError::from)
+                })
+                .transpose()?;
+            (low, high)
+        };
         self.write_vector_halves(dst, super::VectorHalves { low, high })
+    }
+
+    fn scalar_shift_count(
+        &mut self,
+        count: ValueId,
+        operation: VectorShiftOp,
+    ) -> Result<(ValueId, VectorBinaryKind), LiftError> {
+        let normalize = self.block.immediate(self.source, Type::I8, 57)?;
+        let count = self
+            .block
+            .vector_uqshl(self.source, count, normalize, ElementSize::I64)?;
+        let count = self.block.vector_shift(
+            self.source,
+            count,
+            normalize,
+            Type::V128,
+            VectorShiftOp::new(VectorShiftKind::Right, ElementSize::I64),
+        )?;
+        let count = self.block.vector_broadcast_lane(
+            self.source,
+            count,
+            operation.element(),
+        )?;
+        Ok(match operation.kind() {
+            VectorShiftKind::Left => (count, VectorBinaryKind::Ushl),
+            VectorShiftKind::Right | VectorShiftKind::RightSigned => {
+                let count = self.block.vector_unary(
+                    self.source,
+                    count,
+                    Type::V128,
+                    VectorUnaryOp::new(VectorUnaryKind::Neg, operation.element()),
+                )?;
+                let kind = if operation.kind() == VectorShiftKind::RightSigned {
+                    VectorBinaryKind::Sshl
+                } else {
+                    VectorBinaryKind::Ushl
+                };
+                (count, kind)
+            }
+        })
     }
 
     fn variable_shift_slice(

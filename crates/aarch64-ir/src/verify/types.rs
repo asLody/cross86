@@ -383,6 +383,11 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 ElementSize::decode(instruction.aux()).and_then(element_type) == operand_types(0)
                     && result_types(0) == Some(Type::V128)
             }
+            Opcode::VectorBroadcastLane => {
+                operand_types(0) == Some(Type::V128)
+                    && result_types(0) == Some(Type::V128)
+                    && ElementSize::decode(instruction.aux()).is_some()
+            }
             Opcode::VectorZero => result_types(0) == Some(Type::V128),
             Opcode::AesEncryptRound
             | Opcode::AesDecryptRound
