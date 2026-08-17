@@ -610,12 +610,15 @@ impl LowerCtx<'_, '_, '_> {
         self.probe_atomic_write(access, base, old, work)?;
         jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
         let page_base_mask = !(self.emitter.config.host_page_size - 1) as i64;
-        jit!(self.writer();
-            eor X(boundary.index()), X(base.index()), X(work.index())
-            ; tst X(boundary.index()), page_base_mask
-        )?;
+        let page_shift = self.emitter.config.host_page_size.trailing_zeros();
+        jit!(self.writer(); eor X(boundary.index()), X(base.index()), X(work.index()))?;
         let within_page = self.writer().pos();
-        jit!(self.writer(); b.eq 0_i64)?;
+        self.emit_word(enc::tbz(
+            page_shift >> 5,
+            page_shift & 31,
+            u32::from(boundary.index()),
+            0,
+        ))?;
         jit!(self.writer(); and X(boundary.index()), X(work.index()), page_base_mask)?;
         self.probe_atomic_write(access, boundary, old, work)?;
         let probed = self.writer().pos();
