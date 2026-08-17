@@ -223,7 +223,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             precise_divide_overflow: false,
-            unaligned_atomic_fallbacks: false,
+            unaligned_atomic_fallbacks: true,
             fuse_memory_across_instructions: true,
         }
     }
