@@ -826,6 +826,7 @@ fn replay_unit(
         config.semantics.precise_divide_overflow = false;
         config.semantics.precise_unaligned_atomics = false;
         config.semantics.normalized_tsc = false;
+        config.semantics.defer_path_flag_stores = false;
         config.semantics.fuse_memory_across_instructions = true;
         config.tsc = TscClock::calibrated(config.tsc.counter_hz, config.tsc.counter_hz);
     }
@@ -971,6 +972,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             normalized_tsc: true,
+            defer_path_flag_stores: true,
             fuse_memory_across_instructions: config.fuse_memory_across_instructions,
         },
     })

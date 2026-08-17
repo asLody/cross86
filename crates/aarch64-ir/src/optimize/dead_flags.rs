@@ -72,6 +72,7 @@ pub(super) fn eliminate(
     pool: &BufferPool,
     forward: bool,
     precise_fault_flags: bool,
+    defer_path_flag_stores: bool,
 ) {
     let block_count = superblock.blocks().count();
     let mut live_in = pool.take_flag_masks();
@@ -142,7 +143,9 @@ pub(super) fn eliminate(
             predecessor_graph.get_or_insert_with(|| build_predecessors(superblock, pool));
         optimize_parity(superblock, predecessor_offsets, predecessors, pool);
     }
-    sink_path_flag_stores(superblock, &live_in);
+    if defer_path_flag_stores {
+        sink_path_flag_stores(superblock, &live_in);
+    }
     if let Some(dead) = removed {
         pool.give_flags(dead);
     }
@@ -894,9 +897,9 @@ mod tests {
             .finish()
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
         let mut precise = superblock.clone();
-        eliminate(&mut precise, &BufferPool::default(), true, true);
+        eliminate(&mut precise, &BufferPool::default(), true, true, true);
         let mut nzcv_only = superblock;
-        eliminate(&mut nzcv_only, &BufferPool::default(), true, false);
+        eliminate(&mut nzcv_only, &BufferPool::default(), true, false, true);
         let auxiliary_stores = |superblock: &SuperBlock| {
             superblock
                 .instructions()
@@ -981,7 +984,7 @@ mod tests {
         let mut superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
-        eliminate(&mut superblock, &BufferPool::default(), true, false);
+        eliminate(&mut superblock, &BufferPool::default(), true, false, true);
 
         assert!(
             superblock
@@ -1072,7 +1075,7 @@ mod tests {
         let mut superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
-        eliminate(&mut superblock, &BufferPool::default(), true, false);
+        eliminate(&mut superblock, &BufferPool::default(), true, false, true);
 
         assert!(
             superblock
@@ -1210,7 +1213,7 @@ mod tests {
         let mut superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
-        eliminate(&mut superblock, &BufferPool::default(), false, true);
+        eliminate(&mut superblock, &BufferPool::default(), false, true, true);
 
         assert_eq!(
             superblock
@@ -1294,7 +1297,7 @@ mod tests {
         let mut superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
-        eliminate(&mut superblock, &BufferPool::default(), false, true);
+        eliminate(&mut superblock, &BufferPool::default(), false, true, true);
 
         assert!(superblock.instructions().all(|(_, instruction)| !matches!(
             instruction.opcode(),
@@ -1321,6 +1324,80 @@ mod tests {
                 (FlagMask::AF, FlagValue::Xor { lhs, rhs },),
             ]
         );
+    }
+
+    #[test]
+    fn retains_common_auxiliary_stores_when_path_deferral_is_disabled() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let loop_block = builder.entry();
+        let exit_block = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("exit block must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        {
+            let mut block = builder
+                .block(loop_block)
+                .unwrap_or_else(|error| panic!("loop block must open: {error:?}"));
+            let lhs = block
+                .immediate(source, Type::I32, 0x12)
+                .unwrap_or_else(|error| panic!("lhs must build: {error:?}"));
+            let rhs = block
+                .immediate(source, Type::I32, 0x34)
+                .unwrap_or_else(|error| panic!("rhs must build: {error:?}"));
+            let af = block
+                .xor(source, lhs, rhs, Type::I32)
+                .unwrap_or_else(|error| panic!("AF expression must build: {error:?}"));
+            let pf = block
+                .sub_with_flags(source, lhs, rhs)
+                .unwrap_or_else(|error| panic!("PF expression must build: {error:?}"));
+            block
+                .store_af(source, af)
+                .unwrap_or_else(|error| panic!("AF store must build: {error:?}"));
+            block
+                .store_pf(source, pf)
+                .unwrap_or_else(|error| panic!("PF store must build: {error:?}"));
+            let repeat = block
+                .edge(loop_block)
+                .unwrap_or_else(|error| panic!("repeat edge must build: {error:?}"));
+            let leave = block
+                .edge(exit_block)
+                .unwrap_or_else(|error| panic!("exit edge must build: {error:?}"));
+            block
+                .branch(
+                    Some(source),
+                    BranchCondition::Nzcv(NzcvCondition::NotEqual),
+                    repeat,
+                    leave,
+                )
+                .unwrap_or_else(|error| panic!("branch must build: {error:?}"));
+        }
+        builder
+            .block(exit_block)
+            .unwrap_or_else(|error| panic!("exit block must open: {error:?}"))
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+        eliminate(&mut superblock, &BufferPool::default(), false, false, false);
+
+        assert_eq!(
+            superblock
+                .instructions()
+                .filter(|(_, instruction)| matches!(
+                    instruction.opcode(),
+                    Opcode::StorePf | Opcode::StoreAf
+                ))
+                .count(),
+            2
+        );
+        assert!(superblock.branch_flags(loop_block, true).next().is_none());
+        assert!(superblock.branch_flags(loop_block, false).next().is_none());
+        verify(&superblock).unwrap_or_else(|error| panic!("optimized IR must verify: {error:?}"));
     }
 }
 

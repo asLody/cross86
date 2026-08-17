@@ -121,6 +121,11 @@ impl LinuxLaunchConfig {
         if let Some(enabled) = env_bool(environment, b"CROSS86_NORMALIZED_TSC")? {
             self.translation_options.semantics.normalized_tsc = enabled;
         }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_DEFER_PATH_FLAG_STORES")? {
+            self.translation_options
+                .semantics
+                .defer_path_flag_stores = enabled;
+        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
                 .semantics

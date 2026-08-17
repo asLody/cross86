@@ -194,6 +194,8 @@ pub struct SemanticPolicy {
     pub precise_unaligned_atomics: bool,
     /// Normalize the architectural counter to a conventional guest TSC frequency.
     pub normalized_tsc: bool,
+    /// Defer auxiliary flag publication onto only the branch paths that consume it.
+    pub defer_path_flag_stores: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,
 }
@@ -208,6 +210,7 @@ impl SemanticPolicy {
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             normalized_tsc: true,
+            defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -221,6 +224,7 @@ impl SemanticPolicy {
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             normalized_tsc: true,
+            defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -234,6 +238,7 @@ impl SemanticPolicy {
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: false,
             normalized_tsc: false,
+            defer_path_flag_stores: false,
             fuse_memory_across_instructions: true,
         }
     }

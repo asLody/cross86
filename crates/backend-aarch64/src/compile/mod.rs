@@ -80,6 +80,10 @@ impl<'ctx> BlockCompiler<'ctx> {
             &mut ir,
             &buffers.ir,
             self.context.translation_options().semantics.precise_faults,
+            self.context
+                .translation_options()
+                .semantics
+                .defer_path_flag_stores,
         );
         let optimized_at = read_counter(timed);
         let guard = if request.code_validation == CodeValidation::Entry {
