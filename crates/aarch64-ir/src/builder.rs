@@ -692,6 +692,35 @@ impl<'a> BlockBuilder<'a, Open> {
     }
 
     #[must_use]
+    pub fn is_known_zero(&self, value: ValueId) -> bool {
+        let Some(value) = self.owner.superblock.resolve_alias(value) else {
+            return false;
+        };
+        let Some((inst, result)) = self.owner.superblock.defining_instruction(value) else {
+            return false;
+        };
+        if result != 0 {
+            return false;
+        }
+        let Some(instruction) = self.owner.superblock.instruction(inst) else {
+            return false;
+        };
+        if instruction.opcode() == Opcode::Immediate {
+            return instruction.aux() == 0;
+        }
+        if !matches!(
+            instruction.opcode(),
+            Opcode::Sub | Opcode::SubWithFlags | Opcode::Xor
+        ) {
+            return false;
+        }
+        let Some([lhs, rhs]) = self.owner.superblock.operands(inst) else {
+            return false;
+        };
+        self.owner.superblock.resolve_alias(*lhs) == self.owner.superblock.resolve_alias(*rhs)
+    }
+
+    #[must_use]
     pub fn is_shift_right_signed_by(
         &self,
         value: ValueId,

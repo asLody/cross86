@@ -934,6 +934,24 @@ fn cqo_idiv_omits_redundant_high_half_validation() {
 }
 
 #[test]
+fn zero_high_div_omits_redundant_quotient_validation() {
+    let ir = lift(&[
+        0x4c, 0x89, 0xd0, // mov rax,r10
+        0x31, 0xd2, // xor edx,edx
+        0xf7, 0xf7, // div edi
+    ]);
+    let comparisons = ir
+        .instructions()
+        .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
+        .count();
+
+    assert_eq!(
+        comparisons, 2,
+        "only divisor-zero and result-commit guard checks remain"
+    );
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1
