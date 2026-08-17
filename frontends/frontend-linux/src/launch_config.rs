@@ -103,6 +103,11 @@ impl LinuxLaunchConfig {
         if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULTS")? {
             self.translation_options.semantics.precise_faults = enabled;
         }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_DIVIDE_OVERFLOW")? {
+            self.translation_options
+                .semantics
+                .precise_divide_overflow = enabled;
+        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
                 .semantics

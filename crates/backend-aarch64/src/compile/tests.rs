@@ -987,6 +987,27 @@ fn imprecise_zero_high_div_uses_scalar_divide() {
 }
 
 #[test]
+fn performance_semantics_skip_signed_divide_overflow_check() {
+    let bytes = &[
+        0x89, 0xf1, // mov ecx,esi
+        0x99, // cdq
+        0xf7, 0xf9, // idiv ecx
+    ];
+    let checked = compile(bytes);
+    let performance = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(performance.code_words().len() < checked.code_words().len());
+}
+
+#[test]
 fn sign_extended_idiv_by_safe_constant_needs_no_fault_checks() {
     let ir = lift(&[
         0xbe, 0x08, 0x00, 0x00, 0x00, // mov esi,8

@@ -258,7 +258,8 @@ impl LiftCtx<'_, '_> {
         let quotient_fits = match range {
             DividendRange::UnsignedLow => true,
             DividendRange::SignedLow => {
-                divisor_immediate.is_some_and(|value| value != u64::MAX)
+                !self.precise_divide_overflow
+                    || divisor_immediate.is_some_and(|value| value != u64::MAX)
             }
             DividendRange::Unknown => false,
         };
@@ -795,6 +796,7 @@ mod tests {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
                 precise_faults: false,
+                precise_divide_overflow: true,
                 strict_simd_alignment: false,
                 interrupt_polling: false,
                 software_interrupt_abi: crate::SoftwareInterruptAbi::Linux,

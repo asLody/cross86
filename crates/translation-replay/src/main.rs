@@ -797,6 +797,7 @@ fn replay_unit(
     let mut config = backend_config(unit.config)?;
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
+        config.semantics.precise_divide_overflow = false;
         config.semantics.fuse_memory_across_instructions = true;
     }
     let observer = Arc::new(CaptureObserver::default());
@@ -937,6 +938,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
         string_fault_semantics: StringFaultSemantics::Architectural,
         semantics: backend_aarch64::SemanticPolicy {
             precise_faults: config.precise_faults,
+            precise_divide_overflow: true,
             fuse_memory_across_instructions: config.fuse_memory_across_instructions,
         },
     })

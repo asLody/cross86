@@ -186,6 +186,8 @@ impl TscClock {
 pub struct SemanticPolicy {
     /// Preserve the complete guest state expected at synchronous fault boundaries.
     pub precise_faults: bool,
+    /// Preserve x86 #DE for the signed minimum divided by negative one.
+    pub precise_divide_overflow: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,
 }
@@ -196,6 +198,7 @@ impl SemanticPolicy {
     pub const fn default() -> Self {
         Self {
             precise_faults: false,
+            precise_divide_overflow: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -205,6 +208,7 @@ impl SemanticPolicy {
     pub const fn precise() -> Self {
         Self {
             precise_faults: true,
+            precise_divide_overflow: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -214,6 +218,7 @@ impl SemanticPolicy {
     pub const fn performance() -> Self {
         Self {
             precise_faults: false,
+            precise_divide_overflow: false,
             fuse_memory_across_instructions: true,
         }
     }
