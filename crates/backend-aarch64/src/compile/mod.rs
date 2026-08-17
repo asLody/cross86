@@ -111,6 +111,12 @@ impl<'ctx> BlockCompiler<'ctx> {
                 .fuse_memory_across_instructions
                 && !self.context.translation_options().semantics.precise_faults,
         )
+        .with_precise_fault_flags(
+            self.context
+                .translation_options()
+                .semantics
+                .precise_faults,
+        )
         .with_unaligned_atomic_fallbacks(
             self.context
                 .translation_options()

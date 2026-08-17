@@ -277,13 +277,14 @@ impl Allocation {
         layout: &Layout,
         bindings: &B,
         root: ValueId,
-        _config: CompileConfig,
+        config: CompileConfig,
     ) -> Result<Self, CompileError> {
         Self::prepare(
             superblock,
             layout,
             bindings,
             Some(root),
+            config,
             &BufferPool::default(),
         )
     }
@@ -293,10 +294,10 @@ impl Allocation {
         superblock: &SuperBlock,
         layout: &Layout,
         bindings: &B,
-        _config: CompileConfig,
+        config: CompileConfig,
         pool: &BufferPool,
     ) -> Result<Self, CompileError> {
-        Self::prepare(superblock, layout, bindings, None, pool)
+        Self::prepare(superblock, layout, bindings, None, config, pool)
     }
 
     /// Returns this allocation's buffers to the pool.
@@ -324,6 +325,7 @@ impl Allocation {
         layout: &Layout,
         bindings: &B,
         root: Option<ValueId>,
+        config: CompileConfig,
         pool: &BufferPool,
     ) -> Result<Self, CompileError> {
         if superblock.value_count() > AllocatedOperand::VALUE_MASK as usize {
@@ -352,7 +354,15 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
-        } = OperandInfo::build(superblock, &representatives, layout, bindings, root, pool)?;
+        } = OperandInfo::build(
+            superblock,
+            &representatives,
+            layout,
+            bindings,
+            root,
+            config.precise_fault_flags,
+            pool,
+        )?;
         let value_count = superblock.value_count();
         let mut result_locations = pool.take_locations();
         result_locations.resize(value_count, PackedLocation::NONE);
@@ -658,6 +668,7 @@ impl OperandInfo {
         layout: &Layout,
         bindings: &B,
         root: Option<ValueId>,
+        precise_fault_flags: bool,
         pool: &BufferPool,
     ) -> Result<Self, CompileError> {
         let mut info = Self {
@@ -733,28 +744,30 @@ impl OperandInfo {
                     .contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if let Some(flags) = superblock.recovery_flags(inst) {
                     let native = flags.native_mask();
-                    for register in [
-                        native
-                            .contains(FlagMask::PF)
-                            .then(|| StaticRegister::Gpr(bindings.flags().pf())),
-                        native
-                            .contains(FlagMask::AF)
-                            .then(|| StaticRegister::Gpr(bindings.flags().af())),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        break_static_preference(
-                            &mut info.preferences,
-                            &info.first_next,
-                            &mut next_gpr,
-                            &mut next_vector,
-                            register,
-                        );
-                        if inherited_preference
-                            .is_some_and(|(_, _, inherited)| inherited == register)
+                    if precise_fault_flags {
+                        for register in [
+                            native
+                                .contains(FlagMask::PF)
+                                .then(|| StaticRegister::Gpr(bindings.flags().pf())),
+                            native
+                                .contains(FlagMask::AF)
+                                .then(|| StaticRegister::Gpr(bindings.flags().af())),
+                        ]
+                        .into_iter()
+                        .flatten()
                         {
-                            inherited_preference = None;
+                            break_static_preference(
+                                &mut info.preferences,
+                                &info.first_next,
+                                &mut next_gpr,
+                                &mut next_vector,
+                                register,
+                            );
+                            if inherited_preference
+                                .is_some_and(|(_, _, inherited)| inherited == register)
+                            {
+                                inherited_preference = None;
+                            }
                         }
                     }
                     for value in flags.values().into_iter().flatten() {

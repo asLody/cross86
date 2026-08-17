@@ -1276,6 +1276,8 @@ fn narrow_memory_add_computes_in_a_native_word() {
             .iter()
             .all(|word| *word & !registers != uxth)
     );
+    let precise = compile_precise_fault_flags(&bytes);
+    assert!(output.code_words().len() < precise.code_words().len());
 }
 
 #[test]
