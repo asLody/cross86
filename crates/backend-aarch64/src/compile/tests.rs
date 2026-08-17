@@ -180,10 +180,11 @@ fn compiles_x87_copy_push() {
 
 #[test]
 fn fstenv_reuses_status_computed_by_wait() {
-    let ir = lift(&[
+    let bytes = &[
         0x9b, 0xd9, 0x34, 0x24, // fstenv [rsp]
         0xc3, // ret
-    ]);
+    ];
+    let ir = lift(bytes);
     let status_reads = ir
         .instructions()
         .filter(|(_, instruction)| instruction.opcode() == Opcode::X87ReadStatus)
@@ -198,6 +199,16 @@ fn fstenv_reuses_status_computed_by_wait() {
 
     assert_eq!(status_reads, 1);
     assert_eq!(redundant_control_writes, 0);
+
+    let output = compile(bytes);
+    let registers = 0x1f | (0x1f << 5);
+    let uxth = enc::ubfm(0, 0, 0, 0, 15) & !registers;
+    let halfword_extensions = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !registers == uxth)
+        .count();
+    assert_eq!(halfword_extensions, 1, "only X87Control needs UXTH");
 }
 
 #[test]

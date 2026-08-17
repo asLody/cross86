@@ -650,7 +650,7 @@ fn known_bits(
     })
 }
 
-/// Proves that an I32 definition wrote its backing W register.
+/// Proves that a narrow definition wrote its backing W register.
 pub(super) fn has_zero_upper(
     superblock: &SuperBlock,
     mut value: ValueId,
@@ -659,9 +659,9 @@ pub(super) fn has_zero_upper(
         let record = superblock
             .value(value)
             .ok_or(CompileError::InvalidValue(value))?;
-        if record.ty() != Type::I32 {
+        let Some(value_bits) = record.ty().bit_width().filter(|&bits| bits <= 32) else {
             return Ok(false);
-        }
+        };
         let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
             return Ok(false);
         };
@@ -679,7 +679,8 @@ pub(super) fn has_zero_upper(
             Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState => {
                 return Ok(false);
             }
-            _ => return Ok(true),
+            Opcode::X87ReadStatus | Opcode::X87ReadTagWord => return Ok(true),
+            _ => return Ok(value_bits == 32),
         }
     }
 }
