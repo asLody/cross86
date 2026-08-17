@@ -757,6 +757,22 @@ fn production_entry_compiles_locked_exchange_add() {
 }
 
 #[test]
+fn production_entry_compiles_locked_compare_exchange() {
+    let output = compile_with(
+        &[
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xbe, 0x02, 0x00, 0x00, 0x00, // mov esi, 2
+            0xf0, 0x41, 0x0f, 0xb1, 0x37, // lock cmpxchg dword ptr [r15], esi
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions::default(),
+    );
+
+    assert!(!output.atomic_slow_paths.is_empty());
+}
+
+#[test]
 fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
     let bytes = &[
         0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
