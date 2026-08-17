@@ -311,12 +311,18 @@ mod tests {
         let displacement = block
             .immediate(source, Type::I64, 0x1_4280)
             .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
-        let _ = block
+        let first = block
             .add(source, base, displacement, Type::I64)
             .unwrap_or_else(|error| panic!("first use must build: {error:?}"));
-        let _ = block
-            .add(source, base, displacement, Type::I64)
+        let second = block
+            .sub(source, base, displacement, Type::I64)
             .unwrap_or_else(|error| panic!("second use must build: {error:?}"));
+        block
+            .write_state(source, first, StateSlot::Gpr(1))
+            .unwrap_or_else(|error| panic!("first result must remain live: {error:?}"));
+        block
+            .write_state(source, second, StateSlot::Gpr(2))
+            .unwrap_or_else(|error| panic!("second result must remain live: {error:?}"));
         block
             .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
             .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
