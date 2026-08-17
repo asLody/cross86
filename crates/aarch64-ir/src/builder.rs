@@ -687,7 +687,6 @@ impl<'a> BlockBuilder<'a, Open> {
     /// Returns the bits carried by an immediate SSA value.
     #[must_use]
     pub fn immediate_value(&self, value: ValueId) -> Option<u64> {
-        let value = self.owner.superblock.resolve_alias(value)?;
         let (opcode, inst) = self.defining_instruction(value)?;
         (opcode == Opcode::Immediate).then(|| self.owner.superblock.instructions[inst].aux())
     }
@@ -734,9 +733,6 @@ impl<'a> BlockBuilder<'a, Open> {
         input: ValueId,
         count: u64,
     ) -> bool {
-        let Some(value) = self.owner.superblock.resolve_alias(value) else {
-            return false;
-        };
         let Some((Opcode::ShiftRightSigned, inst)) = self.defining_instruction(value) else {
             return false;
         };

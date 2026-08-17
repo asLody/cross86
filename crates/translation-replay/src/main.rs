@@ -823,7 +823,6 @@ fn replay_unit(
     }
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
-        config.semantics.precise_divide_overflow = false;
         config.semantics.precise_unaligned_atomics = false;
         config.semantics.scale_small_tsc = true;
         config.semantics.defer_path_flag_stores = false;
@@ -971,7 +970,6 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
         string_fault_semantics: StringFaultSemantics::Architectural,
         semantics: backend_aarch64::SemanticPolicy {
             precise_faults: config.precise_faults,
-            precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             scale_small_tsc: true,

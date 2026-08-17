@@ -36,7 +36,6 @@ pub struct LiftOptions {
     pub memory_order: MemoryOrder,
     pub processor_id: u32,
     pub precise_faults: bool,
-    pub precise_divide_overflow: bool,
     pub strict_simd_alignment: bool,
     pub interrupt_polling: bool,
     pub software_interrupt_abi: SoftwareInterruptAbi,

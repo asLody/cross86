@@ -318,7 +318,6 @@ mod tests {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
                 precise_faults: false,
-                precise_divide_overflow: true,
                 strict_simd_alignment: false,
                 interrupt_polling: false,
                 software_interrupt_abi: SoftwareInterruptAbi::Linux,

@@ -13,13 +13,6 @@ use super::input::is_near_branch;
 use super::operand::{access_size, address_constant};
 use super::state::segment_slot;
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum DividendRange {
-    Unknown,
-    UnsignedLow,
-    SignedLow,
-}
-
 impl LiftCtx<'_, '_> {
     /// Assembles the dividend, returning the upper half when the complete
     /// 128-bit value cannot be represented by the scalar IR.
@@ -28,7 +21,7 @@ impl LiftCtx<'_, '_> {
         bits: u32,
         wide: Type,
         signedness: Signedness,
-    ) -> Result<(ValueId, Option<ValueId>, DividendRange), LiftError> {
+    ) -> Result<(ValueId, Option<ValueId>, bool), LiftError> {
         if bits == 8 {
             // AH:AL is a single 16-bit read rather than a register pair.
             let view = self.gpr(Register::AX)?;
@@ -36,7 +29,7 @@ impl LiftCtx<'_, '_> {
             return Ok((
                 self.widen(value, Type::I16, wide, signedness)?,
                 None,
-                DividendRange::Unknown,
+                false,
             ));
         }
         if bits == 32 {
@@ -51,18 +44,10 @@ impl LiftCtx<'_, '_> {
             let high_view = self.gpr(Register::EDX)?;
             let low = self.state.read_gpr(self.block, self.source, low_view)?;
             let high = self.state.read_gpr(self.block, self.source, high_view)?;
-            let range = match signedness {
-                Signedness::Unsigned if self.block.is_known_zero(high) => {
-                    DividendRange::UnsignedLow
-                }
-                Signedness::Signed if self.block.is_shift_right_signed_by(high, low, 31) => {
-                    DividendRange::SignedLow
-                }
-                Signedness::Unsigned | Signedness::Signed => DividendRange::Unknown,
-            };
+            let quotient_fits = false;
             let low = self.widen(low, low_view.ty(), Type::I64, Signedness::Unsigned)?;
             let dividend = self.block.insert(self.source, low, high, Type::I64, 4)?;
-            return Ok((dividend, None, range));
+            return Ok((dividend, None, quotient_fits));
         }
         let (low, high, narrow) = match bits {
             16 => (Register::AX, Register::DX, Type::I16),
@@ -73,22 +58,12 @@ impl LiftCtx<'_, '_> {
         let high_view = self.gpr(high)?;
         let low = self.state.read_gpr(self.block, self.source, low_view)?;
         let high = self.state.read_gpr(self.block, self.source, high_view)?;
-        let range = match signedness {
-            Signedness::Unsigned if self.block.is_known_zero(high) => DividendRange::UnsignedLow,
-            Signedness::Signed
-                if self
-                    .block
-                    .is_shift_right_signed_by(high, low, u64::from(bits - 1)) =>
-            {
-                DividendRange::SignedLow
-            }
-            Signedness::Unsigned | Signedness::Signed => DividendRange::Unknown,
-        };
+        let quotient_fits = false;
         let high_wide = self.widen(high, narrow, wide, Signedness::Unsigned)?;
         if bits == 64 {
             // The 128-bit dividend cannot be formed. The caller decides
             // whether the upper half permits scalar host division.
-            return Ok((low, Some(high_wide), range));
+            return Ok((low, Some(high_wide), false));
         }
         let low_wide = self.widen(low, narrow, wide, Signedness::Unsigned)?;
         let shift = self.block.immediate(self.source, wide, u64::from(bits))?;
@@ -105,7 +80,7 @@ impl LiftCtx<'_, '_> {
             }
             Signedness::Unsigned => dividend,
         };
-        Ok((dividend, None, range))
+        Ok((dividend, None, quotient_fits))
     }
 
     /// Whether the quotient does not fit `bits`, which x86 reports as #DE.
@@ -251,29 +226,14 @@ impl LiftCtx<'_, '_> {
         let wide = Type::I64;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
 
-        let (dividend, upper, range) =
+        let (dividend, upper, quotient_fits) =
             self.divide_dividend(bits, wide, signedness)?;
-        let divisor_immediate = self.block.immediate_value(divisor);
-        let quotient_fits = match range {
-            // Narrow DIV keeps its architectural-width validation. Removing
-            // that predicate changes real Steam execution even when the upper
-            // dividend half is known zero. The 64-bit scalar path still needs
-            // this range proof and has no narrower quotient check.
-            DividendRange::UnsignedLow => bits == 64,
-            DividendRange::SignedLow => {
-                !self.precise_divide_overflow
-                    || divisor_immediate.is_some_and(|value| value != u64::MAX)
-            }
-            DividendRange::Unknown => false,
-        };
-        let divisor_is_known_nonzero =
-            divisor_immediate.is_some_and(|value| value != 0);
-        let infallible = divisor_is_known_nonzero && quotient_fits;
+        let divisor_is_known_nonzero = self
+            .block
+            .immediate_value(divisor)
+            .is_some_and(|value| value != 0);
         let (quotient, remainder, mut fault, results_are_guarded) =
-            if bits == 64
-                && signedness == Signedness::Unsigned
-                && (range != DividendRange::UnsignedLow || self.precise_faults)
-            {
+            if bits == 64 && signedness == Signedness::Unsigned {
                 let upper = upper.ok_or(LiftError::UnsupportedInstruction {
                     ip: self.inst.ip(),
                     code: self.inst.code(),
@@ -299,21 +259,12 @@ impl LiftCtx<'_, '_> {
                     self.is_zero(divisor, wide)?
                 };
                 if let Some(upper) = upper {
-                    let runtime = if range == DividendRange::UnsignedLow {
-                        None
-                    } else if bits == 64
-                        && signedness == Signedness::Signed
-                        && quotient_fits
-                    {
-                        None
-                    } else if bits == 64 && signedness == Signedness::Signed {
-                        Some(self.signed_wide_runtime_condition(dividend, upper, divisor)?)
+                    let runtime = if bits == 64 && signedness == Signedness::Signed {
+                        self.signed_wide_runtime_condition(dividend, upper, divisor)?
                     } else {
-                        Some(self.is_nonzero(upper, wide)?)
+                        self.is_nonzero(upper, wide)?
                     };
-                    if let Some(runtime) = runtime {
-                        fault = self.any(fault, runtime)?;
-                    }
+                    fault = self.any(fault, runtime)?;
                 }
                 (results[0], results[1], fault, false)
             };
@@ -322,7 +273,7 @@ impl LiftCtx<'_, '_> {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }
-        let guard = if results_are_guarded || infallible || !self.precise_faults {
+        let guard = if results_are_guarded || !self.precise_faults {
             None
         } else {
             Some(self.is_zero(fault, Type::I32)?)
@@ -802,7 +753,6 @@ mod tests {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
                 precise_faults: false,
-                precise_divide_overflow: true,
                 strict_simd_alignment: false,
                 interrupt_polling: false,
                 software_interrupt_abi: crate::SoftwareInterruptAbi::Linux,

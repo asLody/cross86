@@ -1431,7 +1431,7 @@ fn imprecise_faults_commit_divide_results_without_guards() {
 }
 
 #[test]
-fn imprecise_zero_high_div_uses_scalar_divide() {
+fn zero_high_div_keeps_wide_divide() {
     let bytes = &[
         0x31, 0xd2, // xor edx,edx
         0x49, 0xf7, 0xf5, // div r13
@@ -1439,11 +1439,11 @@ fn imprecise_zero_high_div_uses_scalar_divide() {
     let imprecise = compile(bytes);
     let precise = compile_precise_fault_flags(bytes);
 
-    assert_eq!(imprecise.code_words().len() + 6, precise.code_words().len());
+    assert_eq!(imprecise.code_words().len(), precise.code_words().len());
 }
 
 #[test]
-fn performance_semantics_skip_signed_divide_overflow_check() {
+fn performance_semantics_keep_signed_divide_overflow_check() {
     let bytes = &[
         0x89, 0xf1, // mov ecx,esi
         0x99, // cdq
@@ -1460,11 +1460,11 @@ fn performance_semantics_skip_signed_divide_overflow_check() {
         },
     );
 
-    assert!(performance.code_words().len() < checked.code_words().len());
+    assert_eq!(performance.code_words().len(), checked.code_words().len());
 }
 
 #[test]
-fn sign_extended_idiv_by_safe_constant_needs_no_fault_checks() {
+fn precise_sign_extended_idiv_keeps_quotient_validation() {
     let ir = lift(&[
         0xbe, 0x08, 0x00, 0x00, 0x00, // mov esi,8
         0x99, // cdq
@@ -1475,7 +1475,7 @@ fn sign_extended_idiv_by_safe_constant_needs_no_fault_checks() {
         .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
         .count();
 
-    assert_eq!(comparisons, 0);
+    assert_ne!(comparisons, 0);
 }
 
 #[test]
