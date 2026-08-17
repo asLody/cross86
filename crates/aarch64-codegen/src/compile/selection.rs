@@ -202,6 +202,7 @@ const fn needs_operand_selection(opcode: Opcode) -> bool {
             | Opcode::ShiftRightSigned
             | Opcode::RotateLeft
             | Opcode::RotateRight
+            | Opcode::RotateThroughCarry
             | Opcode::Mul
             | Opcode::UnsignedMulWide
             | Opcode::SignedMulWide
@@ -275,6 +276,14 @@ fn visit_selected_inputs(
             };
             selected(0, BitSlice::resolve(superblock, *input)?.value())?;
             selected(1, *count)?;
+        }
+        Opcode::RotateThroughCarry => {
+            let [input, count, carry] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            selected(0, BitSlice::resolve(superblock, *input)?.value())?;
+            selected(1, *count)?;
+            selected(2, *carry)?;
         }
         Opcode::Mul
         | Opcode::UnsignedMulWide
