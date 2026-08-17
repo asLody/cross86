@@ -518,7 +518,9 @@ impl LiftCtx<'_, '_> {
             fields[5] = fields[3];
             fields[6] = reserved;
         }
-        for (index, value) in fields.into_iter().enumerate() {
+        let paired_tail = field_size == AccessSize::Dword && !self.precise_faults;
+        let field_count = if paired_tail { 3 } else { fields.len() };
+        for (index, &value) in fields[..field_count].iter().enumerate() {
             let field_address = if index == 0 {
                 address
             } else {
@@ -532,6 +534,21 @@ impl LiftCtx<'_, '_> {
                 field_address.index,
                 field_address.operand,
             )?;
+        }
+        if paired_tail {
+            for (offset, bits) in [(12, 0), (20, 0xffff_0000_0000_0000)] {
+                let value = self.block.immediate(self.source, Type::I64, bits)?;
+                let field_address = self.offset_address(address, offset)?;
+                let field_address =
+                    self.temporal_address_mode(field_address, AccessSize::Qword)?;
+                self.block.store_mem(
+                    self.source,
+                    value,
+                    field_address.base,
+                    field_address.index,
+                    field_address.operand,
+                )?;
+            }
         }
 
         let control = self.state.x87_control(self.block)?;

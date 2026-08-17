@@ -209,6 +209,12 @@ fn fstenv_reuses_status_computed_by_wait() {
         .filter(|word| **word & !registers == uxth)
         .count();
     assert_eq!(halfword_extensions, 1, "only X87Control needs UXTH");
+
+    let precise = compile_precise_fault_flags(bytes);
+    assert!(
+        output.code_words().len() < precise.code_words().len(),
+        "precise faults retain separate dword tail stores"
+    );
 }
 
 #[test]
