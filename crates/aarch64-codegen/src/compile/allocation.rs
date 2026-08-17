@@ -949,8 +949,15 @@ impl<'a> InstructionOperands<'a> {
             && last as usize > self.start
             && self.allocations[last as usize - 1].kills()
         {
+            // Keep late-use lifetime on the surviving kill. Recovery metadata
+            // is appended after normal inputs; transferring the kill without
+            // the late bit would free the register before the real use.
+            let previous_late = self.allocations[last as usize - 1].is_late();
             self.allocations[last as usize - 1].clear_kill();
             operand.mark_kill();
+            if previous_late {
+                operand.mark_late();
+            }
         }
         self.allocations.push(operand);
         self.last_inputs[value.index()] = u32::try_from(index + 1)
@@ -2025,7 +2032,10 @@ impl<'a> BlockAllocator<'a> {
                 };
                 self.state.allocated_operands[index].assign(register);
                 releases_late |= allocation.releases_late();
-                if allocation.kills() && !allocation.is_late() {
+                if allocation.kills()
+                    && !allocation.is_late()
+                    && !self.state.is_late_input(value)
+                {
                     self.release_value(value);
                 }
             }
@@ -2313,5 +2323,22 @@ mod tests {
         second.assign(PhysicalRegister(1));
 
         verify_input_registers(&[first, second], &[value]);
+    }
+
+    #[test]
+    fn recovery_operand_inherits_late_from_same_instruction_input() {
+        let value = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
+        let mut allocations = Vec::new();
+        let mut last_inputs = [0_u32; 1];
+        {
+            let mut operands = InstructionOperands::new(&mut allocations, &mut last_inputs);
+            operands.push(value, OperandRole::input(true));
+            operands.push(value, OperandRole::recovery(false));
+        }
+        assert!(allocations[0].is_late());
+        assert!(!allocations[0].kills());
+        assert!(allocations[1].is_recovery());
+        assert!(allocations[1].is_late());
+        assert!(allocations[1].kills());
     }
 }

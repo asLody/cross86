@@ -1368,6 +1368,15 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             (self.vector_scratch.take()?, None)
         };
+        // Dest is zeroed before any lane is loaded. If the allocator reused
+        // the mask register, copy it first so the predicate survives.
+        let mask = if mask == dst {
+            let copy = self.vector_scratch.take()?;
+            emit_vector_move(&mut self.emitter.writer, copy, mask)?;
+            copy
+        } else {
+            mask
+        };
         jit!(self.writer();
             eor V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16
         )?;
