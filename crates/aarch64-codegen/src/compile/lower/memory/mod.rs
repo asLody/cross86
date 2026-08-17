@@ -151,7 +151,10 @@ impl ScheduledLoad {
         let bytes = i32::from(self.access.size().bytes());
         let compatible = self.resolved_base == next.resolved_base
             && self.access == next.access
-            && matches!(self.access.size(), AccessSize::Dword | AccessSize::Qword)
+            && matches!(
+                self.access.size(),
+                AccessSize::Dword | AccessSize::Qword | AccessSize::Vec128
+            )
             && self.access.order() == MemoryOrder::Relaxed
             && self.access.cache() == CachePolicy::Temporal
             && self.offset % bytes == 0;
@@ -203,7 +206,10 @@ impl ScheduledStore {
         let bytes = i32::from(self.access.size().bytes());
         let compatible = self.resolved_base == next.resolved_base
             && self.access == next.access
-            && matches!(self.access.size(), AccessSize::Dword | AccessSize::Qword)
+            && matches!(
+                self.access.size(),
+                AccessSize::Dword | AccessSize::Qword | AccessSize::Vec128
+            )
             && self.access.order() == MemoryOrder::Relaxed
             && self.access.cache() == CachePolicy::Temporal
             && self.offset % bytes == 0;
@@ -438,6 +444,59 @@ pub(super) fn store_pair(
     else {
         return Ok(false);
     };
+    if first.access.size() == AccessSize::Vec128 {
+        let vector_location = |store: ScheduledStore, value| {
+            emitter.allocation.location(
+                emitter.superblock,
+                block,
+                Some((store.position, store.inst)),
+                value,
+            )
+        };
+        let (
+            Some(Location::Vector(first_value)),
+            Some(Location::Vector(second_value)),
+        ) = (
+            vector_location(first, first.value),
+            vector_location(second, second.value),
+        )
+        else {
+            return Ok(false);
+        };
+        emitter.emit_allocation_moves(first.position)?;
+        emitter.mark_source(first.instruction.source())?;
+        emitter.enter_instruction(first.position, first.inst);
+        let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+        let (low, high) = if reversed {
+            (second_value, first_value)
+        } else {
+            (first_value, second_value)
+        };
+        emitter.writer.emit_word(enc::stp_simd_off(
+            2,
+            low.index().into(),
+            high.index().into(),
+            first_base.index().into(),
+            pair_offset / 16,
+        ))?;
+        let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
+        let mut ctx = LowerCtx::new(
+            emitter,
+            first.position,
+            first.inst,
+            first.instruction,
+            scratch,
+        );
+        if let Some(flags) = ctx.emitter.superblock.recovery_flags(first.inst) {
+            super::recovery::record(&mut ctx, flags)?;
+            ctx.rewind_inputs();
+        }
+        ctx.record_memory(fault, MemoryAccessKind::Store, first.access)?;
+        emitter.emit_allocation_moves(second.position)?;
+        emitter.mark_source(second.instruction.source())?;
+        emitter.enter_instruction(second.position, second.inst);
+        return Ok(true);
+    }
     let store_source = |store: ScheduledStore, value| match emitter.allocation.location(
         emitter.superblock,
         block,
@@ -573,13 +632,55 @@ pub(super) fn load_pair(
     };
     let (
         Some(Location::Gpr(base)),
-        Some(Location::Gpr(first_value)),
-        Some(Location::Gpr(second_value)),
-    ) = (
-        location(first, first.base),
-        location(first, first.value),
-        location(second, second.value),
-    )
+    ) = (location(first, first.base),) else {
+        return Ok(false);
+    };
+
+    if first.access.size() == AccessSize::Vec128 {
+        let (Some(Location::Vector(first_value)), Some(Location::Vector(second_value))) =
+            (location(first, first.value), location(second, second.value))
+        else {
+            return Ok(false);
+        };
+        if first_value == second_value {
+            return Ok(false);
+        }
+        emitter.emit_allocation_moves(first.position)?;
+        emitter.mark_source(first.instruction.source())?;
+        emitter.enter_instruction(first.position, first.inst);
+        let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+        let (low, high) = if reversed {
+            (second_value, first_value)
+        } else {
+            (first_value, second_value)
+        };
+        emitter.writer.emit_word(enc::ldp_simd_off(
+            2,
+            low.index().into(),
+            high.index().into(),
+            base.index().into(),
+            pair_offset / 16,
+        ))?;
+        let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
+        let mut ctx = LowerCtx::new(
+            emitter,
+            first.position,
+            first.inst,
+            first.instruction,
+            scratch,
+        );
+        if let Some(flags) = ctx.emitter.superblock.recovery_flags(first.inst) {
+            super::recovery::record(&mut ctx, flags)?;
+            ctx.rewind_inputs();
+        }
+        ctx.record_memory(fault, MemoryAccessKind::Load, first.access)?;
+        emitter.mark_source(second.instruction.source())?;
+        emitter.enter_instruction(second.position, second.inst);
+        return Ok(true);
+    }
+
+    let (Some(Location::Gpr(first_value)), Some(Location::Gpr(second_value))) =
+        (location(first, first.value), location(second, second.value))
     else {
         return Ok(false);
     };
