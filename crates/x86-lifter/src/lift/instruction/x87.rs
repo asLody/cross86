@@ -509,8 +509,12 @@ impl LiftCtx<'_, '_> {
         let mut fields = [control, status, tags, zero, zero, zero, zero];
         if field_size == AccessSize::Dword {
             let reserved = self.block.immediate(self.source, Type::I32, 0xffff_0000)?;
-            for field in &mut fields[..3] {
-                let value = self.block.zero_extend(self.source, *field, Type::I32)?;
+            for (index, field) in fields[..3].iter_mut().enumerate() {
+                let value = if index == 0 {
+                    self.block.register_view(*field, Type::I32)?
+                } else {
+                    self.block.zero_extend(self.source, *field, Type::I32)?
+                };
                 *field = self.block.or(self.source, value, reserved, Type::I32)?;
             }
             fields[3] = self.block.immediate(self.source, Type::I32, 0)?;

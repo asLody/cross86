@@ -212,7 +212,7 @@ fn fstenv_reuses_status_computed_by_wait() {
         .iter()
         .filter(|word| **word & !registers == uxth)
         .count();
-    assert_eq!(halfword_extensions, 1, "only X87Control needs UXTH");
+    assert_eq!(halfword_extensions, 0, "x87 word producers are canonical");
 
     let precise = compile_precise_fault_flags(bytes);
     assert!(
