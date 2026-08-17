@@ -188,6 +188,8 @@ pub struct SemanticPolicy {
     pub precise_faults: bool,
     /// Preserve x86 #DE for the signed minimum divided by negative one.
     pub precise_divide_overflow: bool,
+    /// Emit software fallbacks for unaligned x86 LOCK operations.
+    pub unaligned_atomic_fallbacks: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,
 }
@@ -199,6 +201,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             precise_divide_overflow: true,
+            unaligned_atomic_fallbacks: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -209,6 +212,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: true,
             precise_divide_overflow: true,
+            unaligned_atomic_fallbacks: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -219,6 +223,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             precise_divide_overflow: false,
+            unaligned_atomic_fallbacks: false,
             fuse_memory_across_instructions: true,
         }
     }

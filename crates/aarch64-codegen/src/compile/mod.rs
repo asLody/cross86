@@ -389,6 +389,7 @@ pub struct CompileConfig {
     string_fault_semantics: StringFaultSemantics,
     x87_precision: X87Precision,
     fuse_memory_across_instructions: bool,
+    unaligned_atomic_fallbacks: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -549,6 +550,7 @@ impl CompileConfig {
                 string_fault_semantics: StringFaultSemantics::Architectural,
                 x87_precision: X87Precision::Extended,
                 fuse_memory_across_instructions: false,
+                unaligned_atomic_fallbacks: true,
             })
         }
     }
@@ -590,6 +592,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_cross_instruction_memory_fusion(mut self, enabled: bool) -> Self {
         self.fuse_memory_across_instructions = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_unaligned_atomic_fallbacks(mut self, enabled: bool) -> Self {
+        self.unaligned_atomic_fallbacks = enabled;
         self
     }
 

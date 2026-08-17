@@ -733,6 +733,33 @@ fn production_entry_compiles_locked_exchange_add() {
 }
 
 #[test]
+fn performance_semantics_omit_unaligned_atomic_fallbacks() {
+    let bytes = &[
+        0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
+        0xf0, 0x41, 0x0f, 0xc1, 0x37, // lock xadd dword ptr [r15], esi
+    ];
+    let precise = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions::default(),
+    );
+    let performance = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions {
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(!precise.atomic_slow_paths.is_empty());
+    assert!(performance.atomic_slow_paths.is_empty());
+    assert!(performance.code_words().len() < precise.code_words().len());
+}
+
+#[test]
 fn production_entry_compiles_rep_movsq_with_dead_index_results() {
     compile(&[
         0xf3, 0x48, 0xa5, // rep movsq

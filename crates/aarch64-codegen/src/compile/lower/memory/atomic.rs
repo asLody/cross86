@@ -93,6 +93,9 @@ impl Emitter<'_, '_> {
 
 impl LowerCtx<'_, '_, '_> {
     fn defer_atomic(&mut self, spec: AtomicFallbackSpec) -> Result<(), CompileError> {
+        if !self.emitter.config.unaligned_atomic_fallbacks {
+            return Ok(());
+        }
         let recovery_origin = self
             .emitter
             .metadata

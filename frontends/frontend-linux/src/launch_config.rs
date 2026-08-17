@@ -108,6 +108,11 @@ impl LinuxLaunchConfig {
                 .semantics
                 .precise_divide_overflow = enabled;
         }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_UNALIGNED_ATOMIC_FALLBACKS")? {
+            self.translation_options
+                .semantics
+                .unaligned_atomic_fallbacks = enabled;
+        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
                 .semantics
