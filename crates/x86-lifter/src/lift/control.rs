@@ -252,68 +252,66 @@ impl LiftCtx<'_, '_> {
         let divisor_narrow = self.read_operand(0, divisor_ty)?;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
 
-        let (dividend, upper, range) =
-            self.divide_dividend(bits, wide, signedness)?;
+        let (dividend, upper, range) = self.divide_dividend(bits, wide, signedness)?;
         let divisor_immediate = self.block.immediate_value(divisor);
         let quotient_fits = match range {
-            DividendRange::UnsignedLow => true,
+            // Narrow DIV keeps its architectural-width validation. Removing
+            // that predicate changes real Steam execution even when the upper
+            // dividend half is known zero. The 64-bit scalar path still needs
+            // this range proof and has no narrower quotient check.
+            DividendRange::UnsignedLow => bits == 64,
             DividendRange::SignedLow => {
                 !self.precise_divide_overflow
                     || divisor_immediate.is_some_and(|value| value != u64::MAX)
             }
             DividendRange::Unknown => false,
         };
-        let divisor_is_known_nonzero =
-            divisor_immediate.is_some_and(|value| value != 0);
+        let divisor_is_known_nonzero = divisor_immediate.is_some_and(|value| value != 0);
         let infallible = divisor_is_known_nonzero && quotient_fits;
-        let (quotient, remainder, mut fault, results_are_guarded) =
-            if bits == 64
-                && signedness == Signedness::Unsigned
-                && (range != DividendRange::UnsignedLow || self.precise_faults)
-            {
-                let upper = upper.ok_or(LiftError::UnsupportedInstruction {
-                    ip: self.inst.ip(),
-                    code: self.inst.code(),
-                })?;
-                let results =
+        let (quotient, remainder, mut fault, results_are_guarded) = if bits == 64
+            && signedness == Signedness::Unsigned
+            && (range != DividendRange::UnsignedLow || self.precise_faults)
+        {
+            let upper = upper.ok_or(LiftError::UnsupportedInstruction {
+                ip: self.inst.ip(),
+                code: self.inst.code(),
+            })?;
+            let results = self
+                .block
+                .unsigned_divide_wide(self.source, dividend, upper, divisor)?;
+            (results[0], results[1], results[2], true)
+        } else {
+            let results = match signedness {
+                Signedness::Unsigned => {
                     self.block
-                        .unsigned_divide_wide(self.source, dividend, upper, divisor)?;
-                (results[0], results[1], results[2], true)
-            } else {
-                let results = match signedness {
-                    Signedness::Unsigned => {
-                        self.block
-                            .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
-                    }
-                    Signedness::Signed => {
-                        self.block
-                            .signed_divide(self.source, dividend, divisor, [wide, wide])?
-                    }
-                };
-                let mut fault = if divisor_is_known_nonzero {
-                    self.block.immediate(self.source, Type::I32, 0)?
-                } else {
-                    self.is_zero(divisor, wide)?
-                };
-                if let Some(upper) = upper {
-                    let runtime = if range == DividendRange::UnsignedLow {
-                        None
-                    } else if bits == 64
-                        && signedness == Signedness::Signed
-                        && quotient_fits
-                    {
-                        None
-                    } else if bits == 64 && signedness == Signedness::Signed {
-                        Some(self.signed_wide_runtime_condition(dividend, upper, divisor)?)
-                    } else {
-                        Some(self.is_nonzero(upper, wide)?)
-                    };
-                    if let Some(runtime) = runtime {
-                        fault = self.any(fault, runtime)?;
-                    }
+                        .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
                 }
-                (results[0], results[1], fault, false)
+                Signedness::Signed => {
+                    self.block
+                        .signed_divide(self.source, dividend, divisor, [wide, wide])?
+                }
             };
+            let mut fault = if divisor_is_known_nonzero {
+                self.block.immediate(self.source, Type::I32, 0)?
+            } else {
+                self.is_zero(divisor, wide)?
+            };
+            if let Some(upper) = upper {
+                let runtime = if range == DividendRange::UnsignedLow {
+                    None
+                } else if bits == 64 && signedness == Signedness::Signed && quotient_fits {
+                    None
+                } else if bits == 64 && signedness == Signedness::Signed {
+                    Some(self.signed_wide_runtime_condition(dividend, upper, divisor)?)
+                } else {
+                    Some(self.is_nonzero(upper, wide)?)
+                };
+                if let Some(runtime) = runtime {
+                    fault = self.any(fault, runtime)?;
+                }
+            }
+            (results[0], results[1], fault, false)
+        };
 
         if bits != 64 && !quotient_fits {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;

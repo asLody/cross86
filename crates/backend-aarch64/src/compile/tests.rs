@@ -974,7 +974,7 @@ fn cqo_idiv_omits_redundant_high_half_validation() {
 }
 
 #[test]
-fn zero_high_div_omits_redundant_quotient_validation() {
+fn zero_high_narrow_div_retains_quotient_validation() {
     let ir = lift(&[
         0x4c, 0x89, 0xd0, // mov rax,r10
         0x31, 0xd2, // xor edx,edx
@@ -985,7 +985,10 @@ fn zero_high_div_omits_redundant_quotient_validation() {
         .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
         .count();
 
-    assert_eq!(comparisons, 1, "only the divisor-zero check remains");
+    assert_eq!(
+        comparisons, 2,
+        "narrow DIV retains divisor-zero and quotient-width checks"
+    );
 }
 
 #[test]
