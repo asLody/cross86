@@ -879,6 +879,19 @@ fn production_entry_compiles_one_operand_signed_multiply() {
 }
 
 #[test]
+fn signed_multiply_does_not_define_parity() {
+    let ir = lift(&[
+        0x48, 0x69, 0xc0, 0x88, 0x00, 0x00, 0x00, // imul rax,rax,0x88
+        0xc3, // ret
+    ]);
+
+    assert!(
+        ir.instructions()
+            .all(|(_, instruction)| instruction.opcode() != Opcode::StorePf)
+    );
+}
+
+#[test]
 fn idiv_shares_one_nzcv_save_across_internal_predicates() {
     const MRS_NZCV: u32 = 0xd53b_4200;
     const MSR_NZCV: u32 = 0xd51b_4200;
