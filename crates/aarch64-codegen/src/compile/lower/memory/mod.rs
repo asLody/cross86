@@ -84,17 +84,18 @@ struct ScheduledPush {
 }
 
 #[derive(Copy, Clone)]
-struct ScheduledZeroStore {
+struct ScheduledStore {
     position: usize,
     inst: InstId,
     instruction: Instruction,
+    value: ValueId,
     base: ValueId,
     resolved_base: ValueId,
     access: MemoryAccess,
     offset: i32,
 }
 
-impl ScheduledZeroStore {
+impl ScheduledStore {
     fn new(
         superblock: &aarch64_ir::SuperBlock,
         scheduled: (usize, InstId, Instruction),
@@ -103,9 +104,7 @@ impl ScheduledZeroStore {
         let [value, base, _] = superblock.operands(inst)? else {
             return None;
         };
-        if instruction.opcode() != aarch64_ir::Opcode::StoreMem
-            || immediate(superblock, *value) != Some(0)
-        {
+        if instruction.opcode() != aarch64_ir::Opcode::StoreMem {
             return None;
         }
         let operand = MemoryOperand::decode(instruction.aux())?;
@@ -121,6 +120,7 @@ impl ScheduledZeroStore {
             position,
             inst,
             instruction,
+            value: *value,
             base: *base,
             resolved_base: superblock.resolve_alias(*base)?,
             access,
@@ -335,15 +335,15 @@ pub(super) fn push_pair(
     Ok(true)
 }
 
-pub(super) fn zero_store_pair(
+pub(super) fn store_pair(
     emitter: &mut Emitter<'_, '_>,
     first: (usize, InstId, Instruction),
     second: (usize, InstId, Instruction),
 ) -> Result<bool, CompileError> {
-    let Some(first) = ScheduledZeroStore::new(emitter.superblock, first) else {
+    let Some(first) = ScheduledStore::new(emitter.superblock, first) else {
         return Ok(false);
     };
-    let Some(second) = ScheduledZeroStore::new(emitter.superblock, second) else {
+    let Some(second) = ScheduledStore::new(emitter.superblock, second) else {
         return Ok(false);
     };
     if !first.pairs_with(second) {
@@ -361,6 +361,22 @@ pub(super) fn zero_store_pair(
     else {
         return Ok(false);
     };
+    let value_register = |store: ScheduledStore, value| match emitter.allocation.location(
+        emitter.superblock,
+        block,
+        Some((store.position, store.inst)),
+        value,
+    ) {
+        Some(Location::Gpr(register)) => Some(register.index()),
+        None if immediate(emitter.superblock, value) == Some(0) => Some(31),
+        None | Some(Location::Spill(_) | Location::Vector(_)) => None,
+    };
+    let Some(first_value) = value_register(first, first.value) else {
+        return Ok(false);
+    };
+    let Some(second_value) = value_register(second, second.value) else {
+        return Ok(false);
+    };
 
     emitter.emit_allocation_moves(first.position)?;
     emitter.mark_source(first.instruction.source())?;
@@ -369,8 +385,8 @@ pub(super) fn zero_store_pair(
     let sf = u32::from(first.access.size() == AccessSize::Qword);
     emitter.writer.emit_word(enc::stp_off(
         sf,
-        31,
-        31,
+        first_value.into(),
+        second_value.into(),
         first_base.index().into(),
         first.offset / i32::from(first.access.size().bytes()),
     ))?;
