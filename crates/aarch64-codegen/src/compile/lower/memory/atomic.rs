@@ -746,11 +746,9 @@ impl LowerCtx<'_, '_, '_> {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
         emit_constant(self.writer(), Width::X64, scratch, locks as i64)?;
-        jit!(self.writer(); lsr X(line.index()), X(base.index()), 6_i64)?;
-        jit!(self.writer(); and X(line.index()), X(line.index()), 63_i64)?;
+        jit!(self.writer(); ubfx X(line.index()), X(base.index()), #6, #6)?;
         jit!(self.writer(); add X(line.index()), X(scratch.index()), X(line.index()), lsl #3)?;
-        jit!(self.writer(); lsr X(work.index()), X(work.index()), 6_i64)?;
-        jit!(self.writer(); and X(work.index()), X(work.index()), 63_i64)?;
+        jit!(self.writer(); ubfx X(work.index()), X(work.index()), #6, #6)?;
         jit!(self.writer(); add X(work.index()), X(scratch.index()), X(work.index()), lsl #3)?;
         jit!(self.writer(); cmp X(line.index()), X(work.index()))?;
         jit!(self.writer(); csel X(scratch.index()), X(line.index()), X(work.index()), hs)?;
