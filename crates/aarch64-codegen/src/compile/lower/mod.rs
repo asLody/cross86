@@ -413,7 +413,10 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
         let next_pair = (emitter.config.fuse_memory_across_instructions
-            && matches!(instruction.opcode(), Opcode::Pop | Opcode::Push | Opcode::StoreMem))
+            && matches!(
+                instruction.opcode(),
+                Opcode::LoadMem | Opcode::Pop | Opcode::Push | Opcode::StoreMem
+            ))
             .then(|| {
                 let mut lookahead = emitter
                     .layout
@@ -427,7 +430,7 @@ fn emit_block_instructions<B: StateBindings>(
                         .instruction(next_inst)
                         .unwrap_or_else(|| unreachable!("layout instructions must exist"));
                     let next = (next_position, next_inst, next_instruction);
-                    let unused_noop = instruction.opcode() == Opcode::StoreMem
+                    let unused_noop = matches!(instruction.opcode(), Opcode::LoadMem | Opcode::StoreMem)
                         && matches!(next.2.opcode(), Opcode::Immediate | Opcode::Nop)
                         && emitter
                             .superblock
@@ -461,6 +464,11 @@ fn emit_block_instructions<B: StateBindings>(
                     (next_position, next_inst, next_instruction),
                 )?,
                 Opcode::StoreMem => memory::store_pair(
+                    emitter,
+                    (position, inst, instruction),
+                    (next_position, next_inst, next_instruction),
+                )?,
+                Opcode::LoadMem => memory::load_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
