@@ -1490,6 +1490,22 @@ fn reuses_written_subregister_for_following_zero_extend() {
 }
 
 #[test]
+fn low_byte_write_into_known_zero_gpr_avoids_insert() {
+    let ir = lift(&[
+        0x31, 0xc0, // xor eax,eax
+        0x48, 0x85, 0xdb, // test rbx,rbx
+        0x0f, 0x94, 0xc0, // sete al
+        0x01, 0xc8, // add eax,ecx
+        0xc3, // ret
+    ]);
+
+    assert!(
+        ir.instructions()
+            .all(|(_, instruction)| instruction.opcode() != Opcode::Insert)
+    );
+}
+
+#[test]
 fn static_conditional_exits_share_guest_state_publication() {
     let output = compile(&[
         0x4c, 0x89, 0xe7, // mov rdi,r12

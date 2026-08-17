@@ -365,8 +365,21 @@ impl GuestState {
             }
             GprWrite::ZeroExtend => block.zero_extend(source, value, view.state_ty())?,
             GprWrite::Insert(index) => {
-                let full = self.full_gpr(block, source, view)?;
-                block.insert(source, full, value, view.state_ty(), index)?
+                if index == 0 {
+                    let full = self.full_gpr(block, source, view)?;
+                    if block.is_known_zero(full) {
+                        if block.is_zero_extended(value) {
+                            block.register_view(value, view.state_ty())?
+                        } else {
+                            block.zero_extend(source, value, view.state_ty())?
+                        }
+                    } else {
+                        block.insert(source, full, value, view.state_ty(), index)?
+                    }
+                } else {
+                    let full = self.full_gpr(block, source, view)?;
+                    block.insert(source, full, value, view.state_ty(), index)?
+                }
             }
         };
         self.commit_gpr(block, source, view, full)?;
