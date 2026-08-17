@@ -7,6 +7,7 @@ profile="${PROFILE:-dev}"
 target="arm64ec-pc-windows-msvc"
 clang="$toolchain/bin/arm64ec-w64-mingw32-clang"
 native_clang="$toolchain/bin/aarch64-w64-mingw32-clang"
+arm64ec_dlltool="$toolchain/bin/arm64ec-w64-mingw32-dlltool"
 linker="$toolchain/bin/lld-link"
 builtins="$("$clang" --print-libgcc-file-name)"
 
@@ -28,6 +29,10 @@ case "$profile" in
 esac
 out="$root/target/$target/$output_profile"
 mkdir -p "$out"
+"$arm64ec_dlltool" \
+  -d "$root/frontends/frontend-arm64ec/ntdll-cross86.def" \
+  -k \
+  -l "$out/libntdll-cross86.a"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/entry.S" -o "$out/arm64ec-entry.o"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/exports-arm64ec.S" -o "$out/arm64ec-exports.o"
 "$clang" -c -O2 "$root/frontends/frontend-arm64ec/load-config.S" -o "$out/arm64ec-load-config.o"
@@ -44,6 +49,7 @@ mkdir -p "$out"
   "$out/arm64ec-exports.o" \
   "$out/arm64ec-load-config.o" \
   "$out/frontend_arm64ec.lib" \
+  "$out/libntdll-cross86.a" \
   "$toolchain/arm64ec-w64-mingw32/lib/libntdll.a" \
   "$builtins"
 

@@ -176,6 +176,10 @@ impl ThreadState {
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
         self.finish_native_transfer();
+        {
+            let _callbacks = unsafe { CallbackGuard::enter() };
+            process_native_work();
+        }
         self.context.rip = self.entry_targets.resolve(target);
         self.prepare_dispatch(frame)
     }

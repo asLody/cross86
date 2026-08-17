@@ -4,7 +4,6 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use runtime::code::CodeHeapPlatform;
 use runtime::memory::{MemoryPerms, SmcPlatform};
-use spin::Once;
 
 use crate::abi::{Arm64EcContext, current_peb};
 use crate::memory_events;
@@ -30,7 +29,6 @@ const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
 
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
-static PROCESS_PENDING_WORK: Once<Option<unsafe extern "system" fn()>> = Once::new();
 
 #[unsafe(no_mangle)]
 pub static mut WineSyscallDispatcher: *const c_void = ptr::null();
@@ -401,15 +399,8 @@ pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
 
 #[inline]
 pub fn process_pending_cross_process_work() {
-    let callback = PROCESS_PENDING_WORK.call_once(|| {
-        export(b"ProcessPendingCrossProcessEmulatorWork").map(|address| unsafe {
-            core::mem::transmute::<usize, unsafe extern "system" fn()>(address)
-        })
-    });
-    if let Some(callback) = *callback {
-        unsafe {
-            callback();
-        }
+    unsafe {
+        ProcessPendingCrossProcessEmulatorWork();
     }
 }
 
@@ -665,6 +656,7 @@ fn c_name_eq(name: *const u8, expected: &[u8]) -> bool {
 }
 
 unsafe extern "system" {
+    fn ProcessPendingCrossProcessEmulatorWork();
     fn RtlImageDirectoryEntryToData(
         module: *mut c_void,
         mapped_as_image: u8,
