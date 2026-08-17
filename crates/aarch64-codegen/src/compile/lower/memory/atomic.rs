@@ -690,7 +690,13 @@ impl LowerCtx<'_, '_, '_> {
         self.record_memory(load, MemoryAccessKind::Load, access)?;
         jit!(self.writer(); ins V(container.index()).d[0], X(lo.index()))?;
         jit!(self.writer(); ins V(container.index()).d[1], X(hi.index()))?;
-        self.extract_from_pair(lo, hi, shift, old, size, work)?;
+        if matches!(update, UnalignedUpdate::CompareExchange { .. }) {
+            self.extract_from_pair(lo, hi, shift, old, size, work)?;
+        } else {
+            let load = self.position()?;
+            self.emit_word(size.load(old, HostAddress::Base(base)))?;
+            self.record_memory(load, MemoryAccessKind::Load, access)?;
+        }
         let mismatch = self.unaligned_mismatch_branch(size, old, lo, update)?;
         let updated = self.unaligned_updated_value(size, old, shift, update)?;
         jit!(self.writer(); umov X(lo.index()), V(container.index()).d[0])?;
