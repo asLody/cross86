@@ -85,6 +85,15 @@ impl FlagState {
         source: SourceId,
         condition: ConditionCode,
     ) -> Result<ValueId, LiftError> {
+        if matches!(
+            condition,
+            ConditionCode::BelowOrEqual | ConditionCode::Above
+        ) {
+            return self.with_ls_carry(block, source, |_, block, source| {
+                let condition = FlagState::ls_condition(condition);
+                block.nzcv_select(source, condition).map_err(Into::into)
+            });
+        }
         match self.resolve_condition(block, source, condition)? {
             ResolvedCondition::Value(value) => Ok(value),
             ResolvedCondition::Nzcv(condition) => {
@@ -130,6 +139,17 @@ impl FlagState {
         skipped: ValueId,
         ty: Type,
     ) -> Result<ValueId, LiftError> {
+        if matches!(
+            condition,
+            ConditionCode::BelowOrEqual | ConditionCode::Above
+        ) {
+            return self.with_ls_carry(block, source, |_, block, source| {
+                let condition = FlagState::ls_condition(condition);
+                block
+                    .select_nzcv(source, taken, skipped, ty, condition)
+                    .map_err(Into::into)
+            });
+        }
         match self.resolve_condition(block, source, condition)? {
             ResolvedCondition::Value(condition) => block
                 .select(source, condition, taken, skipped, ty)
@@ -222,12 +242,10 @@ impl FlagState {
                 }
             }
             ConditionCode::BelowOrEqual | ConditionCode::Above => {
+                // Jcc keeps the inverted polarity until the terminator. SETCC
+                // and CMOVcc restore it after the compare via with_ls_carry.
                 self.rectify_carry(block, source, true)?;
-                if condition == ConditionCode::BelowOrEqual {
-                    NzcvCondition::LowerOrSame
-                } else {
-                    NzcvCondition::Higher
-                }
+                Self::ls_condition(condition)
             }
             ConditionCode::Sign => NzcvCondition::Minus,
             ConditionCode::NotSign => NzcvCondition::Plus,
@@ -1399,6 +1417,27 @@ impl FlagState {
         }
         self.use_native_recovery();
         Ok(())
+    }
+
+    fn ls_condition(condition: ConditionCode) -> NzcvCondition {
+        if condition == ConditionCode::BelowOrEqual {
+            NzcvCondition::LowerOrSame
+        } else {
+            NzcvCondition::Higher
+        }
+    }
+
+    fn with_ls_carry<T>(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        body: impl FnOnce(&mut Self, &mut BlockBuilder<'_>, SourceId) -> Result<T, LiftError>,
+    ) -> Result<T, LiftError> {
+        let previous = self.cf_inverted;
+        self.rectify_carry(block, source, true)?;
+        let value = body(self, block, source)?;
+        self.rectify_carry(block, source, previous)?;
+        Ok(value)
     }
 
     fn rectify_carry(
