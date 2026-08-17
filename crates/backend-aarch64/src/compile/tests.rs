@@ -734,6 +734,14 @@ fn production_entry_compiles_locked_exchange_add() {
         words.iter().any(|word| word & 0xfff8_0000 == 0x3600_0000),
         "unaligned LOCK fallback must test the tagged lock pointer's bit zero"
     );
+    let tbz_operands = (0x3fff << 5) | 0x1f;
+    let granule_test = enc::tbz(0, 4, 0, 0) & !tbz_operands;
+    assert!(
+        words
+            .iter()
+            .any(|word| word & !tbz_operands == granule_test),
+        "unaligned LOCK fallback must test granule bit four"
+    );
     assert!(
         words.iter().all(|word| word & 0xfff8_0000 != 0xb600_0000),
         "unaligned LOCK fallback must not test bit 32 when releasing a tagged lock"

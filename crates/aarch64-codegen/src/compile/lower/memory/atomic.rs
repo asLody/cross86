@@ -624,7 +624,7 @@ impl LowerCtx<'_, '_, '_> {
 
         jit!(self.writer(); eor X(work.index()), X(base.index()), X(work.index()))?;
         let crossing = self.writer().pos();
-        self.emit_word(enc::tbz(1, 4, u32::from(work.index()), 0))?;
+        self.emit_word(enc::tbz(0, 4, u32::from(work.index()), 0))?;
         // Both alternatives are emitted, but only one executes. Reuse the same
         // scratch pool rather than charging the second path for the first.
         let branch_scratch = self.scratch.checkpoint();
