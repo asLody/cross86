@@ -732,13 +732,7 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<CompiledLockScope, CompileError> {
         let line = self.scratch.take()?;
         let scratch = self.scratch.take()?;
-        let first = self.position()?;
-        self.emit_word(ScalarSize::Byte.load(old, HostAddress::Base(base)))?;
-        self.record_memory(first, MemoryAccessKind::Load, access)?;
         jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
-        let last = self.position()?;
-        self.emit_word(ScalarSize::Byte.load(old, HostAddress::Base(work)))?;
-        self.record_memory(last, MemoryAccessKind::Load, access)?;
 
         let locks = self.emitter.config.unaligned_atomic_locks;
         let owner = self.emitter.config.state_base;
