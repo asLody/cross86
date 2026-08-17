@@ -824,7 +824,6 @@ fn replay_unit(
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
         config.semantics.precise_divide_overflow = false;
-        config.semantics.unaligned_atomic_fallbacks = false;
         config.semantics.fuse_memory_across_instructions = true;
     }
     let observer = Arc::new(CaptureObserver::default());
