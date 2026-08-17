@@ -43,6 +43,9 @@ pub fn format_snapshot(result: &CompileResult) -> Result<String, String> {
 
     wln!(out, "; tso: {}", result.config.tso_name());
     wln!(out, "; features: {}", result.config.features_display());
+    if result.config.precise_faults {
+        wln!(out, "; precise_faults: true");
+    }
     wln!(
         out,
         "; x86_count: {}, host_count: {}",

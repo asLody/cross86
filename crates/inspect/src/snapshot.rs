@@ -105,6 +105,11 @@ fn parse_config_line(line: &str, config: &mut InspectConfig) -> Result<(), Strin
                 _ => return Err(format!("unknown guest bitness: {value}")),
             };
         }
+        "precise_faults" => {
+            config.precise_faults = value
+                .parse()
+                .map_err(|_| format!("invalid precise_faults value: {value}"))?;
+        }
         _ => return Err(format!("unknown config key: {key}")),
     }
 

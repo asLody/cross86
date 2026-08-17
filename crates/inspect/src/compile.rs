@@ -108,6 +108,7 @@ pub struct InspectConfig {
     pub tso_mode: TsoMode,
     pub host_features: HostFeatures,
     pub guest_mode: GuestMode,
+    pub precise_faults: bool,
     pub instruction_limit: u16,
     pub block_limit: u16,
     pub show_host_offsets: bool,
@@ -121,6 +122,7 @@ impl Default for InspectConfig {
             tso_mode: TsoMode::AcqRel,
             host_features: HostFeatures::empty(),
             guest_mode: GuestMode::X86_64,
+            precise_faults: false,
             instruction_limit: BlockBudget::DEFAULT.instruction_limit,
             block_limit: BlockBudget::DEFAULT.block_limit,
             show_host_offsets: false,
@@ -132,10 +134,12 @@ impl Default for InspectConfig {
 
 impl InspectConfig {
     pub fn translation_options(&self) -> TranslationOptions {
-        TranslationOptions {
+        let mut options = TranslationOptions {
             tso_mode: self.tso_mode,
             ..TranslationOptions::default()
-        }
+        };
+        options.semantics.precise_faults = self.precise_faults;
+        options
     }
 
     pub fn tso_name(&self) -> &'static str {

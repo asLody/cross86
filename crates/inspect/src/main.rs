@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long, value_name = "LIST")]
     features: Option<String>,
 
+    /// Preserve architecturally precise state at faulting instructions.
+    #[arg(long)]
+    precise_faults: bool,
+
     /// Override the maximum guest instructions in one compiled superblock.
     #[arg(long, value_name = "N")]
     instruction_limit: Option<u16>,
@@ -166,6 +170,9 @@ fn run(cli: Cli) -> Result<String, String> {
     }
     if let Some(features) = cli.features.as_deref() {
         config.host_features = parse_features_spec(features)?;
+    }
+    if cli.precise_faults {
+        config.precise_faults = true;
     }
     if let Some(instruction_limit) = cli.instruction_limit {
         if instruction_limit == 0 {
@@ -282,9 +289,12 @@ mod tests {
 
     #[test]
     fn case_input_uses_existing_parser() {
-        let (config, snippets) =
-            parse_input_text("bits = 32\n--------\ninc eax\n").expect("case input parses");
+        let (config, snippets) = parse_input_text(
+            "bits = 32\nprecise_faults = true\n--------\ninc eax\n",
+        )
+        .expect("case input parses");
         assert_eq!(config.guest_mode, GuestMode::X86);
+        assert!(config.precise_faults);
         assert_eq!(snippets, vec!["inc eax"]);
     }
 
@@ -415,6 +425,7 @@ mod tests {
             bits: None,
             tso: None,
             features: None,
+            precise_faults: false,
             instruction_limit,
             block_limit: None,
             show_host_offsets: false,
