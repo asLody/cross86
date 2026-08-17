@@ -1671,6 +1671,31 @@ fn fault_after_unique_flag_edge_uses_cold_arithmetic_operands() {
 }
 
 #[test]
+fn post_fault_flag_producers_claim_their_fixed_homes() {
+    let output = compile(&[
+        0x48, 0x8b, 0x45, 0xc8, // mov rax,[rbp-0x38]
+        0x64, 0x48, 0x2b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // sub rax,[fs:0x28]
+        0x0f, 0x85, 0x20, 0x00, 0x00, 0x00, // jne outside the supplied window
+    ]);
+    const MOV_REGISTER_MASK: u32 = 0xffe0_ffe0;
+    const MOV_REGISTER: u32 = 0xaa00_03e0;
+    let flag_registers = [JIT_ABI.flags.pf, JIT_ABI.flags.af];
+    let flag_moves = output
+        .code_words()
+        .iter()
+        .filter(|word| {
+            **word & MOV_REGISTER_MASK == MOV_REGISTER
+                && flag_registers.contains(&((**word & 0x1f) as u8))
+        })
+        .count();
+
+    assert_eq!(
+        flag_moves, 0,
+        "post-fault arithmetic producers should write fixed PF/AF homes directly"
+    );
+}
+
+#[test]
 fn fault_after_unique_flag_edge_captures_overwritten_operand() {
     let output = compile_multiblock(&[
         0x41, 0x83, 0xf9, 0x05, // cmp r9d, 5
