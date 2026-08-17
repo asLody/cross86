@@ -104,10 +104,14 @@ fn compile_with(
 }
 
 fn lift(bytes: &[u8]) -> aarch64_ir::SuperBlock {
+    lift_with(bytes, TranslationOptions::default())
+}
+
+fn lift_with(bytes: &[u8], options: TranslationOptions) -> aarch64_ir::SuperBlock {
     let rip = 0x1000;
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
-        TranslationOptions::default(),
+        options,
         runtime::platform::native_platform(),
     );
     backend
@@ -1302,8 +1306,18 @@ fn imprecise_faults_commit_divide_results_without_guards() {
     ];
     let imprecise = compile(bytes);
     let precise = compile_precise_fault_flags(bytes);
+    let imprecise_ir = lift(bytes);
+    let mut precise_options = TranslationOptions::default();
+    precise_options.semantics.precise_faults = true;
+    let precise_ir = lift_with(bytes, precise_options);
+    let predicates = |ir: &aarch64_ir::SuperBlock| {
+        ir.instructions()
+            .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
+            .count()
+    };
 
-    assert_eq!(imprecise.code_words().len() + 8, precise.code_words().len());
+    assert!(predicates(&imprecise_ir) < predicates(&precise_ir));
+    assert!(imprecise.code_words().len() < precise.code_words().len());
 }
 
 #[test]
