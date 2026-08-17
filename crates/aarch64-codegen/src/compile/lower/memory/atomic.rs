@@ -779,14 +779,18 @@ impl LowerCtx<'_, '_, '_> {
         let locked = self.writer().pos();
         patch_relocation(self.writer(), second, locked, BranchRelocKind::Cbz19)?;
 
-        self.unaligned_atomic_load(access, size, base, old)?;
+        let precise = self.emitter.config.precise_unaligned_atomics;
+        self.unaligned_atomic_load(access, size, base, old, precise)?;
         let mismatch = self.unaligned_mismatch_branch(size, old, line, update)?;
         let updated = self.unaligned_updated_value(size, old, line, update)?;
-        self.unaligned_atomic_store(access, size, base, updated, mismatch.is_none())?;
-        if let Some(mismatch) = mismatch {
+        self.unaligned_atomic_store(access, size, base, updated, precise && mismatch.is_none())?;
+        if precise && let Some(mismatch) = mismatch {
             let ordered = self.writer().pos();
             jit!(self.writer(); dmb 0xb_i64)?;
             patch_relocation(self.writer(), mismatch, ordered, BranchRelocKind::Cbz19)?;
+        } else if let Some(mismatch) = mismatch {
+            let released = self.writer().pos();
+            patch_relocation(self.writer(), mismatch, released, BranchRelocKind::Cbz19)?;
         }
 
         self.release_unaligned_lock(scratch, line)?;
@@ -993,8 +997,11 @@ impl LowerCtx<'_, '_, '_> {
         size: ScalarSize,
         base: Gpr,
         old: Gpr,
+        barrier: bool,
     ) -> Result<u32, CompileError> {
-        jit!(self.writer(); dmb 0xb_i64)?;
+        if barrier {
+            jit!(self.writer(); dmb 0xb_i64)?;
+        }
         let load = self.position()?;
         self.emit_word(size.load(old, HostAddress::Base(base)))?;
         self.record_memory(load, MemoryAccessKind::Load, access)?;
