@@ -809,6 +809,17 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
     assert!(!performance.atomic_slow_paths.is_empty());
     assert!(opt_out.atomic_slow_paths.is_empty());
     assert!(opt_out.code_words().len() < performance.code_words().len());
+
+    let registers = 0x1f | (0x1f << 5) | (0x1f << 10);
+    let ldaxp = enc::ldaxp(1, 0, 0, 0) & !registers;
+    let has_covering_exclusive = |output: &super::output::Aarch64CompileOutput| {
+        output
+            .code_words()
+            .iter()
+            .any(|word| *word & !registers == ldaxp)
+    };
+    assert!(has_covering_exclusive(&precise));
+    assert!(!has_covering_exclusive(&performance));
 }
 
 #[test]

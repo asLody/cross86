@@ -390,6 +390,7 @@ pub struct CompileConfig {
     x87_precision: X87Precision,
     fuse_memory_across_instructions: bool,
     unaligned_atomic_fallbacks: bool,
+    precise_unaligned_atomics: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -551,6 +552,7 @@ impl CompileConfig {
                 x87_precision: X87Precision::Extended,
                 fuse_memory_across_instructions: false,
                 unaligned_atomic_fallbacks: true,
+                precise_unaligned_atomics: true,
             })
         }
     }
@@ -598,6 +600,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_unaligned_atomic_fallbacks(mut self, enabled: bool) -> Self {
         self.unaligned_atomic_fallbacks = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_precise_unaligned_atomics(mut self, enabled: bool) -> Self {
+        self.precise_unaligned_atomics = enabled;
         self
     }
 

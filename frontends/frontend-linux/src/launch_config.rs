@@ -113,6 +113,11 @@ impl LinuxLaunchConfig {
                 .semantics
                 .unaligned_atomic_fallbacks = enabled;
         }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_UNALIGNED_ATOMICS")? {
+            self.translation_options
+                .semantics
+                .precise_unaligned_atomics = enabled;
+        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
                 .semantics

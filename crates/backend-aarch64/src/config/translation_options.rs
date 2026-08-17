@@ -190,6 +190,8 @@ pub struct SemanticPolicy {
     pub precise_divide_overflow: bool,
     /// Emit software fallbacks for unaligned x86 LOCK operations.
     pub unaligned_atomic_fallbacks: bool,
+    /// Preserve atomic interoperability with overlapping aligned operations.
+    pub precise_unaligned_atomics: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,
 }
@@ -202,6 +204,7 @@ impl SemanticPolicy {
             precise_faults: false,
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
+            precise_unaligned_atomics: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -213,6 +216,7 @@ impl SemanticPolicy {
             precise_faults: true,
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
+            precise_unaligned_atomics: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -224,6 +228,7 @@ impl SemanticPolicy {
             precise_faults: false,
             precise_divide_overflow: false,
             unaligned_atomic_fallbacks: true,
+            precise_unaligned_atomics: false,
             fuse_memory_across_instructions: true,
         }
     }

@@ -625,6 +625,12 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(self.writer(), within_page, probed, BranchRelocKind::Tbz14)?;
         self.scratch.restore(scratch);
 
+        if !self.emitter.config.precise_unaligned_atomics {
+            return self
+                .unaligned_locked(access, size, base, old, work, update)
+                .map(Some);
+        }
+
         jit!(self.writer(); eor X(work.index()), X(base.index()), X(work.index()))?;
         let crossing = self.writer().pos();
         self.emit_word(enc::tbz(0, 4, u32::from(work.index()), 0))?;

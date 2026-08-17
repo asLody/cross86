@@ -113,6 +113,12 @@ impl<'ctx> BlockCompiler<'ctx> {
                 .semantics
                 .unaligned_atomic_fallbacks,
         )
+        .with_precise_unaligned_atomics(
+            self.context
+                .translation_options()
+                .semantics
+                .precise_unaligned_atomics,
+        )
         .with_block_entry_words(1)
         .with_prologue_words(RuntimeAbi::prologue_words)
         .with_prologue_extra_words(guard_words)

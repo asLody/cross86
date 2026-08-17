@@ -824,6 +824,7 @@ fn replay_unit(
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
         config.semantics.precise_divide_overflow = false;
+        config.semantics.precise_unaligned_atomics = false;
         config.semantics.fuse_memory_across_instructions = true;
     }
     let observer = Arc::new(CaptureObserver::default());
@@ -966,6 +967,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             precise_faults: config.precise_faults,
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
+            precise_unaligned_atomics: true,
             fuse_memory_across_instructions: config.fuse_memory_across_instructions,
         },
     })
