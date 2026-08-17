@@ -412,8 +412,8 @@ fn emit_block_instructions<B: StateBindings>(
             emitter.emit_allocation_moves(position)?;
             continue;
         }
-        let next_stack = (emitter.config.fuse_memory_across_instructions
-            && matches!(instruction.opcode(), Opcode::Pop | Opcode::Push))
+        let next_pair = (emitter.config.fuse_memory_across_instructions
+            && matches!(instruction.opcode(), Opcode::Pop | Opcode::Push | Opcode::StoreMem))
             .then(|| {
                 let mut lookahead = emitter
                     .layout
@@ -427,7 +427,15 @@ fn emit_block_instructions<B: StateBindings>(
                         .instruction(next_inst)
                         .unwrap_or_else(|| unreachable!("layout instructions must exist"));
                     let next = (next_position, next_inst, next_instruction);
-                    if !emitter.allocation.is_redundant_state_access(next.0) {
+                    let unused_noop = instruction.opcode() == Opcode::StoreMem
+                        && matches!(next.2.opcode(), Opcode::Immediate | Opcode::Nop)
+                        && emitter
+                            .superblock
+                            .result_ids(next_inst)
+                            .is_some_and(|results| {
+                                results.into_iter().all(|result| emitter.location(result).is_none())
+                            });
+                    if !emitter.allocation.is_redundant_state_access(next.0) && !unused_noop {
                         return (next.2.opcode() == instruction.opcode())
                             .then_some((skipped, next));
                     }
@@ -438,8 +446,9 @@ fn emit_block_instructions<B: StateBindings>(
                 }
             })
             .flatten();
-        if let Some((skipped, (next_position, next_inst, next_instruction))) = next_stack
-            && !emitter.has_effective_moves_before(next_position)
+        if let Some((skipped, (next_position, next_inst, next_instruction))) = next_pair
+            && (instruction.opcode() == Opcode::StoreMem
+                || !emitter.has_effective_moves_before(next_position))
             && match instruction.opcode() {
                 Opcode::Pop => memory::pop_pair(
                     emitter,
@@ -447,6 +456,11 @@ fn emit_block_instructions<B: StateBindings>(
                     (next_position, next_inst, next_instruction),
                 )?,
                 Opcode::Push => memory::push_pair(
+                    emitter,
+                    (position, inst, instruction),
+                    (next_position, next_inst, next_instruction),
+                )?,
+                Opcode::StoreMem => memory::zero_store_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),

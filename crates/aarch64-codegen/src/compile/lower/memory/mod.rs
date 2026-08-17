@@ -83,6 +83,64 @@ struct ScheduledPush {
     access: MemoryAccess,
 }
 
+#[derive(Copy, Clone)]
+struct ScheduledZeroStore {
+    position: usize,
+    inst: InstId,
+    instruction: Instruction,
+    base: ValueId,
+    resolved_base: ValueId,
+    access: MemoryAccess,
+    offset: i32,
+}
+
+impl ScheduledZeroStore {
+    fn new(
+        superblock: &aarch64_ir::SuperBlock,
+        scheduled: (usize, InstId, Instruction),
+    ) -> Option<Self> {
+        let (position, inst, instruction) = scheduled;
+        let [value, base, _] = superblock.operands(inst)? else {
+            return None;
+        };
+        if instruction.opcode() != aarch64_ir::Opcode::StoreMem
+            || immediate(superblock, *value) != Some(0)
+        {
+            return None;
+        }
+        let operand = MemoryOperand::decode(instruction.aux())?;
+        let access = *superblock.memory_access(operand.access())?;
+        let bytes = i32::from(access.size().bytes());
+        let offset = match operand.offset() {
+            MemoryOffset::Base => 0,
+            MemoryOffset::Scaled(offset) => i32::from(offset) * bytes,
+            MemoryOffset::Unscaled(offset) => i32::from(offset),
+            MemoryOffset::Register { .. } => return None,
+        };
+        Some(Self {
+            position,
+            inst,
+            instruction,
+            base: *base,
+            resolved_base: superblock.resolve_alias(*base)?,
+            access,
+            offset,
+        })
+    }
+
+    fn pairs_with(self, next: Self) -> bool {
+        let bytes = i32::from(self.access.size().bytes());
+        self.resolved_base == next.resolved_base
+            && self.access == next.access
+            && matches!(self.access.size(), AccessSize::Dword | AccessSize::Qword)
+            && self.access.order() == MemoryOrder::Relaxed
+            && self.access.cache() == CachePolicy::Temporal
+            && self.offset.checked_add(bytes) == Some(next.offset)
+            && self.offset % bytes == 0
+            && (-64..=63).contains(&(self.offset / bytes))
+    }
+}
+
 impl ScheduledPush {
     fn new(
         superblock: &aarch64_ir::SuperBlock,
@@ -256,6 +314,66 @@ pub(super) fn push_pair(
         stp X(registers.second), X(registers.first),
             [X(registers.base.index()), #-16]!
     )?;
+
+    let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
+    let mut ctx = LowerCtx::new(
+        emitter,
+        first.position,
+        first.inst,
+        first.instruction,
+        scratch,
+    );
+    if let Some(flags) = ctx.emitter.superblock.recovery_flags(first.inst) {
+        super::recovery::record(&mut ctx, flags)?;
+        ctx.rewind_inputs();
+    }
+    ctx.record_memory(fault, MemoryAccessKind::Store, first.access)?;
+
+    emitter.emit_allocation_moves(second.position)?;
+    emitter.mark_source(second.instruction.source())?;
+    emitter.enter_instruction(second.position, second.inst);
+    Ok(true)
+}
+
+pub(super) fn zero_store_pair(
+    emitter: &mut Emitter<'_, '_>,
+    first: (usize, InstId, Instruction),
+    second: (usize, InstId, Instruction),
+) -> Result<bool, CompileError> {
+    let Some(first) = ScheduledZeroStore::new(emitter.superblock, first) else {
+        return Ok(false);
+    };
+    let Some(second) = ScheduledZeroStore::new(emitter.superblock, second) else {
+        return Ok(false);
+    };
+    if !first.pairs_with(second) {
+        return Ok(false);
+    }
+    let Some(block) = emitter.point.block() else {
+        return Ok(false);
+    };
+    let Some(Location::Gpr(first_base)) = emitter.allocation.location(
+        emitter.superblock,
+        block,
+        Some((first.position, first.inst)),
+        first.base,
+    )
+    else {
+        return Ok(false);
+    };
+
+    emitter.emit_allocation_moves(first.position)?;
+    emitter.mark_source(first.instruction.source())?;
+    emitter.enter_instruction(first.position, first.inst);
+    let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+    let sf = u32::from(first.access.size() == AccessSize::Qword);
+    emitter.writer.emit_word(enc::stp_off(
+        sf,
+        31,
+        31,
+        first_base.index().into(),
+        first.offset / i32::from(first.access.size().bytes()),
+    ))?;
 
     let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
     let mut ctx = LowerCtx::new(

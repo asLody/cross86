@@ -841,6 +841,44 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
 }
 
 #[test]
+fn performance_pairs_adjacent_zero_stores() {
+    let bytes = &[
+        0x48, 0xc7, 0x44, 0x24, 0x08, 0, 0, 0, 0, // mov qword [rsp+8],0
+        0x48, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0, // mov qword [rsp+16],0
+        0xc3, // ret
+    ];
+    let separate = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        },
+    );
+    let paired = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    let base_register = 0x1f << 5;
+    let zero_pair = enc::stp_off(1, 31, 31, 0, 1) & !base_register;
+    assert!(
+        paired
+            .code_words()
+            .iter()
+            .any(|word| *word & !base_register == zero_pair)
+    );
+    assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
+}
+
+#[test]
 fn production_entry_compiles_rep_movsq_with_dead_index_results() {
     compile(&[
         0xf3, 0x48, 0xa5, // rep movsq
