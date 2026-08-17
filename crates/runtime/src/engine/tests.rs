@@ -1101,6 +1101,37 @@ fn invalidation_revokes_registered_callret_stacks() {
 }
 
 #[test]
+fn empty_range_invalidation_preserves_registered_callret_stacks() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let invalidations = Arc::new(AtomicUsize::new(0));
+    let _thread = engine.new_thread_with_callret(
+        TestFrontend,
+        CallRetStack::new(CountingCallRetStack {
+            invalidations: Arc::clone(&invalidations),
+        }),
+    );
+
+    assert_eq!(engine.invalidate_guest_range(0x1000, 0x2000), 0);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 0);
+
+    let code = [0x90, 0xc3];
+    let request = request_from_code(&code);
+    let _ = engine
+        .resolve_block(request)
+        .unwrap_or_else(|error| panic!("compile failed: {error:?}"));
+    assert_eq!(
+        engine.invalidate_guest_range(request.guest_rip, request.guest_rip + code.len() as u64),
+        1
+    );
+    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn compile_request_guest_mode_is_injected_from_engine_domain() {
     let config = EngineConfig::default().with_domain(CacheDomain::new(
         EnvironmentId::from_tag(*b"TEST"),

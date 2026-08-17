@@ -204,7 +204,9 @@ where
         if let Some(ref tracker) = self.smc_tracker {
             tracker.lock().forget_code_range(start, end);
         }
-        self.invalidate_callret_stacks();
+        if removed != 0 {
+            self.invalidate_callret_stacks();
+        }
         removed
     }
 
