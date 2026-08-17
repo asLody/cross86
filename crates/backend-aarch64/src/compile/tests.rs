@@ -952,6 +952,35 @@ fn zero_high_div_omits_redundant_quotient_validation() {
 }
 
 #[test]
+fn sign_extended_idiv_by_safe_constant_needs_no_fault_checks() {
+    let ir = lift(&[
+        0xbe, 0x08, 0x00, 0x00, 0x00, // mov esi,8
+        0x99, // cdq
+        0xf7, 0xfe, // idiv esi
+    ]);
+    let comparisons = ir
+        .instructions()
+        .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
+        .count();
+
+    assert_eq!(comparisons, 0);
+}
+
+#[test]
+fn sign_extended_idiv_by_negative_one_keeps_overflow_check() {
+    let ir = lift(&[
+        0xbe, 0xff, 0xff, 0xff, 0xff, // mov esi,-1
+        0x99, // cdq
+        0xf7, 0xfe, // idiv esi
+    ]);
+
+    assert!(
+        ir.instructions()
+            .any(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
+    );
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1
