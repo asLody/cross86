@@ -609,15 +609,14 @@ impl LowerCtx<'_, '_, '_> {
         let boundary = self.scratch.take()?;
         self.probe_atomic_write(access, base, old, work)?;
         jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
-        let page_mask = self.emitter.config.host_page_size - 1;
-        emit_constant(self.writer(), Width::X64, boundary, page_mask as i64)?;
+        let page_base_mask = !(self.emitter.config.host_page_size - 1) as i64;
         jit!(self.writer();
-            orr X(boundary.index()), X(base.index()), X(boundary.index())
-            ; add X(boundary.index()), X(boundary.index()), 1_i64
-            ; cmp X(work.index()), X(boundary.index())
+            eor X(boundary.index()), X(base.index()), X(work.index())
+            ; tst X(boundary.index()), page_base_mask
         )?;
         let within_page = self.writer().pos();
-        jit!(self.writer(); b.lo 0_i64)?;
+        jit!(self.writer(); b.eq 0_i64)?;
+        jit!(self.writer(); and X(boundary.index()), X(work.index()), page_base_mask)?;
         self.probe_atomic_write(access, boundary, old, work)?;
         let probed = self.writer().pos();
         patch_relocation(self.writer(), within_page, probed, BranchRelocKind::BCond19)?;
