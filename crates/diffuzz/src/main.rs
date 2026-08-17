@@ -103,6 +103,10 @@ struct Cli {
     #[arg(long)]
     cross86_self_diff: bool,
 
+    /// Compare the same request across instruction/block budget and linking boundaries.
+    #[arg(long, conflicts_with = "block_instruction_limit")]
+    block_boundary_matrix: bool,
+
     /// Compile each case again with a constrained register file and compare results.
     #[arg(long)]
     allocator_cross_check: bool,
@@ -250,6 +254,77 @@ fn cross86_runner_options(cli: &Cli, tso_mode: TsoMode) -> Cross86RunnerOptions 
         tso_mode,
         ..Cross86RunnerOptions::default()
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BoundaryConfig {
+    instruction_limit: u16,
+    block_limit: u16,
+    block_link_enabled: bool,
+}
+
+const fn boundary(instruction_limit: u16, block_limit: u16, link: bool) -> BoundaryConfig {
+    BoundaryConfig {
+        instruction_limit,
+        block_limit,
+        block_link_enabled: link,
+    }
+}
+
+const BOUNDARY_CONFIGS: &[BoundaryConfig] = &[
+    boundary(1, 1, false),
+    boundary(2, 1, false),
+    boundary(3, 1, false),
+    boundary(4, 1, false),
+    boundary(3, 2, false),
+    boundary(4, 2, false),
+    boundary(7, 2, false),
+    boundary(8, 2, false),
+    boundary(15, 4, false),
+    boundary(16, 4, false),
+    boundary(31, 4, false),
+    boundary(32, 4, false),
+    boundary(63, 8, false),
+    boundary(64, 8, false),
+    boundary(127, 16, false),
+    boundary(128, 16, false),
+    boundary(255, 32, false),
+    boundary(256, 64, false),
+    boundary(257, 64, false),
+    boundary(512, 64, false),
+    boundary(3, 2, true),
+    boundary(4, 2, true),
+    boundary(8, 4, true),
+    boundary(32, 8, true),
+    boundary(256, 1, true),
+    boundary(256, 2, true),
+    boundary(256, 4, true),
+    boundary(256, 8, true),
+];
+
+fn build_boundary_runners(
+    guest_mode: GuestMode,
+    base: Cross86RunnerOptions,
+) -> Vec<(BoundaryConfig, Cross86Runner)> {
+    BOUNDARY_CONFIGS
+        .iter()
+        .copied()
+        .map(|config| {
+            let runner = Cross86Runner::new_with_options(
+                guest_mode,
+                Cross86RunnerOptions {
+                    block_budget: BlockBudget {
+                        instruction_limit: config.instruction_limit,
+                        block_limit: config.block_limit,
+                    },
+                    block_link_enabled: config.block_link_enabled,
+                    ..base
+                },
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize boundary runner: {error}"));
+            (config, runner)
+        })
+        .collect()
 }
 
 fn parse_bits(value: &str) -> Result<u32, String> {
@@ -784,7 +859,10 @@ fn self_diff_rip(rip: Option<u64>) -> u64 {
 }
 
 fn main_inner() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cli.block_boundary_matrix {
+        cli.cross86_self_diff = true;
+    }
     let guest_mode = match cli.bits {
         32 => GuestMode::X86,
         64 => GuestMode::X86_64,
@@ -1000,6 +1078,11 @@ fn main_inner() {
         )
     } else {
         None
+    };
+    let boundary_runners = if cli.block_boundary_matrix {
+        build_boundary_runners(guest_mode, runner_options)
+    } else {
+        Vec::new()
     };
     let allocation_runner = cli.allocator_cross_check.then(|| {
         Cross86Runner::new_with_options(
@@ -1882,6 +1965,90 @@ fn main_inner() {
                     }
                 }
 
+                for (config, runner) in &boundary_runners {
+                    let phase = format!(
+                        "boundary-i{}-b{}-link{}",
+                        config.instruction_limit,
+                        config.block_limit,
+                        u8::from(config.block_link_enabled),
+                    );
+                    update_active_request_artifact(&cli, seed, orig_idx, &phase, case);
+                    match runner.run_with_mode_at_guest_rip_and_cache_invalidation(
+                        &case.request,
+                        Cross86ExecutionMode::Normal,
+                        self_diff_guest_rip,
+                        true,
+                    ) {
+                        Ok(mut boundary_resp) => {
+                            let mut normal_resp = normal_resp.clone();
+                            canonicalize_x87_busy_bit_for_case(case, &mut normal_resp);
+                            canonicalize_x87_busy_bit_for_case(case, &mut boundary_resp);
+                            let mismatches = compare::compare(
+                                case.request.guest_mode,
+                                &normal_resp,
+                                &boundary_resp,
+                                case.undefined_flags_mask,
+                                case.fault_undefined_flags_mask,
+                                case.request.mem_len as usize,
+                            );
+                            if !mismatches.is_empty() {
+                                case_passed = false;
+                                stats.mismatches += 1;
+                                eprintln!(
+                                    "BOUNDARY MISMATCH [{orig_idx}] {inst}  seed={seed}  instruction_limit={} block_limit={} link={}",
+                                    config.instruction_limit,
+                                    config.block_limit,
+                                    config.block_link_enabled,
+                                    inst = fmt_inst(&disasm, case),
+                                );
+                                for mismatch in &mismatches {
+                                    eprintln!("  {mismatch}");
+                                }
+                                print_request_state(&disasm, &case.request);
+                                save_failure_artifacts(
+                                    &cli,
+                                    seed,
+                                    orig_idx,
+                                    &phase,
+                                    case,
+                                    &format!(
+                                        "instruction_limit={} block_limit={} link={}\n{}",
+                                        config.instruction_limit,
+                                        config.block_limit,
+                                        config.block_link_enabled,
+                                        format_mismatch_report(&mismatches),
+                                    ),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            case_passed = false;
+                            stats.cross86_errors += 1;
+                            if cli.verbose {
+                                eprintln!(
+                                    "  boundary error (instruction_limit={} block_limit={} link={}): {error}",
+                                    config.instruction_limit,
+                                    config.block_limit,
+                                    config.block_link_enabled,
+                                );
+                            }
+                            save_failure_artifacts(
+                                &cli,
+                                seed,
+                                orig_idx,
+                                &phase,
+                                case,
+                                &format!(
+                                    "instruction_limit={} block_limit={} link={}\ncross86 boundary error: {error}",
+                                    config.instruction_limit,
+                                    config.block_limit,
+                                    config.block_link_enabled,
+                                ),
+                            );
+                        }
+                    }
+                }
+
                 for prefix_budget in prefix_single_step_budgets(&case.request) {
                     let phase = format!("prefix-step-{prefix_budget}");
                     update_active_request_artifact(&cli, seed, orig_idx, &phase, case);
@@ -2421,6 +2588,11 @@ fn replay_request(path: &Path, cli: &Cli, guest_mode: GuestMode, disasm: &Option
     let runner_options = cross86_runner_options(cli, replay_tso_mode(cli));
     let cross86_runner = Cross86Runner::new_with_options(guest_mode, runner_options)
         .unwrap_or_else(|e| panic!("failed to initialize cross86 runner: {e}"));
+    let boundary_runners = if cli.block_boundary_matrix {
+        build_boundary_runners(guest_mode, runner_options)
+    } else {
+        Vec::new()
+    };
     let cross86 = cross86_runner
         .run_with_mode(&request, Cross86ExecutionMode::Normal)
         .unwrap_or_else(|e| panic!("cross86 replay failed: {e}"));
@@ -2520,6 +2692,35 @@ fn replay_request(path: &Path, cli: &Cli, guest_mode: GuestMode, disasm: &Option
         canonicalize_x87_busy_bit_for_case(&case, &mut stateful_resp);
         canonicalize_x87_busy_bit_for_case(&case, &mut warm_resp);
         canonicalize_x87_busy_bit_for_case(&case, &mut step_resp);
+        for (config, runner) in &boundary_runners {
+            let mut boundary_resp = runner
+                .run_with_mode_at_guest_rip_and_cache_invalidation(
+                    &request,
+                    Cross86ExecutionMode::Normal,
+                    replay_guest_rip,
+                    true,
+                )
+                .unwrap_or_else(|error| panic!("cross86 boundary replay failed: {error}"));
+            canonicalize_x87_busy_bit_for_case(&case, &mut boundary_resp);
+            let boundary_mismatches = compare::compare(
+                guest_mode,
+                &normal_resp,
+                &boundary_resp,
+                case.undefined_flags_mask,
+                case.fault_undefined_flags_mask,
+                request.mem_len as usize,
+            );
+            if !boundary_mismatches.is_empty() {
+                eprintln!(
+                    "replay result: boundary mismatch (instruction_limit={} block_limit={} link={})",
+                    config.instruction_limit, config.block_limit, config.block_link_enabled,
+                );
+                for mismatch in boundary_mismatches {
+                    eprintln!("  {mismatch}");
+                }
+                return;
+            }
+        }
         let stateful_mismatches = compare::compare(
             guest_mode,
             &normal_resp,
@@ -5063,6 +5264,40 @@ fn xmm_register_index(reg: Register) -> Option<usize> {
 mod tests {
     use super::*;
     use iced_x86::MemoryOperand;
+
+    #[test]
+    fn boundary_matrix_covers_small_and_power_of_two_edges() {
+        let unique = BOUNDARY_CONFIGS
+            .iter()
+            .map(|config| {
+                assert!(config.instruction_limit != 0);
+                assert!(config.block_limit != 0);
+                (
+                    config.instruction_limit,
+                    config.block_limit,
+                    config.block_link_enabled,
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(unique.len(), BOUNDARY_CONFIGS.len());
+        for limit in [1, 2, 3, 4, 255, 256, 257] {
+            assert!(
+                BOUNDARY_CONFIGS
+                    .iter()
+                    .any(|config| config.instruction_limit == limit)
+            );
+        }
+        assert!(
+            BOUNDARY_CONFIGS
+                .iter()
+                .any(|config| config.block_link_enabled)
+        );
+        assert!(
+            BOUNDARY_CONFIGS
+                .iter()
+                .any(|config| !config.block_link_enabled)
+        );
+    }
 
     #[test]
     fn opcode_filter_matches_iced_code_names_case_insensitively() {
