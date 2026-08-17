@@ -398,7 +398,9 @@ impl FlagState {
         operation: FlagArithmetic,
     ) -> Result<(), LiftError> {
         let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
-        let result_native = if ty.bit_width().is_some_and(|bits| bits >= 32) {
+        let result_native = if ty.bit_width().is_some_and(|bits| bits >= 32)
+            || block.value_type(result) == Some(Type::I32)
+        {
             result
         } else {
             block.zero_extend(source, result, Type::I32)?
@@ -1458,9 +1460,19 @@ fn widen(
 ) -> Result<(ValueId, ValueId, IntegerSize), LiftError> {
     let size = integer_size(ty)?;
     if matches!(ty, Type::I8 | Type::I16) {
+        let lhs = if block.value_type(lhs) == Some(Type::I32) {
+            lhs
+        } else {
+            block.zero_extend(source, lhs, Type::I32)?
+        };
+        let rhs = if block.value_type(rhs) == Some(Type::I32) {
+            rhs
+        } else {
+            block.zero_extend(source, rhs, Type::I32)?
+        };
         Ok((
-            block.zero_extend(source, lhs, Type::I32)?,
-            block.zero_extend(source, rhs, Type::I32)?,
+            lhs,
+            rhs,
             size,
         ))
     } else {

@@ -223,6 +223,7 @@ const fn needs_operand_selection(opcode: Opcode) -> bool {
             | Opcode::CountLeadingZeros
             | Opcode::CountTrailingZeros
             | Opcode::PopulationCount
+            | Opcode::StoreMem
     )
 }
 
@@ -325,6 +326,14 @@ fn visit_selected_inputs(
             };
             selected(0, BitSlice::resolve(superblock, *input)?.value())?;
         }
+        Opcode::StoreMem => {
+            let [value, base, index] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            selected(0, narrow_store_input(superblock, *value)?)?;
+            selected(1, *base)?;
+            selected(2, *index)?;
+        }
         Opcode::ByteSwap
         | Opcode::BitScanForward
         | Opcode::BitScanReverse
@@ -364,6 +373,37 @@ pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<Value
     let slice = BitSlice::direct(superblock, value)?.resolve_views(superblock, false)?;
     Ok(if slice.lsb() == 0 && slice.bits() == 32 {
         slice.value()
+    } else {
+        value
+    })
+}
+
+pub(super) fn narrow_store_input(
+    superblock: &SuperBlock,
+    value: ValueId,
+) -> Result<ValueId, CompileError> {
+    let record = superblock
+        .value(value)
+        .ok_or(CompileError::InvalidValue(value))?;
+    if !matches!(record.ty(), Type::I8 | Type::I16) {
+        return Ok(value);
+    }
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return Ok(value);
+    };
+    if superblock
+        .instruction(inst)
+        .is_none_or(|instruction| instruction.opcode() != Opcode::Truncate)
+    {
+        return Ok(value);
+    }
+    let input = superblock
+        .operands(inst)
+        .and_then(|operands| operands.first())
+        .copied()
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    Ok(if superblock.value(input).map(|record| record.ty()) == Some(Type::I32) {
+        input
     } else {
         value
     })

@@ -231,9 +231,21 @@ impl LiftCtx<'_, '_> {
         match op {
             BinarySem::Add | BinarySem::Adc | BinarySem::Sub | BinarySem::Sbb => {
                 if dst.is_memory() {
-                    let value = self.binary_value(op, lhs, rhs, dst.ty())?;
-                    dst.write(self, value)?;
-                    self.binary_result_flags(op, lhs, rhs, value, dst.ty())?;
+                    let ty = dst.ty();
+                    if matches!(op, BinarySem::Add | BinarySem::Sub)
+                        && matches!(ty, Type::I8 | Type::I16)
+                    {
+                        let native_lhs = self.block.zero_extend(self.source, lhs, Type::I32)?;
+                        let native_rhs = self.block.zero_extend(self.source, rhs, Type::I32)?;
+                        let value = self.binary_value(op, native_lhs, native_rhs, Type::I32)?;
+                        let stored = self.block.truncate(self.source, value, ty)?;
+                        dst.write(self, stored)?;
+                        self.binary_result_flags(op, native_lhs, native_rhs, value, ty)?;
+                    } else {
+                        let value = self.binary_value(op, lhs, rhs, ty)?;
+                        dst.write(self, value)?;
+                        self.binary_result_flags(op, lhs, rhs, value, ty)?;
+                    }
                 } else {
                     let value = self.binary_flags(op, lhs, rhs, dst.ty())?;
                     dst.write(self, value)?;

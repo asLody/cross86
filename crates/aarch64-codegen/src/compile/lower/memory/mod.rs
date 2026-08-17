@@ -19,7 +19,9 @@ use crate::compile::output::{
     CompiledLockScope, CompiledMemoryFault, CompiledRecoveryValue, CompiledTsoPatch,
     MemoryAccessKind, RecoveryScalar,
 };
-use crate::compile::selection::{AddressMode, MemoryAddress, SelectedMemory, uses_vector_register};
+use crate::compile::selection::{
+    AddressMode, MemoryAddress, SelectedMemory, narrow_store_input, uses_vector_register,
+};
 use crate::{
     Aarch64Features, Gpr, GprClass, RegisterSet, StringFaultSemantics, VectorClass, VectorRegister,
 };
@@ -1400,6 +1402,7 @@ impl LowerCtx<'_, '_, '_> {
         if uses_vector_register(ty) {
             self.store_vector(selected, value)?;
         } else {
+            let value = narrow_store_input(self.emitter.superblock, value)?;
             self.store_scalar(selected, value, ty)?;
         }
         Ok(())

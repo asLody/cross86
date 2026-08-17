@@ -1249,6 +1249,36 @@ fn signed_multiply_does_not_define_parity() {
 }
 
 #[test]
+fn narrow_memory_add_computes_in_a_native_word() {
+    let bytes = [
+        0x66, 0x42, 0x83, 0x04, 0x41, 0x01, // add word ptr [rcx+r8*2],1
+        0xc3, // ret
+    ];
+    let ir = lift(&bytes);
+
+    assert!(ir.instructions().any(|(inst, instruction)| {
+        instruction.opcode() == Opcode::Add
+            && ir
+                .result_id(inst, 0)
+                .and_then(|value| ir.value(value).map(|record| record.ty()))
+                == Some(aarch64_ir::Type::I32)
+    }));
+    assert!(
+        ir.instructions()
+            .any(|(_, instruction)| instruction.opcode() == Opcode::Truncate)
+    );
+    let output = compile(&bytes);
+    let registers = 0x1f | (0x1f << 5);
+    let uxth = enc::ubfm(0, 0, 0, 0, 15) & !registers;
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .all(|word| *word & !registers != uxth)
+    );
+}
+
+#[test]
 fn idiv_shares_one_nzcv_save_across_internal_predicates() {
     const MRS_NZCV: u32 = 0xd53b_4200;
     const MSR_NZCV: u32 = 0xd51b_4200;
