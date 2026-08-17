@@ -169,8 +169,8 @@ impl PopRegisters {
 #[derive(Copy, Clone)]
 struct PushRegisters {
     base: Gpr,
-    first: Gpr,
-    second: Gpr,
+    first: u8,
+    second: u8,
 }
 
 impl PushRegisters {
@@ -191,31 +191,34 @@ impl PushRegisters {
         let (
             Location::Gpr(base),
             Location::Gpr(first_next),
-            Location::Gpr(first_value),
             Location::Gpr(second_input),
             Location::Gpr(second_next),
-            Location::Gpr(second_value),
         ) = (
             location(first, first.address)?,
             location(first, first.next)?,
-            location(first, first.value)?,
             location(second, second.address)?,
             location(second, second.next)?,
-            location(second, second.value)?,
         )
         else {
             return None;
         };
+        let value_register = |push, value| match location(push, value) {
+            Some(Location::Gpr(register)) => Some(register.index()),
+            None if immediate(emitter.superblock, value) == Some(0) => Some(31),
+            None | Some(Location::Spill(_) | Location::Vector(_)) => None,
+        };
+        let first_value = value_register(first, first.value)?;
+        let second_value = value_register(second, second.value)?;
         let stored_matches = |push, stored, value| match location(push, stored) {
             None => true,
-            Some(Location::Gpr(register)) => register == value,
+            Some(Location::Gpr(register)) => register.index() == value,
             Some(Location::Spill(_) | Location::Vector(_)) => false,
         };
         (base == first_next
             && base == second_input
             && base == second_next
-            && first_value != base
-            && second_value != base
+            && first_value != base.index()
+            && second_value != base.index()
             && stored_matches(first, first.stored, first_value)
             && stored_matches(second, second.stored, second_value))
         .then_some(Self {
@@ -250,7 +253,7 @@ pub(super) fn push_pair(
     emitter.enter_instruction(first.position, first.inst);
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
     jit!(&mut emitter.writer;
-        stp X(registers.second.index()), X(registers.first.index()),
+        stp X(registers.second), X(registers.first),
             [X(registers.base.index()), #-16]!
     )?;
 
