@@ -95,6 +95,10 @@ struct Cli {
     #[arg(long)]
     block_instruction_limit: Option<u16>,
 
+    /// Override the maximum decoded basic blocks in each compiled unit.
+    #[arg(long)]
+    block_limit: Option<u16>,
+
     /// Only run cross86 (no reference comparison).
     #[arg(long)]
     cross86_only: bool,
@@ -104,7 +108,10 @@ struct Cli {
     cross86_self_diff: bool,
 
     /// Compare the same request across instruction/block budget and linking boundaries.
-    #[arg(long, conflicts_with = "block_instruction_limit")]
+    #[arg(
+        long,
+        conflicts_with_all = ["block_instruction_limit", "block_limit"]
+    )]
     block_boundary_matrix: bool,
 
     /// Compile each case again with a constrained register file and compare results.
@@ -243,12 +250,16 @@ fn replay_tso_mode(cli: &Cli) -> TsoMode {
 }
 
 fn cross86_runner_options(cli: &Cli, tso_mode: TsoMode) -> Cross86RunnerOptions {
-    let block_budget =
-        cli.block_instruction_limit
-            .map_or(BlockBudget::DEFAULT, |instruction_limit| BlockBudget {
-                instruction_limit: instruction_limit.max(1),
-                ..BlockBudget::DEFAULT
-            });
+    let block_budget = BlockBudget {
+        instruction_limit: cli
+            .block_instruction_limit
+            .unwrap_or(BlockBudget::DEFAULT.instruction_limit)
+            .max(1),
+        block_limit: cli
+            .block_limit
+            .unwrap_or(BlockBudget::DEFAULT.block_limit)
+            .max(1),
+    };
     Cross86RunnerOptions {
         block_budget,
         tso_mode,
