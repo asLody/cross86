@@ -25,6 +25,10 @@ struct Cli {
     /// Input ELF binary.
     input: PathBuf,
 
+    /// Raw mapped image to overlay on the object's allocated sections.
+    #[arg(long, value_name = "PATH")]
+    mapped_image: Option<PathBuf>,
+
     /// Output dump path.
     #[arg(long, value_name = "PATH")]
     out: PathBuf,
@@ -36,6 +40,14 @@ struct Cli {
     /// Override host features. Accepts comma or whitespace separated names.
     #[arg(long, value_name = "LIST")]
     features: Option<String>,
+
+    /// Preserve architecturally precise state at faulting instructions.
+    #[arg(long)]
+    precise_faults: bool,
+
+    /// Poll for cooperative interrupts at entries and control-flow backedges.
+    #[arg(long)]
+    interrupt_polling: bool,
 
     /// Optional maximum number of candidate blocks to dump.
     #[arg(long, value_name = "N")]
@@ -318,11 +330,16 @@ fn run(cli: Cli) -> Result<(), String> {
         other => return Err(format!("unsupported ELF architecture: {other:?}")),
     };
 
-    let exec_sections = collect_text_sections(&file)?;
+    let mut exec_sections = collect_text_sections(&file)?;
     if exec_sections.is_empty() {
         return Err("no executable .text sections found".to_owned());
     }
-    let memory_sections = collect_alloc_sections(&file)?;
+    let mut memory_sections = collect_alloc_sections(&file)?;
+    if let Some(path) = &cli.mapped_image {
+        let mapped = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        overlay_mapped_sections(&mut exec_sections, &mapped, file.relative_address_base())?;
+        overlay_mapped_sections(&mut memory_sections, &mapped, file.relative_address_base())?;
+    }
     let frontend = BinaryFrontend {
         exec_sections,
         memory_sections,
@@ -361,10 +378,12 @@ fn run(cli: Cli) -> Result<(), String> {
         None => HostFeatures::empty(),
     };
 
-    let translation_options = backend_aarch64::TranslationOptions {
+    let mut translation_options = backend_aarch64::TranslationOptions {
         tso_mode,
         ..backend_aarch64::TranslationOptions::default()
     };
+    translation_options.semantics.precise_faults = cli.precise_faults;
+    translation_options.interrupt_polling = cli.interrupt_polling;
     let backend = Aarch64Backend::new(
         host_features,
         translation_options,
@@ -383,9 +402,14 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut formatter = NasmFormatter::new();
     let mut out = String::new();
     let _ = writeln!(out, "# input: {}", cli.input.display());
+    if let Some(path) = &cli.mapped_image {
+        let _ = writeln!(out, "# mapped_image: {}", path.display());
+    }
     let _ = writeln!(out, "# guest_mode: {:?}", guest_mode);
     let _ = writeln!(out, "# tso: {:?}", tso_mode);
     let _ = writeln!(out, "# features: {}", format_features(host_features));
+    let _ = writeln!(out, "# precise_faults: {}", cli.precise_faults);
+    let _ = writeln!(out, "# interrupt_polling: {}", cli.interrupt_polling);
     let _ = writeln!(out, "# candidate_blocks: {}", starts.len());
 
     let mut compiled = 0_usize;
@@ -512,6 +536,32 @@ fn collect_alloc_sections(file: &object::File<'_>) -> Result<Vec<CodeSection>, S
         });
     }
     Ok(sections)
+}
+
+fn overlay_mapped_sections(
+    sections: &mut [CodeSection],
+    mapped: &[u8],
+    image_base: u64,
+) -> Result<(), String> {
+    for section in sections {
+        let offset = section
+            .address
+            .checked_sub(image_base)
+            .ok_or_else(|| "mapped section precedes image base".to_owned())?;
+        let start = usize::try_from(offset)
+            .map_err(|_| "mapped section offset does not fit usize".to_owned())?;
+        let end = start
+            .checked_add(section.bytes.len())
+            .ok_or_else(|| "mapped section range overflow".to_owned())?;
+        let source = mapped.get(start..end).ok_or_else(|| {
+            format!(
+                "mapped image does not cover section at {:#x}",
+                section.address
+            )
+        })?;
+        section.bytes.copy_from_slice(source);
+    }
+    Ok(())
 }
 
 fn collect_text_symbols(file: &object::File<'_>) -> BTreeMap<u64, String> {
