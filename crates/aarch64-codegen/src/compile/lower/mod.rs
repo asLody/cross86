@@ -460,7 +460,7 @@ fn emit_block_instructions<B: StateBindings>(
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
                 )?,
-                Opcode::StoreMem => memory::zero_store_pair(
+                Opcode::StoreMem => memory::store_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
