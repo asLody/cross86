@@ -1149,6 +1149,13 @@ impl<C: AllocClass> RegisterFile<C> {
         let value = state.representatives[value.index()];
         if state.layout.use_count(value) == 0 && state.result.is_none_or(|(root, _)| root != value)
         {
+            if state
+                .first_next
+                .get(value.index())
+                .is_some_and(|next| next & NEXT_USE_POSITION_MASK != 0)
+            {
+                state.spill_new::<C>(value)?;
+            }
             return Ok(());
         }
         let ty = state

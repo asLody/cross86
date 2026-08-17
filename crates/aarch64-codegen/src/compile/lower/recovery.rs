@@ -169,7 +169,7 @@ fn producer_is_hot(ctx: &LowerCtx<'_, '_, '_>, word: ValueId) -> bool {
         .superblock
         .defining_instruction(word)
         .and_then(|(inst, _)| ctx.emitter.superblock.instruction(inst))
-        .is_some()
+        .is_some_and(|instruction| instruction.opcode() != Opcode::Nop)
 }
 
 fn vector(ctx: &mut LowerCtx<'_, '_, '_>, value: ValueId) -> Result<RecoveryScalar, CompileError> {

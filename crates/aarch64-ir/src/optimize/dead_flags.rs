@@ -631,7 +631,7 @@ fn use_native_multiply_recovery(superblock: &mut SuperBlock) {
         let hot = superblock
             .defining_instruction(word)
             .and_then(|(inst, _)| superblock.instruction(inst))
-            .is_some();
+            .is_some_and(|instruction| instruction.opcode() != Opcode::Nop);
         if hot {
             superblock.recoveries[index] = Some(FlagRecovery::new(
                 RecoveryFlags::Native {

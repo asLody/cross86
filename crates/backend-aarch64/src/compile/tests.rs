@@ -585,6 +585,21 @@ fn overwritten_carry_does_not_need_its_producer_for_recovery() {
 }
 
 #[test]
+fn recovery_only_multiply_operands_are_spilled() {
+    let output = compile_precise_fault_flags(&[
+        0x6b, 0x52, 0x68, 0x00, // imul edx, dword [rdx + 0x68], 0
+        0x4c, 0x8b, 0x44, 0x24, 0x50, // mov r8, [rsp + 0x50]
+        0x48, 0x03, 0xc3, // add rax, rbx
+        0xc3, // ret
+    ]);
+
+    assert!(output.flag_recipes().iter().any(|recipe| matches!(
+        recipe,
+        CompiledFlags::SignedMultiply { bits: 32, .. }
+    )));
+}
+
+#[test]
 fn register_bit_test_uses_native_shift_mask_and_direct_rmif() {
     let bytes = [
         0xb9, 0x98, 0xfb, 0xff, 0xff, // mov ecx,0xfffffb98
