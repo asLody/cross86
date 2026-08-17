@@ -222,6 +222,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             x86_lifter::LiftOptions {
                 memory_order: self.memory_order(),
                 processor_id: options.tsc.aux,
+                precise_faults: options.semantics.precise_faults,
                 strict_simd_alignment: options.strict_simd_alignment,
                 interrupt_polling: options.interrupt_polling,
                 software_interrupt_abi: match options.software_interrupt_abi {

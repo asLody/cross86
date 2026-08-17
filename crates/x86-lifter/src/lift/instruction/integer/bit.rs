@@ -317,6 +317,7 @@ mod tests {
             LiftOptions {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
+                precise_faults: false,
                 strict_simd_alignment: false,
                 interrupt_polling: false,
                 software_interrupt_abi: SoftwareInterruptAbi::Linux,

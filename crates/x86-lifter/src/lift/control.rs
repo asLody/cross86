@@ -313,7 +313,7 @@ impl LiftCtx<'_, '_> {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }
-        let guard = if results_are_guarded || infallible {
+        let guard = if results_are_guarded || infallible || !self.precise_faults {
             None
         } else {
             Some(self.is_zero(fault, Type::I32)?)
@@ -789,6 +789,7 @@ mod tests {
             LiftOptions {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
+                precise_faults: false,
                 strict_simd_alignment: false,
                 interrupt_polling: false,
                 software_interrupt_abi: crate::SoftwareInterruptAbi::Linux,

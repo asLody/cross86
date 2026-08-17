@@ -958,10 +958,20 @@ fn zero_high_div_omits_redundant_quotient_validation() {
         .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
         .count();
 
-    assert_eq!(
-        comparisons, 2,
-        "only divisor-zero and result-commit guard checks remain"
-    );
+    assert_eq!(comparisons, 1, "only the divisor-zero check remains");
+}
+
+#[test]
+fn imprecise_faults_commit_divide_results_without_guards() {
+    let bytes = &[
+        0x4c, 0x89, 0xd0, // mov rax,r10
+        0x31, 0xd2, // xor edx,edx
+        0xf7, 0xf7, // div edi
+    ];
+    let imprecise = compile(bytes);
+    let precise = compile_precise_fault_flags(bytes);
+
+    assert_eq!(imprecise.code_words().len() + 8, precise.code_words().len());
 }
 
 #[test]

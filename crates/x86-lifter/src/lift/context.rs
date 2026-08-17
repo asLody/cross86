@@ -13,6 +13,7 @@ pub(super) struct LiftCtx<'a, 'ir> {
     pub(super) mode: GuestMode,
     pub(super) order: MemoryOrder,
     pub(super) processor_id: u32,
+    pub(super) precise_faults: bool,
     pub(super) strict_simd_alignment: bool,
 }
 
@@ -33,6 +34,7 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             mode,
             order: options.memory_order,
             processor_id: options.processor_id,
+            precise_faults: options.precise_faults,
             strict_simd_alignment: options.strict_simd_alignment,
         }
     }
