@@ -1994,6 +1994,8 @@ fn main_inner() {
                             let mut normal_resp = normal_resp.clone();
                             canonicalize_x87_busy_bit_for_case(case, &mut normal_resp);
                             canonicalize_x87_busy_bit_for_case(case, &mut boundary_resp);
+                            canonicalize_boundary_response(&mut normal_resp);
+                            canonicalize_boundary_response(&mut boundary_resp);
                             let mismatches = compare::compare(
                                 case.request.guest_mode,
                                 &normal_resp,
@@ -2713,6 +2715,8 @@ fn replay_request(path: &Path, cli: &Cli, guest_mode: GuestMode, disasm: &Option
                 )
                 .unwrap_or_else(|error| panic!("cross86 boundary replay failed: {error}"));
             canonicalize_x87_busy_bit_for_case(&case, &mut boundary_resp);
+            canonicalize_boundary_response(&mut normal_resp);
+            canonicalize_boundary_response(&mut boundary_resp);
             let boundary_mismatches = compare::compare(
                 guest_mode,
                 &normal_resp,
@@ -3769,6 +3773,17 @@ fn canonicalize_x87_busy_bit_for_case(case: &generate::GeneratedCase, response: 
 
     response.fp_status &= !X87_STATUS_BUSY_BIT;
     response.fp_status &= !0x0080;
+}
+
+fn canonicalize_boundary_response(response: &mut TestResponse) {
+    if response.faulted
+        && response.fault_trap == runtime::fault::TrapVector::Gp as u8
+        && response.fault_si_code == isa_tests::linux_exception::SI_KERNEL
+    {
+        // Linux does not expose a memory address for #GP. Depending on whether
+        // the trap is reconstructed from a linked exit, arg0 can be zero or RIP.
+        response.fault_addr = 0;
+    }
 }
 
 fn record_case_opcode_hits(case: &generate::GeneratedCase, opcode_hits: &mut BTreeMap<Code, u64>) {
@@ -5308,6 +5323,24 @@ mod tests {
                 .iter()
                 .any(|config| !config.block_link_enabled)
         );
+    }
+
+    #[test]
+    fn boundary_comparison_ignores_general_protection_fault_address() {
+        let mut response = TestResponse {
+            faulted: true,
+            fault_trap: runtime::fault::TrapVector::Gp as u8,
+            fault_si_code: isa_tests::linux_exception::SI_KERNEL,
+            fault_addr: 0x1234,
+            ..TestResponse::default()
+        };
+        canonicalize_boundary_response(&mut response);
+        assert_eq!(response.fault_addr, 0);
+
+        response.fault_trap = runtime::fault::TrapVector::Pf as u8;
+        response.fault_addr = 0x5678;
+        canonicalize_boundary_response(&mut response);
+        assert_eq!(response.fault_addr, 0x5678);
     }
 
     #[test]
