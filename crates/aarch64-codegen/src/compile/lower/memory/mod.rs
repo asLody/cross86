@@ -59,7 +59,48 @@ impl ScheduledPop {
             address: operands[0],
             next: superblock.result_id(inst, 0)?,
             value: superblock.result_id(inst, 1)?,
-            access: pop_access(superblock, instruction)?,
+            access: stack_access(superblock, instruction)?,
+        })
+    }
+
+    fn pairs_with(self, next: Self) -> bool {
+        self.next == next.address
+            && self.access == next.access
+            && matches!(self.access.size(), AccessSize::Qword)
+            && matches!(self.access.order(), MemoryOrder::Relaxed)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct ScheduledPush {
+    position: usize,
+    inst: InstId,
+    instruction: Instruction,
+    value: ValueId,
+    address: ValueId,
+    next: ValueId,
+    stored: ValueId,
+    access: MemoryAccess,
+}
+
+impl ScheduledPush {
+    fn new(
+        superblock: &aarch64_ir::SuperBlock,
+        scheduled: (usize, InstId, Instruction),
+    ) -> Option<Self> {
+        let (position, inst, instruction) = scheduled;
+        let [value, address] = superblock.operands(inst)? else {
+            return None;
+        };
+        Some(Self {
+            position,
+            inst,
+            instruction,
+            value: *value,
+            address: *address,
+            next: superblock.result_id(inst, 0)?,
+            stored: superblock.result_id(inst, 1)?,
+            access: stack_access(superblock, instruction)?,
         })
     }
 
@@ -125,6 +166,113 @@ impl PopRegisters {
     }
 }
 
+#[derive(Copy, Clone)]
+struct PushRegisters {
+    base: Gpr,
+    first: Gpr,
+    second: Gpr,
+}
+
+impl PushRegisters {
+    fn resolve(
+        emitter: &Emitter<'_, '_>,
+        first: ScheduledPush,
+        second: ScheduledPush,
+    ) -> Option<Self> {
+        let block = emitter.point.block()?;
+        let location = |push: ScheduledPush, value| {
+            emitter.allocation.location(
+                emitter.superblock,
+                block,
+                Some((push.position, push.inst)),
+                value,
+            )
+        };
+        let (
+            Location::Gpr(base),
+            Location::Gpr(first_next),
+            Location::Gpr(first_value),
+            Location::Gpr(second_input),
+            Location::Gpr(second_next),
+            Location::Gpr(second_value),
+        ) = (
+            location(first, first.address)?,
+            location(first, first.next)?,
+            location(first, first.value)?,
+            location(second, second.address)?,
+            location(second, second.next)?,
+            location(second, second.value)?,
+        )
+        else {
+            return None;
+        };
+        let stored_matches = |push, stored, value| match location(push, stored) {
+            None => true,
+            Some(Location::Gpr(register)) => register == value,
+            Some(Location::Spill(_) | Location::Vector(_)) => false,
+        };
+        (base == first_next
+            && base == second_input
+            && base == second_next
+            && first_value != base
+            && second_value != base
+            && stored_matches(first, first.stored, first_value)
+            && stored_matches(second, second.stored, second_value))
+        .then_some(Self {
+            base,
+            first: first_value,
+            second: second_value,
+        })
+    }
+}
+
+pub(super) fn push_pair(
+    emitter: &mut Emitter<'_, '_>,
+    first: (usize, InstId, Instruction),
+    second: (usize, InstId, Instruction),
+) -> Result<bool, CompileError> {
+    let Some(first) = ScheduledPush::new(emitter.superblock, first) else {
+        return Ok(false);
+    };
+    let Some(second) = ScheduledPush::new(emitter.superblock, second) else {
+        return Ok(false);
+    };
+    let Some(registers) = first
+        .pairs_with(second)
+        .then(|| PushRegisters::resolve(emitter, first, second))
+        .flatten()
+    else {
+        return Ok(false);
+    };
+
+    emitter.emit_allocation_moves(first.position)?;
+    emitter.mark_source(first.instruction.source())?;
+    emitter.enter_instruction(first.position, first.inst);
+    let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+    jit!(&mut emitter.writer;
+        stp X(registers.second.index()), X(registers.first.index()),
+            [X(registers.base.index()), #-16]!
+    )?;
+
+    let scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
+    let mut ctx = LowerCtx::new(
+        emitter,
+        first.position,
+        first.inst,
+        first.instruction,
+        scratch,
+    );
+    if let Some(flags) = ctx.emitter.superblock.recovery_flags(first.inst) {
+        super::recovery::record(&mut ctx, flags)?;
+        ctx.rewind_inputs();
+    }
+    ctx.record_memory(fault, MemoryAccessKind::Store, first.access)?;
+
+    emitter.mark_source(second.instruction.source())?;
+    emitter.enter_instruction(second.position, second.inst);
+    Ok(true)
+}
+
 pub(super) fn pop_pair(
     emitter: &mut Emitter<'_, '_>,
     first: (usize, InstId, Instruction),
@@ -172,7 +320,7 @@ pub(super) fn pop_pair(
     Ok(true)
 }
 
-fn pop_access(
+fn stack_access(
     superblock: &aarch64_ir::SuperBlock,
     instruction: Instruction,
 ) -> Option<MemoryAccess> {

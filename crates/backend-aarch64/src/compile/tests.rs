@@ -1999,6 +1999,41 @@ fn performance_semantics_pair_adjacent_stack_pops() {
     );
 }
 
+#[test]
+fn performance_semantics_pair_adjacent_stack_pushes() {
+    let bytes = &[
+        0x41, 0x54, // push r12
+        0x41, 0x55, // push r13
+        0xc3, // ret
+    ];
+    let precise = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        },
+    );
+    let fused = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert_eq!(fused.code_words().len() + 1, precise.code_words().len());
+    assert!(
+        fused.code_words()[fused.body_word_offset() as usize..]
+            .iter()
+            .any(|word| word & 0xffc0_0000 == 0xa980_0000)
+    );
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn production_entry_executes_runtime_abi() {

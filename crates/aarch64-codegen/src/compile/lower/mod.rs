@@ -412,8 +412,8 @@ fn emit_block_instructions<B: StateBindings>(
             emitter.emit_allocation_moves(position)?;
             continue;
         }
-        let next_pop = (emitter.config.fuse_memory_across_instructions
-            && instruction.opcode() == Opcode::Pop)
+        let next_stack = (emitter.config.fuse_memory_across_instructions
+            && matches!(instruction.opcode(), Opcode::Pop | Opcode::Push))
             .then(|| {
                 let mut lookahead = emitter
                     .layout
@@ -428,7 +428,8 @@ fn emit_block_instructions<B: StateBindings>(
                         .unwrap_or_else(|| unreachable!("layout instructions must exist"));
                     let next = (next_position, next_inst, next_instruction);
                     if !emitter.allocation.is_redundant_state_access(next.0) {
-                        return (next.2.opcode() == Opcode::Pop).then_some((skipped, next));
+                        return (next.2.opcode() == instruction.opcode())
+                            .then_some((skipped, next));
                     }
                     if emitter.has_effective_moves_before(next.0) {
                         return None;
@@ -437,13 +438,21 @@ fn emit_block_instructions<B: StateBindings>(
                 }
             })
             .flatten();
-        if let Some((skipped, (next_position, next_inst, next_instruction))) = next_pop
+        if let Some((skipped, (next_position, next_inst, next_instruction))) = next_stack
             && !emitter.has_effective_moves_before(next_position)
-            && memory::pop_pair(
-                emitter,
-                (position, inst, instruction),
-                (next_position, next_inst, next_instruction),
-            )?
+            && match instruction.opcode() {
+                Opcode::Pop => memory::pop_pair(
+                    emitter,
+                    (position, inst, instruction),
+                    (next_position, next_inst, next_instruction),
+                )?,
+                Opcode::Push => memory::push_pair(
+                    emitter,
+                    (position, inst, instruction),
+                    (next_position, next_inst, next_instruction),
+                )?,
+                _ => false,
+            }
         {
             for _ in 0..=skipped {
                 let _ = instructions.next();
