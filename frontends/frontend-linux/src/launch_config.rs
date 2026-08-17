@@ -118,8 +118,8 @@ impl LinuxLaunchConfig {
                 .semantics
                 .precise_unaligned_atomics = enabled;
         }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_NORMALIZED_TSC")? {
-            self.translation_options.semantics.normalized_tsc = enabled;
+        if let Some(enabled) = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")? {
+            self.translation_options.semantics.scale_small_tsc = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_DEFER_PATH_FLAG_STORES")? {
             self.translation_options
@@ -146,7 +146,7 @@ impl LinuxLaunchConfig {
             self.translation_trace = Some(path.to_vec());
         }
         self.translation_options.tsc = configured_tsc_clock(
-            self.translation_options.semantics.normalized_tsc,
+            self.translation_options.semantics.scale_small_tsc,
         );
         if let Some(tso_mode) = env_value(environment, b"CROSS86_TSO_MODE")
             .map(parse_env_tso_mode)
@@ -250,14 +250,13 @@ fn parse_env_u16(value: &[u8]) -> Result<u16, String> {
         .map_err(|_| "expected unsigned 16-bit integer".to_owned())
 }
 
-fn configured_tsc_clock(normalized: bool) -> TscClock {
+fn configured_tsc_clock(scale_small: bool) -> TscClock {
     let counter_hz = read_host_counter_hz();
-    let guest_hz = if normalized {
-        TscClock::DEFAULT_GUEST_HZ
+    if scale_small {
+        TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
     } else {
-        counter_hz
-    };
-    TscClock::calibrated(counter_hz, guest_hz)
+        TscClock::calibrated(counter_hz, counter_hz)
+    }
 }
 
 #[cfg(target_arch = "aarch64")]

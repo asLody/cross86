@@ -103,6 +103,11 @@ impl LowerCtx<'_, '_, '_> {
         if scale.is_identity() {
             return self.finish(dst, spill);
         }
+        if scale.shift == 0 && scale.multiplier.is_power_of_two() {
+            let shift = i64::from(scale.multiplier.trailing_zeros());
+            jit!(writer; lsl X(dst.index()), X(dst.index()), #shift)?;
+            return self.finish(dst, spill);
+        }
 
         let multiplier = self.scratch.take()?;
         emit_constant(writer, Width::X64, multiplier, scale.multiplier as i64)?;

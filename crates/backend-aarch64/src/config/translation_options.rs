@@ -145,6 +145,24 @@ impl TscClock {
         Self::from_cpuid_ratio(counter_hz, counter_hz, guest_hz)
     }
 
+    /// Uses a power-of-two multiplier so the JIT can scale with one shift.
+    #[must_use]
+    pub fn scaled_minimum(counter_hz: u32, minimum_hz: u32) -> Self {
+        if counter_hz == 0 || minimum_hz == 0 {
+            return Self::raw();
+        }
+        let mut scale = 1_u32;
+        let mut guest_hz = counter_hz;
+        while guest_hz < minimum_hz
+            && scale <= u32::MAX / 2
+            && guest_hz <= u32::MAX / 2
+        {
+            scale <<= 1;
+            guest_hz <<= 1;
+        }
+        Self::from_cpuid_ratio(counter_hz, 1, scale)
+    }
+
     #[must_use]
     pub fn from_cpuid_ratio(counter_hz: u32, denominator: u32, numerator: u32) -> Self {
         if counter_hz == 0 || denominator == 0 || numerator == 0 {
@@ -192,8 +210,8 @@ pub struct SemanticPolicy {
     pub unaligned_atomic_fallbacks: bool,
     /// Preserve atomic interoperability with overlapping aligned or cross-line operations.
     pub precise_unaligned_atomics: bool,
-    /// Normalize the architectural counter to a conventional guest TSC frequency.
-    pub normalized_tsc: bool,
+    /// Scale low-frequency architectural counters to at least a conventional guest TSC rate.
+    pub scale_small_tsc: bool,
     /// Defer auxiliary flag publication onto only the branch paths that consume it.
     pub defer_path_flag_stores: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
@@ -209,7 +227,7 @@ impl SemanticPolicy {
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
-            normalized_tsc: true,
+            scale_small_tsc: true,
             defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
@@ -223,7 +241,7 @@ impl SemanticPolicy {
             precise_divide_overflow: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
-            normalized_tsc: true,
+            scale_small_tsc: true,
             defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
@@ -237,7 +255,7 @@ impl SemanticPolicy {
             precise_divide_overflow: false,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: false,
-            normalized_tsc: false,
+            scale_small_tsc: true,
             defer_path_flag_stores: false,
             fuse_memory_across_instructions: true,
         }
@@ -350,6 +368,12 @@ fn fixed_ratio(numerator: u32, denominator: u32) -> TscRatio {
     if numerator == denominator {
         return TscRatio::IDENTITY;
     }
+    if numerator % denominator == 0 {
+        return TscRatio {
+            multiplier: u64::from(numerator / denominator),
+            shift: 0,
+        };
+    }
     for shift in (0..=32_u8).rev() {
         let rounded =
             (((numerator as u128) << shift) + (denominator as u128 / 2)) / denominator as u128;
@@ -384,5 +408,16 @@ mod tests {
         assert_eq!(tsc.cpuid_numerator, 125);
         assert!(!tsc.counter_to_guest.is_identity());
         assert!(!tsc.guest_to_counter.is_identity());
+    }
+
+    #[test]
+    fn small_counter_scales_by_a_power_of_two() {
+        let tsc = TscClock::scaled_minimum(24_000_000, TscClock::DEFAULT_GUEST_HZ);
+        assert_eq!(tsc.counter_hz, 24_000_000);
+        assert_eq!(tsc.guest_hz, 1_536_000_000);
+        assert_eq!(tsc.cpuid_denominator, 1);
+        assert_eq!(tsc.cpuid_numerator, 64);
+        assert_eq!(tsc.counter_to_guest.multiplier, 64);
+        assert_eq!(tsc.counter_to_guest.shift, 0);
     }
 }

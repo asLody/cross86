@@ -1561,6 +1561,29 @@ fn raw_counter_rdtsc_omits_frequency_scaling() {
 }
 
 #[test]
+fn small_counter_rdtsc_uses_one_power_of_two_scale() {
+    let bytes = &[0x0f, 0x31, 0xc3]; // rdtsc; ret
+    let compile_tsc = |tsc| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            TranslationOptions {
+                tsc,
+                ..TranslationOptions::default()
+            },
+        )
+    };
+    let raw = compile_tsc(crate::TscClock::calibrated(24_000_000, 24_000_000));
+    let scaled = compile_tsc(crate::TscClock::scaled_minimum(
+        24_000_000,
+        crate::TscClock::DEFAULT_GUEST_HZ,
+    ));
+
+    assert_eq!(scaled.code_words().len(), raw.code_words().len() + 1);
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1
