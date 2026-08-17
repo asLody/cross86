@@ -254,6 +254,10 @@ fn compile_snippet(asm_body: &str, config: &InspectConfig) -> Result<SnippetReco
         aarch64_ir::optimize(
             &mut optimized,
             config.translation_options().semantics.precise_faults,
+            config
+                .translation_options()
+                .semantics
+                .defer_path_flag_stores,
         );
         Some(IrRecord {
             lifted: lifted.display_with_ids().to_string(),
