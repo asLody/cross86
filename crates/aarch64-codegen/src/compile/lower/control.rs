@@ -250,6 +250,8 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             ),
             aarch64_ir::BranchCondition::Constant(value) => {
                 return self.emit_constant_target(
+                    block,
+                    value,
                     terminator,
                     if value { taken } else { skipped },
                     next,
@@ -263,6 +265,8 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                 if let Some(value) = constant_compare(self.emitter.superblock, lhs, rhs, condition)
                 {
                     return self.emit_constant_target(
+                        block,
+                        value,
                         terminator,
                         if value { taken } else { skipped },
                         next,
@@ -376,13 +380,17 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_constant_target(
         &mut self,
+        block: BlockId,
+        taken: bool,
         terminator: Terminator,
         target: BranchTarget,
         next: Option<BlockId>,
     ) -> Result<(), CompileError> {
+        state::write_branch_flags(self.emitter, block, taken)?;
         match target {
             BranchTarget::Block(edge) => self.emit_edge(edge, next),
             BranchTarget::Exit { reason, target } => {
+                state::write_exit_state(self.emitter, self.bindings, block)?;
                 self.emit_exit(terminator, reason, target, None)
             }
         }
