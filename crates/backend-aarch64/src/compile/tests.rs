@@ -994,6 +994,22 @@ fn sign_extended_idiv_by_negative_one_keeps_overflow_check() {
 }
 
 #[test]
+fn rdtsc_recombination_reuses_the_full_timestamp() {
+    let ir = lift(&[
+        0x0f, 0x31, // rdtsc
+        0x48, 0x89, 0xc1, // mov rcx,rax
+        0x48, 0xc1, 0xe2, 0x20, // shl rdx,32
+        0x48, 0x09, 0xd1, // or rcx,rdx
+        0xc3, // ret
+    ]);
+
+    assert!(
+        ir.instructions()
+            .all(|(_, instruction)| instruction.opcode() != Opcode::Or)
+    );
+}
+
+#[test]
 fn production_entry_compiles_legacy_byte_shuffle() {
     compile(&[
         0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1

@@ -742,6 +742,50 @@ impl<'a> BlockBuilder<'a, Open> {
             && self.immediate_value(*shift) == Some(count)
     }
 
+    #[must_use]
+    pub fn recombine_u32_halves(&self, low: ValueId, high: ValueId) -> Option<ValueId> {
+        let definition = |value| {
+            let value = self.owner.superblock.resolve_alias(value)?;
+            let (inst, result) = self.owner.superblock.defining_instruction(value)?;
+            (result == 0).then_some((self.owner.superblock.instruction(inst)?.opcode(), inst))
+        };
+        let (Opcode::ZeroExtend, low_inst) = definition(low)? else {
+            return None;
+        };
+        let [low] = self.owner.superblock.operands(low_inst)? else {
+            return None;
+        };
+        let original = self.owner.superblock.resolve_alias(*low)?;
+        if self.owner.value_type(original) != Some(Type::I64) {
+            return None;
+        }
+
+        let (Opcode::ShiftLeft, high_inst) = definition(high)? else {
+            return None;
+        };
+        let [high, left_count] = self.owner.superblock.operands(high_inst)? else {
+            return None;
+        };
+        if self.immediate_value(*left_count) != Some(32) {
+            return None;
+        }
+        let (Opcode::ZeroExtend, high_inst) = definition(*high)? else {
+            return None;
+        };
+        let [high] = self.owner.superblock.operands(high_inst)? else {
+            return None;
+        };
+        let (Opcode::ShiftRight, high_inst) = definition(*high)? else {
+            return None;
+        };
+        let [high_source, right_count] = self.owner.superblock.operands(high_inst)? else {
+            return None;
+        };
+        (self.immediate_value(*right_count) == Some(32)
+            && self.owner.superblock.resolve_alias(*high_source) == Some(original))
+        .then_some(original)
+    }
+
     fn defining_instruction(&self, value: ValueId) -> Option<(Opcode, InstId)> {
         let ValueDef::Instruction { inst, result: 0 } =
             self.owner.superblock.value(value)?.definition()
