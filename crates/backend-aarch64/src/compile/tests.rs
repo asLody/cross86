@@ -2086,6 +2086,7 @@ fn static_conditional_exits_share_guest_state_publication() {
         state_moves, 3,
         "both static exits should share one publication of modified guest GPRs"
     );
+    assert_eq!(output.exit_count, 2);
 }
 
 #[test]
