@@ -1004,6 +1004,20 @@ fn zero_high_narrow_div_retains_quotient_validation() {
 }
 
 #[test]
+fn memory_divisor_is_loaded_once() {
+    let ir = lift(&[
+        0x31, 0xd2, // xor edx,edx
+        0xf7, 0x37, // div dword ptr [rdi]
+    ]);
+    let loads = ir
+        .instructions()
+        .filter(|(_, instruction)| instruction.opcode() == Opcode::LoadMem)
+        .count();
+
+    assert_eq!(loads, 1, "the hot path and #DE exit share the divisor load");
+}
+
+#[test]
 fn imprecise_faults_commit_divide_results_without_guards() {
     let bytes = &[
         0x4c, 0x89, 0xd0, // mov rax,r10

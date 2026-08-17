@@ -240,6 +240,8 @@ impl LiftCtx<'_, '_> {
         &mut self,
         size: AccessSize,
         signedness: Signedness,
+        divisor_narrow: ValueId,
+        divisor_ty: Type,
     ) -> Result<Option<ValueId>, LiftError> {
         let bits = u32::from(size.bytes()) * 8;
         if !matches!(bits, 8 | 16 | 32 | 64) {
@@ -247,9 +249,6 @@ impl LiftCtx<'_, '_> {
         }
         // Everything is computed in the widest type so the dividend fits.
         let wide = Type::I64;
-        let divisor_ty = self.operand_type(0)?;
-        self.require_operands(1)?;
-        let divisor_narrow = self.read_operand(0, divisor_ty)?;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
 
         let (dividend, upper, range) =
@@ -357,16 +356,6 @@ impl LiftCtx<'_, '_> {
             Transfer::PopSegment(semantic) => {
                 self.pop_segment(semantic)?;
                 return Ok(None);
-            }
-            Transfer::IntegerDivide => {
-                self.require_operands(1)?;
-                let ty = self.operand_type(0)?;
-                let divisor = self.read_operand(0, ty)?;
-                if ty == Type::I64 {
-                    divisor
-                } else {
-                    self.block.zero_extend(self.source, divisor, Type::I64)?
-                }
             }
             Transfer::StateAddress => {
                 self.require_operands(1)?;
@@ -548,9 +537,22 @@ impl LiftCtx<'_, '_> {
                 .branch_condition(self.block, self.source, condition)
                 .map(|condition| (condition, None));
         };
-        let target = self.prepare_transfer(Transfer::IntegerDivide)?;
+        self.require_operands(1)?;
+        let divisor_ty = self.operand_type(0)?;
+        let divisor_narrow = self.read_operand(0, divisor_ty)?;
+        let target = Some(if divisor_ty == Type::I64 {
+            divisor_narrow
+        } else {
+            self.block
+                .zero_extend(self.source, divisor_narrow, Type::I64)?
+        });
         let size = super::cfg::divide_size(self.inst)?;
-        let condition = match self.inline_divide(size, signedness)? {
+        let condition = match self.inline_divide(
+            size,
+            signedness,
+            divisor_narrow,
+            divisor_ty,
+        )? {
             Some(fault) => fault.into(),
             // Not inlined: always take the runtime path.
             None => self.block.immediate(self.source, Type::I32, 1_u64)?.into(),

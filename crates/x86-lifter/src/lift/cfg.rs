@@ -98,7 +98,6 @@ pub(super) enum Transfer {
     },
     WriteSegmentSelector,
     PopSegment(SegmentStackSem),
-    IntegerDivide,
     StateAddress,
 }
 
