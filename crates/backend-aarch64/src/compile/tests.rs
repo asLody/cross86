@@ -183,6 +183,20 @@ fn compiles_x87_copy_push() {
 }
 
 #[test]
+fn compiles_dead_x87_environment_result_at_block_boundary() {
+    for bytes in [
+        &[0xd9, 0xb7, 0x80, 0x00, 0x00, 0x00][..],
+        &[0x66, 0xd9, 0xb7, 0x80, 0x00, 0x00, 0x00][..],
+    ] {
+        let output = compile_request(
+            bytes,
+            CompileRequest::new(0x1000).with_budget(BlockBudget::SINGLE),
+        );
+        assert!(!output.code_words().is_empty());
+    }
+}
+
+#[test]
 fn fstenv_reuses_status_computed_by_wait() {
     let bytes = &[
         0x9b, 0xd9, 0x34, 0x24, // fstenv [rsp]

@@ -953,6 +953,9 @@ impl LowerCtx<'_, '_, '_> {
             [Some(HelperArgument::Register(address)), None],
         )?;
 
+        if !self.needed(control) {
+            return Ok(());
+        }
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let (dst, spill) = self.output(control)?;
         let offset = i64::from(layout.control().get());
