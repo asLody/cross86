@@ -96,6 +96,13 @@ struct ScheduledStore {
 }
 
 #[derive(Copy, Clone)]
+enum StoreSource {
+    Register(Gpr),
+    Immediate(i64),
+    Zero,
+}
+
+#[derive(Copy, Clone)]
 struct ScheduledLoad {
     position: usize,
     inst: InstId,
@@ -431,24 +438,77 @@ pub(super) fn store_pair(
     else {
         return Ok(false);
     };
-    let value_register = |store: ScheduledStore, value| match emitter.allocation.location(
+    let store_source = |store: ScheduledStore, value| match emitter.allocation.location(
         emitter.superblock,
         block,
         Some((store.position, store.inst)),
         value,
     ) {
-        Some(Location::Gpr(register)) => Some(register.index()),
-        None if immediate(emitter.superblock, value) == Some(0) => Some(31),
-        None | Some(Location::Spill(_) | Location::Vector(_)) => None,
+        Some(Location::Gpr(register)) => Some(StoreSource::Register(register)),
+        None => immediate(emitter.superblock, value).map(|value| {
+            if value == 0 {
+                StoreSource::Zero
+            } else {
+                StoreSource::Immediate(value)
+            }
+        }),
+        Some(Location::Spill(_) | Location::Vector(_)) => None,
     };
-    let Some(first_value) = value_register(first, first.value) else {
+    let Some(first_source) = store_source(first, first.value) else {
         return Ok(false);
     };
-    let Some(second_value) = value_register(second, second.value) else {
+    let Some(second_source) = store_source(second, second.value) else {
         return Ok(false);
     };
 
     emitter.emit_allocation_moves(first.position)?;
+    let mut scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
+    scratch = scratch.without(first_base);
+    for source in [first_source, second_source] {
+        if let StoreSource::Register(register) = source {
+            scratch = scratch.without(register);
+        }
+    }
+    let width = width(match first.access.size() {
+        AccessSize::Dword => aarch64_ir::Type::I32,
+        AccessSize::Qword => aarch64_ir::Type::I64,
+        _ => unreachable!("paired scalar stores are dword or qword"),
+    })?;
+    let mut first_immediate = None;
+    let first_value = match first_source {
+        StoreSource::Register(register) => register.index(),
+        StoreSource::Zero => 31,
+        StoreSource::Immediate(value) => {
+            let Some(register) = scratch.take_first() else {
+                return Ok(false);
+            };
+            first_immediate = Some((register, value));
+            register.index()
+        }
+    };
+    let mut second_immediate = None;
+    let second_value = match second_source {
+        StoreSource::Register(register) => register.index(),
+        StoreSource::Zero => 31,
+        StoreSource::Immediate(value)
+            if matches!(first_source, StoreSource::Immediate(first) if first == value) =>
+        {
+            first_value
+        }
+        StoreSource::Immediate(value) => {
+            let Some(register) = scratch.take_first() else {
+                return Ok(false);
+            };
+            second_immediate = Some((register, value));
+            register.index()
+        }
+    };
+    if let Some((register, value)) = first_immediate {
+        emit_constant(&mut emitter.writer, width, register, value)?;
+    }
+    if let Some((register, value)) = second_immediate {
+        emit_constant(&mut emitter.writer, width, register, value)?;
+    }
     emitter.mark_source(first.instruction.source())?;
     emitter.enter_instruction(first.position, first.inst);
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;

@@ -910,6 +910,37 @@ fn performance_pairs_adjacent_register_stores() {
 }
 
 #[test]
+fn performance_pairs_adjacent_immediate_stores() {
+    let bytes = &[
+        0x48, 0xc7, 0x44, 0x24, 0x08, 0x34, 0x12, 0, 0, // mov qword [rsp+8],0x1234
+        0x48, 0xc7, 0x44, 0x24, 0x10, 0x34, 0x12, 0, 0, // mov qword [rsp+16],0x1234
+        0xc3, // ret
+    ];
+    let options = |fuse_memory_across_instructions| TranslationOptions {
+        tso_mode: TsoMode::Relaxed,
+        semantics: crate::SemanticPolicy {
+            fuse_memory_across_instructions,
+            ..crate::SemanticPolicy::performance()
+        },
+        ..TranslationOptions::default()
+    };
+    let separate = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options(false),
+    );
+    let paired = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options(true),
+    );
+
+    assert!(paired.code_words().len() < separate.code_words().len());
+}
+
+#[test]
 fn performance_pairs_adjacent_register_loads() {
     let bytes = &[
         0x48, 0x8b, 0x44, 0x24, 0x08, // mov rax,[rsp+8]
