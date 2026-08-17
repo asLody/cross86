@@ -540,6 +540,7 @@ pub(super) fn store_pair(
     }
     ctx.record_memory(fault, MemoryAccessKind::Store, first.access)?;
 
+    emitter.emit_allocation_moves(second.position)?;
     emitter.mark_source(second.instruction.source())?;
     emitter.enter_instruction(second.position, second.inst);
     Ok(true)
