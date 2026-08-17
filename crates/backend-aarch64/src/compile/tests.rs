@@ -975,6 +975,18 @@ fn imprecise_faults_commit_divide_results_without_guards() {
 }
 
 #[test]
+fn imprecise_zero_high_div_uses_scalar_divide() {
+    let bytes = &[
+        0x31, 0xd2, // xor edx,edx
+        0x49, 0xf7, 0xf5, // div r13
+    ];
+    let imprecise = compile(bytes);
+    let precise = compile_precise_fault_flags(bytes);
+
+    assert_eq!(imprecise.code_words().len() + 6, precise.code_words().len());
+}
+
+#[test]
 fn sign_extended_idiv_by_safe_constant_needs_no_fault_checks() {
     let ir = lift(&[
         0xbe, 0x08, 0x00, 0x00, 0x00, // mov esi,8

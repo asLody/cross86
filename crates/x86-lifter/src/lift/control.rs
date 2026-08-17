@@ -266,7 +266,10 @@ impl LiftCtx<'_, '_> {
             divisor_immediate.is_some_and(|value| value != 0);
         let infallible = divisor_is_known_nonzero && quotient_fits;
         let (quotient, remainder, mut fault, results_are_guarded) =
-            if bits == 64 && signedness == Signedness::Unsigned {
+            if bits == 64
+                && signedness == Signedness::Unsigned
+                && (range != DividendRange::UnsignedLow || self.precise_faults)
+            {
                 let upper = upper.ok_or(LiftError::UnsupportedInstruction {
                     ip: self.inst.ip(),
                     code: self.inst.code(),
@@ -292,7 +295,9 @@ impl LiftCtx<'_, '_> {
                     self.is_zero(divisor, wide)?
                 };
                 if let Some(upper) = upper {
-                    let runtime = if bits == 64
+                    let runtime = if range == DividendRange::UnsignedLow {
+                        None
+                    } else if bits == 64
                         && signedness == Signedness::Signed
                         && quotient_fits
                     {
