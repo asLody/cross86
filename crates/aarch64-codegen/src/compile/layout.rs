@@ -186,7 +186,10 @@ fn reusable_immediate(
     let Ok(words) = mov_imm_word_count(bits == 64, value as i64) else {
         return false;
     };
-    words >= 2 || (words == 1 && reused_memory_index(superblock, result))
+    words >= 2
+        || (words == 1
+            && (reused_memory_index(superblock, result)
+                || reused_multiply_input(superblock, result)))
 }
 
 fn reused_memory_index(superblock: &SuperBlock, value: ValueId) -> bool {
@@ -223,6 +226,42 @@ fn reused_memory_index(superblock: &SuperBlock, value: ValueId) -> bool {
     loads != 0
         && stores != 0
         && loads.saturating_add(stores) == superblock.use_count(value).unwrap_or(0)
+}
+
+fn reused_multiply_input(superblock: &SuperBlock, value: ValueId) -> bool {
+    let mut containing_block = None;
+    let mut multiply = false;
+    let mut flags = false;
+    let mut uses = 0_u16;
+    for (block, _) in superblock.blocks() {
+        let Some(instructions) = superblock.block_instructions(block) else {
+            return false;
+        };
+        for inst in instructions {
+            let Some(instruction) = superblock.instruction(inst) else {
+                return false;
+            };
+            let Some(operands) = superblock.operands(inst) else {
+                return false;
+            };
+            for (index, &operand) in operands.iter().enumerate() {
+                if operand != value {
+                    continue;
+                }
+                if containing_block.is_some_and(|owner| owner != block) {
+                    return false;
+                }
+                containing_block = Some(block);
+                match (instruction.opcode(), index) {
+                    (Opcode::Mul, 0 | 1) => multiply = true,
+                    (Opcode::SignedMulRflags, 0 | 1) => flags = true,
+                    _ => return false,
+                }
+                uses += 1;
+            }
+        }
+    }
+    multiply && flags && uses >= 2
 }
 
 #[cfg(test)]

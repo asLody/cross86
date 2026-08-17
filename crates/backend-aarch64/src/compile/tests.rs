@@ -1249,6 +1249,23 @@ fn signed_multiply_does_not_define_parity() {
 }
 
 #[test]
+fn signed_multiply_reuses_its_one_word_constant() {
+    let output = compile(&[
+        0x48, 0x6b, 0xf6, 0x70, // imul rsi,rsi,0x70
+        0xc3, // ret
+    ]);
+    const DESTINATION: u32 = 0x1f;
+    const MOV_X_0X70: u32 = 0xd280_0e00;
+    let constants = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !DESTINATION == MOV_X_0X70)
+        .count();
+
+    assert_eq!(constants, 1);
+}
+
+#[test]
 fn narrow_memory_add_computes_in_a_native_word() {
     let bytes = [
         0x66, 0x42, 0x83, 0x04, 0x41, 0x01, // add word ptr [rcx+r8*2],1
