@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
-use aarch64_ir::{FlagArithmetic, Opcode};
+use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
@@ -1569,8 +1569,8 @@ fn compiles_libgcc_boolean_normalization_block() {
 }
 
 #[test]
-fn narrow_immediate_compare_used_only_for_zf_stays_unshifted() {
-    let output = compile(&[
+fn narrow_immediate_compare_used_only_for_zf_keeps_its_width() {
+    let ir = lift(&[
         0x31, 0xc0, // xor eax,eax
         0x66, 0x41, 0x83, 0xfd, 0x20, // cmp r13w,0x20
         0x0f, 0x95, 0xc0, // setne al
@@ -1578,7 +1578,15 @@ fn narrow_immediate_compare_used_only_for_zf_stays_unshifted() {
         0xc3, // ret
     ]);
 
-    assert_eq!(output.instruction_count(), 5);
+    let comparison = ir
+        .instructions()
+        .find(|(_, instruction)| instruction.opcode() == Opcode::SubNzcv)
+        .map(|(_, instruction)| instruction)
+        .expect("the narrow non-zero comparison must remain");
+    assert_eq!(
+        IntegerSize::decode(comparison.aux()),
+        Some(IntegerSize::I16)
+    );
 }
 
 #[test]
