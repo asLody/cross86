@@ -2068,6 +2068,25 @@ fn narrow_immediate_compare_used_only_for_zf_keeps_its_width() {
 }
 
 #[test]
+fn narrow_compare_reads_its_backing_low_byte() {
+    let output = compile(&[
+        0x3c, 0x02, // cmp al,2
+        0x48, 0x83, 0xd1, 0x00, // adc rcx,0
+        0x84, 0xc0, // test al,al
+        0x75, 0x10, // jne outside the supplied window
+    ]);
+    let registers = 0x1f | (0x1f << 5);
+    let uxtb = enc::ubfm(0, 0, 0, 0, 7) & !registers;
+
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .all(|word| *word & !registers != uxtb)
+    );
+}
+
+#[test]
 fn reuses_written_subregister_for_following_zero_extend() {
     let output = compile(&[
         0x48, 0x85, 0xc0, // test rax,rax

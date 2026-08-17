@@ -1,7 +1,7 @@
 use aarch64_asm::jit;
-use aarch64_ir::{Type, ValueId};
+use aarch64_ir::{Opcode, Type, ValueId};
 
-use crate::compile::selection::{has_zero_upper, known_zero_bits};
+use crate::compile::selection::{has_zero_upper, known_zero_bits, narrow_nzcv_input};
 
 use super::super::super::condition::Cond;
 use super::{
@@ -408,8 +408,13 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let size = aarch64_ir::IntegerSize::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        lhs = low_input(self.emitter.superblock, lhs, size.bits())?;
-        rhs = low_input(self.emitter.superblock, rhs, size.bits())?;
+        if matches!(self.opcode(), Opcode::AddNzcv | Opcode::SubNzcv) {
+            lhs = narrow_nzcv_input(self.emitter.superblock, lhs, size.bits())?;
+            rhs = narrow_nzcv_input(self.emitter.superblock, rhs, size.bits())?;
+        } else {
+            lhs = low_input(self.emitter.superblock, lhs, size.bits())?;
+            rhs = low_input(self.emitter.superblock, rhs, size.bits())?;
+        }
         let ty = self.value_type(lhs)?;
         if integer_bits(ty)? < size.bits() {
             return Err(CompileError::InvalidValue(lhs));

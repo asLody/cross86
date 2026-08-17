@@ -293,7 +293,15 @@ fn visit_selected_inputs(
                 selected(index, low_input(superblock, value, bits)?)?;
             }
         }
-        Opcode::AddNzcv | Opcode::SubNzcv | Opcode::TestNz | Opcode::TestZ => {
+        Opcode::AddNzcv | Opcode::SubNzcv => {
+            let bits = IntegerSize::decode(instruction.aux())
+                .map(IntegerSize::bits)
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            for (index, &value) in operands.iter().enumerate() {
+                selected(index, narrow_nzcv_input(superblock, value, bits)?)?;
+            }
+        }
+        Opcode::TestNz | Opcode::TestZ => {
             let bits = IntegerSize::decode(instruction.aux())
                 .map(IntegerSize::bits)
                 .ok_or(CompileError::InvalidInstruction(inst))?;
@@ -864,6 +872,38 @@ pub(super) fn low_input(
     } else {
         input
     })
+}
+
+pub(super) fn narrow_nzcv_input(
+    superblock: &SuperBlock,
+    input: ValueId,
+    bits: u8,
+) -> Result<ValueId, CompileError> {
+    let Some(record) = superblock.value(input) else {
+        return Err(CompileError::InvalidValue(input));
+    };
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return low_input(superblock, input, bits);
+    };
+    if superblock
+        .instruction(inst)
+        .is_none_or(|instruction| instruction.opcode() != Opcode::ZeroExtend)
+    {
+        return low_input(superblock, input, bits);
+    }
+    let Some(source) = superblock
+        .operands(inst)
+        .and_then(|operands| operands.first())
+        .copied()
+    else {
+        return Err(CompileError::InvalidInstruction(inst));
+    };
+    if record.ty() != Type::I32
+        || superblock.value(source).and_then(|value| value.ty().bit_width()) != Some(bits.into())
+    {
+        return low_input(superblock, input, bits);
+    }
+    Ok(source)
 }
 
 fn value_bits(superblock: &SuperBlock, value: ValueId) -> Result<u8, CompileError> {
