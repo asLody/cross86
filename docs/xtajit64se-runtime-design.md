@@ -255,6 +255,56 @@ Full flush is a separate, deliberately expensive protocol:
 
 Ordinary range invalidation should therefore not inherit full-flush locking.
 
+## Native Callback Boundary
+
+xtajit does not route every translated-to-native transfer through one generic
+context export. `TranslationProcess::ClassifyDispatchCallbackTarget`
+(`0x1800253e0`) validates a target thunk once and selects one of three installed
+handlers:
+
+- a relative-target handler when the dword immediately before the target has
+  the encoded relative-thunk shape;
+- a BLR-X16 handler when that dword is the ARM64 `BLR X16` opcode
+  (`0xd63f0200`);
+- a frame handler when the configured entry-thunk heuristic accepts the
+  otherwise unrecognized aligned target.
+
+Unrecognized targets are also recorded in a 128-entry observation ring. This
+is target classification and handler installation, not a full classification
+performed on every native call.
+
+`DispatchCallback::HandleBlrX16Target` (`0x18001ee2c`) contains two materially
+different paths. With no pending callback work it restores only the required FP
+state, clears the in-simulation marker, and branches directly to the already
+selected target with the live ABI argument registers. When pending work is
+present it materializes the callback frame, including Q0-Q15 and the callback
+continuation, calls `Runtime::ClearPendingGuestState`, then resumes through the
+saved continuation. Failure handling serializes additional host state only on
+the terminal slow path.
+
+`DispatchCallback::InvokeAndReturn` (`0x18001e5b0`) is a fixed 31-instruction
+bridge. It preserves Q6-Q15, copies stack arguments for the native call, invokes
+the target through `BLR`, maps native X0 back to guest RAX in X8, restores the
+preserved vector registers, and jumps directly back into dispatch. The three
+mode-specific copies at `0x18001b150`, `0x18001c290`, and `0x18001d3c0` are
+instruction-for-instruction identical except for their final return-to-entry
+target.
+
+The corresponding mode return thunks share the same four-way L0, secondary
+IBTC, pending-work, and epoch checks. Mode0 and Mode1 differ only in the address
+form used for one release store. Mode2 additionally reconstructs FPCR from the
+packed guest FP state at two resume points. The modes therefore select FP and
+return-entry policy around a common dispatch protocol; they are not separate
+general-purpose callback ABIs.
+
+A matched 250 ms benchmark with five process samples separates API-specific
+cost from the generic boundary. `QueryPerformanceCounter` measured 21.176 ns
+per call on xtajit and 123.555 ns on cross86 (5.835x), while
+`GetCurrentThreadId` measured 1.021 ns and 1.532 ns (1.500x). Disassembly
+confirms both calls remain inside the x64 loop. The large QPC gap must therefore
+not be generalized to every native transition until its API-specific thunk and
+timer implementation are identified.
+
 ## Current cross86 Mismatch
 
 cross86 already has useful pieces:
@@ -308,6 +358,8 @@ benchmark result before the next step is committed.
 - How publication epochs compose with page access stamps during simultaneous
   translation and SMC.
 - Whether `FastSelfModThreshold` is adaptive or only configuration-driven.
+- Whether QPC uses a dedicated xtajit callback/helper instead of the ordinary
+  BLR-X16 native boundary.
 
 These must remain explicit unknowns until confirmed by another call-site,
 instruction-level analysis, or a controlled benchmark.
