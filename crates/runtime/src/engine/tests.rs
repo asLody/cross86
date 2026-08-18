@@ -2125,6 +2125,44 @@ fn smc_registers_on_compile() {
 }
 
 #[test]
+fn smc_cached_resolve_does_not_wait_for_tracker() {
+    let engine: Arc<Engine<MockBackend, WritableFrontend>> = Arc::new(Engine::new(
+        MockBackend::default(),
+        WritableFrontend,
+        smc_engine_config(),
+        test_code_heap(),
+    ));
+    let code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+    let first = engine
+        .resolve_block(request)
+        .unwrap_or_else(|err| panic!("initial resolve failed: {err:?}"));
+    assert!(matches!(first, BlockOrigin::Compiled(_)));
+
+    let tracker = engine
+        .smc_tracker
+        .as_ref()
+        .expect("SMC tracker should be configured");
+    let tracker_guard = tracker.lock();
+    let resolver = Arc::clone(&engine);
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let resolve_thread = thread::spawn(move || {
+        let result = resolver.resolve_block(request);
+        result_tx
+            .send(result)
+            .expect("result receiver should remain alive");
+    });
+
+    let result = result_rx.recv_timeout(std::time::Duration::from_secs(1));
+    drop(tracker_guard);
+    resolve_thread
+        .join()
+        .unwrap_or_else(|_| panic!("resolver thread panicked"));
+    let resolved = result.expect("cached resolve waited for the unrelated SMC tracker lock");
+    assert!(matches!(resolved, Ok(BlockOrigin::Cached(_))));
+}
+
+#[test]
 fn smc_fault_invalidates_block() {
     let engine: Engine<MockBackend, WritableFrontend> = Engine::new(
         MockBackend::default(),
