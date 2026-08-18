@@ -322,6 +322,23 @@ units. Cached dispatch also participates in the corresponding read gate.
 Read-file and unmap notifications therefore serialize unrelated translated
 execution during loading.
 
+The native callback boundary has a separate mismatch. cross86 already records
+a native shadow frame and a host continuation, but every native transfer still
+runs unconditional guest-FP leave/enter code and serializes arithmetic flags
+through `GuestContext`. The generated native-exit stub saves PF/AF in its native
+stack frame, yet its continuation reconstructs those values from the context
+instead of consuming the saved pair directly. xtajit keeps the ABI-compatible
+state live on the fast path and materializes its larger callback frame only for
+pending or failure work.
+
+A seven-second cross86 `native-leaf` CSwitch trace attributed substantial time
+to generated code and runtime lookup paths, but ARM64EC stack unwinding retained
+stale `cross86_regular_entry` frames. Hardware execute breakpoints did not reach
+the regular entry, shadow range/RSP/RIP miss labels, or 1000 return-cache misses
+during 1,048,576 measured calls. Those stacks must not be interpreted as one
+Rust dispatcher round trip per call. The remaining measured fixed cost is in
+the successful generated native-exit/shadow-resume path itself.
+
 ## Alignment Plan
 
 Implement and validate these steps independently:

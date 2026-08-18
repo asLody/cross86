@@ -47,6 +47,20 @@ with substantial fixed overhead.
 | vector | 1.037 | 1.048 | 1.011 |
 | winapi | 24.170 | 123.136 | 5.095 |
 
+Targeted native-boundary runs used the same 250 ms calibration, five process
+samples, and an ARM64EC helper DLL shared by both translators:
+
+| Scenario | xtajit median ns/op | cross86 median ns/op | Ratio |
+| --- | ---: | ---: | ---: |
+| native-leaf | 4.014 | 110.408 | 27.506 |
+| native-args | 4.969 | 110.864 | 22.311 |
+| native-roundtrip | 17.455 | 232.508 | 13.320 |
+
+The near-identical cross86 leaf and eight-argument costs rule out stack
+argument marshalling as the dominant expense. The round trip includes a native
+call back into one x64 function and therefore measures both transfer
+directions.
+
 ## Interpretation
 
 The hot generated 4096-target dispatch test is within 3%, so a wholesale hot
@@ -65,3 +79,6 @@ Raw host results from this run were written under the ignored target directory:
 - `target/benchmarks/windows-arm64ec/20260818T142855Z.jsonl`
 - `target/benchmarks/windows-arm64ec/20260818T142855Z.calibration.jsonl`
 - `target/benchmarks/windows-arm64ec/20260818T142855Z.meta.json`
+- `target/benchmarks/windows-arm64ec/20260818T144840Z.jsonl`
+- `target/benchmarks/windows-arm64ec/20260818T144902Z.jsonl`
+- `target/benchmarks/windows-arm64ec/20260818T144923Z.jsonl`
