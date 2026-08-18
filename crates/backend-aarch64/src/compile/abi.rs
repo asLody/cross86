@@ -1337,13 +1337,42 @@ fn emit_cache(
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
 ) -> Result<(), BackendError> {
-    emit_cache_lookup(
-        words,
-        cache_target(exit)
-            .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache")),
-        exit.reason() == ExitReason::Call,
-    )?;
+    let target = cache_target(exit)
+        .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
+    if cfg!(target_arch = "arm64ec") && exit.reason() == ExitReason::Return {
+        emit_live_callback_return(words, target)?;
+    }
+    emit_cache_lookup(words, target, exit.reason() == ExitReason::Call)?;
     emit_cache_miss(words, exit, decoded)
+}
+
+fn emit_live_callback_return(words: &mut Vec<u32>, target: Gpr) -> Result<(), BackendError> {
+    const TEB_CPU_AREA: u32 = 0x1788 / 8;
+    const LIVE_CALLBACK: u32 = 2;
+    words.push(enc::ldr_uoff(1, 16, 18, TEB_CPU_AREA));
+    words.push(enc::ldrb_uoff(16, 16, 0));
+    words.push(enc::sub_imm(0, 16, 16, LIVE_CALLBACK, 0));
+    let skip = words.len();
+    words.push(enc::cbnz(0, 16, 0));
+    if target.index() != TRANSFER_VALUE {
+        words.push(enc::orr_shifted(
+            1,
+            TRANSFER_VALUE.into(),
+            31,
+            target.index().into(),
+            0,
+            0,
+        ));
+    }
+    words.push(enc::ldr_uoff(
+        1,
+        16,
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLBACK_RETURN_ENTRY, 8)?,
+    ));
+    words.push(enc::br(16));
+    words[skip] = enc::cbnz(0, 16, branch19_delta(skip, words.len())?);
+    Ok(())
 }
 
 fn emit_cache_miss(

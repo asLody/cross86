@@ -63,6 +63,8 @@ impl FrontendThread for Arm64EcThread {
             crate::abi::cross86_arm64ec_native_exit as *const () as u64;
         guest_context.runtime.jit_dynamic_transfer =
             crate::abi::cross86_arm64ec_dynamic_transfer as *const () as u64;
+        guest_context.backend.callback_return_entry =
+            crate::abi::cross86_callback_return as *const () as u64;
     }
 
     fn can_link_transfer(

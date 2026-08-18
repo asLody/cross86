@@ -404,6 +404,7 @@ unsafe extern "C" {
     pub fn cross86_arm64ec_enter();
     pub fn cross86_arm64ec_native_exit();
     pub fn cross86_arm64ec_resume();
+    pub fn cross86_callback_return();
 }
 
 #[unsafe(no_mangle)]

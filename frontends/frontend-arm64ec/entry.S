@@ -272,6 +272,7 @@ cross86_callback_candidate:
   msr nzcv, x14
   br x13
 
+.global cross86_callback_return
 cross86_callback_return:
   ldr x15, [x18, #0x1788]
   strh wzr, [x15]
