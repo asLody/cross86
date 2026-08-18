@@ -83,6 +83,23 @@ impl PreparedExecution {
     pub const fn entry_addr(self) -> u64 {
         self.block.entry_addr()
     }
+
+    /// Host entry that assumes live ARM64EC ABI registers.
+    ///
+    /// This is the cache/chained body, not the dispatcher that reloads
+    /// `GuestContext`. Native-to-x64 callback entry uses it to keep the
+    /// incoming argument registers live.
+    #[must_use]
+    #[inline]
+    pub fn cache_entry_addr(self) -> Option<u64> {
+        if !self.block.cache_entry_valid
+            || !self.block.contains_host_offset(self.block.cache_entry_offset)
+        {
+            return None;
+        }
+        let addr = self.block.cache_entry_addr();
+        (addr & 3 == 0).then_some(addr)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

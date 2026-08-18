@@ -24,6 +24,8 @@ const _: () = {
     assert!(GuestContextLayout::JIT_DISPATCH_ENTRY == 0x138);
     assert!(GuestContextLayout::JIT_DYNAMIC_TRANSFER == 0x140);
     assert!(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY == 0x148);
+    assert!(GuestContextLayout::MXCSR == 0x24c);
+    assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
 };
 
 pub const CONTEXT_FLAGS: usize = 0x30;

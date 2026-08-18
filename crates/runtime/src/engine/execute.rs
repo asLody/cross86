@@ -309,6 +309,13 @@ where
     }
 
     #[inline]
+    pub fn publish_cache_entry(&self, guest_rip: u64, host_entry: u64) {
+        if host_entry != 0 && host_entry & 3 == 0 {
+            self.ret_cache.update(guest_rip, host_entry);
+        }
+    }
+
+    #[inline]
     fn clear_fast_transfer_caches(&mut self) {
         self.ret_cache.clear();
     }

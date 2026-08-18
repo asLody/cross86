@@ -6,11 +6,15 @@
 .equ GUEST_GPRS, 0x180
 .equ GUEST_RIP, 0x200
 .equ GUEST_FLAGS, 0x208
+.equ GUEST_MXCSR, 0x24c
 .equ GUEST_XMM, 0x2f0
 .equ RET_CACHE_PTR, 0x00
+.equ RET_CACHE_MASK, 0x08
 .equ EXIT_ARG1, 0x28
 .equ CALLRET_STACK_PTR, 0xf0
 .equ JIT_NATIVE_EXIT_ENTRY, 0x148
+.equ HOST_SAVE_FRAME, 0x110
+.equ HOST_FP_SAVE, 224
 .equ TAIL_FP_STATE, 248
 .equ TAIL_FLAGS, 256
 
@@ -152,7 +156,7 @@ ec_entry cross86_arm64ec_enter
   mrs x14, nzcv
   ldr x15, [x18, #0x1788]
   ldr x12, [x15, #0x50]
-  cbz x12, cross86_regular_entry
+  cbz x12, cross86_callback_candidate
   tbz x12, #0, cross86_shadow_candidate
   and x12, x12, #-2
   b cross86_cached_candidate
@@ -211,7 +215,7 @@ cross86_cached_candidate:
 
 cross86_cached_miss:
   str xzr, [x15, #0x50]
-  b cross86_regular_entry
+  b cross86_callback_candidate
 
 cross86_shadow_range_miss:
   b cross86_abandon_native_return
@@ -223,6 +227,57 @@ cross86_shadow_rip_miss:
 
 cross86_abandon_native_return:
   str xzr, [x15, #0x50]
+
+cross86_callback_candidate:
+  // Native-to-x64 callback: if this RIP is already in the return cache,
+  // keep the live ARM64EC argument registers and enter the chained body.
+  ldr x28, [x15, #0x30]
+  ldr x10, [x28, #RET_CACHE_PTR]
+  cbz x10, cross86_regular_entry
+  ldr x11, [x28, #RET_CACHE_MASK]
+  and x16, x11, x9, lsl #4
+  add x10, x10, x16
+  ldp x11, x13, [x10]
+  cmp x11, x9
+  b.ne cross86_regular_entry
+  cbz x13, cross86_regular_entry
+  tbnz x13, #0, cross86_regular_entry
+  ldr x16, [x15, #0x20]
+  ldr w16, [x16]
+  cbnz w16, cross86_regular_entry
+  mov w16, #1
+  strh w16, [x15]
+  mov x23, sp
+  ldr x16, [x15, #0x8]
+  mov sp, x16
+  sub sp, sp, #HOST_SAVE_FRAME
+  mrs x10, fpcr
+  mrs x11, fpsr
+  stp x10, x11, [sp, #HOST_FP_SAVE]
+  str xzr, [sp, #240]
+  ldr x17, [x28, #CALLRET_STACK_PTR]
+  ldr w10, [x28, #GUEST_FLAGS]
+  ubfx w24, w10, #4, #1
+  lsl w24, w24, #4
+  ubfx w9, w10, #2, #1
+  eor w9, w9, #1
+  ldr w11, [x28, #GUEST_MXCSR]
+  mrs x10, fpcr
+  ubfx w16, w11, #13, #2
+  rbit w16, w16
+  lsr w16, w16, #30
+  bfi x10, x16, #22, #2
+  lsr w16, w11, #15
+  bfi x10, x16, #24, #1
+  msr fpcr, x10
+  and w10, w11, #1
+  ubfx w16, w11, #2, #4
+  orr w10, w10, w16, lsl #1
+  ubfx w16, w11, #1, #1
+  orr w10, w10, w16, lsl #7
+  msr fpsr, x10
+  msr nzcv, x14
+  br x13
 
 cross86_regular_entry:
   mov x12, sp

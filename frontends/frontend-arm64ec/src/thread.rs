@@ -191,7 +191,9 @@ impl ThreadState {
             process_native_work();
         }
         self.context.rip = self.entry_targets.resolve(target);
-        self.prepare_dispatch(frame)
+        let result = self.prepare_dispatch(frame);
+        self.publish_callback_fast_entry(target);
+        result
     }
 
     fn begin_context(
@@ -254,6 +256,19 @@ impl ThreadState {
             let entry = prepared.entry_addr();
             self.prepared = Some(prepared);
             return DispatchTarget::translated(entry);
+        }
+    }
+
+    fn publish_callback_fast_entry(&mut self, incoming: u64) {
+        let Some(prepared) = self.prepared else {
+            return;
+        };
+        let Some(entry) = prepared.cache_entry_addr() else {
+            return;
+        };
+        self.runner.publish_cache_entry(incoming, entry);
+        if self.context.rip != incoming {
+            self.runner.publish_cache_entry(self.context.rip, entry);
         }
     }
 
