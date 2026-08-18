@@ -1077,6 +1077,66 @@ fn invalidate_guest_range_removes_intersecting_blocks() {
 }
 
 #[test]
+fn reusable_range_invalidation_republishes_unchanged_code() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+
+    engine
+        .resolve_block(request)
+        .unwrap_or_else(|error| panic!("initial compile failed: {error:?}"));
+    assert_eq!(
+        engine.invalidate_guest_range_reusable(
+            request.guest_rip,
+            request.guest_rip + code.len() as u64,
+        ),
+        1
+    );
+
+    let resolved = engine
+        .resolve_block(request)
+        .unwrap_or_else(|error| panic!("reusable resolve failed: {error:?}"));
+    assert!(matches!(resolved, BlockOrigin::Cached(_)));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn reusable_range_invalidation_recompiles_changed_code() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let mut code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+
+    engine
+        .resolve_block(request)
+        .unwrap_or_else(|error| panic!("initial compile failed: {error:?}"));
+    assert_eq!(
+        engine.invalidate_guest_range_reusable(
+            request.guest_rip,
+            request.guest_rip + code.len() as u64,
+        ),
+        1
+    );
+    code[0] = 0xCC;
+    core::hint::black_box(&code);
+
+    let resolved = engine
+        .resolve_block(request)
+        .unwrap_or_else(|error| panic!("changed resolve failed: {error:?}"));
+    assert!(matches!(resolved, BlockOrigin::Compiled(_)));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn invalidation_revokes_registered_callret_stacks() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),

@@ -7,6 +7,7 @@ use crate::telemetry::Cross86Telemetry;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use hashbrown::HashMap;
 
 const REUSABLE_CODE_WAYS: usize = 4;
 
@@ -73,30 +74,77 @@ struct ReusableUnit {
 #[derive(Debug, Default)]
 pub(super) struct ReusableCode {
     units: Vec<ReusableUnit>,
+    primary_starts: HashMap<CacheKey, Vec<usize>>,
     scratch: Vec<u8>,
 }
 
 impl ReusableCode {
+    fn start_key(unit: &ReusableUnit) -> CacheKey {
+        CacheKey {
+            guest_rip: unit.cached.unit.guest_start(),
+            domain: unit.cached.domain,
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> ReusableUnit {
+        let last = self.units.len() - 1;
+        let removed_key = Self::start_key(&self.units[index]);
+        let removed = self.units.swap_remove(index);
+        let mut remove_key = false;
+        if let Some(indices) = self.primary_starts.get_mut(&removed_key) {
+            indices.retain(|&candidate| candidate != index);
+            remove_key = indices.is_empty();
+        }
+        if remove_key {
+            self.primary_starts.remove(&removed_key);
+        }
+        if index != last {
+            let moved_key = Self::start_key(&self.units[index]);
+            let indices = self
+                .primary_starts
+                .get_mut(&moved_key)
+                .expect("reusable unit start must be indexed");
+            let moved = indices
+                .iter_mut()
+                .find(|candidate| **candidate == last)
+                .expect("moved reusable unit must be indexed");
+            *moved = index;
+        }
+        removed
+    }
+
     fn discard(&mut self, ranges: &[GuestRange]) {
-        self.units.retain(|candidate| {
-            !ranges.iter().any(|range| {
-                candidate
-                    .cached
-                    .unit
-                    .intersects_guest_range(range.start, range.end)
+        let discarded = self
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(index, candidate)| {
+                ranges
+                    .iter()
+                    .any(|range| {
+                        candidate
+                            .cached
+                            .unit
+                            .intersects_guest_range(range.start, range.end)
+                    })
+                    .then_some(index)
             })
-        });
+            .collect::<Vec<_>>();
+        for index in discarded.into_iter().rev() {
+            self.remove(index);
+        }
     }
 
     fn remember(&mut self, cached: CachedUnit, image: CodeImage) {
-        let same_entry = |candidate: &ReusableUnit| {
-            candidate.cached.domain == cached.domain
-                && candidate.cached.unit.guest_start() == cached.unit.guest_start()
+        let key = CacheKey {
+            guest_rip: cached.unit.guest_start(),
+            domain: cached.domain,
         };
-        if let Some(index) = self
-            .units
+        let matching = self.primary_starts.get(&key).cloned().unwrap_or_default();
+        if let Some(index) = matching
             .iter()
-            .position(|candidate| same_entry(candidate) && candidate.image == image)
+            .copied()
+            .find(|&index| self.units[index].image == image)
         {
             if cached
                 .unit
@@ -106,17 +154,13 @@ impl ReusableCode {
             }
             return;
         }
-        if self
-            .units
-            .iter()
-            .filter(|candidate| same_entry(candidate))
-            .count()
-            >= REUSABLE_CODE_WAYS
-            && let Some(index) = self.units.iter().position(same_entry)
-        {
-            self.units.remove(index);
+        if matching.len() >= REUSABLE_CODE_WAYS {
+            let index = matching[0];
+            self.remove(index);
         }
+        let index = self.units.len();
         self.units.push(ReusableUnit { cached, image });
+        self.primary_starts.entry(key).or_default().push(index);
     }
 
     fn take_current(
@@ -125,9 +169,13 @@ impl ReusableCode {
         frontend: &dyn Frontend,
         validation: CodeValidation,
     ) -> Option<CachedUnit> {
-        let Self { units, scratch } = self;
-        for index in (0..units.len()).rev() {
-            let candidate = &units[index];
+        let matching = self.primary_starts.get(&key).cloned().unwrap_or_default();
+        let candidates = matching
+            .into_iter()
+            .rev()
+            .chain((0..self.units.len()).rev());
+        for index in candidates {
+            let candidate = &self.units[index];
             if candidate.cached.domain == key.domain
                 && candidate.cached.unit.code_version().is_some()
                     == (validation == CodeValidation::Entry)
@@ -137,9 +185,9 @@ impl ReusableCode {
                     .primary_entries()
                     .iter()
                     .any(|entry| entry.guest_start == key.guest_rip)
-                && candidate.image.matches(frontend, scratch)
+                && candidate.image.matches(frontend, &mut self.scratch)
             {
-                return Some(units.swap_remove(index).cached);
+                return Some(self.remove(index).cached);
             }
         }
         None
@@ -147,6 +195,7 @@ impl ReusableCode {
 
     fn clear(&mut self) {
         self.units.clear();
+        self.primary_starts.clear();
         self.scratch.clear();
     }
 }
@@ -209,6 +258,44 @@ where
         }
         if removed != 0 {
             self.invalidate_callret_stacks();
+        }
+        Cross86Telemetry.increment(&Cross86Telemetry.range_invalidate_requests);
+        Cross86Telemetry.add(&Cross86Telemetry.range_invalidate_removed, removed);
+        removed
+    }
+
+    /// Invalidates a guest range while retaining byte-validated host code for reuse.
+    ///
+    /// This is intended for successful protection changes: the old translations
+    /// must be disconnected immediately, but the guest bytes often remain
+    /// unchanged and can safely reuse their host code after validation.
+    pub fn invalidate_guest_range_reusable(&self, start: u64, end: u64) -> usize {
+        let range = GuestRange { start, end };
+        self.reusable_code.lock().discard(&[range]);
+        let (retired, images) = self.cache.detach_selected_guest_ranges(
+            || vec![range],
+            |unit| self.detach_cached_unit(unit),
+            |_, units| {
+                let images = units
+                    .iter()
+                    .map(|unit| CodeImage::read(&self.frontend, &unit.unit))
+                    .collect::<Vec<_>>();
+                if !units.is_empty() {
+                    self.invalidate_callret_stacks();
+                }
+                images
+            },
+        );
+        if let Some(ref tracker) = self.smc_tracker {
+            tracker.lock().forget_code_range(start, end);
+        }
+        let removed = retired.len();
+        let mut reusable = self.reusable_code.lock();
+        for (unit, image) in retired.into_iter().zip(images) {
+            self.finish_retired_unit(&unit);
+            if let Some(image) = image {
+                reusable.remember(unit, image);
+            }
         }
         Cross86Telemetry.increment(&Cross86Telemetry.range_invalidate_requests);
         Cross86Telemetry.add(&Cross86Telemetry.range_invalidate_removed, removed);

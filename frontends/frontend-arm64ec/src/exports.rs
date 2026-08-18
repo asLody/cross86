@@ -272,7 +272,7 @@ pub extern "system" fn NotifyMemoryProtect(
         record_invalidation(
             &Cross86Telemetry.arm64ec_protect_requests,
             &Cross86Telemetry.arm64ec_protect_removed,
-            invalidate_range(pending.or_else(|| range(address, size))),
+            invalidate_range_reusable(pending.or_else(|| range(address, size))),
         );
     }
 }
@@ -421,6 +421,12 @@ fn invalidate_range(range: Option<MemoryRange>) -> Option<usize> {
         return None;
     };
     Some(process.invalidate_code(range.start, range.end))
+}
+
+fn invalidate_range_reusable(range: Option<MemoryRange>) -> Option<usize> {
+    let range = range?;
+    let process = process::get()?;
+    Some(process.invalidate_code_reusable(range.start, range.end))
 }
 
 fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
