@@ -46,6 +46,7 @@ commands:
   dumps [count]             list recent cross86 crash dumps
   dump-analyze [path]       run cdb on a dump (defaults to newest non-empty dump)
   telemetry <name> [sec]    sample exported cross86 counters (default: 60s)
+  gta-telemetry-start [sec] start GTA with read-only telemetry enabled
   gta-debug-start [sec]     start GTA with a reserved CPU and circular ETW trace
   gta-debug-stop            stop ETW tracing without terminating GTA
 EOF
@@ -290,7 +291,38 @@ case "$command" in
       & $(ps_literal "$remote_root\read-telemetry.ps1") \
       -ProcessName $(ps_literal "$process_name") \
       -DurationSeconds $duration \
-      -TelemetryRva $telemetry_rva"
+      -TelemetryRva $telemetry_rva \
+      -ReadOnly"
+    ;;
+  gta-telemetry-start)
+    [[ $# -le 1 ]] || { usage >&2; exit 2; }
+    timeout="${1:-180}"
+    [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || {
+      echo "invalid timeout: $timeout" >&2
+      exit 2
+    }
+    ps_run "
+      \$ErrorActionPreference = 'Stop'
+      [Environment]::SetEnvironmentVariable('CROSS86_TELEMETRY', '1', 'User')
+      try {
+        Start-ScheduledTask -TaskName 'Cross86GTA'
+        \$deadline = [DateTime]::UtcNow.AddSeconds($timeout)
+        do {
+          Start-Sleep -Milliseconds 250
+          \$gta = Get-Process -Name GTA5 -ErrorAction SilentlyContinue |
+            Sort-Object StartTime -Descending | Select-Object -First 1
+        } until (\$gta -or [DateTime]::UtcNow -ge \$deadline)
+        if (!\$gta) { throw 'GTA5 did not start before the timeout' }
+        \$translator = \$gta.Modules |
+          Where-Object ModuleName -eq 'cross86jit64se.dll' | Select-Object -First 1
+        if (!\$translator) { throw 'GTA5 did not load cross86jit64se.dll' }
+        Write-Output ('PID=' + \$gta.Id)
+        Write-Output ('AFFINITY=0x' + \$gta.ProcessorAffinity.ToInt64().ToString('X'))
+        Write-Output ('PRIORITY=' + \$gta.PriorityClass)
+      } finally {
+        [Environment]::SetEnvironmentVariable('CROSS86_TELEMETRY', \$null, 'User')
+      }
+    "
     ;;
   gta-debug-start)
     [[ $# -le 1 ]] || { usage >&2; exit 2; }

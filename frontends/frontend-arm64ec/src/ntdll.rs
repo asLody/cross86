@@ -79,6 +79,28 @@ struct UnicodeString {
     buffer: *const u16,
 }
 
+pub fn environment_variable_is_one(name: &[u16]) -> bool {
+    let Ok(length) = u16::try_from(name.len() * size_of::<u16>()) else {
+        return false;
+    };
+    let name = UnicodeString {
+        length,
+        capacity: length,
+        buffer: name.as_ptr(),
+    };
+    let mut buffer = [0_u16; 1];
+    let mut value = UnicodeString {
+        length: 0,
+        capacity: size_of_val(&buffer) as u16,
+        buffer: buffer.as_mut_ptr(),
+    };
+    unsafe {
+        RtlQueryEnvironmentVariable_U(core::ptr::null_mut(), &name, &mut value) == 0
+            && value.length == size_of::<u16>() as u16
+            && buffer[0] == u16::from(b'1')
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct MemoryBasicInformation {
@@ -657,6 +679,11 @@ fn c_name_eq(name: *const u8, expected: &[u8]) -> bool {
 
 unsafe extern "system" {
     fn ProcessPendingCrossProcessEmulatorWork();
+    fn RtlQueryEnvironmentVariable_U(
+        environment: *mut c_void,
+        name: *const UnicodeString,
+        value: *mut UnicodeString,
+    ) -> i32;
     fn RtlImageDirectoryEntryToData(
         module: *mut c_void,
         mapped_as_image: u8,

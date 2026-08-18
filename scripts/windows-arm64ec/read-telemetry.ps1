@@ -5,7 +5,8 @@ param(
     [int]$IntervalMilliseconds = 500,
     [Parameter(Mandatory = $true)]
     [UInt64]$TelemetryRva,
-    [string]$OutputPath = 'C:\cross86\traces\cross86-telemetry.csv'
+    [string]$OutputPath = 'C:\cross86\traces\cross86-telemetry.csv',
+    [switch]$ReadOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -126,11 +127,17 @@ try {
     if ($initial[0] -ne $telemetryVersion) {
         throw "unsupported telemetry version at RVA 0x$($TelemetryRva.ToString('X')): $($initial[0])"
     }
-    Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 0
-    for ($index = $counterFirst; $index -lt $names.Count; $index++) {
-        Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + $index * 8)) 0
+    if ($ReadOnly) {
+        if ($initial[1] -eq 0) {
+            throw 'telemetry is disabled; launch with CROSS86_TELEMETRY=1'
+        }
+    } else {
+        Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 0
+        for ($index = $counterFirst; $index -lt $names.Count; $index++) {
+            Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + $index * 8)) 0
+        }
+        Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 1
     }
-    Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 1
 
     $previous = Read-Telemetry $handle $remoteTelemetry
     $previousCpu = $target.CPU
@@ -172,7 +179,7 @@ try {
     Write-Output "PID=$($target.Id) SAMPLES=$($rows.Count) OUTPUT=$OutputPath"
 } finally {
     if ($handle -ne [IntPtr]::Zero) {
-        if ($null -ne $remoteTelemetry) {
+        if (!$ReadOnly -and $null -ne $remoteTelemetry) {
             Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 0
         }
         [Cross86TelemetryNative]::CloseHandle($handle) | Out-Null

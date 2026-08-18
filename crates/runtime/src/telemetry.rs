@@ -91,6 +91,11 @@ impl Telemetry {
     }
 
     #[inline]
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(u64::from(enabled), Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn increment(&self, counter: &AtomicU64) {
         if self.is_enabled() {
             counter.fetch_add(1, Ordering::Relaxed);
@@ -146,7 +151,7 @@ mod tests {
         telemetry.increment(&telemetry.compile_unit_attempts);
         assert_eq!(telemetry.compile_unit_attempts.load(Ordering::Relaxed), 0);
 
-        telemetry.enabled.store(1, Ordering::Relaxed);
+        telemetry.set_enabled(true);
         telemetry.increment(&telemetry.compile_unit_attempts);
         telemetry.add(&telemetry.compile_code_bytes, 64);
         assert_eq!(telemetry.compile_unit_attempts.load(Ordering::Relaxed), 1);
