@@ -209,14 +209,16 @@ cross86_shadow_candidate:
 cross86_cached_candidate:
   ldr x28, [x15, #0x30]
   ldp x10, x11, [x28, #RET_CACHE_PTR]
-  eor x16, x9, x9, lsr #16
-  and x11, x11, x16, lsl #3
+  and x11, x11, x9, lsl #4
   add x10, x10, x11
-  ldar x11, [x10]
+  ldp x11, x13, [x10]
   cmp x11, x9
   b.ne cross86_cached_miss
-  ldr x13, [x10, #8]
   cbz x13, cross86_cached_miss
+  tbnz x13, #0, cross86_cached_miss
+  ldr x16, [x15, #0x20]
+  ldr w16, [x16]
+  cbnz w16, cross86_cached_miss
   ldr x17, [x28, #CALLRET_STACK_PTR]
   str xzr, [x15, #0x50]
   mov w16, #1

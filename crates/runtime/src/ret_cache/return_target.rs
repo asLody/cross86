@@ -207,4 +207,19 @@ mod tests {
             "adjacent x86 instruction addresses must occupy distinct entries"
         );
     }
+
+    #[test]
+    fn scaled_mask_index_matches_arm64ec_cached_candidate() {
+        let cache = ReturnTargetCache::new_boxed();
+        let mask = cache.scaled_mask();
+        let guest_rip = 0x0000_7fff_1234_5678;
+        let offset = (guest_rip << RET_CACHE_ENTRY_SHIFT) & mask;
+        assert_eq!(
+            offset as usize,
+            cache.index(guest_rip) * core::mem::size_of::<RetCacheEntry>()
+        );
+        cache.update(guest_rip, 0x2000);
+        assert_eq!(cache.snapshot(guest_rip).guest_rip, guest_rip);
+        assert_eq!(cache.snapshot(guest_rip).host_chained_entry, 0x2000);
+    }
 }
