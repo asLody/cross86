@@ -2,5 +2,5 @@
 
 pub use crate::backend::{
     CacheDomain, EnvironmentId, ExecutionExtent, Frontend, FrontendThread, GuestMode,
-    SegmentDescriptor,
+    NativeTransfer, SegmentDescriptor,
 };

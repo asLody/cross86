@@ -8,8 +8,9 @@ use backend_aarch64::cpuid::cross86_cpuid_helper;
 use runtime::context::{GuestContext, GuestState};
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
-use runtime::frontend::FrontendThread;
+use runtime::frontend::{FrontendThread, NativeTransfer};
 use runtime::helpers::integer_divide;
+use runtime::ret_cache::RET_CACHE_NATIVE_TARGET_TAG;
 use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
@@ -74,6 +75,15 @@ impl FrontendThread for Arm64EcThread {
             classify_code_target(guest_context.rip),
             CodeTarget::X64(address) if address == guest_context.rip
         )
+    }
+
+    fn resolve_native_transfer(&self, guest_rip: u64, direct_call: bool) -> Option<NativeTransfer> {
+        let body = crate::memory::resolve_native_leaf_ffs(guest_rip)?;
+        Some(NativeTransfer {
+            cache_entry: body | RET_CACHE_NATIVE_TARGET_TAG,
+            resume_entry: crate::abi::cross86_arm64ec_cached_native_resume as *const () as u64,
+            resume_value: body | u64::from(direct_call),
+        })
     }
 }
 

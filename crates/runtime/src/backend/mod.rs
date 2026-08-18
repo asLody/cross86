@@ -399,6 +399,13 @@ pub enum StaticTarget {
     Native,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct NativeTransfer {
+    pub cache_entry: u64,
+    pub resume_entry: u64,
+    pub resume_value: u64,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
 pub struct MemoryPerms(u8);
 
@@ -587,6 +594,19 @@ pub trait FrontendThread {
         _target_mode: GuestMode,
     ) -> bool {
         true
+    }
+
+    /// Resolve a dynamic guest target to a frontend-owned native fast path.
+    ///
+    /// The runtime still compiles the guest entry before calling this hook so
+    /// normal code invalidation continues to clear the corresponding cache.
+    #[inline]
+    fn resolve_native_transfer(
+        &self,
+        _guest_rip: u64,
+        _direct_call: bool,
+    ) -> Option<NativeTransfer> {
+        None
     }
 }
 

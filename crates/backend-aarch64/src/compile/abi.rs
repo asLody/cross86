@@ -23,7 +23,7 @@ use runtime::execution::{
     encode_host_exit,
 };
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
-use runtime::ret_cache::RET_CACHE_ENTRY_SHIFT;
+use runtime::ret_cache::{RET_CACHE_ENTRY_SHIFT, RET_CACHE_NATIVE_TARGET_TAG};
 
 use crate::config::{FpAccuracy, HostFeatures, RegisterConstraints};
 use crate::link::PendingLink;
@@ -311,8 +311,9 @@ impl RuntimeStubs {
         let clear_continuation = words.len();
         words.push(enc::str_uoff(1, 31, 31, HOST_NATIVE_RESUME_SLOT as u32));
         let native_tail = words.len();
-        words[no_continuation] = enc::cbz(
-            1,
+        words[no_continuation] = enc::tbz(
+            0,
+            0,
             30,
             branch19_delta(no_continuation, clear_continuation)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
@@ -1117,7 +1118,10 @@ fn try_emit_inline_cached_exit(
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use cache patchpoints"));
     let mut hot = PatchWords::new();
     let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
-    if !emit_frame_close_patch(&mut hot, frame) || !hot.push(enc::br(ABI_SCRATCH.into())) {
+    if !emit_frame_close_patch(&mut hot, frame) || !emit_cache_transfer_patch(&mut hot, false)? {
+        return Ok(false);
+    }
+    if hot.len > patch_words {
         return Ok(false);
     }
 
@@ -1318,6 +1322,7 @@ fn emit_cache(
         words,
         cache_target(exit)
             .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache")),
+        exit.reason() == ExitReason::Call,
     )?;
     emit_cache_miss(words, exit, decoded)
 }
@@ -1874,11 +1879,47 @@ fn patch_cache_miss(words: &mut [u32], branch: usize, target: usize) -> Result<(
     Ok(())
 }
 
-fn emit_cache_lookup(words: &mut Vec<u32>, target: Gpr) -> Result<(), BackendError> {
+fn emit_cache_lookup(
+    words: &mut Vec<u32>,
+    target: Gpr,
+    direct_call: bool,
+) -> Result<(), BackendError> {
     let miss = emit_cache_probe(words, target)?;
-    words.push(enc::br(ABI_SCRATCH.into()));
+    let mut transfer = PatchWords::new();
+    if !emit_cache_transfer_patch(&mut transfer, direct_call)? {
+        return Err(BackendError::CodeTooLarge);
+    }
+    words.extend_from_slice(transfer.as_slice());
     let target = words.len();
     patch_cache_miss(words, miss, target)
+}
+
+fn emit_cache_transfer_patch(
+    words: &mut PatchWords,
+    direct_call: bool,
+) -> Result<bool, BackendError> {
+    if !cfg!(target_arch = "arm64ec") {
+        return Ok(words.push(enc::br(ABI_SCRATCH.into())));
+    }
+    if !words.push(enc::tbnz(
+        0,
+        RET_CACHE_NATIVE_TARGET_TAG.trailing_zeros(),
+        ABI_SCRATCH.into(),
+        2,
+    )) || !words.push(enc::br(ABI_SCRATCH.into()))
+    {
+        return Ok(false);
+    }
+    words.emit(|writer| {
+        jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64)
+    })?;
+    Ok(words.push(enc::ldr_uoff(
+        1,
+        14,
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
+    )) && words.push(enc::movz(1, 30, 2 | u32::from(direct_call), 0))
+        && words.push(enc::br(14)))
 }
 
 fn emit_link_miss(words: &mut Vec<u32>, site: usize) -> Result<(), BackendError> {

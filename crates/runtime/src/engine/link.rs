@@ -7,6 +7,7 @@ use crate::cache::CacheKey;
 use crate::context::{Gpr, GuestContext};
 use crate::engine::{EngineError, EngineThread};
 use crate::fault::{SynchronousFault, TrapVector};
+use crate::ret_cache::RET_CACHE_NATIVE_TARGET_TAG;
 
 #[derive(Copy, Clone)]
 struct LinkTarget {
@@ -189,6 +190,19 @@ where
                 return 0;
             }
         };
+        if cached_exit_tag(record_ptr).is_some()
+            && matches!(exit_tag, ExitTag::Call | ExitTag::Indirect)
+            && let Some(native) = thread
+                .frontend_thread
+                .resolve_native_transfer(target_rip, exit_tag == ExitTag::Call)
+            && native.cache_entry & 3 == RET_CACHE_NATIVE_TARGET_TAG
+            && native.resume_entry != 0
+        {
+            thread.ret_cache.update(target_rip, native.cache_entry);
+            thread.prepare_guest_context(guest_context);
+            guest_context.runtime.exit.arg1 = native.resume_value;
+            return native.resume_entry;
+        }
         let snapshot = thread.engine.cache.link_snapshot();
         let key = CacheKey {
             guest_rip: target_rip,

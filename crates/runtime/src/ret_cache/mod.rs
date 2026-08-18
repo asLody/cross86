@@ -5,6 +5,7 @@ pub use return_target::{RET_CACHE_SIZE, ReturnTargetCache, target_cache_index};
 
 pub const RET_CACHE_INDEX_BITS: u32 = RET_CACHE_SIZE.trailing_zeros();
 pub const RET_CACHE_ENTRY_SHIFT: u32 = core::mem::size_of::<RetCacheEntry>().trailing_zeros();
+pub const RET_CACHE_NATIVE_TARGET_TAG: u64 = 1;
 
 const _: () = {
     assert!(RET_CACHE_SIZE.is_power_of_two());

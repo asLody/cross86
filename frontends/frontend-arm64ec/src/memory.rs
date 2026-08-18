@@ -20,6 +20,10 @@ const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const PAGE_GUARD: u32 = 0x100;
 const CODE_RANGE_CACHE_SIZE: usize = 256;
 const PERMISSION_CACHE_SIZE: usize = 256;
+const FAST_FORWARD_SEQUENCE: [u8; 10] = [
+    0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9,
+];
+const NATIVE_LEAF_LIMIT: usize = 32;
 
 #[derive(Copy, Clone)]
 struct CodeRangeCacheEntry {
@@ -219,6 +223,68 @@ impl Frontend for Arm64EcFrontend {
     fn query_memory_perms(&self, guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
         cached_memory_perms(guest_addr)
     }
+}
+
+pub(crate) fn resolve_native_leaf_ffs(address: u64) -> Option<u64> {
+    let mut thunk = [0; 14];
+    read_process_memory(address, &mut thunk).ok()?;
+    if thunk[..FAST_FORWARD_SEQUENCE.len()] != FAST_FORWARD_SEQUENCE {
+        return None;
+    }
+    let displacement = i32::from_le_bytes(thunk[10..14].try_into().ok()?);
+    let body = address
+        .checked_add(thunk.len() as u64)?
+        .checked_add_signed(i64::from(displacement))?;
+    if body & 3 != 0
+        || crate::abi::classify_code_target(body) != crate::abi::CodeTarget::Arm64Ec(body)
+    {
+        return None;
+    }
+    pure_integer_leaf(body).then_some(body)
+}
+
+fn pure_integer_leaf(mut address: u64) -> bool {
+    for _ in 0..NATIVE_LEAF_LIMIT {
+        let mut bytes = [0; 4];
+        if read_process_memory(address, &mut bytes).is_err() {
+            return false;
+        }
+        let word = u32::from_le_bytes(bytes);
+        if word == 0xd65f_03c0 {
+            return true;
+        }
+        if !pure_integer_word(word) {
+            return false;
+        }
+        address = address.saturating_add(4);
+    }
+    false
+}
+
+fn pure_integer_word(word: u32) -> bool {
+    if word & 0x1f80_0000 == 0x1280_0000 {
+        return allowed_leaf_register(word & 31);
+    }
+    if word & 0x1f00_0000 == 0x0a00_0000 {
+        return [word & 31, (word >> 5) & 31, (word >> 16) & 31]
+            .into_iter()
+            .all(allowed_leaf_register);
+    }
+    if word & 0x1f00_0000 == 0x1b00_0000 {
+        return [
+            word & 31,
+            (word >> 5) & 31,
+            (word >> 10) & 31,
+            (word >> 16) & 31,
+        ]
+        .into_iter()
+        .all(allowed_leaf_register);
+    }
+    false
+}
+
+const fn allowed_leaf_register(register: u32) -> bool {
+    matches!(register, 0..=3 | 8..=17 | 31)
 }
 
 fn executable_allocation_range(first: MemoryBasicInformation) -> (u64, u64) {

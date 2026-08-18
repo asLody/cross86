@@ -8,7 +8,9 @@
 .equ GUEST_FLAGS, 0x208
 .equ GUEST_XMM, 0x2f0
 .equ RET_CACHE_PTR, 0x00
+.equ EXIT_ARG1, 0x28
 .equ CALLRET_STACK_PTR, 0xf0
+.equ JIT_NATIVE_EXIT_ENTRY, 0x148
 .equ TAIL_FP_STATE, 248
 .equ TAIL_FLAGS, 256
 
@@ -120,6 +122,15 @@ cross86_dynamic_bitmap_load:
   br x14
 1:
   br x10
+
+.global cross86_arm64ec_cached_native_resume
+cross86_arm64ec_cached_native_resume:
+  ldr x13, [x28, #EXIT_ARG1]
+  and x30, x13, #1
+  orr x30, x30, #2
+  and x13, x13, #-4
+  ldr x14, [x28, #JIT_NATIVE_EXIT_ENTRY]
+  br x14
 
 native_func cross86_ec_bitmap_word
 .global cross86_bitmap_word_load
@@ -315,6 +326,8 @@ cross86_arm64ec_native_exit:
   ldr w16, [x16]
   cbnz w16, ExitFunctionSuspendPoint
 
+  tbnz x30, #1, 2f
+
   // Resolve the ARM64EC x64-visible function pointer without changing NZCV.
   mov x16, x13
   mov w12, #0x200
@@ -325,6 +338,10 @@ cross86_arm64ec_native_exit:
   and x10, x10, #-4
   add x16, x16, x10
 1:
+  b 3f
+2:
+  mov x16, x13
+3:
   add x23, x23, #8
   mov sp, x23
   adr lr, cross86_arm64ec_native_call_return
