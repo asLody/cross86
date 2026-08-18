@@ -1934,13 +1934,24 @@ fn emit_cache_transfer_patch(
     })?;
     if direct_call {
         let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
-        return Ok(words.push(enc::add_imm(
+        if !words.push(enc::add_imm(
             1,
             guest_rsp.into(),
             guest_rsp.into(),
             8,
             0,
-        )) && words.push(enc::ldr_uoff(
+        )) {
+            return Ok(false);
+        }
+        words.emit(|writer| {
+            // The guest RSP now points at the x64 shadow space. ARM64EC
+            // passes the following four stack arguments in x4..x7.
+            jit!(writer;
+                ldp X(4), X(5), [X(guest_rsp), #32];
+                ldp X(6), X(7), [X(guest_rsp), #48]
+            )
+        })?;
+        return Ok(words.push(enc::ldr_uoff(
             1,
             30,
             STATE_BASE.into(),

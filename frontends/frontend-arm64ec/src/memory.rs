@@ -270,6 +270,12 @@ fn pure_integer_word(word: u32) -> bool {
             .into_iter()
             .all(allowed_leaf_register);
     }
+    // ADD/SUB (shifted register), excluding flag-setting and extended forms.
+    if word & 0x3f20_0000 == 0x0b00_0000 {
+        return [word & 31, (word >> 5) & 31, (word >> 16) & 31]
+            .into_iter()
+            .all(allowed_leaf_register);
+    }
     if word & 0x1f00_0000 == 0x1b00_0000 {
         return [
             word & 31,
@@ -284,7 +290,7 @@ fn pure_integer_word(word: u32) -> bool {
 }
 
 const fn allowed_leaf_register(register: u32) -> bool {
-    matches!(register, 0..=3 | 8..=16 | 31)
+    matches!(register, 0..=16 | 31)
 }
 
 fn executable_allocation_range(first: MemoryBasicInformation) -> (u64, u64) {
@@ -513,7 +519,7 @@ fn is_executable(value: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryPerms, PermissionCache, PermissionCacheEntry};
+    use super::{MemoryPerms, PermissionCache, PermissionCacheEntry, pure_integer_word};
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
         PermissionCacheEntry {
@@ -557,5 +563,12 @@ mod tests {
 
         cache.invalidate(None);
         assert_eq!(cache.len, 0);
+    }
+
+    #[test]
+    fn native_leaf_accepts_non_flag_setting_register_adds() {
+        assert!(pure_integer_word(0x8b09_0149));
+        assert!(pure_integer_word(0xca00_0089));
+        assert!(!pure_integer_word(0xab09_0149));
     }
 }
