@@ -73,7 +73,8 @@ from bucket chains during walks.
 ## Range Invalidation
 
 `Runtime::InvalidateGuestPageMapEntriesForPage` (`0x180037760`) is the clearest
-reference for ordinary invalidation:
+reference for the file-read/page-map invalidation path. It is not the only SMC
+algorithm:
 
 1. Select one guest-page bucket.
 2. Skip tombstoned entries and reject non-overlapping covered ranges.
@@ -95,6 +96,13 @@ reference for ordinary invalidation:
   an unbounded per-entry fanout.
 
 This separates discovery/unlink from notification and amortizes thread fanout.
+
+`TranslationProcess::InvalidateTranslatedBlocks` (`0x1800389e8`) adds another
+important behavior: invalidation may park/relink a block instead of destroying
+it. The current page protection/tracking state and published-block flag `0x20`
+select one of two alternate per-guest-mode cache families. If relinking is not
+valid, the function batches notification and unlinks the entry. A precise
+retain-prefix state can remain armed while the entry is parked.
 
 ## File Read Notifications
 
@@ -134,6 +142,33 @@ The access stamp creates a validation window around the invalidation. This is
 materially different from assuming that a cache generation sampled once is
 sufficient.
 
+`Runtime::InvalidateDirtyGuestPageRange` (`0x180030c60`) uses a different
+algorithm from the page-map walker:
+
+- save and set the current thread invalidation state;
+- acquire a process coordination lock and all sixteen 64-byte-spaced cache
+  stripes;
+- scan the active translation-record array and mark records whose conservative
+  guest range overlaps the dirty page;
+- clear the tracked-page bitmap and invalidate the guest-PC range;
+- release all stripes and restore the previous thread state.
+
+The record is marked invalid before reclamation, so execution safety does not
+depend on freeing host code while all threads are stopped. The scan is
+expensive, but it is reserved for dirty/executable-write handling rather than
+every file-read notification.
+
+`Runtime::StampGuestPageRangeAccess` (`0x18004b8b8`) stores one `CNTVCT_EL0`
+sample into a hashed stamp table for every covered 4 KiB page. The observed
+index is `(page ^ (page >> 16)) % 0x3f37`.
+
+Thread dispatch is invalidated separately by an epoch protocol. The contended
+exit at `0x180021ca0` serializes the epoch increment and release-publishes it;
+the changed-epoch exit at `0x180021d48` updates the CPU-area snapshot. Dispatch
+compares against this snapshot, and `GuestThread::UpdatePublishEpoch`
+(`0x180045258`) issues an instruction synchronization barrier when accepting a
+new publication epoch.
+
 Full flush is a separate, deliberately expensive protocol:
 
 - `PrepareFullCodeCacheFlush` (`0x180031ac8`) sets the full-flush pending flag,
@@ -167,16 +202,20 @@ Implement and validate these steps independently:
 
 1. Add invalidation request classification and counters: empty page set,
    sparse page set, dense range, and full flush.
-2. Make page-index discovery lock only the affected page buckets and return a
+2. Split notification policy: page-indexed file-read/map invalidation versus a
+   conservative dirty-write path. Do not force both through one algorithm.
+3. Make page-index discovery lock only the affected page buckets and return a
    deduplicated retirement batch.
-3. Separate logical unlink from code-page reclamation. Keep retired code alive
+4. Add parked cache families for temporarily incompatible page-protection
+   state so reusable translations can be relinked instead of recompiled.
+5. Separate logical unlink from code-page reclamation. Keep retired code alive
    until all dispatch epochs that could reference it have quiesced.
-4. Replace the normal dispatch read gate with thread-local epoch validation.
-5. Batch guest-PC unlink and direct-link disconnection before thread
+6. Replace the normal dispatch read gate with thread-local epoch validation.
+7. Batch guest-PC unlink and direct-link disconnection before thread
    notification.
-6. Add page access stamps around SMC invalidation and compilation publication.
-7. Reserve global stop-the-world coordination for explicit full-cache flush.
-8. Model `ReadFile` pre/post intervals so data-only reads can avoid touching the
+8. Add page access stamps around SMC invalidation and compilation publication.
+9. Reserve global stop-the-world coordination for explicit full-cache flush.
+10. Model `ReadFile` pre/post intervals so data-only reads can avoid touching the
    code cache after a cheap page-index test.
 
 Each step must have concurrency tests, the Steam gate, and an xtajit/cross86
