@@ -319,11 +319,11 @@ cross86_arm64ec_native_exit:
   mov x16, x13
   mov w12, #0x200
   movk w12, #0xd63f, lsl #16
-  ldursw x14, [x16, #-4]
-  eor w12, w12, w14
+  ldursw x10, [x16, #-4]
+  eor w12, w12, w10
   cbz w12, 1f
-  and x14, x14, #-4
-  add x16, x16, x14
+  and x10, x10, #-4
+  add x16, x16, x10
 1:
   add x23, x23, #8
   mov sp, x23
@@ -331,7 +331,7 @@ cross86_arm64ec_native_exit:
   br x16
 
 cross86_arm64ec_native_call_return:
-  mrs x14, nzcv
+  mrs x10, nzcv
   ldr x15, [x18, #0x1788]
   str xzr, [x15, #0x50]
   mov w16, #1
@@ -343,7 +343,7 @@ cross86_arm64ec_native_call_return:
   str x17, [x28, #CALLRET_STACK_PTR]
   mov sp, x12
   ldr x12, [sp, #240]
-  msr nzcv, x14
+  msr nzcv, x10
   br x12
 
 cross86_native_tail_exit:
@@ -430,11 +430,11 @@ cross86_exit_to_ec:
   mov x17, x9
   mov w16, #0x200
   movk w16, #0xd63f, lsl #16
-  ldursw x23, [x17, #-4]
-  cmp w23, w16
+  ldursw x10, [x17, #-4]
+  cmp w10, w16
   b.eq cross86_native_return
-  and x23, x23, #-4
-  add x17, x17, x23
+  and x10, x10, #-4
+  add x17, x17, x10
   mov x4, sp
   tbz x4, #3, cross86_misaligned_return
   ldr lr, [x4], #8
