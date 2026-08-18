@@ -268,10 +268,8 @@ impl ThreadState {
         let Some(entry) = prepared.cache_entry_addr() else {
             return;
         };
-        self.runner.publish_cache_entry(incoming, entry);
-        if self.context.rip != incoming {
-            self.runner.publish_cache_entry(self.context.rip, entry);
-        }
+        self.context.backend.callback_fast_rip = incoming;
+        self.context.backend.callback_fast_host = entry;
     }
 
     fn finish_native_transfer(&mut self) {

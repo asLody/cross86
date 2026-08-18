@@ -1347,13 +1347,11 @@ fn emit_cache(
 }
 
 fn emit_live_callback_return(words: &mut Vec<u32>, target: Gpr) -> Result<(), BackendError> {
-    const TEB_CPU_AREA: u32 = 0x1788 / 8;
-    const LIVE_CALLBACK: u32 = 2;
-    words.push(enc::ldr_uoff(1, 16, 18, TEB_CPU_AREA));
-    words.push(enc::ldrb_uoff(16, 16, 0));
-    words.push(enc::sub_imm(0, 16, 16, LIVE_CALLBACK, 0));
+    let flag = u32::try_from(GuestContextLayout::LIVE_CALLBACK)
+        .map_err(|_| BackendError::CodeTooLarge)?;
+    words.push(enc::ldrb_uoff(16, STATE_BASE.into(), flag));
     let skip = words.len();
-    words.push(enc::cbnz(0, 16, 0));
+    words.push(enc::cbz(0, 16, 0));
     if target.index() != TRANSFER_VALUE {
         words.push(enc::orr_shifted(
             1,
@@ -1371,7 +1369,7 @@ fn emit_live_callback_return(words: &mut Vec<u32>, target: Gpr) -> Result<(), Ba
         scaled_offset(GuestContextLayout::CALLBACK_RETURN_ENTRY, 8)?,
     ));
     words.push(enc::br(16));
-    words[skip] = enc::cbnz(0, 16, branch19_delta(skip, words.len())?);
+    words[skip] = enc::cbz(0, 16, branch19_delta(skip, words.len())?);
     Ok(())
 }
 

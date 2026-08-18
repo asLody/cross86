@@ -17,7 +17,10 @@
 .equ HOST_FP_SAVE, 224
 .equ TAIL_FP_STATE, 248
 .equ TAIL_FLAGS, 256
-.equ LIVE_CALLBACK, 2
+.equ CALLBACK_RETURN_ENTRY, 0x508
+.equ CALLBACK_FAST_RIP, 0x510
+.equ CALLBACK_FAST_HOST, 0x518
+.equ LIVE_CALLBACK, 0x520
 .equ MXCSR_DEFAULT, 0x1f80
 
 #ifdef __arm64ec__
@@ -123,10 +126,8 @@ cross86_dynamic_bitmap_load:
   lsr x12, x12, x16
   tbz x12, #0, 1f
   cbz w11, 2f
-  ldr x16, [x18, #0x1788]
-  ldrb w16, [x16]
-  cmp w16, #LIVE_CALLBACK
-  b.eq cross86_callback_return
+  ldrb w16, [x28, #LIVE_CALLBACK]
+  cbnz w16, cross86_callback_return
   mov x0, x8
 2:
   br x14
@@ -161,8 +162,19 @@ ExitToX64:
 ec_entry cross86_arm64ec_enter
   mrs x14, nzcv
   ldr x15, [x18, #0x1788]
+  ldr x28, [x15, #0x30]
+  cbz x28, cross86_enter_cookie
+  ldr x10, [x28, #CALLBACK_FAST_RIP]
+  cmp x10, x9
+  b.ne cross86_enter_cookie
+  ldr x13, [x28, #CALLBACK_FAST_HOST]
+  cbz x13, cross86_enter_cookie
+  tbnz x13, #0, cross86_enter_cookie
+  b cross86_callback_candidate
+
+cross86_enter_cookie:
   ldr x12, [x15, #0x50]
-  cbz x12, cross86_callback_candidate
+  cbz x12, cross86_regular_entry
   tbz x12, #0, cross86_shadow_candidate
   and x12, x12, #-2
   b cross86_cached_candidate
@@ -221,7 +233,7 @@ cross86_cached_candidate:
 
 cross86_cached_miss:
   str xzr, [x15, #0x50]
-  b cross86_callback_candidate
+  b cross86_regular_entry
 
 cross86_shadow_range_miss:
   b cross86_abandon_native_return
@@ -233,21 +245,9 @@ cross86_shadow_rip_miss:
 
 cross86_abandon_native_return:
   str xzr, [x15, #0x50]
+  b cross86_regular_entry
 
 cross86_callback_candidate:
-  // Native-to-x64 callback: if this RIP is already in the return cache,
-  // keep the live ARM64EC argument registers and enter the chained body.
-  ldr x28, [x15, #0x30]
-  ldr x10, [x28, #RET_CACHE_PTR]
-  cbz x10, cross86_regular_entry
-  ldr x11, [x28, #RET_CACHE_MASK]
-  and x16, x11, x9, lsl #4
-  add x10, x10, x16
-  ldp x11, x13, [x10]
-  cmp x11, x9
-  b.ne cross86_regular_entry
-  cbz x13, cross86_regular_entry
-  tbnz x13, #0, cross86_regular_entry
   ldr x16, [x15, #0x20]
   ldr w16, [x16]
   cbnz w16, cross86_regular_entry
@@ -256,8 +256,10 @@ cross86_callback_candidate:
   mov w12, #MXCSR_DEFAULT
   cmp w16, w12
   b.ne cross86_regular_entry
-  mov w16, #LIVE_CALLBACK
+  str xzr, [x15, #0x50]
+  mov w16, #1
   strh w16, [x15]
+  strb w16, [x28, #LIVE_CALLBACK]
   mov x23, sp
   ldr x16, [x15, #0x8]
   mov sp, x16
@@ -276,6 +278,8 @@ cross86_callback_candidate:
 cross86_callback_return:
   ldr x15, [x18, #0x1788]
   strh wzr, [x15]
+  ldr x16, [x15, #0x30]
+  strb wzr, [x16, #LIVE_CALLBACK]
   ldr x16, [x15, #0x20]
   ldr w16, [x16]
   cbnz w16, ExitFunctionSuspendPoint
@@ -295,6 +299,7 @@ cross86_regular_entry:
   sub sp, sp, #ENTRY_FRAME_SIZE
 
   ldr x15, [x17, #0x30]
+  strb wzr, [x15, #LIVE_CALLBACK]
   stp x8, x0, [x15, #GUEST_GPRS + 0x00]
   stp x1, x27, [x15, #GUEST_GPRS + 0x10]
   stp x12, x29, [x15, #GUEST_GPRS + 0x20]
