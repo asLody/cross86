@@ -179,6 +179,30 @@ This design explains why invalidating every `ReadFile` buffer through one
 global cache write gate scales poorly in cross86 even when most buffers do not
 contain translated code.
 
+## Instruction Cache Flush
+
+`Runtime::FlushInstructionCache` (`0x180020610`) has three entry modes:
+
+- an active guest thread and a non-empty range call
+  `Runtime::TrackFlushInstructionCacheRange` (`0x180029340`);
+- an active guest thread and an empty/global range invalidate that thread's
+  complete code-cache view;
+- no active guest thread queues cross-process flush work instead of mutating
+  the cache directly.
+
+The range helper does not simply skip data-only pages before synchronization.
+For normal-sized ranges it arms the thread pending protocol, acquires one
+coordination lock and all sixteen 64-byte-spaced exclusive stripes, marks
+overlapping translation records, walks page-map buckets, batches guest-PC
+notifications, and unlinks matching entries. Large ranges select progressively
+coarser policies, including virtual-memory-region inspection and full flush.
+
+The lock wrappers at `0x18008bf44`, `0x18008bf24`, `0x18008c0a4`, and
+`0x18008c084` take explicit lock addresses. They are auxiliary OS-style lock
+thunks, not parameterless global barriers. This matters when comparing them
+with cross86's process-wide spinning `CacheInvalidationLock`: xtajit's 17-lock
+sequence is striped and wait-capable even though it is conservative.
+
 ## Dirty Pages And Full Flush
 
 Explicit dirty-page notification enters `Runtime::MarkGuestPageDirty`
