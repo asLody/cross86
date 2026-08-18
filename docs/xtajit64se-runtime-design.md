@@ -257,6 +257,12 @@ Ordinary range invalidation should therefore not inherit full-flush locking.
 
 ## Native Callback Boundary
 
+The reference for this section is the exact IDA image
+`xtajit64se.dll` with SHA-256
+`5730936b9de1ea8554a071656ec95b4c513a587aee53f8798968be898fb63b6b`.
+The VM system copy is a different build and must not be used to correlate
+runtime addresses with this database.
+
 xtajit does not route every translated-to-native transfer through one generic
 context export. `TranslationProcess::ClassifyDispatchCallbackTarget`
 (`0x1800253e0`) validates a target thunk once and selects one of three installed
@@ -297,6 +303,29 @@ packed guest FP state at two resume points. The modes therefore select FP and
 return-entry policy around a common dispatch protocol; they are not separate
 general-purpose callback ABIs.
 
+`TranslationProcess::InstallDispatchEntryTrampolines` (`0x1800a4be8`) selects
+and publishes one complete trampoline family at process initialization. On the
+tested Windows 11 installation its selector fields choose the generic family:
+
+- `DispatchCallback::HandleBlrX16Target` at `0x18001ee2c`;
+- `DispatchCallback::PrepareCallbackFrame` at `0x18001e62c`;
+- `DispatchCallback::InvokeAndReturn` at `0x18001e5b0`;
+- `Export::DispatchJump` at `0x18001e7c0`.
+
+The last name is intentional. The exported dispatch body is also the generic
+native-return redispatch target. It switches back to the simulator stack and
+tries the per-thread L0 entry, four-way IBTC, pending-work bits, and publication
+epoch before materializing a callback frame. The mode-specific families patch
+that same public entry to a dedicated `RetToEntryThunkMode*`; the generic family
+uses the original `DispatchJump` body directly.
+
+The normal BLR-X16 path is entirely thread-local. Its release/acquire pending
+checks operate on the current simulator stack/TEB state, and the only process
+global read in the direct dispatch path is the publication epoch. No callback
+counter, patch-window lock, or handler-classification table is touched for a
+previously installed no-pending transfer. Full GPR/SIMD serialization appears
+only after a pending check fails.
+
 A matched 250 ms benchmark with five process samples separates API-specific
 cost from the generic boundary. `QueryPerformanceCounter` measured 21.176 ns
 per call on xtajit and 123.555 ns on cross86 (5.835x), while
@@ -331,6 +360,16 @@ instead of consuming the saved pair directly. xtajit keeps the ABI-compatible
 state live on the fast path and materializes its larger callback frame only for
 pending or failure work.
 
+The exact-reference benchmark isolates this mismatch. A direct native leaf is
+4.170 ns on xtajit and 110.335 ns on cross86 (26.459x); an indirect native leaf
+is 3.821 ns and 110.928 ns (29.031x). Explicit FP-control and FP-status changes
+reduce the ratio to 2.440x and 2.680x because both translators then have useful
+FP work to perform. At four threads the native-leaf ratio grows to roughly
+116x, while a four-thread translated-only workload is 6.696 ns/op on xtajit and
+7.734 ns/op on cross86 (1.155x). Fixed-iteration runs exclude process/thread
+startup as the cause. The scaling collapse is therefore native-boundary state
+traffic, not a general cross86 threading problem.
+
 A seven-second cross86 `native-leaf` CSwitch trace attributed substantial time
 to generated code and runtime lookup paths, but ARM64EC stack unwinding retained
 stale `cross86_regular_entry` frames. Hardware execute breakpoints did not reach
@@ -360,6 +399,12 @@ Implement and validate these steps independently:
 9. Reserve global stop-the-world coordination for explicit full-cache flush.
 10. Model `ReadFile` pre/post intervals so data-only reads can avoid touching the
    code cache after a cheap page-index test.
+11. Add a packed native-transition state owned by each ARM64EC thread. Preserve
+    live guest state in registers/the native frame and defer `GuestContext`
+    flag, MXCSR, and call/return-pointer stores on the no-pending path.
+12. Materialize that packed state before every pending, fault, suspend, regular
+    dispatcher, or external-context observation path. The fast return must
+    validate the native shadow frame and consume the packed state directly.
 
 Each step must have concurrency tests, the Steam gate, and an xtajit/cross86
 benchmark result before the next step is committed.
