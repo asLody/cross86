@@ -75,6 +75,7 @@ struct ReusableUnit {
 pub(super) struct ReusableCode {
     units: Vec<ReusableUnit>,
     primary_starts: HashMap<CacheKey, Vec<usize>>,
+    primary_entries: HashMap<CacheKey, Vec<usize>>,
     scratch: Vec<u8>,
 }
 
@@ -86,29 +87,61 @@ impl ReusableCode {
         }
     }
 
-    fn remove(&mut self, index: usize) -> ReusableUnit {
-        let last = self.units.len() - 1;
-        let removed_key = Self::start_key(&self.units[index]);
-        let removed = self.units.swap_remove(index);
+    fn primary_entry_keys(unit: &ReusableUnit) -> Vec<CacheKey> {
+        unit.cached
+            .unit
+            .primary_entries()
+            .iter()
+            .map(|entry| CacheKey {
+                guest_rip: entry.guest_start,
+                domain: unit.cached.domain,
+            })
+            .collect()
+    }
+
+    fn remove_index(indexes: &mut HashMap<CacheKey, Vec<usize>>, key: CacheKey, index: usize) {
         let mut remove_key = false;
-        if let Some(indices) = self.primary_starts.get_mut(&removed_key) {
+        if let Some(indices) = indexes.get_mut(&key) {
             indices.retain(|&candidate| candidate != index);
             remove_key = indices.is_empty();
         }
         if remove_key {
-            self.primary_starts.remove(&removed_key);
+            indexes.remove(&key);
+        }
+    }
+
+    fn move_index(
+        indexes: &mut HashMap<CacheKey, Vec<usize>>,
+        key: CacheKey,
+        from: usize,
+        to: usize,
+    ) {
+        let indices = indexes.get_mut(&key).expect("reusable unit must be indexed");
+        let moved = indices
+            .iter_mut()
+            .find(|candidate| **candidate == from)
+            .expect("moved reusable unit must be indexed");
+        *moved = to;
+    }
+
+    fn remove(&mut self, index: usize) -> ReusableUnit {
+        let last = self.units.len() - 1;
+        let removed = self.units.swap_remove(index);
+        Self::remove_index(&mut self.primary_starts, Self::start_key(&removed), index);
+        for key in Self::primary_entry_keys(&removed) {
+            Self::remove_index(&mut self.primary_entries, key, index);
         }
         if index != last {
-            let moved_key = Self::start_key(&self.units[index]);
-            let indices = self
-                .primary_starts
-                .get_mut(&moved_key)
-                .expect("reusable unit start must be indexed");
-            let moved = indices
-                .iter_mut()
-                .find(|candidate| **candidate == last)
-                .expect("moved reusable unit must be indexed");
-            *moved = index;
+            let moved = &self.units[index];
+            Self::move_index(
+                &mut self.primary_starts,
+                Self::start_key(moved),
+                last,
+                index,
+            );
+            for key in Self::primary_entry_keys(moved) {
+                Self::move_index(&mut self.primary_entries, key, last, index);
+            }
         }
         removed
     }
@@ -150,7 +183,14 @@ impl ReusableCode {
                 .unit
                 .is_preferred_over(&self.units[index].cached.unit)
             {
-                self.units[index] = ReusableUnit { cached, image };
+                let replacement = ReusableUnit { cached, image };
+                for key in Self::primary_entry_keys(&self.units[index]) {
+                    Self::remove_index(&mut self.primary_entries, key, index);
+                }
+                for key in Self::primary_entry_keys(&replacement) {
+                    self.primary_entries.entry(key).or_default().push(index);
+                }
+                self.units[index] = replacement;
             }
             return;
         }
@@ -161,6 +201,9 @@ impl ReusableCode {
         let index = self.units.len();
         self.units.push(ReusableUnit { cached, image });
         self.primary_starts.entry(key).or_default().push(index);
+        for key in Self::primary_entry_keys(&self.units[index]) {
+            self.primary_entries.entry(key).or_default().push(index);
+        }
     }
 
     fn take_current(
@@ -169,12 +212,8 @@ impl ReusableCode {
         frontend: &dyn Frontend,
         validation: CodeValidation,
     ) -> Option<CachedUnit> {
-        let matching = self.primary_starts.get(&key).cloned().unwrap_or_default();
-        let candidates = matching
-            .into_iter()
-            .rev()
-            .chain((0..self.units.len()).rev());
-        for index in candidates {
+        let matching = self.primary_entries.get(&key).cloned().unwrap_or_default();
+        for index in matching.into_iter().rev() {
             let candidate = &self.units[index];
             if candidate.cached.domain == key.domain
                 && candidate.cached.unit.code_version().is_some()
@@ -196,6 +235,7 @@ impl ReusableCode {
     fn clear(&mut self) {
         self.units.clear();
         self.primary_starts.clear();
+        self.primary_entries.clear();
         self.scratch.clear();
     }
 }

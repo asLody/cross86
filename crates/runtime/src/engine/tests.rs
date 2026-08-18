@@ -1106,6 +1106,70 @@ fn reusable_range_invalidation_republishes_unchanged_code() {
 }
 
 #[test]
+fn reusable_range_invalidation_indexes_secondary_primary_entries() {
+    let code = [0x90_u8; 32];
+    let primary_rip = code.as_ptr() as u64;
+    let entry_rip = primary_rip + 4;
+    let backend = CacheOnlyAliasBackend::new(primary_rip, entry_rip);
+    let engine: Engine<CacheOnlyAliasBackend, TestFrontend> = Engine::new(
+        backend,
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+
+    engine
+        .resolve_block(CompileRequest::new(primary_rip))
+        .unwrap_or_else(|error| panic!("initial compile failed: {error:?}"));
+    assert_eq!(
+        engine.invalidate_guest_range_reusable(primary_rip, primary_rip + code.len() as u64),
+        1
+    );
+
+    let resolved = engine
+        .resolve_block(CompileRequest::new(entry_rip))
+        .unwrap_or_else(|error| panic!("secondary entry reuse failed: {error:?}"));
+    assert!(matches!(resolved, BlockOrigin::Cached(_)));
+    assert_eq!(resolved.into_block().guest_start, entry_rip);
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn reusable_range_invalidation_updates_moved_indexes() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let code_a = [0x90, 0xC3];
+    let code_b = [0x90, 0xC3];
+    let request_a = request_from_code(&code_a);
+    let request_b = request_from_code(&code_b);
+
+    for request in [request_a, request_b] {
+        engine
+            .resolve_block(request)
+            .unwrap_or_else(|error| panic!("initial compile failed: {error:?}"));
+        assert_eq!(
+            engine.invalidate_guest_range_reusable(
+                request.guest_rip,
+                request.guest_rip + code_a.len() as u64,
+            ),
+            1
+        );
+    }
+
+    for request in [request_a, request_b] {
+        let resolved = engine
+            .resolve_block(request)
+            .unwrap_or_else(|error| panic!("reusable resolve failed: {error:?}"));
+        assert!(matches!(resolved, BlockOrigin::Cached(_)));
+    }
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn reusable_range_invalidation_recompiles_changed_code() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),
