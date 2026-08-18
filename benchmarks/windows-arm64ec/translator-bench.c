@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <emmintrin.h>
 #include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -106,6 +107,21 @@ static NOINLINE uint64_t bench_indirect(uint64_t iterations) {
     return value;
 }
 
+static NOINLINE uint64_t bench_branch(uint64_t iterations) {
+    uint64_t value = 0x123456789abcdef0ULL;
+    uint32_t state = 1;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        state = state * 1664525U + 1013904223U;
+        if (state & 0x80000000U) {
+            value = _rotl64(value + i, 7) ^ 0x9e3779b97f4a7c15ULL;
+        } else {
+            value = _rotr64(value ^ i, 11) + 0xd1b54a32d192ed03ULL;
+        }
+    }
+    g_sink = value;
+    return value;
+}
+
 static NOINLINE uint64_t call_leaf(uint64_t value, uint64_t salt) {
     return _rotl64(value + salt, 9) ^ 0xa0761d6478bd642fULL;
 }
@@ -150,6 +166,44 @@ static NOINLINE uint64_t bench_memory(uint64_t iterations) {
         size_t index = state & (count - 1);
         value += data[index];
         data[index] ^= value + i;
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_vector(uint64_t iterations) {
+    __m128i a = _mm_set_epi32(1, 2, 3, 4);
+    __m128i b = _mm_set_epi32(5, 6, 7, 8);
+    for (uint64_t i = 0; i < iterations; ++i) {
+        a = _mm_add_epi32(a, b);
+        b = _mm_xor_si128(_mm_slli_epi32(b, 3), a);
+        a = _mm_add_epi64(a, _mm_set1_epi64x((long long)i));
+    }
+    uint64_t result[2];
+    _mm_storeu_si128((__m128i *)result, _mm_xor_si128(a, b));
+    g_sink = result[0] ^ result[1];
+    return result[0] ^ result[1];
+}
+
+static NOINLINE uint64_t bench_string(uint64_t iterations) {
+    static uint8_t *source;
+    static uint8_t *destination;
+    const size_t size = 64 * 1024;
+    if (!source) {
+        source = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        destination = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!source || !destination) {
+            return UINT64_MAX;
+        }
+        for (size_t i = 0; i < size; ++i) {
+            source[i] = (uint8_t)i;
+        }
+    }
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        memcpy(destination, source, size);
+        value += destination[(i * 4099) & (size - 1)];
+        source[i & (size - 1)] ^= (uint8_t)i;
     }
     g_sink = value;
     return value;
@@ -227,6 +281,17 @@ static NOINLINE uint64_t bench_cpuid(uint64_t iterations) {
     for (uint64_t i = 0; i < iterations; ++i) {
         __cpuidex(regs, 7, (int)(i & 1));
         value += (uint32_t)regs[i & 3];
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_winapi(uint64_t iterations) {
+    LARGE_INTEGER counter;
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        QueryPerformanceCounter(&counter);
+        value ^= (uint64_t)counter.QuadPart + GetCurrentThreadId() + i;
     }
     g_sink = value;
     return value;
@@ -325,6 +390,146 @@ static NOINLINE uint64_t bench_map(uint64_t iterations) {
 
 typedef uint32_t (*generated_fn)(void);
 
+static void write_generated_block(uint8_t *code, uint32_t value) {
+    code[0] = 0xb8;
+    memcpy(code + 1, &value, sizeof(value));
+    code[5] = 0xc3;
+    memset(code + 6, 0x90, 10);
+}
+
+static NOINLINE uint64_t bench_coldcode(uint64_t iterations) {
+    if (iterations > (1ULL << 20)) {
+        return UINT64_MAX;
+    }
+    size_t size = (size_t)iterations * 16;
+    size = (size + 4095) & ~(size_t)4095;
+    uint8_t *code = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!code) {
+        return UINT64_MAX;
+    }
+    for (uint64_t i = 0; i < iterations; ++i) {
+        write_generated_block(code + i * 16, (uint32_t)i);
+    }
+    DWORD old_protect;
+    FlushInstructionCache(GetCurrentProcess(), code, size);
+    VirtualProtect(code, size, PAGE_EXECUTE_READ, &old_protect);
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value += ((generated_fn)(code + i * 16))();
+    }
+    VirtualFree(code, 0, MEM_RELEASE);
+    g_sink = value;
+    return value;
+}
+
+static generated_fn *wide_targets(void) {
+    static generated_fn targets[4096];
+    static uint8_t *code;
+    if (!code) {
+        size_t size = sizeof(targets) / sizeof(targets[0]) * 16;
+        code = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!code) {
+            return NULL;
+        }
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+            write_generated_block(code + i * 16, (uint32_t)i);
+            targets[i] = (generated_fn)(code + i * 16);
+        }
+        DWORD old_protect;
+        FlushInstructionCache(GetCurrentProcess(), code, size);
+        VirtualProtect(code, size, PAGE_EXECUTE_READ, &old_protect);
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+            g_sink += targets[i]();
+        }
+    }
+    return targets;
+}
+
+static NOINLINE uint64_t bench_dispatch_wide(uint64_t iterations) {
+    generated_fn *targets = wide_targets();
+    if (!targets) {
+        return UINT64_MAX;
+    }
+    uint64_t value = 0;
+    uint32_t state = 1;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        state = state * 1664525U + 1013904223U;
+        value += targets[(state >> 8) & 4095]();
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_flush_data(uint64_t iterations) {
+    static uint8_t *data;
+    if (!data) {
+        data = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!data) {
+            return UINT64_MAX;
+        }
+    }
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        data[i & 4095] = (uint8_t)i;
+        FlushInstructionCache(GetCurrentProcess(), data, 4096);
+        value += data[i & 4095];
+    }
+    g_sink = value;
+    return value;
+}
+
+static HANDLE create_temp_code_file(void) {
+    wchar_t directory[MAX_PATH];
+    wchar_t path[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"c8c", 0, path)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return file;
+    }
+    uint8_t data[64 * 1024];
+    memset(data, 0x90, sizeof(data));
+    write_generated_block(data, 0x12345678U);
+    DWORD written = 0;
+    if (!WriteFile(file, data, sizeof(data), &written, NULL) || written != sizeof(data)) {
+        CloseHandle(file);
+        return INVALID_HANDLE_VALUE;
+    }
+    return file;
+}
+
+static NOINLINE uint64_t bench_readfile_code(uint64_t iterations) {
+    static HANDLE file = INVALID_HANDLE_VALUE;
+    static uint8_t *code;
+    if (file == INVALID_HANDLE_VALUE) {
+        file = create_temp_code_file();
+    }
+    if (!code) {
+        code = VirtualAlloc(NULL, 64 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (file == INVALID_HANDLE_VALUE || !code) {
+        return UINT64_MAX;
+    }
+    uint64_t value = 0;
+    LARGE_INTEGER zero = {0};
+    DWORD old_protect;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        DWORD read = 0;
+        VirtualProtect(code, 64 * 1024, PAGE_READWRITE, &old_protect);
+        SetFilePointerEx(file, zero, NULL, FILE_BEGIN);
+        if (!ReadFile(file, code, 64 * 1024, &read, NULL)) {
+            ExitProcess(6);
+        }
+        FlushInstructionCache(GetCurrentProcess(), code, 6);
+        VirtualProtect(code, 64 * 1024, PAGE_EXECUTE_READ, &old_protect);
+        value += ((generated_fn)code)() + read + i;
+    }
+    g_sink = value;
+    return value;
+}
+
 static NOINLINE uint64_t bench_smc(uint64_t iterations) {
     static uint8_t *code;
     if (!code) {
@@ -337,9 +542,7 @@ static NOINLINE uint64_t bench_smc(uint64_t iterations) {
     DWORD old_protect;
     for (uint64_t i = 0; i < iterations; ++i) {
         VirtualProtect(code, 4096, PAGE_READWRITE, &old_protect);
-        code[0] = 0xb8;
-        *(uint32_t *)(code + 1) = (uint32_t)i;
-        code[5] = 0xc3;
+        write_generated_block(code, (uint32_t)i);
         FlushInstructionCache(GetCurrentProcess(), code, 6);
         VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old_protect);
         value += ((generated_fn)code)();
@@ -360,12 +563,20 @@ static const Scenario g_scenarios[] = {
     {"division", bench_division, 1024},
     {"callret", bench_callret, 1024},
     {"indirect", bench_indirect, 1024},
+    {"branch", bench_branch, 1024},
     {"memory", bench_memory, 1024},
+    {"vector", bench_vector, 1024},
+    {"string", bench_string, 1},
     {"atomic", bench_atomic, 1024},
     {"threads", bench_threads, 1024 * 1024},
     {"tsc", bench_tsc, 1024},
     {"cpuid", bench_cpuid, 64},
+    {"winapi", bench_winapi, 64},
+    {"coldcode", bench_coldcode, 16},
+    {"dispatch-wide", bench_dispatch_wide, 1024},
     {"readfile", bench_readfile, 1},
+    {"readfile-code", bench_readfile_code, 1},
+    {"flush-data", bench_flush_data, 1},
     {"protect", bench_protect, 1},
     {"map", bench_map, 1},
     {"smc", bench_smc, 1},

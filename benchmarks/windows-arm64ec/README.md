@@ -25,11 +25,17 @@ plus p95 comparison table.
 
 - `noop`: harness/timer floor.
 - `integer`, `division`: ALU and expensive integer lowering.
-- `callret`, `indirect`: direct call/return and multi-target indirect dispatch.
-- `memory`: randomized reads and writes over a 32 MiB working set.
+- `callret`, `indirect`, `branch`: direct call/return, multi-target indirect
+  dispatch, and unpredictable conditional branches.
+- `memory`, `vector`, `string`: randomized 32 MiB memory traffic, SSE2 integer
+  work, and repeated 64 KiB copies.
 - `atomic`, `threads`: single-thread atomics and multi-thread translation/runtime pressure.
-- `tsc`, `cpuid`: system/helper-heavy instructions.
-- `readfile`: repeated file reads into data-only guest pages.
+- `tsc`, `cpuid`, `winapi`: system instructions and native API thunk pressure.
+- `coldcode`: create and execute many unique x64 blocks once.
+- `dispatch-wide`: hot random dispatch across 4096 generated x64 targets.
+- `readfile`, `readfile-code`: file reads into data-only pages versus pages
+  containing previously executed x64 code.
+- `flush-data`: instruction-cache flush notifications over data-only pages.
 - `protect`, `map`: virtual-memory notification churn.
 - `smc`: rewrite, flush, protect, and execute generated x64 code every iteration.
 
