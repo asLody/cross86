@@ -17,6 +17,8 @@
 .equ HOST_FP_SAVE, 224
 .equ TAIL_FP_STATE, 248
 .equ TAIL_FLAGS, 256
+.equ LIVE_CALLBACK, 2
+.equ MXCSR_DEFAULT, 0x1f80
 
 #ifdef __arm64ec__
 .macro native_func name
@@ -121,6 +123,10 @@ cross86_dynamic_bitmap_load:
   lsr x12, x12, x16
   tbz x12, #0, 1f
   cbz w11, 2f
+  ldr x16, [x18, #0x1788]
+  ldrb w16, [x16]
+  cmp w16, #LIVE_CALLBACK
+  b.eq cross86_callback_return
   mov x0, x8
 2:
   br x14
@@ -245,15 +251,17 @@ cross86_callback_candidate:
   ldr x16, [x15, #0x20]
   ldr w16, [x16]
   cbnz w16, cross86_regular_entry
-  mov w16, #1
+  ldr w11, [x28, #GUEST_MXCSR]
+  bic w16, w11, #0x3f
+  mov w12, #MXCSR_DEFAULT
+  cmp w16, w12
+  b.ne cross86_regular_entry
+  mov w16, #LIVE_CALLBACK
   strh w16, [x15]
   mov x23, sp
   ldr x16, [x15, #0x8]
   mov sp, x16
   sub sp, sp, #HOST_SAVE_FRAME
-  mrs x10, fpcr
-  mrs x11, fpsr
-  stp x10, x11, [sp, #HOST_FP_SAVE]
   str xzr, [sp, #240]
   ldr x17, [x28, #CALLRET_STACK_PTR]
   ldr w10, [x28, #GUEST_FLAGS]
@@ -261,23 +269,19 @@ cross86_callback_candidate:
   lsl w24, w24, #4
   ubfx w9, w10, #2, #1
   eor w9, w9, #1
-  ldr w11, [x28, #GUEST_MXCSR]
-  mrs x10, fpcr
-  ubfx w16, w11, #13, #2
-  rbit w16, w16
-  lsr w16, w16, #30
-  bfi x10, x16, #22, #2
-  lsr w16, w11, #15
-  bfi x10, x16, #24, #1
-  msr fpcr, x10
-  and w10, w11, #1
-  ubfx w16, w11, #2, #4
-  orr w10, w10, w16, lsl #1
-  ubfx w16, w11, #1, #1
-  orr w10, w10, w16, lsl #7
-  msr fpsr, x10
   msr nzcv, x14
   br x13
+
+cross86_callback_return:
+  ldr x15, [x18, #0x1788]
+  strh wzr, [x15]
+  ldr x16, [x15, #0x20]
+  ldr w16, [x16]
+  cbnz w16, ExitFunctionSuspendPoint
+  mov x0, x8
+  mov sp, x23
+  mov x9, x13
+  b cross86_exit_to_ec
 
 cross86_regular_entry:
   mov x12, sp
