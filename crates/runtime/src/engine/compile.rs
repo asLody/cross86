@@ -10,6 +10,7 @@ use crate::cache::CacheKey;
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
 use crate::sync::SpinMutex;
+use crate::telemetry::Cross86Telemetry;
 
 /// Frontend view handed to one compilation. Executable mappings are stable
 /// under the engine's compilation guard, so repeated block discovery can
@@ -98,6 +99,13 @@ where
             .code_heap
             .publish(output.code_words())
             .map_err(EngineError::CodeHeapPublish)?;
+        if Cross86Telemetry.is_enabled() {
+            Cross86Telemetry.publish_heap_state(
+                published.len_bytes as usize,
+                published.generation,
+                self.code_heap.retired_count(),
+            );
+        }
         let templates = output.entrypoints();
         if templates.is_empty()
             || templates[0].guest_rip != guest_start
@@ -220,6 +228,7 @@ where
                 smc_tracker: self.smc_tracker.as_ref(),
                 protect_code_reads: true,
             };
+            Cross86Telemetry.increment(&Cross86Telemetry.compile_instruction_attempts);
             let compiled = self
                 .backend
                 .compile_in(request, &source, context)
@@ -230,6 +239,7 @@ where
             let mut compiled = Some(compiled);
             let _cache_read = self.cache.read_guard();
             if self.cache.generation() != generation {
+                Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
                 continue;
             }
             let (publish_result, _) = self.cache.publish_unit_with(
@@ -253,8 +263,10 @@ where
                 },
             );
             return if publish_result.inserted {
+                Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
                 Ok(BlockOrigin::Compiled(primary_block))
             } else {
+                Cross86Telemetry.increment(&Cross86Telemetry.compile_kept_existing);
                 Ok(BlockOrigin::Cached(publish_result.primary))
             };
         }
@@ -275,6 +287,7 @@ where
             smc_tracker: self.smc_tracker.as_ref(),
             protect_code_reads: false,
         };
+        Cross86Telemetry.increment(&Cross86Telemetry.compile_ephemeral_attempts);
         let compiled = self
             .backend
             .compile_in(request, &source, context)
@@ -313,6 +326,7 @@ where
             smc_tracker: self.smc_tracker.as_ref(),
             protect_code_reads: true,
         };
+        Cross86Telemetry.increment(&Cross86Telemetry.compile_unit_attempts);
         let mut compiled = self
             .backend
             .compile_in(compile_request, &source, context)
@@ -323,6 +337,7 @@ where
         let primary_entry_addr = primary_block.entry_addr();
         let _cache_read = self.cache.read_guard();
         if self.cache.generation() != cache_generation {
+            Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
             return Ok(UnitPublishOutcome::Invalidated);
         }
         let (publish_result, _retired_units) = self.cache.publish_unit_with(
@@ -342,6 +357,7 @@ where
             },
         );
         if !publish_result.inserted {
+            Cross86Telemetry.increment(&Cross86Telemetry.compile_kept_existing);
             return Ok(UnitPublishOutcome::KeptExisting {
                 existing_primary: publish_result.primary.block,
             });
@@ -349,6 +365,7 @@ where
 
         self.backend
             .on_block_published(compiled, primary_entry_addr);
+        Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
         Ok(UnitPublishOutcome::Inserted { primary_block })
     }
 }

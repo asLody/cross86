@@ -19,3 +19,4 @@
 .ascii " -export:ThreadInit,@18"
 .ascii " -export:ThreadTerm,@19"
 .ascii " -export:UpdateProcessorInformation,@20"
+.ascii " -export:Cross86Telemetry,DATA,@21"

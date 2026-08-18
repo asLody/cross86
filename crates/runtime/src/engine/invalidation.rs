@@ -3,6 +3,7 @@ use crate::backend::{Backend, CodeValidation, Frontend};
 use crate::block::{CodeVersion, CompiledUnit, GuestRange};
 use crate::cache::{CacheKey, CachedUnit};
 use crate::engine::Engine;
+use crate::telemetry::Cross86Telemetry;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -190,6 +191,8 @@ where
             tracker.lock().clear();
         }
         self.invalidate_callret_stacks();
+        Cross86Telemetry.increment(&Cross86Telemetry.global_invalidate_requests);
+        Cross86Telemetry.add(&Cross86Telemetry.global_invalidate_removed, removed);
         removed
     }
 
@@ -207,6 +210,8 @@ where
         if removed != 0 {
             self.invalidate_callret_stacks();
         }
+        Cross86Telemetry.increment(&Cross86Telemetry.range_invalidate_requests);
+        Cross86Telemetry.add(&Cross86Telemetry.range_invalidate_removed, removed);
         removed
     }
 
@@ -255,6 +260,8 @@ where
             },
         );
         let removed = retired.len();
+        Cross86Telemetry.increment(&Cross86Telemetry.smc_events);
+        Cross86Telemetry.add(&Cross86Telemetry.smc_removed, removed);
         debug_assert_eq!(images.len(), removed);
         for (unit, image) in retired.into_iter().zip(images) {
             self.finish_retired_unit(&unit);
@@ -275,6 +282,7 @@ where
         let Some(cached) = cached else {
             return;
         };
+        Cross86Telemetry.increment(&Cross86Telemetry.smc_reused);
         let primary = cached.unit.primary_block();
         let _ = self.cache.publish_unit_with(
             cached.domain,
@@ -311,6 +319,9 @@ where
                 }
             },
         );
+        let removed = retired.len();
+        Cross86Telemetry.increment(&Cross86Telemetry.code_mismatch_events);
+        Cross86Telemetry.add(&Cross86Telemetry.code_mismatch_removed, removed);
         for unit in retired {
             let image = unit.unit.code_version().map(CodeImage::from_version);
             self.finish_retired_unit(&unit);

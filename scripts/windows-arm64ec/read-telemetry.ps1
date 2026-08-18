@@ -1,0 +1,159 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ProcessName,
+    [int]$DurationSeconds = 60,
+    [int]$IntervalMilliseconds = 500,
+    [Parameter(Mandatory = $true)]
+    [UInt64]$TelemetryRva,
+    [string]$OutputPath = 'C:\cross86\traces\cross86-telemetry.csv'
+)
+
+$ErrorActionPreference = 'Stop'
+
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class Cross86TelemetryNative {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadProcessMemory(
+        IntPtr process, IntPtr address, byte[] buffer, UIntPtr size, out UIntPtr read);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool WriteProcessMemory(
+        IntPtr process, IntPtr address, byte[] buffer, UIntPtr size, out UIntPtr written);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+
+$names = @(
+    'version',
+    'enabled',
+    'compile_unit_attempts',
+    'compile_instruction_attempts',
+    'compile_ephemeral_attempts',
+    'compile_code_bytes',
+    'compile_inserted',
+    'compile_kept_existing',
+    'compile_invalidated',
+    'range_invalidate_requests',
+    'range_invalidate_removed',
+    'global_invalidate_requests',
+    'global_invalidate_removed',
+    'smc_events',
+    'smc_removed',
+    'code_mismatch_events',
+    'code_mismatch_removed',
+    'smc_reused',
+    'heap_generation',
+    'heap_retired_regions'
+)
+$counterFirst = 2
+$counterLast = 17
+$processAccess = 0x1038
+
+function Read-Telemetry([IntPtr]$Handle, [IntPtr]$Address) {
+    $bytes = [byte[]]::new($names.Count * 8)
+    $read = [UIntPtr]::Zero
+    if (![Cross86TelemetryNative]::ReadProcessMemory(
+            $Handle, $Address, $bytes, [UIntPtr]::new($bytes.Length), [ref]$read) -or
+        $read.ToUInt64() -ne $bytes.Length) {
+        throw "ReadProcessMemory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    $values = [UInt64[]]::new($names.Count)
+    for ($index = 0; $index -lt $names.Count; $index++) {
+        $values[$index] = [BitConverter]::ToUInt64($bytes, $index * 8)
+    }
+    $values
+}
+
+function Write-U64([IntPtr]$Handle, [IntPtr]$Address, [UInt64]$Value) {
+    $bytes = [BitConverter]::GetBytes($Value)
+    $written = [UIntPtr]::Zero
+    if (![Cross86TelemetryNative]::WriteProcessMemory(
+            $Handle, $Address, $bytes, [UIntPtr]::new(8), [ref]$written) -or
+        $written.ToUInt64() -ne 8) {
+        throw "WriteProcessMemory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+}
+
+$target = Get-Process -Name $ProcessName |
+    Sort-Object WorkingSet64 -Descending |
+    Select-Object -First 1
+$remoteModule = $target.Modules |
+    Where-Object ModuleName -eq 'cross86jit64se.dll' |
+    Select-Object -First 1
+if ($null -eq $remoteModule) {
+    throw "cross86jit64se.dll is not loaded in PID $($target.Id)"
+}
+
+$handle = [IntPtr]::Zero
+$remoteTelemetry = $null
+try {
+    $remoteTelemetry = [IntPtr]::new(
+        $remoteModule.BaseAddress.ToInt64() + [int64]$TelemetryRva)
+
+    $handle = [Cross86TelemetryNative]::OpenProcess(
+        $processAccess, $false, [uint32]$target.Id)
+    if ($handle -eq [IntPtr]::Zero) {
+        throw "OpenProcess failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+
+    $initial = Read-Telemetry $handle $remoteTelemetry
+    if ($initial[0] -ne 1) {
+        throw "unsupported telemetry version at RVA 0x$($TelemetryRva.ToString('X')): $($initial[0])"
+    }
+    Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 0
+    for ($index = $counterFirst; $index -lt $names.Count; $index++) {
+        Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + $index * 8)) 0
+    }
+    Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 1
+
+    $previous = Read-Telemetry $handle $remoteTelemetry
+    $previousCpu = $target.CPU
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $previousTime = 0.0
+    $rows = [Collections.Generic.List[object]]::new()
+
+    while ($clock.Elapsed.TotalSeconds -lt $DurationSeconds) {
+        Start-Sleep -Milliseconds $IntervalMilliseconds
+        $target = Get-Process -Id $target.Id
+        $values = Read-Telemetry $handle $remoteTelemetry
+        $now = $clock.Elapsed.TotalSeconds
+        $elapsed = $now - $previousTime
+        $row = [ordered]@{
+            seconds = [math]::Round($now, 3)
+            cpu_percent = [math]::Round(($target.CPU - $previousCpu) / $elapsed * 100, 1)
+            working_set_mb = [math]::Round($target.WorkingSet64 / 1MB)
+            private_mb = [math]::Round($target.PrivateMemorySize64 / 1MB)
+        }
+        for ($index = $counterFirst; $index -le $counterLast; $index++) {
+            $row[$names[$index]] = $values[$index] - $previous[$index]
+        }
+        $row['heap_generation'] = $values[18]
+        $row['heap_retired_regions'] = $values[19]
+        $rows.Add([pscustomobject]$row)
+        $previous = $values
+        $previousCpu = $target.CPU
+        $previousTime = $now
+    }
+
+    $directory = Split-Path $OutputPath
+    if ($directory) {
+        New-Item -ItemType Directory -Force $directory | Out-Null
+    }
+    $rows | Export-Csv -NoTypeInformation -Encoding utf8 $OutputPath
+    Write-Output "PID=$($target.Id) SAMPLES=$($rows.Count) OUTPUT=$OutputPath"
+} finally {
+    if ($handle -ne [IntPtr]::Zero) {
+        if ($null -ne $remoteTelemetry) {
+            Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 0
+        }
+        [Cross86TelemetryNative]::CloseHandle($handle) | Out-Null
+    }
+}

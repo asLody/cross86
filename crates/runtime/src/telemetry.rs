@@ -1,0 +1,122 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub const TELEMETRY_VERSION: u64 = 1;
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct Telemetry {
+    pub version: AtomicU64,
+    pub enabled: AtomicU64,
+    pub compile_unit_attempts: AtomicU64,
+    pub compile_instruction_attempts: AtomicU64,
+    pub compile_ephemeral_attempts: AtomicU64,
+    pub compile_code_bytes: AtomicU64,
+    pub compile_inserted: AtomicU64,
+    pub compile_kept_existing: AtomicU64,
+    pub compile_invalidated: AtomicU64,
+    pub range_invalidate_requests: AtomicU64,
+    pub range_invalidate_removed: AtomicU64,
+    pub global_invalidate_requests: AtomicU64,
+    pub global_invalidate_removed: AtomicU64,
+    pub smc_events: AtomicU64,
+    pub smc_removed: AtomicU64,
+    pub code_mismatch_events: AtomicU64,
+    pub code_mismatch_removed: AtomicU64,
+    pub smc_reused: AtomicU64,
+    pub heap_generation: AtomicU64,
+    pub heap_retired_regions: AtomicU64,
+}
+
+impl Telemetry {
+    pub const fn new() -> Self {
+        Self {
+            version: AtomicU64::new(TELEMETRY_VERSION),
+            enabled: AtomicU64::new(0),
+            compile_unit_attempts: AtomicU64::new(0),
+            compile_instruction_attempts: AtomicU64::new(0),
+            compile_ephemeral_attempts: AtomicU64::new(0),
+            compile_code_bytes: AtomicU64::new(0),
+            compile_inserted: AtomicU64::new(0),
+            compile_kept_existing: AtomicU64::new(0),
+            compile_invalidated: AtomicU64::new(0),
+            range_invalidate_requests: AtomicU64::new(0),
+            range_invalidate_removed: AtomicU64::new(0),
+            global_invalidate_requests: AtomicU64::new(0),
+            global_invalidate_removed: AtomicU64::new(0),
+            smc_events: AtomicU64::new(0),
+            smc_removed: AtomicU64::new(0),
+            code_mismatch_events: AtomicU64::new(0),
+            code_mismatch_removed: AtomicU64::new(0),
+            smc_reused: AtomicU64::new(0),
+            heap_generation: AtomicU64::new(0),
+            heap_retired_regions: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed) != 0
+    }
+
+    #[inline]
+    pub(crate) fn increment(&self, counter: &AtomicU64) {
+        if self.is_enabled() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, counter: &AtomicU64, value: usize) {
+        if self.is_enabled() {
+            counter.fetch_add(value as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn publish_heap_state(
+        &self,
+        code_bytes: usize,
+        generation: u64,
+        retired_regions: usize,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.compile_code_bytes
+            .fetch_add(code_bytes as u64, Ordering::Relaxed);
+        self.heap_generation.store(generation, Ordering::Relaxed);
+        self.heap_retired_regions
+            .store(retired_regions as u64, Ordering::Relaxed);
+    }
+}
+
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static Cross86Telemetry: Telemetry = Telemetry::new();
+
+#[cfg(test)]
+mod tests {
+    use super::Telemetry;
+    use core::mem::{offset_of, size_of};
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn exported_layout_is_stable() {
+        assert_eq!(size_of::<Telemetry>(), 20 * 8);
+        assert_eq!(offset_of!(Telemetry, enabled), 8);
+        assert_eq!(offset_of!(Telemetry, heap_retired_regions), 19 * 8);
+    }
+
+    #[test]
+    fn counters_are_inert_until_enabled() {
+        let telemetry = Telemetry::new();
+        telemetry.increment(&telemetry.compile_unit_attempts);
+        assert_eq!(telemetry.compile_unit_attempts.load(Ordering::Relaxed), 0);
+
+        telemetry.enabled.store(1, Ordering::Relaxed);
+        telemetry.increment(&telemetry.compile_unit_attempts);
+        telemetry.add(&telemetry.compile_code_bytes, 64);
+        assert_eq!(telemetry.compile_unit_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.compile_code_bytes.load(Ordering::Relaxed), 64);
+    }
+}

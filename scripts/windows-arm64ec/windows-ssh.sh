@@ -7,6 +7,7 @@ identity="${CROSS86_WINDOWS_SSH_KEY:-}"
 remote_root="${CROSS86_WINDOWS_ROOT:-C:\cross86}"
 vm_name="${CROSS86_WINDOWS_VM_NAME:-Windows 11}"
 target="$user@$host"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 ssh_args=(
   -o BatchMode=yes
@@ -44,6 +45,7 @@ commands:
   unmap <image.exe>         restore the system translator for one image
   dumps [count]             list recent cross86 crash dumps
   dump-analyze [path]       run cdb on a dump (defaults to newest non-empty dump)
+  telemetry <name> [sec]    sample exported cross86 counters (default: 60s)
 EOF
 }
 
@@ -98,6 +100,22 @@ ps_literal() {
   local value="$1"
   value=${value//\'/\'\'}
   printf "'%s'" "$value"
+}
+
+find_llvm_readobj() {
+  local candidate
+  if [[ -n "${LLVM_MINGW_ROOT:-}" ]]; then
+    candidate="$LLVM_MINGW_ROOT/bin/llvm-readobj"
+    [[ -x "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if candidate="$(command -v llvm-readobj 2>/dev/null)"; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  for candidate in "$repo_root"/../llvm-mingw-*/bin/llvm-readobj; do
+    [[ -x "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  return 1
 }
 
 require_image() {
@@ -232,6 +250,45 @@ case "$command" in
       if (!(Test-Path \$cdb)) { throw 'cdb not found' }
       & \$cdb -z \$dump -c '.ecxr; r; kv 30; lm m cross86jit64se; q'
     "
+    ;;
+  telemetry)
+    [[ $# -ge 1 && $# -le 2 ]] || { usage >&2; exit 2; }
+    process_name="$1"
+    duration="${2:-60}"
+    [[ "$process_name" =~ ^[A-Za-z0-9_.-]+$ ]] || {
+      echo "invalid process name: $process_name" >&2
+      exit 2
+    }
+    [[ "$duration" =~ ^[1-9][0-9]*$ ]] || {
+      echo "invalid duration: $duration" >&2
+      exit 2
+    }
+    local_dll="${CROSS86_WINDOWS_DLL:-$repo_root/target/arm64ec-pc-windows-msvc/${CROSS86_WINDOWS_PROFILE:-release-dev}/xtajit64se.dll}"
+    [[ -f "$local_dll" ]] || {
+      echo "local ARM64EC DLL not found: $local_dll" >&2
+      exit 2
+    }
+    llvm_readobj="$(find_llvm_readobj)" || {
+      echo "llvm-readobj not found; set LLVM_MINGW_ROOT" >&2
+      exit 127
+    }
+    telemetry_rva="$("$llvm_readobj" --coff-exports "$local_dll" | awk '
+      $1 == "Name:" && $2 == "Cross86Telemetry" { found = 1; next }
+      found && $1 == "RVA:" { print $2; exit }
+    ')"
+    [[ "$telemetry_rva" =~ ^0x[0-9A-Fa-f]+$ ]] || {
+      echo "Cross86Telemetry export not found in $local_dll" >&2
+      exit 2
+    }
+    remote_script="${remote_root//\\//}/read-telemetry.ps1"
+    scp "${ssh_args[@]}" \
+      "$repo_root/scripts/windows-arm64ec/read-telemetry.ps1" \
+      "$target:$remote_script"
+    ps_run "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+      & $(ps_literal "$remote_root\read-telemetry.ps1") \
+      -ProcessName $(ps_literal "$process_name") \
+      -DurationSeconds $duration \
+      -TelemetryRva $telemetry_rva"
     ;;
   -h|--help|help|'')
     usage
