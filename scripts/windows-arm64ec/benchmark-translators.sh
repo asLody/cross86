@@ -63,8 +63,17 @@ select_engine() {
 run_one() {
   local engine="$1"
   local scenario="$2"
+  local iterations="${3:-}"
+  local workload="--duration-ms $duration_ms"
+  if [[ -n "$iterations" ]]; then
+    workload="--iterations $iterations"
+  fi
   "$ssh_tool" exec cmd.exe /d /s /c \
-    "$remote_exe --engine $engine --scenario $scenario --duration-ms $duration_ms --threads $threads"
+    "$remote_exe --engine $engine --scenario $scenario $workload --threads $threads"
+}
+
+json_iterations() {
+  sed -n 's/.*"iterations":\([0-9][0-9]*\).*/\1/p'
 }
 
 write_metadata() {
@@ -95,9 +104,11 @@ run_matrix() {
   local timestamp
   local result_dir
   local output_file
+  local calibration_file
   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
   result_dir="$root/target/benchmarks/windows-arm64ec"
   output_file="$result_dir/$timestamp.jsonl"
+  calibration_file="$result_dir/$timestamp.calibration.jsonl"
   mkdir -p "$result_dir"
   write_metadata "$result_dir/$timestamp.meta.json"
 
@@ -115,14 +126,30 @@ run_matrix() {
     selected=("$scenario_filter")
   fi
 
-  for engine in "${engines[@]}"; do
-    select_engine "$engine"
-    for scenario in "${selected[@]}"; do
+  for scenario in "${selected[@]}"; do
+    local common_iterations=""
+    for engine in "${engines[@]}"; do
+      select_engine "$engine"
+      row="$(run_one "$engine" "$scenario" | tr -d '\r' | grep '^{' | tail -1)"
+      [[ -n "$row" ]] || { echo "missing calibration result for $engine/$scenario" >&2; exit 1; }
+      printf '%s\n' "$row" >>"$calibration_file"
+      iterations="$(printf '%s\n' "$row" | json_iterations)"
+      [[ "$iterations" =~ ^[1-9][0-9]*$ ]] || {
+        echo "invalid calibration iterations for $engine/$scenario" >&2
+        exit 1
+      }
+      if [[ -z "$common_iterations" || "$iterations" -lt "$common_iterations" ]]; then
+        common_iterations="$iterations"
+      fi
+    done
+
+    for engine in "${engines[@]}"; do
+      select_engine "$engine"
       for ((i = 0; i < warmups; ++i)); do
-        run_one "$engine" "$scenario" >/dev/null
+        run_one "$engine" "$scenario" "$common_iterations" >/dev/null
       done
       for ((i = 0; i < samples; ++i)); do
-        row="$(run_one "$engine" "$scenario" | tr -d '\r' | grep '^{' | tail -1)"
+        row="$(run_one "$engine" "$scenario" "$common_iterations" | tr -d '\r' | grep '^{' | tail -1)"
         [[ -n "$row" ]] || { echo "missing JSON result for $engine/$scenario" >&2; exit 1; }
         printf '%s\n' "$row" | tee -a "$output_file"
       done
@@ -131,6 +158,7 @@ run_matrix() {
   restore_mapping
   trap - EXIT INT TERM
   python3 "$root/scripts/windows-arm64ec/summarize-translator-bench.py" "$output_file"
+  echo "calibration=$calibration_file"
   echo "results=$output_file"
 }
 

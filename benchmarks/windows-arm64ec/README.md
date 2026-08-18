@@ -19,7 +19,9 @@ CROSS86_BENCH_DURATION_MS=250 CROSS86_BENCH_SAMPLES=3 \
 The runner restores the benchmark image to the system translator after a full
 matrix, including failed runs. It does not change mappings for Steam, GTA, or
 other applications. Each matrix writes raw JSONL, VM/DLL metadata, and a median
-plus p95 comparison table.
+plus p95 comparison table. Each scenario is calibrated once per translator;
+both translators then run the smaller common iteration count for every measured
+sample. The calibration rows are retained separately.
 
 ## Scenario Coverage
 
