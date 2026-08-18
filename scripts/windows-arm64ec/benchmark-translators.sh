@@ -31,7 +31,7 @@ scenarios=(
   noop integer division callret indirect branch memory vector string atomic threads
   tsc cpuid winapi winapi-qpc winapi-threadid coldcode dispatch-wide
   native-leaf native-indirect native-fp-control native-fp-status native-threaded
-  native-args native-roundtrip
+  native-args native-roundtrip native-callback-loop
   readfile readfile-code flush-data protect map smc
 )
 

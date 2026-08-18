@@ -24,6 +24,9 @@ typedef uint64_t (*native_args_fn)(
     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7
 );
 typedef uint64_t (*native_roundtrip_fn)(bench_fn callback, uint64_t value);
+typedef uint64_t (*native_callback_loop_fn)(
+    bench_fn callback, uint64_t value, uint64_t iterations
+);
 
 static volatile uint64_t g_sink;
 static const char *g_engine = "unknown";
@@ -32,6 +35,7 @@ static native_leaf_fn g_native_leaf;
 static native_leaf_fn g_native_leaf_alt;
 static native_args_fn g_native_args;
 static native_roundtrip_fn g_native_roundtrip;
+static native_callback_loop_fn g_native_callback_loop;
 
 static int load_native_helper(void) {
     HMODULE module = LoadLibraryW(L"translator-bench-native.dll");
@@ -44,7 +48,11 @@ static int load_native_helper(void) {
     g_native_args = (native_args_fn)GetProcAddress(module, "cross86_bench_native_args");
     g_native_roundtrip =
         (native_roundtrip_fn)GetProcAddress(module, "cross86_bench_native_roundtrip");
-    return g_native_leaf && g_native_leaf_alt && g_native_args && g_native_roundtrip;
+    g_native_callback_loop = (native_callback_loop_fn)GetProcAddress(
+        module, "cross86_bench_native_callback_loop"
+    );
+    return g_native_leaf && g_native_leaf_alt && g_native_args && g_native_roundtrip &&
+           g_native_callback_loop;
 }
 
 static uint64_t qpc_ns(LARGE_INTEGER ticks, LARGE_INTEGER frequency) {
@@ -454,6 +462,14 @@ static NOINLINE uint64_t bench_native_roundtrip(uint64_t iterations) {
     return value;
 }
 
+static NOINLINE uint64_t bench_native_callback_loop(uint64_t iterations) {
+    uint64_t value = g_native_callback_loop(
+        bench_native_callback_target, g_sink, iterations
+    );
+    g_sink = value;
+    return value;
+}
+
 static HANDLE create_temp_data_file(void) {
     wchar_t directory[MAX_PATH];
     wchar_t path[MAX_PATH];
@@ -738,6 +754,7 @@ static const Scenario g_scenarios[] = {
     {"native-threaded", bench_native_threaded, 1024 * 1024},
     {"native-args", bench_native_args, 64},
     {"native-roundtrip", bench_native_roundtrip, 64},
+    {"native-callback-loop", bench_native_callback_loop, 64},
     {"coldcode", bench_coldcode, 16},
     {"dispatch-wide", bench_dispatch_wide, 1024},
     {"readfile", bench_readfile, 1},

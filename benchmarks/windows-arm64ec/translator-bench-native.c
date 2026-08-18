@@ -41,3 +41,14 @@ EXPORT NOINLINE uint64_t cross86_bench_native_roundtrip(
 ) {
     return callback(value) + 0x94d049bb133111ebULL;
 }
+
+EXPORT NOINLINE uint64_t cross86_bench_native_callback_loop(
+    x64_callback_fn callback,
+    uint64_t value,
+    uint64_t iterations
+) {
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = callback(value ^ i);
+    }
+    return value;
+}
