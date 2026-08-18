@@ -46,6 +46,8 @@ commands:
   dumps [count]             list recent cross86 crash dumps
   dump-analyze [path]       run cdb on a dump (defaults to newest non-empty dump)
   telemetry <name> [sec]    sample exported cross86 counters (default: 60s)
+  gta-debug-start [sec]     start GTA with a reserved CPU and circular ETW trace
+  gta-debug-stop            stop ETW tracing without terminating GTA
 EOF
 }
 
@@ -289,6 +291,84 @@ case "$command" in
       -ProcessName $(ps_literal "$process_name") \
       -DurationSeconds $duration \
       -TelemetryRva $telemetry_rva"
+    ;;
+  gta-debug-start)
+    [[ $# -le 1 ]] || { usage >&2; exit 2; }
+    timeout="${1:-180}"
+    [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || {
+      echo "invalid timeout: $timeout" >&2
+      exit 2
+    }
+    ps_run "
+      \$ErrorActionPreference = 'Stop'
+      \$selector = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Wow64\amd64'
+      \$mapping = Get-ItemProperty \$selector
+      foreach (\$image in 'GTAVLauncher.exe','GTA5.exe') {
+        if (\$mapping.\$image -ne 'cross86jit64se.dll') {
+          throw \"\$image is not mapped to cross86jit64se.dll\"
+        }
+      }
+
+      \$traceRoot = $(ps_literal "$remote_root\traces")
+      \$trace = Join-Path \$traceRoot 'cross86-cswitch.etl'
+      \$marker = Join-Path \$traceRoot 'cross86-cswitch.active'
+      \$xperf = 'C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe'
+      New-Item -ItemType Directory -Force \$traceRoot | Out-Null
+      Remove-Item -Force -ErrorAction SilentlyContinue \$trace,\$marker
+      & \$xperf -on PROC_THREAD+LOADER+CSWITCH+DISPATCHER \
+        -stackwalk CSwitch+ReadyThread -f \$trace \
+        -MaxFile 256 -FileMode Circular -FlushTimer 1
+      if (\$LASTEXITCODE -ne 0) { throw 'could not start circular ETW trace' }
+      Set-Content -Path \$marker -Value \$PID
+
+      try {
+        Start-ScheduledTask -TaskName 'Cross86GTA'
+        \$deadline = [DateTime]::UtcNow.AddSeconds($timeout)
+        do {
+          Start-Sleep -Milliseconds 250
+          \$gta = Get-Process -Name GTA5 -ErrorAction SilentlyContinue |
+            Sort-Object StartTime -Descending | Select-Object -First 1
+        } until (\$gta -or [DateTime]::UtcNow -ge \$deadline)
+        if (!\$gta) { throw 'GTA5 did not start before the timeout' }
+
+        \$cpuCount = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+        \$usableCpuCount = [Math]::Max(1, \$cpuCount - 1)
+        \$affinity = [IntPtr]((1L -shl \$usableCpuCount) - 1)
+        \$gta.PriorityClass = 'BelowNormal'
+        \$gta.ProcessorAffinity = \$affinity
+        \$translator = \$gta.Modules |
+          Where-Object ModuleName -eq 'cross86jit64se.dll' | Select-Object -First 1
+        if (!\$translator) { throw 'GTA5 did not load cross86jit64se.dll' }
+        Write-Output ('PID=' + \$gta.Id)
+        Write-Output ('AFFINITY=0x' + \$affinity.ToInt64().ToString('X'))
+        Write-Output ('PRIORITY=' + \$gta.PriorityClass)
+        Write-Output ('TRACE=' + \$trace)
+      } catch {
+        & \$xperf -stop 2>\$null
+        Remove-Item -Force -ErrorAction SilentlyContinue \$marker
+        throw
+      }
+    "
+    ;;
+  gta-debug-stop)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    ps_run "
+      \$traceRoot = $(ps_literal "$remote_root\traces")
+      \$trace = Join-Path \$traceRoot 'cross86-cswitch.etl'
+      \$marker = Join-Path \$traceRoot 'cross86-cswitch.active'
+      \$xperf = 'C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe'
+      if (Test-Path \$marker) {
+        & \$xperf -stop 2>\$null
+        Remove-Item -Force -ErrorAction SilentlyContinue \$marker
+      }
+      if (Test-Path \$trace) {
+        \$file = Get-Item \$trace
+        Write-Output ('TRACE=' + \$file.FullName)
+        Write-Output ('BYTES=' + \$file.Length)
+      } else {
+        Write-Output 'TRACE=missing'
+      }
+    "
     ;;
   -h|--help|help|'')
     usage
