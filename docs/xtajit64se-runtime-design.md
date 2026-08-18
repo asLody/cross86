@@ -29,17 +29,22 @@ to `Runtime::AcquireShared` and `Runtime::ReleaseShared`.
 The hot dispatch path is layered rather than a single process-wide map lookup.
 
 1. `Export::BeginSimulation` (`0x18001efb8`) enters on the emulator stack and
-   first probes a compact L0 availability bitmap.
-2. `Export::DispatchJump` (`0x18001e7c0`) and the begin path use a four-way
-   indirect branch target cache associated with the guest thread/CPU area.
-3. Cached targets are validated against a publication epoch before transfer.
-4. `Runtime::IbtcLookupAndDispatch` (`0x180019e00`),
+   reaches the same dispatch core as translated block-to-block jumps.
+2. `Export::DispatchJump` (`0x18001e7c0`) indexes a thread-local four-way L0
+   set with fourteen guest-PC bits. Each entry is a `{guest_pc, host_target}`
+   pair. A non-first hit is promoted to the first way.
+3. Before transferring to an L0 target, dispatch acquire-loads pending state
+   and checks the thread epoch snapshot against the global publication epoch.
+4. An L0 miss can probe a second optional four-way IBTC. A hit is inserted into
+   L0; the secondary cache uses empty/sentinel entries and a rotating
+   replacement counter.
+5. `Runtime::IbtcLookupAndDispatch` (`0x180019e00`),
    `Runtime::IbtcDispatchLookup` (`0x180019f24`), and
    `Runtime::DispatchProbeViaIbtc` (`0x18001a034`) handle progressively slower
    probes.
-5. Epoch disagreement exits through `Runtime::EpochContendedExit`
+6. Epoch disagreement exits through `Runtime::EpochContendedExit`
    (`0x180021ca0`) or `Runtime::EpochChangedExit` (`0x180021d48`).
-6. `GuestThread::UpdatePublishEpoch` (`0x180045258`) publishes the accepted
+7. `GuestThread::UpdatePublishEpoch` (`0x180045258`) publishes the accepted
    epoch into thread state.
 
 The important property is that normal dispatch validates thread-local cached
@@ -69,6 +74,53 @@ xtajit maintains more than one index over published code:
 The page index stores entries with guest PC, guest mode, coverage metadata, and
 an unlinkable published-code record. Tombstoned entries are skipped and removed
 from bucket chains during walks.
+
+## Translation And Publication
+
+Cold translation is single-flight per guest PC and guest mode.
+`Runtime::FindOrCreatePendingTranslation` (`0x180033f98`) searches an observed
+2000-entry pending-translation array. The first thread becomes the owner; later
+threads attach event-backed waiter records to the existing entry instead of
+compiling the same block concurrently.
+
+Before compiling, `Translate::TryReuseTranslatedBlock` (`0x1800385e0`) probes
+the alternate parked cache family selected by guest mode and page compatibility.
+A valid candidate is removed from the parked backend, inserted into the main
+published backend, retained, and returned. A stale candidate is logically
+unlinked.
+
+New publication is split across several stages:
+
+- `Translate::PublishTranslatedBlock` (`0x1800575f0`) reserves a guest-PC cache
+  slot with sentinel `0xffe`, allocates aligned host-code storage, and drives
+  commit/patching.
+- `Translate::CommitPublishedBlockRecord` (`0x180036f30`) wires the raw block,
+  callable entry, retain-prefix anchor, callback stub, and page-map metadata.
+- `TranslationProcess::InsertPublishedBlockPageMapEntry` (`0x180036838`)
+  inserts a 0x28-byte node containing hash link, block header, guest range/key,
+  page/protection state, and guest mode.
+- `PublishedCodeHost::RegisterBlockEntriesForThread` (`0x180044d10`) registers
+  process entries and mirrors usable entries into a thread-local dispatch
+  callback cache.
+- Publication returns an epoch cookie; the thread accepts it through
+  `GuestThread::UpdatePublishEpoch` before executing the target.
+
+The pending table, parked families, and publication sentinel solve three
+different races: duplicate compilation, protection-state incompatibility, and
+partially visible publication.
+
+## Code Lifetime
+
+Host code is managed in 16 KiB pages. `TranslationProcess::RetainCodePages`
+(`0x180044748`) increments a per-page retain count; first retain queues page
+state work. `TranslationProcess::ReleaseCodePages` (`0x180045ee0`) decrements
+the count and queues zero-count pages for deferred cleanup instead of freeing
+them inline with unlink.
+
+`Runtime::PublishedBlockStateReleaseWorker` (`0x180031ce0`) and
+`Runtime::RunPublishedBlockStateDeferredReleaseLoop` (`0x180032428`) drain this
+work on a runtime worker path. Logical invalidation, dispatch-cache rejection,
+and physical code-page reuse are therefore distinct phases.
 
 ## Range Invalidation
 
@@ -227,7 +279,8 @@ benchmark result before the next step is committed.
 - Exact ownership and memory-order contract of the sixteen lock stripes.
 - Whether the page hash modulus is configuration-dependent.
 - The threshold and fallback behavior used by large invalidate batches.
-- Exact L0 bitmap and four-way IBTC replacement policy.
+- Exact sizing and replacement policy outside the observed four-way L0 and
+  secondary IBTC sets.
 - How publication epochs compose with page access stamps during simultaneous
   translation and SMC.
 - Whether `FastSelfModThreshold` is adaptive or only configuration-driven.
