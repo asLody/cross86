@@ -9,10 +9,13 @@ user="${CROSS86_WINDOWS_SSH_USER:-me}"
 identity="${CROSS86_WINDOWS_SSH_KEY:-}"
 remote_root="${CROSS86_WINDOWS_ROOT:-C:\cross86}"
 image="translator-bench.exe"
+native_image="translator-bench-native.dll"
 remote_root_slash="${remote_root//\\//}"
 remote_exe="$remote_root_slash/$image"
 source="$root/benchmarks/windows-arm64ec/translator-bench.c"
+native_source="$root/benchmarks/windows-arm64ec/translator-bench-native.c"
 output="$root/target/windows-arm64ec-bench/$image"
+native_output="$root/target/windows-arm64ec-bench/$native_image"
 duration_ms="${CROSS86_BENCH_DURATION_MS:-1000}"
 samples="${CROSS86_BENCH_SAMPLES:-7}"
 warmups="${CROSS86_BENCH_WARMUPS:-2}"
@@ -20,6 +23,7 @@ threads="${CROSS86_BENCH_THREADS:-4}"
 scenarios=(
   noop integer division callret indirect branch memory vector string atomic threads
   tsc cpuid winapi winapi-qpc winapi-threadid coldcode dispatch-wide
+  native-leaf native-args native-roundtrip
   readfile readfile-code flush-data protect map smc
 )
 
@@ -41,16 +45,22 @@ build() {
   "$toolchain/bin/x86_64-w64-mingw32-clang" \
     -O2 -g0 -Wall -Wextra -Werror \
     -o "$output" "$source"
+  "$toolchain/bin/arm64ec-w64-mingw32-clang" \
+    -shared -O2 -g0 -Wall -Wextra -Werror \
+    -o "$native_output" "$native_source"
   "$toolchain/bin/llvm-readobj" --file-headers "$output" | \
     grep -q 'Format: COFF-x86-64'
-  echo "built $output"
+  "$toolchain/bin/llvm-readobj" --file-headers "$native_output" | \
+    grep -q 'Format: COFF-ARM64EC'
+  echo "built $output and $native_output"
 }
 
 push() {
-  [[ -f "$output" ]] || build
+  [[ -f "$output" && -f "$native_output" ]] || build
   ssh "${ssh_args[@]}" "$user@$host" \
     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force '$remote_root' | Out-Null\""
   scp "${ssh_args[@]}" "$output" "$user@$host:$remote_exe"
+  scp "${ssh_args[@]}" "$native_output" "$user@$host:$remote_root_slash/$native_image"
 }
 
 select_engine() {

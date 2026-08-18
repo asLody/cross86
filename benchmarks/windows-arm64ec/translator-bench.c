@@ -18,10 +18,31 @@
 #endif
 
 typedef uint64_t (*bench_fn)(uint64_t iterations);
+typedef uint64_t (*native_leaf_fn)(uint64_t value);
+typedef uint64_t (*native_args_fn)(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7
+);
+typedef uint64_t (*native_roundtrip_fn)(bench_fn callback, uint64_t value);
 
 static volatile uint64_t g_sink;
 static const char *g_engine = "unknown";
 static unsigned g_threads = 4;
+static native_leaf_fn g_native_leaf;
+static native_args_fn g_native_args;
+static native_roundtrip_fn g_native_roundtrip;
+
+static int load_native_helper(void) {
+    HMODULE module = LoadLibraryW(L"translator-bench-native.dll");
+    if (!module) {
+        return 0;
+    }
+    g_native_leaf = (native_leaf_fn)GetProcAddress(module, "cross86_bench_native_leaf");
+    g_native_args = (native_args_fn)GetProcAddress(module, "cross86_bench_native_args");
+    g_native_roundtrip =
+        (native_roundtrip_fn)GetProcAddress(module, "cross86_bench_native_roundtrip");
+    return g_native_leaf && g_native_args && g_native_roundtrip;
+}
 
 static uint64_t qpc_ns(LARGE_INTEGER ticks, LARGE_INTEGER frequency) {
     return (uint64_t)(((__int128)ticks.QuadPart * 1000000000) / frequency.QuadPart);
@@ -317,6 +338,38 @@ static NOINLINE uint64_t bench_winapi_threadid(uint64_t iterations) {
     return value;
 }
 
+static NOINLINE uint64_t bench_native_leaf(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = g_native_leaf(value ^ i);
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_native_args(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = g_native_args(value, i, value + 2, i + 3,
+                              value + 4, i + 5, value + 6, i + 7);
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_native_callback_target(uint64_t value) {
+    return value * 0xbf58476d1ce4e5b9ULL;
+}
+
+static NOINLINE uint64_t bench_native_roundtrip(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = g_native_roundtrip(bench_native_callback_target, value ^ i);
+    }
+    g_sink = value;
+    return value;
+}
+
 static HANDLE create_temp_data_file(void) {
     wchar_t directory[MAX_PATH];
     wchar_t path[MAX_PATH];
@@ -594,6 +647,9 @@ static const Scenario g_scenarios[] = {
     {"winapi", bench_winapi, 64},
     {"winapi-qpc", bench_winapi_qpc, 64},
     {"winapi-threadid", bench_winapi_threadid, 64},
+    {"native-leaf", bench_native_leaf, 64},
+    {"native-args", bench_native_args, 64},
+    {"native-roundtrip", bench_native_roundtrip, 64},
     {"coldcode", bench_coldcode, 16},
     {"dispatch-wide", bench_dispatch_wide, 1024},
     {"readfile", bench_readfile, 1},
@@ -646,6 +702,10 @@ int main(int argc, char **argv) {
     if (!scenario || g_threads == 0 || g_threads > MAXIMUM_WAIT_OBJECTS) {
         usage(argv[0]);
         return 2;
+    }
+    if (strncmp(scenario->name, "native-", 7) == 0 && !load_native_helper()) {
+        fprintf(stderr, "failed to load translator-bench-native.dll: %lu\n", GetLastError());
+        return 3;
     }
 
     LARGE_INTEGER frequency;
