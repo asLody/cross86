@@ -1,0 +1,464 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <intrin.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_M_X64) && !defined(__x86_64__)
+#error translator-bench must be built as an x64 PE image
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#define NOINLINE __attribute__((noinline))
+#else
+#define NOINLINE __declspec(noinline)
+#endif
+
+typedef uint64_t (*bench_fn)(uint64_t iterations);
+
+static volatile uint64_t g_sink;
+static const char *g_engine = "unknown";
+static unsigned g_threads = 4;
+
+static uint64_t qpc_ns(LARGE_INTEGER ticks, LARGE_INTEGER frequency) {
+    return (uint64_t)(((__int128)ticks.QuadPart * 1000000000) / frequency.QuadPart);
+}
+
+static uint64_t filetime_100ns(FILETIME value) {
+    ULARGE_INTEGER result;
+    result.LowPart = value.dwLowDateTime;
+    result.HighPart = value.dwHighDateTime;
+    return result.QuadPart;
+}
+
+static NOINLINE uint64_t bench_noop(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        _ReadWriteBarrier();
+        value += i & 1;
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_integer(uint64_t iterations) {
+    uint64_t a = 0x9e3779b97f4a7c15ULL;
+    uint64_t b = 0xd1b54a32d192ed03ULL;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        a ^= _rotl64(b + i, 17);
+        b += (a ^ (a >> 29)) * 0x94d049bb133111ebULL;
+        a = _rotl64(a, 31) + b;
+    }
+    g_sink = a ^ b;
+    return a ^ b;
+}
+
+static NOINLINE uint64_t bench_division(uint64_t iterations) {
+    uint64_t value = 0xfedcba9876543211ULL;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        uint64_t divisor = ((i * 0x9e3779b9U) | 1U) & 0x7fffffffU;
+        value = value / divisor + value % divisor + i + 1;
+        value ^= value << 13;
+    }
+    g_sink = value;
+    return value;
+}
+
+#define DEFINE_TARGET(n, c) \
+    static NOINLINE uint64_t target_##n(uint64_t value) { \
+        return _rotl64(value ^ (c##ULL), n + 1) + (c##ULL); \
+    }
+
+DEFINE_TARGET(0, 0x243f6a8885a308d3)
+DEFINE_TARGET(1, 0x13198a2e03707344)
+DEFINE_TARGET(2, 0xa4093822299f31d0)
+DEFINE_TARGET(3, 0x082efa98ec4e6c89)
+DEFINE_TARGET(4, 0x452821e638d01377)
+DEFINE_TARGET(5, 0xbe5466cf34e90c6c)
+DEFINE_TARGET(6, 0xc0ac29b7c97c50dd)
+DEFINE_TARGET(7, 0x3f84d5b5b5470917)
+DEFINE_TARGET(8, 0x9216d5d98979fb1b)
+DEFINE_TARGET(9, 0xd1310ba698dfb5ac)
+DEFINE_TARGET(10, 0x2ffd72dbd01adfb7)
+DEFINE_TARGET(11, 0xb8e1afed6a267e96)
+DEFINE_TARGET(12, 0xba7c9045f12c7f99)
+DEFINE_TARGET(13, 0x24a19947b3916cf7)
+DEFINE_TARGET(14, 0x0801f2e2858efc16)
+DEFINE_TARGET(15, 0x636920d871574e69)
+
+static bench_fn const g_targets[] = {
+    target_0, target_1, target_2, target_3,
+    target_4, target_5, target_6, target_7,
+    target_8, target_9, target_10, target_11,
+    target_12, target_13, target_14, target_15,
+};
+
+static NOINLINE uint64_t bench_indirect(uint64_t iterations) {
+    uint64_t value = 1;
+    uint32_t state = 0x12345678U;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        state = state * 1664525U + 1013904223U;
+        value = g_targets[(state >> 16) & 15](value + i);
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t call_leaf(uint64_t value, uint64_t salt) {
+    return _rotl64(value + salt, 9) ^ 0xa0761d6478bd642fULL;
+}
+
+static NOINLINE uint64_t call_level_3(uint64_t value) {
+    return call_leaf(value, 3) + call_leaf(value, 7);
+}
+
+static NOINLINE uint64_t call_level_2(uint64_t value) {
+    return call_level_3(value) ^ call_leaf(value, 11);
+}
+
+static NOINLINE uint64_t call_level_1(uint64_t value) {
+    return call_level_2(value) + call_level_3(value ^ 13);
+}
+
+static NOINLINE uint64_t bench_callret(uint64_t iterations) {
+    uint64_t value = 1;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = call_level_1(value + i);
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_memory(uint64_t iterations) {
+    const size_t count = 4 * 1024 * 1024;
+    static uint64_t *data;
+    if (!data) {
+        data = VirtualAlloc(NULL, count * sizeof(*data), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!data) {
+            return UINT64_MAX;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            data[i] = i * 0x9e3779b97f4a7c15ULL;
+        }
+    }
+    uint64_t value = 0;
+    uint32_t state = 1;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        state = state * 1664525U + 1013904223U;
+        size_t index = state & (count - 1);
+        value += data[index];
+        data[index] ^= value + i;
+    }
+    g_sink = value;
+    return value;
+}
+
+static volatile LONG64 g_atomic;
+
+static NOINLINE uint64_t bench_atomic(uint64_t iterations) {
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value += (uint64_t)InterlockedExchangeAdd64(&g_atomic, 1);
+    }
+    g_sink = value;
+    return value;
+}
+
+typedef struct WorkerArgs {
+    uint64_t iterations;
+    uint64_t seed;
+    uint64_t result;
+} WorkerArgs;
+
+static DWORD WINAPI thread_worker(void *opaque) {
+    WorkerArgs *args = opaque;
+    uint64_t value = args->seed;
+    for (uint64_t i = 0; i < args->iterations; ++i) {
+        value = _rotl64(value + i, 13) ^ 0xe7037ed1a0b428dbULL;
+        InterlockedExchangeAdd64(&g_atomic, 1);
+    }
+    args->result = value;
+    return 0;
+}
+
+static NOINLINE uint64_t bench_threads(uint64_t iterations) {
+    HANDLE *handles = calloc(g_threads, sizeof(*handles));
+    WorkerArgs *args = calloc(g_threads, sizeof(*args));
+    if (!handles || !args) {
+        free(handles);
+        free(args);
+        return UINT64_MAX;
+    }
+    uint64_t each = (iterations + g_threads - 1) / g_threads;
+    for (unsigned i = 0; i < g_threads; ++i) {
+        args[i].iterations = each;
+        args[i].seed = i + 1;
+        handles[i] = CreateThread(NULL, 0, thread_worker, &args[i], 0, NULL);
+        if (!handles[i]) {
+            ExitProcess(3);
+        }
+    }
+    WaitForMultipleObjects(g_threads, handles, TRUE, INFINITE);
+    uint64_t value = 0;
+    for (unsigned i = 0; i < g_threads; ++i) {
+        CloseHandle(handles[i]);
+        value ^= args[i].result;
+    }
+    free(handles);
+    free(args);
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_tsc(uint64_t iterations) {
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value ^= __rdtsc() + i;
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_cpuid(uint64_t iterations) {
+    int regs[4];
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        __cpuidex(regs, 7, (int)(i & 1));
+        value += (uint32_t)regs[i & 3];
+    }
+    g_sink = value;
+    return value;
+}
+
+static HANDLE create_temp_data_file(void) {
+    wchar_t directory[MAX_PATH];
+    wchar_t path[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"c8b", 0, path)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return file;
+    }
+    uint8_t data[64 * 1024];
+    for (size_t i = 0; i < sizeof(data); ++i) {
+        data[i] = (uint8_t)i;
+    }
+    DWORD written = 0;
+    if (!WriteFile(file, data, sizeof(data), &written, NULL) || written != sizeof(data)) {
+        CloseHandle(file);
+        return INVALID_HANDLE_VALUE;
+    }
+    return file;
+}
+
+static NOINLINE uint64_t bench_readfile(uint64_t iterations) {
+    static HANDLE file = INVALID_HANDLE_VALUE;
+    static uint8_t *data;
+    if (file == INVALID_HANDLE_VALUE) {
+        file = create_temp_data_file();
+    }
+    if (!data) {
+        data = VirtualAlloc(NULL, 64 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (file == INVALID_HANDLE_VALUE || !data) {
+        return UINT64_MAX;
+    }
+    uint64_t value = 0;
+    LARGE_INTEGER zero = {0};
+    for (uint64_t i = 0; i < iterations; ++i) {
+        DWORD read = 0;
+        SetFilePointerEx(file, zero, NULL, FILE_BEGIN);
+        if (!ReadFile(file, data, 64 * 1024, &read, NULL)) {
+            ExitProcess(4);
+        }
+        value += data[(i * 4099) & 0xffff] + read;
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_protect(uint64_t iterations) {
+    static uint8_t *page;
+    if (!page) {
+        page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (!page) {
+        return UINT64_MAX;
+    }
+    DWORD old_protect;
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old_protect);
+        VirtualProtect(page, 4096, PAGE_READWRITE, &old_protect);
+        page[i & 4095] = (uint8_t)i;
+        value += page[i & 4095];
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_map(uint64_t iterations) {
+    static HANDLE mapping;
+    if (!mapping) {
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 64 * 1024, NULL);
+    }
+    if (!mapping) {
+        return UINT64_MAX;
+    }
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        uint8_t *view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 64 * 1024);
+        if (!view) {
+            ExitProcess(5);
+        }
+        view[0] = (uint8_t)i;
+        value += view[0];
+        UnmapViewOfFile(view);
+    }
+    g_sink = value;
+    return value;
+}
+
+typedef uint32_t (*generated_fn)(void);
+
+static NOINLINE uint64_t bench_smc(uint64_t iterations) {
+    static uint8_t *code;
+    if (!code) {
+        code = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (!code) {
+        return UINT64_MAX;
+    }
+    uint64_t value = 0;
+    DWORD old_protect;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        VirtualProtect(code, 4096, PAGE_READWRITE, &old_protect);
+        code[0] = 0xb8;
+        *(uint32_t *)(code + 1) = (uint32_t)i;
+        code[5] = 0xc3;
+        FlushInstructionCache(GetCurrentProcess(), code, 6);
+        VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old_protect);
+        value += ((generated_fn)code)();
+    }
+    g_sink = value;
+    return value;
+}
+
+typedef struct Scenario {
+    const char *name;
+    bench_fn run;
+    uint64_t initial_iterations;
+} Scenario;
+
+static const Scenario g_scenarios[] = {
+    {"noop", bench_noop, 1024},
+    {"integer", bench_integer, 1024},
+    {"division", bench_division, 1024},
+    {"callret", bench_callret, 1024},
+    {"indirect", bench_indirect, 1024},
+    {"memory", bench_memory, 1024},
+    {"atomic", bench_atomic, 1024},
+    {"threads", bench_threads, 1024 * 1024},
+    {"tsc", bench_tsc, 1024},
+    {"cpuid", bench_cpuid, 64},
+    {"readfile", bench_readfile, 1},
+    {"protect", bench_protect, 1},
+    {"map", bench_map, 1},
+    {"smc", bench_smc, 1},
+};
+
+static const Scenario *find_scenario(const char *name) {
+    for (size_t i = 0; i < sizeof(g_scenarios) / sizeof(g_scenarios[0]); ++i) {
+        if (strcmp(name, g_scenarios[i].name) == 0) {
+            return &g_scenarios[i];
+        }
+    }
+    return NULL;
+}
+
+static void usage(const char *program) {
+    fprintf(stderr, "usage: %s --scenario NAME [--duration-ms N] [--iterations N] [--engine NAME] [--threads N]\n", program);
+    fprintf(stderr, "scenarios:");
+    for (size_t i = 0; i < sizeof(g_scenarios) / sizeof(g_scenarios[0]); ++i) {
+        fprintf(stderr, " %s", g_scenarios[i].name);
+    }
+    fprintf(stderr, "\n");
+}
+
+int main(int argc, char **argv) {
+    const char *scenario_name = NULL;
+    uint64_t requested_iterations = 0;
+    uint64_t duration_ms = 1000;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--scenario") == 0 && i + 1 < argc) {
+            scenario_name = argv[++i];
+        } else if (strcmp(argv[i], "--duration-ms") == 0 && i + 1 < argc) {
+            duration_ms = _strtoui64(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
+            requested_iterations = _strtoui64(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--engine") == 0 && i + 1 < argc) {
+            g_engine = argv[++i];
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            g_threads = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+    }
+    const Scenario *scenario = find_scenario(scenario_name ? scenario_name : "");
+    if (!scenario || g_threads == 0 || g_threads > MAXIMUM_WAIT_OBJECTS) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    uint64_t iterations = requested_iterations ? requested_iterations : scenario->initial_iterations;
+    if (!requested_iterations) {
+        // Do not let first-touch setup or initial translation choose the measured workload.
+        scenario->run(scenario->initial_iterations);
+        for (;;) {
+            LARGE_INTEGER begin;
+            LARGE_INTEGER end;
+            QueryPerformanceCounter(&begin);
+            scenario->run(iterations);
+            QueryPerformanceCounter(&end);
+            uint64_t elapsed_ns = qpc_ns((LARGE_INTEGER){.QuadPart = end.QuadPart - begin.QuadPart}, frequency);
+            if (elapsed_ns >= duration_ms * 1000000ULL || iterations > UINT64_MAX / 2) {
+                break;
+            }
+            iterations *= 2;
+        }
+    }
+
+    FILETIME create_time;
+    FILETIME exit_time;
+    FILETIME kernel_before;
+    FILETIME user_before;
+    FILETIME kernel_after;
+    FILETIME user_after;
+    GetProcessTimes(GetCurrentProcess(), &create_time, &exit_time, &kernel_before, &user_before);
+    LARGE_INTEGER begin;
+    LARGE_INTEGER end;
+    QueryPerformanceCounter(&begin);
+    uint64_t checksum = scenario->run(iterations);
+    QueryPerformanceCounter(&end);
+    GetProcessTimes(GetCurrentProcess(), &create_time, &exit_time, &kernel_after, &user_after);
+
+    LARGE_INTEGER elapsed = {.QuadPart = end.QuadPart - begin.QuadPart};
+    uint64_t elapsed_ns = qpc_ns(elapsed, frequency);
+    uint64_t cpu_100ns = filetime_100ns(kernel_after) + filetime_100ns(user_after)
+                       - filetime_100ns(kernel_before) - filetime_100ns(user_before);
+    double ns_per_op = iterations ? (double)elapsed_ns / (double)iterations : 0.0;
+    printf("{\"schema\":1,\"engine\":\"%s\",\"scenario\":\"%s\",\"threads\":%u,"
+           "\"iterations\":%llu,\"elapsed_ns\":%llu,\"cpu_100ns\":%llu,"
+           "\"ns_per_op\":%.3f,\"checksum\":\"%016llx\"}\n",
+           g_engine, scenario->name, g_threads,
+           (unsigned long long)iterations, (unsigned long long)elapsed_ns,
+           (unsigned long long)cpu_100ns, ns_per_op, (unsigned long long)checksum);
+    return checksum == UINT64_MAX ? 1 : 0;
+}
