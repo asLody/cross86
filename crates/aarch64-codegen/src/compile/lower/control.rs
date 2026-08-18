@@ -407,11 +407,41 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
     ) -> Result<(), CompileError> {
         match (taken, skipped) {
             (BranchTarget::Exit { reason, target }, BranchTarget::Block(edge)) => {
+                if self.edge_requires_branch(edge, next)
+                    && self
+                        .emitter
+                        .superblock
+                        .branch_flags(block, false)
+                        .next()
+                        .is_none()
+                {
+                    return self.emit_local_branch_with_fallthrough_exit(
+                        block,
+                        terminator,
+                        branch.inverted(),
+                        edge,
+                        true,
+                        reason,
+                        target,
+                    );
+                }
                 let label = self.exit_label(block, true, terminator, reason, target, true);
                 self.reserve(branch, label)?;
                 self.emit_edge(edge, next)
             }
             (BranchTarget::Block(edge), BranchTarget::Exit { reason, target }) => {
+                if self.edge_requires_branch(edge, next)
+                    && self
+                        .emitter
+                        .superblock
+                        .branch_flags(block, true)
+                        .next()
+                        .is_none()
+                {
+                    return self.emit_local_branch_with_fallthrough_exit(
+                        block, terminator, branch, edge, false, reason, target,
+                    );
+                }
                 let label = self.exit_label(block, false, terminator, reason, target, true);
                 self.reserve(branch.inverted(), label)?;
                 self.emit_edge(edge, next)
@@ -477,6 +507,29 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             }
             (BranchTarget::Block(_), BranchTarget::Block(_)) => unreachable!(),
         }
+    }
+
+    fn edge_requires_branch(&self, edge: Edge, next: Option<BlockId>) -> bool {
+        next != Some(edge.block()) || self.requires_entry_branch(edge.block())
+    }
+
+    fn emit_local_branch_with_fallthrough_exit(
+        &mut self,
+        block: BlockId,
+        terminator: Terminator,
+        branch: Branch,
+        edge: Edge,
+        exit_taken: bool,
+        reason: ExitReason,
+        target: ExitTarget,
+    ) -> Result<(), CompileError> {
+        self.reserve(branch, self.edge_label(edge.block()))?;
+        state::write_branch_flags(self.emitter, block, exit_taken)?;
+        state::write_exit_state(self.emitter, self.bindings, block)?;
+        if terminator.exit_carry_inverted() {
+            flags::emit_carry_invert(self.emitter)?;
+        }
+        self.emit_exit(terminator, reason, target, None)
     }
 
     fn exit_label(
