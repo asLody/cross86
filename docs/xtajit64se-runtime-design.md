@@ -326,6 +326,35 @@ counter, patch-window lock, or handler-classification table is touched for a
 previously installed no-pending transfer. Full GPR/SIMD serialization appears
 only after a pending check fails.
 
+### Lazy FP State Machine
+
+The high nibble of the packed state in X5 is a state machine, not four
+independent dirty flags. The observed transitions are:
+
+- direct dispatch writes X5[59:56] = `8`; hardware remains in native-compatible
+  FP state and integer-only translated code does not touch FPCR/FPSR;
+- `Emit::SetFpcrFpsrForGuestRounding` (`0x1800164d0`) materializes guest FP
+  state on first demand and writes state `4`; from state `8` it first snapshots
+  native FPCR, while other source states reuse saved FPCR/FPSR;
+- `Runtime::SyncFpcrRoundingMode` (`0x180016554`) performs a narrower guest-FPCR
+  materialization and writes state `2`, saving only the registers required by
+  the source state;
+- callback/context slow paths normalize the snapshot and write state `1` before
+  handing it to runtime code.
+
+The no-pending BLR-X16 path consumes this state directly. State `8` branches to
+the native target without any FP system-register access. Other states restore
+saved FPCR and conditionally FPSR according to bits 59 and 58. Consequently,
+xtajit can cross an arbitrary number of integer-only translated blocks and
+native leaf calls while FP state remains native-compatible. FP-using generated
+code pays the materialization cost once, when it first needs the guest state.
+
+This rules out an unsafe shortcut in cross86: removing its FP save/restore from
+the native exit without tracking the active hardware state would corrupt MXCSR
+control/status. Alignment requires a per-thread lazy state plus compile-time
+knowledge of which continuation blocks need guest FP. All externally observable
+slow exits must first synchronize the lazy state into `GuestContext`.
+
 A matched 250 ms benchmark with five process samples separates API-specific
 cost from the generic boundary. `QueryPerformanceCounter` measured 21.176 ns
 per call on xtajit and 123.555 ns on cross86 (5.835x), while
