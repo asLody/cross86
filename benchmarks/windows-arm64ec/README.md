@@ -1,8 +1,10 @@
 # Windows ARM64EC Translator Benchmarks
 
-This harness runs the same x64 PE payload under the Windows system translator
-(`xtajit`) and the per-image cross86 mapping. Results are JSONL so statistical
-analysis and ETW attribution can be added without changing the payload format.
+This harness runs the same x64 PE payload under an exact xtajit reference DLL
+and an exact cross86 candidate DLL. Results are JSONL so statistical analysis
+and ETW attribution can be added without changing the payload format. By
+default the reference is `/Users/me/Documents/xtajit/xtajit64se.dll`; override
+it with `XTAJIT64SE_REFERENCE` when analyzing another build in IDA.
 
 ```sh
 LLVM_MINGW_ROOT=/Users/me/Documents/llvm-mingw-20260728-ucrt-macos-universal \
@@ -16,12 +18,14 @@ CROSS86_BENCH_DURATION_MS=250 CROSS86_BENCH_SAMPLES=3 \
   scripts/windows-arm64ec/benchmark-translators.sh run both indirect
 ```
 
-The runner restores the benchmark image to the system translator after a full
-matrix, including failed runs. It does not change mappings for Steam, GTA, or
-other applications. Each matrix writes raw JSONL, VM/DLL metadata, and a median
-plus p95 comparison table. Each scenario is calibrated once per translator;
-both translators then run the smaller common iteration count for every measured
-sample. The calibration rows are retained separately.
+The runner copies each selected DLL into the dedicated `cross86jit64se.dll`
+slot before starting a sample and maps only `translator-bench.exe` to that
+slot. It restores the cross86 candidate and removes the benchmark mapping after
+a full matrix, including failed runs. It does not change mappings for Steam,
+GTA, or other applications. Metadata records hashes for both exact candidates,
+the system translator, and the active slot. Each scenario is calibrated once
+per translator; both translators then run the smaller common iteration count
+for every measured sample. Calibration rows are retained separately.
 
 ## Scenario Coverage
 

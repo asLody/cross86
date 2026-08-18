@@ -16,6 +16,13 @@ source="$root/benchmarks/windows-arm64ec/translator-bench.c"
 native_source="$root/benchmarks/windows-arm64ec/translator-bench-native.c"
 output="$root/target/windows-arm64ec-bench/$image"
 native_output="$root/target/windows-arm64ec-bench/$native_image"
+reference_dll="${XTAJIT64SE_REFERENCE:-/Users/me/Documents/xtajit/xtajit64se.dll}"
+cross86_dll="${CROSS86_WINDOWS_DLL:-$root/target/arm64ec-pc-windows-msvc/release-dev/xtajit64se.dll}"
+remote_reference="$remote_root_slash/xtajit64se-reference.dll"
+remote_cross86="$remote_root_slash/cross86jit64se-bench.dll"
+remote_reference_win="$remote_root\xtajit64se-reference.dll"
+remote_cross86_win="$remote_root\cross86jit64se-bench.dll"
+system_slot='C:\Windows\System32\cross86jit64se.dll'
 duration_ms="${CROSS86_BENCH_DURATION_MS:-1000}"
 samples="${CROSS86_BENCH_SAMPLES:-7}"
 warmups="${CROSS86_BENCH_WARMUPS:-2}"
@@ -57,18 +64,36 @@ build() {
 
 push() {
   [[ -f "$output" && -f "$native_output" ]] || build
+  [[ -f "$reference_dll" ]] || {
+    echo "missing xtajit reference DLL: $reference_dll" >&2
+    exit 1
+  }
+  [[ -f "$cross86_dll" ]] || {
+    echo "missing cross86 DLL: $cross86_dll" >&2
+    exit 1
+  }
   ssh "${ssh_args[@]}" "$user@$host" \
     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force '$remote_root' | Out-Null\""
   scp "${ssh_args[@]}" "$output" "$user@$host:$remote_exe"
   scp "${ssh_args[@]}" "$native_output" "$user@$host:$remote_root_slash/$native_image"
+  scp "${ssh_args[@]}" "$reference_dll" "$user@$host:$remote_reference"
+  scp "${ssh_args[@]}" "$cross86_dll" "$user@$host:$remote_cross86"
 }
 
 select_engine() {
+  local source
   case "$1" in
-    cross86) "$ssh_tool" map "$image" >/dev/null ;;
-    xtajit) "$ssh_tool" unmap "$image" >/dev/null ;;
+    cross86) source="$remote_cross86_win" ;;
+    xtajit) source="$remote_reference_win" ;;
     *) echo "unknown engine: $1" >&2; exit 2 ;;
   esac
+  "$ssh_tool" ps "
+    Copy-Item -Force '$source' '$system_slot'
+    \$sourceHash = (Get-FileHash '$source').Hash
+    \$installedHash = (Get-FileHash '$system_slot').Hash
+    if (\$sourceHash -ne \$installedHash) { throw 'translator slot hash mismatch' }
+  " >/dev/null
+  "$ssh_tool" map "$image" >/dev/null
 }
 
 run_one() {
@@ -92,7 +117,13 @@ write_metadata() {
   "$ssh_tool" ps "
     \$os = Get-CimInstance Win32_OperatingSystem
     \$cpu = Get-CimInstance Win32_ComputerSystem
-    \$files = @('C:\Windows\System32\xtajit64.dll','C:\Windows\System32\xtajit64se.dll','C:\Windows\System32\cross86jit64se.dll')
+    \$files = @(
+      'C:\Windows\System32\xtajit64.dll',
+      'C:\Windows\System32\xtajit64se.dll',
+      'C:\Windows\System32\cross86jit64se.dll',
+      'C:\cross86\xtajit64se-reference.dll',
+      'C:\cross86\cross86jit64se-bench.dll'
+    )
     [ordered]@{
       schema = 1
       timestamp_utc = [DateTime]::UtcNow.ToString('o')
@@ -124,6 +155,7 @@ run_matrix() {
   write_metadata "$result_dir/$timestamp.meta.json"
 
   restore_mapping() {
+    select_engine cross86 >/dev/null 2>&1 || true
     "$ssh_tool" unmap "$image" >/dev/null 2>&1 || true
   }
   trap restore_mapping EXIT INT TERM
@@ -189,6 +221,8 @@ environment:
   CROSS86_BENCH_SAMPLES         measured process samples (default: 7)
   CROSS86_BENCH_WARMUPS         warmup process samples (default: 2)
   CROSS86_BENCH_THREADS         worker count for threads scenario (default: 4)
+  XTAJIT64SE_REFERENCE          exact xtajit DLL used for the xtajit engine
+  CROSS86_WINDOWS_DLL           exact cross86 DLL used for the cross86 engine
 EOF
 }
 
