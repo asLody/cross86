@@ -32,7 +32,9 @@ sample. The calibration rows are retained separately.
 - `memory`, `vector`, `string`: randomized 32 MiB memory traffic, SSE2 integer
   work, and repeated 64 KiB copies.
 - `atomic`, `threads`: single-thread atomics and multi-thread translation/runtime pressure.
-- `tsc`, `cpuid`, `winapi`: system instructions and native API thunk pressure.
+- `tsc`, `cpuid`: system-instruction pressure.
+- `winapi`, `winapi-qpc`, `winapi-threadid`: combined and isolated native API
+  boundary costs, separating timer work from a lightweight thread-ID call.
 - `coldcode`: create and execute many unique x64 blocks once.
 - `dispatch-wide`: hot random dispatch across 4096 generated x64 targets.
 - `readfile`, `readfile-code`: file reads into data-only pages versus pages

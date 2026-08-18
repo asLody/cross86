@@ -297,6 +297,26 @@ static NOINLINE uint64_t bench_winapi(uint64_t iterations) {
     return value;
 }
 
+static NOINLINE uint64_t bench_winapi_qpc(uint64_t iterations) {
+    LARGE_INTEGER counter;
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        QueryPerformanceCounter(&counter);
+        value ^= (uint64_t)counter.QuadPart + i;
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_winapi_threadid(uint64_t iterations) {
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value ^= (uint64_t)GetCurrentThreadId() + i;
+    }
+    g_sink = value;
+    return value;
+}
+
 static HANDLE create_temp_data_file(void) {
     wchar_t directory[MAX_PATH];
     wchar_t path[MAX_PATH];
@@ -572,6 +592,8 @@ static const Scenario g_scenarios[] = {
     {"tsc", bench_tsc, 1024},
     {"cpuid", bench_cpuid, 64},
     {"winapi", bench_winapi, 64},
+    {"winapi-qpc", bench_winapi_qpc, 64},
+    {"winapi-threadid", bench_winapi_threadid, 64},
     {"coldcode", bench_coldcode, 16},
     {"dispatch-wide", bench_dispatch_wide, 1024},
     {"readfile", bench_readfile, 1},

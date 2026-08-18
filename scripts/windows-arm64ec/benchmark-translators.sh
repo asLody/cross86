@@ -19,7 +19,8 @@ warmups="${CROSS86_BENCH_WARMUPS:-2}"
 threads="${CROSS86_BENCH_THREADS:-4}"
 scenarios=(
   noop integer division callret indirect branch memory vector string atomic threads
-  tsc cpuid winapi coldcode dispatch-wide readfile readfile-code flush-data protect map smc
+  tsc cpuid winapi winapi-qpc winapi-threadid coldcode dispatch-wide
+  readfile readfile-code flush-data protect map smc
 )
 
 ssh_args=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=2)
