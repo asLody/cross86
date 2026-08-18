@@ -29,6 +29,7 @@ static volatile uint64_t g_sink;
 static const char *g_engine = "unknown";
 static unsigned g_threads = 4;
 static native_leaf_fn g_native_leaf;
+static native_leaf_fn g_native_leaf_alt;
 static native_args_fn g_native_args;
 static native_roundtrip_fn g_native_roundtrip;
 
@@ -38,10 +39,12 @@ static int load_native_helper(void) {
         return 0;
     }
     g_native_leaf = (native_leaf_fn)GetProcAddress(module, "cross86_bench_native_leaf");
+    g_native_leaf_alt =
+        (native_leaf_fn)GetProcAddress(module, "cross86_bench_native_leaf_alt");
     g_native_args = (native_args_fn)GetProcAddress(module, "cross86_bench_native_args");
     g_native_roundtrip =
         (native_roundtrip_fn)GetProcAddress(module, "cross86_bench_native_roundtrip");
-    return g_native_leaf && g_native_args && g_native_roundtrip;
+    return g_native_leaf && g_native_leaf_alt && g_native_args && g_native_roundtrip;
 }
 
 static uint64_t qpc_ns(LARGE_INTEGER ticks, LARGE_INTEGER frequency) {
@@ -347,6 +350,87 @@ static NOINLINE uint64_t bench_native_leaf(uint64_t iterations) {
     return value;
 }
 
+static NOINLINE uint64_t bench_native_indirect(uint64_t iterations) {
+    native_leaf_fn targets[] = {g_native_leaf, g_native_leaf_alt};
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = targets[i & 1](value ^ i);
+    }
+    g_sink = value;
+    return value;
+}
+
+#define MXCSR_STATUS_MASK 0x003fU
+#define MXCSR_CONTROL_MASK 0xffc0U
+
+static NOINLINE uint64_t bench_native_fp_control(uint64_t iterations) {
+    uint32_t original = _mm_getcsr();
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        uint32_t desired = (original | 0x1f80U) & ~0x6000U;
+        desired |= (uint32_t)(i & 3) << 13;
+        _mm_setcsr(desired);
+        value = g_native_leaf(value ^ i);
+        value ^= (uint64_t)((_mm_getcsr() ^ desired) & MXCSR_CONTROL_MASK) << 32;
+    }
+    _mm_setcsr(original);
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_native_fp_status(uint64_t iterations) {
+    uint32_t original = _mm_getcsr();
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        uint32_t desired = (original & ~MXCSR_STATUS_MASK) | (uint32_t)(i & MXCSR_STATUS_MASK);
+        _mm_setcsr(desired);
+        value = g_native_leaf(value ^ i);
+        value ^= (uint64_t)(_mm_getcsr() & MXCSR_STATUS_MASK) << 48;
+    }
+    _mm_setcsr(original);
+    g_sink = value;
+    return value;
+}
+
+static DWORD WINAPI native_thread_worker(void *opaque) {
+    WorkerArgs *args = opaque;
+    uint64_t value = args->seed;
+    for (uint64_t i = 0; i < args->iterations; ++i) {
+        value = g_native_leaf(value ^ i);
+    }
+    args->result = value;
+    return 0;
+}
+
+static NOINLINE uint64_t bench_native_threaded(uint64_t iterations) {
+    HANDLE *handles = calloc(g_threads, sizeof(*handles));
+    WorkerArgs *args = calloc(g_threads, sizeof(*args));
+    if (!handles || !args) {
+        free(handles);
+        free(args);
+        return UINT64_MAX;
+    }
+    uint64_t each = (iterations + g_threads - 1) / g_threads;
+    for (unsigned i = 0; i < g_threads; ++i) {
+        args[i].iterations = each;
+        args[i].seed = i + 1;
+        handles[i] = CreateThread(NULL, 0, native_thread_worker, &args[i], 0, NULL);
+        if (!handles[i]) {
+            ExitProcess(3);
+        }
+    }
+    WaitForMultipleObjects(g_threads, handles, TRUE, INFINITE);
+    uint64_t value = 0;
+    for (unsigned i = 0; i < g_threads; ++i) {
+        CloseHandle(handles[i]);
+        value ^= args[i].result;
+    }
+    free(handles);
+    free(args);
+    g_sink = value;
+    return value;
+}
+
 static NOINLINE uint64_t bench_native_args(uint64_t iterations) {
     uint64_t value = g_sink;
     for (uint64_t i = 0; i < iterations; ++i) {
@@ -648,6 +732,10 @@ static const Scenario g_scenarios[] = {
     {"winapi-qpc", bench_winapi_qpc, 64},
     {"winapi-threadid", bench_winapi_threadid, 64},
     {"native-leaf", bench_native_leaf, 64},
+    {"native-indirect", bench_native_indirect, 64},
+    {"native-fp-control", bench_native_fp_control, 64},
+    {"native-fp-status", bench_native_fp_status, 64},
+    {"native-threaded", bench_native_threaded, 1024 * 1024},
     {"native-args", bench_native_args, 64},
     {"native-roundtrip", bench_native_roundtrip, 64},
     {"coldcode", bench_coldcode, 16},

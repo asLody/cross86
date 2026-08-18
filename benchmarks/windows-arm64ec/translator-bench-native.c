@@ -18,6 +18,10 @@ EXPORT NOINLINE uint64_t cross86_bench_native_leaf(uint64_t value) {
     return value * 0x9e3779b97f4a7c15ULL + 0xd1b54a32d192ed03ULL;
 }
 
+EXPORT NOINLINE uint64_t cross86_bench_native_leaf_alt(uint64_t value) {
+    return (value ^ 0xa0761d6478bd642fULL) * 0xe7037ed1a0b428dbULL;
+}
+
 EXPORT NOINLINE uint64_t cross86_bench_native_args(
     uint64_t a0,
     uint64_t a1,

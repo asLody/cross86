@@ -30,7 +30,8 @@ threads="${CROSS86_BENCH_THREADS:-4}"
 scenarios=(
   noop integer division callret indirect branch memory vector string atomic threads
   tsc cpuid winapi winapi-qpc winapi-threadid coldcode dispatch-wide
-  native-leaf native-args native-roundtrip
+  native-leaf native-indirect native-fp-control native-fp-status native-threaded
+  native-args native-roundtrip
   readfile readfile-code flush-data protect map smc
 )
 

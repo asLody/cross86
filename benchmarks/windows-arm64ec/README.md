@@ -39,9 +39,14 @@ for every measured sample. Calibration rows are retained separately.
 - `tsc`, `cpuid`: system-instruction pressure.
 - `winapi`, `winapi-qpc`, `winapi-threadid`: combined and isolated native API
   boundary costs, separating timer work from a lightweight thread-ID call.
-- `native-leaf`, `native-args`, `native-roundtrip`: calls into the same ARM64EC
-  helper DLL under both translators, covering fixed transition cost, x64 stack
-  argument marshalling, and an ARM64EC-to-x64 callback round trip.
+- `native-leaf`, `native-indirect`, `native-args`, `native-roundtrip`: calls into
+  the same ARM64EC helper DLL under both translators, covering fixed transition
+  cost, alternating native targets, x64 stack argument marshalling, and an
+  ARM64EC-to-x64 callback round trip.
+- `native-fp-control`, `native-fp-status`: preserve MXCSR nonvolatile control
+  bits and track sticky status across native boundaries.
+- `native-threaded`: drives the native boundary concurrently from the configured
+  worker count.
 - `coldcode`: create and execute many unique x64 blocks once.
 - `dispatch-wide`: hot random dispatch across 4096 generated x64 targets.
 - `readfile`, `readfile-code`: file reads into data-only pages versus pages
