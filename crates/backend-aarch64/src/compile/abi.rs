@@ -258,6 +258,7 @@ pub(crate) struct RuntimeStubs {
     words: Vec<u32>,
     dispatch_offset: u32,
     native_exit_offset: u32,
+    native_leaf_return_offset: u32,
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
@@ -335,6 +336,18 @@ impl RuntimeStubs {
         emit_guest_fp_enter(&mut words, afp)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
         words.push(enc::br(TRANSFER_VALUE.into()));
+        let native_leaf_return_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        words.push(enc::ldp_post(
+            1,
+            ABI_SCRATCH.into(),
+            TRANSFER_VALUE.into(),
+            CALLRET_SP.into(),
+            CALLRET_STEP,
+        ));
+        let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
+        words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
+        words.push(enc::br(TRANSFER_VALUE.into()));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
@@ -397,6 +410,7 @@ impl RuntimeStubs {
             words,
             dispatch_offset,
             native_exit_offset,
+            native_leaf_return_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             call_miss_offset: byte_offset(miss_veneers[1].1)
@@ -422,6 +436,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn native_exit_entry(&self, base: u64) -> u64 {
         base + self.native_exit_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn native_leaf_return_entry(&self, base: u64) -> u64 {
+        base + self.native_leaf_return_offset as u64
     }
 
     #[inline]
@@ -1913,12 +1932,27 @@ fn emit_cache_transfer_patch(
     words.emit(|writer| {
         jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64)
     })?;
+    if direct_call {
+        let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
+        return Ok(words.push(enc::add_imm(
+            1,
+            guest_rsp.into(),
+            guest_rsp.into(),
+            8,
+            0,
+        )) && words.push(enc::ldr_uoff(
+            1,
+            30,
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::JIT_NATIVE_LEAF_RETURN_ENTRY, 8)?,
+        )) && words.push(enc::br(TRANSFER_VALUE.into())));
+    }
     Ok(words.push(enc::ldr_uoff(
         1,
         14,
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
-    )) && words.push(enc::movz(1, 30, 2 | u32::from(direct_call), 0))
+    )) && words.push(enc::movz(1, 30, 2, 0))
         && words.push(enc::br(14)))
 }
 

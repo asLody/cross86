@@ -2811,6 +2811,7 @@ fn production_entry_executes_runtime_abi() {
     let stub_base = stub_memory as u64;
     context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
     context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
+    context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
     context.runtime.jit_return_entry = stubs.return_entry(stub_base);
     let result = unsafe {
         // SAFETY: the generated block receives a valid mutable guest context.

@@ -284,7 +284,7 @@ fn pure_integer_word(word: u32) -> bool {
 }
 
 const fn allowed_leaf_register(register: u32) -> bool {
-    matches!(register, 0..=3 | 8..=17 | 31)
+    matches!(register, 0..=3 | 8..=16 | 31)
 }
 
 fn executable_allocation_range(first: MemoryBasicInformation) -> (u64, u64) {

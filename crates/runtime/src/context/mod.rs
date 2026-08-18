@@ -60,6 +60,7 @@ pub struct BackendState {
     /// XCR0 image published before guest entry. Zero denotes unavailable
     /// OSXSAVE and makes XGETBV raise #UD.
     pub xcr0: u64,
+    pub native_leaf_return_entry: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -513,6 +514,8 @@ impl GuestContextLayout {
     pub const BACKEND: usize = offset_of!(GuestContext, backend);
     pub const JIT_HELPER_CALL_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, helper_call_entry);
+    pub const JIT_NATIVE_LEAF_RETURN_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
     pub const JIT_MISS_LINK_SITE: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_miss_link_site);
     pub const RNG_STATE: usize = Self::RUNTIME + offset_of!(RuntimeState, rng_state);
