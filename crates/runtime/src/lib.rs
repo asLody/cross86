@@ -24,7 +24,7 @@ pub mod ret_cache;
 mod simd_cache;
 mod smc;
 pub mod sync;
-mod telemetry;
+pub mod telemetry;
 mod x87_softfloat;
 
 pub use crate::engine::{

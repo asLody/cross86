@@ -1,4 +1,7 @@
 use core::ffi::c_void;
+use core::sync::atomic::AtomicU64;
+
+use runtime::telemetry::Cross86Telemetry;
 
 use crate::abi::{
     CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES, CONTEXT_FLAGS,
@@ -215,7 +218,11 @@ pub extern "system" fn NotifyMemoryAlloc(
         && allocation_type & (MEM_RESET | MEM_RESET_UNDO) == 0
         && protection & PAGE_EXECUTE_MASK != 0
     {
-        invalidate_range(pending.or_else(|| range(address, size)));
+        record_invalidation(
+            &Cross86Telemetry.arm64ec_alloc_requests,
+            &Cross86Telemetry.arm64ec_alloc_removed,
+            invalidate_range(pending.or_else(|| range(address, size))),
+        );
     }
 }
 
@@ -239,7 +246,11 @@ pub extern "system" fn NotifyMemoryFree(
     if let Some(Some(pending)) = memory_events::finish(EventKind::Free)
         && status == STATUS_SUCCESS
     {
-        invalidate_range(Some(pending));
+        record_invalidation(
+            &Cross86Telemetry.arm64ec_free_requests,
+            &Cross86Telemetry.arm64ec_free_removed,
+            invalidate_range(Some(pending)),
+        );
     }
 }
 
@@ -258,7 +269,11 @@ pub extern "system" fn NotifyMemoryProtect(
     if let Some(pending) = memory_events::finish(EventKind::Protect)
         && status == STATUS_SUCCESS
     {
-        invalidate_range(pending.or_else(|| range(address, size)));
+        record_invalidation(
+            &Cross86Telemetry.arm64ec_protect_requests,
+            &Cross86Telemetry.arm64ec_protect_removed,
+            invalidate_range(pending.or_else(|| range(address, size))),
+        );
     }
 }
 
@@ -274,7 +289,11 @@ pub extern "system" fn NotifyMapViewOfSection(
     if memory_events::is_suppressed() {
         return STATUS_SUCCESS;
     }
-    invalidate_range(range(address, size).or_else(|| allocation_range(address)));
+    record_invalidation(
+        &Cross86Telemetry.arm64ec_map_requests,
+        &Cross86Telemetry.arm64ec_map_removed,
+        invalidate_range(range(address, size).or_else(|| allocation_range(address))),
+    );
     STATUS_SUCCESS
 }
 
@@ -283,7 +302,11 @@ pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32
     if after == 0 {
         let pending = allocation_range(address);
         if memory_events::begin(EventKind::Unmap, pending) {
-            invalidate_range(pending);
+            record_invalidation(
+                &Cross86Telemetry.arm64ec_unmap_requests,
+                &Cross86Telemetry.arm64ec_unmap_removed,
+                invalidate_range(pending),
+            );
         }
     } else {
         let _ = memory_events::finish(EventKind::Unmap);
@@ -295,7 +318,11 @@ pub extern "system" fn FlushInstructionCacheHeavy(address: *const c_void, size: 
     if memory_events::is_suppressed() {
         return;
     }
-    invalidate_code(address, size);
+    record_invalidation(
+        &Cross86Telemetry.arm64ec_flush_requests,
+        &Cross86Telemetry.arm64ec_flush_removed,
+        invalidate_code(address, size),
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -303,7 +330,11 @@ pub extern "system" fn BTCpu64FlushInstructionCache(address: *const c_void, size
     if memory_events::is_suppressed() {
         return;
     }
-    invalidate_code(address, size);
+    record_invalidation(
+        &Cross86Telemetry.arm64ec_flush_requests,
+        &Cross86Telemetry.arm64ec_flush_removed,
+        invalidate_code(address, size),
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -311,7 +342,11 @@ pub extern "system" fn BTCpu64NotifyMemoryDirty(address: *mut c_void, size: usiz
     if memory_events::is_suppressed() {
         return;
     }
-    invalidate_code(address, size);
+    record_invalidation(
+        &Cross86Telemetry.arm64ec_dirty_requests,
+        &Cross86Telemetry.arm64ec_dirty_removed,
+        invalidate_code(address, size),
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -325,14 +360,22 @@ pub extern "system" fn BTCpu64NotifyReadFile(
     if after == 0 {
         let pending = range(address, size);
         if memory_events::begin(EventKind::ReadFile, pending) {
-            invalidate_range(pending);
+            record_invalidation(
+                &Cross86Telemetry.arm64ec_read_file_requests,
+                &Cross86Telemetry.arm64ec_read_file_removed,
+                invalidate_range(pending),
+            );
         }
         return;
     }
 
     let pending = memory_events::finish(EventKind::ReadFile);
     if status >= 0 {
-        invalidate_range(pending.flatten().or_else(|| range(address, size)));
+        record_invalidation(
+            &Cross86Telemetry.arm64ec_read_file_requests,
+            &Cross86Telemetry.arm64ec_read_file_removed,
+            invalidate_range(pending.flatten().or_else(|| range(address, size))),
+        );
     }
 }
 
@@ -362,28 +405,37 @@ fn allocation_range(address: *mut c_void) -> Option<MemoryRange> {
     Some(MemoryRange { start, end })
 }
 
-fn invalidate_range(range: Option<MemoryRange>) {
-    let Some(range) = range else {
+fn record_invalidation(requests: &AtomicU64, removed: &AtomicU64, result: Option<usize>) {
+    let Some(count) = result else {
         return;
     };
-    let Some(process) = process::get() else {
-        return;
-    };
-    process.invalidate_code(range.start, range.end);
+    Cross86Telemetry.increment(requests);
+    Cross86Telemetry.add(removed, count);
 }
 
-fn invalidate_code(address: *const c_void, size: usize) {
+fn invalidate_range(range: Option<MemoryRange>) -> Option<usize> {
+    let Some(range) = range else {
+        return None;
+    };
     let Some(process) = process::get() else {
-        return;
+        return None;
+    };
+    Some(process.invalidate_code(range.start, range.end))
+}
+
+fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
+    let Some(process) = process::get() else {
+        return None;
     };
     if address.is_null() {
-        process.engine.invalidate_all();
-        return;
+        return Some(process.engine.invalidate_all());
     }
     let Some(range) = range(address.cast_mut(), size) else {
-        return;
+        return None;
     };
-    process
-        .engine
-        .invalidate_guest_range(range.start, range.end);
+    Some(
+        process
+            .engine
+            .invalidate_guest_range(range.start, range.end),
+    )
 }

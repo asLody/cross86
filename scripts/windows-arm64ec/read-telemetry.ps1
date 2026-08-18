@@ -51,10 +51,28 @@ $names = @(
     'code_mismatch_removed',
     'smc_reused',
     'heap_generation',
-    'heap_retired_regions'
+    'heap_retired_regions',
+    'arm64ec_alloc_requests',
+    'arm64ec_alloc_removed',
+    'arm64ec_free_requests',
+    'arm64ec_free_removed',
+    'arm64ec_protect_requests',
+    'arm64ec_protect_removed',
+    'arm64ec_map_requests',
+    'arm64ec_map_removed',
+    'arm64ec_unmap_requests',
+    'arm64ec_unmap_removed',
+    'arm64ec_flush_requests',
+    'arm64ec_flush_removed',
+    'arm64ec_dirty_requests',
+    'arm64ec_dirty_removed',
+    'arm64ec_read_file_requests',
+    'arm64ec_read_file_removed'
 )
 $counterFirst = 2
 $counterLast = 17
+$arm64ecCounterFirst = 20
+$telemetryVersion = 2
 $processAccess = 0x1038
 
 function Read-Telemetry([IntPtr]$Handle, [IntPtr]$Address) {
@@ -105,7 +123,7 @@ try {
     }
 
     $initial = Read-Telemetry $handle $remoteTelemetry
-    if ($initial[0] -ne 1) {
+    if ($initial[0] -ne $telemetryVersion) {
         throw "unsupported telemetry version at RVA 0x$($TelemetryRva.ToString('X')): $($initial[0])"
     }
     Write-U64 $handle ([IntPtr]::new($remoteTelemetry.ToInt64() + 8)) 0
@@ -133,6 +151,9 @@ try {
             private_mb = [math]::Round($target.PrivateMemorySize64 / 1MB)
         }
         for ($index = $counterFirst; $index -le $counterLast; $index++) {
+            $row[$names[$index]] = $values[$index] - $previous[$index]
+        }
+        for ($index = $arm64ecCounterFirst; $index -lt $names.Count; $index++) {
             $row[$names[$index]] = $values[$index] - $previous[$index]
         }
         $row['heap_generation'] = $values[18]

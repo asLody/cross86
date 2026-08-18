@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const TELEMETRY_VERSION: u64 = 1;
+pub const TELEMETRY_VERSION: u64 = 2;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -25,6 +25,22 @@ pub struct Telemetry {
     pub smc_reused: AtomicU64,
     pub heap_generation: AtomicU64,
     pub heap_retired_regions: AtomicU64,
+    pub arm64ec_alloc_requests: AtomicU64,
+    pub arm64ec_alloc_removed: AtomicU64,
+    pub arm64ec_free_requests: AtomicU64,
+    pub arm64ec_free_removed: AtomicU64,
+    pub arm64ec_protect_requests: AtomicU64,
+    pub arm64ec_protect_removed: AtomicU64,
+    pub arm64ec_map_requests: AtomicU64,
+    pub arm64ec_map_removed: AtomicU64,
+    pub arm64ec_unmap_requests: AtomicU64,
+    pub arm64ec_unmap_removed: AtomicU64,
+    pub arm64ec_flush_requests: AtomicU64,
+    pub arm64ec_flush_removed: AtomicU64,
+    pub arm64ec_dirty_requests: AtomicU64,
+    pub arm64ec_dirty_removed: AtomicU64,
+    pub arm64ec_read_file_requests: AtomicU64,
+    pub arm64ec_read_file_removed: AtomicU64,
 }
 
 impl Telemetry {
@@ -50,23 +66,39 @@ impl Telemetry {
             smc_reused: AtomicU64::new(0),
             heap_generation: AtomicU64::new(0),
             heap_retired_regions: AtomicU64::new(0),
+            arm64ec_alloc_requests: AtomicU64::new(0),
+            arm64ec_alloc_removed: AtomicU64::new(0),
+            arm64ec_free_requests: AtomicU64::new(0),
+            arm64ec_free_removed: AtomicU64::new(0),
+            arm64ec_protect_requests: AtomicU64::new(0),
+            arm64ec_protect_removed: AtomicU64::new(0),
+            arm64ec_map_requests: AtomicU64::new(0),
+            arm64ec_map_removed: AtomicU64::new(0),
+            arm64ec_unmap_requests: AtomicU64::new(0),
+            arm64ec_unmap_removed: AtomicU64::new(0),
+            arm64ec_flush_requests: AtomicU64::new(0),
+            arm64ec_flush_removed: AtomicU64::new(0),
+            arm64ec_dirty_requests: AtomicU64::new(0),
+            arm64ec_dirty_removed: AtomicU64::new(0),
+            arm64ec_read_file_requests: AtomicU64::new(0),
+            arm64ec_read_file_removed: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    pub(crate) fn is_enabled(&self) -> bool {
+    pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed) != 0
     }
 
     #[inline]
-    pub(crate) fn increment(&self, counter: &AtomicU64) {
+    pub fn increment(&self, counter: &AtomicU64) {
         if self.is_enabled() {
             counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[inline]
-    pub(crate) fn add(&self, counter: &AtomicU64, value: usize) {
+    pub fn add(&self, counter: &AtomicU64, value: usize) {
         if self.is_enabled() {
             counter.fetch_add(value as u64, Ordering::Relaxed);
         }
@@ -102,9 +134,10 @@ mod tests {
 
     #[test]
     fn exported_layout_is_stable() {
-        assert_eq!(size_of::<Telemetry>(), 20 * 8);
+        assert_eq!(size_of::<Telemetry>(), 36 * 8);
         assert_eq!(offset_of!(Telemetry, enabled), 8);
         assert_eq!(offset_of!(Telemetry, heap_retired_regions), 19 * 8);
+        assert_eq!(offset_of!(Telemetry, arm64ec_read_file_removed), 35 * 8);
     }
 
     #[test]
