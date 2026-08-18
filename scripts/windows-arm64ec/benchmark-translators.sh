@@ -187,12 +187,23 @@ run_matrix() {
       fi
     done
 
-    for engine in "${engines[@]}"; do
-      select_engine "$engine"
-      for ((i = 0; i < warmups; ++i)); do
+    for ((i = 0; i < warmups; ++i)); do
+      local round_engines=("${engines[@]}")
+      if [[ ${#engines[@]} -eq 2 && $((i % 2)) -eq 1 ]]; then
+        round_engines=("${engines[1]}" "${engines[0]}")
+      fi
+      for engine in "${round_engines[@]}"; do
+        select_engine "$engine"
         run_one "$engine" "$scenario" "$common_iterations" >/dev/null
       done
-      for ((i = 0; i < samples; ++i)); do
+    done
+    for ((i = 0; i < samples; ++i)); do
+      local round_engines=("${engines[@]}")
+      if [[ ${#engines[@]} -eq 2 && $((i % 2)) -eq 1 ]]; then
+        round_engines=("${engines[1]}" "${engines[0]}")
+      fi
+      for engine in "${round_engines[@]}"; do
+        select_engine "$engine"
         row="$(run_one "$engine" "$scenario" "$common_iterations" | tr -d '\r' | grep '^{' | tail -1)"
         [[ -n "$row" ]] || { echo "missing JSON result for $engine/$scenario" >&2; exit 1; }
         printf '%s\n' "$row" | tee -a "$output_file"
