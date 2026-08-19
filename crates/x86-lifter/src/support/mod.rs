@@ -7,12 +7,15 @@ use aarch64_ir::GuestMode;
 use crate::{BinarySem, BitTestSem, CODE_CLASSES, InstClass};
 
 #[must_use]
-pub(crate) fn requires_statepoint(inst: &Instruction) -> bool {
+pub(crate) fn requires_statepoint(
+    inst: &Instruction,
+    deliver_pending_x87_exceptions: bool,
+) -> bool {
     let class = instruction_class(inst.code());
     static_trap(inst).is_some()
         || class.is_control()
         || class.requires_statepoint()
-        || delivers_pending_x87(inst)
+        || (deliver_pending_x87_exceptions && delivers_pending_x87(inst))
         || inst.op_kinds().any(is_memory_operand)
 }
 

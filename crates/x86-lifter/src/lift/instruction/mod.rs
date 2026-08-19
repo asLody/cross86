@@ -18,7 +18,7 @@ mod x87;
 
 pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
     ctx.check_simd_alignment()?;
-    if crate::support::delivers_pending_x87(ctx.inst) {
+    if ctx.deliver_pending_x87_exceptions && crate::support::delivers_pending_x87(ctx.inst) {
         ctx.x87_pending_exception()?;
     }
     match instruction_class(ctx.inst.code()) {

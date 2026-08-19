@@ -201,6 +201,85 @@ fn x87_pending_check_avoids_count_leading_zeros() {
 }
 
 #[test]
+fn performance_x87_omits_pending_exception_delivery() {
+    let bytes = &[
+        0xd9, 0xd0, // fnop
+        0xc3, // ret
+    ];
+    let count_status_reads = |options| {
+        lift_with(bytes, options)
+            .instructions()
+            .filter(|(_, instruction)| instruction.opcode() == Opcode::X87ReadStatus)
+            .count()
+    };
+
+    assert_eq!(count_status_reads(TranslationOptions::default()), 1);
+    assert_eq!(
+        count_status_reads(TranslationOptions {
+            semantics: crate::SemanticPolicy {
+                deliver_pending_x87_exceptions: false,
+                ..crate::SemanticPolicy::precise()
+            },
+            ..TranslationOptions::default()
+        }),
+        0
+    );
+}
+
+#[test]
+fn performance_x87_keeps_stack_and_arithmetic_pairing() {
+    let compile_performance = |bytes| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            TranslationOptions {
+                semantics: crate::SemanticPolicy {
+                    deliver_pending_x87_exceptions: false,
+                    ..crate::SemanticPolicy::precise()
+                },
+                ..TranslationOptions::default()
+            },
+        )
+    };
+    let arithmetic = compile_performance(&[
+        0xdc, 0xc1, // fadd st(1),st(0)
+        0xdc, 0xe9, // fsub st(1),st(0)
+        0xc3, // ret
+    ]);
+    let fp_registers = 0x1f | (0x1f << 5) | (0x1f << 16);
+    for operation in [enc::fadd_scalar(1, 0, 0, 0), enc::fsub_scalar(1, 0, 0, 0)] {
+        let encoding = operation & !fp_registers;
+        assert_eq!(
+            arithmetic
+                .code_words()
+                .iter()
+                .filter(|word| **word & !fp_registers == encoding)
+                .count(),
+            2,
+            "performance mode retains fast and precise arithmetic paths"
+        );
+    }
+
+    let stack = compile_performance(&[
+        0xd9, 0xc0, // fld st(0)
+        0xdd, 0xd8, // fstp st(0)
+        0xc3, // ret
+    ]);
+    let operands = 0x1f | (0x3fff << 5);
+    let occupied = enc::tbnz(0, 8, 0, 0) & !operands;
+    assert_eq!(
+        stack
+            .code_words()
+            .iter()
+            .filter(|word| **word & !operands == occupied)
+            .count(),
+        2,
+        "performance mode retains the guarded balanced-stack fast path"
+    );
+}
+
+#[test]
 fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
     let output = compile(&[
         0xdc, 0xc1, // fadd st(1),st(0)

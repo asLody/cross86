@@ -970,6 +970,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
         string_fault_semantics: StringFaultSemantics::Architectural,
         semantics: backend_aarch64::SemanticPolicy {
             precise_faults: config.precise_faults,
+            deliver_pending_x87_exceptions: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             scale_small_tsc: true,

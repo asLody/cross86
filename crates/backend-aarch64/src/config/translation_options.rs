@@ -204,6 +204,8 @@ impl TscClock {
 pub struct SemanticPolicy {
     /// Preserve the complete guest state expected at synchronous fault boundaries.
     pub precise_faults: bool,
+    /// Deliver deferred x87 exceptions before x87 instructions with wait semantics.
+    pub deliver_pending_x87_exceptions: bool,
     /// Emit software fallbacks for unaligned x86 LOCK operations.
     pub unaligned_atomic_fallbacks: bool,
     /// Preserve atomic interoperability with overlapping aligned or cross-line operations.
@@ -222,6 +224,7 @@ impl SemanticPolicy {
     pub const fn default() -> Self {
         Self {
             precise_faults: false,
+            deliver_pending_x87_exceptions: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             scale_small_tsc: true,
@@ -235,6 +238,7 @@ impl SemanticPolicy {
     pub const fn precise() -> Self {
         Self {
             precise_faults: true,
+            deliver_pending_x87_exceptions: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             scale_small_tsc: true,
@@ -248,6 +252,7 @@ impl SemanticPolicy {
     pub const fn performance() -> Self {
         Self {
             precise_faults: false,
+            deliver_pending_x87_exceptions: false,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: false,
             scale_small_tsc: true,

@@ -36,6 +36,7 @@ pub struct LiftOptions {
     pub memory_order: MemoryOrder,
     pub processor_id: u32,
     pub precise_faults: bool,
+    pub deliver_pending_x87_exceptions: bool,
     pub strict_simd_alignment: bool,
     pub interrupt_polling: bool,
     pub software_interrupt_abi: SoftwareInterruptAbi,
@@ -163,7 +164,7 @@ pub fn lift_pooled_timed(
                 block.interrupt_poll(source)?;
                 block.clear_statepoint();
             }
-            if requires_statepoint(instruction) {
+            if requires_statepoint(instruction, options.deliver_pending_x87_exceptions) {
                 state.set_statepoint(&mut block, source)?;
             }
             let mut ctx = LiftCtx::new(&mut block, &mut state, instruction, source, mode, options);
@@ -192,10 +193,15 @@ pub fn lift_pooled_timed(
             block.interrupt_poll(source)?;
             block.clear_statepoint();
         }
-        if is_terminator(last) && requires_statepoint(last) {
+        if is_terminator(last)
+            && requires_statepoint(last, options.deliver_pending_x87_exceptions)
+        {
             state.set_statepoint(&mut block, source)?;
         }
-        if is_terminator(last) && crate::support::delivers_pending_x87(last) {
+        if is_terminator(last)
+            && options.deliver_pending_x87_exceptions
+            && crate::support::delivers_pending_x87(last)
+        {
             let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
             ctx.x87_pending_exception()?;
         }

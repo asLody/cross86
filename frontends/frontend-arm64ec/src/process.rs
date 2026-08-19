@@ -137,7 +137,10 @@ fn translation_options() -> TranslationOptions {
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
-        semantics: backend_aarch64::SemanticPolicy::precise(),
+        semantics: backend_aarch64::SemanticPolicy {
+            deliver_pending_x87_exceptions: false,
+            ..backend_aarch64::SemanticPolicy::precise()
+        },
         ..TranslationOptions::default()
     }
 }

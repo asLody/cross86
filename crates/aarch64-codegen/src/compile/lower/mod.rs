@@ -56,16 +56,14 @@ struct NzcvInterval {
     register: Register<GprClass>,
 }
 
-#[derive(Copy, Clone)]
 struct X87BinaryPair {
-    instructions: [(usize, InstId, Instruction); 7],
+    instructions: Vec<(usize, InstId, Instruction)>,
     source: X87StackIndex,
     operations: [X87BinaryOp; 2],
 }
 
-#[derive(Copy, Clone)]
 struct X87CopyPopPair {
-    instructions: [(usize, InstId, Instruction); 5],
+    instructions: Vec<(usize, InstId, Instruction)>,
     source: X87StackIndex,
 }
 
@@ -429,7 +427,7 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
         if let Some(pair) = detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
-            && emit_x87_copy_pop_pair(emitter, bindings, pair)?
+            && emit_x87_copy_pop_pair(emitter, bindings, &pair)?
         {
             for _ in 0..pair.instructions.len() - 1 {
                 let _ = instructions.next();
@@ -437,7 +435,7 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
         if let Some(pair) = detect_x87_binary_pair(emitter, block, (position, inst, instruction))
-            && emit_x87_binary_pair(emitter, bindings, pair)?
+            && emit_x87_binary_pair(emitter, bindings, &pair)?
         {
             for _ in 0..pair.instructions.len() - 1 {
                 let _ = instructions.next();
@@ -618,23 +616,26 @@ fn detect_x87_copy_pop_pair(
         let instruction = *emitter.superblock.instruction(inst)?;
         Some((position, inst, instruction))
     };
-    let status = next()?;
-    let write_status = next()?;
-    let check = next()?;
-    let store = next()?;
-    let instructions = [first, status, write_status, check, store];
+    let candidate = next()?;
+    let (pending, store) = if candidate.2.opcode() == Opcode::X87ReadStatus {
+        let write_status = next()?;
+        let check = next()?;
+        (Some((candidate, write_status, check)), next()?)
+    } else {
+        (None, candidate)
+    };
+    let mut instructions = Vec::with_capacity(if pending.is_some() { 5 } else { 2 });
+    instructions.push(first);
+    if let Some((status, write_status, check)) = pending {
+        instructions.extend([status, write_status, check]);
+    }
+    instructions.push(store);
 
     if instructions.iter().any(|&(position, _, instruction)| {
         emitter.allocation.is_redundant_state_access(position)
             || emitter.has_effective_moves_before(position)
             || instruction.opcode() == Opcode::Nop
-    }) || status.2.opcode() != Opcode::X87ReadStatus
-        || write_status.2.opcode() != Opcode::X87WriteStatus
-        || check.2.opcode() != Opcode::X87CheckExceptions
-        || store.2.opcode() != Opcode::X87StoreStack
-        || status.2.source() != write_status.2.source()
-        || status.2.source() != check.2.source()
-        || status.2.source() != store.2.source()
+    }) || store.2.opcode() != Opcode::X87StoreStack
     {
         return None;
     }
@@ -644,17 +645,24 @@ fn detect_x87_copy_pop_pair(
     {
         return None;
     }
-    let status_results = [
-        emitter.superblock.result_id(status.1, 0)?,
-        emitter.superblock.result_id(status.1, 1)?,
-    ];
-    if emitter.superblock.operands(write_status.1)? != &status_results[..1]
-        || emitter.superblock.operands(check.1)? != &status_results[1..]
-        || status_results
-            .into_iter()
-            .any(|value| emitter.superblock.use_count(value) != Some(1))
-    {
-        return None;
+    if let Some((status, write_status, check)) = pending {
+        let status_results = [
+            emitter.superblock.result_id(status.1, 0)?,
+            emitter.superblock.result_id(status.1, 1)?,
+        ];
+        if write_status.2.opcode() != Opcode::X87WriteStatus
+            || check.2.opcode() != Opcode::X87CheckExceptions
+            || status.2.source() != write_status.2.source()
+            || status.2.source() != check.2.source()
+            || status.2.source() != store.2.source()
+            || emitter.superblock.operands(write_status.1)? != &status_results[..1]
+            || emitter.superblock.operands(check.1)? != &status_results[1..]
+            || status_results
+                .into_iter()
+                .any(|value| emitter.superblock.use_count(value) != Some(1))
+        {
+            return None;
+        }
     }
 
     Some(X87CopyPopPair {
@@ -666,7 +674,7 @@ fn detect_x87_copy_pop_pair(
 fn emit_x87_copy_pop_pair<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,
-    pair: X87CopyPopPair,
+    pair: &X87CopyPopPair,
 ) -> Result<bool, CompileError> {
     let mut gprs = RegisterSet::<GprClass>::all();
     for &(_, inst, _) in &pair.instructions {
@@ -706,21 +714,27 @@ fn detect_x87_binary_pair(
         Some((position, inst, instruction))
     };
     let binary0 = next()?;
-    let status = next()?;
-    let write_status = next()?;
-    let check = next()?;
-    let read1 = next()?;
+    let candidate = next()?;
+    let (pending, read1) = if candidate.2.opcode() == Opcode::X87ReadStatus {
+        let write_status = next()?;
+        let check = next()?;
+        (Some((candidate, write_status, check)), next()?)
+    } else {
+        (None, candidate)
+    };
     let binary1 = next()?;
-    let instructions = [first, binary0, status, write_status, check, read1, binary1];
+    let mut instructions = Vec::with_capacity(if pending.is_some() { 7 } else { 4 });
+    instructions.extend([first, binary0]);
+    if let Some((status, write_status, check)) = pending {
+        instructions.extend([status, write_status, check]);
+    }
+    instructions.extend([read1, binary1]);
 
     if instructions.iter().any(|&(position, _, instruction)| {
         emitter.allocation.is_redundant_state_access(position)
             || emitter.has_effective_moves_before(position)
             || instruction.opcode() == Opcode::Nop
     }) || binary0.2.opcode() != Opcode::X87BinaryValue
-        || status.2.opcode() != Opcode::X87ReadStatus
-        || write_status.2.opcode() != Opcode::X87WriteStatus
-        || check.2.opcode() != Opcode::X87CheckExceptions
         || read1.2.opcode() != Opcode::X87ReadStack
         || binary1.2.opcode() != Opcode::X87BinaryValue
     {
@@ -737,10 +751,7 @@ fn detect_x87_binary_pair(
         || operation0.pop_count() != X87PopCount::None
         || operation1.pop_count() != X87PopCount::None
         || first.2.source() != binary0.2.source()
-        || status.2.source() != write_status.2.source()
-        || status.2.source() != check.2.source()
-        || status.2.source() != read1.2.source()
-        || status.2.source() != binary1.2.source()
+        || read1.2.source() != binary1.2.source()
     {
         return None;
     }
@@ -753,21 +764,33 @@ fn detect_x87_binary_pair(
         emitter.superblock.result_id(read1.1, 0)?,
         emitter.superblock.result_id(read1.1, 1)?,
     ];
-    let status_results = [
-        emitter.superblock.result_id(status.1, 0)?,
-        emitter.superblock.result_id(status.1, 1)?,
-    ];
     if emitter.superblock.operands(binary0.1)? != read0_results
         || emitter.superblock.operands(binary1.1)? != read1_results
-        || emitter.superblock.operands(write_status.1)? != &status_results[..1]
-        || emitter.superblock.operands(check.1)? != &status_results[1..]
         || read0_results
             .into_iter()
             .chain(read1_results)
-            .chain(status_results)
             .any(|value| emitter.superblock.use_count(value) != Some(1))
     {
         return None;
+    }
+    if let Some((status, write_status, check)) = pending {
+        let status_results = [
+            emitter.superblock.result_id(status.1, 0)?,
+            emitter.superblock.result_id(status.1, 1)?,
+        ];
+        if write_status.2.opcode() != Opcode::X87WriteStatus
+            || check.2.opcode() != Opcode::X87CheckExceptions
+            || status.2.source() != write_status.2.source()
+            || status.2.source() != check.2.source()
+            || status.2.source() != read1.2.source()
+            || emitter.superblock.operands(write_status.1)? != &status_results[..1]
+            || emitter.superblock.operands(check.1)? != &status_results[1..]
+            || status_results
+                .into_iter()
+                .any(|value| emitter.superblock.use_count(value) != Some(1))
+        {
+            return None;
+        }
     }
 
     Some(X87BinaryPair {
@@ -780,7 +803,7 @@ fn detect_x87_binary_pair(
 fn emit_x87_binary_pair<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,
-    pair: X87BinaryPair,
+    pair: &X87BinaryPair,
 ) -> Result<bool, CompileError> {
     let mut gprs = RegisterSet::<GprClass>::all();
     let mut vectors = RegisterSet::<VectorClass>::all();
@@ -810,7 +833,7 @@ fn emit_x87_binary_pair<B: StateBindings>(
         vectors,
         pair.source,
         pair.operations,
-        pair.instructions[5].2.source(),
+        pair.instructions[pair.instructions.len() - 2].2.source(),
     )?;
     for &(position, inst, instruction) in &pair.instructions {
         emit_instruction(emitter, bindings, position, inst, instruction, None)?;

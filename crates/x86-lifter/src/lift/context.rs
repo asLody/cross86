@@ -14,6 +14,7 @@ pub(super) struct LiftCtx<'a, 'ir> {
     pub(super) order: MemoryOrder,
     pub(super) processor_id: u32,
     pub(super) precise_faults: bool,
+    pub(super) deliver_pending_x87_exceptions: bool,
     pub(super) strict_simd_alignment: bool,
 }
 
@@ -35,6 +36,7 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             order: options.memory_order,
             processor_id: options.processor_id,
             precise_faults: options.precise_faults,
+            deliver_pending_x87_exceptions: options.deliver_pending_x87_exceptions,
             strict_simd_alignment: options.strict_simd_alignment,
         }
     }
