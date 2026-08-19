@@ -160,7 +160,6 @@ pub unsafe fn reset(
         ResetAction::Return(status) => {
             area.in_simulation = 0;
             area.in_syscall_callback = 0;
-            state.context.backend.live_callback = 0;
             status
         }
         ResetAction::Continue => unsafe { continue_native(native) },
@@ -275,7 +274,6 @@ unsafe fn reset_inner(
         let fpsr = native.fpsr;
         write_guest_context(native, &state.context, fpcr, fpsr);
         area.in_simulation = 0;
-        state.context.backend.live_callback = 0;
         clear_suspend(area);
         return ResetAction::Continue;
     }

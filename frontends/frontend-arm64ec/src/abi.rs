@@ -26,10 +26,8 @@ const _: () = {
     assert!(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY == 0x148);
     assert!(GuestContextLayout::MXCSR == 0x24c);
     assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
-    assert!(GuestContextLayout::CALLBACK_RETURN_ENTRY == 0x508);
-    assert!(GuestContextLayout::CALLBACK_FAST_RIP == 0x510);
-    assert!(GuestContextLayout::CALLBACK_FAST_HOST == 0x518);
-    assert!(GuestContextLayout::LIVE_CALLBACK == 0x520);
+    assert!(GuestContextLayout::CALLBACK_FAST_RIP == 0x508);
+    assert!(GuestContextLayout::CALLBACK_FAST_HOST == 0x510);
 };
 
 pub const CONTEXT_FLAGS: usize = 0x30;
@@ -408,7 +406,6 @@ unsafe extern "C" {
     pub fn cross86_arm64ec_enter();
     pub fn cross86_arm64ec_native_exit();
     pub fn cross86_arm64ec_resume();
-    pub fn cross86_callback_return();
 }
 
 #[unsafe(no_mangle)]

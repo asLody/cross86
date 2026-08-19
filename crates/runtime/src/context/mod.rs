@@ -61,14 +61,10 @@ pub struct BackendState {
     /// OSXSAVE and makes XGETBV raise #UD.
     pub xcr0: u64,
     pub native_leaf_return_entry: u64,
-    /// Host address of `cross86_callback_return` for generated RET stubs.
-    pub callback_return_entry: u64,
     /// Incoming x64 RIP of the last live ARM64EC callback body.
     pub callback_fast_rip: u64,
     /// Chained host entry for `callback_fast_rip`.
     pub callback_fast_host: u64,
-    /// Set while a live callback body is executing.
-    pub live_callback: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -385,10 +381,8 @@ impl GuestContext {
         self.runtime.jit_return_entry = 0;
         self.runtime.jit_recovery_entry = 0;
         self.runtime.jit_miss_link_site = 0;
-        self.backend.callback_return_entry = 0;
         self.backend.callback_fast_rip = 0;
         self.backend.callback_fast_host = 0;
-        self.backend.live_callback = 0;
     }
 
     /// Replace the guest MXCSR image and keep the derived unmasked-exception
@@ -528,13 +522,10 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, helper_call_entry);
     pub const JIT_NATIVE_LEAF_RETURN_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
-    pub const CALLBACK_RETURN_ENTRY: usize =
-        Self::BACKEND + offset_of!(BackendState, callback_return_entry);
     pub const CALLBACK_FAST_RIP: usize =
         Self::BACKEND + offset_of!(BackendState, callback_fast_rip);
     pub const CALLBACK_FAST_HOST: usize =
         Self::BACKEND + offset_of!(BackendState, callback_fast_host);
-    pub const LIVE_CALLBACK: usize = Self::BACKEND + offset_of!(BackendState, live_callback);
     pub const JIT_MISS_LINK_SITE: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_miss_link_site);
     pub const RNG_STATE: usize = Self::RUNTIME + offset_of!(RuntimeState, rng_state);
@@ -683,10 +674,6 @@ mod tests {
         assert_eq!(GuestContextLayout::GPR_STRIDE, 8);
         assert_eq!(GuestContextLayout::VECTOR_STRIDE, 16);
         assert_eq!(
-            (&ctx.backend.callback_return_entry as *const u64).cast::<u8>() as usize - base,
-            GuestContextLayout::CALLBACK_RETURN_ENTRY
-        );
-        assert_eq!(
             (&ctx.backend.callback_fast_rip as *const u64).cast::<u8>() as usize - base,
             GuestContextLayout::CALLBACK_FAST_RIP
         );
@@ -695,35 +682,21 @@ mod tests {
             GuestContextLayout::CALLBACK_FAST_HOST
         );
         assert_eq!(
-            (&ctx.backend.live_callback as *const u8) as usize - base,
-            GuestContextLayout::LIVE_CALLBACK
-        );
-        assert_eq!(
             GuestContextLayout::CALLBACK_FAST_HOST,
             GuestContextLayout::CALLBACK_FAST_RIP + 8
         );
-        assert_eq!(
-            GuestContextLayout::LIVE_CALLBACK,
-            GuestContextLayout::CALLBACK_FAST_HOST + 8
-        );
-        assert_eq!(GuestContextLayout::CALLBACK_RETURN_ENTRY, 0x508);
-        assert_eq!(GuestContextLayout::CALLBACK_FAST_RIP, 0x510);
-        assert_eq!(GuestContextLayout::CALLBACK_FAST_HOST, 0x518);
-        assert_eq!(GuestContextLayout::LIVE_CALLBACK, 0x520);
+        assert_eq!(GuestContextLayout::CALLBACK_FAST_RIP, 0x508);
+        assert_eq!(GuestContextLayout::CALLBACK_FAST_HOST, 0x510);
     }
 
     #[test]
     fn clear_runtime_bindings_clears_callback_fast_path() {
         let mut ctx = GuestContext::default();
-        ctx.backend.callback_return_entry = 1;
-        ctx.backend.callback_fast_rip = 2;
-        ctx.backend.callback_fast_host = 3;
-        ctx.backend.live_callback = 1;
+        ctx.backend.callback_fast_rip = 1;
+        ctx.backend.callback_fast_host = 2;
         ctx.clear_runtime_bindings();
-        assert_eq!(ctx.backend.callback_return_entry, 0);
         assert_eq!(ctx.backend.callback_fast_rip, 0);
         assert_eq!(ctx.backend.callback_fast_host, 0);
-        assert_eq!(ctx.backend.live_callback, 0);
     }
 
     #[test]
