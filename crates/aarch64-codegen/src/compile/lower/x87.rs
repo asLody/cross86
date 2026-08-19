@@ -1690,12 +1690,17 @@ impl LowerCtx<'_, '_, '_> {
             ldrh W(summary.index()), [X(state.index()), #control_offset];
             bic W(active.index()), W(dst.index()), W(summary.index());
             and W(active.index()), W(active.index()), #0x3f;
-            clz W(summary.index()), W(active.index());
-            lsr W(summary.index()), W(summary.index()), #5;
-            eor W(summary.index()), W(summary.index()), #1;
-            bfi W(dst.index()), W(summary.index()), #7, #1;
-            bfi W(dst.index()), W(summary.index()), #15, #1
+            mov W(summary.index()), #0x8080;
+            bic W(dst.index()), W(dst.index()), W(summary.index())
         )?;
+        let inactive = self.writer().pos();
+        self.writer()
+            .emit_word(enc::cbz(0, u32::from(active.index()), 0))?;
+        jit!(self.writer();
+            orr W(dst.index()), W(dst.index()), W(summary.index())
+        )?;
+        let done = self.writer().pos();
+        patch_relocation(self.writer(), inactive, done, BranchRelocKind::Cbz19)?;
         if let Some((dst, spill)) = result_output {
             self.finish(dst, spill)?;
         }

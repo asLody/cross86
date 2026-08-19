@@ -183,6 +183,24 @@ fn compiles_x87_copy_push() {
 }
 
 #[test]
+fn x87_pending_check_avoids_count_leading_zeros() {
+    let output = compile(&[
+        0xd9, 0xd0, // fnop
+        0xc3, // ret
+    ]);
+    let registers = 0x1f | (0x1f << 5);
+    let clz = enc::clz(0, 0, 0) & !registers;
+
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .all(|word| word & !registers != clz),
+        "x87 pending checks should branch directly on the active exception mask"
+    );
+}
+
+#[test]
 fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
     let output = compile(&[
         0xdc, 0xc1, // fadd st(1),st(0)
