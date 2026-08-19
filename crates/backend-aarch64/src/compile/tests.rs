@@ -214,6 +214,36 @@ fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
 }
 
 #[test]
+fn x87_copy_pop_pair_guards_the_net_state_fast_path() {
+    let output = compile(&[
+        0xd9, 0xc0, // fld st(0)
+        0xdd, 0xd8, // fstp st(0)
+        0xc3, // ret
+    ]);
+    let operands = 0x1f | (0x3fff << 5);
+    let occupied = enc::tbnz(0, 8, 0, 0) & !operands;
+
+    assert_eq!(
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !operands == occupied)
+            .count(),
+        2,
+        "fast and precise paths both guard the newly occupied TOP slot"
+    );
+    assert_eq!(
+        output
+            .faults
+            .iter()
+            .filter(|fault| matches!(fault.kind(), CompiledFaultKind::X87FloatingPoint { .. }))
+            .count(),
+        2,
+        "both guest instructions retain precise exception sites"
+    );
+}
+
+#[test]
 fn compiles_dead_x87_environment_result_at_block_boundary() {
     for bytes in [
         &[0xd9, 0xb7, 0x80, 0x00, 0x00, 0x00][..],

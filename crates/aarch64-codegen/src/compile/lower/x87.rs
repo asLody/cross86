@@ -56,6 +56,73 @@ enum HelperArgument {
     Immediate { scratch: Gpr, value: u64 },
 }
 
+pub(super) fn begin_copy_pop_fast_path<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    gprs: RegisterSet<GprClass>,
+    source: X87StackIndex,
+) -> Result<usize, CompileError> {
+    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
+    let mut gprs = Scratch::new(gprs);
+    let metadata = gprs.take()?;
+    let source_index = gprs.take()?;
+    let work = gprs.take()?;
+    let state = emitter.config.state_base;
+    let metadata_offset = i64::from(layout.metadata().get());
+    let status_offset = i64::from(layout.status().get());
+    let writer = &mut emitter.writer;
+
+    jit!(writer;
+        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+        and W(source_index.index()), W(metadata.index()), #7
+    )?;
+    if source != X87StackIndex::TOP {
+        let offset = i64::from(source.get());
+        jit!(writer;
+            add W(source_index.index()), W(source_index.index()), #offset;
+            and W(source_index.index()), W(source_index.index()), #7
+        )?;
+    }
+    jit!(writer;
+        lsr W(work.index()), W(metadata.index()), W(source_index.index())
+    )?;
+    let source_empty = writer.pos();
+    writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
+    jit!(writer;
+        and W(source_index.index()), W(metadata.index()), #7;
+        sub W(source_index.index()), W(source_index.index()), #1;
+        and W(source_index.index()), W(source_index.index()), #7;
+        lsr W(work.index()), W(metadata.index()), W(source_index.index())
+    )?;
+    let destination_occupied = writer.pos();
+    writer.emit_word(enc::tbnz(0, 8, u32::from(work.index()), 0))?;
+    jit!(writer;
+        ldrh W(work.index()), [X(state.index()), #status_offset];
+        and W(work.index()), W(work.index()), #0xfffffdff;
+        strh W(work.index()), [X(state.index()), #status_offset]
+    )?;
+    let done = writer.pos();
+    writer.emit_word(enc::b(0))?;
+    let slow = writer.pos();
+    patch_relocation(writer, source_empty, slow, BranchRelocKind::Tbz14)?;
+    patch_relocation(
+        writer,
+        destination_occupied,
+        slow,
+        BranchRelocKind::Tbz14,
+    )?;
+    Ok(done)
+}
+
+pub(super) fn finish_copy_pop_fast_path(
+    emitter: &mut Emitter<'_, '_>,
+    done: usize,
+) -> Result<(), CompileError> {
+    let end = emitter.writer.pos();
+    patch_relocation(&mut emitter.writer, done, end, BranchRelocKind::B26)?;
+    Ok(())
+}
+
 pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,

@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use aarch64_asm::{CodeWriter, jit};
 use aarch64_ir::{
     BlockId, InstId, Instruction, OpProperties, Opcode, SuperBlock, ValueId, X87BinaryOp,
-    X87PopCount, X87StackIndex,
+    X87PopCount, X87StackIndex, X87StoreOp,
 };
 
 use super::allocation::Allocation;
@@ -61,6 +61,12 @@ struct X87BinaryPair {
     instructions: [(usize, InstId, Instruction); 7],
     source: X87StackIndex,
     operations: [X87BinaryOp; 2],
+}
+
+#[derive(Copy, Clone)]
+struct X87CopyPopPair {
+    instructions: [(usize, InstId, Instruction); 5],
+    source: X87StackIndex,
 }
 
 impl EmissionPoint {
@@ -422,6 +428,14 @@ fn emit_block_instructions<B: StateBindings>(
             emitter.emit_allocation_moves(position)?;
             continue;
         }
+        if let Some(pair) = detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
+            && emit_x87_copy_pop_pair(emitter, bindings, pair)?
+        {
+            for _ in 0..pair.instructions.len() - 1 {
+                let _ = instructions.next();
+            }
+            continue;
+        }
         if let Some(pair) = detect_x87_binary_pair(emitter, block, (position, inst, instruction))
             && emit_x87_binary_pair(emitter, bindings, pair)?
         {
@@ -585,6 +599,93 @@ fn emit_block_instructions<B: StateBindings>(
     }
     debug_assert!(nzcv.is_none());
     Ok(())
+}
+
+fn detect_x87_copy_pop_pair(
+    emitter: &Emitter<'_, '_>,
+    block: BlockId,
+    first: (usize, InstId, Instruction),
+) -> Option<X87CopyPopPair> {
+    if first.2.opcode() != Opcode::X87CopyPush {
+        return None;
+    }
+    let mut lookahead = emitter
+        .layout
+        .instructions(block)?
+        .skip_while(|&(position, _)| position <= first.0);
+    let mut next = || {
+        let (position, inst) = lookahead.next()?;
+        let instruction = *emitter.superblock.instruction(inst)?;
+        Some((position, inst, instruction))
+    };
+    let status = next()?;
+    let write_status = next()?;
+    let check = next()?;
+    let store = next()?;
+    let instructions = [first, status, write_status, check, store];
+
+    if instructions.iter().any(|&(position, _, instruction)| {
+        emitter.allocation.is_redundant_state_access(position)
+            || emitter.has_effective_moves_before(position)
+            || instruction.opcode() == Opcode::Nop
+    }) || status.2.opcode() != Opcode::X87ReadStatus
+        || write_status.2.opcode() != Opcode::X87WriteStatus
+        || check.2.opcode() != Opcode::X87CheckExceptions
+        || store.2.opcode() != Opcode::X87StoreStack
+        || status.2.source() != write_status.2.source()
+        || status.2.source() != check.2.source()
+        || status.2.source() != store.2.source()
+    {
+        return None;
+    }
+    let operation = X87StoreOp::decode(store.2.aux())?;
+    if operation.target() != X87StackIndex::TOP
+        || operation.pop_count() != X87PopCount::One
+    {
+        return None;
+    }
+    let status_results = [
+        emitter.superblock.result_id(status.1, 0)?,
+        emitter.superblock.result_id(status.1, 1)?,
+    ];
+    if emitter.superblock.operands(write_status.1)? != &status_results[..1]
+        || emitter.superblock.operands(check.1)? != &status_results[1..]
+        || status_results
+            .into_iter()
+            .any(|value| emitter.superblock.use_count(value) != Some(1))
+    {
+        return None;
+    }
+
+    Some(X87CopyPopPair {
+        instructions,
+        source: X87StackIndex::decode(first.2.aux())?,
+    })
+}
+
+fn emit_x87_copy_pop_pair<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    pair: X87CopyPopPair,
+) -> Result<bool, CompileError> {
+    let mut gprs = RegisterSet::<GprClass>::all();
+    for &(_, inst, _) in &pair.instructions {
+        gprs = RegisterSet::from_bits(
+            gprs.bits() & emitter.allocation.scratch_gprs(inst, emitter.config).bits(),
+        )
+        .unwrap_or_else(|| unreachable!("intersected GPR sets remain valid"));
+    }
+    if gprs.len() < 3 {
+        return Ok(false);
+    }
+
+    emitter.mark_source(pair.instructions[0].2.source())?;
+    let done = x87::begin_copy_pop_fast_path(emitter, bindings, gprs, pair.source)?;
+    for &(position, inst, instruction) in &pair.instructions {
+        emit_instruction(emitter, bindings, position, inst, instruction, None)?;
+    }
+    x87::finish_copy_pop_fast_path(emitter, done)?;
+    Ok(true)
 }
 
 fn detect_x87_binary_pair(
