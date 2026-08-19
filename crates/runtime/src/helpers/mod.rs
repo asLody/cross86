@@ -32,8 +32,8 @@ use self::ext80::{
 };
 #[cfg(test)]
 use self::x87::{
-    X87_SW_PE, canonical_x87_control_word, x87_invalid_fld_sti_empty_result_st0, x87_pop,
-    x87_synthesized_status_word,
+    X87_SW_C2, X87_SW_PE, canonical_x87_control_word, x87_invalid_fld_sti_empty_result_st0,
+    x87_pop, x87_synthesized_status_word,
 };
 #[cfg(test)]
 use self::xstate::{
@@ -1049,6 +1049,37 @@ mod tests {
         ctx.fp_status = x87_synthesized_status_word(0x0000, ctx.fp_control, ctx.x87_top);
         unsafe { x87_invalid_fld_sti_empty_result_st0(&mut ctx) };
         assert_eq!(ctx.fp_status, 0x3841);
+    }
+
+    #[test]
+    fn x87_fsincos_clears_stale_c2_after_successful_reduction() {
+        let mut ctx = make_ctx();
+        ctx.fp_control = X87_CANONICAL_FCW;
+        ctx.x87_top = 1;
+        ctx.x87_tag_abridged = 1 << 1;
+        ctx.x87_stack[1] = 0.5f64.to_bits();
+        ctx.fp_status = x87_synthesized_status_word(X87_SW_C2, ctx.fp_control, ctx.x87_top);
+
+        unsafe { cross86_x87_op(&mut ctx, x87_sub::FSINCOS) };
+
+        assert_eq!(ctx.fp_status & X87_SW_C2, 0);
+        assert_eq!(ctx.x87_top, 0);
+    }
+
+    #[test]
+    fn x87_fprem1_clears_stale_c2_after_complete_reduction() {
+        let mut ctx = make_ctx();
+        ctx.fp_control = X87_CANONICAL_FCW;
+        ctx.x87_top = 0;
+        ctx.x87_tag_abridged = 0b11;
+        ctx.x87_stack[0] = 13.0f64.to_bits();
+        ctx.x87_stack[1] = 5.0f64.to_bits();
+        ctx.fp_status = x87_synthesized_status_word(X87_SW_C2, ctx.fp_control, ctx.x87_top);
+
+        unsafe { cross86_x87_op(&mut ctx, x87_sub::FPREM1) };
+
+        assert_eq!(ctx.fp_status & X87_SW_C2, 0);
+        assert_eq!(f64::from_bits(ctx.x87_stack[0]), -2.0);
     }
 
     #[test]

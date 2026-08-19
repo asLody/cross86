@@ -82,7 +82,7 @@ pub(super) const X87_SW_PE: u16 = 1 << 5;
 const X87_SW_SF: u16 = 1 << 6;
 const X87_SW_C0: u16 = 1 << 8;
 const X87_SW_C1: u16 = 1 << 9;
-const X87_SW_C2: u16 = 1 << 10;
+pub(super) const X87_SW_C2: u16 = 1 << 10;
 const X87_SW_C3: u16 = 1 << 14;
 const X87_SW_COMPARE_UNORDERED: u16 = X87_SW_C0 | X87_SW_C2 | X87_SW_C3;
 const X87_F32_INDEFINITE_BITS: u32 = 0xFFC0_0000;
@@ -137,6 +137,12 @@ unsafe fn x87_sync_status_top(ctx: *mut GuestContext) {
 unsafe fn x87_clear_c1(ctx: *mut GuestContext) {
     let c = unsafe { &mut *ctx };
     c.fp_status &= !X87_SW_C1;
+}
+
+#[inline]
+unsafe fn x87_clear_c2(ctx: *mut GuestContext) {
+    let c = unsafe { &mut *ctx };
+    c.fp_status &= !X87_SW_C2;
 }
 
 #[inline]
@@ -460,6 +466,7 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             }
             let v = unsafe { x87_read_st(ctx, 0) };
             unsafe { x87_write_st(ctx, 0, libm::sin(v)) };
+            unsafe { x87_clear_c2(ctx) };
         }
         x87_sub::FCOS => {
             if !unsafe { x87_tag_present(ctx, 0) } {
@@ -468,6 +475,7 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             }
             let v = unsafe { x87_read_st(ctx, 0) };
             unsafe { x87_write_st(ctx, 0, libm::cos(v)) };
+            unsafe { x87_clear_c2(ctx) };
         }
         x87_sub::FSINCOS => {
             if !unsafe { x87_tag_present(ctx, 0) } {
@@ -478,6 +486,7 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             let (s, c) = libm::sincos(v);
             unsafe { x87_write_st(ctx, 0, s) };
             unsafe { x87_push(ctx, c) };
+            unsafe { x87_clear_c2(ctx) };
         }
         x87_sub::FPTAN => {
             if !unsafe { x87_tag_present(ctx, 0) } {
@@ -487,6 +496,7 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             let v = unsafe { x87_read_st(ctx, 0) };
             unsafe { x87_write_st(ctx, 0, libm::tan(v)) };
             unsafe { x87_push(ctx, 1.0) };
+            unsafe { x87_clear_c2(ctx) };
         }
         x87_sub::FPATAN => {
             if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
@@ -538,7 +548,8 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             let st0 = unsafe { x87_read_st(ctx, 0) };
             let st1 = unsafe { x87_read_st(ctx, 1) };
             unsafe { x87_write_st(ctx, 0, libm::fmod(st0, st1)) };
-            // C2=0 (complete reduction). C0/C3/C1 encode quotient bits — simplified.
+            // This helper completes the reduction in one invocation.
+            unsafe { x87_clear_c2(ctx) };
         }
         x87_sub::FPREM1 => {
             if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
@@ -548,6 +559,8 @@ pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
             let st0 = unsafe { x87_read_st(ctx, 0) };
             let st1 = unsafe { x87_read_st(ctx, 1) };
             unsafe { x87_write_st(ctx, 0, libm::remainder(st0, st1)) };
+            // This helper completes the reduction in one invocation.
+            unsafe { x87_clear_c2(ctx) };
         }
         x87_sub::FSCALE => {
             if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
