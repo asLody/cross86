@@ -18,6 +18,10 @@
 #endif
 
 typedef uint64_t (*bench_fn)(uint64_t iterations);
+uint64_t bench_x87_arithmetic(uint64_t iterations);
+uint64_t bench_x87_stack(uint64_t iterations);
+uint64_t bench_x87_transcendental(uint64_t iterations);
+
 typedef uint64_t (*native_leaf_fn)(uint64_t value);
 typedef uint64_t (*native_args_fn)(
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
@@ -739,6 +743,9 @@ static const Scenario g_scenarios[] = {
     {"branch", bench_branch, 1024},
     {"memory", bench_memory, 1024},
     {"vector", bench_vector, 1024},
+    {"x87-arithmetic", bench_x87_arithmetic, 1024},
+    {"x87-stack", bench_x87_stack, 1024},
+    {"x87-transcendental", bench_x87_transcendental, 64},
     {"string", bench_string, 1},
     {"atomic", bench_atomic, 1024},
     {"threads", bench_threads, 1024 * 1024},

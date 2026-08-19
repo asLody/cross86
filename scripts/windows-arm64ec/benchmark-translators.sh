@@ -13,6 +13,7 @@ native_image="translator-bench-native.dll"
 remote_root_slash="${remote_root//\\//}"
 remote_exe="$remote_root_slash/$image"
 source="$root/benchmarks/windows-arm64ec/translator-bench.c"
+x64_asm="$root/benchmarks/windows-arm64ec/translator-bench-x64.S"
 native_source="$root/benchmarks/windows-arm64ec/translator-bench-native.c"
 output="$root/target/windows-arm64ec-bench/$image"
 native_output="$root/target/windows-arm64ec-bench/$native_image"
@@ -28,7 +29,8 @@ samples="${CROSS86_BENCH_SAMPLES:-7}"
 warmups="${CROSS86_BENCH_WARMUPS:-2}"
 threads="${CROSS86_BENCH_THREADS:-4}"
 scenarios=(
-  noop integer division callret indirect branch memory vector string atomic threads
+  noop integer division callret indirect branch memory vector
+  x87-arithmetic x87-stack x87-transcendental string atomic threads
   tsc cpuid winapi winapi-qpc winapi-threadid coldcode dispatch-wide
   native-leaf native-indirect native-fp-control native-fp-status native-threaded
   native-args native-roundtrip native-callback-loop
@@ -52,7 +54,7 @@ build() {
   mkdir -p "$(dirname "$output")"
   "$toolchain/bin/x86_64-w64-mingw32-clang" \
     -O2 -g0 -Wall -Wextra -Werror \
-    -o "$output" "$source"
+    -o "$output" "$source" "$x64_asm"
   "$toolchain/bin/arm64ec-w64-mingw32-clang" \
     -shared -O2 -g0 -Wall -Wextra -Werror \
     -o "$native_output" "$native_source"
