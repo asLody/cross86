@@ -389,6 +389,7 @@ pub struct CompileConfig {
     string_fault_semantics: StringFaultSemantics,
     x87_precision: X87Precision,
     track_x87_exception_status: bool,
+    x87_loop_cache: Option<[VectorRegister; 2]>,
     fuse_memory_across_instructions: bool,
     precise_fault_flags: bool,
     unaligned_atomic_fallbacks: bool,
@@ -553,6 +554,7 @@ impl CompileConfig {
                 string_fault_semantics: StringFaultSemantics::Architectural,
                 x87_precision: X87Precision::Extended,
                 track_x87_exception_status: true,
+                x87_loop_cache: None,
                 fuse_memory_across_instructions: false,
                 precise_fault_flags: true,
                 unaligned_atomic_fallbacks: true,
@@ -637,6 +639,19 @@ impl CompileConfig {
 
     pub(super) const fn tracks_x87_exception_status(self) -> bool {
         self.track_x87_exception_status
+    }
+
+    fn reserve_x87_loop_cache(mut self) -> Self {
+        let mut available = self.vectors.allocatable;
+        let Some(source) = available.take_first() else {
+            return self;
+        };
+        let Some(target) = available.take_first() else {
+            return self;
+        };
+        self.vectors.allocatable = available;
+        self.x87_loop_cache = Some([source, target]);
+        self
     }
 
     fn bind_state<B: StateBindings>(
@@ -1065,6 +1080,13 @@ pub fn compile_with<B: StateBindings>(
     let config = config.bind_state(bindings, true)?;
     let started = read_counter(config.timer);
     let layout = Layout::new(superblock, None, pool)?;
+    let config = if !config.track_x87_exception_status
+        && lower::has_x87_arithmetic_self_loop(superblock, &layout)
+    {
+        config.reserve_x87_loop_cache()
+    } else {
+        config
+    };
     let scheduled_at = read_counter(config.timer);
     let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
     let allocated_at = read_counter(config.timer);

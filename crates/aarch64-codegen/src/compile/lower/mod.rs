@@ -12,12 +12,12 @@ mod x87;
 
 pub(super) use call::emit_preserving_stub;
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use aarch64_asm::{CodeWriter, jit};
 use aarch64_ir::{
-    BlockId, InstId, Instruction, OpProperties, Opcode, SuperBlock, ValueId, X87BinaryOp,
-    X87PopCount, X87StackIndex, X87StoreOp,
+    BlockId, BranchTarget, InstId, Instruction, OpProperties, Opcode, SuperBlock, TerminatorKind,
+    ValueId, X87BinaryOp, X87PopCount, X87StackIndex, X87StoreOp,
 };
 
 use super::allocation::Allocation;
@@ -31,7 +31,7 @@ use super::{
     CallClobbers, CompileConfig, CompileError, CompiledExit, LoweringSite, ScratchRequest,
     StateBindings,
 };
-use crate::{GprClass, Register, RegisterClass, RegisterSet, VectorClass};
+use crate::{GprClass, Register, RegisterClass, RegisterSet, VectorClass, VectorRegister};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum AllocationMode {
@@ -65,6 +65,15 @@ struct X87BinaryPair {
 struct X87CopyPopPair {
     instructions: Vec<(usize, InstId, Instruction)>,
     source: X87StackIndex,
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct X87LoopCache {
+    source: VectorRegister,
+    target: VectorRegister,
+    source_index: X87StackIndex,
+    target_index: X87StackIndex,
+    poll: bool,
 }
 
 impl EmissionPoint {
@@ -218,6 +227,8 @@ pub(super) struct Emitter<'a, 'code> {
     writer: CodeWriter<'code>,
     metadata: EmissionMetadata,
     atomic_fallbacks: Vec<memory::AtomicFallback>,
+    x87_loop_caches: Vec<Option<X87LoopCache>>,
+    x87_loop_offsets: Vec<Option<usize>>,
     point: EmissionPoint,
     allocation_mode: AllocationMode,
 }
@@ -239,6 +250,8 @@ impl<'a, 'code> Emitter<'a, 'code> {
             writer: CodeWriter::with_literal_pool(code),
             metadata: EmissionMetadata::new(superblock),
             atomic_fallbacks: Vec::new(),
+            x87_loop_caches: vec![None; superblock.blocks().count()],
+            x87_loop_offsets: vec![None; superblock.blocks().count()],
             point: EmissionPoint::None,
             allocation_mode,
         }
@@ -362,6 +375,31 @@ impl<'a, 'code> Emitter<'a, 'code> {
             .any(|movement| movement.source != movement.destination)
     }
 
+    fn install_x87_loop_cache(&mut self, block: BlockId, cache: X87LoopCache, offset: usize) {
+        self.x87_loop_caches[block.index()] = Some(cache);
+        self.x87_loop_offsets[block.index()] = Some(offset);
+    }
+
+    pub(super) fn x87_loop_cache(&self, block: BlockId) -> Option<X87LoopCache> {
+        self.x87_loop_caches.get(block.index()).copied().flatten()
+    }
+
+    pub(super) fn x87_loop_offset(&self, block: BlockId) -> Option<usize> {
+        self.x87_loop_offsets.get(block.index()).copied().flatten()
+    }
+
+    fn scratch_vectors(&self, inst: InstId) -> RegisterSet<VectorClass> {
+        let mut available = self.allocation.scratch_vectors(inst, self.config);
+        if let Some(block) = self.point.block()
+            && let Some(cache) = self.x87_loop_cache(block)
+        {
+            available = available
+                .without(cache.source)
+                .without(cache.target);
+        }
+        available
+    }
+
     fn location(&self, value: ValueId) -> Option<super::allocation::Location> {
         let block = self.point.block()?;
         self.allocation
@@ -435,7 +473,7 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
         if let Some(pair) = detect_x87_binary_pair(emitter, block, (position, inst, instruction))
-            && emit_x87_binary_pair(emitter, bindings, &pair)?
+            && emit_x87_binary_pair(emitter, bindings, block, &pair)?
         {
             for _ in 0..pair.instructions.len() - 1 {
                 let _ = instructions.next();
@@ -803,6 +841,7 @@ fn detect_x87_binary_pair(
 fn emit_x87_binary_pair<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,
+    block: BlockId,
     pair: &X87BinaryPair,
 ) -> Result<bool, CompileError> {
     let mut gprs = RegisterSet::<GprClass>::all();
@@ -825,7 +864,16 @@ fn emit_x87_binary_pair<B: StateBindings>(
         return Ok(false);
     }
 
+    let cache = detect_x87_loop_cache(emitter, block, pair);
     emitter.mark_source(pair.instructions[0].2.source())?;
+    if let Some(cache) = cache {
+        x87::load_binary_loop_cache(emitter, bindings, gprs, cache)?;
+        let loop_offset = emitter.writer.pos();
+        if cache.poll {
+            x87::emit_loop_interrupt_poll(emitter, gprs)?;
+        }
+        emitter.install_x87_loop_cache(block, cache, loop_offset);
+    }
     let done = x87::begin_binary_pair_fast_path(
         emitter,
         bindings,
@@ -834,12 +882,146 @@ fn emit_x87_binary_pair<B: StateBindings>(
         pair.source,
         pair.operations,
         pair.instructions[pair.instructions.len() - 2].2.source(),
+        cache,
     )?;
     for &(position, inst, instruction) in &pair.instructions {
         emit_instruction(emitter, bindings, position, inst, instruction, None)?;
     }
-    x87::finish_binary_pair_fast_path(emitter, done)?;
+    x87::finish_binary_pair_fast_path(emitter, bindings, done, gprs, cache)?;
     Ok(true)
+}
+
+pub(super) fn has_x87_arithmetic_self_loop(superblock: &SuperBlock, layout: &Layout) -> bool {
+    layout.blocks().iter().copied().any(|block| {
+        let Some(TerminatorKind::Branch {
+            taken: BranchTarget::Block(taken),
+            skipped: BranchTarget::Block(skipped),
+            ..
+        }) = superblock
+            .block(block)
+            .and_then(|item| item.terminator())
+            .map(|item| item.kind())
+        else {
+            return false;
+        };
+        let Some(layout_index) = layout.blocks().iter().position(|&item| item == block) else {
+            return false;
+        };
+        if taken.block() != block
+            || layout.blocks().get(layout_index + 1).copied() != Some(skipped.block())
+        {
+            return false;
+        }
+        let Some(instructions) = layout.instructions(block) else {
+            return false;
+        };
+        instructions
+            .filter_map(|(_, inst)| superblock.instruction(inst))
+            .filter(|instruction| instruction.opcode() == Opcode::X87BinaryValue)
+            .filter_map(|instruction| X87BinaryOp::decode(instruction.aux()))
+            .filter(|operation| operation.pop_count() == X87PopCount::None)
+            .take(2)
+            .count()
+            == 2
+    })
+}
+
+fn detect_x87_loop_cache(
+    emitter: &Emitter<'_, '_>,
+    block: BlockId,
+    pair: &X87BinaryPair,
+) -> Option<X87LoopCache> {
+    if emitter.config.tracks_x87_exception_status() {
+        return None;
+    }
+    let (block_start, _) = emitter.layout.instruction_slice(block)?;
+    let poll = pair.instructions.first()?.0 != block_start;
+    if poll {
+        let (position, inst) = emitter.layout.instructions(block)?.next()?;
+        if position != block_start
+            || pair.instructions.first()?.0 != block_start + 1
+            || emitter.superblock.instruction(inst)?.opcode() != Opcode::InterruptPoll
+        {
+            return None;
+        }
+    }
+    let TerminatorKind::Branch {
+        taken: BranchTarget::Block(taken),
+        skipped: BranchTarget::Block(skipped),
+        ..
+    } = emitter.superblock.block(block)?.terminator()?.kind()
+    else {
+        return None;
+    };
+    let layout_index = emitter.layout.blocks().iter().position(|&item| item == block)?;
+    if taken.block() != block
+        || emitter.layout.blocks().get(layout_index + 1).copied() != Some(skipped.block())
+    {
+        return None;
+    }
+
+    for (position, inst) in emitter.layout.instructions(block)? {
+        let instruction = emitter.superblock.instruction(inst)?;
+        let paired = pair
+            .instructions
+            .iter()
+            .any(|&(paired_position, _, _)| paired_position == position);
+        if !paired
+            && instruction.opcode() != Opcode::InterruptPoll
+            && (is_x87_opcode(instruction.opcode())
+                || instruction
+                    .properties()
+                    .intersects(OpProperties::MAY_FAULT.union(OpProperties::BARRIER)))
+        {
+            return None;
+        }
+    }
+    let [source, target] = emitter.config.x87_loop_cache?;
+    Some(X87LoopCache {
+        source,
+        target,
+        source_index: pair.source,
+        target_index: pair.operations[0].target(),
+        poll,
+    })
+}
+
+const fn is_x87_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::X87Push
+            | Opcode::X87PushConstant
+            | Opcode::X87CopyPush
+            | Opcode::X87BinaryValue
+            | Opcode::X87BinaryInteger
+            | Opcode::X87CompareStack
+            | Opcode::X87CompareValue
+            | Opcode::X87CompareInteger
+            | Opcode::X87SetCondition
+            | Opcode::X87StoreStack
+            | Opcode::X87LoadEnvironment
+            | Opcode::X87StoreMemory
+            | Opcode::X87LoadExtended
+            | Opcode::X87LoadPackedBcd
+            | Opcode::X87StoreExtended
+            | Opcode::X87StorePackedBcd
+            | Opcode::X87LoadInteger
+            | Opcode::X87StoreInteger
+            | Opcode::X87Stack
+            | Opcode::X87ClearTags
+            | Opcode::X87ReadStack
+            | Opcode::X87ReadStatus
+            | Opcode::X87ReadTagWord
+            | Opcode::X87WriteStatus
+            | Opcode::X87WriteControl
+            | Opcode::X87CheckExceptions
+            | Opcode::X87ClearExceptions
+            | Opcode::X87Initialize
+            | Opcode::X87ConditionalMove
+            | Opcode::X87Unary
+            | Opcode::X87Test
+            | Opcode::X87Complex
+    )
 }
 
 fn nzcv_interval(
@@ -990,7 +1172,7 @@ impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
     ) -> Self {
         Self {
             scratch: Scratch::new(scratch),
-            vector_scratch: Scratch::new(emitter.allocation.scratch_vectors(inst, emitter.config)),
+            vector_scratch: Scratch::new(emitter.scratch_vectors(inst)),
             emitter,
             position,
             inst,

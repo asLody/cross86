@@ -7,7 +7,7 @@ use aarch64_ir::{
 
 use super::call::CallFrame;
 use super::integer::{Width, emit_constant};
-use super::{CompileError, Emitter, LowerCtx, Scratch};
+use super::{CompileError, Emitter, LowerCtx, Scratch, X87LoopCache};
 use crate::{
     CallClobbers, CompiledFault, CompiledFaultKind, Gpr, GprClass, HelperBinding, RegisterSet,
     StateBinding, StateBindings, VectorClass, VectorRegister, X87Helper, X87StateBinding,
@@ -54,6 +54,105 @@ enum BinarySource {
 enum HelperArgument {
     Register(Gpr),
     Immediate { scratch: Gpr, value: u64 },
+}
+
+pub(super) fn load_binary_loop_cache<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    gprs: RegisterSet<GprClass>,
+    cache: X87LoopCache,
+) -> Result<(), CompileError> {
+    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
+    let mut gprs = Scratch::new(gprs);
+    let metadata = gprs.take()?;
+    let source_index = gprs.take()?;
+    let target_index = gprs.take()?;
+    let base = gprs.take()?;
+    let state = emitter.config.state_base;
+    let metadata_offset = i64::from(layout.metadata().get());
+    let stack_offset = i64::from(layout.stack().get());
+    let writer = &mut emitter.writer;
+
+    jit!(writer;
+        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+        and W(source_index.index()), W(metadata.index()), #7
+    )?;
+    if cache.source_index != X87StackIndex::TOP {
+        let offset = i64::from(cache.source_index.get());
+        jit!(writer;
+            add W(source_index.index()), W(source_index.index()), #offset;
+            and W(source_index.index()), W(source_index.index()), #7
+        )?;
+    }
+    jit!(writer;
+        and W(target_index.index()), W(metadata.index()), #7
+    )?;
+    if cache.target_index != X87StackIndex::TOP {
+        let offset = i64::from(cache.target_index.get());
+        jit!(writer;
+            add W(target_index.index()), W(target_index.index()), #offset;
+            and W(target_index.index()), W(target_index.index()), #7
+        )?;
+    }
+    jit!(writer;
+        add X(base.index()), X(state.index()), #stack_offset;
+        ldr D(cache.source.index()), [X(base.index()), X(source_index.index()), lsl #3];
+        ldr D(cache.target.index()), [X(base.index()), X(target_index.index()), lsl #3]
+    )?;
+    Ok(())
+}
+
+pub(super) fn flush_binary_loop_cache<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    cache: X87LoopCache,
+) -> Result<(), CompileError> {
+    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
+    let mut gprs = Scratch::new(emitter.config.gprs.scratch);
+    let metadata = gprs.take()?;
+    let target_index = gprs.take()?;
+    let base = gprs.take()?;
+    let state = emitter.config.state_base;
+    let metadata_offset = i64::from(layout.metadata().get());
+    let stack_offset = i64::from(layout.stack().get());
+    let writer = &mut emitter.writer;
+
+    jit!(writer;
+        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+        and W(target_index.index()), W(metadata.index()), #7
+    )?;
+    if cache.target_index != X87StackIndex::TOP {
+        let offset = i64::from(cache.target_index.get());
+        jit!(writer;
+            add W(target_index.index()), W(target_index.index()), #offset;
+            and W(target_index.index()), W(target_index.index()), #7
+        )?;
+    }
+    jit!(writer;
+        add X(base.index()), X(state.index()), #stack_offset;
+        str D(cache.target.index()), [X(base.index()), X(target_index.index()), lsl #3]
+    )?;
+    Ok(())
+}
+
+pub(super) fn emit_loop_interrupt_poll(
+    emitter: &mut Emitter<'_, '_>,
+    gprs: RegisterSet<GprClass>,
+) -> Result<(), CompileError> {
+    let poll = emitter
+        .config
+        .interrupt_poll
+        .ok_or(CompileError::InvalidBlock(emitter.superblock.entry()))?;
+    let scratch = Scratch::new(gprs).take()?;
+    let state = emitter.config.state_base;
+    let doorbell = i64::from(poll.doorbell().get());
+    let trap = i64::from(poll.trap());
+    jit!(&mut emitter.writer;
+        ldr W(scratch.index()), [X(state.index()), #doorbell];
+        cbz W(scratch.index()), 2_i64;
+        brk trap
+    )?;
+    Ok(())
 }
 
 pub(super) fn begin_copy_pop_fast_path<B: StateBindings>(
@@ -134,6 +233,7 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     source: X87StackIndex,
     operations: [X87BinaryOp; 2],
     second_source: Option<SourceId>,
+    cache: Option<X87LoopCache>,
 ) -> Result<usize, CompileError> {
     let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
     let mut gprs = Scratch::new(gprs);
@@ -142,8 +242,11 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     let source_index = gprs.take()?;
     let target_index = gprs.take()?;
     let work = gprs.take()?;
-    let source_value = vectors.take()?;
-    let target_value = vectors.take()?;
+    let (source_value, target_value) = if let Some(cache) = cache {
+        (cache.source, cache.target)
+    } else {
+        (vectors.take()?, vectors.take()?)
+    };
     let state = emitter.config.state_base;
     let control_offset = i64::from(layout.control().get());
     let metadata_offset = i64::from(layout.metadata().get());
@@ -195,11 +298,13 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     )?;
     let target_empty = writer.pos();
     writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
-    jit!(writer;
-        add X(work.index()), X(state.index()), #stack_offset;
-        ldr D(source_value.index()), [X(work.index()), X(source_index.index()), lsl #3];
-        ldr D(target_value.index()), [X(work.index()), X(target_index.index()), lsl #3]
-    )?;
+    if cache.is_none() {
+        jit!(writer;
+            add X(work.index()), X(state.index()), #stack_offset;
+            ldr D(source_value.index()), [X(work.index()), X(source_index.index()), lsl #3];
+            ldr D(target_value.index()), [X(work.index()), X(target_index.index()), lsl #3]
+        )?;
+    }
     if track_exceptions {
         jit!(writer;
             mrs X(source_index.index()), S3_3_C4_C4_1;
@@ -223,15 +328,17 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
         )?;
         merge_x87_fpsr(&mut emitter.writer, state, layout, work, source_index)?;
     }
-    jit!(&mut emitter.writer;
-        add X(source_index.index()), X(state.index()), #stack_offset;
-        str D(target_value.index()), [X(source_index.index()), X(target_index.index()), lsl #3];
-        mov W(work.index()), #1;
-        lsl W(work.index()), W(work.index()), W(target_index.index());
-        lsl W(work.index()), W(work.index()), #16;
-        bic W(metadata.index()), W(metadata.index()), W(work.index());
-        str W(metadata.index()), [X(state.index()), #metadata_offset]
-    )?;
+    if cache.is_none() {
+        jit!(&mut emitter.writer;
+            add X(source_index.index()), X(state.index()), #stack_offset;
+            str D(target_value.index()), [X(source_index.index()), X(target_index.index()), lsl #3];
+            mov W(work.index()), #1;
+            lsl W(work.index()), W(work.index()), W(target_index.index());
+            lsl W(work.index()), W(work.index()), #16;
+            bic W(metadata.index()), W(metadata.index()), W(work.index());
+            str W(metadata.index()), [X(state.index()), #metadata_offset]
+        )?;
+    }
     let done = emitter.writer.pos();
     emitter.writer.emit_word(enc::b(0))?;
     let slow = emitter.writer.pos();
@@ -255,8 +362,14 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
 
 pub(super) fn finish_binary_pair_fast_path(
     emitter: &mut Emitter<'_, '_>,
+    bindings: &impl StateBindings,
     done: usize,
+    gprs: RegisterSet<GprClass>,
+    cache: Option<X87LoopCache>,
 ) -> Result<(), CompileError> {
+    if let Some(cache) = cache {
+        load_binary_loop_cache(emitter, bindings, gprs, cache)?;
+    }
     let end = emitter.writer.pos();
     patch_relocation(&mut emitter.writer, done, end, BranchRelocKind::B26)?;
     Ok(())

@@ -304,6 +304,47 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
 }
 
 #[test]
+fn performance_x87_caches_self_loop_arithmetic() {
+    let output = compile_with(
+        &[
+            0xdc, 0xc1, // fadd st(1),st(0)
+            0xdc, 0xe9, // fsub st(1),st(0)
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf7, // jnz -9
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            interrupt_polling: true,
+            semantics: crate::SemanticPolicy {
+                deliver_pending_x87_exceptions: false,
+                track_x87_exception_status: false,
+                ..crate::SemanticPolicy::precise()
+            },
+            ..TranslationOptions::default()
+        },
+    );
+    let fp_registers = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let fadd = enc::fadd_scalar(1, 0, 0, 0) & !fp_registers;
+    let fadd_registers = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !fp_registers == fadd)
+        .map(|word| (word & 0x1f, (word >> 5) & 0x1f, (word >> 16) & 0x1f))
+        .collect::<Vec<_>>();
+    let mut cache_registers = JIT_ABI.codegen.allocatable_vectors;
+    let source = cache_registers.trailing_zeros();
+    cache_registers &= cache_registers - 1;
+    let target = cache_registers.trailing_zeros();
+    assert!(
+        fadd_registers.contains(&(target, target, source)),
+        "the loop pair uses its reserved source and target cache registers"
+    );
+    assert!(!output.code_words().is_empty());
+}
+
+#[test]
 fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
     let output = compile(&[
         0xdc, 0xc1, // fadd st(1),st(0)
