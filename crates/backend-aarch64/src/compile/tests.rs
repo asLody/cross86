@@ -343,6 +343,7 @@ fn x87_copy_pop_pair_guards_the_net_state_fast_path() {
     ]);
     let operands = 0x1f | (0x3fff << 5);
     let occupied = enc::tbnz(0, 8, 0, 0) & !operands;
+    let c1_already_clear = enc::tbz(0, 9, 0, 0) & !operands;
 
     assert_eq!(
         output
@@ -352,6 +353,15 @@ fn x87_copy_pop_pair_guards_the_net_state_fast_path() {
             .count(),
         2,
         "fast and precise paths both guard the newly occupied TOP slot"
+    );
+    assert_eq!(
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !operands == c1_already_clear)
+            .count(),
+        1,
+        "the fast path avoids rewriting an already-clear C1"
     );
     assert_eq!(
         output

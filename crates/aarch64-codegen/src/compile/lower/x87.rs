@@ -96,12 +96,15 @@ pub(super) fn begin_copy_pop_fast_path<B: StateBindings>(
     )?;
     let destination_occupied = writer.pos();
     writer.emit_word(enc::tbnz(0, 8, u32::from(work.index()), 0))?;
+    jit!(writer; ldrh W(work.index()), [X(state.index()), #status_offset])?;
+    let c1_already_clear = writer.pos();
+    writer.emit_word(enc::tbz(0, 9, u32::from(work.index()), 0))?;
     jit!(writer;
-        ldrh W(work.index()), [X(state.index()), #status_offset];
         and W(work.index()), W(work.index()), #0xfffffdff;
         strh W(work.index()), [X(state.index()), #status_offset]
     )?;
     let done = writer.pos();
+    patch_relocation(writer, c1_already_clear, done, BranchRelocKind::Tbz14)?;
     writer.emit_word(enc::b(0))?;
     let slow = writer.pos();
     patch_relocation(writer, source_empty, slow, BranchRelocKind::Tbz14)?;
