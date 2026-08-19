@@ -236,17 +236,20 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
             TranslationOptions {
                 semantics: crate::SemanticPolicy {
                     deliver_pending_x87_exceptions: false,
+                    track_x87_exception_status: false,
                     ..crate::SemanticPolicy::precise()
                 },
                 ..TranslationOptions::default()
             },
         )
     };
-    let arithmetic = compile_performance(&[
+    let arithmetic_bytes = &[
         0xdc, 0xc1, // fadd st(1),st(0)
         0xdc, 0xe9, // fsub st(1),st(0)
         0xc3, // ret
-    ]);
+    ];
+    let arithmetic = compile_performance(arithmetic_bytes);
+    let exact_arithmetic = compile(arithmetic_bytes);
     let fp_registers = 0x1f | (0x1f << 5) | (0x1f << 16);
     for operation in [enc::fadd_scalar(1, 0, 0, 0), enc::fsub_scalar(1, 0, 0, 0)] {
         let encoding = operation & !fp_registers;
@@ -260,6 +263,27 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
             "performance mode retains fast and precise arithmetic paths"
         );
     }
+    let fpsr_access = |word: &&u32| {
+        matches!(
+            **word & !0x1f,
+            0xd53b_4420 // mrs Xn,FPSR
+                | 0xd51b_4420 // msr FPSR,Xn
+        )
+    };
+    assert_eq!(
+        exact_arithmetic
+            .code_words()
+            .iter()
+            .filter(fpsr_access)
+            .count()
+            - arithmetic
+                .code_words()
+                .iter()
+                .filter(fpsr_access)
+                .count(),
+        4,
+        "the relaxed paired path omits its FPSR transaction"
+    );
 
     let stack = compile_performance(&[
         0xd9, 0xc0, // fld st(0)

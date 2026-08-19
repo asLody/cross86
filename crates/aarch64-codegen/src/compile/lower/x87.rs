@@ -146,15 +146,21 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     let metadata_offset = i64::from(layout.metadata().get());
     let stack_offset = i64::from(layout.stack().get());
     let target = operations[0].target();
+    let track_exceptions = emitter.config.tracks_x87_exception_status();
     let writer = &mut emitter.writer;
 
-    jit!(writer;
-        ldrh W(work.index()), [X(state.index()), #control_offset];
-        and W(work.index()), W(work.index()), #0x3f;
-        eor W(work.index()), W(work.index()), #0x3f
-    )?;
-    let unmasked = writer.pos();
-    writer.emit_word(enc::cbnz(0, u32::from(work.index()), 0))?;
+    let unmasked = if track_exceptions {
+        jit!(writer;
+            ldrh W(work.index()), [X(state.index()), #control_offset];
+            and W(work.index()), W(work.index()), #0x3f;
+            eor W(work.index()), W(work.index()), #0x3f
+        )?;
+        let unmasked = writer.pos();
+        writer.emit_word(enc::cbnz(0, u32::from(work.index()), 0))?;
+        Some(unmasked)
+    } else {
+        None
+    };
     jit!(writer;
         ldr W(metadata.index()), [X(state.index()), #metadata_offset];
         and W(source_index.index()), W(metadata.index()), #7
@@ -189,12 +195,16 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     jit!(writer;
         add X(work.index()), X(state.index()), #stack_offset;
         ldr D(source_value.index()), [X(work.index()), X(source_index.index()), lsl #3];
-        ldr D(target_value.index()), [X(work.index()), X(target_index.index()), lsl #3];
-        mrs X(source_index.index()), S3_3_C4_C4_1;
-        bic W(work.index()), W(source_index.index()), #0x1f;
-        bic W(work.index()), W(work.index()), #0x80;
-        msr S3_3_C4_C4_1, X(work.index())
+        ldr D(target_value.index()), [X(work.index()), X(target_index.index()), lsl #3]
     )?;
+    if track_exceptions {
+        jit!(writer;
+            mrs X(source_index.index()), S3_3_C4_C4_1;
+            bic W(work.index()), W(source_index.index()), #0x1f;
+            bic W(work.index()), W(work.index()), #0x80;
+            msr S3_3_C4_C4_1, X(work.index())
+        )?;
+    }
     emit_binary(writer, operations[0], target_value, source_value)?;
     emitter.mark_source(second_source)?;
     emit_binary(
@@ -203,11 +213,13 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
         target_value,
         source_value,
     )?;
-    jit!(&mut emitter.writer;
-        mrs X(work.index()), S3_3_C4_C4_1;
-        msr S3_3_C4_C4_1, X(source_index.index())
-    )?;
-    merge_x87_fpsr(&mut emitter.writer, state, layout, work, source_index)?;
+    if track_exceptions {
+        jit!(&mut emitter.writer;
+            mrs X(work.index()), S3_3_C4_C4_1;
+            msr S3_3_C4_C4_1, X(source_index.index())
+        )?;
+        merge_x87_fpsr(&mut emitter.writer, state, layout, work, source_index)?;
+    }
     jit!(&mut emitter.writer;
         add X(source_index.index()), X(state.index()), #stack_offset;
         str D(target_value.index()), [X(source_index.index()), X(target_index.index()), lsl #3];
@@ -220,7 +232,9 @@ pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
     let done = emitter.writer.pos();
     emitter.writer.emit_word(enc::b(0))?;
     let slow = emitter.writer.pos();
-    patch_relocation(&mut emitter.writer, unmasked, slow, BranchRelocKind::Cbz19)?;
+    if let Some(unmasked) = unmasked {
+        patch_relocation(&mut emitter.writer, unmasked, slow, BranchRelocKind::Cbz19)?;
+    }
     patch_relocation(
         &mut emitter.writer,
         source_empty,

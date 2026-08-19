@@ -206,6 +206,8 @@ pub struct SemanticPolicy {
     pub precise_faults: bool,
     /// Deliver deferred x87 exceptions before x87 instructions with wait semantics.
     pub deliver_pending_x87_exceptions: bool,
+    /// Track arithmetic exception flags in the guest x87 status word.
+    pub track_x87_exception_status: bool,
     /// Emit software fallbacks for unaligned x86 LOCK operations.
     pub unaligned_atomic_fallbacks: bool,
     /// Preserve atomic interoperability with overlapping aligned or cross-line operations.
@@ -225,6 +227,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             deliver_pending_x87_exceptions: true,
+            track_x87_exception_status: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             scale_small_tsc: true,
@@ -239,6 +242,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: true,
             deliver_pending_x87_exceptions: true,
+            track_x87_exception_status: true,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: true,
             scale_small_tsc: true,
@@ -253,6 +257,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             deliver_pending_x87_exceptions: false,
+            track_x87_exception_status: false,
             unaligned_atomic_fallbacks: true,
             precise_unaligned_atomics: false,
             scale_small_tsc: true,

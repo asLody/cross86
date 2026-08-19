@@ -117,6 +117,12 @@ impl<'ctx> BlockCompiler<'ctx> {
                 .semantics
                 .precise_faults,
         )
+        .with_x87_exception_status(
+            self.context
+                .translation_options()
+                .semantics
+                .track_x87_exception_status,
+        )
         .with_unaligned_atomic_fallbacks(
             self.context
                 .translation_options()

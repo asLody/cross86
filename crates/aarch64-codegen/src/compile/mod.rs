@@ -388,6 +388,7 @@ pub struct CompileConfig {
     host_page_size: u64,
     string_fault_semantics: StringFaultSemantics,
     x87_precision: X87Precision,
+    track_x87_exception_status: bool,
     fuse_memory_across_instructions: bool,
     precise_fault_flags: bool,
     unaligned_atomic_fallbacks: bool,
@@ -551,6 +552,7 @@ impl CompileConfig {
                 host_page_size: 4096,
                 string_fault_semantics: StringFaultSemantics::Architectural,
                 x87_precision: X87Precision::Extended,
+                track_x87_exception_status: true,
                 fuse_memory_across_instructions: false,
                 precise_fault_flags: true,
                 unaligned_atomic_fallbacks: true,
@@ -623,8 +625,18 @@ impl CompileConfig {
         self
     }
 
+    #[must_use]
+    pub const fn with_x87_exception_status(mut self, enabled: bool) -> Self {
+        self.track_x87_exception_status = enabled;
+        self
+    }
+
     pub(super) const fn preserves_extended_x87(self) -> bool {
         matches!(self.x87_precision, X87Precision::Extended)
+    }
+
+    pub(super) const fn tracks_x87_exception_status(self) -> bool {
+        self.track_x87_exception_status
     }
 
     fn bind_state<B: StateBindings>(

@@ -139,6 +139,7 @@ fn translation_options() -> TranslationOptions {
         string_fault_semantics: StringFaultSemantics::Windows,
         semantics: backend_aarch64::SemanticPolicy {
             deliver_pending_x87_exceptions: false,
+            track_x87_exception_status: false,
             ..backend_aarch64::SemanticPolicy::precise()
         },
         ..TranslationOptions::default()
