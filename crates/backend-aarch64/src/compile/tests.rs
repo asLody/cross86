@@ -183,6 +183,37 @@ fn compiles_x87_copy_push() {
 }
 
 #[test]
+fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
+    let output = compile(&[
+        0xdc, 0xc1, // fadd st(1),st(0)
+        0xdc, 0xe9, // fsub st(1),st(0)
+        0xc3, // ret
+    ]);
+    let register_mask = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let fadd = enc::fadd_scalar(1, 0, 0, 0) & !register_mask;
+    let fsub = enc::fsub_scalar(1, 0, 0, 0) & !register_mask;
+    let count = |encoding| {
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !register_mask == encoding)
+            .count()
+    };
+
+    assert_eq!(count(fadd), 2, "fast and precise paths both execute fadd");
+    assert_eq!(count(fsub), 2, "fast and precise paths both execute fsub");
+    assert_eq!(
+        output
+            .faults
+            .iter()
+            .filter(|fault| matches!(fault.kind(), CompiledFaultKind::X87FloatingPoint { .. }))
+            .count(),
+        2,
+        "both guest instructions retain precise exception sites"
+    );
+}
+
+#[test]
 fn compiles_dead_x87_environment_result_at_block_boundary() {
     for bytes in [
         &[0xd9, 0xb7, 0x80, 0x00, 0x00, 0x00][..],

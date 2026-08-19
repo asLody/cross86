@@ -1,16 +1,16 @@
 use aarch64_asm::{BranchRelocKind, CodeWriter, enc, jit, patch_relocation};
 use aarch64_ir::{
-    AccessSize, FpCompareKind, MmxRegister, Type, ValueId, X87BinaryKind, X87BinaryOp,
+    AccessSize, FpCompareKind, MmxRegister, SourceId, Type, ValueId, X87BinaryKind, X87BinaryOp,
     X87CompareOp, X87CompareValueOp, X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp,
     X87PopCount, X87StackAction, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 
 use super::call::CallFrame;
 use super::integer::{Width, emit_constant};
-use super::{CompileError, LowerCtx};
+use super::{CompileError, Emitter, LowerCtx, Scratch};
 use crate::{
-    CallClobbers, CompiledFault, CompiledFaultKind, Gpr, HelperBinding, StateBinding,
-    StateBindings, VectorRegister, X87Helper, X87StateBinding,
+    CallClobbers, CompiledFault, CompiledFaultKind, Gpr, GprClass, HelperBinding, RegisterSet,
+    StateBinding, StateBindings, VectorClass, VectorRegister, X87Helper, X87StateBinding,
 };
 
 #[derive(Copy, Clone)]
@@ -54,6 +54,128 @@ enum BinarySource {
 enum HelperArgument {
     Register(Gpr),
     Immediate { scratch: Gpr, value: u64 },
+}
+
+pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    gprs: RegisterSet<GprClass>,
+    vectors: RegisterSet<VectorClass>,
+    source: X87StackIndex,
+    operations: [X87BinaryOp; 2],
+    second_source: Option<SourceId>,
+) -> Result<usize, CompileError> {
+    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
+    let mut gprs = Scratch::new(gprs);
+    let mut vectors = Scratch::new(vectors);
+    let metadata = gprs.take()?;
+    let source_index = gprs.take()?;
+    let target_index = gprs.take()?;
+    let work = gprs.take()?;
+    let source_value = vectors.take()?;
+    let target_value = vectors.take()?;
+    let state = emitter.config.state_base;
+    let control_offset = i64::from(layout.control().get());
+    let metadata_offset = i64::from(layout.metadata().get());
+    let stack_offset = i64::from(layout.stack().get());
+    let target = operations[0].target();
+    let writer = &mut emitter.writer;
+
+    jit!(writer;
+        ldrh W(work.index()), [X(state.index()), #control_offset];
+        and W(work.index()), W(work.index()), #0x3f;
+        eor W(work.index()), W(work.index()), #0x3f
+    )?;
+    let unmasked = writer.pos();
+    writer.emit_word(enc::cbnz(0, u32::from(work.index()), 0))?;
+    jit!(writer;
+        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+        and W(source_index.index()), W(metadata.index()), #7
+    )?;
+    if source != X87StackIndex::TOP {
+        let offset = i64::from(source.get());
+        jit!(writer;
+            add W(source_index.index()), W(source_index.index()), #offset;
+            and W(source_index.index()), W(source_index.index()), #7
+        )?;
+    }
+    jit!(writer;
+        and W(target_index.index()), W(metadata.index()), #7
+    )?;
+    if target != X87StackIndex::TOP {
+        let offset = i64::from(target.get());
+        jit!(writer;
+            add W(target_index.index()), W(target_index.index()), #offset;
+            and W(target_index.index()), W(target_index.index()), #7
+        )?;
+    }
+    jit!(writer;
+        lsr W(work.index()), W(metadata.index()), W(source_index.index())
+    )?;
+    let source_empty = writer.pos();
+    writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
+    jit!(writer;
+        lsr W(work.index()), W(metadata.index()), W(target_index.index())
+    )?;
+    let target_empty = writer.pos();
+    writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
+    jit!(writer;
+        add X(work.index()), X(state.index()), #stack_offset;
+        ldr D(source_value.index()), [X(work.index()), X(source_index.index()), lsl #3];
+        ldr D(target_value.index()), [X(work.index()), X(target_index.index()), lsl #3];
+        mrs X(source_index.index()), S3_3_C4_C4_1;
+        bic W(work.index()), W(source_index.index()), #0x1f;
+        bic W(work.index()), W(work.index()), #0x80;
+        msr S3_3_C4_C4_1, X(work.index())
+    )?;
+    emit_binary(writer, operations[0], target_value, source_value)?;
+    emitter.mark_source(second_source)?;
+    emit_binary(
+        &mut emitter.writer,
+        operations[1],
+        target_value,
+        source_value,
+    )?;
+    jit!(&mut emitter.writer;
+        mrs X(work.index()), S3_3_C4_C4_1;
+        msr S3_3_C4_C4_1, X(source_index.index())
+    )?;
+    merge_x87_fpsr(&mut emitter.writer, state, layout, work, source_index)?;
+    jit!(&mut emitter.writer;
+        add X(source_index.index()), X(state.index()), #stack_offset;
+        str D(target_value.index()), [X(source_index.index()), X(target_index.index()), lsl #3];
+        mov W(work.index()), #1;
+        lsl W(work.index()), W(work.index()), W(target_index.index());
+        lsl W(work.index()), W(work.index()), #16;
+        bic W(metadata.index()), W(metadata.index()), W(work.index());
+        str W(metadata.index()), [X(state.index()), #metadata_offset]
+    )?;
+    let done = emitter.writer.pos();
+    emitter.writer.emit_word(enc::b(0))?;
+    let slow = emitter.writer.pos();
+    patch_relocation(&mut emitter.writer, unmasked, slow, BranchRelocKind::Cbz19)?;
+    patch_relocation(
+        &mut emitter.writer,
+        source_empty,
+        slow,
+        BranchRelocKind::Tbz14,
+    )?;
+    patch_relocation(
+        &mut emitter.writer,
+        target_empty,
+        slow,
+        BranchRelocKind::Tbz14,
+    )?;
+    Ok(done)
+}
+
+pub(super) fn finish_binary_pair_fast_path(
+    emitter: &mut Emitter<'_, '_>,
+    done: usize,
+) -> Result<(), CompileError> {
+    let end = emitter.writer.pos();
+    patch_relocation(&mut emitter.writer, done, end, BranchRelocKind::B26)?;
+    Ok(())
 }
 
 impl LowerCtx<'_, '_, '_> {

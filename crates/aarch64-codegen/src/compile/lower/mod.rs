@@ -15,7 +15,10 @@ pub(super) use call::emit_preserving_stub;
 use alloc::vec::Vec;
 
 use aarch64_asm::{CodeWriter, jit};
-use aarch64_ir::{BlockId, InstId, Instruction, OpProperties, Opcode, SuperBlock, ValueId};
+use aarch64_ir::{
+    BlockId, InstId, Instruction, OpProperties, Opcode, SuperBlock, ValueId, X87BinaryOp,
+    X87PopCount, X87StackIndex,
+};
 
 use super::allocation::Allocation;
 use super::layout::Layout;
@@ -51,6 +54,13 @@ enum EmissionPoint {
 struct NzcvInterval {
     end: usize,
     register: Register<GprClass>,
+}
+
+#[derive(Copy, Clone)]
+struct X87BinaryPair {
+    instructions: [(usize, InstId, Instruction); 7],
+    source: X87StackIndex,
+    operations: [X87BinaryOp; 2],
 }
 
 impl EmissionPoint {
@@ -412,6 +422,14 @@ fn emit_block_instructions<B: StateBindings>(
             emitter.emit_allocation_moves(position)?;
             continue;
         }
+        if let Some(pair) = detect_x87_binary_pair(emitter, block, (position, inst, instruction))
+            && emit_x87_binary_pair(emitter, bindings, pair)?
+        {
+            for _ in 0..pair.instructions.len() - 1 {
+                let _ = instructions.next();
+            }
+            continue;
+        }
         let next_pair = (emitter.config.fuse_memory_across_instructions
             && matches!(
                 instruction.opcode(),
@@ -567,6 +585,137 @@ fn emit_block_instructions<B: StateBindings>(
     }
     debug_assert!(nzcv.is_none());
     Ok(())
+}
+
+fn detect_x87_binary_pair(
+    emitter: &Emitter<'_, '_>,
+    block: BlockId,
+    first: (usize, InstId, Instruction),
+) -> Option<X87BinaryPair> {
+    if first.2.opcode() != Opcode::X87ReadStack {
+        return None;
+    }
+    let mut lookahead = emitter
+        .layout
+        .instructions(block)?
+        .skip_while(|&(position, _)| position <= first.0);
+    let mut next = || {
+        let (position, inst) = lookahead.next()?;
+        let instruction = *emitter.superblock.instruction(inst)?;
+        Some((position, inst, instruction))
+    };
+    let binary0 = next()?;
+    let status = next()?;
+    let write_status = next()?;
+    let check = next()?;
+    let read1 = next()?;
+    let binary1 = next()?;
+    let instructions = [first, binary0, status, write_status, check, read1, binary1];
+
+    if instructions.iter().any(|&(position, _, instruction)| {
+        emitter.allocation.is_redundant_state_access(position)
+            || emitter.has_effective_moves_before(position)
+            || instruction.opcode() == Opcode::Nop
+    }) || binary0.2.opcode() != Opcode::X87BinaryValue
+        || status.2.opcode() != Opcode::X87ReadStatus
+        || write_status.2.opcode() != Opcode::X87WriteStatus
+        || check.2.opcode() != Opcode::X87CheckExceptions
+        || read1.2.opcode() != Opcode::X87ReadStack
+        || binary1.2.opcode() != Opcode::X87BinaryValue
+    {
+        return None;
+    }
+
+    let source0 = X87StackIndex::decode(first.2.aux())?;
+    let source1 = X87StackIndex::decode(read1.2.aux())?;
+    let operation0 = X87BinaryOp::decode(binary0.2.aux())?;
+    let operation1 = X87BinaryOp::decode(binary1.2.aux())?;
+    if source0 != source1
+        || operation0.target() != operation1.target()
+        || operation0.target() == source0
+        || operation0.pop_count() != X87PopCount::None
+        || operation1.pop_count() != X87PopCount::None
+        || first.2.source() != binary0.2.source()
+        || status.2.source() != write_status.2.source()
+        || status.2.source() != check.2.source()
+        || status.2.source() != read1.2.source()
+        || status.2.source() != binary1.2.source()
+    {
+        return None;
+    }
+
+    let read0_results = [
+        emitter.superblock.result_id(first.1, 0)?,
+        emitter.superblock.result_id(first.1, 1)?,
+    ];
+    let read1_results = [
+        emitter.superblock.result_id(read1.1, 0)?,
+        emitter.superblock.result_id(read1.1, 1)?,
+    ];
+    let status_results = [
+        emitter.superblock.result_id(status.1, 0)?,
+        emitter.superblock.result_id(status.1, 1)?,
+    ];
+    if emitter.superblock.operands(binary0.1)? != read0_results
+        || emitter.superblock.operands(binary1.1)? != read1_results
+        || emitter.superblock.operands(write_status.1)? != &status_results[..1]
+        || emitter.superblock.operands(check.1)? != &status_results[1..]
+        || read0_results
+            .into_iter()
+            .chain(read1_results)
+            .chain(status_results)
+            .any(|value| emitter.superblock.use_count(value) != Some(1))
+    {
+        return None;
+    }
+
+    Some(X87BinaryPair {
+        instructions,
+        source: source0,
+        operations: [operation0, operation1],
+    })
+}
+
+fn emit_x87_binary_pair<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    pair: X87BinaryPair,
+) -> Result<bool, CompileError> {
+    let mut gprs = RegisterSet::<GprClass>::all();
+    let mut vectors = RegisterSet::<VectorClass>::all();
+    for &(_, inst, _) in &pair.instructions {
+        gprs = RegisterSet::from_bits(
+            gprs.bits() & emitter.allocation.scratch_gprs(inst, emitter.config).bits(),
+        )
+        .unwrap_or_else(|| unreachable!("intersected GPR sets remain valid"));
+        vectors = RegisterSet::from_bits(
+            vectors.bits()
+                & emitter
+                    .allocation
+                    .scratch_vectors(inst, emitter.config)
+                    .bits(),
+        )
+        .unwrap_or_else(|| unreachable!("intersected vector sets remain valid"));
+    }
+    if gprs.len() < 4 || vectors.len() < 2 {
+        return Ok(false);
+    }
+
+    emitter.mark_source(pair.instructions[0].2.source())?;
+    let done = x87::begin_binary_pair_fast_path(
+        emitter,
+        bindings,
+        gprs,
+        vectors,
+        pair.source,
+        pair.operations,
+        pair.instructions[5].2.source(),
+    )?;
+    for &(position, inst, instruction) in &pair.instructions {
+        emit_instruction(emitter, bindings, position, inst, instruction, None)?;
+    }
+    x87::finish_binary_pair_fast_path(emitter, done)?;
+    Ok(true)
 }
 
 fn nzcv_interval(
