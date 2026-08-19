@@ -158,16 +158,6 @@ ExitToX64:
 ec_entry cross86_arm64ec_enter
   mrs x14, nzcv
   ldr x15, [x18, #0x1788]
-  ldr x28, [x15, #0x30]
-  cbz x28, cross86_enter_cookie
-  ldr x10, [x28, #CALLBACK_FAST_RIP]
-  cmp x10, x9
-  b.ne cross86_enter_cookie
-  ldr x13, [x28, #CALLBACK_FAST_HOST]
-  cbz x13, cross86_enter_cookie
-  tbnz x13, #0, cross86_enter_cookie
-  b cross86_callback_candidate
-
 cross86_enter_cookie:
   ldr x12, [x15, #0x50]
   cbz x12, cross86_regular_entry
