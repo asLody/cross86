@@ -362,63 +362,17 @@ cross86_dispatch_finished:
 
 .global cross86_arm64ec_native_exit
 cross86_arm64ec_native_exit:
+  ldr x17, [x18, #0x1788]
   ldr x16, [sp, #240]
-  cbz x16, cross86_native_tail_exit
-
-  // Calls already have a shadow entry containing the translated continuation.
-  // Replace its no-longer-needed guest return key with the JIT stack pointer so
-  // the native return can resume directly without a Windows dispatch round trip.
-  mov x15, sp
-  str x15, [x17]
-  ldr x17, [x18, #0x1788]
-  str x15, [x17, #0x50]
-  strh wzr, [x17]
-  ldr x16, [x17, #0x20]
-  ldr w16, [x16]
-  cbnz w16, ExitFunctionSuspendPoint
-
-  tbnz x30, #1, 2f
-
-  // Resolve the ARM64EC x64-visible function pointer without changing NZCV.
-  mov x16, x13
-  mov w12, #0x200
-  movk w12, #0xd63f, lsl #16
-  ldursw x10, [x16, #-4]
-  eor w12, w12, w10
-  cbz w12, 1f
-  and x10, x10, #-4
-  add x16, x16, x10
-1:
-  b 3f
-2:
-  mov x16, x13
-3:
-  add x23, x23, #8
-  mov sp, x23
-  adr lr, cross86_arm64ec_native_call_return
-  br x16
-
-cross86_arm64ec_native_call_return:
-  mrs x10, nzcv
-  ldr x15, [x18, #0x1788]
-  str xzr, [x15, #0x50]
-  mov w16, #1
-  strh w16, [x15]
-  mov x8, x0
-  mov x23, sp
-  ldr x17, [x28, #CALLRET_STACK_PTR]
-  ldp x12, x13, [x17], #16
-  str x17, [x28, #CALLRET_STACK_PTR]
-  mov sp, x12
-  ldr x12, [sp, #240]
-  msr nzcv, x10
-  br x12
-
-cross86_native_tail_exit:
-  ldr x17, [x18, #0x1788]
+  cbnz x16, 1f
   mov x16, sp
   orr x16, x16, #1
   str x16, [x17, #0x50]
+  b 2f
+1:
+  mov x16, sp
+  str x16, [x17, #0x50]
+2:
   strh wzr, [x17]
   ldr x16, [x17, #0x20]
   ldr w16, [x16]
