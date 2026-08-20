@@ -77,6 +77,10 @@ impl FrontendThread for Arm64EcThread {
         )
     }
 
+    fn canonicalize_transfer_target(&self, guest_rip: u64) -> u64 {
+        resolve_entry_target(guest_rip)
+    }
+
     fn resolve_native_transfer(&self, guest_rip: u64, direct_call: bool) -> Option<NativeTransfer> {
         let body = crate::memory::resolve_native_leaf_ffs(guest_rip)?;
         Some(NativeTransfer {

@@ -130,6 +130,9 @@ where
         } else {
             guest_context.runtime.exit.rip
         };
+        let target_rip = thread
+            .frontend_thread
+            .canonicalize_transfer_target(target_rip);
         if cached_exit_tag(record_ptr).is_some() {
             thread.ret_cache.note_miss(target_rip);
             guest_context.runtime.ret_cache_ptr = thread.ret_cache.as_ptr() as u64;
