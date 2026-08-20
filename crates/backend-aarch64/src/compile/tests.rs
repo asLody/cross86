@@ -1001,6 +1001,36 @@ fn call_continuation_uses_its_inline_external_entry() {
 }
 
 #[test]
+fn lift_failure_in_call_continuation_keeps_primary_block() {
+    let output = compile(&[
+        0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
+        0x64, 0xac, // fs lodsb (unsupported continuation operand)
+    ]);
+
+    assert_eq!(CompileOutput::entrypoints(&output).len(), 1);
+    assert_eq!(
+        CompileOutput::covered_ranges(&output),
+        &[runtime::memory::GuestRange {
+            start: 0x1000,
+            end: 0x1005,
+        }],
+        "the failed continuation must not discard or extend the primary call block"
+    );
+}
+
+#[test]
+fn lift_failure_in_primary_block_is_not_discarded() {
+    let error = compile_error(&[
+        0x64, 0xac, // fs lodsb (unsupported operand in the requested block)
+    ]);
+
+    assert!(
+        matches!(error, crate::BackendError::Lift { .. }),
+        "a primary-block lift failure must remain a compilation error"
+    );
+}
+
+#[test]
 fn variable_shift_flags_compile_under_call_pressure() {
     let output = compile(&[
         0x48, 0x8b, 0x16, // mov rdx, [rsi]

@@ -96,6 +96,36 @@ impl DecodedSuperBlock {
         (guest_rip < block.end()).then(|| block.instruction(&self.instructions, guest_rip))?
     }
 
+    pub(in crate::compile) fn remove_failed_block(&mut self, guest_rip: u64) -> bool {
+        let Some(index) = self.blocks.iter().position(|block| {
+            block.start() != self.primary
+                && guest_rip >= block.start()
+                && guest_rip < block.end()
+        }) else {
+            return false;
+        };
+        let block = self.blocks.remove(index);
+        self.entrypoints.remove(block.start());
+        self.instruction_count = self
+            .blocks
+            .iter()
+            .map(|block| block.instructions(&self.instructions).len())
+            .sum();
+        self.covered_ranges = covered_ranges(&self.blocks);
+        self.guest_start = self
+            .blocks
+            .first()
+            .map(DecodedBlock::start)
+            .unwrap_or(self.primary);
+        self.guest_end = self
+            .blocks
+            .iter()
+            .map(DecodedBlock::end)
+            .max()
+            .unwrap_or(self.primary);
+        true
+    }
+
     pub(in crate::compile) fn next_ip(&self, guest_rip: Option<u64>) -> Option<u64> {
         guest_rip
             .and_then(|guest_rip| self.instruction(guest_rip))

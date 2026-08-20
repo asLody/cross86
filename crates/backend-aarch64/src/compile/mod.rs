@@ -71,10 +71,15 @@ impl<'ctx> BlockCompiler<'ctx> {
         let decode_frontend = recorder
             .as_ref()
             .map_or(source, |recorder| recorder as &dyn CodeSource);
-        let decoded = self.decode(request, decode_frontend, buffers)?;
+        let mut decoded = self.decode(request, decode_frontend, buffers)?;
         let decoded_at = read_counter(timed);
-        let (mut ir, lift_timing) =
-            self.lift_decoded(request, &decoded, source, &buffers.ir, timed)?;
+        let (mut ir, lift_timing) = loop {
+            match self.lift_decoded(request, &decoded, source, &buffers.ir, timed) {
+                Ok(lifted) => break lifted,
+                Err(error) if remove_failed_lift_block(&mut decoded, &error) => continue,
+                Err(error) => return Err(error),
+            }
+        };
         let lifted_at = read_counter(timed);
         aarch64_ir::optimize_pooled(
             &mut ir,
@@ -215,10 +220,14 @@ impl<'ctx> BlockCompiler<'ctx> {
                 &mut private
             }
         };
-        let decoded = self.decode(request, source, buffers)?;
-        let ir = self
-            .lift_decoded(request, &decoded, source, &buffers.ir, false)
-            .map(|(ir, _)| ir);
+        let mut decoded = self.decode(request, source, buffers)?;
+        let ir = loop {
+            match self.lift_decoded(request, &decoded, source, &buffers.ir, false) {
+                Ok((ir, _)) => break Ok(ir),
+                Err(error) if remove_failed_lift_block(&mut decoded, &error) => continue,
+                Err(error) => break Err(error),
+            }
+        };
         let mut instructions = decoded.into_instructions();
         instructions.clear();
         buffers.decoded_instructions = instructions;
@@ -299,6 +308,15 @@ impl<'ctx> BlockCompiler<'ctx> {
         let scale = self.context.translation_options().tsc.counter_to_guest;
         CounterScale::new(scale.multiplier, scale.shift)
     }
+}
+
+fn remove_failed_lift_block(decoded: &mut DecodedSuperBlock, error: &BackendError) -> bool {
+    let BackendError::Lift { error, .. } = error else {
+        return false;
+    };
+    error
+        .ip()
+        .is_some_and(|guest_rip| decoded.remove_failed_block(guest_rip))
 }
 
 #[inline]
