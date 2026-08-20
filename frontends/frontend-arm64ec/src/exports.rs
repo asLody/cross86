@@ -257,6 +257,10 @@ pub extern "system" fn NotifyMemoryFree(
     status: i32,
 ) {
     if after == 0 {
+        if memory_events::is_suppressed() {
+            let _ = memory_events::begin(EventKind::Free, None);
+            return;
+        }
         let pending = if size == 0 {
             allocation_range(address)
         } else {
