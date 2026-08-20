@@ -18,7 +18,6 @@ use super::copies::ParallelCopy;
 use super::flags;
 use super::integer::{Scratch, emit_spill_load};
 use super::state;
-use super::x87;
 
 pub(super) struct ControlOutput {
     pub(super) exits: Vec<CompiledExit>,
@@ -324,16 +323,10 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         let target = self.branch_edge_label(source, target_taken, target.block());
         self.reserve(branch, target)?;
         state::write_branch_flags(self.emitter, source, fallthrough_taken)?;
-        if fallthrough.block() != source
-            && let Some(cache) = self.emitter.x87_loop_cache(source)
-        {
-            x87::flush_binary_loop_cache(self.emitter, self.bindings, cache)?;
-        }
         self.emit_edge(fallthrough, next)
     }
 
     fn branch_edge_label(&mut self, source: BlockId, taken: bool, target: BlockId) -> Label {
-        let cached = source == target && self.emitter.x87_loop_cache(source).is_some();
         if self
             .emitter
             .superblock
@@ -341,18 +334,13 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             .next()
             .is_none()
         {
-            return if cached {
-                Label::X87Loop(target)
-            } else {
-                self.edge_label(target)
-            };
+            return self.edge_label(target);
         }
         let id = EdgeStubId(self.edge_stubs.len());
         self.edge_stubs.push(EdgeStub {
             source,
             taken,
             target,
-            cached,
         });
         Label::EdgeStub(id)
     }
@@ -759,12 +747,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                 .and_then(Terminator::source);
             self.emitter.mark_source(source)?;
             state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
-            let target = if stub.cached {
-                Label::X87Loop(stub.target)
-            } else {
-                self.edge_label(stub.target)
-            };
-            self.reserve(Branch::Always, target)?;
+            self.reserve(Branch::Always, self.edge_label(stub.target))?;
         }
         Ok(())
     }
@@ -834,7 +817,6 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             let target = match fixup.target {
                 Label::Block(block) => self.block_offsets.get(block.index()).copied().flatten(),
                 Label::Poll(block) => self.poll_offsets.get(block.index()).copied().flatten(),
-                Label::X87Loop(block) => self.emitter.x87_loop_offset(block),
                 Label::EdgeStub(id) => self.edge_stub_offsets.get(id.0).copied().flatten(),
                 Label::ExitStub(id) => self.exit_stub_offsets.get(id.0).copied().flatten(),
             }
@@ -850,7 +832,6 @@ struct EdgeStub {
     source: BlockId,
     taken: bool,
     target: BlockId,
-    cached: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -880,7 +861,6 @@ struct Fixup {
 enum Label {
     Block(BlockId),
     Poll(BlockId),
-    X87Loop(BlockId),
     EdgeStub(EdgeStubId),
     ExitStub(ExitStubId),
 }

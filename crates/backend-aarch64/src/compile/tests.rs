@@ -227,7 +227,7 @@ fn performance_x87_omits_pending_exception_delivery() {
 }
 
 #[test]
-fn performance_x87_keeps_stack_and_arithmetic_pairing() {
+fn performance_x87_forwards_arithmetic_without_status_transactions() {
     let compile_performance = |bytes| {
         compile_with(
             bytes,
@@ -259,8 +259,8 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
                 .iter()
                 .filter(|word| **word & !fp_registers == encoding)
                 .count(),
-            2,
-            "performance mode retains fast and precise arithmetic paths"
+            1,
+            "SSA forwarding emits each guest arithmetic operation once"
         );
     }
     let fpsr_access = |word: &&u32| {
@@ -271,18 +271,17 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
         )
     };
     assert_eq!(
+        arithmetic.code_words().iter().filter(fpsr_access).count(),
+        0
+    );
+    assert_eq!(
         exact_arithmetic
             .code_words()
             .iter()
             .filter(fpsr_access)
-            .count()
-            - arithmetic
-                .code_words()
-                .iter()
-                .filter(fpsr_access)
-                .count(),
-        4,
-        "the relaxed paired path omits its FPSR transaction"
+            .count(),
+        8,
+        "precise mode retains one FPSR transaction per arithmetic instruction"
     );
 
     let stack = compile_performance(&[
@@ -304,7 +303,7 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
 }
 
 #[test]
-fn performance_x87_caches_self_loop_arithmetic() {
+fn performance_x87_forwards_self_loop_arithmetic_within_the_block() {
     let bytes = &[
         0xdc, 0xc1, // fadd st(1),st(0)
         0xdc, 0xe9, // fsub st(1),st(0)
@@ -338,13 +337,11 @@ fn performance_x87_caches_self_loop_arithmetic() {
         .filter(|word| **word & !fp_registers == fadd)
         .map(|word| (word & 0x1f, (word >> 5) & 0x1f, (word >> 16) & 0x1f))
         .collect::<Vec<_>>();
-    let mut cache_registers = JIT_ABI.codegen.allocatable_vectors;
-    let source = cache_registers.trailing_zeros();
-    cache_registers &= cache_registers - 1;
-    let target = cache_registers.trailing_zeros();
     assert!(
-        fadd_registers.contains(&(target, target, source)),
-        "the loop pair uses its reserved source and target cache registers"
+        fadd_registers
+            .iter()
+            .any(|(destination, lhs, _)| destination == lhs),
+        "the SSA loop keeps its x87 target in a coalesced vector register"
     );
     let operands = 0x1f | (0x1f << 5) | (0x1f << 16);
     let cache_store = enc::str_simd_reg(3, 0, 0, 0, 0, 3, 1) & !operands;
@@ -354,16 +351,13 @@ fn performance_x87_caches_self_loop_arithmetic() {
             .filter(|word| **word & !operands == cache_store)
             .count()
     };
-    assert_eq!(
-        count_cache_stores(output.code_words()),
-        count_cache_stores(without_poll.code_words()) + 1,
-        "the interrupt path flushes the cached x87 destination before trapping"
-    );
+    assert_eq!(count_cache_stores(output.code_words()), 1);
+    assert_eq!(count_cache_stores(without_poll.code_words()), 1);
     assert!(!output.code_words().is_empty());
 }
 
 #[test]
-fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
+fn x87_ssa_arithmetic_retains_precise_exception_sites() {
     let output = compile(&[
         0xdc, 0xc1, // fadd st(1),st(0)
         0xdc, 0xe9, // fsub st(1),st(0)
@@ -380,8 +374,8 @@ fn x87_binary_pair_keeps_precise_slow_path_behind_masked_exception_fast_path() {
             .count()
     };
 
-    assert_eq!(count(fadd), 2, "fast and precise paths both execute fadd");
-    assert_eq!(count(fsub), 2, "fast and precise paths both execute fsub");
+    assert_eq!(count(fadd), 1, "fadd is emitted once");
+    assert_eq!(count(fsub), 1, "fsub is emitted once");
     assert_eq!(
         output
             .faults

@@ -468,9 +468,13 @@ impl X87BinaryKind {
 /// x87 binary operation, destination stack position, operand order, and stack effect.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
-pub struct X87BinaryOp(u8);
+pub struct X87BinaryOp(u16);
 
 impl X87BinaryOp {
+    const TARGET_VALID: u16 = 1 << 8;
+    const SOURCE_VALID: u16 = 1 << 9;
+    const DEFER_WRITE: u16 = 1 << 10;
+
     #[must_use]
     pub const fn new(
         kind: X87BinaryKind,
@@ -478,24 +482,29 @@ impl X87BinaryOp {
         reverse: bool,
         pop_count: X87PopCount,
     ) -> Self {
-        Self(target.get() | ((kind as u8) << 3) | ((reverse as u8) << 5) | ((pop_count as u8) << 6))
+        Self(
+            (target.get() as u16)
+                | ((kind as u16) << 3)
+                | ((reverse as u16) << 5)
+                | ((pop_count as u16) << 6),
+        )
     }
 
     #[must_use]
     pub const fn decode(encoded: u64) -> Option<Self> {
-        if encoded >= 192
+        if encoded >= 1 << 11
             || X87BinaryKind::decode(((encoded >> 3) & 3) as u8).is_none()
             || X87PopCount::decode(((encoded >> 6) & 3) as u8).is_none()
         {
             None
         } else {
-            Some(Self(encoded as u8))
+            Some(Self(encoded as u16))
         }
     }
 
     #[must_use]
     pub const fn kind(self) -> X87BinaryKind {
-        match X87BinaryKind::decode((self.0 >> 3) & 3) {
+        match X87BinaryKind::decode(((self.0 >> 3) & 3) as u8) {
             Some(kind) => kind,
             None => unreachable!(),
         }
@@ -503,7 +512,7 @@ impl X87BinaryOp {
 
     #[must_use]
     pub const fn target(self) -> X87StackIndex {
-        match X87StackIndex::new(self.0 & 7) {
+        match X87StackIndex::new((self.0 & 7) as u8) {
             Some(index) => index,
             None => unreachable!(),
         }
@@ -515,8 +524,34 @@ impl X87BinaryOp {
     }
 
     #[must_use]
+    pub const fn target_is_valid(self) -> bool {
+        self.0 & Self::TARGET_VALID != 0
+    }
+
+    #[must_use]
+    pub const fn source_is_valid(self) -> bool {
+        self.0 & Self::SOURCE_VALID != 0
+    }
+
+    #[must_use]
+    pub const fn defers_write(self) -> bool {
+        self.0 & Self::DEFER_WRITE != 0
+    }
+
+    #[must_use]
+    pub const fn with_known_validity(self, target: bool, source: bool) -> Self {
+        let cleared = self.0 & !(Self::TARGET_VALID | Self::SOURCE_VALID);
+        Self(cleared | ((target as u16) << 8) | ((source as u16) << 9))
+    }
+
+    #[must_use]
+    pub const fn with_deferred_write(self, defer: bool) -> Self {
+        Self((self.0 & !Self::DEFER_WRITE) | ((defer as u16) << 10))
+    }
+
+    #[must_use]
     pub const fn pop_count(self) -> X87PopCount {
-        match X87PopCount::decode((self.0 >> 6) & 3) {
+        match X87PopCount::decode(((self.0 >> 6) & 3) as u8) {
             Some(count) => count,
             None => unreachable!(),
         }
@@ -2763,8 +2798,14 @@ aarch64_ir_macros::define_ops! {
 
     #[state]
     #[typevar(F: F32 | F64)]
+    #[coalesce(result: target)]
     #[aux(operation: crate::X87BinaryOp)]
-    X87BinaryValue(value: F, valid: I32) -> ();
+    X87BinaryValue(
+        target: F64,
+        target_valid: I32,
+        value: F,
+        valid: I32
+    ) -> (result: F64);
 
     #[state]
     #[aux(operation: crate::X87BinaryOp)]

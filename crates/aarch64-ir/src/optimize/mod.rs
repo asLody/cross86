@@ -1,6 +1,7 @@
 mod alignment_checks;
 mod dead_flags;
 mod dead_state;
+mod x87_stack;
 
 use crate::{BlockId, BranchTarget, SuperBlock, TerminatorKind};
 
@@ -29,6 +30,7 @@ pub fn optimize_pooled(
     debug_assert!(crate::verify(superblock).is_ok());
     let forward = has_only_forward_edges(superblock);
     alignment_checks::eliminate(superblock, pool);
+    x87_stack::forward(superblock);
     dead_flags::eliminate(
         superblock,
         pool,

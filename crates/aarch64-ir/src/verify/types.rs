@@ -832,9 +832,15 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
             Opcode::X87PushConstant => X87Constant::decode(instruction.aux()).is_some(),
             Opcode::X87CopyPush => X87StackIndex::decode(instruction.aux()).is_some(),
             Opcode::X87BinaryValue => {
-                matches!(operand_types(0), Some(Type::F32 | Type::F64))
+                operand_types(0) == Some(Type::F64)
                     && operand_types(1) == Some(Type::I32)
-                    && X87BinaryOp::decode(instruction.aux()).is_some()
+                    && matches!(operand_types(2), Some(Type::F32 | Type::F64))
+                    && operand_types(3) == Some(Type::I32)
+                    && result_types(0) == Some(Type::F64)
+                    && X87BinaryOp::decode(instruction.aux()).is_some_and(|operation| {
+                        !operation.defers_write()
+                            || operation.pop_count() == crate::X87PopCount::None
+                    })
             }
             Opcode::X87BinaryInteger => {
                 operand_types(0) == Some(Type::I64)

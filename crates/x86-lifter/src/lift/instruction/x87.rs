@@ -91,40 +91,62 @@ impl LiftCtx<'_, '_> {
         } else {
             X87PopCount::None
         };
-        let (target, value, valid) = match self.inst.op_count() {
-            1 if self.inst.op_kind(0) == OpKind::Memory => {
-                let ty = match self.inst.memory_size().size() {
-                    4 => Type::F32,
-                    8 => Type::F64,
-                    _ => return self.unsupported_operand(0),
-                };
-                let value = self.read_operand(0, ty)?;
-                let valid = self.block.immediate(self.source, Type::I32, 1)?;
-                (X87StackIndex::TOP, value, valid)
-            }
-            2 if self.inst.op_kind(0) == OpKind::Register
-                && self.inst.op_kind(1) == OpKind::Register
-                && self.inst.op_register(0).is_st()
-                && self.inst.op_register(1).is_st() =>
-            {
-                let Some(target) = X87StackIndex::new(self.inst.op_register(0).number() as u8)
-                else {
-                    return self.unsupported_operand(0);
-                };
-                let Some(source) = X87StackIndex::new(self.inst.op_register(1).number() as u8)
-                else {
-                    return self.unsupported_operand(1);
-                };
-                let [value, valid] = self.block.x87_read_stack(self.source, source)?.into_array();
-                (target, value, valid)
-            }
-            _ => return self.unsupported(),
-        };
-        self.block.x87_binary_value(
+        let (target, target_value, target_valid, value, valid, source_valid) =
+            match self.inst.op_count() {
+                1 if self.inst.op_kind(0) == OpKind::Memory => {
+                    let ty = match self.inst.memory_size().size() {
+                        4 => Type::F32,
+                        8 => Type::F64,
+                        _ => return self.unsupported_operand(0),
+                    };
+                    let value = self.read_operand(0, ty)?;
+                    let valid = self.block.immediate(self.source, Type::I32, 1)?;
+                    let [target_value, target_valid] = self
+                        .block
+                        .x87_read_stack(self.source, X87StackIndex::TOP)?
+                        .into_array();
+                    (
+                        X87StackIndex::TOP,
+                        target_value,
+                        target_valid,
+                        value,
+                        valid,
+                        true,
+                    )
+                }
+                2 if self.inst.op_kind(0) == OpKind::Register
+                    && self.inst.op_kind(1) == OpKind::Register
+                    && self.inst.op_register(0).is_st()
+                    && self.inst.op_register(1).is_st() =>
+                {
+                    let Some(target) = X87StackIndex::new(self.inst.op_register(0).number() as u8)
+                    else {
+                        return self.unsupported_operand(0);
+                    };
+                    let Some(source) = X87StackIndex::new(self.inst.op_register(1).number() as u8)
+                    else {
+                        return self.unsupported_operand(1);
+                    };
+                    let [target_value, target_valid] =
+                        self.block.x87_read_stack(self.source, target)?.into_array();
+                    let [value, valid] = if source == target {
+                        [target_value, target_valid]
+                    } else {
+                        self.block.x87_read_stack(self.source, source)?.into_array()
+                    };
+                    (target, target_value, target_valid, value, valid, false)
+                }
+                _ => return self.unsupported(),
+            };
+        let operation = X87BinaryOp::new(kind, target, reverse, pop_count)
+            .with_known_validity(false, source_valid);
+        let _ = self.block.x87_binary_value(
             self.source,
+            target_value,
+            target_valid,
             value,
             valid,
-            X87BinaryOp::new(kind, target, reverse, pop_count),
+            operation,
         )?;
         Ok(())
     }

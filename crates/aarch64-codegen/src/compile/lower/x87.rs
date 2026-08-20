@@ -1,16 +1,16 @@
 use aarch64_asm::{BranchRelocKind, CodeWriter, enc, jit, patch_relocation};
 use aarch64_ir::{
-    AccessSize, FpCompareKind, MmxRegister, SourceId, Type, ValueId, X87BinaryKind, X87BinaryOp,
+    AccessSize, FpCompareKind, MmxRegister, Type, ValueId, X87BinaryKind, X87BinaryOp,
     X87CompareOp, X87CompareValueOp, X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp,
     X87PopCount, X87StackAction, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 
 use super::call::CallFrame;
 use super::integer::{Width, emit_constant};
-use super::{CompileError, Emitter, LowerCtx, Scratch, X87LoopCache};
+use super::{CompileError, Emitter, LowerCtx, Scratch};
 use crate::{
     CallClobbers, CompiledFault, CompiledFaultKind, Gpr, GprClass, HelperBinding, RegisterSet,
-    StateBinding, StateBindings, VectorClass, VectorRegister, X87Helper, X87StateBinding,
+    StateBinding, StateBindings, VectorRegister, X87Helper, X87StateBinding,
 };
 
 #[derive(Copy, Clone)]
@@ -45,122 +45,25 @@ enum BinarySource {
     Value {
         register: VectorRegister,
         ty: Type,
-        valid: Gpr,
+        valid: Option<Gpr>,
     },
     Integer(Gpr),
+}
+
+#[derive(Copy, Clone)]
+enum BinaryTarget {
+    Stack,
+    Value {
+        register: VectorRegister,
+        valid: Option<Gpr>,
+        result: ValueId,
+    },
 }
 
 #[derive(Copy, Clone)]
 enum HelperArgument {
     Register(Gpr),
     Immediate { scratch: Gpr, value: u64 },
-}
-
-pub(super) fn load_binary_loop_cache<B: StateBindings>(
-    emitter: &mut Emitter<'_, '_>,
-    bindings: &B,
-    gprs: RegisterSet<GprClass>,
-    cache: X87LoopCache,
-) -> Result<(), CompileError> {
-    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
-    let mut gprs = Scratch::new(gprs);
-    let metadata = gprs.take()?;
-    let source_index = gprs.take()?;
-    let target_index = gprs.take()?;
-    let base = gprs.take()?;
-    let state = emitter.config.state_base;
-    let metadata_offset = i64::from(layout.metadata().get());
-    let stack_offset = i64::from(layout.stack().get());
-    let writer = &mut emitter.writer;
-
-    jit!(writer;
-        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
-        and W(source_index.index()), W(metadata.index()), #7
-    )?;
-    if cache.source_index != X87StackIndex::TOP {
-        let offset = i64::from(cache.source_index.get());
-        jit!(writer;
-            add W(source_index.index()), W(source_index.index()), #offset;
-            and W(source_index.index()), W(source_index.index()), #7
-        )?;
-    }
-    jit!(writer;
-        and W(target_index.index()), W(metadata.index()), #7
-    )?;
-    if cache.target_index != X87StackIndex::TOP {
-        let offset = i64::from(cache.target_index.get());
-        jit!(writer;
-            add W(target_index.index()), W(target_index.index()), #offset;
-            and W(target_index.index()), W(target_index.index()), #7
-        )?;
-    }
-    jit!(writer;
-        add X(base.index()), X(state.index()), #stack_offset;
-        ldr D(cache.source.index()), [X(base.index()), X(source_index.index()), lsl #3];
-        ldr D(cache.target.index()), [X(base.index()), X(target_index.index()), lsl #3]
-    )?;
-    Ok(())
-}
-
-pub(super) fn flush_binary_loop_cache<B: StateBindings>(
-    emitter: &mut Emitter<'_, '_>,
-    bindings: &B,
-    cache: X87LoopCache,
-) -> Result<(), CompileError> {
-    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
-    let mut gprs = Scratch::new(emitter.config.gprs.scratch);
-    let metadata = gprs.take()?;
-    let target_index = gprs.take()?;
-    let base = gprs.take()?;
-    let state = emitter.config.state_base;
-    let metadata_offset = i64::from(layout.metadata().get());
-    let stack_offset = i64::from(layout.stack().get());
-    let writer = &mut emitter.writer;
-
-    jit!(writer;
-        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
-        and W(target_index.index()), W(metadata.index()), #7
-    )?;
-    if cache.target_index != X87StackIndex::TOP {
-        let offset = i64::from(cache.target_index.get());
-        jit!(writer;
-            add W(target_index.index()), W(target_index.index()), #offset;
-            and W(target_index.index()), W(target_index.index()), #7
-        )?;
-    }
-    jit!(writer;
-        add X(base.index()), X(state.index()), #stack_offset;
-        str D(cache.target.index()), [X(base.index()), X(target_index.index()), lsl #3]
-    )?;
-    Ok(())
-}
-
-pub(super) fn emit_loop_interrupt_poll<B: StateBindings>(
-    emitter: &mut Emitter<'_, '_>,
-    bindings: &B,
-    gprs: RegisterSet<GprClass>,
-    cache: X87LoopCache,
-) -> Result<(), CompileError> {
-    let poll = emitter
-        .config
-        .interrupt_poll
-        .ok_or(CompileError::InvalidBlock(emitter.superblock.entry()))?;
-    let scratch = Scratch::new(gprs).take()?;
-    let state = emitter.config.state_base;
-    let doorbell = i64::from(poll.doorbell().get());
-    let trap = i64::from(poll.trap());
-    jit!(&mut emitter.writer;
-        ldr W(scratch.index()), [X(state.index()), #doorbell]
-    )?;
-    let clear = emitter.writer.pos();
-    emitter
-        .writer
-        .emit_word(enc::cbz(0, u32::from(scratch.index()), 0))?;
-    flush_binary_loop_cache(emitter, bindings, cache)?;
-    jit!(&mut emitter.writer; brk trap)?;
-    let done = emitter.writer.pos();
-    patch_relocation(&mut emitter.writer, clear, done, BranchRelocKind::Cbz19)?;
-    Ok(())
 }
 
 pub(super) fn begin_copy_pop_fast_path<B: StateBindings>(
@@ -215,12 +118,7 @@ pub(super) fn begin_copy_pop_fast_path<B: StateBindings>(
     writer.emit_word(enc::b(0))?;
     let slow = writer.pos();
     patch_relocation(writer, source_empty, slow, BranchRelocKind::Tbz14)?;
-    patch_relocation(
-        writer,
-        destination_occupied,
-        slow,
-        BranchRelocKind::Tbz14,
-    )?;
+    patch_relocation(writer, destination_occupied, slow, BranchRelocKind::Tbz14)?;
     Ok(done)
 }
 
@@ -228,156 +126,6 @@ pub(super) fn finish_copy_pop_fast_path(
     emitter: &mut Emitter<'_, '_>,
     done: usize,
 ) -> Result<(), CompileError> {
-    let end = emitter.writer.pos();
-    patch_relocation(&mut emitter.writer, done, end, BranchRelocKind::B26)?;
-    Ok(())
-}
-
-pub(super) fn begin_binary_pair_fast_path<B: StateBindings>(
-    emitter: &mut Emitter<'_, '_>,
-    bindings: &B,
-    gprs: RegisterSet<GprClass>,
-    vectors: RegisterSet<VectorClass>,
-    source: X87StackIndex,
-    operations: [X87BinaryOp; 2],
-    second_source: Option<SourceId>,
-    cache: Option<X87LoopCache>,
-) -> Result<usize, CompileError> {
-    let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
-    let mut gprs = Scratch::new(gprs);
-    let mut vectors = Scratch::new(vectors);
-    let metadata = gprs.take()?;
-    let source_index = gprs.take()?;
-    let target_index = gprs.take()?;
-    let work = gprs.take()?;
-    let (source_value, target_value) = if let Some(cache) = cache {
-        (cache.source, cache.target)
-    } else {
-        (vectors.take()?, vectors.take()?)
-    };
-    let state = emitter.config.state_base;
-    let control_offset = i64::from(layout.control().get());
-    let metadata_offset = i64::from(layout.metadata().get());
-    let stack_offset = i64::from(layout.stack().get());
-    let target = operations[0].target();
-    let track_exceptions = emitter.config.tracks_x87_exception_status();
-    let writer = &mut emitter.writer;
-
-    let unmasked = if track_exceptions {
-        jit!(writer;
-            ldrh W(work.index()), [X(state.index()), #control_offset];
-            and W(work.index()), W(work.index()), #0x3f;
-            eor W(work.index()), W(work.index()), #0x3f
-        )?;
-        let unmasked = writer.pos();
-        writer.emit_word(enc::cbnz(0, u32::from(work.index()), 0))?;
-        Some(unmasked)
-    } else {
-        None
-    };
-    jit!(writer;
-        ldr W(metadata.index()), [X(state.index()), #metadata_offset];
-        and W(source_index.index()), W(metadata.index()), #7
-    )?;
-    if source != X87StackIndex::TOP {
-        let offset = i64::from(source.get());
-        jit!(writer;
-            add W(source_index.index()), W(source_index.index()), #offset;
-            and W(source_index.index()), W(source_index.index()), #7
-        )?;
-    }
-    jit!(writer;
-        and W(target_index.index()), W(metadata.index()), #7
-    )?;
-    if target != X87StackIndex::TOP {
-        let offset = i64::from(target.get());
-        jit!(writer;
-            add W(target_index.index()), W(target_index.index()), #offset;
-            and W(target_index.index()), W(target_index.index()), #7
-        )?;
-    }
-    jit!(writer;
-        lsr W(work.index()), W(metadata.index()), W(source_index.index())
-    )?;
-    let source_empty = writer.pos();
-    writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
-    jit!(writer;
-        lsr W(work.index()), W(metadata.index()), W(target_index.index())
-    )?;
-    let target_empty = writer.pos();
-    writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
-    if cache.is_none() {
-        jit!(writer;
-            add X(work.index()), X(state.index()), #stack_offset;
-            ldr D(source_value.index()), [X(work.index()), X(source_index.index()), lsl #3];
-            ldr D(target_value.index()), [X(work.index()), X(target_index.index()), lsl #3]
-        )?;
-    }
-    if track_exceptions {
-        jit!(writer;
-            mrs X(source_index.index()), S3_3_C4_C4_1;
-            bic W(work.index()), W(source_index.index()), #0x1f;
-            bic W(work.index()), W(work.index()), #0x80;
-            msr S3_3_C4_C4_1, X(work.index())
-        )?;
-    }
-    emit_binary(writer, operations[0], target_value, source_value)?;
-    emitter.mark_source(second_source)?;
-    emit_binary(
-        &mut emitter.writer,
-        operations[1],
-        target_value,
-        source_value,
-    )?;
-    if track_exceptions {
-        jit!(&mut emitter.writer;
-            mrs X(work.index()), S3_3_C4_C4_1;
-            msr S3_3_C4_C4_1, X(source_index.index())
-        )?;
-        merge_x87_fpsr(&mut emitter.writer, state, layout, work, source_index)?;
-    }
-    if cache.is_none() {
-        jit!(&mut emitter.writer;
-            add X(source_index.index()), X(state.index()), #stack_offset;
-            str D(target_value.index()), [X(source_index.index()), X(target_index.index()), lsl #3];
-            mov W(work.index()), #1;
-            lsl W(work.index()), W(work.index()), W(target_index.index());
-            lsl W(work.index()), W(work.index()), #16;
-            bic W(metadata.index()), W(metadata.index()), W(work.index());
-            str W(metadata.index()), [X(state.index()), #metadata_offset]
-        )?;
-    }
-    let done = emitter.writer.pos();
-    emitter.writer.emit_word(enc::b(0))?;
-    let slow = emitter.writer.pos();
-    if let Some(unmasked) = unmasked {
-        patch_relocation(&mut emitter.writer, unmasked, slow, BranchRelocKind::Cbz19)?;
-    }
-    patch_relocation(
-        &mut emitter.writer,
-        source_empty,
-        slow,
-        BranchRelocKind::Tbz14,
-    )?;
-    patch_relocation(
-        &mut emitter.writer,
-        target_empty,
-        slow,
-        BranchRelocKind::Tbz14,
-    )?;
-    Ok(done)
-}
-
-pub(super) fn finish_binary_pair_fast_path(
-    emitter: &mut Emitter<'_, '_>,
-    bindings: &impl StateBindings,
-    done: usize,
-    gprs: RegisterSet<GprClass>,
-    cache: Option<X87LoopCache>,
-) -> Result<(), CompileError> {
-    if let Some(cache) = cache {
-        load_binary_loop_cache(emitter, bindings, gprs, cache)?;
-    }
     let end = emitter.writer.pos();
     patch_relocation(&mut emitter.writer, done, end, BranchRelocKind::B26)?;
     Ok(())
@@ -597,8 +345,11 @@ impl LowerCtx<'_, '_, '_> {
     pub(super) fn x87_binary_value<B: StateBindings>(
         &mut self,
         bindings: &B,
+        target: ValueId,
+        target_valid: ValueId,
         value: ValueId,
         valid: ValueId,
+        result: ValueId,
     ) -> Result<(), CompileError> {
         let operation =
             X87BinaryOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
@@ -606,8 +357,14 @@ impl LowerCtx<'_, '_, '_> {
         if !matches!(ty, Type::F32 | Type::F64) {
             return Err(CompileError::UnsupportedType(ty));
         }
+        let target = self.input_vector(target)?;
+        let target_valid = (!operation.target_is_valid())
+            .then(|| self.input(target_valid, Width::W32))
+            .transpose()?;
         let register = self.input_vector(value)?;
-        let valid = self.input(valid, Width::W32)?;
+        let valid = (!operation.source_is_valid())
+            .then(|| self.input(valid, Width::W32))
+            .transpose()?;
         self.lower_x87_binary(
             bindings,
             operation,
@@ -615,6 +372,11 @@ impl LowerCtx<'_, '_, '_> {
                 register,
                 ty,
                 valid,
+            },
+            BinaryTarget::Value {
+                register: target,
+                valid: target_valid,
+                result,
             },
         )
     }
@@ -627,7 +389,12 @@ impl LowerCtx<'_, '_, '_> {
         let operation =
             X87BinaryOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let value = self.input(value, Width::X64)?;
-        self.lower_x87_binary(bindings, operation, BinarySource::Integer(value))
+        self.lower_x87_binary(
+            bindings,
+            operation,
+            BinarySource::Integer(value),
+            BinaryTarget::Stack,
+        )
     }
 
     fn lower_x87_binary<B: StateBindings>(
@@ -635,6 +402,7 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         operation: X87BinaryOp,
         source: BinarySource,
+        target: BinaryTarget,
     ) -> Result<(), CompileError> {
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let converted = match source {
@@ -644,43 +412,82 @@ impl LowerCtx<'_, '_, '_> {
             }
             BinarySource::Value { ty, .. } => return Err(CompileError::UnsupportedType(ty)),
         };
-        let output = self.vector_scratch.take()?;
+        let target_register = match target {
+            BinaryTarget::Stack => None,
+            BinaryTarget::Value { register, .. } => Some(register),
+        };
+        let output_value = match target {
+            BinaryTarget::Value { result, .. } if self.needed(result) => {
+                Some(self.output_vector(result)?)
+            }
+            BinaryTarget::Stack | BinaryTarget::Value { .. } => None,
+        };
+        let output = match output_value {
+            Some((register, _)) => register,
+            None => self.vector_scratch.take()?,
+        };
+        let track_exceptions = self.emitter.config.tracks_x87_exception_status();
         let metadata = self.scratch.take()?;
         let index = self.scratch.take()?;
         let base = self.scratch.take()?;
-        let fp_status = self.scratch.take()?;
+        let fp_status = track_exceptions.then(|| self.scratch.take()).transpose()?;
         let state = self.emitter.config.state_base;
         let stack_offset = i64::from(layout.stack().get());
         let metadata_offset = i64::from(layout.metadata().get());
+        let defer_write = operation.defers_write();
+        let needs_metadata = matches!(target, BinaryTarget::Stack) || !defer_write;
         let writer = &mut self.emitter.writer;
-
-        jit!(writer;
-            ldr W(metadata.index()), [X(state.index()), #metadata_offset];
-            and W(index.index()), W(metadata.index()), #7
-        )?;
-        if operation.target() != X87StackIndex::TOP {
-            let offset = i64::from(operation.target().get());
+        if needs_metadata {
             jit!(writer;
-                add W(index.index()), W(index.index()), #offset;
-                and W(index.index()), W(index.index()), #7
+                ldr W(metadata.index()), [X(state.index()), #metadata_offset]
             )?;
         }
-        jit!(writer;
-            add X(base.index()), X(state.index()), #stack_offset;
-            ldr D(output.index()), [X(base.index()), X(index.index()), lsl #3];
-            lsr W(base.index()), W(metadata.index()), W(index.index());
-            ubfx W(base.index()), W(base.index()), #8, #1
-        )?;
-        if let BinarySource::Value { valid, .. } = source {
+        if matches!(target, BinaryTarget::Stack) {
+            jit!(writer;
+                and W(index.index()), W(metadata.index()), #7
+            )?;
+            if operation.target() != X87StackIndex::TOP {
+                let offset = i64::from(operation.target().get());
+                jit!(writer;
+                    add W(index.index()), W(index.index()), #offset;
+                    and W(index.index()), W(index.index()), #7
+                )?;
+            }
+            jit!(writer;
+                add X(base.index()), X(state.index()), #stack_offset;
+                ldr D(output.index()), [X(base.index()), X(index.index()), lsl #3];
+                lsr W(base.index()), W(metadata.index()), W(index.index());
+                ubfx W(base.index()), W(base.index()), #8, #1
+            )?;
+        } else {
+            let target_register = target_register
+                .unwrap_or_else(|| unreachable!("explicit x87 target has a register"));
+            if output != target_register {
+                jit!(writer; fmov D(output.index()), D(target_register.index()))?;
+            }
+            jit!(writer; mov W(base.index()), #1)?;
+            if let BinaryTarget::Value {
+                valid: Some(valid), ..
+            } = target
+            {
+                jit!(writer; and W(base.index()), W(base.index()), W(valid.index()))?;
+            }
+        }
+        if let BinarySource::Value {
+            valid: Some(valid), ..
+        } = source
+        {
             jit!(writer; and W(base.index()), W(base.index()), W(valid.index()))?;
         }
-        jit!(writer;
-            eor W(base.index()), W(base.index()), #1;
-            mrs X(index.index()), S3_3_C4_C4_1;
-            bic W(fp_status.index()), W(index.index()), #0x1f;
-            bic W(fp_status.index()), W(fp_status.index()), #0x80;
-            msr S3_3_C4_C4_1, X(fp_status.index())
-        )?;
+        jit!(writer; eor W(base.index()), W(base.index()), #1)?;
+        if let Some(fp_status) = fp_status {
+            jit!(writer;
+                mrs X(index.index()), S3_3_C4_C4_1;
+                bic W(fp_status.index()), W(index.index()), #0x1f;
+                bic W(fp_status.index()), W(fp_status.index()), #0x80;
+                msr S3_3_C4_C4_1, X(fp_status.index())
+            )?;
+        }
         let input = match (source, converted) {
             (
                 BinarySource::Value {
@@ -708,62 +515,68 @@ impl LowerCtx<'_, '_, '_> {
             _ => unreachable!("x87 binary source reserved its conversion register"),
         };
         emit_binary(writer, operation, output, input)?;
-        jit!(writer;
-            mrs X(fp_status.index()), S3_3_C4_C4_1;
-            msr S3_3_C4_C4_1, X(index.index())
-        )?;
-        let empty_result = writer.pos();
-        writer.emit_word(enc::cbnz(0, u32::from(base.index()), 0))?;
-        merge_x87_fpsr(writer, state, layout, fp_status, index)?;
-        patch_relocation(writer, empty_result, writer.pos(), BranchRelocKind::Cbz19)?;
-        jit!(writer;
-            and W(index.index()), W(metadata.index()), #7
-        )?;
-        if operation.target() != X87StackIndex::TOP {
-            let offset = i64::from(operation.target().get());
+        if let Some(fp_status) = fp_status {
             jit!(writer;
-                add W(index.index()), W(index.index()), #offset;
-                and W(index.index()), W(index.index()), #7
+                mrs X(fp_status.index()), S3_3_C4_C4_1;
+                msr S3_3_C4_C4_1, X(index.index())
             )?;
+            let empty_result = writer.pos();
+            writer.emit_word(enc::cbnz(0, u32::from(base.index()), 0))?;
+            merge_x87_fpsr(writer, state, layout, fp_status, index)?;
+            patch_relocation(writer, empty_result, writer.pos(), BranchRelocKind::Cbz19)?;
         }
         let valid_result = writer.pos();
         writer.emit_word(enc::cbz(0, u32::from(base.index()), 0))?;
         jit!(writer;
             mov X(base.index()), #0xfff8000000000000_u64;
             fmov D(output.index()), X(base.index());
-            mov W(base.index()), #1;
-            lsl W(base.index()), W(base.index()), W(index.index());
-            lsl W(base.index()), W(base.index()), #8;
-            orr W(metadata.index()), W(metadata.index()), W(base.index());
-            lsl W(base.index()), W(base.index()), #8;
-            bic W(metadata.index()), W(metadata.index()), W(base.index());
             ldrh W(base.index()), [X(state.index()), #layout.status().get()];
             orr W(base.index()), W(base.index()), #1;
             orr W(base.index()), W(base.index()), #0x40;
-            strh W(base.index()), [X(state.index()), #layout.status().get()];
-            str W(metadata.index()), [X(state.index()), #metadata_offset]
+            strh W(base.index()), [X(state.index()), #layout.status().get()]
         )?;
         patch_relocation(writer, valid_result, writer.pos(), BranchRelocKind::Cbz19)?;
-        jit!(writer;
-            add X(base.index()), X(state.index()), #stack_offset;
-            str D(output.index()), [X(base.index()), X(index.index()), lsl #3];
-            mov W(base.index()), #1;
-            lsl W(base.index()), W(base.index()), W(index.index());
-            lsl W(base.index()), W(base.index()), #16;
-            bic W(metadata.index()), W(metadata.index()), W(base.index());
-            str W(metadata.index()), [X(state.index()), #metadata_offset]
-        )?;
-        if operation.pop_count() != X87PopCount::None {
-            emit_pop(
-                writer,
-                state,
-                layout,
-                operation.pop_count(),
-                PopRegisters {
-                    metadata,
-                    work: base,
-                },
+        if !defer_write {
+            jit!(writer;
+                and W(index.index()), W(metadata.index()), #7
             )?;
+            if operation.target() != X87StackIndex::TOP {
+                let offset = i64::from(operation.target().get());
+                jit!(writer;
+                    add W(index.index()), W(index.index()), #offset;
+                    and W(index.index()), W(index.index()), #7
+                )?;
+            }
+            jit!(writer;
+                mov W(base.index()), #1;
+                lsl W(base.index()), W(base.index()), W(index.index());
+                lsl W(base.index()), W(base.index()), #8;
+                orr W(metadata.index()), W(metadata.index()), W(base.index());
+                lsl W(base.index()), W(base.index()), #8;
+                bic W(metadata.index()), W(metadata.index()), W(base.index());
+                add X(base.index()), X(state.index()), #stack_offset;
+                str D(output.index()), [X(base.index()), X(index.index()), lsl #3];
+                mov W(base.index()), #1;
+                lsl W(base.index()), W(base.index()), W(index.index());
+                lsl W(base.index()), W(base.index()), #16;
+                bic W(metadata.index()), W(metadata.index()), W(base.index());
+                str W(metadata.index()), [X(state.index()), #metadata_offset]
+            )?;
+            if operation.pop_count() != X87PopCount::None {
+                emit_pop(
+                    writer,
+                    state,
+                    layout,
+                    operation.pop_count(),
+                    PopRegisters {
+                        metadata,
+                        work: base,
+                    },
+                )?;
+            }
+        }
+        if let Some((register, spill)) = output_value {
+            self.finish_vector(register, spill)?;
         }
         Ok(())
     }
