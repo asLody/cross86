@@ -22,6 +22,7 @@ pub struct MemoryRange {
 struct PendingEvent {
     kind: EventKind,
     range: Option<MemoryRange>,
+    suppressed: bool,
 }
 
 pub struct ThreadEvents {
@@ -37,8 +38,14 @@ impl ThreadEvents {
         }
     }
 
-    fn begin(&mut self, kind: EventKind, range: Option<MemoryRange>) {
-        self.pending.push(PendingEvent { kind, range });
+    fn begin(&mut self, kind: EventKind, range: Option<MemoryRange>) -> bool {
+        let suppressed = self.suppression_depth != 0;
+        self.pending.push(PendingEvent {
+            kind,
+            range,
+            suppressed,
+        });
+        !suppressed
     }
 
     fn finish(&mut self, kind: EventKind) -> Option<Option<MemoryRange>> {
@@ -49,7 +56,9 @@ impl ThreadEvents {
         {
             return None;
         }
-        self.pending.pop().map(|pending| pending.range)
+        self.pending
+            .pop()
+            .and_then(|pending| (!pending.suppressed).then_some(pending.range))
     }
 }
 
@@ -82,20 +91,16 @@ pub fn begin(kind: EventKind, range: Option<MemoryRange>) -> bool {
     let Some(events) = current_events() else {
         return false;
     };
-    if events.suppression_depth != 0 {
+    if !events.begin(kind, range) {
         return false;
     }
-    events.begin(kind, range);
     crate::memory::invalidate_code_range_cache(range.map(|range| (range.start, range.end)));
     true
 }
 
 pub fn finish(kind: EventKind) -> Option<Option<MemoryRange>> {
     let events = current_events()?;
-    let event = (events.suppression_depth == 0)
-        .then(|| events.finish(kind))
-        .flatten();
-    event
+    events.finish(kind)
 }
 
 fn current_events() -> Option<&'static mut ThreadEvents> {
@@ -119,8 +124,8 @@ mod tests {
         };
         let mut events = ThreadEvents::new();
 
-        events.begin(EventKind::Protect, Some(outer));
-        events.begin(EventKind::Allocate, Some(inner));
+        assert!(events.begin(EventKind::Protect, Some(outer)));
+        assert!(events.begin(EventKind::Allocate, Some(inner)));
 
         assert_eq!(events.finish(EventKind::Allocate), Some(Some(inner)));
         assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
@@ -134,9 +139,29 @@ mod tests {
             end: 0x2000,
         };
         let mut events = ThreadEvents::new();
-        events.begin(EventKind::Protect, Some(outer));
+        assert!(events.begin(EventKind::Protect, Some(outer)));
 
         assert_eq!(events.finish(EventKind::Allocate), None);
+        assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
+    }
+
+    #[test]
+    fn suppressed_nested_event_is_consumed_without_losing_outer_event() {
+        let mut events = ThreadEvents::new();
+        let outer = MemoryRange {
+            start: 0x1000,
+            end: 0x2000,
+        };
+        let inner = MemoryRange {
+            start: 0x3000,
+            end: 0x4000,
+        };
+        assert!(events.begin(EventKind::Protect, Some(outer)));
+        events.suppression_depth = 1;
+        assert!(!events.begin(EventKind::Protect, Some(inner)));
+
+        assert_eq!(events.finish(EventKind::Protect), None);
+        events.suppression_depth = 0;
         assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
     }
 }
