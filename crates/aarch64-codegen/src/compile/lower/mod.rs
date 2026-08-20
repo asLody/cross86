@@ -875,7 +875,7 @@ fn emit_x87_binary_pair<B: StateBindings>(
         x87::load_binary_loop_cache(emitter, bindings, gprs, cache)?;
         let loop_offset = emitter.writer.pos();
         if cache.poll {
-            x87::emit_loop_interrupt_poll(emitter, gprs)?;
+            x87::emit_loop_interrupt_poll(emitter, bindings, gprs, cache)?;
         }
         emitter.install_x87_loop_cache(block, cache, loop_offset);
     }

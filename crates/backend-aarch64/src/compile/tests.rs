@@ -305,26 +305,31 @@ fn performance_x87_keeps_stack_and_arithmetic_pairing() {
 
 #[test]
 fn performance_x87_caches_self_loop_arithmetic() {
-    let output = compile_with(
-        &[
-            0xdc, 0xc1, // fadd st(1),st(0)
-            0xdc, 0xe9, // fsub st(1),st(0)
-            0x48, 0xff, 0xc9, // dec rcx
-            0x75, 0xf7, // jnz -9
-            0xc3, // ret
-        ],
-        CompileRequest::new(0x1000),
-        HostFeatures::empty(),
-        TranslationOptions {
-            interrupt_polling: true,
-            semantics: crate::SemanticPolicy {
-                deliver_pending_x87_exceptions: false,
-                track_x87_exception_status: false,
-                ..crate::SemanticPolicy::precise()
+    let bytes = &[
+        0xdc, 0xc1, // fadd st(1),st(0)
+        0xdc, 0xe9, // fsub st(1),st(0)
+        0x48, 0xff, 0xc9, // dec rcx
+        0x75, 0xf7, // jnz -9
+        0xc3, // ret
+    ];
+    let compile_loop = |interrupt_polling| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            TranslationOptions {
+                interrupt_polling,
+                semantics: crate::SemanticPolicy {
+                    deliver_pending_x87_exceptions: false,
+                    track_x87_exception_status: false,
+                    ..crate::SemanticPolicy::precise()
+                },
+                ..TranslationOptions::default()
             },
-            ..TranslationOptions::default()
-        },
-    );
+        )
+    };
+    let output = compile_loop(true);
+    let without_poll = compile_loop(false);
     let fp_registers = 0x1f | (0x1f << 5) | (0x1f << 16);
     let fadd = enc::fadd_scalar(1, 0, 0, 0) & !fp_registers;
     let fadd_registers = output
@@ -340,6 +345,19 @@ fn performance_x87_caches_self_loop_arithmetic() {
     assert!(
         fadd_registers.contains(&(target, target, source)),
         "the loop pair uses its reserved source and target cache registers"
+    );
+    let operands = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let cache_store = enc::str_simd_reg(3, 0, 0, 0, 0, 3, 1) & !operands;
+    let count_cache_stores = |words: &[u32]| {
+        words
+            .iter()
+            .filter(|word| **word & !operands == cache_store)
+            .count()
+    };
+    assert_eq!(
+        count_cache_stores(output.code_words()),
+        count_cache_stores(without_poll.code_words()) + 1,
+        "the interrupt path flushes the cached x87 destination before trapping"
     );
     assert!(!output.code_words().is_empty());
 }

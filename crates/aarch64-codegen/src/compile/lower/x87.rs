@@ -135,9 +135,11 @@ pub(super) fn flush_binary_loop_cache<B: StateBindings>(
     Ok(())
 }
 
-pub(super) fn emit_loop_interrupt_poll(
+pub(super) fn emit_loop_interrupt_poll<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
     gprs: RegisterSet<GprClass>,
+    cache: X87LoopCache,
 ) -> Result<(), CompileError> {
     let poll = emitter
         .config
@@ -148,10 +150,16 @@ pub(super) fn emit_loop_interrupt_poll(
     let doorbell = i64::from(poll.doorbell().get());
     let trap = i64::from(poll.trap());
     jit!(&mut emitter.writer;
-        ldr W(scratch.index()), [X(state.index()), #doorbell];
-        cbz W(scratch.index()), 2_i64;
-        brk trap
+        ldr W(scratch.index()), [X(state.index()), #doorbell]
     )?;
+    let clear = emitter.writer.pos();
+    emitter
+        .writer
+        .emit_word(enc::cbz(0, u32::from(scratch.index()), 0))?;
+    flush_binary_loop_cache(emitter, bindings, cache)?;
+    jit!(&mut emitter.writer; brk trap)?;
+    let done = emitter.writer.pos();
+    patch_relocation(&mut emitter.writer, clear, done, BranchRelocKind::Cbz19)?;
     Ok(())
 }
 
