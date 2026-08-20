@@ -100,7 +100,6 @@ struct ScheduledStore {
 #[derive(Copy, Clone)]
 enum StoreSource {
     Register(Gpr),
-    Immediate(i64),
     Zero,
 }
 
@@ -543,6 +542,11 @@ pub(super) fn store_pair(
     let Some((pair_offset, reversed)) = first.pairing(second) else {
         return Ok(false);
     };
+    if (first.position + 1..=second.position)
+        .any(|position| emitter.has_effective_moves_before(position))
+    {
+        return Ok(false);
+    }
     let Some(block) = emitter.point.block() else {
         return Ok(false);
     };
@@ -551,8 +555,7 @@ pub(super) fn store_pair(
         block,
         Some((first.position, first.inst)),
         first.base,
-    )
-    else {
+    ) else {
         return Ok(false);
     };
     if first.access.size() == AccessSize::Vec128 {
@@ -564,14 +567,10 @@ pub(super) fn store_pair(
                 value,
             )
         };
-        let (
-            Some(Location::Vector(first_value)),
-            Some(Location::Vector(second_value)),
-        ) = (
+        let (Some(Location::Vector(first_value)), Some(Location::Vector(second_value))) = (
             vector_location(first, first.value),
             vector_location(second, second.value),
-        )
-        else {
+        ) else {
             return Ok(false);
         };
         emitter.emit_allocation_moves(first.position)?;
@@ -608,21 +607,19 @@ pub(super) fn store_pair(
         emitter.enter_instruction(second.position, second.inst);
         return Ok(true);
     }
-    let store_source = |store: ScheduledStore, value| match emitter.allocation.location(
-        emitter.superblock,
-        block,
-        Some((store.position, store.inst)),
-        value,
-    ) {
-        Some(Location::Gpr(register)) => Some(StoreSource::Register(register)),
-        None => immediate(emitter.superblock, value).map(|value| {
-            if value == 0 {
-                StoreSource::Zero
-            } else {
-                StoreSource::Immediate(value)
-            }
-        }),
-        Some(Location::Spill(_) | Location::Vector(_)) => None,
+    let store_source = |store: ScheduledStore, value| {
+        if let Some(value) = immediate(emitter.superblock, value) {
+            return (value == 0).then_some(StoreSource::Zero);
+        }
+        match emitter.allocation.location(
+            emitter.superblock,
+            block,
+            Some((store.position, store.inst)),
+            value,
+        ) {
+            Some(Location::Gpr(register)) => Some(StoreSource::Register(register)),
+            None | Some(Location::Spill(_) | Location::Vector(_)) => None,
+        }
     };
     let Some(first_source) = store_source(first, first.value) else {
         return Ok(false);
@@ -630,55 +627,15 @@ pub(super) fn store_pair(
     let Some(second_source) = store_source(second, second.value) else {
         return Ok(false);
     };
-
     emitter.emit_allocation_moves(first.position)?;
-    let mut scratch = emitter.allocation.scratch_gprs(first.inst, emitter.config);
-    scratch = scratch.without(first_base);
-    for source in [first_source, second_source] {
-        if let StoreSource::Register(register) = source {
-            scratch = scratch.without(register);
-        }
-    }
-    let width = width(match first.access.size() {
-        AccessSize::Dword => aarch64_ir::Type::I32,
-        AccessSize::Qword => aarch64_ir::Type::I64,
-        _ => unreachable!("paired scalar stores are dword or qword"),
-    })?;
-    let mut first_immediate = None;
     let first_value = match first_source {
         StoreSource::Register(register) => register.index(),
         StoreSource::Zero => 31,
-        StoreSource::Immediate(value) => {
-            let Some(register) = scratch.take_first() else {
-                return Ok(false);
-            };
-            first_immediate = Some((register, value));
-            register.index()
-        }
     };
-    let mut second_immediate = None;
     let second_value = match second_source {
         StoreSource::Register(register) => register.index(),
         StoreSource::Zero => 31,
-        StoreSource::Immediate(value)
-            if matches!(first_source, StoreSource::Immediate(first) if first == value) =>
-        {
-            first_value
-        }
-        StoreSource::Immediate(value) => {
-            let Some(register) = scratch.take_first() else {
-                return Ok(false);
-            };
-            second_immediate = Some((register, value));
-            register.index()
-        }
     };
-    if let Some((register, value)) = first_immediate {
-        emit_constant(&mut emitter.writer, width, register, value)?;
-    }
-    if let Some((register, value)) = second_immediate {
-        emit_constant(&mut emitter.writer, width, register, value)?;
-    }
     emitter.mark_source(first.instruction.source())?;
     emitter.enter_instruction(first.position, first.inst);
     let fault = u32::try_from(emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
@@ -741,9 +698,7 @@ pub(super) fn load_pair(
             value,
         )
     };
-    let (
-        Some(Location::Gpr(base)),
-    ) = (location(first, first.base),) else {
+    let (Some(Location::Gpr(base)),) = (location(first, first.base),) else {
         return Ok(false);
     };
 
@@ -753,7 +708,11 @@ pub(super) fn load_pair(
         else {
             return Ok(false);
         };
-        if first_value == second_value {
+        // LDP defines both outputs at the first guest load. The second output
+        // must already be dead there or it can clobber guest state too early.
+        if first_value == second_value
+            || !emitter.scratch_vectors(first.inst).contains(second_value)
+        {
             return Ok(false);
         }
         emitter.emit_allocation_moves(first.position)?;
@@ -795,7 +754,16 @@ pub(super) fn load_pair(
     else {
         return Ok(false);
     };
-    if first_value == second_value || first_value == base || second_value == base {
+    // The allocator normally makes the second destination available only at
+    // the second load. Pair only when it is already free at the first load.
+    if first_value == second_value
+        || first_value == base
+        || second_value == base
+        || !emitter
+            .allocation
+            .scratch_gprs(first.inst, emitter.config)
+            .contains(second_value)
+    {
         return Ok(false);
     }
 

@@ -1290,10 +1290,10 @@ fn repeated_store_addresses_reuse_their_addition() {
 }
 
 #[test]
-fn performance_pairs_adjacent_immediate_stores() {
+fn performance_semantics_do_not_pair_immediate_stores() {
     let bytes = &[
         0x48, 0xc7, 0x44, 0x24, 0x08, 0x34, 0x12, 0, 0, // mov qword [rsp+8],0x1234
-        0x48, 0xc7, 0x44, 0x24, 0x10, 0x34, 0x12, 0, 0, // mov qword [rsp+16],0x1234
+        0x48, 0xc7, 0x44, 0x24, 0x10, 0x34, 0x12, 0, 0,    // mov qword [rsp+16],0x1234
         0xc3, // ret
     ];
     let options = |fuse_memory_across_instructions| TranslationOptions {
@@ -1317,11 +1317,11 @@ fn performance_pairs_adjacent_immediate_stores() {
         options(true),
     );
 
-    assert!(paired.code_words().len() < separate.code_words().len());
+    assert_eq!(paired.code_words(), separate.code_words());
 }
 
 #[test]
-fn performance_pairs_adjacent_register_loads() {
+fn performance_does_not_pair_loads_into_live_registers() {
     let bytes = &[
         0x48, 0x8b, 0x44, 0x24, 0x08, // mov rax,[rsp+8]
         0x48, 0x8b, 0x5c, 0x24, 0x10, // mov rbx,[rsp+16]
@@ -1348,11 +1348,11 @@ fn performance_pairs_adjacent_register_loads() {
         options(true),
     );
 
-    assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
+    assert_eq!(paired.code_words(), separate.code_words());
 }
 
 #[test]
-fn performance_pairs_descending_memory_accesses() {
+fn performance_pairs_descending_stores_but_not_live_register_loads() {
     let options = |fuse_memory_across_instructions| TranslationOptions {
         tso_mode: TsoMode::Relaxed,
         semantics: crate::SemanticPolicy {
@@ -1361,18 +1361,7 @@ fn performance_pairs_descending_memory_accesses() {
         },
         ..TranslationOptions::default()
     };
-    for bytes in [
-        &[
-            0x48, 0x89, 0x44, 0x24, 0x10, // mov [rsp+16],rax
-            0x48, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8],rbx
-            0xc3, // ret
-        ][..],
-        &[
-            0x48, 0x8b, 0x44, 0x24, 0x10, // mov rax,[rsp+16]
-            0x48, 0x8b, 0x5c, 0x24, 0x08, // mov rbx,[rsp+8]
-            0xc3, // ret
-        ][..],
-    ] {
+    let compile_pair = |bytes: &[u8]| {
         let separate = compile_with(
             bytes,
             CompileRequest::new(0x1000),
@@ -1385,12 +1374,28 @@ fn performance_pairs_descending_memory_accesses() {
             HostFeatures::empty(),
             options(true),
         );
-        assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
-    }
+        (separate, paired)
+    };
+    let (separate_stores, paired_stores) = compile_pair(&[
+        0x48, 0x89, 0x44, 0x24, 0x10, // mov [rsp+16],rax
+        0x48, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8],rbx
+        0xc3, // ret
+    ]);
+    assert_eq!(
+        paired_stores.code_words().len() + 1,
+        separate_stores.code_words().len()
+    );
+
+    let (separate_loads, paired_loads) = compile_pair(&[
+        0x48, 0x8b, 0x44, 0x24, 0x10, // mov rax,[rsp+16]
+        0x48, 0x8b, 0x5c, 0x24, 0x08, // mov rbx,[rsp+8]
+        0xc3, // ret
+    ]);
+    assert_eq!(paired_loads.code_words(), separate_loads.code_words());
 }
 
 #[test]
-fn performance_pairs_adjacent_vector_accesses() {
+fn performance_pairs_vector_stores_but_not_live_register_loads() {
     let options = |fuse_memory_across_instructions| TranslationOptions {
         tso_mode: TsoMode::Relaxed,
         semantics: crate::SemanticPolicy {
@@ -1399,18 +1404,7 @@ fn performance_pairs_adjacent_vector_accesses() {
         },
         ..TranslationOptions::default()
     };
-    for bytes in [
-        &[
-            0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x10, // movdqu xmm0,[rsp+16]
-            0xf3, 0x0f, 0x6f, 0x4c, 0x24, 0x20, // movdqu xmm1,[rsp+32]
-            0xc3, // ret
-        ][..],
-        &[
-            0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x10, // movdqu [rsp+16],xmm0
-            0xf3, 0x0f, 0x7f, 0x4c, 0x24, 0x20, // movdqu [rsp+32],xmm1
-            0xc3, // ret
-        ][..],
-    ] {
+    let compile_pair = |bytes: &[u8]| {
         let separate = compile_with(
             bytes,
             CompileRequest::new(0x1000),
@@ -1423,8 +1417,24 @@ fn performance_pairs_adjacent_vector_accesses() {
             HostFeatures::empty(),
             options(true),
         );
-        assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
-    }
+        (separate, paired)
+    };
+    let (separate_loads, paired_loads) = compile_pair(&[
+        0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x10, // movdqu xmm0,[rsp+16]
+        0xf3, 0x0f, 0x6f, 0x4c, 0x24, 0x20, // movdqu xmm1,[rsp+32]
+        0xc3, // ret
+    ]);
+    assert_eq!(paired_loads.code_words(), separate_loads.code_words());
+
+    let (separate_stores, paired_stores) = compile_pair(&[
+        0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x10, // movdqu [rsp+16],xmm0
+        0xf3, 0x0f, 0x7f, 0x4c, 0x24, 0x20, // movdqu [rsp+32],xmm1
+        0xc3, // ret
+    ]);
+    assert_eq!(
+        paired_stores.code_words().len() + 1,
+        separate_stores.code_words().len()
+    );
 }
 
 #[test]
