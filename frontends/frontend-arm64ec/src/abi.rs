@@ -354,17 +354,23 @@ fn x64_alias(address: u64, bitmap: *const u64) -> Option<u64> {
     const ARM64X_ALIAS_OFFSET: u64 = 1 << 30;
     const MEM_IMAGE: u32 = 0x0100_0000;
 
-    if ntdll::query(address as usize).is_ok_and(|info| info.state == ntdll::MEM_COMMIT) {
+    if ntdll::query(address as usize).is_ok_and(|info| {
+        info.state == ntdll::MEM_COMMIT && is_executable_protection(info.protection)
+    }) {
         return None;
     }
     let source = address.checked_sub(ARM64X_ALIAS_OFFSET)?;
     let is_x64_image = ntdll::query(source as usize).is_ok_and(|info| {
         info.state == ntdll::MEM_COMMIT
             && info.kind == MEM_IMAGE
-            && matches!(info.protection & 0xff, 0x10 | 0x20 | 0x40 | 0x80)
+            && is_executable_protection(info.protection)
     });
     let word = bitmap_word(bitmap, source >> 18)?;
     (is_x64_image && word & page_bit(source) == 0).then_some(source)
+}
+
+const fn is_executable_protection(protection: u32) -> bool {
+    matches!(protection & 0xff, 0x10 | 0x20 | 0x40 | 0x80)
 }
 
 const fn page_bit(address: u64) -> u64 {
@@ -410,3 +416,19 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub static mut X64ReturnInstr: usize = 0;
+
+#[cfg(test)]
+mod tests {
+    use super::is_executable_protection;
+
+    #[test]
+    fn executable_protection_ignores_modifiers() {
+        for protection in [0x10, 0x20, 0x40, 0x80] {
+            assert!(is_executable_protection(protection));
+            assert!(is_executable_protection(protection | 0x100));
+        }
+        for protection in [0, 0x01, 0x02, 0x04, 0x08] {
+            assert!(!is_executable_protection(protection));
+        }
+    }
+}
