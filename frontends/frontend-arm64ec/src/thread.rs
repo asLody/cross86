@@ -701,6 +701,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_live(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    let _notifications = crate::memory_events::suppress();
     state.run_live(target, frame)
 }
 
@@ -714,6 +715,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_begin(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    let _notifications = crate::memory_events::suppress();
     state.begin_live(target, frame)
 }
 
@@ -727,6 +729,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_complete(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    let _notifications = crate::memory_events::suppress();
     state.complete_dispatch(host_exit, frame)
 }
 
@@ -742,6 +745,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    let _notifications = crate::memory_events::suppress();
     state.run_context(context, frame)
 }
 
@@ -757,6 +761,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context_begin(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
+    let _notifications = crate::memory_events::suppress();
     state.begin_context(context, frame)
 }
 
