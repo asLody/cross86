@@ -168,6 +168,8 @@ impl RecoveryBlock {
                     .gpr(active.index())
                     .ok_or(RecoveryError::MissingGpr(active.index()))?
                     as u32;
+                // An architecturally delivered #MF reports both ES and B.
+                context.fp_status |= 0x8080;
                 Some(FaultKind::Trap(runtime::fault::SynchronousFault::x87_fp(
                     active,
                 )))

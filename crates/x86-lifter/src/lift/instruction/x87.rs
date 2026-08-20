@@ -450,9 +450,7 @@ impl LiftCtx<'_, '_> {
 
     pub(in crate::lift) fn x87_pending_exception(&mut self) -> Result<(), LiftError> {
         let [status, active] = self.block.x87_read_status(self.source)?.into_array();
-        self.block.x87_write_status(self.source, status)?;
-        self.block
-            .x87_check_exceptions(self.source, active)?;
+        self.block.x87_check_exceptions(self.source, active)?;
         if self.inst.mnemonic() == Mnemonic::Wait {
             self.state.remember_x87_status(status);
         }

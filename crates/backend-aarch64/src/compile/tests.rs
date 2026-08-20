@@ -2674,6 +2674,69 @@ impl MachineState for PinnedMachineState {
     }
 }
 
+struct X87FaultMachineState {
+    active: u8,
+}
+
+impl MachineState for X87FaultMachineState {
+    fn gpr(&self, index: u8) -> Option<u64> {
+        Some(u64::from(index == self.active))
+    }
+
+    fn pstate(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn vector(&self, _index: u8) -> Option<[u8; 16]> {
+        Some([0; 16])
+    }
+}
+
+#[test]
+fn x87_fault_recovery_publishes_summary_and_busy_status() {
+    let mut output = compile(&[
+        0xd9, 0xd0, // fnop
+        0xc3, // ret
+    ]);
+    let entry = 0x30_0000;
+    let fault = output
+        .faults
+        .iter()
+        .find(|fault| matches!(fault.kind(), CompiledFaultKind::X87FloatingPoint { .. }))
+        .copied()
+        .unwrap_or_else(|| panic!("fnop must retain a pending-exception site"));
+    let CompiledFaultKind::X87FloatingPoint { active } = fault.kind() else {
+        unreachable!("filtered x87 fault must retain its active register");
+    };
+    let fault_pc = entry
+        + u64::from(output.body_word_offset + fault.word_offset()).saturating_mul(4);
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    Backend::on_code_published(&backend, &mut output, entry);
+
+    let mut context = GuestContext::default();
+    context.fp_status = 1;
+    let site = backend
+        .recover_fault(
+            fault_pc,
+            &X87FaultMachineState {
+                active: active.index(),
+            },
+            &mut context,
+        )
+        .unwrap_or_else(|error| panic!("x87 fault state must recover: {error:?}"))
+        .unwrap_or_else(|| panic!("x87 fault PC must be indexed"));
+
+    assert_eq!(context.fp_status, 0x8081);
+    assert_eq!(
+        site.kind,
+        crate::FaultKind::Trap(runtime::fault::SynchronousFault::x87_fp(1))
+    );
+}
+
 #[test]
 fn compiles_flag_backedge_with_pinned_gprs() {
     let output = compile(&[

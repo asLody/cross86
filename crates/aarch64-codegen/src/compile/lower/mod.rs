@@ -613,16 +613,15 @@ fn detect_x87_copy_pop_pair(
     };
     let candidate = next()?;
     let (pending, store) = if candidate.2.opcode() == Opcode::X87ReadStatus {
-        let write_status = next()?;
         let check = next()?;
-        (Some((candidate, write_status, check)), next()?)
+        (Some((candidate, check)), next()?)
     } else {
         (None, candidate)
     };
-    let mut instructions = Vec::with_capacity(if pending.is_some() { 5 } else { 2 });
+    let mut instructions = Vec::with_capacity(if pending.is_some() { 4 } else { 2 });
     instructions.push(first);
-    if let Some((status, write_status, check)) = pending {
-        instructions.extend([status, write_status, check]);
+    if let Some((status, check)) = pending {
+        instructions.extend([status, check]);
     }
     instructions.push(store);
 
@@ -640,21 +639,17 @@ fn detect_x87_copy_pop_pair(
     {
         return None;
     }
-    if let Some((status, write_status, check)) = pending {
+    if let Some((status, check)) = pending {
         let status_results = [
             emitter.superblock.result_id(status.1, 0)?,
             emitter.superblock.result_id(status.1, 1)?,
         ];
-        if write_status.2.opcode() != Opcode::X87WriteStatus
-            || check.2.opcode() != Opcode::X87CheckExceptions
-            || status.2.source() != write_status.2.source()
+        if check.2.opcode() != Opcode::X87CheckExceptions
             || status.2.source() != check.2.source()
             || status.2.source() != store.2.source()
-            || emitter.superblock.operands(write_status.1)? != &status_results[..1]
             || emitter.superblock.operands(check.1)? != &status_results[1..]
-            || status_results
-                .into_iter()
-                .any(|value| emitter.superblock.use_count(value) != Some(1))
+            || emitter.superblock.use_count(status_results[0]) != Some(0)
+            || emitter.superblock.use_count(status_results[1]) != Some(1)
         {
             return None;
         }
