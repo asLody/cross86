@@ -185,12 +185,13 @@ impl ThreadState {
     }
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        self.finish_native_transfer();
+        let target = self.entry_targets.resolve(target);
+        self.finish_native_transfer(Some(target));
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
         }
-        self.context.rip = self.entry_targets.resolve(target);
+        self.context.rip = target;
         let result = self.prepare_dispatch(frame);
         self.publish_callback_fast_entry(target);
         result
@@ -201,7 +202,10 @@ impl ThreadState {
         context: &Arm64EcContext,
         frame: &mut EntryFrame,
     ) -> DispatchTarget {
-        self.finish_native_transfer();
+        let resumed_guest_rip = self
+            .entry_targets
+            .resolve(unsafe { context.read_u64(CONTEXT_RIP) });
+        self.finish_native_transfer(Some(resumed_guest_rip));
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
@@ -270,9 +274,10 @@ impl ThreadState {
         self.context.backend.callback_fast_host = entry;
     }
 
-    fn finish_native_transfer(&mut self) {
+    fn finish_native_transfer(&mut self, resumed_guest_rip: Option<u64>) {
         if self.prepared.take().is_some() {
-            self.runner.complete_native_transfer(&mut self.context);
+            self.runner
+                .complete_native_transfer(&mut self.context, resumed_guest_rip);
         }
     }
 

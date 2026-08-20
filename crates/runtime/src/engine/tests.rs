@@ -9,7 +9,7 @@ use crate::backend::{
 };
 #[cfg(target_arch = "x86_64")]
 use crate::block::{ExitRecord, ExitTag, encode_host_exit};
-use crate::callret::{CallRetStack, CallRetStackLayout, CallRetStackStorage};
+use crate::callret::{CallRetEntry, CallRetStack, CallRetStackLayout, CallRetStackStorage};
 use crate::code_heap::{CodeHeap, CodeHeapConfig, CodeHeapPlatform};
 use crate::context::GuestContext;
 #[cfg(target_arch = "x86_64")]
@@ -1253,6 +1253,57 @@ fn empty_range_invalidation_preserves_registered_callret_stacks() {
         1
     );
     assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn slow_native_return_consumes_matching_callret_entry() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let mut thread = engine.new_thread(TestFrontend);
+    let mut context = GuestContext::default();
+    let return_rip = 0x1234_5678_9abc_def0;
+    let top = thread.callret_stack_end - core::mem::size_of::<CallRetEntry>() as u64;
+    unsafe {
+        // SAFETY: `top` is the final regular entry in the thread-owned stack.
+        (top as *mut CallRetEntry).write(CallRetEntry {
+            guest_rip: return_rip,
+            host_target: 0xfeed_face,
+        });
+    }
+    context.runtime.callret_stack_ptr = top;
+
+    thread.complete_native_transfer(&mut context, Some(return_rip));
+    assert_eq!(thread.callret_stack_ptr, thread.callret_stack_end);
+    assert_eq!(context.runtime.callret_stack_ptr, thread.callret_stack_end);
+}
+
+#[test]
+fn slow_native_callback_preserves_unmatched_callret_entry() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let mut thread = engine.new_thread(TestFrontend);
+    let mut context = GuestContext::default();
+    let top = thread.callret_stack_end - core::mem::size_of::<CallRetEntry>() as u64;
+    unsafe {
+        // SAFETY: `top` is the final regular entry in the thread-owned stack.
+        (top as *mut CallRetEntry).write(CallRetEntry {
+            guest_rip: 0x1111,
+            host_target: 0x2222,
+        });
+    }
+    context.runtime.callret_stack_ptr = top;
+
+    thread.complete_native_transfer(&mut context, Some(0x3333));
+    assert_eq!(thread.callret_stack_ptr, top);
+    assert_eq!(context.runtime.callret_stack_ptr, top);
 }
 
 #[test]

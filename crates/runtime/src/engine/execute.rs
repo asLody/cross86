@@ -455,9 +455,19 @@ where
         Ok(result)
     }
 
-    pub fn complete_native_transfer(&mut self, guest_context: &mut GuestContext) {
+    pub fn complete_native_transfer(
+        &mut self,
+        guest_context: &mut GuestContext,
+        resumed_guest_rip: Option<u64>,
+    ) {
         self.frontend_thread.leave_translated_code();
         self.capture_live_callret_stack_after_host_exit(guest_context);
+        if let Some(next) = resumed_guest_rip
+            .and_then(|rip| self.callret_stack.pop_matching(self.callret_stack_ptr, rip))
+        {
+            self.callret_stack_ptr = next;
+            guest_context.runtime.callret_stack_ptr = next;
+        }
     }
 
     pub fn run_block(

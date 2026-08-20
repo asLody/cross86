@@ -106,6 +106,24 @@ impl CallRetStack {
     }
 
     #[inline]
+    pub(crate) fn pop_matching(&self, ptr: u64, guest_rip: u64) -> Option<u64> {
+        let layout = self.layout();
+        let next = ptr.checked_add(CALLRET_STACK_ENTRY_SIZE as u64)?;
+        if ptr < layout.base
+            || next > layout.end
+            || (ptr - layout.base) % CALLRET_STACK_ENTRY_SIZE as u64 != 0
+        {
+            return None;
+        }
+        let entry = unsafe {
+            // SAFETY: the pointer identifies one aligned entry in this stack's
+            // live allocation. Invalidation can only turn a match into a miss.
+            (ptr as *const CallRetEntry).read_volatile()
+        };
+        (entry.guest_rip == guest_rip).then_some(next)
+    }
+
+    #[inline]
     pub(crate) fn invalidation_handle(&self) -> CallRetStackHandle {
         CallRetStackHandle {
             storage: Arc::downgrade(&self.storage),
@@ -210,5 +228,23 @@ mod tests {
             (top as *const CallRetEntry).read()
         };
         assert_eq!(entry.host_target, 0);
+    }
+
+    #[test]
+    fn matching_pop_consumes_only_the_expected_return() {
+        let stack = CallRetStack::heap();
+        let layout = stack.layout();
+        let top = layout.end - CALLRET_STACK_ENTRY_SIZE as u64;
+        unsafe {
+            // SAFETY: `top` is the final regular entry in the owned stack.
+            (top as *mut CallRetEntry).write(CallRetEntry {
+                guest_rip: 0x1234,
+                host_target: 0x5678,
+            });
+        }
+
+        assert_eq!(stack.pop_matching(top, 0x1234), Some(layout.end));
+        assert_eq!(stack.pop_matching(top, 0x4321), None);
+        assert_eq!(stack.pop_matching(layout.end, 0x1234), None);
     }
 }
