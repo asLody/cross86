@@ -62,6 +62,26 @@ mod tests {
             SemanticPolicy::performance()
         );
     }
+
+    #[test]
+    fn environment_overrides_x87_exception_semantics() {
+        let environment = LinuxHostEnvironment::new(
+            [b"loader"],
+            [
+                b"CROSS86_DELIVER_PENDING_X87_EXCEPTIONS=1".as_slice(),
+                b"CROSS86_TRACK_X87_EXCEPTION_STATUS=1".as_slice(),
+            ],
+        );
+        let config = LinuxLaunchConfig {
+            host_features: Some(HostFeatures::empty()),
+            ..LinuxLaunchConfig::default()
+        }
+        .apply_environment(&environment)
+        .expect("valid boolean overrides must parse");
+
+        assert!(config.translation_options.semantics.deliver_pending_x87_exceptions);
+        assert!(config.translation_options.semantics.track_x87_exception_status);
+    }
 }
 
 impl LinuxLaunchConfig {
@@ -102,6 +122,16 @@ impl LinuxLaunchConfig {
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULTS")? {
             self.translation_options.semantics.precise_faults = enabled;
+        }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_DELIVER_PENDING_X87_EXCEPTIONS")? {
+            self.translation_options
+                .semantics
+                .deliver_pending_x87_exceptions = enabled;
+        }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_TRACK_X87_EXCEPTION_STATUS")? {
+            self.translation_options
+                .semantics
+                .track_x87_exception_status = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_UNALIGNED_ATOMIC_FALLBACKS")? {
             self.translation_options
