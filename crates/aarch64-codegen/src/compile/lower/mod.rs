@@ -511,6 +511,11 @@ fn emit_block_instructions<B: StateBindings>(
                         Opcode::Pop | Opcode::Push
                     )
                         && next.2.opcode() == Opcode::WriteState;
+                    if instruction.opcode() == Opcode::StoreMem
+                        && next.2.opcode() == Opcode::WriteState
+                    {
+                        return None;
+                    }
                     if !emitter.allocation.is_redundant_state_access(next.0)
                         && !unused_noop
                         && !stack_state_access

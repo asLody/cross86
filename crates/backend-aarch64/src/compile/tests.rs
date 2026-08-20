@@ -1199,6 +1199,59 @@ fn performance_pairs_adjacent_register_stores() {
 }
 
 #[test]
+fn performance_store_pairing_preserves_intervening_register_redefinition() {
+    let bytes = &[
+        0x41, 0x54, // push r12
+        0x48, 0x8d, 0x05, 0x17, 0x04, 0, 0, // lea rax,[rip+0x417]
+        0x55, // push rbp
+        0x66, 0x48, 0x0f, 0x6e, 0xc8, // movq xmm1,rax
+        0x53, // push rbx
+        0x48, 0x8d, 0x05, 0x69, 0x04, 0, 0, // lea rax,[rip+0x469]
+        0x48, 0x63, 0xde, // movsxd rbx,esi
+        0x48, 0x81, 0xec, 0x70, 0x04, 0, 0, // sub rsp,0x470
+        0x66, 0x48, 0x0f, 0x6e, 0xd0, // movq xmm2,rax
+        0x85, 0xdb, // test ebx,ebx
+        0x48, 0x89, 0x4c, 0x24, 0x08, // mov [rsp+8],rcx
+        0x48, 0x8d, 0x0d, 0xdc, 0x03, 0, 0, // lea rcx,[rip+0x3dc]
+        0x48, 0x8d, 0x05, 0xf5, 0x03, 0, 0, // lea rax,[rip+0x3f5]
+        0x48, 0x89, 0x14, 0x24, // mov [rsp],rdx
+        0x66, 0x48, 0x0f, 0x6e, 0xc1, // movq xmm0,rcx
+        0x48, 0x8d, 0x0d, 0x45, 0x04, 0, 0, // lea rcx,[rip+0x445]
+        0x66, 0x0f, 0x6c, 0xc1, // punpcklqdq xmm0,xmm1
+        0x0f, 0x29, 0x84, 0x24, 0xd0, 0, 0, 0, // movaps [rsp+0xd0],xmm0
+        0xc3, // ret
+    ];
+    let rip = 0x55f8_0e83_6460;
+    let options = TranslationOptions {
+        tso_mode: TsoMode::Relaxed,
+        semantics: crate::SemanticPolicy {
+            fuse_memory_across_instructions: true,
+            ..crate::SemanticPolicy::performance()
+        },
+        ..TranslationOptions::default()
+    };
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        options,
+        runtime::platform::native_platform(),
+    );
+    let output = backend
+        .compiler()
+        .compile(CompileRequest::new(rip), &Code { rip, bytes })
+        .expect("production compilation must succeed");
+    let callback = rip + 0x410;
+    let callback_words = [callback as u32, (callback >> 32) as u32];
+
+    assert!(
+        output
+            .code_words()
+            .windows(2)
+            .any(|words| words == callback_words),
+        "intervening RCX definition must remain in the literal pool"
+    );
+}
+
+#[test]
 fn repeated_store_addresses_reuse_their_addition() {
     let bytes = &[
         0x49, 0x89, 0x7c, 0x00, 0x08, // mov [r8+rax+8],rdi
