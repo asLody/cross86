@@ -474,8 +474,21 @@ where
         &mut self,
         guest_context: &mut GuestContext,
     ) -> Result<ExecutionResult, EngineError<B::Error>> {
+        self.run_block_with_prepare(guest_context, |thread, context| {
+            thread.prepare_block_execution(context)
+        })
+    }
+
+    pub fn run_block_with_prepare(
+        &mut self,
+        guest_context: &mut GuestContext,
+        mut prepare: impl FnMut(
+            &mut Self,
+            &mut GuestContext,
+        ) -> Result<PreparedExecution, EngineError<B::Error>>,
+    ) -> Result<ExecutionResult, EngineError<B::Error>> {
         loop {
-            let prepared = match self.prepare_block_execution(guest_context) {
+            let prepared = match prepare(self, guest_context) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     return compile_error_result(&self.engine.backend, guest_context, error);

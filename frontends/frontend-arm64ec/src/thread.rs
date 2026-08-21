@@ -22,7 +22,7 @@ use crate::abi::{
 use crate::exception;
 use crate::failure;
 use crate::memory::Arm64EcFrontend;
-use crate::memory_events::ThreadEvents;
+use crate::memory_events::{self, ThreadEvents};
 use crate::ntdll;
 use crate::process::{self, Backend};
 
@@ -257,10 +257,12 @@ impl ThreadState {
                 return target;
             }
 
-            let prepared = self
-                .runner
-                .prepare_block_execution(&mut self.context)
-                .unwrap_or_else(|error| failure::engine(&self.context, &error));
+            let prepared = {
+                let _notifications = memory_events::suppress();
+                self.runner
+                    .prepare_block_execution(&mut self.context)
+                    .unwrap_or_else(|error| failure::engine(&self.context, &error))
+            };
             let entry = prepared.entry_addr();
             self.prepared = Some(prepared);
             return DispatchTarget::translated(entry);
@@ -416,7 +418,13 @@ impl ThreadState {
                 } else if trap_flag_single_step {
                     self.runner.run_block_single_step(&mut self.context)
                 } else {
-                    self.runner.run_block(&mut self.context)
+                    self.runner.run_block_with_prepare(
+                        &mut self.context,
+                        |runner, context| {
+                            let _notifications = memory_events::suppress();
+                            runner.prepare_block_execution(context)
+                        },
+                    )
                 }
                 .unwrap_or_else(|error| failure::engine(&self.context, &error))
             };
@@ -705,7 +713,6 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_live(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    let _notifications = crate::memory_events::suppress();
     state.run_live(target, frame)
 }
 
@@ -719,7 +726,6 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_begin(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    let _notifications = crate::memory_events::suppress();
     state.begin_live(target, frame)
 }
 
@@ -733,7 +739,6 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_complete(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    let _notifications = crate::memory_events::suppress();
     state.complete_dispatch(host_exit, frame)
 }
 
@@ -749,7 +754,6 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    let _notifications = crate::memory_events::suppress();
     state.run_context(context, frame)
 }
 
@@ -765,7 +769,6 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context_begin(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    let _notifications = crate::memory_events::suppress();
     state.begin_context(context, frame)
 }
 
