@@ -5,7 +5,7 @@ use core::ops::ControlFlow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use backend_aarch64::cpuid::cross86_cpuid_helper;
-use runtime::context::{GuestContext, GuestState};
+use runtime::context::{GuestContext, GuestState, VECTOR_REG_COUNT, VECTOR_REG_SIZE};
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, NativeTransfer};
@@ -159,6 +159,7 @@ struct ExceptionResume {
     context: *const Arm64EcContext,
     continue_rip: u64,
     continue_tf: bool,
+    continued_ymm_hi: Option<[[u8; VECTOR_REG_SIZE]; VECTOR_REG_COUNT]>,
     redirected: bool,
     baseline: GuestState,
 }
@@ -314,6 +315,7 @@ impl ThreadState {
             context: core::ptr::null(),
             continue_rip: 0,
             continue_tf: false,
+            continued_ymm_hi: None,
             redirected: false,
             baseline: self.context.guest.clone(),
         });
@@ -329,6 +331,13 @@ impl ThreadState {
         resume.continue_rip = unsafe { context.read_u64(CONTEXT_RIP) };
         let rflags = unsafe { context.read_u32(CONTEXT_EFLAGS) };
         resume.continue_tf = rflags & TF as u32 != 0;
+        let flags = unsafe { context.read_u32(crate::abi::CONTEXT_FLAGS) };
+        // The platform may recycle CONTEXT_EX after this handler returns.
+        resume.continued_ymm_hi = if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
+            Self::read_ymm(context)
+        } else {
+            None
+        };
         resume.redirected = true;
         unsafe {
             context.write_u32(CONTEXT_EFLAGS, rflags & !(TF as u32));
@@ -385,12 +394,16 @@ impl ThreadState {
         let context = resume.context;
         let continue_rip = resume.continue_rip;
         let continue_tf = resume.continue_tf;
+        let continued_ymm_hi = resume.continued_ymm_hi;
         let flags = resume.flags;
         let baseline = resume.baseline.clone();
         let context = unsafe { context.as_ref() }
             .unwrap_or_else(|| unreachable!("redirected continuation retains its context"));
         self.context.guest = baseline;
         self.import_context(context);
+        if let Some(ymm_hi) = continued_ymm_hi {
+            self.context.ymm_hi = ymm_hi;
+        }
         self.context.rip = continue_rip;
         if continue_tf {
             self.context.rflags_system |= TF;
@@ -627,17 +640,28 @@ impl ThreadState {
     }
 
     fn import_ymm(&mut self, context: &Arm64EcContext) {
+        if let Some(ymm_hi) = Self::read_ymm(context) {
+            self.context.ymm_hi = ymm_hi;
+        }
+    }
+
+    fn read_ymm(
+        context: &Arm64EcContext,
+    ) -> Option<[[u8; VECTOR_REG_SIZE]; VECTOR_REG_COUNT]> {
         let extended = unsafe { (core::ptr::from_ref(context).add(1)).cast_mut().cast() };
         let ymm = unsafe { RtlLocateExtendedFeature(extended, XSTATE_AVX, core::ptr::null_mut()) };
-        if !ymm.is_null() {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    ymm.cast::<[u8; 16]>(),
-                    self.context.ymm_hi.as_mut_ptr(),
-                    self.context.ymm_hi.len(),
-                );
-            }
+        if ymm.is_null() {
+            return None;
         }
+        let mut ymm_hi = [[0; VECTOR_REG_SIZE]; VECTOR_REG_COUNT];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ymm.cast::<[u8; VECTOR_REG_SIZE]>(),
+                ymm_hi.as_mut_ptr(),
+                ymm_hi.len(),
+            );
+        }
+        Some(ymm_hi)
     }
 }
 
