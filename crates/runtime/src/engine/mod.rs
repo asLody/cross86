@@ -93,7 +93,9 @@ impl PreparedExecution {
     #[inline]
     pub fn cache_entry_addr(self) -> Option<u64> {
         if !self.block.cache_entry_valid
-            || !self.block.contains_host_offset(self.block.cache_entry_offset)
+            || !self
+                .block
+                .contains_host_offset(self.block.cache_entry_offset)
         {
             return None;
         }
@@ -195,9 +197,6 @@ pub struct EngineThread<'a, B, F, T> {
     frontend_thread: T,
     ret_cache: Box<ReturnTargetCache>,
     callret_stack: CallRetStack,
-    callret_stack_base: u64,
-    callret_stack_guard_start: u64,
-    callret_stack_end: u64,
     callret_stack_ptr: u64,
     translation_context: TranslationContext,
     pending_code_write: PendingCodeWrite,
@@ -290,9 +289,7 @@ impl<B, F> Engine<B, F> {
         frontend_thread: T,
         callret_stack: CallRetStack,
     ) -> EngineThread<'_, B, F, T> {
-        let layout = callret_stack.layout();
-        assert!(layout.base != 0 && layout.base <= layout.end);
-        assert!(layout.guard_start == 0 || layout.guard_start < layout.base);
+        let callret_stack_ptr = callret_stack.initial_pointer();
         self.register_callret_stack(&callret_stack);
         let ret_cache = ReturnTargetCache::new_boxed();
         self.register_ret_cache(&ret_cache);
@@ -301,10 +298,7 @@ impl<B, F> Engine<B, F> {
             frontend_thread,
             ret_cache,
             callret_stack,
-            callret_stack_base: layout.base,
-            callret_stack_guard_start: layout.guard_start,
-            callret_stack_end: layout.end,
-            callret_stack_ptr: layout.end,
+            callret_stack_ptr,
             translation_context: TranslationContext::BASELINE,
             pending_code_write: PendingCodeWrite::default(),
         }
@@ -448,9 +442,7 @@ where
                 }
                 let cached_entry = match strategy {
                     ResolveStrategy::ExactResume => self.cache.lookup(key),
-                    ResolveStrategy::DirectLinkTarget => {
-                        self.cache.lookup_direct_link_target(key)
-                    }
+                    ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
                 };
                 if let Some(entry) = cached_entry {
                     return Ok(BlockOrigin::Cached(entry));

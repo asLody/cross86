@@ -1266,7 +1266,8 @@ fn slow_native_return_consumes_matching_callret_entry() {
     let mut thread = engine.new_thread(TestFrontend);
     let mut context = GuestContext::default();
     let return_rip = 0x1234_5678_9abc_def0;
-    let top = thread.callret_stack_end - core::mem::size_of::<CallRetEntry>() as u64;
+    let end = thread.callret_stack.initial_pointer();
+    let top = end - core::mem::size_of::<CallRetEntry>() as u64;
     unsafe {
         // SAFETY: `top` is the final regular entry in the thread-owned stack.
         (top as *mut CallRetEntry).write(CallRetEntry {
@@ -1277,8 +1278,8 @@ fn slow_native_return_consumes_matching_callret_entry() {
     context.runtime.callret_stack_ptr = top;
 
     thread.complete_native_transfer(&mut context, Some(return_rip));
-    assert_eq!(thread.callret_stack_ptr, thread.callret_stack_end);
-    assert_eq!(context.runtime.callret_stack_ptr, thread.callret_stack_end);
+    assert_eq!(thread.callret_stack_ptr, end);
+    assert_eq!(context.runtime.callret_stack_ptr, end);
 }
 
 #[test]
@@ -1291,7 +1292,8 @@ fn slow_native_callback_discards_unmatched_callret_chain() {
     );
     let mut thread = engine.new_thread(TestFrontend);
     let mut context = GuestContext::default();
-    let top = thread.callret_stack_end - core::mem::size_of::<CallRetEntry>() as u64;
+    let end = thread.callret_stack.initial_pointer();
+    let top = end - core::mem::size_of::<CallRetEntry>() as u64;
     unsafe {
         // SAFETY: `top` is the final regular entry in the thread-owned stack.
         (top as *mut CallRetEntry).write(CallRetEntry {
@@ -1302,8 +1304,8 @@ fn slow_native_callback_discards_unmatched_callret_chain() {
     context.runtime.callret_stack_ptr = top;
 
     thread.complete_native_transfer(&mut context, Some(0x3333));
-    assert_eq!(thread.callret_stack_ptr, thread.callret_stack_end);
-    assert_eq!(context.runtime.callret_stack_ptr, thread.callret_stack_end);
+    assert_eq!(thread.callret_stack_ptr, end);
+    assert_eq!(context.runtime.callret_stack_ptr, end);
 }
 
 #[test]

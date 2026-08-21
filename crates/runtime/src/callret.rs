@@ -5,6 +5,8 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::ptr;
 
+use crate::context::RuntimeState;
+
 pub const CALLRET_EMPTY_GUEST_RIP: u64 = u64::MAX;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -27,6 +29,7 @@ impl Default for CallRetEntry {
 pub const CALLRET_STACK_ENTRIES: usize = 65_536;
 pub const CALLRET_STACK_ENTRY_SIZE: usize = core::mem::size_of::<CallRetEntry>();
 pub const CALLRET_STACK_HOST_TARGET_OFFSET: usize = 8;
+const CALLRET_STACK_BYTES: usize = CALLRET_STACK_ENTRIES * CALLRET_STACK_ENTRY_SIZE;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CallRetStackLayout {
@@ -42,17 +45,138 @@ impl CallRetStackLayout {
     pub const fn heap(base: u64) -> Self {
         Self {
             base,
-            end: base.wrapping_add((CALLRET_STACK_ENTRIES * CALLRET_STACK_ENTRY_SIZE) as u64),
+            end: base.wrapping_add(CALLRET_STACK_BYTES as u64),
             guard_start: 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn initial_pointer(self) -> u64 {
+        self.end
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.base != 0
+            && self.base <= self.end
+            && (self.guard_start == 0 || self.guard_start < self.base)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains_pointer(self, pointer: u64) -> bool {
+        pointer >= self.base && pointer <= self.end
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains_lower_guard(self, address: u64) -> bool {
+        self.guard_start != 0 && address >= self.guard_start && address < self.base
+    }
+
+    #[inline]
+    fn publish(self, runtime: &mut RuntimeState, pointer: u64) {
+        debug_assert!(self.contains_pointer(pointer));
+        runtime.callret_stack_ptr = pointer;
+        runtime.callret_stack_base = self.base;
+        runtime.callret_stack_guard_start = self.guard_start;
+        runtime.callret_stack_end = self.end;
+    }
+
+    #[must_use]
+    #[inline]
+    const fn from_runtime(runtime: &RuntimeState) -> Self {
+        Self {
+            base: runtime.callret_stack_base,
+            end: runtime.callret_stack_end,
+            guard_start: runtime.callret_stack_guard_start,
         }
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GuardedCallRetStackRegion {
+    guard_size: usize,
+    writable_len: usize,
+    allocation_len: usize,
+}
+
+impl GuardedCallRetStackRegion {
+    #[must_use]
+    pub fn new(page_size: usize) -> Option<Self> {
+        if page_size < CALLRET_STACK_ENTRY_SIZE || !page_size.is_power_of_two() {
+            return None;
+        }
+        let entries_len = (CALLRET_STACK_ENTRIES + 1).checked_mul(CALLRET_STACK_ENTRY_SIZE)?;
+        let writable_len = align_up(entries_len, page_size)?;
+        let allocation_len = writable_len.checked_add(page_size.checked_mul(2)?)?;
+        Some(Self {
+            guard_size: page_size,
+            writable_len,
+            allocation_len,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn allocation_len(self) -> usize {
+        self.allocation_len
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn writable_len(self) -> usize {
+        self.writable_len
+    }
+
+    #[must_use]
+    pub fn writable_base(self, allocation_base: usize) -> Option<usize> {
+        allocation_base.checked_add(self.guard_size)
+    }
+
+    #[must_use]
+    pub fn layout(self, allocation_base: usize) -> Option<CallRetStackLayout> {
+        let base = self.writable_base(allocation_base)?;
+        Some(CallRetStackLayout {
+            base: base as u64,
+            end: base.checked_add(CALLRET_STACK_BYTES)? as u64,
+            guard_start: allocation_base as u64,
+        })
+    }
+
+    /// Initializes the readable sentinel immediately above the logical stack.
+    ///
+    /// # Safety
+    ///
+    /// The writable portion of `layout` must be mapped for at least
+    /// [`Self::writable_len`] bytes and exclusively owned by this stack.
+    pub unsafe fn initialize(self, layout: CallRetStackLayout) {
+        unsafe {
+            (layout.end as *mut CallRetEntry).write(CallRetEntry::default());
+        }
+    }
+}
+
+#[must_use]
+#[inline]
+pub fn recover_callret_guard_fault(runtime: &mut RuntimeState, fault_address: u64) -> Option<u64> {
+    let layout = CallRetStackLayout::from_runtime(runtime);
+    if !layout.contains_lower_guard(fault_address) {
+        return None;
+    }
+    let pointer = layout.initial_pointer();
+    runtime.callret_stack_ptr = pointer;
+    Some(pointer)
+}
+
 /// Owns the backing storage for the translated call/return stack.
 ///
-/// Linux supplies a guarded mapping so the generated call path can omit its
-/// normal-space check. Other users retain the heap-backed checked layout.
+/// Platform frontends may supply a guarded mapping so generated calls can omit
+/// their normal-space check. Other users retain the heap-backed checked layout.
 pub trait CallRetStackStorage: fmt::Debug + Send + Sync {
+    /// Returns the stable layout of this storage allocation.
     fn layout(&self) -> CallRetStackLayout;
 
     /// Drops every cached return target from this stack.
@@ -94,6 +218,10 @@ impl CallRetStack {
     #[must_use]
     #[inline]
     pub fn new(storage: impl CallRetStackStorage + 'static) -> Self {
+        assert!(
+            storage.layout().is_valid(),
+            "invalid call/return stack layout"
+        );
         Self {
             storage: Arc::new(storage),
         }
@@ -103,6 +231,28 @@ impl CallRetStack {
     #[inline]
     pub fn layout(&self) -> CallRetStackLayout {
         self.storage.layout()
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn initial_pointer(&self) -> u64 {
+        self.layout().initial_pointer()
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn sanitize_pointer(&self, pointer: u64) -> u64 {
+        let layout = self.layout();
+        if layout.contains_pointer(pointer) {
+            pointer
+        } else {
+            layout.initial_pointer()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn publish_runtime(&self, runtime: &mut RuntimeState, pointer: u64) {
+        self.layout().publish(runtime, pointer);
     }
 
     #[inline]
@@ -178,12 +328,19 @@ impl CallRetStackStorage for HeapCallRetStack {
     }
 }
 
+#[inline]
+fn align_up(value: usize, align: usize) -> Option<usize> {
+    let mask = align.checked_sub(1)?;
+    value.checked_add(mask).map(|aligned| aligned & !mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CALLRET_STACK_ENTRIES, CALLRET_STACK_ENTRY_SIZE, CALLRET_STACK_HOST_TARGET_OFFSET,
-        CallRetEntry, CallRetStack,
+        CallRetEntry, CallRetStack, GuardedCallRetStackRegion, recover_callret_guard_fault,
     };
+    use crate::context::RuntimeState;
 
     #[test]
     fn entry_layout_matches_jit_contract() {
@@ -194,6 +351,39 @@ mod tests {
             core::mem::offset_of!(CallRetEntry, host_target),
             CALLRET_STACK_HOST_TARGET_OFFSET
         );
+    }
+
+    #[test]
+    fn guarded_region_includes_two_guards_and_a_sentinel() {
+        let region = GuardedCallRetStackRegion::new(4096).expect("valid page size");
+        let layout = region.layout(0x1_0000).expect("valid layout");
+
+        assert_eq!(layout.guard_start, 0x1_0000);
+        assert_eq!(layout.base, 0x1_1000);
+        assert_eq!(layout.end - layout.base, CALLRET_STACK_ENTRIES as u64 * 16);
+        assert!(region.writable_len() >= CALLRET_STACK_ENTRIES * 16 + 16);
+        assert_eq!(region.allocation_len(), region.writable_len() + 2 * 4096);
+        assert!(GuardedCallRetStackRegion::new(0).is_none());
+        assert!(GuardedCallRetStackRegion::new(8).is_none());
+        assert!(GuardedCallRetStackRegion::new(3000).is_none());
+    }
+
+    #[test]
+    fn guard_recovery_resets_published_runtime_pointer() {
+        let mut runtime = RuntimeState {
+            callret_stack_ptr: 0x2000,
+            callret_stack_base: 0x2000,
+            callret_stack_guard_start: 0x1000,
+            callret_stack_end: 0x4000,
+            ..RuntimeState::default()
+        };
+
+        assert_eq!(
+            recover_callret_guard_fault(&mut runtime, 0x1ff0),
+            Some(0x4000)
+        );
+        assert_eq!(runtime.callret_stack_ptr, 0x4000);
+        assert_eq!(recover_callret_guard_fault(&mut runtime, 0x2000), None);
     }
 
     #[test]

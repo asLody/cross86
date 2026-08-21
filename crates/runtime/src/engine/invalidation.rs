@@ -116,7 +116,9 @@ impl ReusableCode {
         from: usize,
         to: usize,
     ) {
-        let indices = indexes.get_mut(&key).expect("reusable unit must be indexed");
+        let indices = indexes
+            .get_mut(&key)
+            .expect("reusable unit must be indexed");
         let moved = indices
             .iter_mut()
             .find(|candidate| **candidate == from)

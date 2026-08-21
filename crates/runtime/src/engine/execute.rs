@@ -256,17 +256,13 @@ where
 {
     #[inline]
     fn reset_callret_stack(&mut self) {
-        self.callret_stack_ptr = self.callret_stack_end;
+        self.callret_stack_ptr = self.callret_stack.initial_pointer();
     }
 
     #[inline]
     fn capture_live_callret_stack_after_host_exit(&mut self, guest_context: &mut GuestContext) {
         let ptr = guest_context.runtime.callret_stack_ptr;
-        if ptr < self.callret_stack_base || ptr > self.callret_stack_end {
-            self.reset_callret_stack();
-        } else {
-            self.callret_stack_ptr = ptr;
-        }
+        self.callret_stack_ptr = self.callret_stack.sanitize_pointer(ptr);
         guest_context.runtime.callret_stack_ptr = self.callret_stack_ptr;
     }
 
@@ -280,11 +276,8 @@ where
             .prepare_guest_context_for_mode(guest_context, guest_mode);
         guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
         guest_context.runtime.ret_cache_mask = self.ret_cache.scaled_mask();
-        debug_assert_eq!(self.callret_stack.layout().base, self.callret_stack_base);
-        guest_context.runtime.callret_stack_ptr = self.callret_stack_ptr;
-        guest_context.runtime.callret_stack_base = self.callret_stack_base;
-        guest_context.runtime.callret_stack_guard_start = self.callret_stack_guard_start;
-        guest_context.runtime.callret_stack_end = self.callret_stack_end;
+        self.callret_stack
+            .publish_runtime(&mut guest_context.runtime, self.callret_stack_ptr);
         guest_context.runtime.helper_table_ptr = &self.engine.helpers as *const HelperTable as u64;
         guest_context.runtime.jit_runtime_context = (self as *mut Self).cast::<()>() as u64;
         guest_context.runtime.jit_miss_resolver_fn =

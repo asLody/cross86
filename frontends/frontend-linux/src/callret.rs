@@ -2,8 +2,7 @@ use core::ffi::c_void;
 use core::ptr;
 
 use runtime::callret::{
-    CALLRET_STACK_ENTRIES, CALLRET_STACK_ENTRY_SIZE, CallRetEntry, CallRetStack,
-    CallRetStackLayout, CallRetStackStorage,
+    CallRetStack, CallRetStackLayout, CallRetStackStorage, GuardedCallRetStackRegion,
 };
 
 use crate::{abi, hostcalls};
@@ -27,14 +26,10 @@ impl GuardedCallRetStack {
             .ok()
             .filter(|size| *size != 0)
             .unwrap_or(4096);
-        let entries_len = (CALLRET_STACK_ENTRIES + 1)
-            .checked_mul(CALLRET_STACK_ENTRY_SIZE)
-            .unwrap_or_else(|| panic!("call/return stack length overflow"));
-        let usable_len = align_up(entries_len, page_size)
-            .unwrap_or_else(|| panic!("call/return stack layout overflow"));
-        let mapping_len = usable_len
-            .checked_add(page_size.saturating_mul(2))
-            .unwrap_or_else(|| panic!("call/return stack mapping overflow"));
+        let region = GuardedCallRetStackRegion::new(page_size)
+            .unwrap_or_else(|| panic!("invalid call/return stack page size {page_size}"));
+        let usable_len = region.writable_len();
+        let mapping_len = region.allocation_len();
         let mapping = hostcalls::mmap(
             ptr::null_mut(),
             mapping_len,
@@ -44,8 +39,8 @@ impl GuardedCallRetStack {
             0,
         )
         .unwrap_or_else(|errno| panic!("failed to map call/return stack: errno {errno}"));
-        let stack_base = (mapping as usize)
-            .checked_add(page_size)
+        let stack_base = region
+            .writable_base(mapping as usize)
             .unwrap_or_else(|| panic!("call/return stack base overflow"));
         if let Err(errno) = hostcalls::mprotect(
             stack_base as *mut c_void,
@@ -56,14 +51,12 @@ impl GuardedCallRetStack {
             panic!("failed to enable call/return stack: errno {errno}");
         }
 
-        let layout = CallRetStackLayout {
-            base: stack_base as u64,
-            end: (stack_base + CALLRET_STACK_ENTRIES * CALLRET_STACK_ENTRY_SIZE) as u64,
-            guard_start: mapping as u64,
-        };
+        let layout = region
+            .layout(mapping as usize)
+            .unwrap_or_else(|| panic!("call/return stack layout overflow"));
         unsafe {
-            // SAFETY: `end` is the last initialized entry in the writable mapping.
-            (layout.end as *mut CallRetEntry).write(CallRetEntry::default());
+            // SAFETY: the complete writable region was enabled above.
+            region.initialize(layout);
         }
         Self {
             mapping,
@@ -103,24 +96,12 @@ pub(crate) fn guarded_callret_stack() -> CallRetStack {
     CallRetStack::new(GuardedCallRetStack::new())
 }
 
-fn align_up(value: usize, align: usize) -> Option<usize> {
-    let addend = align.checked_sub(1)?;
-    value.checked_add(addend).map(|aligned| aligned & !addend)
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
     use super::GuardedCallRetStack;
-    use super::align_up;
     #[cfg(target_os = "linux")]
     use runtime::callret::{CALLRET_STACK_ENTRY_SIZE, CallRetEntry, CallRetStackStorage};
-
-    #[test]
-    fn aligned_length_covers_the_sentinel() {
-        assert_eq!(align_up(16, 4096), Some(4096));
-        assert_eq!(align_up(4097, 4096), Some(8192));
-    }
 
     #[cfg(target_os = "linux")]
     #[test]
