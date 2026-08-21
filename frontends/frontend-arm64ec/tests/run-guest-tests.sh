@@ -136,13 +136,9 @@ for item in \
 do
   name="${item%:*}"
   expected="${item#*:}"
-  args=()
-  if [[ "$name" == syscall ]]; then
-    args=(0x5a)
-  fi
 
   set +e
-  timeout 30s "$wine" "$out/$name.exe" "${args[@]}" \
+  timeout 30s "$wine" "$out/$name.exe" \
     >"$out/$name.stdout" 2>"$out/$name.stderr"
   status=$?
   set -e
