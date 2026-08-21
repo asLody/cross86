@@ -15,8 +15,11 @@ pub const MEM_RELEASE: u32 = 0x8000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_WRITECOPY: u32 = 0x08;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_GUARD: u32 = 0x100;
 
 const CURRENT_PROCESS: *mut c_void = usize::MAX as *mut c_void;
 const CURRENT_THREAD: *mut c_void = (usize::MAX - 1) as *mut c_void;
@@ -25,6 +28,7 @@ const THREAD_BASIC_INFORMATION_CLASS: u32 = 0;
 const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
+const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
 const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
 
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -463,6 +467,9 @@ pub fn read_memory(address: u64, destination: &mut [u8]) -> Result<(), i32> {
 }
 
 pub fn write_memory(address: u64, source: &[u8]) -> Result<(), i32> {
+    if memory_notification_model() == MemoryNotificationModel::WineSynchronous {
+        require_writable_memory(address, source.len())?;
+    }
     let mut written = 0;
     let status = unsafe {
         NtWriteVirtualMemory(
@@ -478,6 +485,39 @@ pub fn write_memory(address: u64, source: &[u8]) -> Result<(), i32> {
     } else {
         Ok(())
     }
+}
+
+fn require_writable_memory(address: u64, length: usize) -> Result<(), i32> {
+    let length = u64::try_from(length).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let end = address
+        .checked_add(length)
+        .ok_or(STATUS_ACCESS_VIOLATION)?;
+    let mut cursor = address;
+    while cursor < end {
+        let cursor_usize = usize::try_from(cursor).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let info = query(cursor_usize)?;
+        if info.state != MEM_COMMIT || !protection_allows_write(info.protection) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        let region_end = (info.base_address as u64)
+            .checked_add(info.region_size as u64)
+            .ok_or(STATUS_ACCESS_VIOLATION)?;
+        if region_end <= cursor {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        cursor = region_end.min(end);
+    }
+    Ok(())
+}
+
+const fn protection_allows_write(protection: u32) -> bool {
+    if protection & PAGE_GUARD != 0 {
+        return false;
+    }
+    matches!(
+        protection & 0xff,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
 }
 
 pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
@@ -820,7 +860,11 @@ unsafe extern "C" {
 mod tests {
     use core::ffi::c_void;
 
-    use super::{MemoryNotificationModel, memory_notification_model_for};
+    use super::{
+        MemoryNotificationModel, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY, memory_notification_model_for, protection_allows_write,
+    };
 
     #[test]
     fn notification_model_distinguishes_windows_from_wine() {
@@ -832,5 +876,25 @@ mod tests {
             memory_notification_model_for(1_usize as *const c_void),
             MemoryNotificationModel::WineSynchronous
         );
+    }
+
+    #[test]
+    fn guest_writes_require_a_writable_page_protection() {
+        for protection in [
+            PAGE_NOACCESS,
+            PAGE_READONLY,
+            PAGE_EXECUTE_READ,
+            PAGE_READWRITE | PAGE_GUARD,
+        ] {
+            assert!(!protection_allows_write(protection));
+        }
+        for protection in [
+            PAGE_READWRITE,
+            PAGE_WRITECOPY,
+            PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY,
+        ] {
+            assert!(protection_allows_write(protection));
+        }
     }
 }
