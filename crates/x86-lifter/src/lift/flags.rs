@@ -1353,8 +1353,19 @@ impl FlagState {
         rhs: ValueId,
         low: ValueId,
         ty: Type,
+        observed_parity: bool,
     ) -> Result<(), LiftError> {
         let overflow = block.signed_mul_rflags(source, lhs, rhs, low)?;
+        if observed_parity {
+            let parity = match ty {
+                Type::I8 | Type::I16 => block.zero_extend(source, low, Type::I32)?,
+                Type::I32 => low,
+                Type::I64 => block.truncate(source, low, Type::I32)?,
+                _ => return Err(LiftError::UnsupportedType(ty)),
+            };
+            let parity = block.parity(source, parity, ParityControl::new(true, false))?;
+            block.store_pf(source, parity)?;
+        }
         let condition = block.immediate(source, Type::I32, 1)?;
         block.write_rflags(
             source,

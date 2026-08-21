@@ -1626,7 +1626,7 @@ fn production_entry_compiles_one_operand_signed_multiply() {
 }
 
 #[test]
-fn signed_multiply_does_not_define_parity() {
+fn default_semantics_leave_signed_multiply_parity_undefined() {
     let ir = lift(&[
         0x48, 0x69, 0xc0, 0x88, 0x00, 0x00, 0x00, // imul rax,rax,0x88
         0xc3, // ret
@@ -1635,6 +1635,25 @@ fn signed_multiply_does_not_define_parity() {
     assert!(
         ir.instructions()
             .all(|(_, instruction)| instruction.opcode() != Opcode::StorePf)
+    );
+}
+
+#[test]
+fn precise_semantics_publish_observed_signed_multiply_parity() {
+    let ir = lift_with(
+        &[
+            0x48, 0x69, 0xc0, 0x88, 0x00, 0x00, 0x00, // imul rax,rax,0x88
+            0xc3, // ret
+        ],
+        TranslationOptions {
+            semantics: crate::SemanticPolicy::precise(),
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(
+        ir.instructions()
+            .any(|(_, instruction)| instruction.opcode() == Opcode::StorePf)
     );
 }
 
