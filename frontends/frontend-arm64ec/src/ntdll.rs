@@ -354,6 +354,40 @@ pub fn allocate(size: usize, protection: u32) -> Result<*mut c_void, i32> {
     if status < 0 { Err(status) } else { Ok(address) }
 }
 
+pub fn reserve(size: usize) -> Result<*mut c_void, i32> {
+    let _notifications = memory_events::suppress();
+    let mut address = ptr::null_mut();
+    let mut region_size = size;
+    let status = unsafe {
+        NtAllocateVirtualMemoryNative(
+            CURRENT_PROCESS,
+            &mut address,
+            0,
+            &mut region_size,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(address) }
+}
+
+pub fn commit(address: *mut c_void, size: usize, protection: u32) -> Result<(), i32> {
+    let _notifications = memory_events::suppress();
+    let mut committed = address;
+    let mut region_size = size;
+    let status = unsafe {
+        NtAllocateVirtualMemoryNative(
+            CURRENT_PROCESS,
+            &mut committed,
+            0,
+            &mut region_size,
+            MEM_COMMIT,
+            protection,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(()) }
+}
+
 pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
     let _notifications = memory_events::suppress();
     let mut address = ptr::null_mut();

@@ -181,6 +181,7 @@ fn translation_options() -> TranslationOptions {
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
+        callret_guard_pages: true,
         semantics: backend_aarch64::SemanticPolicy {
             deliver_pending_x87_exceptions: false,
             track_x87_exception_status: false,

@@ -183,6 +183,17 @@ unsafe fn reset_inner(
         return ResetAction::Continue;
     }
     if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && exception.number_parameters >= 2
+        && exception.exception_information[0] == EXCEPTION_WRITE_FAULT
+        && crate::callret::recover_guard_fault(
+            &mut state.context,
+            &mut native.x[17],
+            exception.exception_information[1] as u64,
+        )
+    {
+        return ResetAction::Continue;
+    }
+    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
         && native.pc == ptr::addr_of!(cross86_dispatch_bitmap_load) as u64
     {
         native.pc = ptr::addr_of!(cross86_arm64ec_enter) as u64;

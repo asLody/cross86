@@ -172,7 +172,9 @@ impl ThreadState {
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         Self {
-            runner: process.engine.new_thread(Arm64EcThread),
+            runner: process
+                .engine
+                .new_thread_with_callret(Arm64EcThread, crate::callret::guarded_callret_stack()),
             context,
             prepared: None,
             entry_targets: EntryTargetCache::new(),

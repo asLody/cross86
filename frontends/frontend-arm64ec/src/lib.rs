@@ -9,6 +9,7 @@ mod abi;
 #[cfg(not(test))]
 mod allocator;
 mod call_checker;
+mod callret;
 mod cpu;
 mod deferred_invalidation;
 mod exception;
