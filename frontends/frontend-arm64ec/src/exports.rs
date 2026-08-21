@@ -383,6 +383,13 @@ pub extern "system" fn BTCpu64NotifyReadFile(
     after: i32,
     status: i32,
 ) {
+    // Wine invokes this callback around ordinary file reads. Its code-write
+    // notifications already cover translated memory, so invalidating every
+    // destination buffer here serializes unrelated I/O through the cache gate.
+    if ntdll::uses_wine_synchronous_notifications() {
+        return;
+    }
+
     if after == 0 {
         let pending = range(address, size);
         if memory_events::begin(EventKind::ReadFile, pending) {

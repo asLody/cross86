@@ -55,6 +55,10 @@ fn memory_notification_model() -> MemoryNotificationModel {
     memory_notification_model_for(unsafe { WineSyscallDispatcher })
 }
 
+pub(crate) fn uses_wine_synchronous_notifications() -> bool {
+    memory_notification_model() == MemoryNotificationModel::WineSynchronous
+}
+
 #[unsafe(no_mangle)]
 pub static mut WineNtContinueSyscallId: u64 = 0;
 

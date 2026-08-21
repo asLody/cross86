@@ -223,14 +223,13 @@ pub extern "C" fn BTCpuNotifyUnmapViewOfSection(address: *mut c_void, after: i32
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyReadFile(
     _handle: Handle,
-    address: *mut c_void,
-    size: usize,
-    after: i32,
-    status: NtStatus,
+    _address: *mut c_void,
+    _size: usize,
+    _after: i32,
+    _status: NtStatus,
 ) {
-    if after == 0 || status >= 0 {
-        invalidate(address, size);
-    }
+    // Wine emits this around ordinary file reads; memory-dirty and instruction-
+    // cache notifications are the code-invalidation authority.
 }
 
 #[unsafe(no_mangle)]
