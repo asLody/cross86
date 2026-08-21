@@ -8,12 +8,18 @@ display="${CROSS86_STEAM_DISPLAY:-:178}"
 timeout_seconds="${CROSS86_STEAM_TIMEOUT:-60}"
 settle_seconds="${CROSS86_STEAM_SETTLE:-5}"
 full_mode="${CROSS86_STEAM_FULL:-0}"
+guest_rootfs="${CROSS86_STEAM_GUEST_ROOTFS:-/}"
+guest_lib_root="${CROSS86_STEAM_GUEST_LIB_ROOT:-$guest_rootfs}"
+guest_libs="${CROSS86_STEAM_GUEST_LIBS:-${guest_lib_root%/}/lib/i386-linux-gnu:${guest_lib_root%/}/usr/lib/i386-linux-gnu:${guest_lib_root%/}/lib/x86_64-linux-gnu:${guest_lib_root%/}/usr/lib/x86_64-linux-gnu}"
+guest_x64_root="${CROSS86_STEAM_GUEST_X64_ROOT:-}"
 
 launch_client() {
     local client_loader="$1"
     local client_root="$2"
     local client_display="$3"
     local client_full_mode="$4"
+    local client_guest_rootfs="$5"
+    local client_guest_libs="$6"
     local runtime="$client_root/ubuntu12_32/steam-runtime"
     local runtime_bins
     local runtime_libs
@@ -24,7 +30,7 @@ launch_client() {
     runtime_libs="$("$runtime/run.sh" --print-steam-runtime-library-paths)"
     # The runtime helper inspects the AArch64 host and therefore misses the
     # multiarch library roots used by cross86's x86 and x86-64 guests.
-    guest_host_libs=/lib/i386-linux-gnu:/usr/lib/i386-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu
+    guest_host_libs="$client_guest_libs"
     runtime_libs="$guest_host_libs:$runtime_libs"
     if [[ "$client_full_mode" == 1 ]]; then
         cef_args=()
@@ -38,7 +44,7 @@ launch_client() {
 
     exec dbus-run-session -- env \
         DISPLAY="$client_display" \
-        CROSS86_ROOTFS=/ \
+        CROSS86_ROOTFS="$client_guest_rootfs" \
         LIBGL_ALWAYS_SOFTWARE=1 \
         STEAM_RUNTIME="$runtime" \
         STEAM_RUNTIME_SCOUT="$runtime" \
@@ -57,7 +63,7 @@ launch_client() {
 }
 
 if [[ "${1:-}" == --launch-client ]]; then
-    launch_client "$2" "$3" "$4" "$5"
+    launch_client "$2" "$3" "$4" "$5" "$6" "$7"
 fi
 
 run_dir="$(mktemp -d /tmp/cross86-steam-smoke.XXXXXX)"
@@ -90,7 +96,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-for command in Xvfb xwininfo import convert setsid sudo unshare ip runuser; do
+for command in Xvfb xwininfo import convert setsid sudo unshare ip mount runuser; do
     command -v "$command" >/dev/null ||
         { echo "missing required command: $command" >&2; exit 2; }
 done
@@ -117,6 +123,9 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     set -e
     ip link set lo up
     test -z "$(ip -4 route show default)"
+    if [[ -n "${11}" ]]; then
+        mount --bind "${11}/lib/x86_64-linux-gnu" /lib/x86_64-linux-gnu
+    fi
     exec runuser -u "$1" -- env -i \
         HOME="$2" \
         USER="$1" \
@@ -124,7 +133,7 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
         PATH=/usr/local/bin:/usr/bin:/bin \
         DISPLAY="$3" \
         XDG_RUNTIME_DIR="$4" \
-        "$5" --launch-client "$6" "$7" "$3" "$8"
+        "$5" --launch-client "$6" "$7" "$3" "$8" "$9" "${10}"
 ' bash \
     "$USER" \
     "$HOME" \
@@ -134,6 +143,9 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     "$loader" \
     "$steam_root" \
     "$full_mode" \
+    "$guest_rootfs" \
+    "$guest_libs" \
+    "$guest_x64_root" \
     >"$steam_log" 2>&1 &
 launcher_pid=$!
 
