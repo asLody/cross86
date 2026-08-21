@@ -91,13 +91,44 @@ struct PatchWords {
     len: usize,
 }
 
-struct CallPatch<'a> {
-    exit: CompiledExit,
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum CallRetStackMode {
+    Checked,
+    Guarded,
+}
+
+impl CallRetStackMode {
+    #[must_use]
+    const fn from_guard_pages(enabled: bool) -> Self {
+        if enabled {
+            Self::Guarded
+        } else {
+            Self::Checked
+        }
+    }
+
+    #[must_use]
+    const fn supports_inline_call(self) -> bool {
+        matches!(self, Self::Guarded)
+    }
+
+    #[must_use]
+    const fn needs_push_bounds_check(self) -> bool {
+        matches!(self, Self::Checked)
+    }
+}
+
+struct ExitEmitter<'a> {
+    words: &'a mut Vec<u32>,
     decoded: &'a DecodedSuperBlock,
+    source: &'a dyn CodeSource,
     block_entries: &'a [BlockEntryLayout],
     frame: u32,
-    start: usize,
+    body_start: usize,
     code_start: usize,
+    callret_stack: CallRetStackMode,
+    pending_links: Vec<PendingLink>,
+    return_stubs: [Option<usize>; 32],
 }
 
 #[derive(Copy, Clone)]
@@ -142,6 +173,332 @@ impl PatchWords {
 
     fn as_slice(&self) -> &[u32] {
         &self.words[..self.len]
+    }
+}
+
+impl<'a> ExitEmitter<'a> {
+    fn emit_all(
+        mut self,
+        exits: &[CompiledExit],
+        single_instruction: bool,
+    ) -> Result<Vec<PendingLink>, BackendError> {
+        for &exit in exits {
+            let branch = self
+                .body_start
+                .checked_add(exit.word_offset() as usize)
+                .ok_or(BackendError::CodeTooLarge)?;
+            self.emit(exit, branch, single_instruction)?;
+        }
+        Ok(self.pending_links)
+    }
+
+    fn emit(
+        &mut self,
+        exit: CompiledExit,
+        branch: usize,
+        single_instruction: bool,
+    ) -> Result<(), BackendError> {
+        if self.words.get(branch) != Some(&enc::ret(30)) {
+            return Err(BackendError::ExitSite {
+                word_offset: exit.word_offset(),
+            });
+        }
+        if single_instruction {
+            self.redirect(branch)?;
+            return emit_runtime_exit(self.words, exit, self.decoded, self.frame);
+        }
+        if let Some(target) = native_target(exit, self.source) {
+            self.redirect(branch)?;
+            if exit.reason() == ExitReason::Call {
+                return self.emit_call(exit, Some(target));
+            }
+            return emit_native_exit(self.words, target, self.frame);
+        }
+        if exit.reason() == ExitReason::Return && self.try_emit_inline_ret(exit, branch)? {
+            return Ok(());
+        }
+        if exit.reason() == ExitReason::Call
+            && matches!(exit.target(), CompiledExitTarget::Register(_))
+            && self.callret_stack.supports_inline_call()
+            && self.try_emit_inline_call(exit, branch)?
+        {
+            return Ok(());
+        }
+        if exit.reason() == ExitReason::Indirect
+            && try_emit_inline_cached_exit(self.words, exit, self.decoded, self.frame, branch)?
+        {
+            return Ok(());
+        }
+        if let Some(stub) = self.shared_return_stub(exit)? {
+            self.words[branch] = enc::b(branch_delta(branch, stub)?);
+            return Ok(());
+        }
+
+        let stub = self.redirect(branch)?;
+        match exit.reason() {
+            ExitReason::Call => self.emit_call(exit, None),
+            ExitReason::Return => {
+                self.emit_ret(exit)?;
+                let target = cache_target(exit).ok_or(BackendError::ExitSite {
+                    word_offset: exit.word_offset(),
+                })?;
+                self.return_stubs[target.index() as usize] = Some(stub);
+                Ok(())
+            }
+            _ if link_target(exit).is_some() => {
+                self.pending_links.push(emit_link_exit(
+                    self.words,
+                    exit,
+                    self.decoded,
+                    self.frame,
+                    branch,
+                    self.code_start,
+                )?);
+                Ok(())
+            }
+            _ if cache_target(exit).is_some() => {
+                emit_cached_exit(self.words, exit, self.decoded, self.frame, self.body_start)
+            }
+            _ => emit_runtime_exit(self.words, exit, self.decoded, self.frame),
+        }
+    }
+
+    fn redirect(&mut self, branch: usize) -> Result<usize, BackendError> {
+        let stub = self.words.len();
+        self.words[branch] = enc::b(branch_delta(branch, stub)?);
+        Ok(stub)
+    }
+
+    fn shared_return_stub(&self, exit: CompiledExit) -> Result<Option<usize>, BackendError> {
+        if exit.reason() != ExitReason::Return {
+            return Ok(None);
+        }
+        let target = cache_target(exit).ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        Ok(self.return_stubs[target.index() as usize])
+    }
+
+    fn emit_call(
+        &mut self,
+        exit: CompiledExit,
+        native_target: Option<u64>,
+    ) -> Result<(), BackendError> {
+        emit_exit_prefix(self.words, self.frame);
+        let return_address = exit.return_address().ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        let return_rip = self
+            .decoded
+            .next_ip(exit.guest_ip())
+            .ok_or(BackendError::EmptyBlock)?;
+        let return_adr = self.words.len();
+        self.words.push(enc::adr(TRANSFER_VALUE.into(), 0));
+        emit_callret_push(
+            self.words,
+            return_address.index(),
+            TRANSFER_VALUE,
+            self.callret_stack,
+        )?;
+
+        if let Some(target) = native_target {
+            emit_u64(self.words, TRANSFER_VALUE, target);
+            self.words.push(enc::movz(1, 30, 1, 0));
+            emit_shared_tail(self.words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
+        } else {
+            match exit.target() {
+                CompiledExitTarget::Guest(_) => self.pending_links.push(emit_link(
+                    self.words,
+                    exit,
+                    self.decoded,
+                    None,
+                    self.code_start,
+                )?),
+                CompiledExitTarget::Register(_) => {
+                    emit_cache(self.words, exit, self.decoded)?;
+                }
+                CompiledExitTarget::None => {
+                    return Err(BackendError::ExitSite {
+                        word_offset: exit.word_offset(),
+                    });
+                }
+            }
+        }
+
+        let continuation = continuation_target(
+            self.words,
+            &mut self.pending_links,
+            return_rip,
+            self.block_entries,
+            self.code_start,
+        )?;
+        self.words[return_adr] =
+            enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
+        Ok(())
+    }
+
+    fn emit_ret(&mut self, exit: CompiledExit) -> Result<(), BackendError> {
+        emit_exit_prefix(self.words, self.frame);
+        let target = cache_target(exit).ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        self.words.push(enc::ldp_post(
+            1,
+            ABI_SCRATCH.into(),
+            TRANSFER_VALUE.into(),
+            CALLRET_SP.into(),
+            CALLRET_STEP,
+        ));
+        self.words.push(enc::sub_shifted(
+            1,
+            ABI_SCRATCH.into(),
+            ABI_SCRATCH.into(),
+            target.index().into(),
+            0,
+            0,
+        ));
+        let mismatch = self.words.len();
+        self.words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
+        self.words.push(enc::br(TRANSFER_VALUE.into()));
+        let fallback = self.words.len();
+        self.words[mismatch] =
+            enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
+        self.words.push(enc::ldr_uoff(
+            1,
+            CALLRET_SP.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+        ));
+        emit_cache(self.words, exit, self.decoded)
+    }
+
+    fn try_emit_inline_ret(
+        &mut self,
+        exit: CompiledExit,
+        patch_start: usize,
+    ) -> Result<bool, BackendError> {
+        let Some((_, patch_end)) = inline_patch_bounds(self.words, exit, patch_start)? else {
+            return Ok(false);
+        };
+        let target = cache_target(exit).ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        let mut hot = PatchWords::new();
+        if !emit_frame_close_patch(&mut hot, self.frame)
+            || !hot.push(enc::ldp_post(
+                1,
+                ABI_SCRATCH.into(),
+                TRANSFER_VALUE.into(),
+                CALLRET_SP.into(),
+                CALLRET_STEP,
+            ))
+            || !hot.push(enc::sub_shifted(
+                1,
+                ABI_SCRATCH.into(),
+                ABI_SCRATCH.into(),
+                target.index().into(),
+                0,
+                0,
+            ))
+        {
+            return Ok(false);
+        }
+        let mismatch = hot.len;
+        if !hot.push(enc::cbnz(1, ABI_SCRATCH.into(), 0))
+            || !hot.push(enc::br(TRANSFER_VALUE.into()))
+        {
+            return Ok(false);
+        }
+
+        let fallback = self.words.len();
+        emit_cache(self.words, exit, self.decoded)?;
+        hot.set(
+            mismatch,
+            enc::cbnz(
+                1,
+                ABI_SCRATCH.into(),
+                branch19_delta(patch_start + mismatch, fallback)?,
+            ),
+        );
+        install_inline_patch(self.words, patch_start, patch_end, &hot)
+    }
+
+    fn try_emit_inline_call(
+        &mut self,
+        exit: CompiledExit,
+        patch_start: usize,
+    ) -> Result<bool, BackendError> {
+        if cfg!(target_arch = "arm64ec") {
+            return Ok(false);
+        }
+        let Some((_, patch_end)) = inline_patch_bounds(self.words, exit, patch_start)? else {
+            return Ok(false);
+        };
+        let target = cache_target(exit).ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        let return_address = exit.return_address().ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        let return_rip = self
+            .decoded
+            .next_ip(exit.guest_ip())
+            .ok_or(BackendError::EmptyBlock)?;
+        let mut hot = PatchWords::new();
+        if !emit_frame_close_patch(&mut hot, self.frame) {
+            return Ok(false);
+        }
+        let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
+        if !hot.push(enc::str_uoff(
+            1,
+            target.index().into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::RIP, 8)?,
+        )) || !hot.push(enc::ldr_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
+        )) {
+            return Ok(false);
+        }
+        let call = hot.len;
+        if !hot.push(enc::adr(CACHE_ADDR.into(), 0))
+            || !hot.push(enc::stp_pre(
+                1,
+                return_address.index().into(),
+                CACHE_ADDR.into(),
+                CALLRET_SP.into(),
+                -CALLRET_STEP,
+            ))
+            || !hot.push(enc::blr(ABI_SCRATCH.into()))
+        {
+            return Ok(false);
+        }
+
+        let continuation = continuation_target(
+            self.words,
+            &mut self.pending_links,
+            return_rip,
+            self.block_entries,
+            self.code_start,
+        )?;
+        hot.set(
+            tag_miss,
+            enc::cbz(
+                1,
+                CACHE_ADDR.into(),
+                branch19_delta(patch_start + tag_miss, patch_start + call)?,
+            ),
+        );
+        hot.set(
+            call,
+            enc::adr(
+                CACHE_ADDR.into(),
+                adr_delta(patch_start + call, continuation)?,
+            ),
+        );
+        install_inline_patch(self.words, patch_start, patch_end, &hot)
     }
 }
 
@@ -655,117 +1012,19 @@ impl RuntimeAbi {
             emit_shared_tail(&mut words, GuestContextLayout::JIT_RECOVERY_ENTRY)?;
         }
 
-        let mut pending_links = Vec::new();
-        // Within a unit, return tails differ only by the target register.
-        let mut return_stubs = [None; 32];
-        for exit in &exits {
-            let branch = body_start
-                .checked_add(exit.word_offset() as usize)
-                .ok_or(BackendError::CodeTooLarge)?;
-            if words.get(branch) != Some(&enc::ret(30)) {
-                return Err(BackendError::ExitSite {
-                    word_offset: exit.word_offset(),
-                });
-            }
-            if request.single_instruction {
-                let stub = words.len();
-                words[branch] = enc::b(branch_delta(branch, stub)?);
-                emit_runtime_exit(&mut words, *exit, decoded, frame)?;
-                continue;
-            }
-            if let Some(target) = native_target(*exit, source) {
-                let stub = words.len();
-                words[branch] = enc::b(branch_delta(branch, stub)?);
-                if exit.reason() == ExitReason::Call {
-                    emit_native_call(
-                        &mut words,
-                        *exit,
-                        decoded,
-                        target,
-                        frame,
-                        callret_guard_pages,
-                        &mut pending_links,
-                        &block_entries,
-                        code_word_offset,
-                    )?;
-                } else {
-                    emit_native_exit(&mut words, target, frame)?;
-                }
-                continue;
-            }
-            if exit.reason() == ExitReason::Return
-                && try_emit_inline_ret(&mut words, *exit, decoded, frame, branch)?
-            {
-                continue;
-            }
-            if exit.reason() == ExitReason::Call
-                && matches!(exit.target(), CompiledExitTarget::Register(_))
-                // The inline patch has no room for the heap-stack lower-bound check.
-                // Guarded frontends can keep the shorter unchecked push.
-                && callret_guard_pages
-            {
-                if try_emit_inline_call(
-                    &mut words,
-                    &mut pending_links,
-                    CallPatch {
-                        exit: *exit,
-                        decoded,
-                        block_entries: &block_entries,
-                        frame,
-                        start: branch,
-                        code_start: code_word_offset,
-                    },
-                )? {
-                    continue;
-                }
-            }
-            if exit.reason() == ExitReason::Indirect
-                && try_emit_inline_cached_exit(&mut words, *exit, decoded, frame, branch)?
-            {
-                continue;
-            }
-            if exit.reason() == ExitReason::Return {
-                let target = cache_target(*exit).ok_or(BackendError::ExitSite {
-                    word_offset: exit.word_offset(),
-                })?;
-                if let Some(stub) = return_stubs[target.index() as usize] {
-                    words[branch] = enc::b(branch_delta(branch, stub)?);
-                    continue;
-                }
-            }
-            let stub = words.len();
-            words[branch] = enc::b(branch_delta(branch, stub)?);
-            if exit.reason() == ExitReason::Call {
-                emit_call(
-                    &mut words,
-                    *exit,
-                    decoded,
-                    frame,
-                    callret_guard_pages,
-                    &mut pending_links,
-                    &block_entries,
-                    code_word_offset,
-                )?;
-            } else if exit.reason() == ExitReason::Return {
-                emit_ret(&mut words, *exit, decoded, frame)?;
-                let target = cache_target(*exit)
-                    .unwrap_or_else(|| unreachable!("return exits always have a register target"));
-                return_stubs[target.index() as usize] = Some(stub);
-            } else if link_target(*exit).is_some() {
-                pending_links.push(emit_link_exit(
-                    &mut words,
-                    *exit,
-                    decoded,
-                    frame,
-                    branch,
-                    code_word_offset,
-                )?);
-            } else if cache_target(*exit).is_some() {
-                emit_cached_exit(&mut words, *exit, decoded, frame, body_start)?;
-            } else {
-                emit_runtime_exit(&mut words, *exit, decoded, frame)?;
-            }
+        let pending_links = ExitEmitter {
+            words: &mut words,
+            decoded,
+            source,
+            block_entries: &block_entries,
+            frame,
+            body_start,
+            code_start: code_word_offset,
+            callret_stack: CallRetStackMode::from_guard_pages(callret_guard_pages),
+            pending_links: Vec::new(),
+            return_stubs: [None; 32],
         }
+        .emit_all(&exits, request.single_instruction)?;
         let tso_patches = emit_tso_fallbacks(
             &mut words,
             body_start,
@@ -1123,22 +1382,9 @@ fn try_emit_inline_cached_exit(
     frame: u32,
     patch_start: usize,
 ) -> Result<bool, BackendError> {
-    let patch_words = usize::from(exit.patch_words());
-    if patch_words <= 1 {
+    let Some((_, patch_end)) = inline_patch_bounds(words, exit, patch_start)? else {
         return Ok(false);
-    }
-    let patch_end = patch_start
-        .checked_add(patch_words)
-        .ok_or(BackendError::CodeTooLarge)?;
-    if words.get(patch_start) != Some(&enc::ret(30))
-        || words
-            .get(patch_start + 1..patch_end)
-            .is_none_or(|padding| padding.iter().any(|word| *word != enc::nop()))
-    {
-        return Err(BackendError::ExitSite {
-            word_offset: exit.word_offset(),
-        });
-    }
+    };
 
     let target = cache_target(exit)
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use cache patchpoints"));
@@ -1147,10 +1393,6 @@ fn try_emit_inline_cached_exit(
     if !emit_frame_close_patch(&mut hot, frame) || !emit_cache_transfer_patch(&mut hot, false)? {
         return Ok(false);
     }
-    if hot.len > patch_words {
-        return Ok(false);
-    }
-
     let runtime = words.len();
     emit_exit_prefix(words, frame);
     emit_cache_miss(words, exit, decoded)?;
@@ -1163,24 +1405,17 @@ fn try_emit_inline_cached_exit(
             branch19_delta(patch_start + tag_miss, runtime)?,
         ),
     );
-    let patch = words
-        .get_mut(patch_start..patch_end)
-        .ok_or(BackendError::CodeTooLarge)?;
-    patch.fill(enc::nop());
-    patch[..hot.len].copy_from_slice(hot.as_slice());
-    Ok(true)
+    install_inline_patch(words, patch_start, patch_end, &hot)
 }
 
-fn try_emit_inline_ret(
-    words: &mut Vec<u32>,
+fn inline_patch_bounds(
+    words: &[u32],
     exit: CompiledExit,
-    decoded: &DecodedSuperBlock,
-    frame: u32,
     patch_start: usize,
-) -> Result<bool, BackendError> {
+) -> Result<Option<(usize, usize)>, BackendError> {
     let patch_words = usize::from(exit.patch_words());
     if patch_words <= 1 {
-        return Ok(false);
+        return Ok(None);
     }
     let patch_end = patch_start
         .checked_add(patch_words)
@@ -1194,146 +1429,21 @@ fn try_emit_inline_ret(
             word_offset: exit.word_offset(),
         });
     }
-
-    let target = cache_target(exit).ok_or(BackendError::ExitSite {
-        word_offset: exit.word_offset(),
-    })?;
-    let mut hot = PatchWords::new();
-    if !emit_frame_close_patch(&mut hot, frame)
-        || !hot.push(enc::ldp_post(
-            1,
-            ABI_SCRATCH.into(),
-            TRANSFER_VALUE.into(),
-            CALLRET_SP.into(),
-            CALLRET_STEP,
-        ))
-        || !hot.push(enc::sub_shifted(
-            1,
-            ABI_SCRATCH.into(),
-            ABI_SCRATCH.into(),
-            target.index().into(),
-            0,
-            0,
-        ))
-    {
-        return Ok(false);
-    }
-    let mismatch = hot.len;
-    if !hot.push(enc::cbnz(1, ABI_SCRATCH.into(), 0)) || !hot.push(enc::br(TRANSFER_VALUE.into())) {
-        return Ok(false);
-    }
-
-    let fallback = words.len();
-    emit_cache(words, exit, decoded)?;
-    hot.set(
-        mismatch,
-        enc::cbnz(
-            1,
-            ABI_SCRATCH.into(),
-            branch19_delta(patch_start + mismatch, fallback)?,
-        ),
-    );
-    let patch = words
-        .get_mut(patch_start..patch_end)
-        .ok_or(BackendError::CodeTooLarge)?;
-    patch.fill(enc::nop());
-    patch[..hot.len].copy_from_slice(hot.as_slice());
-    Ok(true)
+    Ok(Some((patch_words, patch_end)))
 }
 
-fn try_emit_inline_call(
-    words: &mut Vec<u32>,
-    links: &mut Vec<PendingLink>,
-    site: CallPatch<'_>,
+fn install_inline_patch(
+    words: &mut [u32],
+    patch_start: usize,
+    patch_end: usize,
+    hot: &PatchWords,
 ) -> Result<bool, BackendError> {
-    if cfg!(target_arch = "arm64ec") {
-        return Ok(false);
-    }
-    let CallPatch {
-        exit,
-        decoded,
-        block_entries,
-        frame,
-        start: patch_start,
-        code_start,
-    } = site;
-    let patch_words = usize::from(exit.patch_words());
-    if patch_words <= 1 {
-        return Ok(false);
-    }
-    let patch_end = patch_start
-        .checked_add(patch_words)
-        .ok_or(BackendError::CodeTooLarge)?;
-    if words.get(patch_start) != Some(&enc::ret(30))
-        || words
-            .get(patch_start + 1..patch_end)
-            .is_none_or(|padding| padding.iter().any(|word| *word != enc::nop()))
-    {
-        return Err(BackendError::ExitSite {
-            word_offset: exit.word_offset(),
-        });
-    }
-
-    let target = cache_target(exit).ok_or(BackendError::ExitSite {
-        word_offset: exit.word_offset(),
-    })?;
-    let return_address = exit.return_address().ok_or(BackendError::ExitSite {
-        word_offset: exit.word_offset(),
-    })?;
-    let return_rip = decoded
-        .next_ip(exit.guest_ip())
-        .ok_or(BackendError::EmptyBlock)?;
-    let mut hot = PatchWords::new();
-    if !emit_frame_close_patch(&mut hot, frame) {
-        return Ok(false);
-    }
-    let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
-    if !hot.push(enc::str_uoff(
-        1,
-        target.index().into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::RIP, 8)?,
-    )) || !hot.push(enc::ldr_uoff(
-        1,
-        ABI_SCRATCH.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
-    )) {
-        return Ok(false);
-    }
-    let call = hot.len;
-    if !hot.push(enc::adr(CACHE_ADDR.into(), 0))
-        || !hot.push(enc::stp_pre(
-            1,
-            return_address.index().into(),
-            CACHE_ADDR.into(),
-            CALLRET_SP.into(),
-            -CALLRET_STEP,
-        ))
-        || !hot.push(enc::blr(ABI_SCRATCH.into()))
-    {
-        return Ok(false);
-    }
-
-    let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
-    hot.set(
-        tag_miss,
-        enc::cbz(
-            1,
-            CACHE_ADDR.into(),
-            branch19_delta(patch_start + tag_miss, patch_start + call)?,
-        ),
-    );
-    hot.set(
-        call,
-        enc::adr(
-            CACHE_ADDR.into(),
-            adr_delta(patch_start + call, continuation)?,
-        ),
-    );
     let patch = words
         .get_mut(patch_start..patch_end)
         .ok_or(BackendError::CodeTooLarge)?;
+    if hot.len > patch.len() {
+        return Ok(false);
+    }
     patch.fill(enc::nop());
     patch[..hot.len].copy_from_slice(hot.as_slice());
     Ok(true)
@@ -1491,91 +1601,13 @@ fn emit_return_miss_record(
     Ok(())
 }
 
-fn emit_call(
-    words: &mut Vec<u32>,
-    exit: CompiledExit,
-    decoded: &DecodedSuperBlock,
-    frame: u32,
-    callret_guard_pages: bool,
-    links: &mut Vec<PendingLink>,
-    block_entries: &[BlockEntryLayout],
-    code_start: usize,
-) -> Result<(), BackendError> {
-    emit_exit_prefix(words, frame);
-    let return_address = exit.return_address().ok_or(BackendError::ExitSite {
-        word_offset: exit.word_offset(),
-    })?;
-    let return_rip = decoded
-        .next_ip(exit.guest_ip())
-        .ok_or(BackendError::EmptyBlock)?;
-    let return_adr = words.len();
-    words.push(enc::adr(TRANSFER_VALUE.into(), 0));
-    emit_callret_push(
-        words,
-        return_address.index(),
-        TRANSFER_VALUE,
-        callret_guard_pages,
-    )?;
-
-    match exit.target() {
-        CompiledExitTarget::Guest(_) => {
-            links.push(emit_link(words, exit, decoded, None, code_start)?);
-        }
-        CompiledExitTarget::Register(_) => emit_cache(words, exit, decoded)?,
-        CompiledExitTarget::None => {
-            return Err(BackendError::ExitSite {
-                word_offset: exit.word_offset(),
-            });
-        }
-    }
-
-    let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
-    words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
-    Ok(())
-}
-
-fn emit_native_call(
-    words: &mut Vec<u32>,
-    exit: CompiledExit,
-    decoded: &DecodedSuperBlock,
-    target: u64,
-    frame: u32,
-    callret_guard_pages: bool,
-    links: &mut Vec<PendingLink>,
-    block_entries: &[BlockEntryLayout],
-    code_start: usize,
-) -> Result<(), BackendError> {
-    emit_exit_prefix(words, frame);
-    let return_address = exit.return_address().ok_or(BackendError::ExitSite {
-        word_offset: exit.word_offset(),
-    })?;
-    let return_rip = decoded
-        .next_ip(exit.guest_ip())
-        .ok_or(BackendError::EmptyBlock)?;
-    let return_adr = words.len();
-    words.push(enc::adr(TRANSFER_VALUE.into(), 0));
-    emit_callret_push(
-        words,
-        return_address.index(),
-        TRANSFER_VALUE,
-        callret_guard_pages,
-    )?;
-    emit_u64(words, TRANSFER_VALUE, target);
-    words.push(enc::movz(1, 30, 1, 0));
-    emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
-
-    let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
-    words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
-    Ok(())
-}
-
 fn emit_callret_push(
     words: &mut Vec<u32>,
     guest_return: u8,
     host_return: u8,
-    guard_pages: bool,
+    stack: CallRetStackMode,
 ) -> Result<(), BackendError> {
-    if !guard_pages {
+    if stack.needs_push_bounds_check() {
         words.push(enc::ldr_uoff(
             1,
             ABI_SCRATCH.into(),
@@ -1609,45 +1641,6 @@ fn emit_callret_push(
         -CALLRET_STEP,
     ));
     Ok(())
-}
-
-fn emit_ret(
-    words: &mut Vec<u32>,
-    exit: CompiledExit,
-    decoded: &DecodedSuperBlock,
-    frame: u32,
-) -> Result<(), BackendError> {
-    emit_exit_prefix(words, frame);
-    let target = cache_target(exit).ok_or(BackendError::ExitSite {
-        word_offset: exit.word_offset(),
-    })?;
-    words.push(enc::ldp_post(
-        1,
-        ABI_SCRATCH.into(),
-        TRANSFER_VALUE.into(),
-        CALLRET_SP.into(),
-        CALLRET_STEP,
-    ));
-    words.push(enc::sub_shifted(
-        1,
-        ABI_SCRATCH.into(),
-        ABI_SCRATCH.into(),
-        target.index().into(),
-        0,
-        0,
-    ));
-    let mismatch = words.len();
-    words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
-    words.push(enc::br(TRANSFER_VALUE.into()));
-    let fallback = words.len();
-    words[mismatch] = enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
-    words.push(enc::ldr_uoff(
-        1,
-        CALLRET_SP.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
-    ));
-    emit_cache(words, exit, decoded)
 }
 
 fn emit_continuation(
@@ -1975,18 +1968,10 @@ fn emit_cache_transfer_patch(
     {
         return Ok(false);
     }
-    words.emit(|writer| {
-        jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64)
-    })?;
+    words.emit(|writer| jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64))?;
     if direct_call {
         let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
-        if !words.push(enc::add_imm(
-            1,
-            guest_rsp.into(),
-            guest_rsp.into(),
-            8,
-            0,
-        )) {
+        if !words.push(enc::add_imm(1, guest_rsp.into(), guest_rsp.into(), 8, 0)) {
             return Ok(false);
         }
         words.emit(|writer| {
