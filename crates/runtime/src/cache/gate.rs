@@ -24,6 +24,11 @@ impl CacheInvalidationLock {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(super) fn advance_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     #[must_use]
     fn read_until(&self, ready: impl Fn() -> bool) -> CacheReadGuard<'_> {
         loop {
@@ -79,9 +84,7 @@ pub(super) struct CacheInvalidationGuard<'a> {
 impl Drop for CacheInvalidationGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.invalidation_lock
-            .generation
-            .fetch_add(1, Ordering::Release);
+        self.invalidation_lock.advance_generation();
         self.invalidation_lock
             .invalidating
             .store(0, Ordering::Release);

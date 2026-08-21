@@ -104,6 +104,61 @@ fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit
     CompiledUnit::new(primary, entries.into_boxed_slice())
 }
 
+#[test]
+fn uncovered_range_invalidation_does_not_wait_for_active_readers() {
+    let cache = Arc::new(BlockCache::default());
+    let read = cache.read_guard();
+    let completed = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Barrier::new(2));
+    let worker = {
+        let cache = Arc::clone(&cache);
+        let completed = Arc::clone(&completed);
+        let ready = Arc::clone(&ready);
+        thread::spawn(move || {
+            ready.wait();
+            assert_eq!(cache.invalidate_guest_range_with(0x1000, 0x2000, |_| {}), 0);
+            completed.store(true, Ordering::Release);
+        })
+    };
+
+    ready.wait();
+    thread::sleep(Duration::from_millis(10));
+    assert!(completed.load(Ordering::Acquire));
+    assert_eq!(cache.generation(), 1);
+    drop(read);
+    worker.join().unwrap();
+}
+
+#[test]
+fn generation_aware_publish_rechecks_after_taking_publish_lock() {
+    let cache = Arc::new(BlockCache::default());
+    let generation = cache.generation();
+    let publish = cache.publish_lock.lock();
+    let ready = Arc::new(Barrier::new(2));
+    let worker = {
+        let cache = Arc::clone(&cache);
+        let ready = Arc::clone(&ready);
+        thread::spawn(move || {
+            let _read = cache.read_guard();
+            assert_eq!(cache.generation(), generation);
+            ready.wait();
+            cache.publish_unit_with_generation(
+                sample_key(0x1000).domain,
+                sample_unit(sample_block(1, 0x1000, 0x1010), &[]),
+                generation,
+                |_| {},
+                |_| {},
+            )
+        })
+    };
+
+    ready.wait();
+    cache.invalidation_lock.advance_generation();
+    drop(publish);
+    assert!(worker.join().unwrap().is_none());
+    assert!(cache.lookup(sample_key(0x1000)).is_none());
+}
+
 fn cached_unit(domain: CacheDomain, unit: CompiledUnit) -> CachedUnit {
     CachedUnit { domain, unit }
 }

@@ -242,9 +242,10 @@ where
                 Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
                 continue;
             }
-            let (publish_result, _) = self.cache.publish_unit_with(
+            let Some((publish_result, _)) = self.cache.publish_unit_with_generation(
                 domain,
                 published.unit,
+                generation,
                 |unit| self.retire_cached_unit(unit),
                 |unit| {
                     self.backend.on_ephemeral_block_published(
@@ -261,7 +262,10 @@ where
                         );
                     }
                 },
-            );
+            ) else {
+                Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
+                continue;
+            };
             return if publish_result.inserted {
                 Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
                 Ok(BlockOrigin::Compiled(primary_block))
@@ -340,9 +344,10 @@ where
             Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
             return Ok(UnitPublishOutcome::Invalidated);
         }
-        let (publish_result, _retired_units) = self.cache.publish_unit_with(
+        let Some((publish_result, _retired_units)) = self.cache.publish_unit_with_generation(
             domain,
             published.unit,
+            cache_generation,
             |unit| self.retire_cached_unit(unit),
             |unit| {
                 self.backend
@@ -355,7 +360,10 @@ where
                     );
                 }
             },
-        );
+        ) else {
+            Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
+            return Ok(UnitPublishOutcome::Invalidated);
+        };
         if !publish_result.inserted {
             Cross86Telemetry.increment(&Cross86Telemetry.compile_kept_existing);
             return Ok(UnitPublishOutcome::KeptExisting {

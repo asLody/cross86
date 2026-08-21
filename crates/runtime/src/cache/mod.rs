@@ -202,10 +202,42 @@ impl BlockCache {
         &self,
         domain: CacheDomain,
         unit: CompiledUnit,
+        on_retire: impl FnMut(&CachedUnit),
+        before_visible: impl FnMut(&CompiledUnit),
+    ) -> (PublishUnitResult, Vec<CachedUnit>) {
+        self.publish_unit_inner(domain, unit, None, on_retire, before_visible)
+            .unwrap_or_else(|| unreachable!("unconditional publication cannot be invalidated"))
+    }
+
+    pub(crate) fn publish_unit_with_generation(
+        &self,
+        domain: CacheDomain,
+        unit: CompiledUnit,
+        generation: usize,
+        on_retire: impl FnMut(&CachedUnit),
+        before_visible: impl FnMut(&CompiledUnit),
+    ) -> Option<(PublishUnitResult, Vec<CachedUnit>)> {
+        self.publish_unit_inner(
+            domain,
+            unit,
+            Some(generation),
+            on_retire,
+            before_visible,
+        )
+    }
+
+    fn publish_unit_inner(
+        &self,
+        domain: CacheDomain,
+        unit: CompiledUnit,
+        generation: Option<usize>,
         mut on_retire: impl FnMut(&CachedUnit),
         mut before_visible: impl FnMut(&CompiledUnit),
-    ) -> (PublishUnitResult, Vec<CachedUnit>) {
+    ) -> Option<(PublishUnitResult, Vec<CachedUnit>)> {
         let _publish = self.publish_lock.lock();
+        if generation.is_some_and(|generation| self.generation() != generation) {
+            return None;
+        }
         let primary_key = CacheKey {
             guest_rip: unit.guest_start(),
             domain,
@@ -221,13 +253,13 @@ impl BlockCache {
             };
             if let Some(existing_unit) = units.get(&existing_unit_key) {
                 if !unit.is_preferred_over(&existing_unit.unit) {
-                    return (
+                    return Some((
                         PublishUnitResult {
                             primary: existing_primary,
                             inserted: false,
                         },
                         Vec::new(),
-                    );
+                    ));
                 }
             }
         }
@@ -357,13 +389,13 @@ impl BlockCache {
             }
         }
 
-        (
+        Some((
             PublishUnitResult {
                 primary,
                 inserted: true,
             },
             retired_units,
-        )
+        ))
     }
 
     #[cfg(test)]
@@ -422,8 +454,13 @@ impl BlockCache {
             after_removed();
             return 0;
         }
+        let range = GuestRange { start, end };
+        if self.advance_generation_if_uncovered(range) {
+            after_removed();
+            return 0;
+        }
         self.invalidate_selected_guest_ranges_and_then(
-            || alloc::vec![GuestRange { start, end }],
+            || alloc::vec![range],
             on_removed,
             after_removed,
         )
@@ -478,6 +515,19 @@ impl BlockCache {
         }
         let result = after_detached(&ranges, &retired_units);
         (retired_units, result)
+    }
+
+    fn advance_generation_if_uncovered(&self, range: GuestRange) -> bool {
+        let _read = self.invalidation_lock.read();
+        let _publish = self.publish_lock.lock();
+        if !self.unit_keys_intersecting_ranges(core::slice::from_ref(&range)).is_empty() {
+            return false;
+        }
+
+        // A compiler that passed its first generation check may already be
+        // waiting for publish_lock. Generation-aware publication rechecks here.
+        self.invalidation_lock.advance_generation();
+        true
     }
 
     #[must_use]
