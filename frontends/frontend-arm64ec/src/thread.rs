@@ -667,6 +667,9 @@ impl ThreadState {
 
 fn process_native_work() {
     ntdll::process_pending_cross_process_work();
+    if let Some(process) = process::get() {
+        process.process_pending_invalidations();
+    }
 }
 
 fn initialize_guest_state(context: &mut GuestContext) {

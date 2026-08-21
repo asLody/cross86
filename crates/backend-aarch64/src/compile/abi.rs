@@ -43,6 +43,7 @@ const CALLRET_SP: u8 = JIT_ABI.shadow_stack;
 const FLAG_PF: u8 = JIT_ABI.flags.pf;
 const FLAG_AF: u8 = JIT_ABI.flags.af;
 const CALLRET_STEP: i32 = (CALLRET_STACK_ENTRY_SIZE / 8) as i32;
+const CONDITION_HI: u32 = 8;
 const HOST_CALLEE_GPRS: [u8; 12] = JIT_ABI.preserved.gprs;
 const HOST_CALLEE_VECTORS: [u8; 8] = JIT_ABI.preserved.vectors;
 const HOST_GPR_SAVE_SLOTS: i32 = HOST_CALLEE_GPRS.len() as i32;
@@ -607,6 +608,7 @@ impl RuntimeAbi {
         request: CompileRequest,
         decoded: &DecodedSuperBlock,
         guard: Option<EntryGuard>,
+        callret_guard_pages: bool,
         source: &dyn CodeSource,
     ) -> Result<Aarch64CompileOutput, BackendError> {
         let CompiledCodeParts {
@@ -681,6 +683,7 @@ impl RuntimeAbi {
                         decoded,
                         target,
                         frame,
+                        callret_guard_pages,
                         &mut pending_links,
                         &block_entries,
                         code_word_offset,
@@ -697,6 +700,9 @@ impl RuntimeAbi {
             }
             if exit.reason() == ExitReason::Call
                 && matches!(exit.target(), CompiledExitTarget::Register(_))
+                // The inline patch has no room for the heap-stack lower-bound check.
+                // Guarded frontends can keep the shorter unchecked push.
+                && callret_guard_pages
             {
                 if try_emit_inline_call(
                     &mut words,
@@ -735,6 +741,7 @@ impl RuntimeAbi {
                     *exit,
                     decoded,
                     frame,
+                    callret_guard_pages,
                     &mut pending_links,
                     &block_entries,
                     code_word_offset,
@@ -1489,6 +1496,7 @@ fn emit_call(
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
     frame: u32,
+    callret_guard_pages: bool,
     links: &mut Vec<PendingLink>,
     block_entries: &[BlockEntryLayout],
     code_start: usize,
@@ -1502,13 +1510,12 @@ fn emit_call(
         .ok_or(BackendError::EmptyBlock)?;
     let return_adr = words.len();
     words.push(enc::adr(TRANSFER_VALUE.into(), 0));
-    words.push(enc::stp_pre(
-        1,
-        return_address.index().into(),
-        TRANSFER_VALUE.into(),
-        CALLRET_SP.into(),
-        -CALLRET_STEP,
-    ));
+    emit_callret_push(
+        words,
+        return_address.index(),
+        TRANSFER_VALUE,
+        callret_guard_pages,
+    )?;
 
     match exit.target() {
         CompiledExitTarget::Guest(_) => {
@@ -1533,6 +1540,7 @@ fn emit_native_call(
     decoded: &DecodedSuperBlock,
     target: u64,
     frame: u32,
+    callret_guard_pages: bool,
     links: &mut Vec<PendingLink>,
     block_entries: &[BlockEntryLayout],
     code_start: usize,
@@ -1546,19 +1554,60 @@ fn emit_native_call(
         .ok_or(BackendError::EmptyBlock)?;
     let return_adr = words.len();
     words.push(enc::adr(TRANSFER_VALUE.into(), 0));
-    words.push(enc::stp_pre(
-        1,
-        return_address.index().into(),
-        TRANSFER_VALUE.into(),
-        CALLRET_SP.into(),
-        -CALLRET_STEP,
-    ));
+    emit_callret_push(
+        words,
+        return_address.index(),
+        TRANSFER_VALUE,
+        callret_guard_pages,
+    )?;
     emit_u64(words, TRANSFER_VALUE, target);
     words.push(enc::movz(1, 30, 1, 0));
     emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
 
     let continuation = continuation_target(words, links, return_rip, block_entries, code_start)?;
     words[return_adr] = enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
+    Ok(())
+}
+
+fn emit_callret_push(
+    words: &mut Vec<u32>,
+    guest_return: u8,
+    host_return: u8,
+    guard_pages: bool,
+) -> Result<(), BackendError> {
+    if !guard_pages {
+        words.push(enc::ldr_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::CALLRET_STACK_BASE, 8)?,
+        ));
+        words.push(enc::subs_shifted(
+            1,
+            31,
+            CALLRET_SP.into(),
+            ABI_SCRATCH.into(),
+            0,
+            0,
+        ));
+        // Keep the current chain while there is room for one more entry. A
+        // full heap-backed stack is speculative state, so discard it rather
+        // than writing below the allocation.
+        words.push(enc::b_cond(CONDITION_HI, 2));
+        words.push(enc::ldr_uoff(
+            1,
+            CALLRET_SP.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+        ));
+    }
+    words.push(enc::stp_pre(
+        1,
+        guest_return.into(),
+        host_return.into(),
+        CALLRET_SP.into(),
+        -CALLRET_STEP,
+    ));
     Ok(())
 }
 

@@ -453,12 +453,20 @@ fn invalidate_range(range: Option<MemoryRange>) -> Option<usize> {
     let Some(process) = process::get() else {
         return None;
     };
+    if ntdll::uses_wine_synchronous_notifications() {
+        process.defer_code_invalidation(range.start, range.end);
+        return Some(0);
+    }
     Some(process.invalidate_code(range.start, range.end))
 }
 
 fn invalidate_range_reusable(range: Option<MemoryRange>) -> Option<usize> {
     let range = range?;
     let process = process::get()?;
+    if ntdll::uses_wine_synchronous_notifications() {
+        process.defer_code_invalidation_reusable(range.start, range.end);
+        return Some(0);
+    }
     Some(process.invalidate_code_reusable(range.start, range.end))
 }
 
@@ -467,14 +475,23 @@ fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
         return None;
     };
     if address.is_null() {
+        if ntdll::uses_wine_synchronous_notifications() {
+            process.defer_all_invalidation();
+            return Some(0);
+        }
         return Some(process.engine.invalidate_all());
     }
     let Some(range) = range(address.cast_mut(), size) else {
         return None;
     };
-    Some(
-        process
-            .engine
-            .invalidate_guest_range(range.start, range.end),
-    )
+    if ntdll::uses_wine_synchronous_notifications() {
+        process.defer_engine_invalidation(range.start, range.end);
+        Some(0)
+    } else {
+        Some(
+            process
+                .engine
+                .invalidate_guest_range(range.start, range.end),
+        )
+    }
 }

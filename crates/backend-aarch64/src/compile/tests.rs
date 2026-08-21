@@ -6,7 +6,7 @@ use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
 use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
-use runtime::context::GuestContext;
+use runtime::context::{GuestContext, GuestContextLayout};
 use runtime::execution::Backend;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use runtime::execution::{ExitTag, encode_host_exit};
@@ -2377,6 +2377,54 @@ fn static_transfers_publish_link_metadata() {
         continuation.exit_tag,
         runtime::execution::ExitTag::Fallthrough
     );
+}
+
+#[test]
+fn heap_callret_stack_push_checks_its_lower_bound() {
+    let bytes = &[0xe8, 0x00, 0x00, 0x00, 0x00]; // call 0x1005
+    let checked = compile(bytes);
+    let guarded = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            callret_guard_pages: true,
+            ..TranslationOptions::default()
+        },
+    );
+    let base_load = enc::ldr_uoff(
+        1,
+        JIT_ABI.runtime.resolver_scratch.into(),
+        JIT_ABI.context.into(),
+        (GuestContextLayout::CALLRET_STACK_BASE / 8) as u32,
+    );
+    let end_load = enc::ldr_uoff(
+        1,
+        JIT_ABI.shadow_stack.into(),
+        JIT_ABI.context.into(),
+        (GuestContextLayout::CALLRET_STACK_END / 8) as u32,
+    );
+    let check = [
+        base_load,
+        enc::subs_shifted(
+            1,
+            31,
+            JIT_ABI.shadow_stack.into(),
+            JIT_ABI.runtime.resolver_scratch.into(),
+            0,
+            0,
+        ),
+        enc::b_cond(8, 2),
+        end_load,
+    ];
+
+    assert!(
+        checked
+            .code_words()
+            .windows(check.len())
+            .any(|words| words == check)
+    );
+    assert!(!guarded.code_words().contains(&base_load));
 }
 
 #[test]

@@ -74,9 +74,6 @@ pub static mut WineNtFreeVirtualMemorySyscallId: u64 = 0;
 #[unsafe(no_mangle)]
 pub static mut WineNtProtectVirtualMemorySyscallId: u64 = 0;
 
-#[unsafe(no_mangle)]
-pub static mut WineNtFlushInstructionCacheSyscallId: u64 = 0;
-
 #[repr(C)]
 struct ExportDirectory {
     characteristics: u32,
@@ -225,9 +222,6 @@ pub fn initialize(module: *mut c_void) -> bool {
     let Some(protect_id) = syscall_id(module, exports, b"NtProtectVirtualMemory") else {
         return false;
     };
-    let Some(flush_id) = syscall_id(module, exports, b"NtFlushInstructionCache") else {
-        return false;
-    };
     let Some(flush) = export_address(module, exports, b"NtFlushInstructionCache") else {
         return false;
     };
@@ -237,7 +231,6 @@ pub fn initialize(module: *mut c_void) -> bool {
         WineNtAllocateVirtualMemoryExSyscallId = allocate_ex_id as u64;
         WineNtFreeVirtualMemorySyscallId = free_id as u64;
         WineNtProtectVirtualMemorySyscallId = protect_id as u64;
-        WineNtFlushInstructionCacheSyscallId = flush_id as u64;
     }
     NT_FLUSH_INSTRUCTION_CACHE.store(flush as usize, Ordering::Release);
     true
@@ -593,9 +586,9 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
 
 fn flush_instruction_cache(address: usize, size: usize) {
     let _notifications = memory_events::suppress();
-    if unsafe { !WineSyscallDispatcher.is_null() } {
+    if memory_notification_model() == MemoryNotificationModel::WineSynchronous {
         unsafe {
-            NtFlushInstructionCacheWine(CURRENT_PROCESS, address as *const c_void, size);
+            cross86_sync_instruction_visibility(address, size);
         }
     } else {
         let target = NT_FLUSH_INSTRUCTION_CACHE.load(Ordering::Acquire);
@@ -838,11 +831,7 @@ unsafe extern "C" {
         new_protection: u32,
         old_protection: *mut u32,
     ) -> i32;
-    fn NtFlushInstructionCacheWine(
-        process: *mut c_void,
-        address: *const c_void,
-        size: usize,
-    ) -> i32;
+    fn cross86_sync_instruction_visibility(address: usize, size: usize);
     fn NtAllocateVirtualMemoryExWine(
         process: *mut c_void,
         address: *mut *mut c_void,

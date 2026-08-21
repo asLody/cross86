@@ -12,6 +12,9 @@ use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 
 use crate::cpu::{ProcessorInfo, host_features};
+use crate::deferred_invalidation::{
+    InvalidationKind, PendingInvalidationAction, PendingInvalidations,
+};
 use crate::memory::Arm64EcFrontend;
 use crate::ntdll;
 
@@ -25,6 +28,7 @@ pub struct Process {
     pub processor_info: ProcessorInfo,
     pub exception_dispatcher: usize,
     continue_handler: AtomicUsize,
+    pending_invalidations: PendingInvalidations,
     terminating: AtomicBool,
     threads: Mutex<Vec<ThreadRecord>>,
 }
@@ -72,6 +76,7 @@ pub fn initialize() -> &'static Process {
             processor_info,
             exception_dispatcher,
             continue_handler: AtomicUsize::new(continue_handler),
+            pending_invalidations: PendingInvalidations::new(),
             terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }
@@ -83,6 +88,45 @@ pub fn get() -> Option<&'static Process> {
 }
 
 impl Process {
+    pub(crate) fn defer_code_invalidation(&self, start: u64, end: u64) {
+        self.pending_invalidations
+            .record_range(start, end, InvalidationKind::Code);
+    }
+
+    pub(crate) fn defer_code_invalidation_reusable(&self, start: u64, end: u64) {
+        self.pending_invalidations
+            .record_range(start, end, InvalidationKind::ReusableCode);
+    }
+
+    pub(crate) fn defer_engine_invalidation(&self, start: u64, end: u64) {
+        self.pending_invalidations
+            .record_range(start, end, InvalidationKind::Engine);
+    }
+
+    pub(crate) fn defer_all_invalidation(&self) {
+        self.pending_invalidations.record_all();
+    }
+
+    pub(crate) fn process_pending_invalidations(&self) {
+        match self.pending_invalidations.take() {
+            Some(PendingInvalidationAction::All) => {
+                crate::memory::invalidate_code_range_cache(None);
+                self.engine.invalidate_all();
+            }
+            Some(PendingInvalidationAction::Range { start, end, kind }) => {
+                if kind.invalidates_frontend_cache() {
+                    crate::memory::invalidate_code_range_cache(Some((start, end)));
+                }
+                if kind.reusable() {
+                    self.engine.invalidate_guest_range_reusable(start, end);
+                } else {
+                    self.engine.invalidate_guest_range(start, end);
+                }
+            }
+            None => {}
+        }
+    }
+
     pub(crate) fn invalidate_code(&self, start: u64, end: u64) -> usize {
         crate::memory::invalidate_code_range_cache(Some((start, end)));
         self.engine.invalidate_guest_range(start, end)

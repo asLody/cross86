@@ -462,11 +462,16 @@ where
     ) {
         self.frontend_thread.leave_translated_code();
         self.capture_live_callret_stack_after_host_exit(guest_context);
-        if let Some(next) = resumed_guest_rip
-            .and_then(|rip| self.callret_stack.pop_matching(self.callret_stack_ptr, rip))
-        {
-            self.callret_stack_ptr = next;
-            guest_context.runtime.callret_stack_ptr = next;
+        if let Some(rip) = resumed_guest_rip {
+            if let Some(next) = self.callret_stack.pop_matching(self.callret_stack_ptr, rip) {
+                self.callret_stack_ptr = next;
+            } else {
+                // A native callback or non-local transfer abandoned the speculative
+                // return chain. Retaining it lets stale entries consume the finite
+                // heap-backed stack until overflow recovery discards the chain.
+                self.reset_callret_stack();
+            }
+            guest_context.runtime.callret_stack_ptr = self.callret_stack_ptr;
         }
     }
 

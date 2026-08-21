@@ -476,6 +476,41 @@ native_func cross86_fp_exception_support
   cset w0, eq
   ret
 
+// Wine's NtFlushInstructionCache path may wait for a system APC. Keep JIT
+// publication independent of Wine locks by synchronizing the local caches
+// directly, matching compiler-rt's AArch64 __clear_cache implementation.
+native_func cross86_sync_instruction_visibility
+  cbz x1, 3f
+  add x1, x0, x1
+  mrs x2, ctr_el0
+
+  ubfx x3, x2, #16, #4
+  mov x4, #4
+  lsl x3, x4, x3
+  sub x4, x3, #1
+  bic x5, x0, x4
+1:
+  dc cvau, x5
+  add x5, x5, x3
+  cmp x5, x1
+  b.lo 1b
+  dsb ish
+
+  and x2, x2, #0xf
+  mov x3, #4
+  lsl x3, x3, x2
+  sub x4, x3, #1
+  bic x5, x0, x4
+2:
+  ic ivau, x5
+  add x5, x5, x3
+  cmp x5, x1
+  b.lo 2b
+  dsb ish
+  isb
+3:
+  ret
+
 .global DllMainCRTStartup
 DllMainCRTStartup:
   mov w0, #1
@@ -628,7 +663,6 @@ native_func \name
 
 wine_syscall NtAllocateVirtualMemoryExWine, WineNtAllocateVirtualMemoryExSyscallId
 wine_syscall NtFreeVirtualMemoryWine, WineNtFreeVirtualMemorySyscallId
-wine_syscall NtFlushInstructionCacheWine, WineNtFlushInstructionCacheSyscallId
 
 .global CheckCall
 CheckCall:

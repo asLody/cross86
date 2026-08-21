@@ -10,6 +10,7 @@ mod abi;
 mod allocator;
 mod call_checker;
 mod cpu;
+mod deferred_invalidation;
 mod exception;
 mod exports;
 mod failure;

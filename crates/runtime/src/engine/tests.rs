@@ -1282,7 +1282,7 @@ fn slow_native_return_consumes_matching_callret_entry() {
 }
 
 #[test]
-fn slow_native_callback_preserves_unmatched_callret_entry() {
+fn slow_native_callback_discards_unmatched_callret_chain() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),
         TestFrontend,
@@ -1302,8 +1302,8 @@ fn slow_native_callback_preserves_unmatched_callret_entry() {
     context.runtime.callret_stack_ptr = top;
 
     thread.complete_native_transfer(&mut context, Some(0x3333));
-    assert_eq!(thread.callret_stack_ptr, top);
-    assert_eq!(context.runtime.callret_stack_ptr, top);
+    assert_eq!(thread.callret_stack_ptr, thread.callret_stack_end);
+    assert_eq!(context.runtime.callret_stack_ptr, thread.callret_stack_end);
 }
 
 #[test]

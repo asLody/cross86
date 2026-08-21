@@ -157,7 +157,14 @@ impl<'ctx> BlockCompiler<'ctx> {
                 })?;
         let codegen_timing = code.timing().unwrap_or_default();
         let codegen_at = read_counter(timed);
-        let output = RuntimeAbi::lower(code, request, &decoded, guard, decode_frontend)?;
+        let output = RuntimeAbi::lower(
+            code,
+            request,
+            &decoded,
+            guard,
+            self.context.translation_options().callret_guard_pages,
+            decode_frontend,
+        )?;
         let lowered_at = read_counter(timed);
         let input = recorder.map(InputRecorder::into_events);
         if let Some(observer) = self.observer {
