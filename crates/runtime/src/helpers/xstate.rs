@@ -18,6 +18,7 @@ pub(super) const XSTATE_AVX: u64 = 1 << 2;
 pub(super) const XSTATE_SUPPORTED: u64 = XSTATE_X87 | XSTATE_SSE | XSTATE_AVX;
 pub(super) const XCOMP_BV_COMPACTION: u64 = 1 << 63;
 pub const XSAVE_AREA_ALIGNMENT: u64 = 64;
+const MXCSR_INIT: u32 = 0x1f80;
 const XSAVE_XSTATE_BV_OFFSET: usize = 0x200;
 const XSAVE_XCOMP_BV_OFFSET: usize = 0x208;
 const XSAVE_HEADER_SIZE: usize = 0x40;
@@ -203,6 +204,7 @@ fn default_x87_state(ctx: &mut GuestContext) {
 }
 
 fn default_sse_state(ctx: &mut GuestContext) {
+    ctx.set_mxcsr(MXCSR_INIT);
     ctx.xmm = [[0; 16]; 16];
 }
 

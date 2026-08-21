@@ -885,6 +885,21 @@ mod tests {
     }
 
     #[test]
+    fn xrstor_helper_defaults_absent_sse_mxcsr() {
+        let area = TestXSaveArea::default();
+        let mut ctx = make_ctx();
+        ctx.gpr[Gpr::Rax.index()] = XSTATE_SSE;
+        ctx.set_mxcsr(0x0000_3f80);
+        ctx.xmm[2] = [0x22; 16];
+
+        unsafe { cross86_xrstor(&mut ctx, (&area as *const TestXSaveArea) as u64) };
+
+        assert_eq!(ctx.mxcsr, 0x0000_1f80);
+        assert_eq!(ctx.xmm[2], [0; 16]);
+        assert!(!ctx.runtime.fault.is_generated());
+    }
+
+    #[test]
     fn xrstor_helper_accepts_compacted_header() {
         let mut area = TestXSaveArea {
             xstate_bv: XSTATE_X87 | XSTATE_AVX,
