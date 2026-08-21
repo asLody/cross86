@@ -33,6 +33,24 @@ static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static mut WineSyscallDispatcher: *const c_void = ptr::null();
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum MemoryNotificationModel {
+    WindowsKernel,
+    WineSynchronous,
+}
+
+const fn memory_notification_model_for(wine_dispatcher: *const c_void) -> MemoryNotificationModel {
+    if wine_dispatcher.is_null() {
+        MemoryNotificationModel::WindowsKernel
+    } else {
+        MemoryNotificationModel::WineSynchronous
+    }
+}
+
+fn memory_notification_model() -> MemoryNotificationModel {
+    memory_notification_model_for(unsafe { WineSyscallDispatcher })
+}
+
 #[unsafe(no_mangle)]
 pub static mut WineNtContinueSyscallId: u64 = 0;
 
@@ -484,22 +502,24 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
 }
 
 pub unsafe fn heap_alloc(size: usize) -> *mut c_void {
-    let _callback = wine_callback_guard();
+    let _callback = translator_memory_guard();
     unsafe { RtlAllocateHeap(process_heap(), 0, size) }
 }
 
 pub unsafe fn heap_free(memory: *mut c_void) {
-    let _callback = wine_callback_guard();
+    let _callback = translator_memory_guard();
     unsafe {
         RtlFreeHeap(process_heap(), 0, memory);
     }
 }
 
-fn wine_callback_guard() -> Option<CallbackGuard> {
-    if unsafe { WineSyscallDispatcher.is_null() } {
-        None
-    } else {
-        Some(unsafe { CallbackGuard::enter() })
+pub(crate) fn translator_memory_guard() -> Option<CallbackGuard> {
+    match memory_notification_model() {
+        // Native ARM64 ntdll enters these services through SVC. Wine instead
+        // emulates CHPE notifications synchronously in its Nt* wrappers, so
+        // InSyscallCallback is the boundary between translator and guest VM work.
+        MemoryNotificationModel::WindowsKernel => None,
+        MemoryNotificationModel::WineSynchronous => Some(unsafe { CallbackGuard::enter() }),
     }
 }
 
@@ -794,4 +814,23 @@ unsafe extern "C" {
         size: *mut usize,
         free_type: u32,
     ) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ffi::c_void;
+
+    use super::{MemoryNotificationModel, memory_notification_model_for};
+
+    #[test]
+    fn notification_model_distinguishes_windows_from_wine() {
+        assert_eq!(
+            memory_notification_model_for(core::ptr::null()),
+            MemoryNotificationModel::WindowsKernel
+        );
+        assert_eq!(
+            memory_notification_model_for(1_usize as *const c_void),
+            MemoryNotificationModel::WineSynchronous
+        );
+    }
 }

@@ -22,7 +22,7 @@ use crate::abi::{
 use crate::exception;
 use crate::failure;
 use crate::memory::Arm64EcFrontend;
-use crate::memory_events::{self, ThreadEvents};
+use crate::memory_events::ThreadEvents;
 use crate::ntdll;
 use crate::process::{self, Backend};
 
@@ -258,7 +258,7 @@ impl ThreadState {
             }
 
             let prepared = {
-                let _notifications = memory_events::suppress();
+                let _callbacks = ntdll::translator_memory_guard();
                 self.runner
                     .prepare_block_execution(&mut self.context)
                     .unwrap_or_else(|error| failure::engine(&self.context, &error))
@@ -418,13 +418,11 @@ impl ThreadState {
                 } else if trap_flag_single_step {
                     self.runner.run_block_single_step(&mut self.context)
                 } else {
-                    self.runner.run_block_with_prepare(
-                        &mut self.context,
-                        |runner, context| {
-                            let _notifications = memory_events::suppress();
+                    self.runner
+                        .run_block_with_prepare(&mut self.context, |runner, context| {
+                            let _callbacks = ntdll::translator_memory_guard();
                             runner.prepare_block_execution(context)
-                        },
-                    )
+                        })
                 }
                 .unwrap_or_else(|error| failure::engine(&self.context, &error))
             };
