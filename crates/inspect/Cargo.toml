@@ -9,6 +9,9 @@ publish.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+arm64ec-abi-test = ["backend-aarch64/arm64ec-abi-test"]
+
 [[bin]]
 name = "inspect"
 path = "src/main.rs"

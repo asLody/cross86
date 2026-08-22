@@ -1171,6 +1171,36 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
     assert!(!has_covering_exclusive(&performance));
 }
 
+#[cfg(feature = "arm64ec-abi-test")]
+#[test]
+fn arm64ec_atomic_burst_compiles_with_constrained_scratch() {
+    let bytes = &[
+        0x89, 0xc1, // mov ecx,eax
+        0xf0, 0xff, 0x44, 0x8f, 0x08, // lock inc dword [rdi+rcx*4+8]
+        0xf0, 0x4c, 0x0f, 0xc1, 0x44, 0xcf, 0x18, // lock xadd qword [rdi+rcx*8+0x18],r8
+        0xf0, 0xff, 0x47, 0x38, // lock inc dword [rdi+0x38]
+        0x49, 0x8b, 0x06, // mov rax,[r14]
+        0xf0, 0xff, 0x44, 0x8f, 0x10, // lock inc dword [rdi+rcx*4+0x10]
+        0xf0, 0x48, 0x0f, 0xc1, 0x44, 0xcf, 0x28, // lock xadd qword [rdi+rcx*8+0x28],rax
+        0xf0, 0xff, 0x47, 0x38, // lock inc dword [rdi+0x38]
+        0xc3, // ret
+    ];
+    let mut options = TranslationOptions {
+        tso_mode: TsoMode::Relaxed,
+        ..TranslationOptions::default()
+    };
+    options.semantics.precise_faults = true;
+
+    let output = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+
+    assert!(!output.atomic_slow_paths.is_empty());
+}
+
 #[test]
 fn performance_pairs_adjacent_zero_stores() {
     let bytes = &[

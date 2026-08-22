@@ -873,14 +873,16 @@ impl RuntimeAbi {
     ) -> CompileConfig {
         let gprs = RegisterBank::new(
             register_set::<GprClass>(ALLOCATABLE_GPRS & !constraints.gprs()),
-            register_set::<GprClass>(SCRATCH_GPRS),
+            register_set::<GprClass>(SCRATCH_GPRS & !constraints.scratch_gprs()),
         )
         .unwrap_or_else(|| unreachable!("runtime GPR banks are disjoint"));
         let vectors = RegisterBank::new(
             register_set::<VectorClass>(
                 JIT_ABI.codegen.allocatable_vectors & !constraints.vectors(),
             ),
-            register_set::<VectorClass>(JIT_ABI.codegen.scratch_vectors),
+            register_set::<VectorClass>(
+                JIT_ABI.codegen.scratch_vectors & !constraints.scratch_vectors(),
+            ),
         )
         .unwrap_or_else(|| unreachable!("runtime vector banks are disjoint"));
         let result = gpr(CODEGEN_RESULT);

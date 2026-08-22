@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use backend_aarch64::{
-    Aarch64Backend, Aarch64CompileOutput, HostFeatures, TranslationOptions, TsoMode,
+    Aarch64Backend, Aarch64CompileOutput, HostFeatures, RegisterConstraints, TranslationOptions,
+    TsoMode,
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction};
 use runtime::code::BlockBudget;
@@ -109,6 +110,7 @@ pub struct InspectConfig {
     pub host_features: HostFeatures,
     pub guest_mode: GuestMode,
     pub precise_faults: bool,
+    pub register_constraints: RegisterConstraints,
     pub instruction_limit: u16,
     pub block_limit: u16,
     pub show_host_offsets: bool,
@@ -123,6 +125,7 @@ impl Default for InspectConfig {
             host_features: HostFeatures::empty(),
             guest_mode: GuestMode::X86_64,
             precise_faults: false,
+            register_constraints: RegisterConstraints::NONE,
             instruction_limit: BlockBudget::DEFAULT.instruction_limit,
             block_limit: BlockBudget::DEFAULT.block_limit,
             show_host_offsets: false,
@@ -241,7 +244,8 @@ fn compile_snippet(asm_body: &str, config: &InspectConfig) -> Result<SnippetReco
         config.host_features,
         config.translation_options(),
         dummy_code_heap_platform(),
-    );
+    )
+    .with_register_constraints(config.register_constraints);
     let request = CompileRequest {
         guest_mode: config.guest_mode,
         instruction_limit: config.instruction_limit,

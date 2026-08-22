@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::PathBuf;
 
+use backend_aarch64::RegisterConstraints;
 use backend_aarch64::{HostFeatures, TsoMode};
 use clap::Parser;
 use iced_x86::Code;
@@ -67,6 +68,10 @@ struct Cli {
     /// Preserve architecturally precise state at faulting instructions.
     #[arg(long)]
     precise_faults: bool,
+
+    /// Restrict lowering scratch banks to the ARM64EC register budget.
+    #[arg(long)]
+    arm64ec_scratch_budget: bool,
 
     /// Override the maximum guest instructions in one compiled superblock.
     #[arg(long, value_name = "N")]
@@ -173,6 +178,9 @@ fn run(cli: Cli) -> Result<String, String> {
     }
     if cli.precise_faults {
         config.precise_faults = true;
+    }
+    if cli.arm64ec_scratch_budget {
+        config.register_constraints = RegisterConstraints::ARM64EC_SCRATCH_BUDGET;
     }
     if let Some(instruction_limit) = cli.instruction_limit {
         if instruction_limit == 0 {
@@ -425,6 +433,7 @@ mod tests {
             tso: None,
             features: None,
             precise_faults: false,
+            arm64ec_scratch_budget: false,
             instruction_limit,
             block_limit: None,
             show_host_offsets: false,

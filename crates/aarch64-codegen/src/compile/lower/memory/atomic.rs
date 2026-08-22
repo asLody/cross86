@@ -1,4 +1,5 @@
 use super::*;
+use crate::compile::LoweringSite;
 
 #[derive(Copy, Clone)]
 pub(in crate::compile::lower) enum AtomicOp {
@@ -46,9 +47,19 @@ struct AtomicFallbackSpec {
     fault_word_offset: u32,
 }
 
+// The pair lanes and dynamic bit offset stay live together while rebuilding
+// the covering 16-byte value. Two vectors preserve that value and the guest
+// result across the update.
+const COVERING_EXCLUSIVE_GPR_SCRATCH: u32 = 3;
+const COVERING_EXCLUSIVE_VECTOR_SCRATCH: u32 = 2;
+
 impl Emitter<'_, '_> {
     pub(in crate::compile::lower) fn emit_atomic_fallbacks(&mut self) -> Result<(), CompileError> {
         for fallback in core::mem::take(&mut self.atomic_fallbacks) {
+            let site = LoweringSite::Instruction {
+                inst: fallback.inst,
+                opcode: fallback.instruction.opcode(),
+            };
             let fallback_word_offset =
                 u32::try_from(self.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
             self.mark_source(fallback.instruction.source())?;
@@ -62,14 +73,16 @@ impl Emitter<'_, '_> {
                 vector_scratch: super::Scratch::new(fallback.vector_scratch),
                 recovery_origin: Some(fallback.recovery_origin),
             };
-            let lock_scope = ctx.unaligned_atomic(
-                fallback.access,
-                fallback.size,
-                fallback.base,
-                fallback.old,
-                fallback.work,
-                fallback.update,
-            )?;
+            let lock_scope = ctx
+                .unaligned_atomic(
+                    fallback.access,
+                    fallback.size,
+                    fallback.base,
+                    fallback.old,
+                    fallback.work,
+                    fallback.update,
+                )
+                .map_err(|error| error.at(site))?;
             let branch = ctx.writer().pos();
             jit!(ctx.writer(); b 0_i64)?;
             patch_relocation(
@@ -92,6 +105,11 @@ impl Emitter<'_, '_> {
 }
 
 impl LowerCtx<'_, '_, '_> {
+    fn has_covering_exclusive_scratch(&self) -> bool {
+        self.scratch.checkpoint().len() >= COVERING_EXCLUSIVE_GPR_SCRATCH
+            && self.vector_scratch.checkpoint().len() >= COVERING_EXCLUSIVE_VECTOR_SCRATCH
+    }
+
     fn defer_atomic(&mut self, spec: AtomicFallbackSpec) -> Result<(), CompileError> {
         if !self.emitter.config.unaligned_atomic_fallbacks {
             return Ok(());
@@ -605,7 +623,8 @@ impl LowerCtx<'_, '_, '_> {
         work: Gpr,
         update: UnalignedUpdate,
     ) -> Result<Option<CompiledLockScope>, CompileError> {
-        if !self.emitter.config.precise_unaligned_atomics {
+        if !self.emitter.config.precise_unaligned_atomics || !self.has_covering_exclusive_scratch()
+        {
             return self
                 .unaligned_locked(access, size, base, old, work, update)
                 .map(Some);

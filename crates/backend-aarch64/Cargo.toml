@@ -9,6 +9,11 @@ publish.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+# Offline codegen tools can select the constrained ARM64EC JIT ABI while
+# running on another host. Generated code must not be executed in this mode.
+arm64ec-abi-test = []
+
 [dependencies]
 aarch64-asm.workspace = true
 aarch64-ir.workspace = true

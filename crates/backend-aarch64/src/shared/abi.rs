@@ -133,13 +133,21 @@ const ARM64EC_JIT_ABI: JitCallingConvention = JitCallingConvention {
     },
 };
 
-#[cfg(target_arch = "arm64ec")]
+#[cfg(any(target_arch = "arm64ec", feature = "arm64ec-abi-test"))]
 pub(crate) const JIT_ABI: JitCallingConvention = ARM64EC_JIT_ABI;
 
-#[cfg(all(not(target_arch = "arm64ec"), target_os = "windows"))]
+#[cfg(all(
+    not(target_arch = "arm64ec"),
+    not(feature = "arm64ec-abi-test"),
+    target_os = "windows"
+))]
 pub(crate) const JIT_ABI: JitCallingConvention = WINDOWS_ARM64_JIT_ABI;
 
-#[cfg(all(not(target_arch = "arm64ec"), not(target_os = "windows")))]
+#[cfg(all(
+    not(target_arch = "arm64ec"),
+    not(feature = "arm64ec-abi-test"),
+    not(target_os = "windows")
+))]
 pub(crate) const JIT_ABI: JitCallingConvention = AAPCS64_JIT_ABI;
 
 const _: () = {

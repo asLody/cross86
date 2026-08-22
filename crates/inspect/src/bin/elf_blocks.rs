@@ -1,4 +1,4 @@
-//! Offline ELF block dumper for inspecting real x86/x86_64 binaries.
+//! Offline block dumper for inspecting real x86/x86_64 ELF and PE binaries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -19,10 +19,10 @@ use runtime::memory::{ExecutableRange, MemoryPerms};
 #[derive(Parser, Debug)]
 #[command(
     name = "inspect-elf-blocks",
-    about = "Compile candidate block entries from a real ELF and dump generated AArch64"
+    about = "Compile candidate block entries from a real ELF or PE and dump generated AArch64"
 )]
 struct Cli {
-    /// Input ELF binary.
+    /// Input ELF or PE binary.
     input: PathBuf,
 
     /// Raw mapped image to overlay on the object's allocated sections.
@@ -327,7 +327,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let guest_mode = match file.architecture() {
         Architecture::X86_64 => GuestMode::X86_64,
         Architecture::I386 => GuestMode::X86,
-        other => return Err(format!("unsupported ELF architecture: {other:?}")),
+        other => return Err(format!("unsupported binary architecture: {other:?}")),
     };
 
     let mut exec_sections = collect_text_sections(&file)?;

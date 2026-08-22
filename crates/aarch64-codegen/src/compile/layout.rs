@@ -97,6 +97,10 @@ impl Layout {
         self.instructions.len()
     }
 
+    pub(super) fn instruction(&self, position: usize) -> Option<InstId> {
+        self.instructions.get(position).copied()
+    }
+
     pub(super) fn use_count(&self, value: ValueId) -> u32 {
         self.machine_uses.get(value.index()).copied().unwrap_or(0)
     }

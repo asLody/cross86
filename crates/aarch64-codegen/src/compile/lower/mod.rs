@@ -343,11 +343,22 @@ impl<'a, 'code> Emitter<'a, 'code> {
         if !self.allocation.has_moves_before(position) {
             return Ok(());
         }
+        let site = self.layout.instruction(position).and_then(|inst| {
+            self.superblock
+                .instruction(inst)
+                .map(|instruction| LoweringSite::Instruction {
+                    inst,
+                    opcode: instruction.opcode(),
+                })
+        });
         let mut copies = copies::ParallelCopy::new();
         for movement in self.allocation.moves_before(position) {
             copies.push_location(movement.source, movement.destination, movement.ty);
         }
-        copies.emit(self)
+        copies.emit(self).map_err(|error| match site {
+            Some(site) => error.at(site),
+            None => error,
+        })
     }
 
     fn has_effective_moves_before(&self, position: usize) -> bool {
@@ -425,7 +436,12 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
         if let Some(pair) = detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
-            && emit_x87_copy_pop_pair(emitter, bindings, &pair)?
+            && emit_x87_copy_pop_pair(emitter, bindings, &pair).map_err(|error| {
+                error.at(LoweringSite::Instruction {
+                    inst,
+                    opcode: instruction.opcode(),
+                })
+            })?
         {
             for _ in 0..pair.instructions.len() - 1 {
                 let _ = instructions.next();
@@ -487,29 +503,35 @@ fn emit_block_instructions<B: StateBindings>(
                 instruction.opcode(),
                 Opcode::Pop | Opcode::Push | Opcode::StoreMem
             ) || !emitter.has_effective_moves_before(next_position))
-            && match instruction.opcode() {
+            && (match instruction.opcode() {
                 Opcode::Pop => memory::pop_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
-                )?,
+                ),
                 Opcode::Push => memory::push_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
-                )?,
+                ),
                 Opcode::StoreMem => memory::store_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
-                )?,
+                ),
                 Opcode::LoadMem => memory::load_pair(
                     emitter,
                     (position, inst, instruction),
                     (next_position, next_inst, next_instruction),
-                )?,
-                _ => false,
-            }
+                ),
+                _ => Ok(false),
+            })
+            .map_err(|error| {
+                error.at(LoweringSite::Instruction {
+                    inst,
+                    opcode: instruction.opcode(),
+                })
+            })?
         {
             for _ in 0..=skipped {
                 let _ = instructions.next();
@@ -956,7 +978,12 @@ fn emit_instruction<B: StateBindings>(
             .contains(aarch64_ir::OpProperties::IMPLICIT_NZCV_CLOBBER)
     {
         let register = scratch.take_first().ok_or_else(|| {
-            CompileError::insufficient_scratch_for(ScratchRequest::Register, scratch.bits())
+            CompileError::insufficient_scratch_for(ScratchRequest::Register, scratch.bits()).at(
+                LoweringSite::Instruction {
+                    inst,
+                    opcode: instruction.opcode(),
+                },
+            )
         })?;
         jit!(&mut emitter.writer; mrs X(register.index()), S3_3_C4_C2_0)?;
         Some(register)
