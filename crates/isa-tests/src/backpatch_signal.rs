@@ -3,7 +3,7 @@
     any(target_os = "linux", target_os = "android")
 ))]
 mod imp {
-    use backend_aarch64::{Aarch64Backend, FaultAction, FaultKind, MachineState};
+    use backend_aarch64::{Aarch64Backend, FaultAction, FaultKind, HostFaultKind, MachineState};
     use runtime::context::GuestContext;
     use runtime::execution::{ExitRecord, ExitTag};
     use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
@@ -104,7 +104,12 @@ mod imp {
         };
         let backend = unsafe { &*backend };
 
-        let recovery_pc = match resolve_fault(backend, host_pc) {
+        let kind = if signum == libc::SIGBUS && read_fault_code(info) == 1 {
+            HostFaultKind::Alignment
+        } else {
+            HostFaultKind::Access
+        };
+        let recovery_pc = match resolve_fault(backend, host_pc, kind) {
             FaultResolution::Redirect(host_pc) => return write_pc(ucontext, host_pc),
             FaultResolution::Recover(host_pc) => host_pc,
             FaultResolution::NotFound => host_pc,
@@ -143,10 +148,14 @@ mod imp {
         NotFound,
     }
 
-    fn resolve_fault(backend: &Aarch64Backend, host_pc: u64) -> FaultResolution {
+    fn resolve_fault(
+        backend: &Aarch64Backend,
+        host_pc: u64,
+        kind: HostFaultKind,
+    ) -> FaultResolution {
         let mut spins = 0_u8;
         loop {
-            match backend.resolve_fault(host_pc) {
+            match backend.resolve_fault(host_pc, kind) {
                 FaultAction::Redirect { host_pc } => {
                     return FaultResolution::Redirect(host_pc);
                 }

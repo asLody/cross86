@@ -1,6 +1,6 @@
 use core::hint::spin_loop;
 
-use backend_aarch64::{FaultAction, FaultKind, MachineState};
+use backend_aarch64::{FaultAction, FaultKind, HostFaultKind, MachineState};
 use runtime::context::GuestContext;
 use runtime::execution::{ExitRecord, ExitTag};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
@@ -64,9 +64,14 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
     let Some(state) = thread::current() else {
         return false;
     };
+    let fault_kind = if exception.exception_code == EXCEPTION_DATATYPE_MISALIGNMENT {
+        HostFaultKind::Alignment
+    } else {
+        HostFaultKind::Access
+    };
 
     let state_pc = loop {
-        match process.backend.resolve_fault(native.pc) {
+        match process.backend.resolve_fault(native.pc, fault_kind) {
             FaultAction::Redirect { host_pc } => {
                 native.pc = host_pc;
                 return true;

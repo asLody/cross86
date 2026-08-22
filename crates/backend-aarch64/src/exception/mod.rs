@@ -23,3 +23,9 @@ pub enum FaultAction {
     Busy,
     Unhandled,
 }
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HostFaultKind {
+    Access,
+    Alignment,
+}

@@ -29,7 +29,7 @@ pub use crate::config::{
     StringFaultSemantics, TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
     X87Precision,
 };
-pub use crate::exception::FaultAction;
+pub use crate::exception::{FaultAction, HostFaultKind};
 pub use crate::recovery::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::abi::CALLRET_SP;
 pub mod introspection {

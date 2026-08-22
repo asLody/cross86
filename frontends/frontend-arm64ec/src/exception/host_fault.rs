@@ -2,7 +2,7 @@ use core::ffi::c_void;
 use core::hint::spin_loop;
 use core::ptr;
 
-use backend_aarch64::{FaultAction, FaultKind, MachineState};
+use backend_aarch64::{FaultAction, FaultKind, HostFaultKind, MachineState};
 use runtime::execution::ExitTag;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
@@ -10,8 +10,8 @@ use super::guest_delivery::{
     GuestException, record_for_fault, set_guest_exception_context, write_guest_context,
 };
 use super::{
-    Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_WRITE_FAULT,
-    ExceptionRecord,
+    Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DATATYPE_MISALIGNMENT,
+    EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_WRITE_FAULT, ExceptionRecord,
 };
 use crate::abi::{Arm64EcContext, CpuArea, current_cpu_area};
 use crate::process;
@@ -110,8 +110,13 @@ unsafe fn reset_inner(
     let Some(process) = process::get() else {
         return ResetAction::Return(STATUS_SUCCESS);
     };
+    let fault_kind = if exception.exception_code == EXCEPTION_DATATYPE_MISALIGNMENT {
+        HostFaultKind::Alignment
+    } else {
+        HostFaultKind::Access
+    };
     let state_pc = loop {
-        match process.backend.resolve_fault(native.pc) {
+        match process.backend.resolve_fault(native.pc, fault_kind) {
             FaultAction::Redirect { host_pc } => {
                 native.pc = host_pc;
                 return ResetAction::Continue;

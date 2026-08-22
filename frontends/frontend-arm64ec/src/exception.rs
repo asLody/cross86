@@ -11,6 +11,7 @@ pub(crate) use guest_delivery::{
 pub use host_fault::reset;
 
 pub(super) const EXCEPTION_ACCESS_VIOLATION: u32 = 0xc000_0005;
+pub(super) const EXCEPTION_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 pub(super) const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
 pub(super) const EXCEPTION_WRITE_FAULT: usize = 1;
 

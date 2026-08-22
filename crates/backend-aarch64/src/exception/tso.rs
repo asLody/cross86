@@ -1,14 +1,11 @@
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use runtime::code::{CodeHeapPlatform, HostAddr, patch_code_word};
 
 use crate::compile::tso::TsoPatch;
 
-use super::FaultAction;
+use super::{FaultAction, HostFaultKind};
 
-const BURST_WINDOW_DIVISOR: u64 = 1_000;
-const BURST_PATCH_FAULTS: u8 = 4;
-const TOTAL_PATCH_FAULTS: u8 = 32;
 const ACTIVE: u8 = 0;
 const PATCHING: u8 = 1;
 const PATCHED: u8 = 2;
@@ -23,7 +20,6 @@ pub(super) enum TsoRole {
 pub(super) struct TsoSite {
     patch: Patch,
     state: AtomicU8,
-    history: FaultHistory,
 }
 
 impl TsoSite {
@@ -53,7 +49,6 @@ impl TsoSite {
         Some(Self {
             patch,
             state: AtomicU8::new(ACTIVE),
-            history: FaultHistory::default(),
         })
     }
 
@@ -70,8 +65,16 @@ impl TsoSite {
         }
     }
 
-    pub(super) fn resolve(&self, role: TsoRole, platform: &CodeHeapPlatform) -> FaultAction {
+    pub(super) fn resolve(
+        &self,
+        role: TsoRole,
+        kind: HostFaultKind,
+        platform: &CodeHeapPlatform,
+    ) -> FaultAction {
         if matches!(role, TsoRole::Cold) {
+            return self.recover();
+        }
+        if !matches!(kind, HostFaultKind::Alignment) {
             return self.recover();
         }
         match self.state.load(Ordering::Acquire) {
@@ -79,9 +82,6 @@ impl TsoSite {
             PATCHING => return FaultAction::Busy,
             ACTIVE => {}
             _ => return FaultAction::Unhandled,
-        }
-        if !self.history.should_patch(clock()) {
-            return self.fixup();
         }
         if self
             .state
@@ -164,71 +164,6 @@ enum Patch {
     },
 }
 
-#[derive(Debug, Default)]
-struct FaultHistory {
-    total: AtomicU8,
-    burst: AtomicU8,
-    last_tick: AtomicU64,
-}
-
-impl FaultHistory {
-    fn should_patch(&self, clock: FaultClock) -> bool {
-        let total = increment(&self.total);
-        let previous = self.last_tick.swap(clock.ticks, Ordering::AcqRel);
-        let window = clock
-            .frequency
-            .checked_div(BURST_WINDOW_DIVISOR)
-            .unwrap_or(0);
-        let in_burst = previous != 0 && window != 0 && clock.ticks.wrapping_sub(previous) <= window;
-        let burst = if in_burst {
-            increment(&self.burst)
-        } else {
-            self.burst.store(1, Ordering::Release);
-            1
-        };
-        burst >= BURST_PATCH_FAULTS || total >= TOTAL_PATCH_FAULTS
-    }
-}
-
-fn increment(value: &AtomicU8) -> u8 {
-    value
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            Some(current.saturating_add(1))
-        })
-        .map_or(u8::MAX, |previous| previous.saturating_add(1))
-}
-
-#[derive(Copy, Clone)]
-struct FaultClock {
-    ticks: u64,
-    frequency: u64,
-}
-
-#[cfg(target_arch = "aarch64")]
-fn clock() -> FaultClock {
-    let ticks: u64;
-    let frequency: u64;
-    unsafe {
-        // SAFETY: these read-only counters are available to userspace on supported hosts.
-        core::arch::asm!(
-            "mrs {ticks}, cntvct_el0",
-            "mrs {frequency}, cntfrq_el0",
-            ticks = out(reg) ticks,
-            frequency = out(reg) frequency,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    FaultClock { ticks, frequency }
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-const fn clock() -> FaultClock {
-    FaultClock {
-        ticks: 0,
-        frequency: 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,21 +198,22 @@ mod tests {
         let platform = platform();
 
         assert_eq!(
-            site.resolve(TsoRole::Hot, &platform),
-            FaultAction::Redirect { host_pc: entry + 8 }
-        );
-        assert_eq!(
-            site.resolve(TsoRole::Cold, &platform),
+            site.resolve(TsoRole::Hot, HostFaultKind::Access, &platform),
             FaultAction::Recover { state_pc: entry }
         );
-        for _ in 1..TOTAL_PATCH_FAULTS {
-            let _ = site.resolve(TsoRole::Hot, &platform);
-        }
-
+        assert_eq!(words, [0; 5]);
+        assert_eq!(
+            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
+            FaultAction::Redirect { host_pc: entry }
+        );
         assert_eq!(words[0], relaxed);
         assert_eq!(words[1], aarch64_asm::enc::dmb(0x9));
         assert_eq!(
-            site.resolve(TsoRole::Hot, &platform),
+            site.resolve(TsoRole::Cold, HostFaultKind::Alignment, &platform),
+            FaultAction::Recover { state_pc: entry }
+        );
+        assert_eq!(
+            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
             FaultAction::Redirect { host_pc: entry + 8 }
         );
     }
@@ -299,16 +235,22 @@ mod tests {
         let platform = platform();
 
         assert_eq!(
-            site.resolve(TsoRole::Cold, &platform),
+            site.resolve(TsoRole::Hot, HostFaultKind::Access, &platform),
             FaultAction::Recover { state_pc: entry }
         );
-        for _ in 0..TOTAL_PATCH_FAULTS {
-            let _ = site.resolve(TsoRole::Hot, &platform);
-        }
+        assert_eq!(words, [0; 5]);
+        assert_eq!(
+            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
+            FaultAction::Redirect { host_pc: entry + 4 }
+        );
 
         assert_eq!(words[0], branch);
         assert_eq!(
-            site.resolve(TsoRole::Hot, &platform),
+            site.resolve(TsoRole::Cold, HostFaultKind::Alignment, &platform),
+            FaultAction::Recover { state_pc: entry }
+        );
+        assert_eq!(
+            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
     }

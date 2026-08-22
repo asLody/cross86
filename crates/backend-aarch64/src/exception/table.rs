@@ -14,9 +14,9 @@ use crate::recovery::{
     RecoveryStatepoint,
 };
 
-use super::FaultAction;
 use super::atomic::AtomicSite;
 use super::tso::{TsoRole, TsoSite};
+use super::{FaultAction, HostFaultKind};
 
 const PAGE_SHIFT: u32 = 12;
 const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
@@ -115,7 +115,7 @@ impl ExceptionTable {
         }
     }
 
-    pub(crate) fn action(&self, host_pc: u64) -> FaultAction {
+    pub(crate) fn action(&self, host_pc: u64, kind: HostFaultKind) -> FaultAction {
         let Some(entry) = self.lookup(host_pc) else {
             return FaultAction::Unhandled;
         };
@@ -130,7 +130,7 @@ impl ExceptionTable {
                     },
                 );
         };
-        binding.site().resolve(binding.role, &self.platform)
+        binding.site().resolve(binding.role, kind, &self.platform)
     }
 
     pub(crate) fn recover<S: MachineState>(

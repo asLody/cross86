@@ -6,7 +6,10 @@ use backend_aarch64::FaultKind;
 use runtime::context::GuestContext;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
-use super::{Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_WRITE_FAULT, ExceptionRecord};
+use super::{
+    Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DATATYPE_MISALIGNMENT,
+    EXCEPTION_WRITE_FAULT, ExceptionRecord,
+};
 use crate::abi::{Arm64EcContext, current_cpu_area};
 use crate::process;
 use crate::thread::{self, ThreadState};
@@ -25,7 +28,6 @@ const EXCEPTION_FLT_UNDERFLOW: u32 = 0xc000_0093;
 const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
 const EXCEPTION_INT_OVERFLOW: u32 = 0xc000_0095;
 const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xc000_0096;
-const EXCEPTION_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
 const STATUS_EMULATION_SYSCALL: u32 = 0x4000_0039;

@@ -14,7 +14,7 @@ use crate::config::RegisterConstraints;
 use crate::config::host_features::HostFeatures;
 use crate::config::translation_options::TranslationOptions;
 use crate::context::BackendContext;
-use crate::exception::FaultAction;
+use crate::exception::{FaultAction, HostFaultKind};
 use crate::recovery::{FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::error::BackendError;
 use alloc::sync::Arc;
@@ -154,7 +154,7 @@ impl Aarch64Backend {
     }
 
     /// Classify a faulting generated-code PC before guest-state recovery.
-    pub fn resolve_fault(&self, host_pc: u64) -> FaultAction {
-        self.ctx.exceptions().action(host_pc)
+    pub fn resolve_fault(&self, host_pc: u64, kind: HostFaultKind) -> FaultAction {
+        self.ctx.exceptions().action(host_pc, kind)
     }
 }

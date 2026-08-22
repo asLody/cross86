@@ -8,7 +8,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 
 use backend_aarch64::{
-    Aarch64Backend, CALLRET_SP, FaultAction, FaultKind, FaultSite, MachineState,
+    Aarch64Backend, CALLRET_SP, FaultAction, FaultKind, FaultSite, HostFaultKind, MachineState,
 };
 use runtime::context::GuestContext;
 use runtime::execution::{EXIT_RECORD_VALID, ExitRecord, ExitTag};
@@ -670,8 +670,9 @@ unsafe extern "C" fn unified_fault_handler(
         return;
     }
 
+    let host_fault_kind = classify_backend_fault(signum, info);
     if matches!(signum, libc::SIGBUS | libc::SIGSEGV)
-        && redirect_generated_fault(thread_state, ucontext)
+        && redirect_generated_fault(thread_state, ucontext, host_fault_kind)
     {
         return;
     }
@@ -681,7 +682,7 @@ unsafe extern "C" fn unified_fault_handler(
     }
 
     if matches!(signum, libc::SIGBUS | libc::SIGSEGV)
-        && resolve_generated_fault(thread_state, ucontext)
+        && resolve_generated_fault(thread_state, ucontext, host_fault_kind)
     {
         return;
     }
@@ -1155,8 +1156,9 @@ fn try_jit_fault_recovery(
 fn resolve_generated_fault(
     thread_state: &LinuxHostFaultThreadState,
     ucontext: *mut libc::ucontext_t,
+    kind: HostFaultKind,
 ) -> bool {
-    let Some(action) = generated_fault_action(thread_state, ucontext) else {
+    let Some(action) = generated_fault_action(thread_state, ucontext, kind) else {
         return false;
     };
     match action {
@@ -1172,9 +1174,10 @@ fn resolve_generated_fault(
 fn redirect_generated_fault(
     thread_state: &LinuxHostFaultThreadState,
     ucontext: *mut libc::ucontext_t,
+    kind: HostFaultKind,
 ) -> bool {
     matches!(
-        generated_fault_action(thread_state, ucontext),
+        generated_fault_action(thread_state, ucontext, kind),
         Some(FaultAction::Redirect { host_pc }) if write_pc_to_ucontext(ucontext, host_pc)
     )
 }
@@ -1182,6 +1185,7 @@ fn redirect_generated_fault(
 fn generated_fault_action(
     thread_state: &LinuxHostFaultThreadState,
     ucontext: *mut libc::ucontext_t,
+    kind: HostFaultKind,
 ) -> Option<FaultAction> {
     let backend_ptr = thread_state.active_backend.load(Ordering::Acquire);
     if backend_ptr.is_null() {
@@ -1195,7 +1199,7 @@ fn generated_fault_action(
         let backend = &*backend_ptr;
         let mut spins = 0usize;
         loop {
-            match backend.resolve_fault(fault_pc) {
+            match backend.resolve_fault(fault_pc, kind) {
                 action @ (FaultAction::Redirect { .. } | FaultAction::Recover { .. }) => {
                     break action;
                 }
@@ -1210,6 +1214,15 @@ fn generated_fault_action(
         }
     };
     Some(action)
+}
+
+fn classify_backend_fault(signum: i32, info: *mut libc::siginfo_t) -> HostFaultKind {
+    const BUS_ADRALN: i32 = 1;
+    if signum == libc::SIGBUS && read_si_code_from_siginfo(info) == BUS_ADRALN {
+        HostFaultKind::Alignment
+    } else {
+        HostFaultKind::Access
+    }
 }
 
 fn translate_fault_addr_for_guest(
