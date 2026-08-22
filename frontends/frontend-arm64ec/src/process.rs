@@ -51,11 +51,8 @@ pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
         let features = host_features();
         let platform = ntdll::code_heap_platform();
-        let backend = Arc::new(Aarch64Backend::new(
-            features,
-            translation_options(),
-            platform,
-        ));
+        let options = translation_options();
+        let backend = Arc::new(Aarch64Backend::new(features, options, platform));
         let code_heap = CodeHeap::new(CodeHeapConfig::default(), platform);
         let mut engine = Engine::new(
             Arc::clone(&backend),
@@ -64,7 +61,7 @@ pub fn initialize() -> &'static Process {
             code_heap,
         );
         engine.set_cpuid_helper(cross86_cpuid_helper);
-        let cpuid = CpuidTable::new(features, 1, TscClock::raw());
+        let cpuid = CpuidTable::new(features, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         let exception_dispatcher =
             crate::call_checker::native_ntdll_export(b"KiUserExceptionDispatcher").unwrap_or(0);
@@ -176,17 +173,41 @@ impl Process {
 }
 
 fn translation_options() -> TranslationOptions {
+    let semantics = backend_aarch64::SemanticPolicy {
+        deliver_pending_x87_exceptions: false,
+        track_x87_exception_status: false,
+        ..backend_aarch64::SemanticPolicy::precise()
+    };
     TranslationOptions {
         tso_mode: TsoMode::Relaxed,
+        tsc: configured_tsc_clock(semantics.scale_small_tsc),
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
         callret_guard_pages: true,
-        semantics: backend_aarch64::SemanticPolicy {
-            deliver_pending_x87_exceptions: false,
-            track_x87_exception_status: false,
-            ..backend_aarch64::SemanticPolicy::precise()
-        },
+        semantics,
         ..TranslationOptions::default()
     }
+}
+
+fn configured_tsc_clock(scale_small: bool) -> TscClock {
+    let counter_hz = read_host_counter_hz();
+    if scale_small {
+        TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
+    } else {
+        TscClock::calibrated(counter_hz, counter_hz)
+    }
+}
+
+#[inline]
+fn read_host_counter_hz() -> u32 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!(
+            "mrs {value}, cntfrq_el0",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value.min(u32::MAX as u64) as u32
 }
