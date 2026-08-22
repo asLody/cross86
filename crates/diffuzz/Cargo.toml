@@ -26,6 +26,10 @@ path = "src/bin/entry_prefix_repro.rs"
 name = "entry-equivalence-fuzz"
 path = "src/bin/entry_equivalence_fuzz.rs"
 
+[[bin]]
+name = "binary-oracle-request"
+path = "src/bin/binary_oracle_request.rs"
+
 [dependencies]
 backend-aarch64 = { path = "../backend-aarch64" }
 runtime = { path = "../runtime" }
@@ -34,6 +38,7 @@ iced-x86 = { workspace = true, default-features = false, features = ["decoder", 
 capstone = "0.12"
 rand = "0.9"
 clap = { version = "4", features = ["derive"] }
+object = { version = "0.38.1", default-features = false, features = ["read", "pe"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

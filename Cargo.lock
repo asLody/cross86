@@ -222,6 +222,7 @@ dependencies = [
  "iced-x86",
  "isa-tests",
  "libc",
+ "object",
  "rand",
  "runtime",
 ]
