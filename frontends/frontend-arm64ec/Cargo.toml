@@ -14,6 +14,7 @@ path = "src/lib.rs"
 backend-aarch64 = { path = "../../crates/backend-aarch64" }
 runtime = { path = "../../crates/runtime" }
 windows-aarch64 = { path = "../../crates/windows-aarch64" }
+crossbeam-queue = { version = "0.3.13", default-features = false, features = ["alloc"] }
 spin = { version = "0.10.0", default-features = false, features = [
     "mutex",
     "once",

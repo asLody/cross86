@@ -105,12 +105,12 @@ impl Process {
     }
 
     pub(crate) fn process_pending_invalidations(&self) {
-        match self.pending_invalidations.take() {
-            Some(PendingInvalidationAction::All) => {
+        self.pending_invalidations.drain(|action| match action {
+            PendingInvalidationAction::All => {
                 crate::memory::invalidate_code_range_cache(None);
                 self.engine.invalidate_all();
             }
-            Some(PendingInvalidationAction::Ranges(ranges)) => {
+            PendingInvalidationAction::Ranges(ranges) => {
                 for range in ranges {
                     if range.kind.invalidates_frontend_cache() {
                         crate::memory::invalidate_code_range_cache(Some((range.start, range.end)));
@@ -123,8 +123,7 @@ impl Process {
                     }
                 }
             }
-            None => {}
-        }
+        });
     }
 
     pub(crate) fn invalidate_code(&self, start: u64, end: u64) -> usize {

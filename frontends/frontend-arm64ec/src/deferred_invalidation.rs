@@ -1,9 +1,12 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
-const DRAINING: usize = 1;
-const WRITER: usize = 2;
-const MAX_PENDING_RANGES: usize = 256;
+use crossbeam_queue::ArrayQueue;
+use spin::Mutex;
+
+const MAX_PENDING_RANGES: usize = 4096;
+const DRAIN_IN_PROGRESS: u8 = 1 << 0;
+const INVALIDATE_ALL: u8 = 1 << 1;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum InvalidationKind {
@@ -22,32 +25,6 @@ impl InvalidationKind {
     pub(super) const fn reusable(self) -> bool {
         matches!(self, Self::ReusableCode)
     }
-
-    const fn merge(self, other: Self) -> Self {
-        if matches!(self, Self::Code) || matches!(other, Self::Code) {
-            Self::Code
-        } else if matches!(self, Self::ReusableCode) || matches!(other, Self::ReusableCode) {
-            Self::ReusableCode
-        } else {
-            Self::Engine
-        }
-    }
-
-    const fn encode(self) -> u8 {
-        match self {
-            Self::Engine => 0,
-            Self::Code => 1,
-            Self::ReusableCode => 2,
-        }
-    }
-
-    const fn decode(value: u8) -> Self {
-        match value {
-            1 => Self::Code,
-            2 => Self::ReusableCode,
-            _ => Self::Engine,
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -57,33 +34,56 @@ pub(super) struct PendingRange {
     pub(super) kind: InvalidationKind,
 }
 
-struct PendingRangeSlot {
-    start: AtomicU64,
-    end: AtomicU64,
-    kind: AtomicU8,
+#[derive(Copy, Clone)]
+struct RangeEvent {
+    position: u64,
+    kind: InvalidationKind,
+    starts: bool,
 }
 
-impl PendingRangeSlot {
-    const fn new() -> Self {
-        Self {
-            start: AtomicU64::new(0),
-            end: AtomicU64::new(0),
-            kind: AtomicU8::new(0),
+#[derive(Default)]
+struct ActiveInvalidations {
+    non_reusable: usize,
+    reusable: usize,
+    frontend_cache: usize,
+}
+
+impl ActiveInvalidations {
+    fn update(&mut self, event: RangeEvent) {
+        match event.kind {
+            InvalidationKind::Engine => update_count(&mut self.non_reusable, event.starts),
+            InvalidationKind::Code => {
+                update_count(&mut self.non_reusable, event.starts);
+                update_count(&mut self.frontend_cache, event.starts);
+            }
+            InvalidationKind::ReusableCode => {
+                update_count(&mut self.reusable, event.starts);
+                update_count(&mut self.frontend_cache, event.starts);
+            }
         }
     }
 
-    fn store(&self, range: PendingRange) {
-        self.start.store(range.start, Ordering::Relaxed);
-        self.end.store(range.end, Ordering::Relaxed);
-        self.kind.store(range.kind.encode(), Ordering::Relaxed);
-    }
-
-    fn load(&self) -> PendingRange {
-        PendingRange {
-            start: self.start.load(Ordering::Relaxed),
-            end: self.end.load(Ordering::Relaxed),
-            kind: InvalidationKind::decode(self.kind.load(Ordering::Relaxed)),
+    fn kind(&self) -> Option<InvalidationKind> {
+        if self.non_reusable != 0 {
+            Some(if self.frontend_cache != 0 {
+                InvalidationKind::Code
+            } else {
+                InvalidationKind::Engine
+            })
+        } else if self.reusable != 0 {
+            Some(InvalidationKind::ReusableCode)
+        } else {
+            None
         }
+    }
+}
+
+fn update_count(count: &mut usize, increment: bool) {
+    if increment {
+        *count += 1;
+    } else {
+        debug_assert_ne!(*count, 0);
+        *count -= 1;
     }
 }
 
@@ -94,19 +94,33 @@ pub(super) enum PendingInvalidationAction {
 }
 
 pub(super) struct PendingInvalidations {
-    state: AtomicUsize,
-    range_count: AtomicUsize,
-    all: AtomicBool,
-    ranges: [PendingRangeSlot; MAX_PENDING_RANGES],
+    state: AtomicU8,
+    ranges: ArrayQueue<PendingRange>,
+    drain_lock: Mutex<()>,
+}
+
+struct DrainInProgress<'a>(&'a AtomicU8);
+
+impl DrainInProgress<'_> {
+    fn begin(state: &AtomicU8) -> DrainInProgress<'_> {
+        let previous = state.fetch_or(DRAIN_IN_PROGRESS, Ordering::AcqRel);
+        debug_assert_eq!(previous & DRAIN_IN_PROGRESS, 0);
+        DrainInProgress(state)
+    }
+}
+
+impl Drop for DrainInProgress<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!DRAIN_IN_PROGRESS, Ordering::Release);
+    }
 }
 
 impl PendingInvalidations {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
-            range_count: AtomicUsize::new(0),
-            all: AtomicBool::new(false),
-            ranges: [const { PendingRangeSlot::new() }; MAX_PENDING_RANGES],
+            state: AtomicU8::new(0),
+            ranges: ArrayQueue::new(MAX_PENDING_RANGES),
+            drain_lock: Mutex::new(()),
         }
     }
 
@@ -115,73 +129,91 @@ impl PendingInvalidations {
             return;
         }
 
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            if state & DRAINING != 0 {
-                // Wine invokes memory notifications while holding internal locks.
-                // Never wait for the dispatcher-side drain; a later full flush is
-                // conservative and keeps the callback lock-free.
-                self.all.store(true, Ordering::Release);
-                return;
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                state + WRITER,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(updated) => state = updated,
-            }
-        }
-
-        let index = self.range_count.fetch_add(1, Ordering::Relaxed);
-        if let Some(slot) = self.ranges.get(index) {
-            slot.store(PendingRange { start, end, kind });
-        } else {
+        if self.ranges.push(PendingRange { start, end, kind }).is_err() {
             // A bounded callback path must not allocate or wait while Wine holds
             // its loader locks. Preserve correctness by flushing on the next drain.
-            self.all.store(true, Ordering::Release);
+            self.state.fetch_or(INVALIDATE_ALL, Ordering::Release);
         }
-        self.state.fetch_sub(WRITER, Ordering::Release);
     }
 
     pub(super) fn record_all(&self) {
-        self.all.store(true, Ordering::Release);
+        self.state.fetch_or(INVALIDATE_ALL, Ordering::Release);
     }
 
-    pub(super) fn take(&self) -> Option<PendingInvalidationAction> {
-        self.state
-            .compare_exchange(0, DRAINING, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-
-        let all = self.all.swap(false, Ordering::AcqRel);
-        let count = self.range_count.swap(0, Ordering::Relaxed);
-        let mut ranges = Vec::with_capacity(count.min(MAX_PENDING_RANGES));
-        if !all {
-            ranges.extend(
-                self.ranges[..count.min(MAX_PENDING_RANGES)]
-                    .iter()
-                    .map(PendingRangeSlot::load),
-            );
+    pub(super) fn drain(&self, mut apply: impl FnMut(PendingInvalidationAction)) {
+        if !self.needs_drain() {
+            return;
         }
-        self.state.store(0, Ordering::Release);
+
+        // Only dispatcher threads take this lock. Wine notification callbacks
+        // remain lock-free, while no dispatcher can enter translated code after
+        // observing an emptied queue but before another dispatcher applies it.
+        let _drain = self.drain_lock.lock();
+        let _in_progress = DrainInProgress::begin(&self.state);
+        while let Some(action) = self.take() {
+            apply(action);
+        }
+    }
+
+    fn needs_drain(&self) -> bool {
+        !self.ranges.is_empty() || self.state.load(Ordering::Acquire) != 0
+    }
+
+    fn take(&self) -> Option<PendingInvalidationAction> {
+        let all = self.state.fetch_and(!INVALIDATE_ALL, Ordering::AcqRel) & INVALIDATE_ALL != 0;
+        let count = self.ranges.len();
+        let mut events = Vec::with_capacity(if all { 0 } else { count * 2 });
+        for _ in 0..count {
+            let Some(range) = self.ranges.pop() else {
+                break;
+            };
+            if !all {
+                events.push(RangeEvent {
+                    position: range.start,
+                    kind: range.kind,
+                    starts: true,
+                });
+                events.push(RangeEvent {
+                    position: range.end,
+                    kind: range.kind,
+                    starts: false,
+                });
+            }
+        }
 
         if all {
             Some(PendingInvalidationAction::All)
         } else {
-            ranges.sort_unstable_by_key(|range| (range.start, range.end));
-            let mut merged: Vec<PendingRange> = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                if let Some(previous) = merged.last_mut()
-                    && previous.end >= range.start
-                {
-                    previous.end = previous.end.max(range.end);
-                    previous.kind = previous.kind.merge(range.kind);
-                } else {
-                    merged.push(range);
+            events.sort_unstable_by_key(|event| event.position);
+            let mut previous = events.first()?.position;
+            let mut active = ActiveInvalidations::default();
+            let mut merged: Vec<PendingRange> = Vec::with_capacity(events.len());
+            let mut index = 0;
+            while index < events.len() {
+                let position = events[index].position;
+                if previous < position {
+                    if let Some(kind) = active.kind() {
+                        if let Some(last) = merged.last_mut()
+                            && last.end == previous
+                            && last.kind == kind
+                        {
+                            last.end = position;
+                        } else {
+                            merged.push(PendingRange {
+                                start: previous,
+                                end: position,
+                                kind,
+                            });
+                        }
+                    }
                 }
+                while index < events.len() && events[index].position == position {
+                    active.update(events[index]);
+                    index += 1;
+                }
+                previous = position;
             }
+            debug_assert!(active.kind().is_none());
             (!merged.is_empty()).then_some(PendingInvalidationAction::Ranges(merged))
         }
     }
@@ -189,7 +221,13 @@ impl PendingInvalidations {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use alloc::sync::Arc;
     use alloc::vec;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use std::thread;
 
     use super::*;
 
@@ -233,18 +271,53 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_kinds_use_the_strongest_invalidation() {
+    fn overlapping_kinds_preserve_exact_invalidation_semantics() {
         let pending = PendingInvalidations::new();
         pending.record_range(0x1000, 0x3000, InvalidationKind::ReusableCode);
         pending.record_range(0x2000, 0x4000, InvalidationKind::Code);
 
         assert_eq!(
             pending.take(),
-            Some(PendingInvalidationAction::Ranges(vec![PendingRange {
-                start: 0x1000,
-                end: 0x4000,
-                kind: InvalidationKind::Code,
-            }]))
+            Some(PendingInvalidationAction::Ranges(vec![
+                PendingRange {
+                    start: 0x1000,
+                    end: 0x2000,
+                    kind: InvalidationKind::ReusableCode,
+                },
+                PendingRange {
+                    start: 0x2000,
+                    end: 0x4000,
+                    kind: InvalidationKind::Code,
+                },
+            ]))
+        );
+    }
+
+    #[test]
+    fn engine_and_reusable_overlap_requires_non_reusable_frontend_invalidation() {
+        let pending = PendingInvalidations::new();
+        pending.record_range(0x1000, 0x3000, InvalidationKind::Engine);
+        pending.record_range(0x2000, 0x4000, InvalidationKind::ReusableCode);
+
+        assert_eq!(
+            pending.take(),
+            Some(PendingInvalidationAction::Ranges(vec![
+                PendingRange {
+                    start: 0x1000,
+                    end: 0x2000,
+                    kind: InvalidationKind::Engine,
+                },
+                PendingRange {
+                    start: 0x2000,
+                    end: 0x3000,
+                    kind: InvalidationKind::Code,
+                },
+                PendingRange {
+                    start: 0x3000,
+                    end: 0x4000,
+                    kind: InvalidationKind::ReusableCode,
+                },
+            ]))
         );
     }
 
@@ -259,13 +332,79 @@ mod tests {
     }
 
     #[test]
-    fn record_during_drain_falls_back_to_full_invalidation() {
+    fn drain_processes_notifications_arriving_during_invalidation() {
         let pending = PendingInvalidations::new();
-        pending.state.store(DRAINING, Ordering::Relaxed);
         pending.record_range(0x1000, 0x2000, InvalidationKind::Code);
-        pending.state.store(0, Ordering::Release);
 
-        assert_eq!(pending.take(), Some(PendingInvalidationAction::All));
+        let mut actions = 0;
+        pending.drain(|_| {
+            actions += 1;
+            if actions == 1 {
+                pending.record_range(0x3000, 0x4000, InvalidationKind::Code);
+            }
+        });
+
+        assert_eq!(actions, 2);
+        assert_eq!(pending.take(), None);
+    }
+
+    #[test]
+    fn active_drain_keeps_an_empty_queue_on_the_slow_path() {
+        let pending = PendingInvalidations::new();
+        pending.record_range(0x1000, 0x2000, InvalidationKind::Code);
+
+        pending.drain(|_| {
+            assert!(pending.ranges.is_empty());
+            assert!(pending.needs_drain());
+        });
+
+        assert!(!pending.needs_drain());
+    }
+
+    #[test]
+    fn concurrent_record_and_take_preserves_every_range() {
+        const PRODUCERS: usize = 4;
+        const RANGES_PER_PRODUCER: usize = 512;
+
+        let pending = Arc::new(PendingInvalidations::new());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut producers = Vec::new();
+        for producer in 0..PRODUCERS {
+            let pending = Arc::clone(&pending);
+            let completed = Arc::clone(&completed);
+            producers.push(thread::spawn(move || {
+                for index in 0..RANGES_PER_PRODUCER {
+                    let id = producer * RANGES_PER_PRODUCER + index;
+                    let start = (id as u64) << 13;
+                    pending.record_range(start, start + 0x1000, InvalidationKind::Code);
+                }
+                completed.fetch_add(1, Ordering::Release);
+            }));
+        }
+
+        let mut observed = 0;
+        while completed.load(Ordering::Acquire) != PRODUCERS {
+            if let Some(action) = pending.take() {
+                match action {
+                    PendingInvalidationAction::Ranges(ranges) => observed += ranges.len(),
+                    PendingInvalidationAction::All => {
+                        panic!("bounded producer set must not overflow")
+                    }
+                }
+            }
+            thread::yield_now();
+        }
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        while let Some(action) = pending.take() {
+            match action {
+                PendingInvalidationAction::Ranges(ranges) => observed += ranges.len(),
+                PendingInvalidationAction::All => panic!("bounded producer set must not overflow"),
+            }
+        }
+
+        assert_eq!(observed, PRODUCERS * RANGES_PER_PRODUCER);
     }
 
     #[test]
