@@ -181,7 +181,7 @@ fn translation_options() -> TranslationOptions {
         ..backend_aarch64::SemanticPolicy::precise()
     };
     TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
+        tso_mode: configured_tso_mode(),
         tsc: configured_tsc_clock(semantics.scale_small_tsc),
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
@@ -189,6 +189,22 @@ fn translation_options() -> TranslationOptions {
         callret_guard_pages: true,
         semantics,
         ..TranslationOptions::default()
+    }
+}
+
+fn configured_tso_mode() -> TsoMode {
+    let is_wine = ntdll::uses_wine_synchronous_notifications();
+    // Native Windows owns the process memory model. Wine exposes an explicit
+    // negotiation API, so relaxed accesses are valid only when it succeeds.
+    let hardware_tso = is_wine && ntdll::enable_wine_hardware_tso();
+    tso_mode_for_platform(is_wine, hardware_tso)
+}
+
+const fn tso_mode_for_platform(is_wine: bool, hardware_tso: bool) -> TsoMode {
+    if is_wine && !hardware_tso {
+        TsoMode::AcqRel
+    } else {
+        TsoMode::Relaxed
     }
 }
 
@@ -212,4 +228,26 @@ fn read_host_counter_hz() -> u32 {
         );
     }
     value.min(u32::MAX as u64) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use backend_aarch64::TsoMode;
+
+    use super::tso_mode_for_platform;
+
+    #[test]
+    fn wine_requires_tso_emulation_without_host_support() {
+        assert_eq!(tso_mode_for_platform(true, false), TsoMode::AcqRel);
+    }
+
+    #[test]
+    fn hardware_tso_keeps_relaxed_memory_operations() {
+        assert_eq!(tso_mode_for_platform(true, true), TsoMode::Relaxed);
+    }
+
+    #[test]
+    fn native_windows_uses_its_process_memory_model() {
+        assert_eq!(tso_mode_for_platform(false, false), TsoMode::Relaxed);
+    }
 }

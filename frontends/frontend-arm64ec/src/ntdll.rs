@@ -26,6 +26,9 @@ const CURRENT_THREAD: *mut c_void = (usize::MAX - 1) as *mut c_void;
 const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
 const THREAD_BASIC_INFORMATION_CLASS: u32 = 0;
 const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0;
+// Wine exposes the same private process-information contract used by FEX.
+// A successful request switches the current host process to hardware TSO.
+const PROCESS_FEX_HARDWARE_TSO_INFORMATION_CLASS: u32 = 2000;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
 const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
@@ -57,6 +60,19 @@ fn memory_notification_model() -> MemoryNotificationModel {
 
 pub(crate) fn uses_wine_synchronous_notifications() -> bool {
     memory_notification_model() == MemoryNotificationModel::WineSynchronous
+}
+
+pub(crate) fn enable_wine_hardware_tso() -> bool {
+    debug_assert!(uses_wine_synchronous_notifications());
+    let enabled = 1_u32;
+    unsafe {
+        NtSetInformationProcess(
+            CURRENT_PROCESS,
+            PROCESS_FEX_HARDWARE_TSO_INFORMATION_CLASS,
+            ptr::from_ref(&enabled).cast_mut().cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -817,6 +833,12 @@ unsafe extern "system" {
         source: *const c_void,
         size: usize,
         written: *mut usize,
+    ) -> i32;
+    fn NtSetInformationProcess(
+        process: *mut c_void,
+        information_class: u32,
+        information: *mut c_void,
+        information_size: u32,
     ) -> i32;
     fn NtTerminateProcess(process: *mut c_void, status: i32) -> i32;
     fn NtClose(handle: *mut c_void) -> i32;
