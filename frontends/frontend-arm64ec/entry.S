@@ -21,6 +21,10 @@
 .equ CALLBACK_FAST_HOST, 0x510
 .equ MXCSR_DEFAULT, 0x1f80
 
+// Compiled-entry live-in; must match backend_aarch64::shared::abi::CALLRET_SP.
+// Once loaded, keep this value live until control transfers back to JIT code.
+JIT_CALLRET_SP .req x17
+
 #ifdef __arm64ec__
 .macro native_func name
 .global "#\name"
@@ -176,12 +180,12 @@ cross86_shadow_candidate:
   cmp x16, x10
   b.ne cross86_shadow_rsp_miss
   ldr x28, [x15, #0x30]
-  ldr x17, [x28, #CALLRET_STACK_PTR]
-  ldp x11, x13, [x17]
+  ldr JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
+  ldp x11, x13, [JIT_CALLRET_SP]
   cmp x11, x9
   b.ne cross86_shadow_rip_miss
-  add x17, x17, #16
-  str x17, [x28, #CALLRET_STACK_PTR]
+  add JIT_CALLRET_SP, JIT_CALLRET_SP, #16
+  str JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
   mov x8, x0
   str xzr, [x15, #0x50]
   mov w16, #1
@@ -209,7 +213,7 @@ cross86_cached_candidate:
   ldr x16, [x15, #0x20]
   ldr w16, [x16]
   cbnz w16, cross86_cached_miss
-  ldr x17, [x28, #CALLRET_STACK_PTR]
+  ldr JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
   str xzr, [x15, #0x50]
   mov w16, #1
   strh w16, [x15]
@@ -256,7 +260,7 @@ cross86_callback_candidate:
   mov sp, x16
   sub sp, sp, #HOST_SAVE_FRAME
   str xzr, [sp, #240]
-  ldr x17, [x28, #CALLRET_STACK_PTR]
+  ldr JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
   ldr w10, [x28, #GUEST_FLAGS]
   ubfx w24, w10, #4, #1
   lsl w24, w24, #4
