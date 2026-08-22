@@ -107,7 +107,11 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     pub(super) fn wait_for_event_timeout(&mut self, deadline: ValueId) -> Result<(), CompileError> {
-        self.require_waitpkg()?;
+        // WAITPKG waits may complete early. On hosts without FEAT_WFxT, use that
+        // architecturally permitted fast-return path instead of failing translation.
+        if !self.emitter.config.features.contains(Aarch64Features::WFXT) {
+            return Ok(());
+        }
 
         let input = self.gpr_input(deadline, Width::X64)?;
         let scale = self.emitter.config.deadline_scale;
@@ -127,15 +131,9 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     pub(super) fn waitpkg_hint(&self) -> Result<(), CompileError> {
-        self.require_waitpkg()
-    }
-
-    fn require_waitpkg(&self) -> Result<(), CompileError> {
-        if self.emitter.config.features.contains(Aarch64Features::WFXT) {
-            Ok(())
-        } else {
-            Err(CompileError::MissingHostFeature(Aarch64Features::WFXT))
-        }
+        // UMONITOR and UMWAIT are scheduling hints in this backend. Their
+        // fast-return implementation does not require FEAT_WFxT.
+        Ok(())
     }
 
     fn scale_counter(&mut self, value: Gpr, scale: CounterScale) -> Result<(), CompileError> {

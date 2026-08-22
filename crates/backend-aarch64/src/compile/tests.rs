@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use aarch64_asm::enc;
-use aarch64_codegen::{Aarch64Features, CompileError, CompiledFaultKind, CompiledFlags};
+use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
 use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
@@ -2021,7 +2021,7 @@ fn small_counter_rdtsc_uses_one_power_of_two_scale() {
 }
 
 #[test]
-fn waitpkg_hints_require_wfxt_and_tpause_uses_wfet() {
+fn waitpkg_uses_wfet_when_available_and_fast_returns_without_it() {
     let bytes = &[
         0xf3, 0x48, 0x0f, 0xae, 0xf2, // umonitor rdx
         0xf2, 0x48, 0x0f, 0xae, 0xf1, // umwait rcx
@@ -2049,23 +2049,19 @@ fn waitpkg_hints_require_wfxt_and_tpause_uses_wfet() {
         .unwrap();
     assert_eq!(output.code_words()[wfet_index - 1], enc::clrex());
 
-    let rip = 0x1000;
-    let backend = Aarch64Backend::new(
+    let fallback = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
         HostFeatures::empty(),
         TranslationOptions::default(),
-        runtime::platform::native_platform(),
     );
-    let error = backend
-        .compiler()
-        .compile(CompileRequest::new(rip), &Code { rip, bytes })
-        .expect_err("WAITPKG must be gated by FEAT_WFxT");
-    assert!(matches!(
-        error,
-        crate::BackendError::Codegen {
-            error: CompileError::MissingHostFeature(Aarch64Features::WFXT),
-            ..
-        }
-    ));
+    assert!(
+        !fallback
+            .code_words()
+            .iter()
+            .any(|word| *word & !register_mask == wfet)
+    );
+    assert!(!fallback.code_words().contains(&enc::clrex()));
 }
 
 #[test]
