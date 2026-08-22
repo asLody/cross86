@@ -16928,7 +16928,7 @@ fn vpmaskmov(rng: &mut dyn RngCore, c: Code) -> Instruction {
             Instruction::with3(c, memory, pick_ymm(rng), pick_ymm(rng))
         }
         Code::VEX_Vmaskmovdqu_rDI_xmm_xmm => {
-            Instruction::with3(c, memory, pick_xmm(rng), pick_xmm(rng))
+            Instruction::with_vmaskmovdqu(64, pick_xmm(rng), pick_xmm(rng), Register::None)
         }
         _ => return Instruction::default(),
     }
