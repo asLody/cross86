@@ -110,14 +110,17 @@ impl Process {
                 crate::memory::invalidate_code_range_cache(None);
                 self.engine.invalidate_all();
             }
-            Some(PendingInvalidationAction::Range { start, end, kind }) => {
-                if kind.invalidates_frontend_cache() {
-                    crate::memory::invalidate_code_range_cache(Some((start, end)));
-                }
-                if kind.reusable() {
-                    self.engine.invalidate_guest_range_reusable(start, end);
-                } else {
-                    self.engine.invalidate_guest_range(start, end);
+            Some(PendingInvalidationAction::Ranges(ranges)) => {
+                for range in ranges {
+                    if range.kind.invalidates_frontend_cache() {
+                        crate::memory::invalidate_code_range_cache(Some((range.start, range.end)));
+                    }
+                    if range.kind.reusable() {
+                        self.engine
+                            .invalidate_guest_range_reusable(range.start, range.end);
+                    } else {
+                        self.engine.invalidate_guest_range(range.start, range.end);
+                    }
                 }
             }
             None => {}
