@@ -156,7 +156,7 @@ ExitToX64:
   str lr, [sp, #-8]!
 
 ec_entry cross86_arm64ec_enter
-  mrs x14, nzcv
+  mrs x6, nzcv
   ldr x15, [x18, #0x1788]
 cross86_enter_cookie:
   ldr x12, [x15, #0x50]
@@ -189,7 +189,7 @@ cross86_shadow_candidate:
   mov x23, sp
   mov sp, x12
   ldr x12, [sp, #240]
-  msr nzcv, x14
+  msr nzcv, x6
   br x12
 
 cross86_cached_candidate:
@@ -215,7 +215,7 @@ cross86_cached_candidate:
   strh w16, [x15]
   mov x23, sp
   mov sp, x12
-  msr nzcv, x14
+  msr nzcv, x6
   ldp x9, x24, [sp, #TAIL_FLAGS]
   ldr x10, [sp, #TAIL_FP_STATE]
   lsr x11, x10, #32
@@ -262,7 +262,7 @@ cross86_callback_candidate:
   lsl w24, w24, #4
   ubfx w9, w10, #2, #1
   eor w9, w9, #1
-  msr nzcv, x14
+  msr nzcv, x6
   br x13
 
 cross86_regular_entry:
@@ -288,13 +288,13 @@ cross86_regular_entry:
   ldr w16, [x15, #GUEST_FLAGS]
   mov w10, #0x14
   and w16, w16, w10
-  ubfx x10, x14, #29, #1
+  ubfx x10, x6, #29, #1
   bfi x16, x10, #0, #1
-  ubfx x10, x14, #30, #1
+  ubfx x10, x6, #30, #1
   bfi x16, x10, #6, #1
-  ubfx x10, x14, #31, #1
+  ubfx x10, x6, #31, #1
   bfi x16, x10, #7, #1
-  ubfx x10, x14, #28, #1
+  ubfx x10, x6, #28, #1
   bfi x16, x10, #11, #1
   str w16, [x15, #GUEST_FLAGS]
   stp q0, q1, [x15, #GUEST_XMM + 0x00]
@@ -347,7 +347,7 @@ cross86_dispatch_result:
 
 cross86_dispatch_finished:
   mov x9, x0
-  mov x14, x1
+  mov x6, x1
   b cross86_restore_frame
 
 .global cross86_arm64ec_native_exit
@@ -436,7 +436,7 @@ ExitFunctionSuspendPoint:
   brk #0xcafe
 cross86_no_suspend:
   mov sp, x16
-  cbnz x14, cross86_native_target
+  cbnz x6, cross86_native_target
 
 cross86_exit_to_ec:
   mov x17, x9
