@@ -413,15 +413,12 @@ pub struct CompileConfig {
     prologue_extra_words: usize,
     native_flags: Option<NativeFlags>,
     call_clobbers: CallClobbers,
-    unaligned_atomic_locks: u64,
     host_page_size: u64,
     string_fault_semantics: StringFaultSemantics,
     x87_precision: X87Precision,
     track_x87_exception_status: bool,
     fuse_memory_across_instructions: bool,
     precise_fault_flags: bool,
-    unaligned_atomic_fallbacks: bool,
-    precise_unaligned_atomics: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -517,7 +514,7 @@ impl CounterScale {
 pub struct Aarch64Features(u16);
 
 impl Aarch64Features {
-    pub const BASELINE: Self = Self(0);
+    pub const BASELINE: Self = Self::LSE;
     pub const RCPC: Self = Self(1 << 0);
     pub const RCPC2: Self = Self(1 << 1);
     pub const LSE: Self = Self(1 << 2);
@@ -579,15 +576,12 @@ impl CompileConfig {
                 prologue_extra_words: 0,
                 native_flags: None,
                 call_clobbers: CallClobbers::NONE,
-                unaligned_atomic_locks: 0,
                 host_page_size: 4096,
                 string_fault_semantics: StringFaultSemantics::Architectural,
                 x87_precision: X87Precision::Extended,
                 track_x87_exception_status: true,
                 fuse_memory_across_instructions: false,
                 precise_fault_flags: true,
-                unaligned_atomic_fallbacks: true,
-                precise_unaligned_atomics: true,
             })
         }
     }
@@ -601,12 +595,6 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_call_clobbers(mut self, clobbers: CallClobbers) -> Self {
         self.call_clobbers = self.call_clobbers.union(clobbers);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_unaligned_atomic_locks(mut self, address: u64) -> Self {
-        self.unaligned_atomic_locks = address;
         self
     }
 
@@ -635,18 +623,6 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_precise_fault_flags(mut self, enabled: bool) -> Self {
         self.precise_fault_flags = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_unaligned_atomic_fallbacks(mut self, enabled: bool) -> Self {
-        self.unaligned_atomic_fallbacks = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_precise_unaligned_atomics(mut self, enabled: bool) -> Self {
-        self.precise_unaligned_atomics = enabled;
         self
     }
 

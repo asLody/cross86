@@ -109,8 +109,18 @@ mod imp {
         } else {
             HostFaultKind::Access
         };
-        let recovery_pc = match resolve_fault(backend, host_pc, kind) {
+        let recovery_pc = match resolve_fault(backend, host_pc, kind, ucontext) {
             FaultResolution::Redirect(host_pc) => return write_pc(ucontext, host_pc),
+            FaultResolution::Emulated {
+                host_pc,
+                register,
+                value,
+            } => {
+                if register < 31 {
+                    write_gpr(ucontext, usize::from(register), value);
+                }
+                return write_pc(ucontext, host_pc);
+            }
             FaultResolution::Recover(host_pc) => host_pc,
             FaultResolution::NotFound => host_pc,
         };
@@ -144,6 +154,11 @@ mod imp {
 
     enum FaultResolution {
         Redirect(u64),
+        Emulated {
+            host_pc: u64,
+            register: u8,
+            value: u64,
+        },
         Recover(u64),
         NotFound,
     }
@@ -152,12 +167,25 @@ mod imp {
         backend: &Aarch64Backend,
         host_pc: u64,
         kind: HostFaultKind,
+        ucontext: *mut libc::ucontext_t,
     ) -> FaultResolution {
+        let machine = SignalMachineState { ucontext };
         let mut spins = 0_u8;
         loop {
-            match backend.resolve_fault(host_pc, kind) {
+            match backend.resolve_fault(host_pc, kind, &machine) {
                 FaultAction::Redirect { host_pc } => {
                     return FaultResolution::Redirect(host_pc);
+                }
+                FaultAction::Emulated {
+                    host_pc,
+                    register,
+                    value,
+                } => {
+                    return FaultResolution::Emulated {
+                        host_pc,
+                        register,
+                        value,
+                    };
                 }
                 FaultAction::Recover { state_pc } => {
                     return FaultResolution::Recover(state_pc);
@@ -339,6 +367,15 @@ mod imp {
             context.machine.regs.get(index).copied()
         }
 
+        pub fn write_gpr(context: *mut libc::ucontext_t, index: usize, value: u64) {
+            let Some(context) = (unsafe { context.cast::<UContext>().as_mut() }) else {
+                return;
+            };
+            if let Some(register) = context.machine.regs.get_mut(index) {
+                *register = value;
+            }
+        }
+
         pub fn read_pstate(context: *mut libc::ucontext_t) -> Option<u64> {
             let context = unsafe { context.cast::<UContext>().as_ref()? };
             Some(context.machine.pstate)
@@ -385,7 +422,7 @@ mod imp {
         }
     }
 
-    use platform::{read_gpr, read_pc, read_vector, write_pc};
+    use platform::{read_gpr, read_pc, read_vector, write_gpr, write_pc};
 }
 
 #[cfg(not(all(

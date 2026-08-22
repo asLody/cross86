@@ -87,6 +87,7 @@ impl Aarch64Backend {
         translation_options: TranslationOptions,
         code_heap_platform: CodeHeapPlatform,
     ) -> Self {
+        let host_features = host_features | HostFeatures::REQUIRED;
         Self {
             ctx: BackendContext::new(host_features, translation_options, code_heap_platform),
             stubs: RuntimeStubs::new(host_features),
@@ -153,8 +154,13 @@ impl Aarch64Backend {
         self.ctx.exceptions().site(host_pc)
     }
 
-    /// Classify a faulting generated-code PC before guest-state recovery.
-    pub fn resolve_fault(&self, host_pc: u64, kind: HostFaultKind) -> FaultAction {
-        self.ctx.exceptions().action(host_pc, kind)
+    /// Classify a generated-code fault using captured machine state.
+    pub fn resolve_fault<S: MachineState>(
+        &self,
+        host_pc: u64,
+        kind: HostFaultKind,
+        machine: &S,
+    ) -> FaultAction {
+        self.ctx.exceptions().action(host_pc, kind, machine)
     }
 }

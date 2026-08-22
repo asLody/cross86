@@ -120,7 +120,10 @@ impl Aarch64CompileOutput {
     pub fn atomic_fallback_offset(&self) -> Option<u32> {
         self.atomic_slow_paths
             .iter()
-            .map(|path| path.entry_offset)
+            .filter_map(|path| match path.fallback {
+                super::atomic::AtomicFallback::Redirect { entry_offset, .. } => Some(entry_offset),
+                super::atomic::AtomicFallback::Emulate { .. } => None,
+            })
             .min()
     }
 

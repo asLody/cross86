@@ -1163,6 +1163,16 @@ fn resolve_generated_fault(
     };
     match action {
         FaultAction::Redirect { host_pc } => write_pc_to_ucontext(ucontext, host_pc),
+        FaultAction::Emulated {
+            host_pc,
+            register,
+            value,
+        } => {
+            if register < 31 {
+                write_reg_to_ucontext(ucontext, usize::from(register), value);
+            }
+            write_pc_to_ucontext(ucontext, host_pc)
+        }
         FaultAction::Recover { state_pc } => {
             let _ = write_pc_to_ucontext(ucontext, state_pc);
             false
@@ -1176,10 +1186,20 @@ fn redirect_generated_fault(
     ucontext: *mut libc::ucontext_t,
     kind: HostFaultKind,
 ) -> bool {
-    matches!(
-        generated_fault_action(thread_state, ucontext, kind),
-        Some(FaultAction::Redirect { host_pc }) if write_pc_to_ucontext(ucontext, host_pc)
-    )
+    match generated_fault_action(thread_state, ucontext, kind) {
+        Some(FaultAction::Redirect { host_pc }) => write_pc_to_ucontext(ucontext, host_pc),
+        Some(FaultAction::Emulated {
+            host_pc,
+            register,
+            value,
+        }) => {
+            if register < 31 {
+                write_reg_to_ucontext(ucontext, usize::from(register), value);
+            }
+            write_pc_to_ucontext(ucontext, host_pc)
+        }
+        _ => false,
+    }
 }
 
 fn generated_fault_action(
@@ -1197,10 +1217,13 @@ fn generated_fault_action(
     let action = unsafe {
         // SAFETY: the active backend pointer is published by LinuxHostFaultScope.
         let backend = &*backend_ptr;
+        let machine = SignalMachineState::new(ucontext);
         let mut spins = 0usize;
         loop {
-            match backend.resolve_fault(fault_pc, kind) {
-                action @ (FaultAction::Redirect { .. } | FaultAction::Recover { .. }) => {
+            match backend.resolve_fault(fault_pc, kind, &machine) {
+                action @ (FaultAction::Redirect { .. }
+                | FaultAction::Emulated { .. }
+                | FaultAction::Recover { .. }) => {
                     break action;
                 }
                 FaultAction::Unhandled => return None,

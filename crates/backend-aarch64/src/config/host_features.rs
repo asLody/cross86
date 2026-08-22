@@ -93,3 +93,8 @@ define_host_features! {
     FP16             = 1 << 34;  // FEAT_FP16 vector arithmetic → x86 F16C
     RDSEED           = 1 << 35;  // x86 RDSEED available to the guest
 }
+
+impl HostFeatures {
+    /// Features guaranteed by the minimum supported host CPU profile.
+    pub const REQUIRED: Self = Self::LSE;
+}

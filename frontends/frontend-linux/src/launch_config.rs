@@ -143,14 +143,6 @@ impl LinuxLaunchConfig {
                 .semantics
                 .track_x87_exception_status = enabled;
         }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_UNALIGNED_ATOMIC_FALLBACKS")? {
-            self.translation_options
-                .semantics
-                .unaligned_atomic_fallbacks = enabled;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_UNALIGNED_ATOMICS")? {
-            self.translation_options.semantics.precise_unaligned_atomics = enabled;
-        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")? {
             self.translation_options.semantics.scale_small_tsc = enabled;
         }

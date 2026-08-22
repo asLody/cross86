@@ -889,7 +889,6 @@ impl RuntimeAbi {
         let state_base = gpr(STATE_BASE);
         let config = CompileConfig::new(gprs, vectors, result, state_base)
             .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"))
-            .with_unaligned_atomic_locks(crate::exception::unaligned_atomic_locks())
             .with_string_fault_semantics(string_fault_semantics)
             .with_call_clobbers(CallClobbers::new(
                 register_set::<GprClass>(1 << CALLRET_SP),
@@ -901,9 +900,6 @@ impl RuntimeAbi {
         }
         if features.contains(HostFeatures::RCPC2) {
             codegen_features = codegen_features.union(Aarch64Features::RCPC2);
-        }
-        if features.contains(HostFeatures::LSE) {
-            codegen_features = codegen_features.union(Aarch64Features::LSE);
         }
         if features.contains(HostFeatures::FRINTTS) {
             codegen_features = codegen_features.union(Aarch64Features::FRINTTS);
@@ -1036,32 +1032,26 @@ impl RuntimeAbi {
             &pending_tso_patches,
             code_word_offset,
         )?;
-        let atomic_slow_paths = pending_atomic_slow_paths
-            .into_iter()
-            .map(|path| {
-                let fault = add_word_offset(body_start, path.fault_word_offset())?;
-                let entry = add_word_offset(body_start, path.entry_word_offset())?;
-                let lock_scope = path
-                    .lock_scope()
-                    .map(|scope| {
-                        let start = add_word_offset(body_start, scope.start_word_offset())?;
-                        let end = add_word_offset(body_start, scope.end_word_offset())?;
-                        Ok(super::atomic::LockScope {
-                            start_offset: published_byte_offset(code_word_offset, start)?,
-                            end_offset: published_byte_offset(code_word_offset, end)?,
-                            registers: scope.registers(),
-                            owner_register: scope.owner_register(),
-                        })
-                    })
-                    .transpose()?;
-                Ok(super::atomic::AtomicSlowPath {
-                    fault_offset: published_byte_offset(code_word_offset, fault)?,
+        let mut atomic_slow_paths = Vec::new();
+        for path in pending_atomic_slow_paths {
+            let fault = add_word_offset(body_start, path.fault_word_offset())?;
+            let entry = add_word_offset(body_start, path.entry_word_offset())?;
+            let retry = add_word_offset(body_start, path.retry_word_offset())?;
+            words[retry] = words[fault];
+            atomic_slow_paths.push(super::atomic::AtomicSlowPath {
+                fault_offset: published_byte_offset(code_word_offset, fault)?,
+                fallback: super::atomic::AtomicFallback::Redirect {
                     entry_offset: published_byte_offset(code_word_offset, entry)?,
                     branch_word: enc::b(branch_delta(fault, entry)?),
-                    lock_scope,
-                })
-            })
-            .collect::<Result<Vec<_>, BackendError>>()?;
+                },
+            });
+            atomic_slow_paths.push(super::atomic::AtomicSlowPath {
+                fault_offset: published_byte_offset(code_word_offset, retry)?,
+                fallback: super::atomic::AtomicFallback::Emulate {
+                    instruction: words[retry],
+                },
+            });
+        }
         if let Some(guard) = &guard {
             let mismatch = words.len();
             for &(relative, register) in &guard.mismatches {

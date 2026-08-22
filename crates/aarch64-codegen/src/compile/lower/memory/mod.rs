@@ -16,8 +16,7 @@ use crate::compile::SpillSlot;
 use crate::compile::allocation::Location;
 use crate::compile::output::{
     CompiledAtomicSlowPath, CompiledFault, CompiledFaultKind, CompiledFlagSnapshot,
-    CompiledLockScope, CompiledMemoryFault, CompiledRecoveryValue, CompiledTsoPatch,
-    MemoryAccessKind, RecoveryScalar,
+    CompiledMemoryFault, CompiledRecoveryValue, CompiledTsoPatch, MemoryAccessKind, RecoveryScalar,
 };
 use crate::compile::selection::{
     AddressMode, MemoryAddress, SelectedMemory, narrow_store_input, uses_vector_register,

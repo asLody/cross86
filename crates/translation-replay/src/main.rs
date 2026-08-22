@@ -823,7 +823,6 @@ fn replay_unit(
     }
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
-        config.semantics.precise_unaligned_atomics = false;
         config.semantics.scale_small_tsc = true;
         config.semantics.defer_path_flag_stores = false;
         config.semantics.fuse_memory_across_instructions = true;
@@ -969,11 +968,10 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             precise_faults: config.precise_faults,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            unaligned_atomic_fallbacks: true,
-            precise_unaligned_atomics: true,
             scale_small_tsc: true,
             defer_path_flag_stores: true,
             fuse_memory_across_instructions: config.fuse_memory_across_instructions,
+            ..backend_aarch64::SemanticPolicy::default()
         },
     })
 }

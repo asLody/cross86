@@ -1063,7 +1063,7 @@ fn source_map_is_available_for_signal_recovery() {
 }
 
 #[test]
-fn production_entry_compiles_locked_exchange_add() {
+fn production_entry_registers_locked_exchange_add_probed_handler() {
     let output = compile_with(
         &[
             0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
@@ -1074,36 +1074,43 @@ fn production_entry_compiles_locked_exchange_add() {
         TranslationOptions::default(),
     );
 
-    let patch = output
+    let hot = output
         .atomic_slow_paths
         .first()
-        .expect("LOCK XADD must publish its unaligned fallback");
-    let fault = patch.fault_offset as usize / 4;
+        .expect("LOCK XADD must publish its unaligned hot site");
+    let retry = output
+        .atomic_slow_paths
+        .get(1)
+        .expect("LOCK XADD must publish its probed handler retry");
+    let fault = hot.fault_offset as usize / 4;
     let words = output.code_words();
     assert_eq!(words[fault] & 0x3f20_0000, 0x3820_0000);
     assert_ne!(words[fault - 1] & 0x7f00_0000, 0x3400_0000);
-    assert!(
-        words.iter().any(|word| word & 0xfff8_0000 == 0x3600_0000),
-        "unaligned LOCK fallback must test the tagged lock pointer's bit zero"
+    assert!(matches!(
+        hot.fallback,
+        super::atomic::AtomicFallback::Redirect { .. }
+    ));
+    assert!(matches!(
+        retry.fallback,
+        super::atomic::AtomicFallback::Emulate { instruction } if instruction == words[fault]
+    ));
+    assert!(output.atomic_fallback_offset().is_some());
+}
+
+#[test]
+fn byte_lock_needs_no_alignment_fallback() {
+    let output = compile_with(
+        &[
+            0xbe, 0x01, 0x00, 0x00, 0x00, // mov esi, 1
+            0xf0, 0x41, 0x0f, 0xc0, 0x37, // lock xadd byte ptr [r15], sil
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions::default(),
     );
-    let tbz_operands = (0x3fff << 5) | 0x1f;
-    let granule_test = enc::tbz(0, 4, 0, 0) & !tbz_operands;
-    assert!(
-        words
-            .iter()
-            .any(|word| word & !tbz_operands == granule_test),
-        "unaligned LOCK fallback must test granule bit four"
-    );
-    let page_shift = ((runtime::platform::native_platform().page_size)() as u64).trailing_zeros();
-    let page_test = enc::tbz(page_shift >> 5, page_shift & 31, 0, 0) & !tbz_operands;
-    assert!(
-        words.iter().any(|word| word & !tbz_operands == page_test),
-        "unaligned LOCK fallback must test the host page bit"
-    );
-    assert!(
-        words.iter().all(|word| word & 0xfff8_0000 != 0xb600_0000),
-        "unaligned LOCK fallback must not test bit 32 when releasing a tagged lock"
-    );
+
+    assert!(output.atomic_slow_paths.is_empty());
+    assert_eq!(output.atomic_fallback_offset(), None);
 }
 
 #[test]
@@ -1123,7 +1130,7 @@ fn production_entry_compiles_locked_compare_exchange() {
 }
 
 #[test]
-fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
+fn unaligned_atomic_fallbacks_are_independent_of_semantic_profile() {
     let bytes = &[
         0xbe, 0x01, 0x00, 0x00, 0xc0, // mov esi, 0xc0000001
         0xf0, 0x41, 0x0f, 0xc1, 0x37, // lock xadd dword ptr [r15], esi
@@ -1143,23 +1150,11 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
             ..TranslationOptions::default()
         },
     );
-    let mut opt_out_options = TranslationOptions {
-        semantics: crate::SemanticPolicy::performance(),
-        ..TranslationOptions::default()
-    };
-    opt_out_options.semantics.unaligned_atomic_fallbacks = false;
-    let opt_out = compile_with(
-        bytes,
-        CompileRequest::new(0x1000),
-        HostFeatures::LSE,
-        opt_out_options,
-    );
-
     assert!(!precise.atomic_slow_paths.is_empty());
     assert!(!performance.atomic_slow_paths.is_empty());
-    assert!(opt_out.atomic_slow_paths.is_empty());
-    assert!(performance.code_words().len() < precise.code_words().len());
-    assert!(opt_out.code_words().len() < performance.code_words().len());
+    assert_eq!(performance.code_words().len(), precise.code_words().len());
+    assert!(precise.atomic_fallback_offset().is_some());
+    assert!(performance.atomic_fallback_offset().is_some());
 
     let registers = 0x1f | (0x1f << 5) | (0x1f << 10);
     let ldaxp = enc::ldaxp(1, 0, 0, 0) & !registers;
@@ -1169,7 +1164,7 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
             .iter()
             .any(|word| *word & !registers == ldaxp)
     };
-    assert!(has_covering_exclusive(&precise));
+    assert!(!has_covering_exclusive(&precise));
     assert!(!has_covering_exclusive(&performance));
 }
 
@@ -1199,6 +1194,43 @@ fn arm64ec_atomic_burst_compiles_with_constrained_scratch() {
         HostFeatures::empty(),
         options,
     );
+
+    assert!(!output.atomic_slow_paths.is_empty());
+}
+
+#[cfg(feature = "arm64ec-abi-test")]
+#[test]
+fn arm64ec_atomic_exchange_compiles_under_live_state_pressure() {
+    // Reduced from a Black Myth: Wukong startup block. The instructions after
+    // XCHG keep enough pending guest state live to exhaust the fixed GPR scratch
+    // bank while the unaligned atomic fallback is being prepared.
+    let bytes = [
+        0x48, 0x99, 0x48, 0x8b, 0x7c, 0x14, 0x08, 0x48, 0x63, 0xed, 0xc0, 0xea, 0x23, 0x0f, 0x8a,
+        0x34, 0xc9, 0x18, 0x00, 0x48, 0x81, 0xc6, 0x04, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24,
+        0x00, 0x98, 0xd0, 0x02, 0x9a, 0x68, 0x22, 0xf0, 0x11, 0x7f, 0x45, 0x33, 0xc8, 0xbd, 0x24,
+        0x66, 0x01, 0x07, 0x48, 0xff, 0x84, 0x6c, 0xbc, 0x33, 0xfd, 0xf1, 0x41, 0x81, 0xe9, 0x99,
+        0x98, 0xad, 0xbe, 0x0f, 0xb7, 0xbc, 0x2c, 0xde, 0x99, 0xfe, 0xf8, 0x40, 0x28, 0xbc, 0x2c,
+        0xe5, 0x99, 0xfe, 0xf8, 0x41, 0xd1, 0xc1, 0xc0, 0xbc, 0x2c, 0xe0, 0x99, 0xfe, 0xf8, 0x65,
+        0x40, 0x0f, 0xbe, 0xd7, 0x41, 0x81, 0xd9, 0x97, 0x5d, 0x19, 0xa2, 0x80, 0xf2, 0x2b, 0x8b,
+        0xca, 0x41, 0xd1, 0xc1, 0x41, 0xf7, 0xd1, 0xbb, 0xac, 0x70, 0x29, 0x1c, 0x28, 0xbc, 0x2c,
+        0xe4, 0x99, 0xfe, 0xf8, 0x86, 0xbc, 0x6c, 0xc5, 0x33, 0xfd, 0xf1, 0x4c, 0x89, 0x84, 0x2c,
+        0xe4, 0x99, 0xfe, 0xf8, 0x48, 0xf7, 0xd5, 0x81, 0xe2, 0x83, 0xc9, 0x2a, 0xf4,
+    ];
+    let backend = Aarch64Backend::new(
+        HostFeatures::LSE,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let output = backend
+        .compiler()
+        .compile(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &bytes,
+            },
+        )
+        .expect("ARM64EC atomic fallback must survive full live-state pressure");
 
     assert!(!output.atomic_slow_paths.is_empty());
 }

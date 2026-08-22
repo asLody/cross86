@@ -71,8 +71,24 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
     };
 
     let state_pc = loop {
-        match process.backend.resolve_fault(native.pc, fault_kind) {
+        let action = process.backend.resolve_fault(
+            native.pc,
+            fault_kind,
+            &NativeMachine { context: native },
+        );
+        match action {
             FaultAction::Redirect { host_pc } => {
+                native.pc = host_pc;
+                return true;
+            }
+            FaultAction::Emulated {
+                host_pc,
+                register,
+                value,
+            } => {
+                if let Some(target) = native.x.get_mut(usize::from(register)) {
+                    *target = value;
+                }
                 native.pc = host_pc;
                 return true;
             }

@@ -430,24 +430,6 @@ impl ScalarSize {
         }
     }
 
-    pub(super) const fn operand_mask(self) -> Option<i64> {
-        match self {
-            Self::Byte => Some(0xff),
-            Self::Word => Some(0xffff),
-            Self::Dword => Some(0xffff_ffff),
-            Self::Qword => None,
-        }
-    }
-
-    pub(super) const fn insert_mask(self) -> i64 {
-        match self {
-            Self::Byte => 0xff,
-            Self::Word => 0xffff,
-            Self::Dword => 0xffff_ffff,
-            Self::Qword => -1,
-        }
-    }
-
     pub(super) const fn vector_lanes(self) -> u8 {
         match self {
             Self::Byte => 16,
@@ -597,20 +579,6 @@ impl ScalarSize {
         }
     }
 
-    pub(super) fn load_exclusive(
-        self,
-        writer: &mut CodeWriter<'_>,
-        old: Gpr,
-        base: Gpr,
-    ) -> Result<(), AssembleError> {
-        match self {
-            Self::Byte => jit!(writer; ldaxrb W(old.index()), X(base.index())),
-            Self::Word => jit!(writer; ldaxrh W(old.index()), X(base.index())),
-            Self::Dword => jit!(writer; ldaxr W(old.index()), X(base.index())),
-            Self::Qword => jit!(writer; ldaxr X(old.index()), X(base.index())),
-        }
-    }
-
     pub(super) fn compare_exchange(
         self,
         writer: &mut CodeWriter<'_>,
@@ -648,23 +616,6 @@ impl ScalarSize {
         }
     }
 
-    pub(super) fn difference(
-        self,
-        writer: &mut CodeWriter<'_>,
-        result: Gpr,
-        lhs: Gpr,
-        rhs: Gpr,
-    ) -> Result<(), AssembleError> {
-        match self {
-            Self::Byte | Self::Word | Self::Dword => jit!(writer;
-                eor W(result.index()), W(lhs.index()), W(rhs.index())
-            ),
-            Self::Qword => jit!(writer;
-                eor X(result.index()), X(lhs.index()), X(rhs.index())
-            ),
-        }
-    }
-
     pub(super) fn compare(
         self,
         writer: &mut CodeWriter<'_>,
@@ -676,29 +627,6 @@ impl ScalarSize {
                 jit!(writer; cmp W(lhs.index()), W(rhs.index()))
             }
             Self::Qword => jit!(writer; cmp X(lhs.index()), X(rhs.index())),
-        }
-    }
-
-    pub(super) fn store_exclusive(
-        self,
-        writer: &mut CodeWriter<'_>,
-        status: Gpr,
-        value: Gpr,
-        base: Gpr,
-    ) -> Result<(), AssembleError> {
-        match self {
-            Self::Byte => jit!(writer;
-                stlxrb W(value.index()), X(base.index()), W(status.index())
-            ),
-            Self::Word => jit!(writer;
-                stlxrh W(value.index()), X(base.index()), W(status.index())
-            ),
-            Self::Dword => jit!(writer;
-                stlxr W(value.index()), X(base.index()), W(status.index())
-            ),
-            Self::Qword => jit!(writer;
-                stlxr X(value.index()), X(base.index()), W(status.index())
-            ),
         }
     }
 
@@ -727,41 +655,6 @@ impl ScalarSize {
                 jit!(writer; mvn W(result.index()), W(input.index()))
             }
             Self::Qword => jit!(writer; mvn X(result.index()), X(input.index())),
-        }
-    }
-
-    pub(super) fn combine(
-        self,
-        writer: &mut CodeWriter<'_>,
-        operation: AtomicOp,
-        result: Gpr,
-        lhs: Gpr,
-        rhs: Gpr,
-    ) -> Result<(), AssembleError> {
-        macro_rules! emit {
-            ($register:ident) => {
-                match operation {
-                    AtomicOp::Add => jit!(writer;
-                        add $register(result.index()), $register(lhs.index()), $register(rhs.index())
-                    ),
-                    AtomicOp::Sub => jit!(writer;
-                        sub $register(result.index()), $register(lhs.index()), $register(rhs.index())
-                    ),
-                    AtomicOp::And => jit!(writer;
-                        and $register(result.index()), $register(lhs.index()), $register(rhs.index())
-                    ),
-                    AtomicOp::Or => jit!(writer;
-                        orr $register(result.index()), $register(lhs.index()), $register(rhs.index())
-                    ),
-                    AtomicOp::Xor => jit!(writer;
-                        eor $register(result.index()), $register(lhs.index()), $register(rhs.index())
-                    ),
-                }
-            };
-        }
-        match self {
-            Self::Byte | Self::Word | Self::Dword => emit!(W),
-            Self::Qword => emit!(X),
         }
     }
 

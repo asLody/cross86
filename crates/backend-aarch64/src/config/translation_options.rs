@@ -208,10 +208,6 @@ pub struct SemanticPolicy {
     pub deliver_pending_x87_exceptions: bool,
     /// Track arithmetic exception flags in the guest x87 status word.
     pub track_x87_exception_status: bool,
-    /// Emit software fallbacks for unaligned x86 LOCK operations.
-    pub unaligned_atomic_fallbacks: bool,
-    /// Preserve atomic interoperability with overlapping aligned or cross-line operations.
-    pub precise_unaligned_atomics: bool,
     /// Scale low-frequency architectural counters to at least a conventional guest TSC rate.
     pub scale_small_tsc: bool,
     /// Defer auxiliary flag publication onto only the branch paths that consume it.
@@ -229,8 +225,6 @@ impl SemanticPolicy {
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            unaligned_atomic_fallbacks: true,
-            precise_unaligned_atomics: true,
             scale_small_tsc: true,
             defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
@@ -245,8 +239,6 @@ impl SemanticPolicy {
             observed_imul_parity: true,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            unaligned_atomic_fallbacks: true,
-            precise_unaligned_atomics: true,
             scale_small_tsc: true,
             defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
@@ -261,8 +253,6 @@ impl SemanticPolicy {
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: false,
             track_x87_exception_status: false,
-            unaligned_atomic_fallbacks: true,
-            precise_unaligned_atomics: false,
             scale_small_tsc: true,
             defer_path_flag_stores: false,
             fuse_memory_across_instructions: true,

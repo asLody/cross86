@@ -1,11 +1,12 @@
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 use runtime::code::{CodeHeapPlatform, HostAddr, patch_code_word};
 
-use crate::compile::atomic::AtomicSlowPath;
+use crate::compile::atomic::{AtomicFallback, AtomicSlowPath};
 use crate::recovery::MachineState;
 
-use super::FaultAction;
+use super::{FaultAction, HostFaultKind, UNALIGNED_ATOMIC_LOCKS};
 
 const ACTIVE: u8 = 0;
 const PATCHING: u8 = 1;
@@ -15,25 +16,29 @@ const PATCH_AFTER: u64 = 32;
 #[derive(Debug)]
 pub(super) struct AtomicSite {
     fault_pc: u64,
-    entry_pc: u64,
-    branch_word: u32,
-    lock_scope: Option<LockScope>,
+    fallback: SiteFallback,
     state: AtomicU8,
     faults: AtomicU64,
 }
 
 impl AtomicSite {
     pub(super) fn new(host_entry: u64, slow_path: AtomicSlowPath) -> Option<Self> {
+        let fault_pc = host_entry.checked_add(u64::from(slow_path.fault_offset))?;
+        let fallback = match slow_path.fallback {
+            AtomicFallback::Emulate { instruction } => {
+                SiteFallback::Emulate(AtomicInstruction::decode(instruction)?)
+            }
+            AtomicFallback::Redirect {
+                entry_offset,
+                branch_word,
+            } => SiteFallback::Redirect {
+                entry_pc: host_entry.checked_add(u64::from(entry_offset))?,
+                branch_word,
+            },
+        };
         Some(Self {
-            fault_pc: host_entry.checked_add(u64::from(slow_path.fault_offset))?,
-            entry_pc: host_entry.checked_add(u64::from(slow_path.entry_offset))?,
-            branch_word: slow_path.branch_word,
-            lock_scope: slow_path.lock_scope.map(|scope| LockScope {
-                start_pc: host_entry.wrapping_add(u64::from(scope.start_offset)),
-                end_pc: host_entry.wrapping_add(u64::from(scope.end_offset)),
-                registers: scope.registers,
-                owner_register: scope.owner_register,
-            }),
+            fault_pc,
+            fallback,
             state: AtomicU8::new(ACTIVE),
             faults: AtomicU64::new(0),
         })
@@ -43,47 +48,44 @@ impl AtomicSite {
         self.fault_pc
     }
 
-    pub(super) fn contains_lock_scope(&self, host_pc: u64) -> bool {
-        self.lock_scope.is_some_and(|scope| scope.contains(host_pc))
-    }
-
-    pub(super) fn release_locks<S: MachineState>(&self, host_pc: u64, machine: &S) {
-        let Some(scope) = self.lock_scope.filter(|scope| scope.contains(host_pc)) else {
-            return;
-        };
-        let Some(owner) = machine.gpr(scope.owner_register) else {
-            return;
-        };
-        for register in scope.registers {
-            let Some(tagged) = machine.gpr(register) else {
-                continue;
+    pub(super) fn resolve(
+        &self,
+        kind: HostFaultKind,
+        platform: &CodeHeapPlatform,
+        machine: &dyn MachineState,
+    ) -> FaultAction {
+        if kind != HostFaultKind::Alignment {
+            return FaultAction::Recover {
+                state_pc: self.fault_pc,
             };
-            if tagged & 1 == 0 {
-                continue;
-            }
-            let lock = (tagged & !1) as *const core::sync::atomic::AtomicU64;
-            unsafe {
-                // SAFETY: tagged lock pointers come from the process-lifetime lock table.
-                let _ = (*lock).compare_exchange(owner, 0, Ordering::Release, Ordering::Relaxed);
-            }
         }
-    }
-
-    pub(super) fn resolve(&self, platform: &CodeHeapPlatform) -> FaultAction {
+        let SiteFallback::Redirect {
+            entry_pc,
+            branch_word,
+        } = self.fallback
+        else {
+            let SiteFallback::Emulate(instruction) = self.fallback else {
+                unreachable!();
+            };
+            let Some((register, value)) = instruction.emulate(machine) else {
+                return FaultAction::Unhandled;
+            };
+            return FaultAction::Emulated {
+                host_pc: self.fault_pc.wrapping_add(4),
+                register,
+                value,
+            };
+        };
         match self.state.load(Ordering::Acquire) {
             PATCHED => {
-                return FaultAction::Redirect {
-                    host_pc: self.entry_pc,
-                };
+                return FaultAction::Redirect { host_pc: entry_pc };
             }
             PATCHING => return FaultAction::Busy,
             ACTIVE => {}
             _ => return FaultAction::Unhandled,
         }
         if self.faults.fetch_add(1, Ordering::Relaxed) + 1 < PATCH_AFTER {
-            return FaultAction::Redirect {
-                host_pc: self.entry_pc,
-            };
+            return FaultAction::Redirect { host_pc: entry_pc };
         }
         if self
             .state
@@ -92,25 +94,330 @@ impl AtomicSite {
         {
             return FaultAction::Busy;
         }
-        patch_code_word(platform, HostAddr::new(self.fault_pc), self.branch_word);
+        patch_code_word(platform, HostAddr::new(self.fault_pc), branch_word);
         self.state.store(PATCHED, Ordering::Release);
-        FaultAction::Redirect {
-            host_pc: self.entry_pc,
+        FaultAction::Redirect { host_pc: entry_pc }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum SiteFallback {
+    // Registered only for the retry after cold write-permission probes.
+    Emulate(AtomicInstruction),
+    Redirect { entry_pc: u64, branch_word: u32 },
+}
+
+#[derive(Copy, Clone, Debug)]
+enum AtomicInstruction {
+    Rmw {
+        size: AtomicSize,
+        operation: AtomicOperation,
+        source: u8,
+        result: u8,
+        address: u8,
+    },
+    CompareExchange {
+        size: AtomicSize,
+        expected: u8,
+        replacement: u8,
+        address: u8,
+    },
+}
+
+impl AtomicInstruction {
+    const CAS_MASK: u32 = 0x3fe0_fc00;
+    const CAS: u32 = 0x08e0_fc00;
+    const RMW_MASK: u32 = 0x3b20_0c00;
+    const RMW: u32 = 0x3820_0000;
+
+    fn decode(instruction: u32) -> Option<Self> {
+        let size = AtomicSize::decode(instruction >> 30)?;
+        let address = ((instruction >> 5) & 0x1f) as u8;
+        if instruction & Self::CAS_MASK == Self::CAS {
+            return Some(Self::CompareExchange {
+                size,
+                expected: ((instruction >> 16) & 0x1f) as u8,
+                replacement: (instruction & 0x1f) as u8,
+                address,
+            });
+        }
+        if instruction & Self::RMW_MASK != Self::RMW {
+            return None;
+        }
+        let operation = match (instruction >> 12) & 0xf {
+            0 => AtomicOperation::Add,
+            1 => AtomicOperation::Clear,
+            2 => AtomicOperation::Xor,
+            3 => AtomicOperation::Set,
+            8 => AtomicOperation::Swap,
+            _ => return None,
+        };
+        Some(Self::Rmw {
+            size,
+            operation,
+            source: ((instruction >> 16) & 0x1f) as u8,
+            result: (instruction & 0x1f) as u8,
+            address,
+        })
+    }
+
+    fn emulate(self, machine: &dyn MachineState) -> Option<(u8, u64)> {
+        let (size, address, result, update) = match self {
+            Self::Rmw {
+                size,
+                operation,
+                source,
+                result,
+                address,
+            } => (
+                size,
+                machine_gpr(machine, address)?,
+                result,
+                AtomicUpdate::Rmw {
+                    operation,
+                    source: machine_gpr(machine, source)? & size.mask(),
+                },
+            ),
+            Self::CompareExchange {
+                size,
+                expected,
+                replacement,
+                address,
+            } => (
+                size,
+                machine_gpr(machine, address)?,
+                expected,
+                AtomicUpdate::CompareExchange {
+                    expected: machine_gpr(machine, expected)? & size.mask(),
+                    replacement: machine_gpr(machine, replacement)? & size.mask(),
+                },
+            ),
+        };
+        let value = emulate_memory(address, size, update)?;
+        Some((result, value))
+    }
+}
+
+fn machine_gpr(machine: &dyn MachineState, index: u8) -> Option<u64> {
+    if index == 31 {
+        Some(0)
+    } else {
+        machine.gpr(index)
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum AtomicSize {
+    Byte,
+    Word,
+    Dword,
+    Qword,
+}
+
+impl AtomicSize {
+    const fn decode(encoded: u32) -> Option<Self> {
+        match encoded & 3 {
+            0 => Some(Self::Byte),
+            1 => Some(Self::Word),
+            2 => Some(Self::Dword),
+            3 => Some(Self::Qword),
+            _ => None,
+        }
+    }
+
+    const fn bytes(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 2,
+            Self::Dword => 4,
+            Self::Qword => 8,
+        }
+    }
+
+    const fn mask(self) -> u64 {
+        match self {
+            Self::Byte => u8::MAX as u64,
+            Self::Word => u16::MAX as u64,
+            Self::Dword => u32::MAX as u64,
+            Self::Qword => u64::MAX,
         }
     }
 }
 
 #[derive(Copy, Clone, Debug)]
-struct LockScope {
-    start_pc: u64,
-    end_pc: u64,
-    registers: [u8; 2],
-    owner_register: u8,
+enum AtomicOperation {
+    Add,
+    Clear,
+    Xor,
+    Set,
+    Swap,
 }
 
-impl LockScope {
-    const fn contains(self, host_pc: u64) -> bool {
-        host_pc >= self.start_pc && host_pc < self.end_pc
+#[derive(Copy, Clone, Debug)]
+enum AtomicUpdate {
+    Rmw {
+        operation: AtomicOperation,
+        source: u64,
+    },
+    CompareExchange {
+        expected: u64,
+        replacement: u64,
+    },
+}
+
+impl AtomicUpdate {
+    fn desired(self, old: u64, mask: u64) -> Option<u64> {
+        match self {
+            Self::Rmw { operation, source } => Some(match operation {
+                AtomicOperation::Add => old.wrapping_add(source) & mask,
+                AtomicOperation::Clear => old & !source,
+                AtomicOperation::Xor => old ^ source,
+                AtomicOperation::Set => old | source,
+                AtomicOperation::Swap => source,
+            }),
+            Self::CompareExchange {
+                expected,
+                replacement,
+            } => (old == expected).then_some(replacement),
+        }
+    }
+}
+
+fn emulate_memory(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    let bytes = size.bytes();
+    let lane = usize::try_from(address & 15).ok()?;
+    if lane + bytes <= 16 {
+        return emulate_covering(address, size, update);
+    }
+    emulate_split(address, size, update)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    let base = usize::try_from(address & !15).ok()?;
+    let shift = u32::try_from((address & 15) * 8).ok()?;
+    let value_mask = u128::from(size.mask());
+    let field_mask = value_mask << shift;
+    let mut container = compare_exchange_128(base, 0, 0);
+    loop {
+        let old = ((container & field_mask) >> shift) as u64;
+        let Some(updated) = update.desired(old, size.mask()) else {
+            return Some(old);
+        };
+        let desired = (container & !field_mask) | (u128::from(updated) << shift);
+        let actual = compare_exchange_128(base, container, desired);
+        if actual == container {
+            return Some(old);
+        }
+        container = actual;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn compare_exchange_128(address: usize, expected: u128, desired: u128) -> u128 {
+    let mut expected_low = expected as u64;
+    let mut expected_high = (expected >> 64) as u64;
+    let desired_low = desired as u64;
+    let desired_high = (desired >> 64) as u64;
+    unsafe {
+        // SAFETY: callers provide a 16-byte aligned mapped address. CASPAL is
+        // available because handler emulation is registered only for LSE code.
+        core::arch::asm!(
+            ".arch armv8.1-a+lse",
+            "caspal x0, x1, x2, x3, [x4]",
+            inout("x0") expected_low,
+            inout("x1") expected_high,
+            in("x2") desired_low,
+            in("x3") desired_high,
+            in("x4") address,
+            options(nostack),
+        );
+    }
+    u128::from(expected_low) | (u128::from(expected_high) << 64)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    // Host-only tests cannot execute AArch64 CASP. The lock path preserves the
+    // same value semantics; production AArch64 always uses the covering CAS.
+    emulate_split(address, size, update)
+}
+
+fn emulate_split(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    let end = address.checked_add(size.bytes() as u64 - 1)?;
+    let _locks = SplitLockGuard::acquire(address, end);
+    // Unlike the covering CASPAL path, the split operation uses ordinary
+    // loads and stores under software locks. Preserve x86 LOCK's full barrier
+    // on both sides of that memory transaction.
+    fence(Ordering::SeqCst);
+    let old = unsafe { read_unaligned(address, size) };
+    if let Some(updated) = update.desired(old, size.mask()) {
+        unsafe { write_unaligned(address, size, updated) };
+    }
+    fence(Ordering::SeqCst);
+    Some(old)
+}
+
+unsafe fn read_unaligned(address: u64, size: AtomicSize) -> u64 {
+    let address = address as usize;
+    match size {
+        AtomicSize::Byte => unsafe { ptr::read(address as *const u8).into() },
+        AtomicSize::Word => unsafe { ptr::read_unaligned(address as *const u16).into() },
+        AtomicSize::Dword => unsafe { ptr::read_unaligned(address as *const u32).into() },
+        AtomicSize::Qword => unsafe { ptr::read_unaligned(address as *const u64) },
+    }
+}
+
+unsafe fn write_unaligned(address: u64, size: AtomicSize, value: u64) {
+    let address = address as usize;
+    match size {
+        AtomicSize::Byte => unsafe { ptr::write(address as *mut u8, value as u8) },
+        AtomicSize::Word => unsafe { ptr::write_unaligned(address as *mut u16, value as u16) },
+        AtomicSize::Dword => unsafe { ptr::write_unaligned(address as *mut u32, value as u32) },
+        AtomicSize::Qword => unsafe { ptr::write_unaligned(address as *mut u64, value) },
+    }
+}
+
+struct SplitLockGuard {
+    first: usize,
+    second: Option<usize>,
+}
+
+impl SplitLockGuard {
+    fn acquire(start: u64, end: u64) -> Self {
+        let mut first = lock_index(start);
+        let mut second = lock_index(end);
+        if second < first {
+            core::mem::swap(&mut first, &mut second);
+        }
+        acquire_lock(first);
+        let second = (second != first).then(|| {
+            acquire_lock(second);
+            second
+        });
+        Self { first, second }
+    }
+}
+
+impl Drop for SplitLockGuard {
+    fn drop(&mut self) {
+        if let Some(second) = self.second {
+            UNALIGNED_ATOMIC_LOCKS[second].store(0, Ordering::Release);
+        }
+        UNALIGNED_ATOMIC_LOCKS[self.first].store(0, Ordering::Release);
+    }
+}
+
+fn lock_index(address: u64) -> usize {
+    ((address >> 6) as usize) & (UNALIGNED_ATOMIC_LOCKS.len() - 1)
+}
+
+fn acquire_lock(index: usize) {
+    while UNALIGNED_ATOMIC_LOCKS[index]
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
     }
 }
 
@@ -148,57 +455,82 @@ mod tests {
             entry,
             AtomicSlowPath {
                 fault_offset: 0,
-                entry_offset: 4,
-                branch_word: branch,
-                lock_scope: None,
+                fallback: AtomicFallback::Redirect {
+                    entry_offset: 4,
+                    branch_word: branch,
+                },
             },
         )
         .expect("site");
+        let machine = Registers([0; 31]);
 
         for _ in 1..PATCH_AFTER {
             assert_eq!(
-                site.resolve(&platform()),
+                site.resolve(HostFaultKind::Alignment, &platform(), &machine),
                 FaultAction::Redirect { host_pc: entry + 4 }
             );
             assert_eq!(words[0], original);
         }
         assert_eq!(
-            site.resolve(&platform()),
+            site.resolve(HostFaultKind::Alignment, &platform(), &machine),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
         assert_eq!(words[0], branch);
     }
 
+    #[repr(align(16))]
+    struct AlignedBytes([u8; 32]);
+
     #[test]
-    fn interrupted_lock_acquisition_releases_only_the_current_owner() {
-        let owner_register = 2;
-        let lock_register = 3;
-        let lock = AtomicU64::new(0x1234);
-        let tagged = (&lock as *const AtomicU64 as u64) | 1;
+    fn handler_emulates_unaligned_lse_exchange() {
+        let mut memory = AlignedBytes([0; 32]);
+        let address = unsafe { memory.0.as_mut_ptr().add(3) } as u64;
+        unsafe { ptr::write_unaligned(address as *mut u64, 0x1122_3344_5566_7788) };
         let mut registers = [0; 31];
-        registers[owner_register] = 0x1234;
-        registers[lock_register] = tagged;
-        let site = AtomicSite::new(
-            0x1000,
-            AtomicSlowPath {
-                fault_offset: 0,
-                entry_offset: 4,
-                branch_word: aarch64_asm::enc::b(1),
-                lock_scope: Some(crate::compile::atomic::LockScope {
-                    start_offset: 8,
-                    end_offset: 16,
-                    registers: [lock_register as u8, 4],
-                    owner_register: owner_register as u8,
-                }),
-            },
-        )
-        .expect("site");
+        registers[1] = 0xaabb_ccdd_eeff_0011;
+        registers[3] = address;
+        let instruction = AtomicInstruction::decode(aarch64_asm::enc::swpal(3, 1, 2, 3))
+            .expect("canonical SWPAL");
 
-        site.release_locks(0x100c, &Registers(registers));
-        assert_eq!(lock.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            instruction.emulate(&Registers(registers)),
+            Some((2, 0x1122_3344_5566_7788)),
+        );
+        assert_eq!(
+            unsafe { ptr::read_unaligned(address as *const u64) },
+            0xaabb_ccdd_eeff_0011,
+        );
+    }
 
-        lock.store(0x5678, Ordering::Relaxed);
-        site.release_locks(0x100c, &Registers(registers));
-        assert_eq!(lock.load(Ordering::Relaxed), 0x5678);
+    #[test]
+    fn handler_emulates_unaligned_lse_compare_exchange() {
+        let mut memory = AlignedBytes([0; 32]);
+        let address = unsafe { memory.0.as_mut_ptr().add(5) } as u64;
+        unsafe { ptr::write_unaligned(address as *mut u32, 0x1234_5678) };
+        let instruction = AtomicInstruction::decode(aarch64_asm::enc::casal(2, 4, 5, 6))
+            .expect("canonical CASAL");
+        let mut registers = [0; 31];
+        registers[4] = 0x1234_5678;
+        registers[5] = 0xfeed_beef;
+        registers[6] = address;
+
+        assert_eq!(
+            instruction.emulate(&Registers(registers)),
+            Some((4, 0x1234_5678)),
+        );
+        assert_eq!(
+            unsafe { ptr::read_unaligned(address as *const u32) },
+            0xfeed_beef,
+        );
+
+        registers[4] = 0;
+        assert_eq!(
+            instruction.emulate(&Registers(registers)),
+            Some((4, 0xfeed_beef)),
+        );
+        assert_eq!(
+            unsafe { ptr::read_unaligned(address as *const u32) },
+            0xfeed_beef,
+        );
     }
 }

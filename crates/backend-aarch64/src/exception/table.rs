@@ -115,20 +115,21 @@ impl ExceptionTable {
         }
     }
 
-    pub(crate) fn action(&self, host_pc: u64, kind: HostFaultKind) -> FaultAction {
+    pub(crate) fn action(
+        &self,
+        host_pc: u64,
+        kind: HostFaultKind,
+        machine: &dyn MachineState,
+    ) -> FaultAction {
         let Some(entry) = self.lookup(host_pc) else {
             return FaultAction::Unhandled;
         };
         let Some(binding) = entry.tso else {
             return entry
                 .atomic
-                .map_or(
-                    FaultAction::Recover { state_pc: host_pc },
-                    |binding| match binding.role {
-                        AtomicRole::Hot => binding.site().resolve(&self.platform),
-                        AtomicRole::Cold => FaultAction::Recover { state_pc: host_pc },
-                    },
-                );
+                .map_or(FaultAction::Recover { state_pc: host_pc }, |binding| {
+                    binding.site().resolve(kind, &self.platform, machine)
+                });
         };
         binding.site().resolve(binding.role, kind, &self.platform)
     }
@@ -142,9 +143,6 @@ impl ExceptionTable {
         let Some(entry) = self.lookup(host_pc) else {
             return Ok(None);
         };
-        if let Some(binding) = entry.atomic {
-            binding.site().release_locks(host_pc, machine);
-        }
         entry
             .block()
             .recover(entry.fault, entry.statepoint, machine, context)
@@ -165,9 +163,6 @@ impl ExceptionTable {
         let Some(block) = self.block(host_pc) else {
             return Ok(None);
         };
-        if let Some(binding) = block.atomic_binding(host_pc) {
-            binding.site().release_locks(host_pc, machine);
-        }
         block.recovery.recover_signal(host_pc, machine, context)
     }
 
@@ -213,19 +208,12 @@ struct PublishedBlock {
 
 impl PublishedBlock {
     fn atomic_binding(&self, host_pc: u64) -> Option<AtomicBinding> {
-        self.atomic_sites.iter().find_map(|site| {
-            let role = if site.fault_pc() == host_pc {
-                AtomicRole::Hot
-            } else if site.contains_lock_scope(host_pc) {
-                AtomicRole::Cold
-            } else {
-                return None;
-            };
-            Some(AtomicBinding {
+        self.atomic_sites
+            .iter()
+            .find(|site| site.fault_pc() == host_pc)
+            .map(|site| AtomicBinding {
                 site: site as *const AtomicSite as usize,
-                role,
             })
-        })
     }
 
     fn tso_binding(&self, host_pc: u64) -> Option<TsoBinding> {
@@ -337,7 +325,6 @@ impl TsoBinding {
 #[derive(Copy, Clone)]
 struct AtomicBinding {
     site: usize,
-    role: AtomicRole,
 }
 
 impl AtomicBinding {
@@ -347,12 +334,6 @@ impl AtomicBinding {
             &*(self.site as *const AtomicSite)
         }
     }
-}
-
-#[derive(Copy, Clone)]
-enum AtomicRole {
-    Hot,
-    Cold,
 }
 
 #[derive(Debug)]

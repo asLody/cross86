@@ -403,7 +403,6 @@ impl RecoveryScalar {
     const IMMEDIATE: u64 = 2 << Self::KIND_SHIFT;
     const GUEST_GPR: u64 = 3 << Self::KIND_SHIFT;
     const PAYLOAD_MASK: u64 = (1 << Self::KIND_SHIFT) - 1;
-
     const VECTOR_BITS: u8 = 128;
 
     pub(super) const fn register(register: Gpr, lsb: u8, bits: u8) -> Self {
@@ -736,7 +735,7 @@ pub enum MemoryAccessKind {
 pub struct CompiledAtomicSlowPath {
     fault_word_offset: u32,
     entry_word_offset: u32,
-    lock_scope: Option<CompiledLockScope>,
+    retry_word_offset: u32,
 }
 
 impl CompiledAtomicSlowPath {
@@ -744,12 +743,12 @@ impl CompiledAtomicSlowPath {
     pub const fn new(
         fault_word_offset: u32,
         entry_word_offset: u32,
-        lock_scope: Option<CompiledLockScope>,
+        retry_word_offset: u32,
     ) -> Self {
         Self {
             fault_word_offset,
             entry_word_offset,
-            lock_scope,
+            retry_word_offset,
         }
     }
 
@@ -764,53 +763,8 @@ impl CompiledAtomicSlowPath {
     }
 
     #[must_use]
-    pub const fn lock_scope(self) -> Option<CompiledLockScope> {
-        self.lock_scope
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct CompiledLockScope {
-    start_word_offset: u32,
-    end_word_offset: u32,
-    registers: [u8; 2],
-    owner_register: u8,
-}
-
-impl CompiledLockScope {
-    #[must_use]
-    pub const fn new(
-        start_word_offset: u32,
-        end_word_offset: u32,
-        registers: [u8; 2],
-        owner_register: u8,
-    ) -> Self {
-        Self {
-            start_word_offset,
-            end_word_offset,
-            registers,
-            owner_register,
-        }
-    }
-
-    #[must_use]
-    pub const fn start_word_offset(self) -> u32 {
-        self.start_word_offset
-    }
-
-    #[must_use]
-    pub const fn end_word_offset(self) -> u32 {
-        self.end_word_offset
-    }
-
-    #[must_use]
-    pub const fn registers(self) -> [u8; 2] {
-        self.registers
-    }
-
-    #[must_use]
-    pub const fn owner_register(self) -> u8 {
-        self.owner_register
+    pub const fn retry_word_offset(self) -> u32 {
+        self.retry_word_offset
     }
 }
 
