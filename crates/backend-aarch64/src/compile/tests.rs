@@ -12,6 +12,8 @@ use runtime::execution::Backend;
 use runtime::execution::{ExitTag, encode_host_exit};
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
+#[cfg(feature = "arm64ec-abi-test")]
+use crate::RegisterConstraints;
 use crate::shared::abi::JIT_ABI;
 use crate::{
     Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions, TsoMode,
@@ -1199,6 +1201,25 @@ fn arm64ec_atomic_burst_compiles_with_constrained_scratch() {
     );
 
     assert!(!output.atomic_slow_paths.is_empty());
+}
+
+#[cfg(feature = "arm64ec-abi-test")]
+#[test]
+fn arm64ec_packed_fp_to_int_compiles_under_vector_pressure() {
+    let bytes = &[0xc5, 0xfd, 0x5b, 0xf7, 0xf4]; // vcvtps2dq ymm6,ymm7; hlt
+    let retained_vectors = (1 << 18) | (1 << 19);
+    let constraints = RegisterConstraints::from_masks(0, !retained_vectors);
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    )
+    .with_register_constraints(constraints);
+
+    backend
+        .compiler()
+        .compile(CompileRequest::new(0x1000), &Code { rip: 0x1000, bytes })
+        .unwrap_or_else(|error| panic!("constrained ARM64EC compilation failed: {error}"));
 }
 
 #[test]

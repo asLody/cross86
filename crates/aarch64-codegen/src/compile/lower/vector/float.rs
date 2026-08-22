@@ -882,7 +882,6 @@ impl LowerCtx<'_, '_, '_> {
         }
 
         let mask = self.vector_scratch.take()?;
-        let indefinite = self.vector_scratch.take()?;
         let bits = self.scratch.take()?;
         emit_constant(self.writer(), Width::W32, bits, 0x4f00_0000)?;
         jit!(self.writer();
@@ -892,8 +891,8 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         emit_constant(self.writer(), Width::W32, bits, 0x8000_0000)?;
         jit!(self.writer();
-            dup V(indefinite.index()).s4, W(bits.index());
-            bsl V(mask.index()).b16, V(dst.index()).b16, V(indefinite.index()).b16
+            dup V(rounded.index()).s4, W(bits.index());
+            bsl V(mask.index()).b16, V(dst.index()).b16, V(rounded.index()).b16
         )?;
         if dst != mask {
             emit_move(self.writer(), dst, mask)?;
