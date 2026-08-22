@@ -85,6 +85,8 @@ install -m 0644 \
 "$cc" "$guest/call-fault.c" "$guest/call-fault.S" -O2 -o "$out/call-fault.exe"
 "$cc" "$guest/execute-fault.c" "$guest/execute-fault.S" -O2 -fms-extensions \
   -o "$out/execute-fault.exe"
+"$cc" "$guest/ret-execute-fault.c" "$guest/ret-execute-fault.S" -O2 \
+  -o "$out/ret-execute-fault.exe"
 "$cc" "$guest/sparse-code.c" -O2 -o "$out/sparse-code.exe"
 "$cc" "$guest/imul-flags.c" "$guest/imul-flags.S" -O2 -o "$out/imul-flags.exe"
 "$cc" "$guest/unaligned-memory.c" "$guest/unaligned-memory.S" -O2 \
@@ -136,6 +138,7 @@ for item in \
   adx-chain:71 \
   call-fault:72 \
   execute-fault:79 \
+  ret-execute-fault:81 \
   sparse-code:70 \
   imul-flags:75 \
   unaligned-memory:80

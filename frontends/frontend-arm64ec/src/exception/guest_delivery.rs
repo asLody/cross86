@@ -90,7 +90,11 @@ pub(crate) fn prepare_guest_fault(state: &mut ThreadState, fault: SynchronousFau
         } else {
             EXCEPTION_READ_FAULT
         };
-        exception.record.exception_information[1] = state.context.runtime.exit.arg0 as usize;
+        exception.record.exception_information[1] = generated_page_fault_address(
+            exception.record.exception_information[0],
+            state.context.runtime.exit.arg0 as usize,
+            state.context.rip as usize,
+        );
     }
     let (fpcr, fpsr) = current_fp_state();
     let frame_address = unsafe {
@@ -112,6 +116,14 @@ pub(crate) fn prepare_guest_fault(state: &mut ThreadState, fault: SynchronousFau
     state.context.rflags_system &= !RFLAGS_TF;
     state.context.gpr[4] = frame_address;
     process.exception_dispatcher as u64
+}
+
+fn generated_page_fault_address(access: usize, reported: usize, rip: usize) -> usize {
+    if access == EXCEPTION_EXECUTE_FAULT && reported == 0 {
+        rip
+    } else {
+        reported
+    }
 }
 
 pub(crate) fn prepare_syscall(state: &mut ThreadState) -> Option<u64> {
@@ -433,6 +445,22 @@ mod tests {
         assert_eq!(exception.record.exception_address as usize, 0x1000);
         assert_eq!(exception.context_pc_delta, -1);
         assert_eq!(exception.record.number_parameters, 1);
+    }
+
+    #[test]
+    fn generated_execute_fault_falls_back_to_guest_rip() {
+        assert_eq!(
+            generated_page_fault_address(EXCEPTION_EXECUTE_FAULT, 0, 0x4E1C),
+            0x4E1C
+        );
+        assert_eq!(
+            generated_page_fault_address(EXCEPTION_EXECUTE_FAULT, 0x5000, 0x4FF8),
+            0x5000
+        );
+        assert_eq!(
+            generated_page_fault_address(EXCEPTION_READ_FAULT, 0, 0x4E1C),
+            0
+        );
     }
 
     #[test]
