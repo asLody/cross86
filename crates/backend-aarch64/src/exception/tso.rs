@@ -140,12 +140,12 @@ impl TsoSite {
     }
 
     const fn after_patch(&self) -> FaultAction {
-        match self.patch {
-            Patch::Load { .. } => self.recover(),
-            Patch::Store { fallback_pc, .. } => FaultAction::Redirect {
-                host_pc: fallback_pc,
-            },
-        }
+        // Another core may execute the old acquire/release instruction after
+        // the patch is globally published but before its I-cache observes the
+        // new word. The cold instruction distinguishes that stale alignment
+        // fault from a real memory fault: it succeeds for the former and
+        // faults at the cold recovery PC for the latter.
+        self.fixup()
     }
 }
 
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(words[1], aarch64_asm::enc::dmb(0x9));
         assert_eq!(
             site.resolve(TsoRole::Hot, &platform),
-            FaultAction::Recover { state_pc: entry }
+            FaultAction::Redirect { host_pc: entry + 8 }
         );
     }
 

@@ -87,6 +87,8 @@ install -m 0644 \
   -o "$out/execute-fault.exe"
 "$cc" "$guest/sparse-code.c" -O2 -o "$out/sparse-code.exe"
 "$cc" "$guest/imul-flags.c" "$guest/imul-flags.S" -O2 -o "$out/imul-flags.exe"
+"$cc" "$guest/unaligned-memory.c" "$guest/unaligned-memory.S" -O2 \
+  -o "$out/unaligned-memory.exe"
 
 export WINEPREFIX="$prefix"
 export WINESERVER="$wineserver"
@@ -135,7 +137,8 @@ for item in \
   call-fault:72 \
   execute-fault:79 \
   sparse-code:70 \
-  imul-flags:75
+  imul-flags:75 \
+  unaligned-memory:80
 do
   name="${item%:*}"
   expected="${item#*:}"
