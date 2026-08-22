@@ -1,7 +1,9 @@
 use aarch64_asm::{BranchRelocKind, jit, patch_relocation};
 use aarch64_ir::{RandomKind, TimestampOrder, TrapKind, ValueId};
 
+use crate::Gpr;
 use crate::compile::output::{CompiledFault, CompiledFaultKind};
+use crate::compile::{Aarch64Features, CounterScale};
 
 use super::call::{CallFrame, CallResult, emit_context_helper};
 use super::integer::{Width, emit_constant};
@@ -100,32 +102,79 @@ impl LowerCtx<'_, '_, '_> {
         }
         jit!(writer; mrs X(dst.index()), S3_3_C14_C0_2)?;
         let scale = self.emitter.config.counter_scale;
-        if scale.is_identity() {
-            return self.finish(dst, spill);
+        self.scale_counter(dst, scale)?;
+        self.finish(dst, spill)
+    }
+
+    pub(super) fn wait_for_event_timeout(&mut self, deadline: ValueId) -> Result<(), CompileError> {
+        self.require_waitpkg()?;
+
+        let input = self.gpr_input(deadline, Width::X64)?;
+        let scale = self.emitter.config.deadline_scale;
+        let deadline = if scale.is_identity() || input.is_temporary() {
+            input.register()
+        } else {
+            let deadline = self.scratch.take()?;
+            jit!(self.writer(); mov X(deadline.index()), X(input.register().index()))?;
+            deadline
+        };
+        self.scale_counter(deadline, scale)?;
+        jit!(self.writer();
+            CLREX;
+            WFET X(deadline.index())
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn waitpkg_hint(&self) -> Result<(), CompileError> {
+        self.require_waitpkg()
+    }
+
+    fn require_waitpkg(&self) -> Result<(), CompileError> {
+        if self.emitter.config.features.contains(Aarch64Features::WFXT) {
+            Ok(())
+        } else {
+            Err(CompileError::MissingHostFeature(Aarch64Features::WFXT))
         }
-        if scale.shift == 0 && scale.multiplier.is_power_of_two() {
-            let shift = i64::from(scale.multiplier.trailing_zeros());
-            jit!(writer; lsl X(dst.index()), X(dst.index()), #shift)?;
-            return self.finish(dst, spill);
+    }
+
+    fn scale_counter(&mut self, value: Gpr, scale: CounterScale) -> Result<(), CompileError> {
+        if scale.is_identity() {
+            return Ok(());
+        }
+
+        if scale.multiplier.is_power_of_two() {
+            let exponent = scale.multiplier.trailing_zeros() as i16 - i16::from(scale.shift);
+            if exponent > 0 {
+                jit!(self.writer(); lsl X(value.index()), X(value.index()), #i64::from(exponent))?;
+            } else if exponent < 0 {
+                jit!(self.writer(); lsr X(value.index()), X(value.index()), #i64::from(-exponent))?;
+            }
+            return Ok(());
         }
 
         let multiplier = self.scratch.take()?;
-        emit_constant(writer, Width::X64, multiplier, scale.multiplier as i64)?;
+        emit_constant(
+            self.writer(),
+            Width::X64,
+            multiplier,
+            scale.multiplier as i64,
+        )?;
         if scale.shift == 0 {
-            jit!(writer;
-                mul X(dst.index()), X(dst.index()), X(multiplier.index())
+            jit!(self.writer();
+                mul X(value.index()), X(value.index()), X(multiplier.index())
             )?;
-            return self.finish(dst, spill);
+            return Ok(());
         }
 
         let high = self.scratch.take()?;
         let shift = i64::from(scale.shift);
-        jit!(writer;
-            umulh X(high.index()), X(dst.index()), X(multiplier.index());
-            mul X(dst.index()), X(dst.index()), X(multiplier.index());
-            extr X(dst.index()), X(high.index()), X(dst.index()), #shift
+        jit!(self.writer();
+            umulh X(high.index()), X(value.index()), X(multiplier.index());
+            mul X(value.index()), X(value.index()), X(multiplier.index());
+            extr X(value.index()), X(high.index()), X(value.index()), #shift
         )?;
-        self.finish(dst, spill)
+        Ok(())
     }
 
     pub(super) fn read_xcr0<B: StateBindings>(

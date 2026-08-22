@@ -43,7 +43,12 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
         }
 
         let valid = match instruction.opcode() {
-            Opcode::Nop | Opcode::ProcessorYield | Opcode::InterruptPoll => true,
+            Opcode::Nop
+            | Opcode::ProcessorYield
+            | Opcode::UserMonitor
+            | Opcode::UserWait
+            | Opcode::InterruptPoll => true,
+            Opcode::WaitForEventTimeout => operand_types(0) == Some(Type::I64),
             Opcode::Immediate => {
                 result_types(0).is_some_and(|ty| ty.is_integer() || ty.is_address())
             }

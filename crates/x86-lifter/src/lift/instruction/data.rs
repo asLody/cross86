@@ -22,6 +22,60 @@ impl LiftCtx<'_, '_> {
         self.block.processor_yield(self.source).map_err(Into::into)
     }
 
+    pub(super) fn umonitor(&mut self) -> Result<(), LiftError> {
+        self.require_operands(1)?;
+        self.block.user_monitor(self.source).map_err(Into::into)
+    }
+
+    pub(super) fn umwait(&mut self) -> Result<(), LiftError> {
+        self.require_operands(1)?;
+        self.validate_waitpkg_control()?;
+        self.block.user_wait(self.source)?;
+        self.clear_waitpkg_flags()
+    }
+
+    pub(super) fn tpause(&mut self) -> Result<(), LiftError> {
+        self.require_operands(1)?;
+        self.validate_waitpkg_control()?;
+
+        let low = self
+            .state
+            .read_gpr(self.block, self.source, self.gpr(Register::EAX)?)?;
+        let high = self
+            .state
+            .read_gpr(self.block, self.source, self.gpr(Register::EDX)?)?;
+        let low = self.block.zero_extend(self.source, low, Type::I64)?;
+        let high = self.block.zero_extend(self.source, high, Type::I64)?;
+        let shift = self.block.immediate(self.source, Type::I8, 32)?;
+        let high = self.block.shift_left(self.source, high, shift, Type::I64)?;
+        let deadline = self.block.or(self.source, low, high, Type::I64)?;
+        self.block.wait_for_event_timeout(self.source, deadline)?;
+        self.clear_waitpkg_flags()
+    }
+
+    fn validate_waitpkg_control(&mut self) -> Result<(), LiftError> {
+        let view = self.register_view(0)?;
+        let control = self.state.read_gpr(self.block, self.source, view)?;
+        let one = self.block.immediate(self.source, Type::I8, 1)?;
+        let reserved = self
+            .block
+            .shift_right(self.source, control, one, view.ty())?;
+        let zero = self.block.immediate(self.source, view.ty(), 0)?;
+        let invalid = self.icmp(reserved, zero, NzcvCondition::NotEqual)?;
+        self.block.trap_if(
+            self.source,
+            invalid,
+            aarch64_ir::TrapKind::GeneralProtection { error_code: 0 },
+        )?;
+        Ok(())
+    }
+
+    fn clear_waitpkg_flags(&mut self) -> Result<(), LiftError> {
+        let zero = self.block.immediate(self.source, Type::I32, 0)?;
+        let always = self.true_condition()?;
+        self.write_rflags(zero, always, FlagMask::ARITHMETIC)
+    }
+
     pub(super) fn read_shadow_stack_pointer(&mut self) -> Result<(), LiftError> {
         self.require_operands(1)?;
         let destination = self.register_view(0)?;

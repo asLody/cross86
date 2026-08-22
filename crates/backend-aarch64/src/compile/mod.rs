@@ -139,6 +139,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         .with_prologue_words(RuntimeAbi::prologue_words)
         .with_prologue_extra_words(guard_words)
         .with_counter_scale(self.counter_scale())
+        .with_deadline_scale(self.deadline_scale())
         // Async host signals can interrupt any translated instruction. Keep
         // the compact PC map available even when no diagnostic observer is
         // attached so the signal path can reconstruct the guest boundary.
@@ -307,6 +308,12 @@ impl<'ctx> BlockCompiler<'ctx> {
     #[inline]
     fn counter_scale(&self) -> CounterScale {
         let scale = self.context.translation_options().tsc.counter_to_guest;
+        CounterScale::new(scale.multiplier, scale.shift)
+    }
+
+    #[inline]
+    fn deadline_scale(&self) -> CounterScale {
+        let scale = self.context.translation_options().tsc.guest_to_counter;
         CounterScale::new(scale.multiplier, scale.shift)
     }
 }

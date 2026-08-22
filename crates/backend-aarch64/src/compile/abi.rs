@@ -935,6 +935,9 @@ impl RuntimeAbi {
         if features.contains(HostFeatures::FCMA) {
             codegen_features = codegen_features.union(Aarch64Features::FCMA);
         }
+        if features.contains(HostFeatures::WFXT) {
+            codegen_features = codegen_features.union(Aarch64Features::WFXT);
+        }
         let config = config
             .with_features(codegen_features)
             .with_x87_precision(x87_precision)

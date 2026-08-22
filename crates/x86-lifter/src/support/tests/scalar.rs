@@ -51,6 +51,12 @@ fn classifies_scalar_and_control_families_exactly() {
         instruction_class(Code::Rdtscp),
         InstClass::ReadTimestamp(TimestampSem::CounterAux)
     );
+    assert_eq!(instruction_class(Code::Umonitor_r16), InstClass::Umonitor);
+    assert_eq!(instruction_class(Code::Umonitor_r64), InstClass::Umonitor);
+    assert_eq!(instruction_class(Code::Umwait_r32), InstClass::Umwait);
+    assert_eq!(instruction_class(Code::Umwait_r64), InstClass::Umwait);
+    assert_eq!(instruction_class(Code::Tpause_r32), InstClass::Tpause);
+    assert_eq!(instruction_class(Code::Tpause_r64), InstClass::Tpause);
     assert_eq!(
         instruction_class(Code::Rdpid_r32),
         InstClass::ReadProcessorId

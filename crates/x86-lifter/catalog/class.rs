@@ -290,6 +290,9 @@ instruction_classes! {
         Nop,
         Wait,
         ProcessorYield,
+        Umonitor,
+        Umwait,
+        Tpause,
         ReadShadowStackPointer,
         Lea,
         Mov,
@@ -533,6 +536,8 @@ instruction_classes! {
     statepoints {
         Bound,
         Into,
+        Umwait,
+        Tpause,
         Wait,
         Push,
         Pop,

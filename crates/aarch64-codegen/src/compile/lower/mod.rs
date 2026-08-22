@@ -1003,6 +1003,11 @@ fn emit_instruction<B: StateBindings>(
                 jit!(ctx.writer(); YIELD)?;
                 Ok(())
             }
+            UserMonitor() -> () { ctx.waitpkg_hint() }
+            UserWait() -> () { ctx.waitpkg_hint() }
+            WaitForEventTimeout(deadline) -> () {
+                ctx.wait_for_event_timeout(deadline)
+            }
             InterruptPoll() -> () {
                 let poll = ctx
                     .emitter

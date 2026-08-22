@@ -39,6 +39,9 @@ pub(super) fn classify(
             return Some(Nop);
         }
         Code::Wrssd_m32_r32 | Code::Wrssq_m64_r64 => return Some(Mov),
+        Code::Umonitor_r16 | Code::Umonitor_r32 | Code::Umonitor_r64 => return Some(Umonitor),
+        Code::Umwait_r32 | Code::Umwait_r64 => return Some(Umwait),
+        Code::Tpause_r32 | Code::Tpause_r64 => return Some(Tpause),
         _ => {}
     }
 

@@ -401,6 +401,7 @@ pub struct CompileConfig {
     spill_offset: u32,
     features: Aarch64Features,
     counter_scale: CounterScale,
+    deadline_scale: CounterScale,
     source_map: bool,
     timer: Option<fn() -> u64>,
     fp_exception_mask: Option<StateOffset>,
@@ -530,6 +531,7 @@ impl Aarch64Features {
     pub const RPRES: Self = Self(1 << 10);
     pub const FP16: Self = Self(1 << 11);
     pub const FCMA: Self = Self(1 << 12);
+    pub const WFXT: Self = Self(1 << 13);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -565,6 +567,7 @@ impl CompileConfig {
                 spill_offset: 0,
                 features: Aarch64Features::BASELINE,
                 counter_scale: CounterScale::IDENTITY,
+                deadline_scale: CounterScale::IDENTITY,
                 source_map: false,
                 timer: None,
                 fp_exception_mask: None,
@@ -715,6 +718,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_counter_scale(mut self, scale: CounterScale) -> Self {
         self.counter_scale = scale;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_deadline_scale(mut self, scale: CounterScale) -> Self {
+        self.deadline_scale = scale;
         self
     }
 

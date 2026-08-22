@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use aarch64_asm::enc;
-use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
+use aarch64_codegen::{Aarch64Features, CompileError, CompiledFaultKind, CompiledFlags};
 use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
@@ -2018,6 +2018,88 @@ fn small_counter_rdtsc_uses_one_power_of_two_scale() {
     ));
 
     assert_eq!(scaled.code_words().len(), raw.code_words().len() + 1);
+}
+
+#[test]
+fn waitpkg_hints_require_wfxt_and_tpause_uses_wfet() {
+    let bytes = &[
+        0xf3, 0x48, 0x0f, 0xae, 0xf2, // umonitor rdx
+        0xf2, 0x48, 0x0f, 0xae, 0xf1, // umwait rcx
+        0x66, 0x48, 0x0f, 0xae, 0xf1, // tpause rcx
+        0xc3, // ret
+    ];
+    let output = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::WFXT,
+        TranslationOptions::default(),
+    );
+    let register_mask = 0x1f;
+    let wfet = enc::wfet(0) & !register_mask;
+    let wfet_count = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !register_mask == wfet)
+        .count();
+    assert_eq!(wfet_count, 1);
+    let wfet_index = output
+        .code_words()
+        .iter()
+        .position(|word| *word & !register_mask == wfet)
+        .unwrap();
+    assert_eq!(output.code_words()[wfet_index - 1], enc::clrex());
+
+    let rip = 0x1000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let error = backend
+        .compiler()
+        .compile(CompileRequest::new(rip), &Code { rip, bytes })
+        .expect_err("WAITPKG must be gated by FEAT_WFxT");
+    assert!(matches!(
+        error,
+        crate::BackendError::Codegen {
+            error: CompileError::MissingHostFeature(Aarch64Features::WFXT),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tpause_converts_scaled_guest_deadline_back_to_counter_ticks() {
+    let bytes = &[
+        0x66, 0x48, 0x0f, 0xae, 0xf1, // tpause rcx
+        0xc3, // ret
+    ];
+    let compile_tpause = |tsc| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::WFXT,
+            TranslationOptions {
+                tsc,
+                ..TranslationOptions::default()
+            },
+        )
+    };
+    let raw = compile_tpause(crate::TscClock::calibrated(24_000_000, 24_000_000));
+    let scaled = compile_tpause(crate::TscClock::scaled_minimum(
+        24_000_000,
+        crate::TscClock::DEFAULT_GUEST_HZ,
+    ));
+
+    assert_eq!(scaled.code_words().len(), raw.code_words().len() + 2);
+    let register_mask = 0x1f | (0x1f << 5);
+    let lsr_six = enc::ubfm(1, 0, 0, 6, 63) & !register_mask;
+    assert!(
+        scaled
+            .code_words()
+            .iter()
+            .any(|word| *word & !register_mask == lsr_six)
+    );
 }
 
 #[test]

@@ -1726,6 +1726,15 @@ aarch64_ir_macros::define_ops! {
 
     ProcessorYield() -> ();
 
+    // WAITPKG operations whose monitor semantics cannot be represented by the
+    // host ISA. They remain explicit so codegen can enforce the WFxT feature.
+    UserMonitor() -> ();
+
+    UserWait() -> ();
+
+    // Low-power wait until the architectural counter reaches the guest TSC deadline.
+    WaitForEventTimeout(deadline: I64) -> ();
+
     #[state]
     #[faultable]
     InterruptPoll() -> ();
