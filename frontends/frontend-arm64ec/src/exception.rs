@@ -1,18 +1,18 @@
 use core::ffi::c_void;
-use core::hint::spin_loop;
 use core::mem::{offset_of, size_of};
 use core::ptr;
 
-use backend_aarch64::{FaultAction, FaultKind, MachineState};
+use backend_aarch64::FaultKind;
 use runtime::context::GuestContext;
-use runtime::execution::ExitTag;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
-use crate::abi::{Arm64EcContext, CpuArea, current_cpu_area};
+use crate::abi::{Arm64EcContext, current_cpu_area};
 use crate::process;
-use crate::thread::{self, CallbackGuard, ThreadState};
+use crate::thread::{self, ThreadState};
 
-const STATUS_SUCCESS: i32 = 0;
+mod host_fault;
+
+pub use host_fault::reset;
 
 const CONTEXT_ARM64_FULL: u32 = 0x0040_0007;
 const CONTEXT_ARM64_FEX_YMMSTATE: u32 = 0x0040_0040;
@@ -38,7 +38,6 @@ const STATUS_EMULATION_SYSCALL: u32 = 0x4000_0039;
 const EXCEPTION_READ_FAULT: usize = 0;
 const EXCEPTION_WRITE_FAULT: usize = 1;
 const EXCEPTION_EXECUTE_FAULT: usize = 8;
-const SUSPEND_TRAP: u32 = 0xd439_5fc0;
 
 const RFLAGS_CF: u64 = 1 << 0;
 const RFLAGS_TF: u64 = 1 << 8;
@@ -98,213 +97,6 @@ struct GuestExceptionFrame {
     record: ExceptionRecord,
     alignment: u64,
     redzone: [u64; 2],
-}
-
-struct NativeMachineState<'a> {
-    context: &'a Arm64Context,
-}
-
-impl MachineState for NativeMachineState<'_> {
-    fn gpr(&self, index: u8) -> Option<u64> {
-        self.context.x.get(index as usize).copied()
-    }
-
-    fn pstate(&self) -> Option<u64> {
-        Some(u64::from(self.context.cpsr))
-    }
-
-    fn stack_pointer(&self) -> Option<u64> {
-        Some(self.context.sp)
-    }
-
-    fn fpsr(&self) -> Option<u32> {
-        Some(self.context.fpsr)
-    }
-
-    fn vector(&self, index: u8) -> Option<[u8; 16]> {
-        self.context.v.get(index as usize).copied()
-    }
-
-    fn memory_u64(&self, address: u64) -> Option<u64> {
-        (address != 0).then(|| unsafe { (address as *const u64).read_unaligned() })
-    }
-}
-
-pub unsafe fn reset(
-    exception: *mut ExceptionRecord,
-    guest_context: *mut Arm64EcContext,
-    native_context: *mut Arm64Context,
-) -> i32 {
-    let Some(exception) = (unsafe { exception.as_ref() }) else {
-        return STATUS_SUCCESS;
-    };
-    let Some(native) = (unsafe { native_context.as_mut() }) else {
-        return STATUS_SUCCESS;
-    };
-    let cpu_area = current_cpu_area();
-    let Some(area) = (unsafe { cpu_area.as_mut() }) else {
-        return STATUS_SUCCESS;
-    };
-    let Some(state) = (unsafe { thread::from_cpu_area(cpu_area) }) else {
-        return STATUS_SUCCESS;
-    };
-    if let Some(context) = unsafe { guest_context.as_mut() } {
-        state.patch_exception_context(context);
-    }
-
-    let action = {
-        let _callback = unsafe { CallbackGuard::enter() };
-        unsafe { reset_inner(exception, native, area, state) }
-    };
-    match action {
-        ResetAction::Return(status) => {
-            area.in_simulation = 0;
-            area.in_syscall_callback = 0;
-            status
-        }
-        ResetAction::Continue => unsafe { continue_native(native) },
-    }
-}
-
-enum ResetAction {
-    Return(i32),
-    Continue,
-}
-
-unsafe fn reset_inner(
-    exception: &ExceptionRecord,
-    native: &mut Arm64Context,
-    area: &mut CpuArea,
-    state: &mut ThreadState,
-) -> ResetAction {
-    if native.pc == ptr::addr_of!(ExitFunctionSuspendPoint) as u64 {
-        native.pc = native.pc.wrapping_add(4);
-        clear_suspend(area);
-        return ResetAction::Continue;
-    }
-    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-        && exception.number_parameters >= 2
-        && exception.exception_information[0] == EXCEPTION_WRITE_FAULT
-        && crate::callret::recover_guard_fault(
-            &mut state.context,
-            &mut native.x[17],
-            exception.exception_information[1] as u64,
-        )
-    {
-        return ResetAction::Continue;
-    }
-    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-        && native.pc == ptr::addr_of!(cross86_dispatch_bitmap_load) as u64
-    {
-        native.pc = ptr::addr_of!(cross86_arm64ec_enter) as u64;
-        return ResetAction::Continue;
-    }
-    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-        && native.pc == ptr::addr_of!(cross86_dynamic_bitmap_load) as u64
-    {
-        native.pc = native.x[10];
-        return ResetAction::Continue;
-    }
-    if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-        && native.pc == ptr::addr_of!(cross86_bitmap_word_load) as u64
-    {
-        native.pc = ptr::addr_of!(cross86_bitmap_word_missing) as u64;
-        return ResetAction::Continue;
-    }
-
-    let Some(process) = process::get() else {
-        return ResetAction::Return(STATUS_SUCCESS);
-    };
-    let machine = NativeMachineState { context: native };
-
-    let state_pc = loop {
-        match process.backend.resolve_fault(native.pc) {
-            FaultAction::Redirect { host_pc } => {
-                native.pc = host_pc;
-                return ResetAction::Continue;
-            }
-            FaultAction::Recover { state_pc } => break Some(state_pc),
-            FaultAction::Busy => spin_loop(),
-            FaultAction::Unhandled => {
-                if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-                    && process
-                        .engine
-                        .handle_smc_fault(exception.exception_information[1] as u64)
-                        .is_some()
-                {
-                    return ResetAction::Continue;
-                }
-                break None;
-            }
-        }
-    };
-
-    if let Some(state_pc) = state_pc {
-        let Ok(Some(site)) = process
-            .backend
-            .recover_fault(state_pc, &machine, &mut state.context)
-        else {
-            return ResetAction::Return(STATUS_SUCCESS);
-        };
-        if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-            && matches!(site.kind, FaultKind::Memory { write: true, .. })
-        {
-            let fault_address = exception.exception_information[1] as u64;
-            state.context.runtime.exit =
-                runtime::execution::ExitRecord::with_tag_rip(ExitTag::WriteFault, site.guest_ip);
-            state.context.runtime.exit.arg0 = fault_address;
-            state.context.runtime.fault = SynchronousFault::with_cause(
-                TrapVector::Pf,
-                ExceptionCause::MemoryProtection,
-                0b111,
-            );
-            native.pc = site.host_return;
-            return ResetAction::Continue;
-        }
-        let exception = record_for_fault(*exception, state, site.kind);
-        return if unsafe {
-            set_guest_exception_context(process.exception_dispatcher, state, native, exception)
-        } {
-            ResetAction::Continue
-        } else {
-            ResetAction::Return(STATUS_SUCCESS)
-        };
-    }
-
-    let Ok(Some(_frame_bytes)) =
-        process
-            .backend
-            .recover_signal(native.pc, &machine, &mut state.context)
-    else {
-        return ResetAction::Return(STATUS_SUCCESS);
-    };
-    if exception.exception_code == EXCEPTION_ILLEGAL_INSTRUCTION
-        && unsafe { (native.pc as *const u32).read() } == SUSPEND_TRAP
-    {
-        let fpcr = native.fpcr;
-        let fpsr = native.fpsr;
-        write_guest_context(native, &state.context, fpcr, fpsr);
-        area.in_simulation = 0;
-        clear_suspend(area);
-        return ResetAction::Continue;
-    }
-    if !emulator_stack_contains(area, native.sp) {
-        return ResetAction::Return(STATUS_SUCCESS);
-    }
-    let mut record = *exception;
-    record.exception_address = state.context.rip as *mut c_void;
-    if unsafe {
-        set_guest_exception_context(
-            process.exception_dispatcher,
-            state,
-            native,
-            GuestException::current(record),
-        )
-    } {
-        ResetAction::Continue
-    } else {
-        ResetAction::Return(STATUS_SUCCESS)
-    }
 }
 
 pub fn prepare_guest_fault(state: &mut ThreadState, fault: SynchronousFault) -> u64 {
@@ -540,20 +332,6 @@ const fn is_canonical_x64(address: u64) -> bool {
     upper == 0 || upper == u16::MAX as u64
 }
 
-unsafe fn continue_native(context: &mut Arm64Context) -> i32 {
-    unsafe { NtContinueNative(context, 0) }
-}
-
-fn clear_suspend(area: &mut CpuArea) {
-    if let Some(doorbell) = unsafe { area.suspend_doorbell.as_mut() } {
-        *doorbell = 0;
-    }
-}
-
-fn emulator_stack_contains(area: &CpuArea, address: u64) -> bool {
-    address >= area.emulator_stack_limit && address < area.emulator_stack_base
-}
-
 fn write_guest_context(native: &mut Arm64Context, guest: &GuestContext, fpcr: u32, fpsr: u32) {
     unsafe {
         ptr::write_bytes(native, 0, 1);
@@ -680,16 +458,6 @@ const _: () = {
     assert!(offset_of!(Arm64Context, fpcr) == 0x310);
     assert!(size_of::<GuestExceptionFrame>() == 0x460);
 };
-
-unsafe extern "C" {
-    static ExitFunctionSuspendPoint: u8;
-    static cross86_arm64ec_enter: u8;
-    static cross86_bitmap_word_missing: u8;
-    static cross86_bitmap_word_load: u8;
-    static cross86_dispatch_bitmap_load: u8;
-    static cross86_dynamic_bitmap_load: u8;
-    fn NtContinueNative(context: *mut Arm64Context, alertable: u8) -> i32;
-}
 
 unsafe extern "system" {
     fn RtlAddVectoredContinueHandler(
