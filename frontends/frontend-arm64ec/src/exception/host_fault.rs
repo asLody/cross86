@@ -6,10 +6,12 @@ use backend_aarch64::{FaultAction, FaultKind, MachineState};
 use runtime::execution::ExitTag;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
+use super::guest_delivery::{
+    GuestException, record_for_fault, set_guest_exception_context, write_guest_context,
+};
 use super::{
     Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_WRITE_FAULT,
-    ExceptionRecord, GuestException, record_for_fault, set_guest_exception_context,
-    write_guest_context,
+    ExceptionRecord,
 };
 use crate::abi::{Arm64EcContext, CpuArea, current_cpu_area};
 use crate::process;
