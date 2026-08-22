@@ -83,6 +83,8 @@ install -m 0644 \
 "$cc" "$guest/random.c" "$guest/random.S" -O2 -mrdrnd -o "$out/random.exe"
 "$cc" "$guest/adx-chain.c" "$guest/adx-chain.S" -O2 -madx -mbmi2 -o "$out/adx-chain.exe"
 "$cc" "$guest/call-fault.c" "$guest/call-fault.S" -O2 -o "$out/call-fault.exe"
+"$cc" "$guest/execute-fault.c" "$guest/execute-fault.S" -O2 -fms-extensions \
+  -o "$out/execute-fault.exe"
 "$cc" "$guest/sparse-code.c" -O2 -o "$out/sparse-code.exe"
 "$cc" "$guest/imul-flags.c" "$guest/imul-flags.S" -O2 -o "$out/imul-flags.exe"
 
@@ -131,6 +133,7 @@ for item in \
   random:69 \
   adx-chain:71 \
   call-fault:72 \
+  execute-fault:79 \
   sparse-code:70 \
   imul-flags:75
 do

@@ -233,13 +233,26 @@ impl ThreadState {
 
             let prepared = {
                 let _callbacks = ntdll::translator_memory_guard();
-                self.runner
-                    .prepare_block_execution(&mut self.context)
-                    .unwrap_or_else(|error| failure::engine(&self.context, &error))
+                self.runner.prepare_block_execution(&mut self.context)
             };
-            let entry = prepared.entry_addr();
-            self.prepared = Some(prepared);
-            return DispatchTarget::translated(entry);
+            match prepared {
+                Ok(prepared) => {
+                    let entry = prepared.entry_addr();
+                    self.prepared = Some(prepared);
+                    return DispatchTarget::translated(entry);
+                }
+                Err(error) => {
+                    let result = self
+                        .runner
+                        .execution_result_for_error(&mut self.context, error)
+                        .unwrap_or_else(|error| failure::engine(&self.context, &error));
+                    if let ControlFlow::Break(target) = self.handle_execution(result, false, false)
+                    {
+                        context_bridge::export_entry_frame(&self.context, frame);
+                        return target;
+                    }
+                }
+            }
         }
     }
 

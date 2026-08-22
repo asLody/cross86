@@ -489,7 +489,7 @@ where
             let prepared = match prepare(self, guest_context) {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    return compile_error_result(&self.engine.backend, guest_context, error);
+                    return self.execution_result_for_error(guest_context, error);
                 }
             };
             let host_exit_raw = run_host_block_entry(prepared.block, guest_context);
@@ -498,6 +498,18 @@ where
                 return Ok(result);
             }
         }
+    }
+
+    /// Convert a recoverable preparation failure into the corresponding guest fault.
+    ///
+    /// Frontends that dispatch prepared blocks themselves must use this path instead of
+    /// treating every preparation failure as an internal translator error.
+    pub fn execution_result_for_error(
+        &self,
+        guest_context: &mut GuestContext,
+        error: EngineError<B::Error>,
+    ) -> Result<ExecutionResult, EngineError<B::Error>> {
+        compile_error_result(&self.engine.backend, guest_context, error)
     }
 }
 
