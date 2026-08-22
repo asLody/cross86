@@ -1,6 +1,7 @@
 use aarch64_codegen::{
-    Gpr, GprClass, HelperBinding, NativeFlags, RegisterSet, RuntimeCallBinding, StateBinding,
-    StateBindings, StateOffset, VectorClass, VectorRegister, X87Helper, X87StateBinding,
+    Gpr, GprClass, HelperBinding, NativeFlags, RandomFallbackBinding, RegisterSet,
+    RuntimeCallBinding, StateBinding, StateBindings, StateOffset, VectorClass, VectorRegister,
+    X87Helper, X87StateBinding,
 };
 use aarch64_ir::{AccessSize, StateSlot, Type, VectorConstantKind, X87ComplexOp, X87PopCount};
 use runtime::context::GuestContextLayout;
@@ -230,6 +231,19 @@ impl StateBindings for ContextBindings {
         state_offset(GuestContextLayout::XCR0)
     }
 
+    fn random_fallback(&self) -> Option<RandomFallbackBinding> {
+        let helper = HelperBinding::new(
+            state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
+            state_offset(HelperTableLayout::RDRAND)?,
+            0,
+        )
+        .with_preserving_entry(state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)?);
+        Some(RandomFallbackBinding::new(
+            helper,
+            state_offset(GuestContextLayout::RNG_STATE)?,
+        ))
+    }
+
     fn segment_limit(&self) -> Option<RuntimeCallBinding> {
         Some(RuntimeCallBinding::new(
             state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
@@ -308,6 +322,29 @@ mod tests {
             ContextBindings
                 .gpr(StateSlot::X87Control, Type::I32)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn binds_random_fallback_to_private_runtime_state() {
+        let binding = ContextBindings
+            .random_fallback()
+            .expect("backend must provide a software random fallback");
+        assert_eq!(
+            binding.result(),
+            state_offset(GuestContextLayout::RNG_STATE).unwrap()
+        );
+        assert_eq!(
+            binding.helper().table(),
+            state_offset(GuestContextLayout::HELPER_TABLE_PTR).unwrap()
+        );
+        assert_eq!(
+            binding.helper().entry(),
+            state_offset(HelperTableLayout::RDRAND).unwrap()
+        );
+        assert_eq!(
+            binding.helper().preserving_entry(),
+            state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)
         );
     }
 }

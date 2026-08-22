@@ -163,6 +163,13 @@ pub struct HelperBinding {
     preserving_entry: Option<StateOffset>,
 }
 
+/// Runtime helper and state slot used when native random instructions are unavailable.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RandomFallbackBinding {
+    helper: HelperBinding,
+    result: StateOffset,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeCallBinding {
     table: StateOffset,
@@ -256,6 +263,23 @@ impl HelperBinding {
     #[must_use]
     pub const fn preserving_entry(self) -> Option<StateOffset> {
         self.preserving_entry
+    }
+}
+
+impl RandomFallbackBinding {
+    #[must_use]
+    pub const fn new(helper: HelperBinding, result: StateOffset) -> Self {
+        Self { helper, result }
+    }
+
+    #[must_use]
+    pub const fn helper(self) -> HelperBinding {
+        self.helper
+    }
+
+    #[must_use]
+    pub const fn result(self) -> StateOffset {
+        self.result
     }
 }
 
@@ -355,6 +379,10 @@ pub trait StateBindings {
     }
 
     fn x87_helper(&self, _helper: X87Helper) -> Option<HelperBinding> {
+        None
+    }
+
+    fn random_fallback(&self) -> Option<RandomFallbackBinding> {
         None
     }
 

@@ -5,7 +5,7 @@ use aarch64_ir::{
     X87PopCount, X87StackAction, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 
-use super::call::CallFrame;
+use super::call::{ContextHelperArgument as HelperArgument, emit_context_helper};
 use super::integer::{Width, emit_constant};
 use super::{CompileError, Emitter, LowerCtx, Scratch};
 use crate::{
@@ -58,12 +58,6 @@ enum BinaryTarget {
         valid: Option<Gpr>,
         result: ValueId,
     },
-}
-
-#[derive(Copy, Clone)]
-enum HelperArgument {
-    Register(Gpr),
-    Immediate { scratch: Gpr, value: u64 },
 }
 
 pub(super) fn begin_copy_pop_fast_path<B: StateBindings>(
@@ -2029,64 +2023,10 @@ fn emit_x87_helper(
     helper: HelperBinding,
     arguments: [Option<HelperArgument>; 2],
 ) -> Result<(), CompileError> {
-    for (index, argument) in arguments.into_iter().enumerate() {
-        let Some(argument) = argument else {
-            continue;
-        };
-        let slot = helper
-            .context_argument(index)
-            .ok_or(CompileError::MissingX87StateBinding)?;
-        let offset = i64::from(slot.get());
-        match argument {
-            HelperArgument::Register(register) => {
-                jit!(writer; str X(register.index()), [X(state.index()), #offset])?;
-            }
-            HelperArgument::Immediate { scratch, value } => {
-                let value =
-                    i64::try_from(value).map_err(|_| CompileError::MissingX87StateBinding)?;
-                jit!(writer;
-                    mov X(scratch.index()), #value;
-                    str X(scratch.index()), [X(state.index()), #offset]
-                )?;
-            }
-        }
+    match emit_context_helper(writer, call_clobbers, state, helper, arguments) {
+        Err(CompileError::InvalidStateRegisters) => Err(CompileError::MissingX87StateBinding),
+        result => result,
     }
-    let table_offset = i64::from(helper.table().get());
-    let entry_offset = i64::from(helper.entry().get());
-    let operation =
-        i64::try_from(helper.argument()).map_err(|_| CompileError::MissingX87StateBinding)?;
-    if let Some(preserving_entry) = helper.preserving_entry() {
-        let preserving_entry = preserving_entry.get();
-        if preserving_entry % 8 != 0 {
-            return Err(CompileError::MissingX87StateBinding);
-        }
-        writer.emit_word(enc::stp_pre(1, 0, 1, 31, -4))?;
-        writer.emit_word(enc::stp_off(1, 2, 30, 31, 2))?;
-        jit!(writer;
-            mov X(0), X(state.index());
-            mov X(1), #operation;
-            ldr X(2), [X(state.index()), #table_offset];
-            ldr X(2), [X(2), #entry_offset]
-        )?;
-        writer.emit_word(enc::ldr_uoff(
-            1,
-            30,
-            u32::from(state.index()),
-            preserving_entry / 8,
-        ))?;
-        writer.emit_word(enc::blr(30))?;
-        writer.emit_word(enc::ldp_off(1, 2, 30, 31, 2))?;
-        writer.emit_word(enc::ldp_post(1, 0, 1, 31, 4))?;
-        return Ok(());
-    }
-    let call = CallFrame::open(writer, call_clobbers)?;
-    jit!(writer;
-        mov X(0), X(state.index());
-        mov X(1), #operation;
-        ldr X(2), [X(state.index()), #table_offset];
-        ldr X(2), [X(2), #entry_offset]
-    )?;
-    call.invoke(writer, 2, &[])
 }
 
 fn emit_clear_c1(

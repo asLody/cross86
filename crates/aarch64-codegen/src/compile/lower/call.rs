@@ -1,6 +1,6 @@
-use aarch64_asm::{CodeWriter, enc};
+use aarch64_asm::{CodeWriter, enc, jit};
 
-use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass};
+use crate::{Gpr, GprClass, HelperBinding, Register, RegisterClass, RegisterSet, VectorClass};
 
 use super::super::{CallClobbers, CompileError};
 
@@ -21,6 +21,12 @@ pub(super) struct CallFrame {
 pub(super) struct CallResult {
     source: u8,
     destination: Gpr,
+}
+
+#[derive(Copy, Clone)]
+pub(super) enum ContextHelperArgument {
+    Register(Gpr),
+    Immediate { scratch: Gpr, value: u64 },
 }
 
 impl CallResult {
@@ -129,6 +135,75 @@ impl CallFrame {
         writer.emit_word(enc::add_imm(1, 31, 31, self.frame_size, 0))?;
         Ok(())
     }
+}
+
+pub(super) fn emit_context_helper(
+    writer: &mut CodeWriter<'_>,
+    call_clobbers: CallClobbers,
+    state: Gpr,
+    helper: HelperBinding,
+    arguments: [Option<ContextHelperArgument>; 2],
+) -> Result<(), CompileError> {
+    for (index, argument) in arguments.into_iter().enumerate() {
+        let Some(argument) = argument else {
+            continue;
+        };
+        let slot = helper
+            .context_argument(index)
+            .ok_or(CompileError::InvalidStateRegisters)?;
+        let offset = i64::from(slot.get());
+        match argument {
+            ContextHelperArgument::Register(register) => {
+                jit!(writer; str X(register.index()), [X(state.index()), #offset])?;
+            }
+            ContextHelperArgument::Immediate { scratch, value } => {
+                let value =
+                    i64::try_from(value).map_err(|_| CompileError::InvalidStateRegisters)?;
+                jit!(writer;
+                    mov X(scratch.index()), #value;
+                    str X(scratch.index()), [X(state.index()), #offset]
+                )?;
+            }
+        }
+    }
+
+    let table_offset = i64::from(helper.table().get());
+    let entry_offset = i64::from(helper.entry().get());
+    let operation =
+        i64::try_from(helper.argument()).map_err(|_| CompileError::InvalidStateRegisters)?;
+    if let Some(preserving_entry) = helper.preserving_entry() {
+        let preserving_entry = preserving_entry.get();
+        if preserving_entry % 8 != 0 {
+            return Err(CompileError::InvalidStateRegisters);
+        }
+        writer.emit_word(enc::stp_pre(1, 0, 1, 31, -4))?;
+        writer.emit_word(enc::stp_off(1, 2, 30, 31, 2))?;
+        jit!(writer;
+            mov X(0), X(state.index());
+            mov X(1), #operation;
+            ldr X(2), [X(state.index()), #table_offset];
+            ldr X(2), [X(2), #entry_offset]
+        )?;
+        writer.emit_word(enc::ldr_uoff(
+            1,
+            30,
+            u32::from(state.index()),
+            preserving_entry / 8,
+        ))?;
+        writer.emit_word(enc::blr(30))?;
+        writer.emit_word(enc::ldp_off(1, 2, 30, 31, 2))?;
+        writer.emit_word(enc::ldp_post(1, 0, 1, 31, 4))?;
+        return Ok(());
+    }
+
+    let call = CallFrame::open(writer, call_clobbers)?;
+    jit!(writer;
+        mov X(0), X(state.index());
+        mov X(1), #operation;
+        ldr X(2), [X(state.index()), #table_offset];
+        ldr X(2), [X(2), #entry_offset]
+    )?;
+    call.invoke(writer, 2, &[])
 }
 
 fn save_gprs(

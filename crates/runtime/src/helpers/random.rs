@@ -1,4 +1,4 @@
-use crate::context::{Gpr, GuestContext};
+use crate::context::GuestContext;
 
 /// Software RDRAND fallback backed by persistent per-context state.
 ///
@@ -19,5 +19,4 @@ pub unsafe extern "C" fn cross86_rdrand_fallback(ctx: *mut GuestContext, _arg: u
     state ^= state >> 27;
     state = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
     ctx.runtime.rng_state = state;
-    ctx.gpr[Gpr::Rax.index()] = state;
 }

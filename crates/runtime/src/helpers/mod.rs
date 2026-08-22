@@ -1032,22 +1032,18 @@ mod tests {
     }
 
     #[test]
-    fn rdrand_fallback_keeps_progress_when_rax_is_restored() {
+    fn rdrand_fallback_advances_private_state_without_touching_guest_rax() {
         let mut ctx = make_ctx();
         ctx.gpr[Gpr::Rax.index()] = 0x1234_5678_9ABC_DEF0;
 
         unsafe { cross86_rdrand_fallback(&mut ctx, 0) };
-        let first = ctx.gpr[Gpr::Rax.index()];
+        let first = ctx.runtime.rng_state;
 
-        // The JIT restores architectural RAX when RDRAND/RDSEED target a
-        // different guest register, so helper state must not live solely in
-        // gpr[RAX].
-        ctx.gpr[Gpr::Rax.index()] = 0x1234_5678_9ABC_DEF0;
         unsafe { cross86_rdrand_fallback(&mut ctx, 0) };
-        let second = ctx.gpr[Gpr::Rax.index()];
+        let second = ctx.runtime.rng_state;
 
         assert_ne!(first, second);
-        assert_eq!(ctx.runtime.rng_state, second);
+        assert_eq!(ctx.gpr[Gpr::Rax.index()], 0x1234_5678_9ABC_DEF0);
     }
 
     #[test]

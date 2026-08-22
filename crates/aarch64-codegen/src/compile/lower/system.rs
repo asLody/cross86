@@ -3,7 +3,7 @@ use aarch64_ir::{RandomKind, TimestampOrder, TrapKind, ValueId};
 
 use crate::compile::output::{CompiledFault, CompiledFaultKind};
 
-use super::call::{CallFrame, CallResult};
+use super::call::{CallFrame, CallResult, emit_context_helper};
 use super::integer::{Width, emit_constant};
 use super::{CompileError, LowerCtx, StateBindings};
 
@@ -146,8 +146,9 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(dst, spill)
     }
 
-    pub(super) fn read_random(
+    pub(super) fn read_random<B: StateBindings>(
         &mut self,
+        bindings: &B,
         value: ValueId,
         success: ValueId,
     ) -> Result<(), CompileError> {
@@ -174,9 +175,22 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish(success, success_spill);
         }
 
+        let fallback = bindings
+            .random_fallback()
+            .ok_or(CompileError::InvalidStateRegisters)?;
+        let state = self.emitter.config.state_base;
+        let call_clobbers = self.emitter.config.call_clobbers();
+        emit_context_helper(
+            self.writer(),
+            call_clobbers,
+            state,
+            fallback.helper(),
+            [None; 2],
+        )?;
+        let result_offset = i64::from(fallback.result().get());
         jit!(self.writer();
-            mov X(value.index()), XZR;
-            mov W(success.index()), WZR
+            ldr X(value.index()), [X(state.index()), #result_offset];
+            mov W(success.index()), #1
         )?;
         self.finish(value, value_spill)?;
         self.finish(success, success_spill)
