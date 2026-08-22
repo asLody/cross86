@@ -107,13 +107,9 @@ pub(super) fn write_batch<B: StateBindings>(
                     StateBinding::Register(destination) => {
                         write_gpr_register(emitter, value, ty, destination)?;
                     }
-                    StateBinding::Memory(offset) => publish(
-                        emitter,
-                        value,
-                        ty,
-                        offset,
-                        emitter.config.gprs.scratch,
-                    )?,
+                    StateBinding::Memory(offset) => {
+                        publish(emitter, value, ty, offset, emitter.config.gprs.scratch)?
+                    }
                 }
             }
         }
@@ -287,12 +283,7 @@ fn write_flag_expressions(
             DirectFlagWrite::Move {
                 destination,
                 source,
-            } => emit_gpr_move(
-                &mut emitter.writer,
-                Width::X64,
-                destination,
-                source,
-            )?,
+            } => emit_gpr_move(&mut emitter.writer, Width::X64, destination, source)?,
             DirectFlagWrite::Binary {
                 operation,
                 destination,
@@ -879,12 +870,7 @@ fn emit_vector_store_run(
                     .iter()
                     .next()
                     .ok_or_else(CompileError::insufficient_scratch)?;
-                add_state_base(
-                    &mut emitter.writer,
-                    tmp,
-                    base,
-                    first.offset.get(),
-                )?;
+                add_state_base(&mut emitter.writer, tmp, base, first.offset.get())?;
                 let origin = first.offset.get();
                 while index + 1 < stores.len() {
                     let left = stores[index];

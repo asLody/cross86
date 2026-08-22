@@ -520,9 +520,7 @@ pub fn write_memory(address: u64, source: &[u8]) -> Result<(), i32> {
 
 fn require_writable_memory(address: u64, length: usize) -> Result<(), i32> {
     let length = u64::try_from(length).map_err(|_| STATUS_ACCESS_VIOLATION)?;
-    let end = address
-        .checked_add(length)
-        .ok_or(STATUS_ACCESS_VIOLATION)?;
+    let end = address.checked_add(length).ok_or(STATUS_ACCESS_VIOLATION)?;
     let mut cursor = address;
     while cursor < end {
         let cursor_usize = usize::try_from(cursor).map_err(|_| STATUS_ACCESS_VIOLATION)?;
@@ -888,9 +886,9 @@ mod tests {
     use core::ffi::c_void;
 
     use super::{
-        MemoryNotificationModel, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        PAGE_WRITECOPY, memory_notification_model_for, protection_allows_write,
+        MemoryNotificationModel, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        memory_notification_model_for, protection_allows_write,
     };
 
     #[test]

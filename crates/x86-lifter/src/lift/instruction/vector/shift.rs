@@ -62,9 +62,9 @@ impl LiftCtx<'_, '_> {
         {
             let (count, kind) = self.scalar_shift_count(count, operation)?;
             let operation = VectorBinaryOp::new(kind, operation.element());
-            let low = self
-                .block
-                .vector_binary(self.source, input.low, count, Type::V128, operation)?;
+            let low =
+                self.block
+                    .vector_binary(self.source, input.low, count, Type::V128, operation)?;
             let high = input
                 .high
                 .map(|input| {
@@ -75,9 +75,9 @@ impl LiftCtx<'_, '_> {
                 .transpose()?;
             (low, high)
         } else {
-            let low = self
-                .block
-                .vector_shift(self.source, input.low, count, Type::V128, operation)?;
+            let low =
+                self.block
+                    .vector_shift(self.source, input.low, count, Type::V128, operation)?;
             let high = input
                 .high
                 .map(|input| {
@@ -107,11 +107,9 @@ impl LiftCtx<'_, '_> {
             Type::V128,
             VectorShiftOp::new(VectorShiftKind::Right, ElementSize::I64),
         )?;
-        let count = self.block.vector_broadcast_lane(
-            self.source,
-            count,
-            operation.element(),
-        )?;
+        let count = self
+            .block
+            .vector_broadcast_lane(self.source, count, operation.element())?;
         Ok(match operation.kind() {
             VectorShiftKind::Left => (count, VectorBinaryKind::Ushl),
             VectorShiftKind::Right | VectorShiftKind::RightSigned => {

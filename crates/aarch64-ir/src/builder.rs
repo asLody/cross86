@@ -9,10 +9,10 @@ use crate::recovery::RecoveryRange;
 use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
-    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset, NzcvControl,
-    NzcvCondition, OpProperties, OpSignature, Opcode, RecoverySource, RecoveryValue, Shift,
-    ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef, ValueId,
-    VerifyError,
+    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
+    NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, RecoverySource, RecoveryValue,
+    Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef,
+    ValueId, VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
@@ -354,9 +354,7 @@ impl<'a> BlockBuilder<'a, Open> {
             return false;
         }
         instruction.replace_opcode(Opcode::AndWithFlags, instruction.aux());
-        self.properties = self
-            .properties
-            .union(Opcode::AndWithFlags.properties());
+        self.properties = self.properties.union(Opcode::AndWithFlags.properties());
         true
     }
 
@@ -727,20 +725,14 @@ impl<'a> BlockBuilder<'a, Open> {
     }
 
     #[must_use]
-    pub fn is_shift_right_signed_by(
-        &self,
-        value: ValueId,
-        input: ValueId,
-        count: u64,
-    ) -> bool {
+    pub fn is_shift_right_signed_by(&self, value: ValueId, input: ValueId, count: u64) -> bool {
         let Some((Opcode::ShiftRightSigned, inst)) = self.defining_instruction(value) else {
             return false;
         };
         let Some([shifted, shift]) = self.owner.superblock.operands(inst) else {
             return false;
         };
-        self.owner.superblock.resolve_alias(*shifted)
-            == self.owner.superblock.resolve_alias(input)
+        self.owner.superblock.resolve_alias(*shifted) == self.owner.superblock.resolve_alias(input)
             && self.immediate_value(*shift) == Some(count)
     }
 
@@ -1512,11 +1504,7 @@ mod memory_selection_tests {
 
         assert_eq!(
             block.select_memory(address, access),
-            (
-                base,
-                displacement,
-                MemoryOffset::Register { scaled: false }
-            )
+            (base, displacement, MemoryOffset::Register { scaled: false })
         );
     }
 }

@@ -2039,10 +2039,7 @@ impl<'a> BlockAllocator<'a> {
                 };
                 self.state.allocated_operands[index].assign(register);
                 releases_late |= allocation.releases_late();
-                if allocation.kills()
-                    && !allocation.is_late()
-                    && !self.state.is_late_input(value)
-                {
+                if allocation.kills() && !allocation.is_late() && !self.state.is_late_input(value) {
                     self.release_value(value);
                 }
             }

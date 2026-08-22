@@ -2,9 +2,7 @@ use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use super::{
-    AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_BITS, RetCacheEntry,
-};
+use super::{AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_BITS, RetCacheEntry};
 
 pub const RET_CACHE_SIZE: usize = 65_536;
 const RET_CACHE_MAX_SIZE: usize = 1_048_576;

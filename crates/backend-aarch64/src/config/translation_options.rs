@@ -153,10 +153,7 @@ impl TscClock {
         }
         let mut scale = 1_u32;
         let mut guest_hz = counter_hz;
-        while guest_hz < minimum_hz
-            && scale <= u32::MAX / 2
-            && guest_hz <= u32::MAX / 2
-        {
+        while guest_hz < minimum_hz && scale <= u32::MAX / 2 && guest_hz <= u32::MAX / 2 {
             scale <<= 1;
             guest_hz <<= 1;
         }

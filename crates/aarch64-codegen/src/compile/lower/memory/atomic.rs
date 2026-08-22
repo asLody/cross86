@@ -749,11 +749,7 @@ impl LowerCtx<'_, '_, '_> {
         if locks == 0 {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
-        let lse_locks = self
-            .emitter
-            .config
-            .features
-            .contains(Aarch64Features::LSE);
+        let lse_locks = self.emitter.config.features.contains(Aarch64Features::LSE);
         if precise {
             jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
             emit_constant(self.writer(), Width::X64, scratch, locks as i64)?;
@@ -826,12 +822,7 @@ impl LowerCtx<'_, '_, '_> {
         data: Gpr,
         owner: Gpr,
     ) -> Result<(), CompileError> {
-        if self
-            .emitter
-            .config
-            .features
-            .contains(Aarch64Features::LSE)
-        {
+        if self.emitter.config.features.contains(Aarch64Features::LSE) {
             return self.acquire_unaligned_lock_lse(lock, data, owner);
         }
         let retry = self.writer().pos();
@@ -1215,5 +1206,4 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(self.writer(), retry_branch, retry, BranchRelocKind::Cbz19)?;
         Ok(load)
     }
-
 }

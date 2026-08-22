@@ -79,8 +79,18 @@ mod tests {
         .apply_environment(&environment)
         .expect("valid boolean overrides must parse");
 
-        assert!(config.translation_options.semantics.deliver_pending_x87_exceptions);
-        assert!(config.translation_options.semantics.track_x87_exception_status);
+        assert!(
+            config
+                .translation_options
+                .semantics
+                .deliver_pending_x87_exceptions
+        );
+        assert!(
+            config
+                .translation_options
+                .semantics
+                .track_x87_exception_status
+        );
     }
 }
 
@@ -139,17 +149,13 @@ impl LinuxLaunchConfig {
                 .unaligned_atomic_fallbacks = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_UNALIGNED_ATOMICS")? {
-            self.translation_options
-                .semantics
-                .precise_unaligned_atomics = enabled;
+            self.translation_options.semantics.precise_unaligned_atomics = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")? {
             self.translation_options.semantics.scale_small_tsc = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_DEFER_PATH_FLAG_STORES")? {
-            self.translation_options
-                .semantics
-                .defer_path_flag_stores = enabled;
+            self.translation_options.semantics.defer_path_flag_stores = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
@@ -170,9 +176,8 @@ impl LinuxLaunchConfig {
         {
             self.translation_trace = Some(path.to_vec());
         }
-        self.translation_options.tsc = configured_tsc_clock(
-            self.translation_options.semantics.scale_small_tsc,
-        );
+        self.translation_options.tsc =
+            configured_tsc_clock(self.translation_options.semantics.scale_small_tsc);
         if let Some(tso_mode) = env_value(environment, b"CROSS86_TSO_MODE")
             .map(parse_env_tso_mode)
             .transpose()?

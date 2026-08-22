@@ -242,9 +242,16 @@ impl GuestState {
                         )
                     })
                 })
-                .chain(ymm_highs.into_iter().enumerate().filter_map(|(index, value)| {
-                    value.map(|value| RecoveryValue::new(StateSlot::YmmHigh(index as u8), value))
-                }));
+                .chain(
+                    ymm_highs
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(index, value)| {
+                            value.map(|value| {
+                                RecoveryValue::new(StateSlot::YmmHigh(index as u8), value)
+                            })
+                        }),
+                );
             block.set_statepoint(source, flags, values)?;
         } else {
             block.set_statepoint(source, flags, core::iter::empty())?;

@@ -116,12 +116,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 .fuse_memory_across_instructions
                 && !self.context.translation_options().semantics.precise_faults,
         )
-        .with_precise_fault_flags(
-            self.context
-                .translation_options()
-                .semantics
-                .precise_faults,
-        )
+        .with_precise_fault_flags(self.context.translation_options().semantics.precise_faults)
         .with_x87_exception_status(
             self.context
                 .translation_options()
@@ -268,9 +263,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 processor_id: options.tsc.aux,
                 precise_faults: options.semantics.precise_faults,
                 observed_imul_parity: options.semantics.observed_imul_parity,
-                deliver_pending_x87_exceptions: options
-                    .semantics
-                    .deliver_pending_x87_exceptions,
+                deliver_pending_x87_exceptions: options.semantics.deliver_pending_x87_exceptions,
                 strict_simd_alignment: options.strict_simd_alignment,
                 interrupt_polling: options.interrupt_polling,
                 software_interrupt_abi: match options.software_interrupt_abi {

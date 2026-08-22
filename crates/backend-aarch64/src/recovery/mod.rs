@@ -401,7 +401,10 @@ impl<S: MachineState> RecoveryReader<'_, S> {
                 .ok_or(RecoveryError::MissingSpill(offset))?;
             let high = self
                 .machine
-                .memory_u64(base.checked_add(8).ok_or(RecoveryError::MissingSpill(offset))?)
+                .memory_u64(
+                    base.checked_add(8)
+                        .ok_or(RecoveryError::MissingSpill(offset))?,
+                )
                 .ok_or(RecoveryError::MissingSpill(offset))?;
             let mut bytes = [0; 16];
             bytes[..8].copy_from_slice(&low.to_le_bytes());

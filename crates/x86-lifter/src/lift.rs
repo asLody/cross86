@@ -194,8 +194,7 @@ pub fn lift_pooled_timed(
             block.interrupt_poll(source)?;
             block.clear_statepoint();
         }
-        if is_terminator(last)
-            && requires_statepoint(last, options.deliver_pending_x87_exceptions)
+        if is_terminator(last) && requires_statepoint(last, options.deliver_pending_x87_exceptions)
         {
             state.set_statepoint(&mut block, source)?;
         }

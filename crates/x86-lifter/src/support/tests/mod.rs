@@ -1,14 +1,13 @@
 use aarch64_ir::{
     ElementSize, FpBinaryForm, FpBinaryKind, FpBinaryOp, FpCompareKind, FpCompareOp,
-    FpRoundingMode, FpSize, FpToIntOp, GuestMode, VectorBinaryKind, VectorBinaryOp, VectorExtendKind,
-    VectorExtendOp, VectorHorizontalKind, VectorHorizontalOp, VectorNarrowKind, VectorNarrowOp,
-    VectorShiftKind, VectorShiftOp, VectorUnaryKind, VectorUnaryOp,
+    FpRoundingMode, FpSize, FpToIntOp, GuestMode, VectorBinaryKind, VectorBinaryOp,
+    VectorExtendKind, VectorExtendOp, VectorHorizontalKind, VectorHorizontalOp, VectorNarrowKind,
+    VectorNarrowOp, VectorShiftKind, VectorShiftOp, VectorUnaryKind, VectorUnaryOp,
 };
 use iced_x86::{Code, Instruction};
 
 use super::{
-    InstClass, ends_block, instruction_class, supports_code, supports_in_mode,
-    supports_instruction,
+    InstClass, ends_block, instruction_class, supports_code, supports_in_mode, supports_instruction,
 };
 use crate::{
     BinarySem, LegacyAdjustSem, ShiftSem, VectorLogicSem, VectorMultiplySem, VectorPermuteSem,

@@ -838,10 +838,12 @@ fn recovery_only_multiply_operands_are_spilled() {
         0xc3, // ret
     ]);
 
-    assert!(output.flag_recipes().iter().any(|recipe| matches!(
-        recipe,
-        CompiledFlags::SignedMultiply { bits: 32, .. }
-    )));
+    assert!(
+        output
+            .flag_recipes()
+            .iter()
+            .any(|recipe| matches!(recipe, CompiledFlags::SignedMultiply { bits: 32, .. }))
+    );
 }
 
 #[test]
@@ -1093,9 +1095,7 @@ fn production_entry_compiles_locked_exchange_add() {
     let page_shift = ((runtime::platform::native_platform().page_size)() as u64).trailing_zeros();
     let page_test = enc::tbz(page_shift >> 5, page_shift & 31, 0, 0) & !tbz_operands;
     assert!(
-        words
-            .iter()
-            .any(|word| word & !tbz_operands == page_test),
+        words.iter().any(|word| word & !tbz_operands == page_test),
         "unaligned LOCK fallback must test the host page bit"
     );
     assert!(
@@ -1175,7 +1175,7 @@ fn unaligned_atomic_fallbacks_require_explicit_opt_out() {
 fn performance_pairs_adjacent_zero_stores() {
     let bytes = &[
         0x48, 0xc7, 0x44, 0x24, 0x08, 0, 0, 0, 0, // mov qword [rsp+8],0
-        0x48, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0, // mov qword [rsp+16],0
+        0x48, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0,    // mov qword [rsp+16],0
         0xc3, // ret
     ];
     let separate = compile_with(
@@ -1244,7 +1244,7 @@ fn performance_pairs_adjacent_register_stores() {
 fn performance_store_pairing_preserves_intervening_register_redefinition() {
     let bytes = &[
         0x41, 0x54, // push r12
-        0x48, 0x8d, 0x05, 0x17, 0x04, 0, 0, // lea rax,[rip+0x417]
+        0x48, 0x8d, 0x05, 0x17, 0x04, 0, 0,    // lea rax,[rip+0x417]
         0x55, // push rbp
         0x66, 0x48, 0x0f, 0x6e, 0xc8, // movq xmm1,rax
         0x53, // push rbx
@@ -1260,7 +1260,7 @@ fn performance_store_pairing_preserves_intervening_register_redefinition() {
         0x66, 0x48, 0x0f, 0x6e, 0xc1, // movq xmm0,rcx
         0x48, 0x8d, 0x0d, 0x45, 0x04, 0, 0, // lea rcx,[rip+0x445]
         0x66, 0x0f, 0x6c, 0xc1, // punpcklqdq xmm0,xmm1
-        0x0f, 0x29, 0x84, 0x24, 0xd0, 0, 0, 0, // movaps [rsp+0xd0],xmm0
+        0x0f, 0x29, 0x84, 0x24, 0xd0, 0, 0, 0,    // movaps [rsp+0xd0],xmm0
         0xc3, // ret
     ];
     let rip = 0x55f8_0e83_6460;
@@ -2775,8 +2775,8 @@ fn x87_fault_recovery_publishes_summary_and_busy_status() {
     let CompiledFaultKind::X87FloatingPoint { active } = fault.kind() else {
         unreachable!("filtered x87 fault must retain its active register");
     };
-    let fault_pc = entry
-        + u64::from(output.body_word_offset + fault.word_offset()).saturating_mul(4);
+    let fault_pc =
+        entry + u64::from(output.body_word_offset + fault.word_offset()).saturating_mul(4);
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
         TranslationOptions::default(),

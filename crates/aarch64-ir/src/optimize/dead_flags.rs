@@ -1560,9 +1560,11 @@ fn classify(opcode: Opcode, aux: u64) -> FlagInfo {
     }
 
     match opcode {
-        Opcode::NzcvSelect | Opcode::SelectNzcv | Opcode::ConditionalIncrement => NzcvCondition::decode(aux)
-            .map(|condition| FlagInfo::read(condition.flag_mask()))
-            .unwrap_or_default(),
+        Opcode::NzcvSelect | Opcode::SelectNzcv | Opcode::ConditionalIncrement => {
+            NzcvCondition::decode(aux)
+                .map(|condition| FlagInfo::read(condition.flag_mask()))
+                .unwrap_or_default()
+        }
         Opcode::RmifNzcv => RmifControl::decode(aux)
             .map(|control| FlagInfo::write(rmif_mask(control.mask())))
             .unwrap_or_default(),

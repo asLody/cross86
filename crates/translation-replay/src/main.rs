@@ -827,10 +827,7 @@ fn replay_unit(
         config.semantics.scale_small_tsc = true;
         config.semantics.defer_path_flag_stores = false;
         config.semantics.fuse_memory_across_instructions = true;
-        config.tsc = TscClock::scaled_minimum(
-            config.tsc.counter_hz,
-            TscClock::DEFAULT_GUEST_HZ,
-        );
+        config.tsc = TscClock::scaled_minimum(config.tsc.counter_hz, TscClock::DEFAULT_GUEST_HZ);
     }
     let observer = Arc::new(CaptureObserver::default());
     let backend = Aarch64Backend::new(

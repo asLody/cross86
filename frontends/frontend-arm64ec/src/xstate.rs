@@ -6,8 +6,7 @@ use runtime::execution::{ExitRecord, ExitTag, LegacyStateFormat};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::helpers::{
     XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, cross86_xsavec, restore_legacy_state,
-    save_legacy_state,
-    xrstor_components, xsave_area_size,
+    save_legacy_state, xrstor_components, xsave_area_size,
 };
 
 use crate::ntdll;

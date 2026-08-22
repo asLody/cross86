@@ -437,59 +437,56 @@ fn emit_block_instructions<B: StateBindings>(
                 instruction.opcode(),
                 Opcode::LoadMem | Opcode::Pop | Opcode::Push | Opcode::StoreMem
             ))
-            .then(|| {
-                let mut lookahead = emitter
-                    .layout
-                    .instructions(block)?
-                    .skip_while(|&(next_position, _)| next_position <= position);
-                let mut skipped = 0;
-                loop {
-                    let (next_position, next_inst) = lookahead.next()?;
-                    let next_instruction = *emitter
-                        .superblock
-                        .instruction(next_inst)
-                        .unwrap_or_else(|| unreachable!("layout instructions must exist"));
-                    let next = (next_position, next_inst, next_instruction);
-                    let unused_noop = matches!(instruction.opcode(), Opcode::LoadMem | Opcode::StoreMem)
+        .then(|| {
+            let mut lookahead = emitter
+                .layout
+                .instructions(block)?
+                .skip_while(|&(next_position, _)| next_position <= position);
+            let mut skipped = 0;
+            loop {
+                let (next_position, next_inst) = lookahead.next()?;
+                let next_instruction = *emitter
+                    .superblock
+                    .instruction(next_inst)
+                    .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+                let next = (next_position, next_inst, next_instruction);
+                let unused_noop =
+                    matches!(instruction.opcode(), Opcode::LoadMem | Opcode::StoreMem)
                         && matches!(next.2.opcode(), Opcode::Immediate | Opcode::Nop)
                         && emitter
                             .superblock
                             .result_ids(next_inst)
                             .is_some_and(|results| {
-                                results.into_iter().all(|result| emitter.location(result).is_none())
+                                results
+                                    .into_iter()
+                                    .all(|result| emitter.location(result).is_none())
                             });
-                    let stack_state_access = matches!(
-                        instruction.opcode(),
-                        Opcode::Pop | Opcode::Push
-                    )
-                        && next.2.opcode() == Opcode::WriteState;
-                    if instruction.opcode() == Opcode::StoreMem
-                        && next.2.opcode() == Opcode::WriteState
-                    {
-                        return None;
-                    }
-                    if !emitter.allocation.is_redundant_state_access(next.0)
-                        && !unused_noop
-                        && !stack_state_access
-                    {
-                        return (next.2.opcode() == instruction.opcode())
-                            .then_some((skipped, next));
-                    }
-                    if !matches!(instruction.opcode(), Opcode::Pop | Opcode::Push)
-                        && emitter.has_effective_moves_before(next.0)
-                    {
-                        return None;
-                    }
-                    skipped += 1;
+                let stack_state_access = matches!(instruction.opcode(), Opcode::Pop | Opcode::Push)
+                    && next.2.opcode() == Opcode::WriteState;
+                if instruction.opcode() == Opcode::StoreMem && next.2.opcode() == Opcode::WriteState
+                {
+                    return None;
                 }
-            })
-            .flatten();
+                if !emitter.allocation.is_redundant_state_access(next.0)
+                    && !unused_noop
+                    && !stack_state_access
+                {
+                    return (next.2.opcode() == instruction.opcode()).then_some((skipped, next));
+                }
+                if !matches!(instruction.opcode(), Opcode::Pop | Opcode::Push)
+                    && emitter.has_effective_moves_before(next.0)
+                {
+                    return None;
+                }
+                skipped += 1;
+            }
+        })
+        .flatten();
         if let Some((skipped, (next_position, next_inst, next_instruction))) = next_pair
             && (matches!(
                 instruction.opcode(),
                 Opcode::Pop | Opcode::Push | Opcode::StoreMem
-            )
-                || !emitter.has_effective_moves_before(next_position))
+            ) || !emitter.has_effective_moves_before(next_position))
             && match instruction.opcode() {
                 Opcode::Pop => memory::pop_pair(
                     emitter,
@@ -634,9 +631,7 @@ fn detect_x87_copy_pop_pair(
         return None;
     }
     let operation = X87StoreOp::decode(store.2.aux())?;
-    if operation.target() != X87StackIndex::TOP
-        || operation.pop_count() != X87PopCount::One
-    {
+    if operation.target() != X87StackIndex::TOP || operation.pop_count() != X87PopCount::One {
         return None;
     }
     if let Some((status, check)) = pending {

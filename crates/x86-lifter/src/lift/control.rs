@@ -26,11 +26,7 @@ impl LiftCtx<'_, '_> {
             // AH:AL is a single 16-bit read rather than a register pair.
             let view = self.gpr(Register::AX)?;
             let value = self.state.read_gpr(self.block, self.source, view)?;
-            return Ok((
-                self.widen(value, Type::I16, wide, signedness)?,
-                None,
-                false,
-            ));
+            return Ok((self.widen(value, Type::I16, wide, signedness)?, None, false));
         }
         if bits == 32 {
             // Inserting EDX over the upper half of RAX forms EDX:EAX directly.
@@ -226,8 +222,7 @@ impl LiftCtx<'_, '_> {
         let wide = Type::I64;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
 
-        let (dividend, upper, quotient_fits) =
-            self.divide_dividend(bits, wide, signedness)?;
+        let (dividend, upper, quotient_fits) = self.divide_dividend(bits, wide, signedness)?;
         let divisor_is_known_nonzero = self
             .block
             .immediate_value(divisor)
@@ -498,12 +493,7 @@ impl LiftCtx<'_, '_> {
                 .zero_extend(self.source, divisor_narrow, Type::I64)?
         });
         let size = super::cfg::divide_size(self.inst)?;
-        let condition = match self.inline_divide(
-            size,
-            signedness,
-            divisor_narrow,
-            divisor_ty,
-        )? {
+        let condition = match self.inline_divide(size, signedness, divisor_narrow, divisor_ty)? {
             Some(fault) => fault.into(),
             // Not inlined: always take the runtime path.
             None => self.block.immediate(self.source, Type::I32, 1_u64)?.into(),

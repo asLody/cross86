@@ -416,7 +416,10 @@ fn parse_block_budget(line_no: usize, raw: &str) -> Result<(u16, u16), String> {
         .ok_or_else(|| line_error(line_no, "block budget must be <instructions>,<blocks>"))?;
     let parse = |value: &str, what: &str| {
         let parsed = value.trim().parse::<u16>().map_err(|_| {
-            line_error(line_no, format!("block budget {what} must be a u16").as_str())
+            line_error(
+                line_no,
+                format!("block budget {what} must be a u16").as_str(),
+            )
         })?;
         if parsed == 0 {
             return Err(line_error(
@@ -426,7 +429,10 @@ fn parse_block_budget(line_no: usize, raw: &str) -> Result<(u16, u16), String> {
         }
         Ok(parsed)
     };
-    Ok((parse(instructions, "instructions")?, parse(blocks, "blocks")?))
+    Ok((
+        parse(instructions, "instructions")?,
+        parse(blocks, "blocks")?,
+    ))
 }
 
 fn parse_profile_predicate(line_no: usize, line: &str) -> Result<ProfilePredicate, String> {

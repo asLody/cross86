@@ -563,8 +563,7 @@ impl LiftCtx<'_, '_> {
             for (offset, bits) in [(12, 0), (20, 0xffff_0000_0000_0000)] {
                 let value = self.block.immediate(self.source, Type::I64, bits)?;
                 let field_address = self.offset_address(address, offset)?;
-                let field_address =
-                    self.temporal_address_mode(field_address, AccessSize::Qword)?;
+                let field_address = self.temporal_address_mode(field_address, AccessSize::Qword)?;
                 self.block.store_mem(
                     self.source,
                     value,

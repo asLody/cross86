@@ -98,9 +98,7 @@ impl DecodedSuperBlock {
 
     pub(in crate::compile) fn remove_failed_block(&mut self, guest_rip: u64) -> bool {
         let Some(index) = self.blocks.iter().position(|block| {
-            block.start() != self.primary
-                && guest_rip >= block.start()
-                && guest_rip < block.end()
+            block.start() != self.primary && guest_rip >= block.start() && guest_rip < block.end()
         }) else {
             return false;
         };
@@ -235,8 +233,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             if !block.is_supported(
                 &self.instructions,
                 crate::compile::guest_mode(self.request.guest_mode),
-            )
-                && guest_rip != self.request.guest_rip
+            ) && guest_rip != self.request.guest_rip
             {
                 self.instructions.truncate(instruction_start);
                 self.reject(guest_rip);

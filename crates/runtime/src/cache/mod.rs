@@ -217,13 +217,7 @@ impl BlockCache {
         on_retire: impl FnMut(&CachedUnit),
         before_visible: impl FnMut(&CompiledUnit),
     ) -> Option<(PublishUnitResult, Vec<CachedUnit>)> {
-        self.publish_unit_inner(
-            domain,
-            unit,
-            Some(generation),
-            on_retire,
-            before_visible,
-        )
+        self.publish_unit_inner(domain, unit, Some(generation), on_retire, before_visible)
     }
 
     fn publish_unit_inner(
@@ -520,7 +514,10 @@ impl BlockCache {
     fn advance_generation_if_uncovered(&self, range: GuestRange) -> bool {
         let _read = self.invalidation_lock.read();
         let _publish = self.publish_lock.lock();
-        if !self.unit_keys_intersecting_ranges(core::slice::from_ref(&range)).is_empty() {
+        if !self
+            .unit_keys_intersecting_ranges(core::slice::from_ref(&range))
+            .is_empty()
+        {
             return false;
         }
 

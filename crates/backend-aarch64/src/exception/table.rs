@@ -122,12 +122,13 @@ impl ExceptionTable {
         let Some(binding) = entry.tso else {
             return entry
                 .atomic
-                .map_or(FaultAction::Recover { state_pc: host_pc }, |binding| {
-                    match binding.role {
+                .map_or(
+                    FaultAction::Recover { state_pc: host_pc },
+                    |binding| match binding.role {
                         AtomicRole::Hot => binding.site().resolve(&self.platform),
                         AtomicRole::Cold => FaultAction::Recover { state_pc: host_pc },
-                    }
-                });
+                    },
+                );
         };
         binding.site().resolve(binding.role, &self.platform)
     }

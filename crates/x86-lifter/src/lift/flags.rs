@@ -1287,9 +1287,7 @@ impl FlagState {
             .value_type(value)
             .ok_or(LiftError::StateInvariant(aarch64_ir::StateSlot::Flags))?;
         let value = match ty {
-            Type::I8 | Type::I16 | Type::I32 => {
-                block.zero_extend(source, value, Type::I64)?
-            }
+            Type::I8 | Type::I16 | Type::I32 => block.zero_extend(source, value, Type::I64)?,
             Type::I64 => value,
             _ => return Err(LiftError::UnsupportedType(ty)),
         };
@@ -1525,11 +1523,7 @@ fn widen(
         } else {
             block.zero_extend(source, rhs, Type::I32)?
         };
-        Ok((
-            lhs,
-            rhs,
-            size,
-        ))
+        Ok((lhs, rhs, size))
     } else {
         Ok((lhs, rhs, size))
     }

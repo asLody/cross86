@@ -475,14 +475,8 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                     // Register and memory state copies preserve NZCV, so static exits
                     // can share them before selecting the target-specific stub.
                     state::write_exit_state(self.emitter, self.bindings, block)?;
-                    let taken = self.exit_label(
-                        block,
-                        true,
-                        terminator,
-                        taken_reason,
-                        taken_target,
-                        false,
-                    );
+                    let taken =
+                        self.exit_label(block, true, terminator, taken_reason, taken_target, false);
                     self.reserve(branch, taken)?;
                     return self.emit_exit(terminator, skipped_reason, skipped_target, None);
                 }

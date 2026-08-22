@@ -117,10 +117,7 @@ pub(super) fn classify(code: Code, operands: Operands<'_>) -> Option<InstClass> 
     }
     if matches!(
         code,
-        Code::Xsave_mem
-            | Code::Xsave64_mem
-            | Code::Xsaveopt_mem
-            | Code::Xsaveopt64_mem
+        Code::Xsave_mem | Code::Xsave64_mem | Code::Xsaveopt_mem | Code::Xsaveopt64_mem
     ) {
         return Some(InstClass::Xsave(aarch64_ir::XsaveFormat::Standard));
     }

@@ -1720,10 +1720,7 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn x87_check_exceptions(
-        &mut self,
-        active: ValueId,
-    ) -> Result<(), CompileError> {
+    pub(super) fn x87_check_exceptions(&mut self, active: ValueId) -> Result<(), CompileError> {
         let active = self.input(active, Width::W32)?;
         let writer = self.writer();
         let skipped = writer.pos();

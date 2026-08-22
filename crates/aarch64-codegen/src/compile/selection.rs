@@ -419,11 +419,13 @@ pub(super) fn narrow_store_input(
         .and_then(|operands| operands.first())
         .copied()
         .ok_or(CompileError::InvalidInstruction(inst))?;
-    Ok(if superblock.value(input).map(|record| record.ty()) == Some(Type::I32) {
-        input
-    } else {
-        value
-    })
+    Ok(
+        if superblock.value(input).map(|record| record.ty()) == Some(Type::I32) {
+            input
+        } else {
+            value
+        },
+    )
 }
 
 /// Returns the bit slice consumed by an equality comparison against zero.
@@ -908,7 +910,10 @@ pub(super) fn narrow_nzcv_input(
         return Err(CompileError::InvalidInstruction(inst));
     };
     if record.ty() != Type::I32
-        || superblock.value(source).and_then(|value| value.ty().bit_width()) != Some(bits.into())
+        || superblock
+            .value(source)
+            .and_then(|value| value.ty().bit_width())
+            != Some(bits.into())
     {
         return low_input(superblock, input, bits);
     }

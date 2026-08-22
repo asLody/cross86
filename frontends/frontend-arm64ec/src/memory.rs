@@ -20,9 +20,8 @@ const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const PAGE_GUARD: u32 = 0x100;
 const CODE_RANGE_CACHE_SIZE: usize = 256;
 const PERMISSION_CACHE_SIZE: usize = 256;
-const FAST_FORWARD_SEQUENCE: [u8; 10] = [
-    0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9,
-];
+const FAST_FORWARD_SEQUENCE: [u8; 10] =
+    [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9];
 const NATIVE_LEAF_LIMIT: usize = 32;
 
 #[derive(Copy, Clone)]

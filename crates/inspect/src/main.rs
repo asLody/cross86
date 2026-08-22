@@ -289,10 +289,9 @@ mod tests {
 
     #[test]
     fn case_input_uses_existing_parser() {
-        let (config, snippets) = parse_input_text(
-            "bits = 32\nprecise_faults = true\n--------\ninc eax\n",
-        )
-        .expect("case input parses");
+        let (config, snippets) =
+            parse_input_text("bits = 32\nprecise_faults = true\n--------\ninc eax\n")
+                .expect("case input parses");
         assert_eq!(config.guest_mode, GuestMode::X86);
         assert!(config.precise_faults);
         assert_eq!(snippets, vec!["inc eax"]);

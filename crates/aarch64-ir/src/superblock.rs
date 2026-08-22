@@ -5,9 +5,9 @@ use crate::FlagValue;
 use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
-    AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, GuestMode, GuestSource,
-    InstId, MemoryAccess, MemoryId, NzcvControl, OpProperties, Opcode, RecoverySource,
-    RecoveryValue, SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
+    AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, GuestMode, GuestSource, InstId,
+    MemoryAccess, MemoryId, NzcvControl, OpProperties, Opcode, RecoverySource, RecoveryValue,
+    SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
 };
 
 /// One control-flow edge.

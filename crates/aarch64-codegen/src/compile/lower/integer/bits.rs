@@ -244,11 +244,7 @@ impl LowerCtx<'_, '_, '_> {
         if opcode == Opcode::ZeroExtend
             && integer_bits(source_ty)? < integer_bits(result_ty)?
             && integer_bits(stored_ty)? > integer_bits(source_ty)?
-            && upper_bits_are_zero(
-                self.emitter.superblock,
-                stored,
-                integer_bits(source_ty)?,
-            )?
+            && upper_bits_are_zero(self.emitter.superblock, stored, integer_bits(source_ty)?)?
         {
             if dst != src {
                 emit_move(&mut self.emitter.writer, width(result_ty)?, dst, src)?;

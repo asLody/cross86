@@ -48,9 +48,7 @@ pub extern "system" fn ProcessInit() -> i32 {
     if let Err(status) = call_checker::install() {
         return status;
     }
-    Cross86Telemetry.set_enabled(ntdll::environment_variable_is_one(
-        &CROSS86_TELEMETRY_ENV,
-    ));
+    Cross86Telemetry.set_enabled(ntdll::environment_variable_is_one(&CROSS86_TELEMETRY_ENV));
     let process = process::initialize();
     if process.exception_dispatcher == 0 {
         return STATUS_UNSUCCESSFUL;
