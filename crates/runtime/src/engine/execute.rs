@@ -534,11 +534,7 @@ fn execution_fault_result(
     guest_context: &mut GuestContext,
     fault: ExecutionFault,
 ) -> ExecutionResult {
-    let mut exit_record = ExitRecord::with_tag_rip(ExitTag::Trap, fault.rip);
-    exit_record.arg0 = fault.address;
-    guest_context.rip = fault.rip;
-    guest_context.runtime.exit = exit_record;
-    guest_context.runtime.fault = fault.exception;
+    let exit_record = publish_execution_fault(guest_context, fault);
 
     let block = CompiledBlock {
         guest_start: fault.rip,
@@ -552,6 +548,18 @@ fn execution_fault_result(
         exit_record,
         synchronous_fault: Some(fault.exception),
     }
+}
+
+pub(super) fn publish_execution_fault(
+    guest_context: &mut GuestContext,
+    fault: ExecutionFault,
+) -> ExitRecord {
+    let mut exit_record = ExitRecord::with_tag_rip(ExitTag::Trap, fault.rip);
+    exit_record.arg0 = fault.address;
+    guest_context.rip = fault.rip;
+    guest_context.runtime.exit = exit_record;
+    guest_context.runtime.fault = fault.exception;
+    exit_record
 }
 
 #[inline]

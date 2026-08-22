@@ -6,8 +6,10 @@ use crate::block::{
 use crate::cache::CacheKey;
 use crate::context::{Gpr, GuestContext};
 use crate::engine::{EngineError, EngineThread};
-use crate::fault::{SynchronousFault, TrapVector};
+use crate::fault::{ExecutionFault, SynchronousFault, TrapVector};
 use crate::ret_cache::RET_CACHE_NATIVE_TARGET_TAG;
+
+use super::execute::publish_execution_fault;
 
 #[derive(Copy, Clone)]
 struct LinkTarget {
@@ -183,13 +185,7 @@ where
                 let Some(fault) = thread.engine.backend.execution_fault(&error) else {
                     return 0;
                 };
-                guest_context.gpr[Gpr::Rsp.index()] = guest_context.runtime.exit.arg1;
-                let source_rip = guest_context.runtime.exit.rip;
-                guest_context.rip = source_rip;
-                let mut exit = ExitRecord::with_tag_rip(ExitTag::Trap, source_rip);
-                exit.arg0 = fault.address;
-                guest_context.runtime.exit = exit;
-                guest_context.runtime.fault = fault.exception;
+                publish_return_target_fault(guest_context, fault);
                 return 0;
             }
         };
@@ -234,6 +230,12 @@ where
     })();
     thread.frontend_thread.enter_translated_code();
     resolved
+}
+
+fn publish_return_target_fault(guest_context: &mut GuestContext, fault: ExecutionFault) {
+    // A canonical RET target faults on the subsequent instruction fetch. The
+    // stack pop and immediate cleanup have already retired at that boundary.
+    publish_execution_fault(guest_context, fault);
 }
 
 #[inline]
@@ -289,7 +291,10 @@ fn set_link_exit_record(
 
 #[cfg(test)]
 mod tests {
-    use super::is_canonical_x86_64;
+    use super::{is_canonical_x86_64, publish_return_target_fault};
+    use crate::block::{EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitRecord, ExitTag};
+    use crate::context::{Gpr, GuestContext};
+    use crate::fault::{ExecutionFault, SynchronousFault, TrapVector};
 
     #[test]
     fn x86_64_targets_require_canonical_sign_extension() {
@@ -297,5 +302,36 @@ mod tests {
         assert!(is_canonical_x86_64(0xffff_8000_0000_0000));
         assert!(!is_canonical_x86_64(0x0000_8000_0000_0000));
         assert!(!is_canonical_x86_64(0xffff_7fff_ffff_ffff));
+    }
+
+    #[test]
+    fn return_target_fetch_fault_preserves_retired_stack_and_target_rip() {
+        let source_rip = 0x1234_5678;
+        let target_rip = 0x2000_0000;
+        let retired_rsp = 0x7000_1020;
+        let mut context = GuestContext::default();
+        context.gpr[Gpr::Rsp.index()] = retired_rsp;
+        context.runtime.exit = ExitRecord {
+            tag: ExitTag::Ret as u8,
+            flags: EXIT_RECORD_VALID | EXIT_NEXT_RIP_IN_ARG0,
+            reserved: 0,
+            rip: source_rip,
+            arg0: target_rip,
+            arg1: retired_rsp - 0x18,
+        };
+        let fault = ExecutionFault {
+            rip: target_rip,
+            address: target_rip,
+            exception: SynchronousFault::exception(TrapVector::Pf),
+        };
+
+        publish_return_target_fault(&mut context, fault);
+
+        assert_eq!(context.rip, target_rip);
+        assert_eq!(context.gpr[Gpr::Rsp.index()], retired_rsp);
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Trap));
+        assert_eq!(context.runtime.exit.rip, target_rip);
+        assert_eq!(context.runtime.exit.arg0, target_rip);
+        assert_eq!(context.runtime.fault, fault.exception);
     }
 }
