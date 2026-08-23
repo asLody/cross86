@@ -12,7 +12,6 @@ use runtime::execution::Backend;
 use runtime::execution::{ExitTag, encode_host_exit};
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
-#[cfg(feature = "arm64ec-abi-test")]
 use crate::RegisterConstraints;
 use crate::shared::abi::JIT_ABI;
 use crate::{
@@ -3123,9 +3122,8 @@ fn post_fault_flag_producers_claim_their_fixed_homes() {
     );
 }
 
-#[cfg(feature = "arm64ec-abi-test")]
 #[test]
-fn arm64ec_live_wide_logic_result_avoids_pf_home() {
+fn live_wide_logic_result_avoids_pf_home() {
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
         TranslationOptions::default(),
@@ -3145,7 +3143,7 @@ fn arm64ec_live_wide_logic_result_avoids_pf_home() {
                 ],
             },
         )
-        .expect("ARM64EC logical flag producer must compile");
+        .expect("logical flag producer must compile");
 
     let register_mask = 0x1f | (0x1f << 5) | (0x1f << 16);
     let ands_x = enc::ands_shifted(1, 0, 0, 0, 0, 0) & !register_mask;
