@@ -541,6 +541,7 @@ impl Cross86Runner {
 #[derive(Clone, Debug)]
 struct DecodeWindowRecord {
     bytes: Arc<[u8]>,
+    fault_on_read: bool,
 }
 
 fn fuzz_window_registry() -> &'static Mutex<BTreeMap<u64, DecodeWindowRecord>> {
@@ -549,6 +550,23 @@ fn fuzz_window_registry() -> &'static Mutex<BTreeMap<u64, DecodeWindowRecord>> {
 }
 
 fn register_fuzz_window(guest_rip: u64, bytes: Vec<u8>) -> Option<(u64, u64)> {
+    register_fuzz_window_with_read_fault(guest_rip, bytes, false)
+}
+
+/// Register an executable range whose code fetch fails during translation.
+///
+/// This models a target that passes the frontend linkability query but faults
+/// while the linker resolves it, exercising the runtime's linked-fault path.
+#[cfg(test)]
+fn register_faulting_fuzz_window(guest_rip: u64, bytes: Vec<u8>) -> Option<(u64, u64)> {
+    register_fuzz_window_with_read_fault(guest_rip, bytes, true)
+}
+
+fn register_fuzz_window_with_read_fault(
+    guest_rip: u64,
+    bytes: Vec<u8>,
+    fault_on_read: bool,
+) -> Option<(u64, u64)> {
     let mut registry = match fuzz_window_registry().lock() {
         Ok(v) => v,
         Err(p) => p.into_inner(),
@@ -566,7 +584,10 @@ fn register_fuzz_window(guest_rip: u64, bytes: Vec<u8>) -> Option<(u64, u64)> {
         let Some(record) = registry.remove(&start) else {
             continue;
         };
-        if start == guest_rip && record.bytes.as_ref() == bytes.as_slice() {
+        if start == guest_rip
+            && record.bytes.as_ref() == bytes.as_slice()
+            && record.fault_on_read == fault_on_read
+        {
             continue;
         }
         merge_stale_window_range(
@@ -582,6 +603,7 @@ fn register_fuzz_window(guest_rip: u64, bytes: Vec<u8>) -> Option<(u64, u64)> {
         guest_rip,
         DecodeWindowRecord {
             bytes: bytes.into(),
+            fault_on_read,
         },
     );
     stale_range
@@ -635,6 +657,9 @@ impl CodeSource for FuzzFrontend {
         let Some((start, record)) = fuzz_window_for_rip(guest_rip) else {
             return Err(FrontendMemoryError::Unmapped);
         };
+        if record.fault_on_read {
+            return Err(FrontendMemoryError::Fault);
+        }
         let end = start
             .checked_add(record.bytes.len() as u64)
             .ok_or(FrontendMemoryError::Fault)?;
@@ -4106,6 +4131,47 @@ mod tests {
         assert_eq!(response.final_rip, invalid_target);
         assert_eq!(response.fault_rip, invalid_target);
         assert_eq!(response.fault_addr, invalid_target);
+    }
+
+    #[test]
+    fn run_cross86_linked_ret_to_fetch_fault_preserves_retired_state() {
+        let _guard = cross86_test_guard();
+        let guest_mode = GuestMode::X86_64;
+        let source_rip = super::fuzz_guest_rip(guest_mode);
+        let target_rip = source_rip + 0x4000;
+        let mut request = TestRequest {
+            guest_mode,
+            ..TestRequest::default()
+        };
+        let initial_rsp = guest_rsp(guest_mode) - 8;
+        request.gpr[0] = 0x1234_5678_9ABC_DEF0;
+        request.gpr[4] = initial_rsp;
+        request.code_bytes[..4].copy_from_slice(&[0x48, 0xFF, 0xC0, 0xC3]); // inc rax ; ret
+        request.code_len = 4;
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[3] = 1;
+        request.stack_init[STACK_WINDOW_SIZE - 8..].copy_from_slice(&target_rip.to_le_bytes());
+
+        let (backend, engine) =
+            super::compile_block(&request, source_rip).expect("source block must compile");
+        super::register_faulting_fuzz_window(target_rip, vec![0x90]);
+        let response = super::run_on_engine(
+            &backend,
+            &engine,
+            &request,
+            source_rip,
+            source_rip + u64::from(request.code_len),
+            super::Cross86ExecutionMode::Normal,
+        )
+        .expect("linked target fetch fault must be reported");
+
+        assert!(response.faulted);
+        assert_eq!(response.fault_signal, 11);
+        assert_eq!(response.gpr[0], 0x1234_5678_9ABC_DEF1);
+        assert_eq!(response.gpr[4], initial_rsp + 8);
+        assert_eq!(response.final_rip, target_rip);
+        assert_eq!(response.fault_rip, target_rip);
+        assert_eq!(response.fault_addr, target_rip);
     }
 
     #[test]
