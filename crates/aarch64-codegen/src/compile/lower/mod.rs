@@ -1378,6 +1378,7 @@ fn emit_instruction<B: StateBindings>(
                 ctx.conditional_increment(value, input)
             }
             IntToAddress(_input) -> (_address) { Ok(()) }
+            AddressToInt(_address) -> (_value) { Ok(()) }
             AddressAdd(base, offset) -> (address) {
                 ctx.binary(integer::AluOp::Add, address, base, offset)
             }

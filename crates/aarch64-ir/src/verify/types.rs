@@ -665,6 +665,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && NzcvCondition::decode(instruction.aux()).is_some()
             }
             Opcode::IntToAddress => int_to_address(operand_types(0), result_types(0)),
+            Opcode::AddressToInt => address_to_int(operand_types(0), result_types(0)),
             Opcode::AddressAdd => address_add(operand_types(0), operand_types(1), result_types(0)),
             Opcode::Prefetch => PrefetchKind::decode(instruction.aux()).is_some(),
             Opcode::LoadMem => load_mem(
@@ -1014,6 +1015,13 @@ fn int_to_address(input: Option<Type>, output: Option<Type>) -> bool {
     matches!(
         (input, output),
         (Some(Type::I32), Some(Type::Address32)) | (Some(Type::I64), Some(Type::Address64))
+    )
+}
+
+fn address_to_int(input: Option<Type>, output: Option<Type>) -> bool {
+    matches!(
+        (input, output),
+        (Some(Type::Address32), Some(Type::I32)) | (Some(Type::Address64), Some(Type::I64))
     )
 }
 

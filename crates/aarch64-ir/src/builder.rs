@@ -541,7 +541,7 @@ impl<'a> BlockBuilder<'a, Open> {
             }
         }
 
-        if opcode == Opcode::IntToAddress
+        if matches!(opcode, Opcode::IntToAddress | Opcode::AddressToInt)
             && let Some(input) = unary()
             && self.value_type(input).and_then(Type::bit_width) == result_type.bit_width()
         {
@@ -1167,6 +1167,7 @@ const fn canonical_result_opcode(opcode: Opcode) -> bool {
             | Opcode::SignExtend
             | Opcode::Truncate
             | Opcode::IntToAddress
+            | Opcode::AddressToInt
             | Opcode::Add
             | Opcode::AddShift
             | Opcode::Or
@@ -1352,7 +1353,7 @@ fn storage_alias(superblock: &SuperBlock, value: ValueId) -> Option<ValueId> {
     let instruction = superblock.instruction(inst)?;
     let input = superblock.operands(inst)?.first().copied()?;
     match instruction.opcode() {
-        Opcode::Copy | Opcode::IntToAddress => Some(input),
+        Opcode::Copy | Opcode::IntToAddress | Opcode::AddressToInt => Some(input),
         Opcode::Truncate if record.ty() == Type::I32 => Some(input),
         _ => None,
     }

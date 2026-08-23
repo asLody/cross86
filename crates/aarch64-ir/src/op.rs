@@ -2558,6 +2558,10 @@ aarch64_ir_macros::define_ops! {
     IntToAddress(input) -> (address);
 
     #[pure]
+    #[coalesce(value: address)]
+    AddressToInt(address) -> (value);
+
+    #[pure]
     AddressAdd(base, offset) -> (address);
 
     #[reads_memory]
