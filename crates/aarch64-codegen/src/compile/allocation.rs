@@ -1411,7 +1411,9 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         self.static_values[index]
             .map(|value| ActiveValue { value })
-            .filter(|resident| state.next_use(resident.value) == 0)
+            .filter(|resident| {
+                state.next_use(resident.value) == 0 && !state.protects_input(resident.value)
+            })
     }
 
     fn spill_resident(
