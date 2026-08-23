@@ -123,7 +123,7 @@ impl SmcTracker {
                 let perms = frontend
                     .query_memory_perms(page)
                     .unwrap_or(MemoryPerms::empty());
-                self.register_page(block_id, page, *range, perms);
+                self.register_page(block_id, page, *range, perms, true);
                 if !covered.contains(&page) {
                     covered.push(page);
                 }
@@ -137,7 +137,7 @@ impl SmcTracker {
                     end: alias.exec_end,
                 };
                 for page in self.page_range(alias.write_start, alias.write_end) {
-                    self.register_page(block_id, page, invalidate, alias.write_perms);
+                    self.register_page(block_id, page, invalidate, alias.write_perms, false);
                     if !covered.contains(&page) {
                         covered.push(page);
                     }
@@ -153,6 +153,7 @@ impl SmcTracker {
         page: u64,
         invalidate: GuestRange,
         perms: MemoryPerms,
+        direct_code: bool,
     ) {
         let page_size = self.page_size();
         let host_page = self.host_page(page);
@@ -164,11 +165,7 @@ impl SmcTracker {
                 rec
             }
             None => self.pages.entry(page).or_insert(PageRecord {
-                state: if perms.contains(MemoryPerms::WRITE) {
-                    CodePageState::Writing
-                } else {
-                    CodePageState::Stable
-                },
+                state: initial_page_state(perms, direct_code),
                 perms,
                 blocks: HashMap::new(),
                 dirty_ranges: Vec::new(),
@@ -502,6 +499,18 @@ impl SmcTracker {
     }
 }
 
+fn initial_page_state(perms: MemoryPerms, direct_code: bool) -> CodePageState {
+    if !perms.contains(MemoryPerms::WRITE) {
+        CodePageState::Stable
+    } else if direct_code && !perms.contains(MemoryPerms::EXEC) {
+        // Translated-only code can remain host-writable because its generated
+        // AArch64 entry validates the guest bytes before every execution.
+        CodePageState::Guarded
+    } else {
+        CodePageState::Writing
+    }
+}
+
 impl PageRecord {
     #[must_use]
     #[cfg(test)]
@@ -719,6 +728,28 @@ mod tests {
         );
         let rec = tracker.pages.get(&0x1000);
         assert!(rec.is_some_and(|r| r.is_write_protected() && r.block_count() == 1));
+    }
+
+    #[test]
+    fn writable_translated_only_page_starts_with_entry_validation() {
+        let mut tracker = SmcTracker::new(mock_platform());
+        register_range(
+            &mut tracker,
+            &TestFrontend {
+                perms: MemoryPerms::READ | MemoryPerms::WRITE,
+            },
+            0x1000,
+            0x1010,
+        );
+
+        assert!(
+            tracker
+                .pages
+                .get(&0x1000)
+                .is_some_and(PageRecord::is_guarded)
+        );
+        assert!(tracker.requires_code_validation(0x1000));
+        assert_eq!(tracker.prepare_code_read(0x1000, 0x1001), 0);
     }
 
     #[test]
