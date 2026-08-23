@@ -30,6 +30,7 @@ struct CodeRangeCacheEntry {
     mapping_end: u64,
     code_start: u64,
     code_end: u64,
+    entry_validated: bool,
     stamp: u64,
 }
 
@@ -39,6 +40,7 @@ impl CodeRangeCacheEntry {
         mapping_end: 0,
         code_start: 0,
         code_end: 0,
+        entry_validated: false,
         stamp: 0,
     };
 }
@@ -101,6 +103,20 @@ impl CodeRangeCache {
         let evicted = self.len - retained;
         self.len = retained;
         evicted
+    }
+
+    fn contains_entry_validated_range(&self, start: u64, end: u64) -> bool {
+        let mut cursor = start;
+        while cursor < end {
+            let Some(entry) = self.find(cursor) else {
+                return false;
+            };
+            if !entry.entry_validated || entry.code_end <= cursor {
+                return false;
+            }
+            cursor = entry.code_end.min(end);
+        }
+        start < end
     }
 
     fn next_stamp(&mut self) -> u64 {
@@ -383,6 +399,7 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 mapping_end,
                 code_start,
                 code_end,
+                entry_validated: !executable,
                 stamp: 0,
             });
         }
@@ -431,22 +448,14 @@ pub(crate) fn is_translated_only_writable_range(address: u64, size: usize) -> bo
         return false;
     }
 
-    let mut cursor = address;
-    while cursor < end {
-        let Ok(info) = query(cursor) else {
-            return false;
-        };
-        let perms = protection(info.protection);
-        if !is_translated_only_writable(perms) {
-            return false;
+    loop {
+        let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
+        let cache = CODE_RANGE_CACHE.read();
+        let covered = cache.contains_entry_validated_range(address, end);
+        if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) == sequence {
+            return covered;
         }
-        let region_end = (info.base_address as u64).saturating_add(info.region_size as u64);
-        if region_end <= cursor {
-            return false;
-        }
-        cursor = region_end.min(end);
     }
-    true
 }
 
 fn cached_memory_perms(address: u64) -> Result<MemoryPerms, FrontendMemoryError> {
@@ -563,9 +572,9 @@ fn is_translated_only_writable(perms: MemoryPerms) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        PermissionCache, PermissionCacheEntry, allows_x64_translation, is_translated_only_writable,
-        pure_integer_word,
+        CodeRangeCache, CodeRangeCacheEntry, MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS,
+        PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
+        allows_x64_translation, is_translated_only_writable, pure_integer_word,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -573,6 +582,17 @@ mod tests {
             start,
             end,
             perms,
+            stamp: 0,
+        }
+    }
+
+    fn code_entry(start: u64, end: u64, entry_validated: bool) -> CodeRangeCacheEntry {
+        CodeRangeCacheEntry {
+            mapping_start: start,
+            mapping_end: end,
+            code_start: start,
+            code_end: end,
+            entry_validated,
             stamp: 0,
         }
     }
@@ -585,6 +605,19 @@ mod tests {
         assert_eq!(cache.find(0x1000), Some(MemoryPerms::READ));
         assert_eq!(cache.find(0x2fff), Some(MemoryPerms::READ));
         assert_eq!(cache.find(0x3000), None);
+    }
+
+    #[test]
+    fn code_cache_requires_complete_entry_validated_coverage() {
+        let mut cache = CodeRangeCache::new();
+        cache.insert(code_entry(0x1000, 0x2000, true));
+        cache.insert(code_entry(0x2000, 0x3000, true));
+        cache.insert(code_entry(0x4000, 0x5000, false));
+
+        assert!(cache.contains_entry_validated_range(0x1800, 0x2800));
+        assert!(!cache.contains_entry_validated_range(0x1800, 0x3800));
+        assert!(!cache.contains_entry_validated_range(0x4000, 0x4800));
+        assert!(!cache.contains_entry_validated_range(0x2000, 0x2000));
     }
 
     #[test]
