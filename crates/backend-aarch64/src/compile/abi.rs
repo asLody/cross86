@@ -43,7 +43,6 @@ const CALLRET_SP: u8 = JIT_ABI.shadow_stack;
 const FLAG_PF: u8 = JIT_ABI.flags.pf;
 const FLAG_AF: u8 = JIT_ABI.flags.af;
 const CALLRET_STEP: i32 = (CALLRET_STACK_ENTRY_SIZE / 8) as i32;
-const CONDITION_HI: u32 = 8;
 const HOST_CALLEE_GPRS: [u8; 12] = JIT_ABI.preserved.gprs;
 const HOST_CALLEE_VECTORS: [u8; 8] = JIT_ABI.preserved.vectors;
 const HOST_GPR_SAVE_SLOTS: i32 = HOST_CALLEE_GPRS.len() as i32;
@@ -1609,18 +1608,19 @@ fn emit_callret_push(
             STATE_BASE.into(),
             scaled_offset(GuestContextLayout::CALLRET_STACK_BASE, 8)?,
         ));
-        words.push(enc::subs_shifted(
+        words.push(enc::eor_shifted(
             1,
-            31,
+            ABI_SCRATCH.into(),
             CALLRET_SP.into(),
             ABI_SCRATCH.into(),
             0,
             0,
         ));
-        // Keep the current chain while there is room for one more entry. A
-        // full heap-backed stack is speculative state, so discard it rather
-        // than writing below the allocation.
-        words.push(enc::b_cond(CONDITION_HI, 2));
+        // The runtime sanitizes the pointer into [base, end], so ptr != base
+        // means there is room for one more entry. Keep this check flag-free:
+        // CALL/JMP/RET do not modify x86 flags, and the caller may hold them
+        // directly in NZCV.
+        words.push(enc::cbnz(1, ABI_SCRATCH.into(), 2));
         words.push(enc::ldr_uoff(
             1,
             CALLRET_SP.into(),

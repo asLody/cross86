@@ -2620,15 +2620,15 @@ fn heap_callret_stack_push_checks_its_lower_bound() {
     );
     let check = [
         base_load,
-        enc::subs_shifted(
+        enc::eor_shifted(
             1,
-            31,
+            JIT_ABI.runtime.resolver_scratch.into(),
             JIT_ABI.shadow_stack.into(),
             JIT_ABI.runtime.resolver_scratch.into(),
             0,
             0,
         ),
-        enc::b_cond(8, 2),
+        enc::cbnz(1, JIT_ABI.runtime.resolver_scratch.into(), 2),
         end_load,
     ];
 

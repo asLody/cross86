@@ -2491,6 +2491,44 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_checked_callret_push_preserves_flags() {
+        let _guard = cross86_test_guard();
+        let guest_mode = GuestMode::X86_64;
+        let mut request = TestRequest {
+            guest_mode,
+            rflags: 0xA13,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(guest_mode);
+        request.code_bytes[..10].copy_from_slice(&[
+            0xE8, 0x02, 0x00, 0x00, 0x00, // call +2 -> ret
+            0xEB, 0x01, // return target: jmp done
+            0xC3, // callee: ret
+            0x48, 0x90, // done: rex.w nop
+        ]);
+        request.code_len = 10;
+        for offset in [0, 5, 7, 8] {
+            request.instruction_starts[offset] = 1;
+        }
+
+        let runner = super::Cross86Runner::new(guest_mode).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(!response.faulted, "{mode:?} faulted");
+            assert_eq!(
+                response.rflags & 0x8D5,
+                request.rflags & 0x8D5,
+                "{mode:?} status flags"
+            );
+        }
+    }
+
+    #[test]
     fn run_cross86_observed_indirect_jump_fastpath_preserves_entry_nzcv() {
         let _guard = cross86_test_guard();
         let guest_mode = GuestMode::X86_64;
