@@ -4190,6 +4190,47 @@ mod tests {
     }
 
     #[test]
+    fn run_cross86_linked_ret_imm16_to_fetch_fault_preserves_stack_cleanup() {
+        let _guard = cross86_test_guard();
+        let guest_mode = GuestMode::X86_64;
+        let source_rip = super::fuzz_guest_rip(guest_mode);
+        let target_rip = source_rip + 0x5000;
+        let mut request = TestRequest {
+            guest_mode,
+            ..TestRequest::default()
+        };
+        let initial_rsp = guest_rsp(guest_mode) - 8;
+        request.gpr[1] = 0xCAFE_BABE_0123_4567;
+        request.gpr[4] = initial_rsp;
+        request.code_bytes[..6].copy_from_slice(&[0x48, 0xFF, 0xC1, 0xC2, 0x08, 0x00]); // inc rcx ; ret 8
+        request.code_len = 6;
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[3] = 1;
+        request.stack_init[STACK_WINDOW_SIZE - 8..].copy_from_slice(&target_rip.to_le_bytes());
+
+        let (backend, engine) =
+            super::compile_block(&request, source_rip).expect("source block must compile");
+        super::register_faulting_fuzz_window(target_rip, vec![0x90]);
+        let response = super::run_on_engine(
+            &backend,
+            &engine,
+            &request,
+            source_rip,
+            source_rip + u64::from(request.code_len),
+            super::Cross86ExecutionMode::Normal,
+        )
+        .expect("linked target fetch fault must be reported");
+
+        assert!(response.faulted);
+        assert_eq!(response.fault_signal, 11);
+        assert_eq!(response.gpr[1], 0xCAFE_BABE_0123_4568);
+        assert_eq!(response.gpr[4], initial_rsp + 16);
+        assert_eq!(response.final_rip, target_rip);
+        assert_eq!(response.fault_rip, target_rip);
+        assert_eq!(response.fault_addr, target_rip);
+    }
+
+    #[test]
     fn run_cross86_non_rep_scas_fault_preserves_count_and_destination() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {
