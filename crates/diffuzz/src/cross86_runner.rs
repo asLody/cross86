@@ -1563,6 +1563,65 @@ mod tests {
     }
 
     #[test]
+    fn constrained_oob_store_after_live_chain_recovers_as_guest_fault() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let fault_addr = crate::generate::TEST_FAULT_BASE_X64 + 0x1a0;
+        let program = [
+            0x48, 0xbf, 0xc8, 0x05, 0x00, 0x10, 0x00, 0x50, 0x00,
+            0x00, // movabs rdi, mem+0x5c8
+            0xf0, 0x44, 0x0f, 0xc0, 0x0f, // lock xadd byte ptr [rdi], r9b
+            0x49, 0x0f, 0xbe, 0xdf, // movsx rbx, r15b
+            0x4d, 0x87, 0xcf, // xchg r15, r9
+            0x48, 0x0f, 0xcd, // bswap rbp
+            0x48, 0xbe, 0xa0, 0x01, 0x20, 0x10, 0x00, 0x50, 0x00, 0x00, // movabs rsi, oob
+            0x88, 0x1e, // mov byte ptr [rsi], bl
+        ];
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x2000,
+            mem_layout: MemoryLayout::ReadWrite,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[5] = 0x0102_0304_0506_0708;
+        request.gpr[9] = 0x11;
+        request.gpr[15] = 0x22;
+        request.mem_init[0x5c8] = 0x33;
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+        for offset in [0, 10, 15, 19, 22, 25, 35] {
+            request.instruction_starts[offset] = 1;
+        }
+
+        let runner = Cross86Runner::new_with_options(
+            GuestMode::X86_64,
+            Cross86RunnerOptions {
+                register_constraints: ALLOCATION_STRESS_CONSTRAINTS,
+                ..Cross86RunnerOptions::default()
+            },
+        )
+        .expect("constrained runner");
+        let response = runner
+            .run(&request)
+            .expect("constrained OOB store must return a guest fault, not crash the host");
+
+        assert!(response.faulted);
+        assert_eq!(response.fault_signal, isa_tests::linux_exception::SIGSEGV);
+        assert_eq!(response.fault_trap, TrapVector::Pf as u8);
+        assert_eq!(response.fault_addr, fault_addr);
+        assert_eq!(response.gpr[3], 0x22);
+        assert_eq!(response.gpr[5], 0x0807_0605_0403_0201);
+        assert_eq!(response.gpr[6], fault_addr);
+        assert_eq!(response.gpr[7], mem_base + 0x5c8);
+        assert_eq!(response.gpr[9], 0x22);
+        assert_eq!(response.gpr[15], 0x33);
+        assert_eq!(response.mem_out[0x5c8], 0x44);
+    }
+
+    #[test]
     fn wide_divide_fault_result_survives_helper_call_allocation() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {

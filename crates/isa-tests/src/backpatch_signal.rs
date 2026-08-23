@@ -214,12 +214,24 @@ mod imp {
             platform::read_pstate(self.ucontext)
         }
 
+        fn stack_pointer(&self) -> Option<u64> {
+            platform::read_sp(self.ucontext)
+        }
+
         fn vector(&self, index: u8) -> Option<[u8; 16]> {
             read_vector(self.ucontext, usize::from(index))
         }
 
         fn fpsr(&self) -> Option<u32> {
             platform::read_fpsr(self.ucontext)
+        }
+
+        fn memory_u64(&self, address: u64) -> Option<u64> {
+            let address = usize::try_from(address).ok()?;
+            (address != 0).then(|| unsafe {
+                // SAFETY: recovery only requests slots within the active JIT spill frame.
+                (address as *const u64).read_unaligned()
+            })
         }
     }
 
@@ -352,6 +364,11 @@ mod imp {
 
         pub fn read_pc(context: *mut libc::ucontext_t) -> Option<u64> {
             (!context.is_null()).then(|| unsafe { (*context.cast::<UContext>()).machine.pc })
+        }
+
+        pub fn read_sp(context: *mut libc::ucontext_t) -> Option<u64> {
+            let context = unsafe { context.cast::<UContext>().as_ref()? };
+            Some(context.machine.sp)
         }
 
         pub fn write_pc(context: *mut libc::ucontext_t, pc: u64) -> bool {
