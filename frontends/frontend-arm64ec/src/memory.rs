@@ -26,8 +26,8 @@ const NATIVE_LEAF_LIMIT: usize = 32;
 
 #[derive(Copy, Clone)]
 struct CodeRangeCacheEntry {
-    executable_start: u64,
-    executable_end: u64,
+    mapping_start: u64,
+    mapping_end: u64,
     code_start: u64,
     code_end: u64,
     stamp: u64,
@@ -35,8 +35,8 @@ struct CodeRangeCacheEntry {
 
 impl CodeRangeCacheEntry {
     const EMPTY: Self = Self {
-        executable_start: 0,
-        executable_end: 0,
+        mapping_start: 0,
+        mapping_end: 0,
         code_start: 0,
         code_end: 0,
         stamp: 0,
@@ -91,7 +91,7 @@ impl CodeRangeCache {
         for index in 0..self.len {
             let entry = self.entries[index];
             let invalidate = range.is_none_or(|(start, end)| {
-                ranges_overlap(start, end, entry.executable_start, entry.executable_end)
+                ranges_overlap(start, end, entry.mapping_start, entry.mapping_end)
             });
             if !invalidate {
                 self.entries[retained] = entry;
@@ -350,16 +350,27 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
         drop(cache);
 
         let info = query(address)?;
-        if !is_executable(info.protection) {
+        let executable = is_executable(info.protection);
+        if !allows_x64_translation(
+            info.protection,
+            ntdll::uses_wine_synchronous_notifications(),
+        ) {
             return Err(FrontendMemoryError::NotExecutable);
         }
-        // SMC write windows can split one allocation into adjacent regions
-        // whose protection differs even though an x86 instruction spans them.
-        // Compute the allocation span only on a cache miss: memory lifecycle
-        // notifications invalidate every overlapping cached interval.
-        let (executable_start, executable_end) = executable_allocation_range(info);
+        let (mapping_start, mapping_end) = if executable {
+            // SMC write windows can split one allocation into adjacent regions
+            // whose protection differs even though an x86 instruction spans them.
+            executable_allocation_range(info)
+        } else {
+            // Wine's ARM64EC protocol identifies x64 code through the EC bitmap.
+            // Its host mapping may remain RW because only translated AArch64 is
+            // executed. Keep this exception local to the queried region so native
+            // Windows DEP checks and unrelated Wine mappings remain strict.
+            let start = info.base_address as u64;
+            (start, start.saturating_add(info.region_size as u64))
+        };
         let Some((code_start, code_end)) =
-            x64_code_range(address, executable_start, executable_end)
+            x64_code_range(address, mapping_start, mapping_end)
         else {
             return Ok(None);
         };
@@ -369,8 +380,8 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 continue;
             }
             cache.insert(CodeRangeCacheEntry {
-                executable_start,
-                executable_end,
+                mapping_start,
+                mapping_end,
                 code_start,
                 code_end,
                 stamp: 0,
@@ -392,7 +403,7 @@ fn copy_cached_code(address: u64, dst: &mut [u8]) -> bool {
         return false;
     }
     unsafe {
-        // SAFETY: cache entries describe committed executable x64 ranges.
+        // SAFETY: cache entries describe committed readable x64 code ranges.
         // Memory lifecycle events acquire the same lock before changing them,
         // while the engine's compilation guard excludes an unannounced remap.
         core::ptr::copy_nonoverlapping(address as *const u8, dst.as_mut_ptr(), dst.len());
@@ -516,9 +527,17 @@ fn is_executable(value: u32) -> bool {
     )
 }
 
+fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
+    is_executable(value)
+        || wine_synchronous && protection(value).contains(MemoryPerms::READ)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MemoryPerms, PermissionCache, PermissionCacheEntry, pure_integer_word};
+    use super::{
+        MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PermissionCache, PermissionCacheEntry, allows_x64_translation, pure_integer_word,
+    };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
         PermissionCacheEntry {
@@ -569,5 +588,14 @@ mod tests {
         assert!(pure_integer_word(0x8b09_0149));
         assert!(pure_integer_word(0xca00_0089));
         assert!(!pure_integer_word(0xab09_0149));
+    }
+
+    #[test]
+    fn wine_x64_translation_accepts_readable_non_native_code_mappings() {
+        assert!(allows_x64_translation(PAGE_EXECUTE_READ, false));
+        assert!(!allows_x64_translation(PAGE_READWRITE, false));
+        assert!(allows_x64_translation(PAGE_READONLY, true));
+        assert!(allows_x64_translation(PAGE_READWRITE, true));
+        assert!(!allows_x64_translation(PAGE_NOACCESS, true));
     }
 }
