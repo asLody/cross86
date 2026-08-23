@@ -1108,6 +1108,16 @@ impl<C: AllocClass> RegisterFile<C> {
         let Some(register) = C::static_register(access.register) else {
             return Ok(());
         };
+        let location = C::location(register);
+        if state.current_locations[access.value.index()].get() != Some(location) {
+            if let Some(old) = state.current_locations[access.value.index()]
+                .get()
+                .and_then(C::register)
+            {
+                self.clear_resident(old, access.value);
+            }
+            state.relocate(access.value, location);
+        }
         if state.current_locations[access.value.index()]
             .get()
             .is_none()
@@ -1120,6 +1130,14 @@ impl<C: AllocClass> RegisterFile<C> {
         self.static_values[register.index() as usize] = Some(access.value);
         self.live_in[register.index() as usize] = None;
         Ok(())
+    }
+
+    fn clear_resident(&mut self, register: Register<C>, value: ValueId) {
+        self.unassign(register, value);
+        let resident = &mut self.static_values[register.index() as usize];
+        if *resident == Some(value) {
+            *resident = None;
+        }
     }
 
     fn track_static_access(

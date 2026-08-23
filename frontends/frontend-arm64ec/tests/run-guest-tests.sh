@@ -91,6 +91,8 @@ install -m 0644 \
 "$cc" "$guest/imul-flags.c" "$guest/imul-flags.S" -O2 -o "$out/imul-flags.exe"
 "$cc" "$guest/unaligned-memory.c" "$guest/unaligned-memory.S" -O2 \
   -o "$out/unaligned-memory.exe"
+"$cc" "$guest/static-write-alias.c" "$guest/static-write-alias.S" -O2 \
+  -o "$out/static-write-alias.exe"
 
 export WINEPREFIX="$prefix"
 export WINESERVER="$wineserver"
@@ -141,7 +143,8 @@ for item in \
   ret-execute-fault:81 \
   sparse-code:70 \
   imul-flags:75 \
-  unaligned-memory:80
+  unaligned-memory:80 \
+  static-write-alias:44
 do
   name="${item%:*}"
   expected="${item#*:}"
