@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use backend_aarch64::{Aarch64Backend, Aarch64CompileOutput, HostFeatures, TsoMode};
+use backend_aarch64::{
+    Aarch64Backend, Aarch64CompileOutput, HostFeatures, RegisterConstraints, TsoMode,
+};
 use capstone::prelude::*;
 use clap::Parser;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter as _, Instruction, NasmFormatter};
@@ -60,6 +62,10 @@ struct Cli {
     /// Override the guest instruction limit for each compiled superblock.
     #[arg(long, value_name = "N")]
     instruction_limit: Option<u16>,
+
+    /// Restrict lowering scratch banks to the ARM64EC register budget.
+    #[arg(long)]
+    arm64ec_scratch_budget: bool,
 
     /// Also dump the complete generated host code with byte offsets.
     #[arg(long)]
@@ -384,11 +390,14 @@ fn run(cli: Cli) -> Result<(), String> {
     };
     translation_options.semantics.precise_faults = cli.precise_faults;
     translation_options.interrupt_polling = cli.interrupt_polling;
-    let backend = Aarch64Backend::new(
+    let mut backend = Aarch64Backend::new(
         host_features,
         translation_options,
         dummy_code_heap_platform(),
     );
+    if cli.arm64ec_scratch_budget {
+        backend = backend.with_register_constraints(RegisterConstraints::ARM64EC_SCRATCH_BUDGET);
+    }
     if let Some(passes) = cli.bench {
         return run_bench(&backend, &frontend, &starts, guest_mode, &cli, passes);
     }

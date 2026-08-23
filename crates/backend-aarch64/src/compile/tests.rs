@@ -3123,6 +3123,43 @@ fn post_fault_flag_producers_claim_their_fixed_homes() {
     );
 }
 
+#[cfg(feature = "arm64ec-abi-test")]
+#[test]
+fn arm64ec_live_wide_logic_result_avoids_pf_home() {
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    )
+    .with_register_constraints(RegisterConstraints::ARM64EC_SCRATCH_BUDGET);
+    let output = backend
+        .compiler()
+        .compile(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &[
+                    0x48, 0x23, 0xc8, // and rcx, rax
+                    0x48, 0x89, 0x0b, // mov [rbx], rcx
+                    0xf4, // hlt
+                ],
+            },
+        )
+        .expect("ARM64EC logical flag producer must compile");
+
+    let register_mask = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let ands_x = enc::ands_shifted(1, 0, 0, 0, 0, 0) & !register_mask;
+    let pf = u32::from(JIT_ABI.flags.pf);
+
+    assert!(
+        !output
+            .code_words()
+            .iter()
+            .any(|word| { word & !register_mask == ands_x && word & 0x1f == pf }),
+        "a live I64 result must not use the W32 PF home as canonical storage"
+    );
+}
+
 #[test]
 fn fault_after_unique_flag_edge_captures_overwritten_operand() {
     let output = compile_multiblock(&[

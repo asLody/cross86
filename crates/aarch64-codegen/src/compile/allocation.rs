@@ -811,6 +811,19 @@ impl OperandInfo {
                         inst,
                         &info.allocations[input_start..input_end],
                     )?;
+                    // PF/AF homes preserve only the low 32 bits; they cannot
+                    // become the canonical location for a still-live wide value.
+                    if let Some(access) = info.static_accesses[position]
+                        && static_flag_write_loses_live_value(
+                            superblock,
+                            instruction.opcode(),
+                            access,
+                            &info.allocations[input_start..input_end],
+                            &info.next[input_start..input_end],
+                        )?
+                    {
+                        info.static_accesses[position] = None;
+                    }
                 }
                 if let Some(access) = info.static_accesses[position] {
                     info.preferences[access.value.index()] = Some(access.register);
@@ -2233,6 +2246,31 @@ fn static_access<B: StateBindings>(
         },
     };
     Ok(Some(StaticAccess { value, register }))
+}
+
+fn static_flag_write_loses_live_value(
+    superblock: &SuperBlock,
+    opcode: Opcode,
+    access: StaticAccess,
+    inputs: &[AllocatedOperand],
+    next_inputs: &[u32],
+) -> Result<bool, CompileError> {
+    if !matches!(opcode, Opcode::StorePf | Opcode::StoreAf) {
+        return Ok(false);
+    }
+    let bits = superblock
+        .value(access.value)
+        .and_then(|value| value.ty().bit_width())
+        .ok_or(CompileError::InvalidValue(access.value))?;
+    if bits <= 32 {
+        return Ok(false);
+    }
+
+    Ok(inputs
+        .iter()
+        .zip(next_inputs)
+        .find(|(input, _)| !input.is_recovery() && input.value() == access.value)
+        .is_some_and(|(_, next)| next & NEXT_USE_POSITION_MASK != 0))
 }
 
 const fn static_access_kind(opcode: Opcode) -> Option<StaticAccessKind> {
