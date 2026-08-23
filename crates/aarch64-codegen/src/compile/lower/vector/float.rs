@@ -2,7 +2,7 @@ use aarch64_asm::{BranchRelocKind, CodeWriter, enc, jit, patch_relocation};
 use aarch64_ir::{
     FpBinaryForm, FpBinaryKind, FpBinaryOp, FpCompareKind, FpCompareOp, FpDotOp, FpEstimateKind,
     FpFmaKind, FpFmaOp, FpMaskCompareOp, FpRelation, FpRoundMode, FpRoundOp, FpRoundingMode,
-    FpSize, FpToIntOp, Opcode, SuperBlock, ValueId, VectorConstantKind, VectorHalf,
+    FpSize, FpToIntOp, Opcode, SuperBlock, Type, ValueId, VectorConstantKind, VectorHalf,
 };
 
 use crate::compile::output::{CompiledFault, CompiledFaultKind};
@@ -18,6 +18,8 @@ struct FpStatusTransaction {
     checkpoint: RegisterSet<GprClass>,
     prior: Gpr,
 }
+
+type FmaSignMask = Option<(Gpr, i64)>;
 
 impl LowerCtx<'_, '_, '_> {
     pub(in crate::compile::lower) fn vector_fp_add_sub<B: StateBindings>(
@@ -443,14 +445,6 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let operation =
             FpFmaOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        let [lower_lhs, lower_rhs, lower_addend] = lower.map(|value| self.input_vector(value));
-        let lower_lhs = lower_lhs?;
-        let lower_rhs = lower_rhs?;
-        let lower_addend = lower_addend?;
-        let [upper_lhs, upper_rhs, upper_addend] = upper.map(|value| self.input_vector(value));
-        let upper_lhs = upper_lhs?;
-        let upper_rhs = upper_rhs?;
-        let upper_addend = upper_addend?;
         let sign_mask = matches!(
             operation.kind(),
             FpFmaKind::MulAddSub | FpFmaKind::MulSubAdd
@@ -463,6 +457,14 @@ impl LowerCtx<'_, '_, '_> {
         .transpose()?;
 
         if self.emitter.config.fp_exception_mask.is_none() {
+            let [lower_lhs, lower_rhs, lower_addend] = lower.map(|value| self.input_vector(value));
+            let lower_lhs = lower_lhs?;
+            let lower_rhs = lower_rhs?;
+            let lower_addend = lower_addend?;
+            let [upper_lhs, upper_rhs, upper_addend] = upper.map(|value| self.input_vector(value));
+            let upper_lhs = upper_lhs?;
+            let upper_rhs = upper_rhs?;
+            let upper_addend = upper_addend?;
             for (result, [lhs, rhs, addend]) in [
                 (results[0], [lower_lhs, lower_rhs, lower_addend]),
                 (results[1], [upper_lhs, upper_rhs, upper_addend]),
@@ -497,42 +499,83 @@ impl LowerCtx<'_, '_, '_> {
         }
 
         let transaction = self.begin_fp_status()?;
-        let lower_result = self.vector_scratch.take()?;
-        let upper_result = self.vector_scratch.take()?;
-        let mask_checkpoint = self.vector_scratch.checkpoint();
-        let lower_mask = sign_mask
-            .map(|(base, offset)| {
-                Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
-            })
-            .transpose()?;
-        emit_vector_fma(
-            self.writer(),
-            operation,
-            lower_result,
-            lower_lhs,
-            lower_rhs,
-            lower_addend,
-            lower_mask,
-        )?;
-        self.vector_scratch.restore(mask_checkpoint);
-        let upper_mask = sign_mask
-            .map(|(base, offset)| {
-                Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
-            })
-            .transpose()?;
-        emit_vector_fma(
-            self.writer(),
-            operation,
-            upper_result,
-            upper_lhs,
-            upper_rhs,
-            upper_addend,
-            upper_mask,
-        )?;
-        self.vector_scratch.restore(mask_checkpoint);
+        self.probe_vector_fma_pair_half(operation, lower, sign_mask)?;
+        self.probe_vector_fma_pair_half(operation, upper, sign_mask)?;
         self.finish_fp_status(transaction)?;
-        self.commit_fp_vector(results[0], lower_result)?;
-        self.commit_fp_vector(results[1], upper_result)
+        self.rewind_inputs();
+        self.commit_vector_fma_pair_half(results[0], operation, lower, sign_mask)?;
+        self.commit_vector_fma_pair_half(results[1], operation, upper, sign_mask)
+    }
+
+    fn probe_vector_fma_pair_half(
+        &mut self,
+        operation: FpFmaOp,
+        values: [ValueId; 3],
+        sign_mask: FmaSignMask,
+    ) -> Result<(), CompileError> {
+        let checkpoint = self.vector_scratch.checkpoint();
+        let [lhs, rhs, addend] = values.map(|value| self.input_vector(value));
+        let lhs = lhs?;
+        let rhs = rhs?;
+        let addend = addend?;
+        let value = self.vector_scratch.take()?;
+        let mask = sign_mask
+            .map(|(base, offset)| {
+                Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
+            })
+            .transpose()?;
+        emit_vector_fma(self.writer(), operation, value, lhs, rhs, addend, mask)?;
+        self.vector_scratch.restore(checkpoint);
+        Ok(())
+    }
+
+    fn commit_vector_fma_pair_half(
+        &mut self,
+        result: ValueId,
+        operation: FpFmaOp,
+        values: [ValueId; 3],
+        sign_mask: FmaSignMask,
+    ) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            self.consume_vector_fma_pair_inputs(values)?;
+            return Ok(());
+        }
+
+        let checkpoint = self.vector_scratch.checkpoint();
+        let [lhs, rhs, addend] = values.map(|value| self.input_vector(value));
+        let lhs = lhs?;
+        let rhs = rhs?;
+        let addend = addend?;
+        let (dst, spill) = self.output_vector(result)?;
+        let value = if fma_can_write(operation.kind(), dst, lhs, rhs, addend) {
+            dst
+        } else {
+            self.vector_scratch.take()?
+        };
+        let mask = sign_mask
+            .map(|(base, offset)| {
+                Ok::<_, CompileError>((self.vector_scratch.take()?, base, offset))
+            })
+            .transpose()?;
+        emit_vector_fma(self.writer(), operation, value, lhs, rhs, addend, mask)?;
+        if value != dst {
+            emit_move(self.writer(), dst, value)?;
+        }
+        self.finish_vector(dst, spill)?;
+        self.vector_scratch.restore(checkpoint);
+        Ok(())
+    }
+
+    fn consume_vector_fma_pair_inputs(&mut self, values: [ValueId; 3]) -> Result<(), CompileError> {
+        for value in values {
+            let value = self.emitter.storage(value);
+            match self.input_location(value) {
+                Some(Location::Vector(_) | Location::Spill(_)) => {}
+                Some(Location::Gpr(_)) => return Err(CompileError::UnsupportedType(Type::V128)),
+                None => return Err(CompileError::InvalidValue(value)),
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::compile::lower) fn scalar_fp_fma(
