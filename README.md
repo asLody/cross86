@@ -16,7 +16,7 @@ AArch64 hosts.
   self-modifying-code invalidation.
 - A Linux ELF loader frontend for running x86-64 Linux user-space programs.
 - ARM64EC/WOW64-oriented frontend work for Windows compatibility experiments.
-- Inspection, fuzzing, ISA testing, and opcode coverage tools for low-level
+- Inspection, cross-checking, ISA testing, and opcode coverage tools for low-level
   correctness and performance work.
 - A lightweight AArch64 code emission layer used by the backend.
 
@@ -42,7 +42,7 @@ paths.
 | `frontends/frontend-arm64ec` | ARM64EC-oriented frontend work. |
 | `frontends/frontend-wow64` | WOW64-oriented frontend work. |
 | `crates/inspect` | Tools for inspecting generated code. |
-| `crates/diffuzz` | Differential fuzzing tools. |
+| `crates/crosscheck` | Differential cross-checking tools. |
 | `crates/isa-tests` | ISA-focused test support. |
 | `crates/opscan` | Guest opcode coverage scanner. |
 
@@ -60,7 +60,7 @@ Build common development crates:
 cargo build -p backend-aarch64
 cargo build -p runtime
 cargo build -p inspect
-cargo build -p diffuzz
+cargo build -p crosscheck
 ```
 
 ## Running
@@ -94,6 +94,6 @@ Useful developer commands:
 cargo test -p runtime
 cargo test -p backend-aarch64
 cargo run -p inspect -- --help
-cargo run -p diffuzz -- --help
+cargo run -p crosscheck -- --help
 cargo run -p opscan -- --help
 ```

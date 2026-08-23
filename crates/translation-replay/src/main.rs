@@ -87,7 +87,7 @@ struct Args {
     #[arg(long, value_enum)]
     tso_mode: Option<TsoOverride>,
 
-    /// Export real instruction windows as diffuzz request files.
+    /// Export real instruction windows as crosscheck request files.
     #[arg(long, value_name = "DIR")]
     export_corpus: Option<PathBuf>,
 

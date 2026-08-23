@@ -1,0 +1,47 @@
+[package]
+name = "crosscheck"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crosscheck"
+path = "src/main.rs"
+
+[[bin]]
+name = "branch-state-crosscheck"
+path = "src/bin/branch_state_crosscheck.rs"
+
+[[bin]]
+name = "entry-prefix-crosscheck"
+path = "src/bin/entry_prefix_crosscheck.rs"
+
+[[bin]]
+name = "entry-prefix-repro"
+path = "src/bin/entry_prefix_repro.rs"
+
+[[bin]]
+name = "entry-equivalence-crosscheck"
+path = "src/bin/entry_equivalence_crosscheck.rs"
+
+[[bin]]
+name = "binary-oracle-request"
+path = "src/bin/binary_oracle_request.rs"
+
+[dependencies]
+backend-aarch64 = { path = "../backend-aarch64" }
+runtime = { path = "../runtime" }
+isa-tests = { path = "../isa-tests" }
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "encoder", "block_encoder", "instr_info", "op_code_info", "no_std"] }
+capstone = "0.12"
+rand = "0.9"
+clap = { version = "4", features = ["derive"] }
+object = { version = "0.38.1", default-features = false, features = ["read", "pe"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -8,7 +8,7 @@ members = [
   "crates/aarch64-ir-macros",
   "crates/x86-lifter",
   "crates/backend-aarch64",
-  "crates/diffuzz",
+  "crates/crosscheck",
   "crates/gvisor-runner",
   "crates/inspect",
   "crates/isa-tests",
@@ -57,7 +57,7 @@ debug = 1
 debug-assertions = false
 
 # Decoder/encoder table dispatch is prohibitively slow at opt-level 0 and
-# dominates every debug fuzz or inspect iteration. Keep project crates fully
+# dominates every debug cross-check or inspect iteration. Keep project crates fully
 # debuggable while compiling this pure dependency at a usable speed.
 [profile.dev.package.iced-x86]
 opt-level = 2

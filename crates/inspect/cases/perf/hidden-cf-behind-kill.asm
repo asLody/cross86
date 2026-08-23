@@ -1,4 +1,4 @@
-; Reduced from branch-state-fuzz hidden-cf-behind-kill/arith-flags.
+; Reduced from branch-state-crosscheck hidden-cf-behind-kill/arith-flags.
 ; The entry at target writes CF with STC, then reaches a CF consumer only
 ; through a non-linear successor.
 xor rax, rax

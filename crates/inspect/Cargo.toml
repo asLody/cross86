@@ -23,7 +23,7 @@ path = "src/bin/elf_blocks.rs"
 [dependencies]
 aarch64-ir = { path = "../aarch64-ir" }
 backend-aarch64 = { path = "../backend-aarch64" }
-diffuzz = { path = "../diffuzz" }
+crosscheck = { path = "../crosscheck" }
 runtime = { path = "../runtime" }
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "encoder", "block_encoder", "instr_info", "nasm", "op_code_info", "no_std"] }
 capstone = "0.12"

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use backend_aarch64::introspection::is_supported_code;
-use diffuzz::{features::X86Features, filter, generate};
+use crosscheck::{features::X86Features, filter, generate};
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, Formatter as _, Instruction,
     InstructionBlock, NasmFormatter,
