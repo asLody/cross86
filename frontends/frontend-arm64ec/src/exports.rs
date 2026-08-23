@@ -366,6 +366,14 @@ pub extern "system" fn BTCpu64NotifyMemoryDirty(address: *mut c_void, size: usiz
     if memory_events::is_suppressed() {
         return;
     }
+    if ntdll::uses_wine_synchronous_notifications()
+        && crate::memory::is_translated_only_writable_range(address as u64, size)
+    {
+        // These pages remain writable by design. Their translated entries
+        // validate guest bytes before execution, so retiring on every Wine
+        // dirty notification only creates an invalidate/recompile loop.
+        return;
+    }
     record_invalidation(
         &Cross86Telemetry.arm64ec_dirty_requests,
         &Cross86Telemetry.arm64ec_dirty_removed,

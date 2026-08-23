@@ -369,8 +369,7 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
             let start = info.base_address as u64;
             (start, start.saturating_add(info.region_size as u64))
         };
-        let Some((code_start, code_end)) =
-            x64_code_range(address, mapping_start, mapping_end)
+        let Some((code_start, code_end)) = x64_code_range(address, mapping_start, mapping_end)
         else {
             return Ok(None);
         };
@@ -422,6 +421,32 @@ pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
 #[inline]
 pub(crate) fn mapping_sequence() -> u64 {
     CODE_RANGE_SEQUENCE.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_translated_only_writable_range(address: u64, size: usize) -> bool {
+    let Some(end) = address.checked_add(size as u64) else {
+        return false;
+    };
+    if address >= end {
+        return false;
+    }
+
+    let mut cursor = address;
+    while cursor < end {
+        let Ok(info) = query(cursor) else {
+            return false;
+        };
+        let perms = protection(info.protection);
+        if !is_translated_only_writable(perms) {
+            return false;
+        }
+        let region_end = (info.base_address as u64).saturating_add(info.region_size as u64);
+        if region_end <= cursor {
+            return false;
+        }
+        cursor = region_end.min(end);
+    }
+    true
 }
 
 fn cached_memory_perms(address: u64) -> Result<MemoryPerms, FrontendMemoryError> {
@@ -528,15 +553,19 @@ fn is_executable(value: u32) -> bool {
 }
 
 fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
-    is_executable(value)
-        || wine_synchronous && protection(value).contains(MemoryPerms::READ)
+    is_executable(value) || wine_synchronous && protection(value).contains(MemoryPerms::READ)
+}
+
+fn is_translated_only_writable(perms: MemoryPerms) -> bool {
+    perms.contains(MemoryPerms::READ | MemoryPerms::WRITE) && !perms.contains(MemoryPerms::EXEC)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        PermissionCache, PermissionCacheEntry, allows_x64_translation, pure_integer_word,
+        PermissionCache, PermissionCacheEntry, allows_x64_translation, is_translated_only_writable,
+        pure_integer_word,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -597,5 +626,16 @@ mod tests {
         assert!(allows_x64_translation(PAGE_READONLY, true));
         assert!(allows_x64_translation(PAGE_READWRITE, true));
         assert!(!allows_x64_translation(PAGE_NOACCESS, true));
+    }
+
+    #[test]
+    fn translated_only_writable_permissions_exclude_native_code() {
+        assert!(is_translated_only_writable(
+            MemoryPerms::READ | MemoryPerms::WRITE
+        ));
+        assert!(!is_translated_only_writable(MemoryPerms::READ));
+        assert!(!is_translated_only_writable(
+            MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC
+        ));
     }
 }
