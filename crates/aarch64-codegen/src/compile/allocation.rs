@@ -1109,7 +1109,12 @@ impl<C: AllocClass> RegisterFile<C> {
             return Ok(());
         };
         let location = C::location(register);
-        if state.current_locations[access.value.index()].get() != Some(location) {
+        let current = state.current_locations[access.value.index()].get();
+        if current.is_none() && is_immediate(state.superblock, access.value) {
+            if state.has_lowering_next_use(access.value) {
+                state.relocate(access.value, location);
+            }
+        } else if current != Some(location) {
             if let Some(old) = state.current_locations[access.value.index()]
                 .get()
                 .and_then(C::register)
@@ -1117,15 +1122,6 @@ impl<C: AllocClass> RegisterFile<C> {
                 self.clear_resident(old, access.value);
             }
             state.relocate(access.value, location);
-        }
-        if state.current_locations[access.value.index()]
-            .get()
-            .is_none()
-            && is_immediate(state.superblock, access.value)
-        {
-            if state.has_lowering_next_use(access.value) {
-                state.relocate(access.value, C::location(register));
-            }
         }
         self.static_values[register.index() as usize] = Some(access.value);
         self.live_in[register.index() as usize] = None;
