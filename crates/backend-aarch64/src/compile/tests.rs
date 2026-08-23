@@ -3176,40 +3176,101 @@ fn post_fault_flag_producers_claim_their_fixed_homes() {
     );
 }
 
-#[test]
-fn live_wide_logic_result_avoids_pf_home() {
-    let backend = Aarch64Backend::new(
-        HostFeatures::empty(),
-        TranslationOptions::default(),
-        runtime::platform::native_platform(),
-    )
-    .with_register_constraints(RegisterConstraints::ARM64EC_SCRATCH_BUDGET);
-    let output = backend
-        .compiler()
-        .compile(
-            CompileRequest::new(0x1000),
-            &Code {
-                rip: 0x1000,
-                bytes: &[
-                    0x48, 0x23, 0xc8, // and rcx, rax
-                    0x48, 0x89, 0x0b, // mov [rbx], rcx
-                    0xf4, // hlt
-                ],
-            },
-        )
-        .expect("logical flag producer must compile");
-
-    let register_mask = 0x1f | (0x1f << 5) | (0x1f << 16);
-    let ands_x = enc::ands_shifted(1, 0, 0, 0, 0, 0) & !register_mask;
-    let pf = u32::from(JIT_ABI.flags.pf);
+fn assert_live_wide_result_avoids_flag_homes(
+    bytes: &[u8],
+    constraints: RegisterConstraints,
+    label: &str,
+    required: &[u32],
+) {
+    let output = compile_with_constraints(bytes, TranslationOptions::default(), constraints);
+    let vary = 0x1f | (0x1f << 5) | (0x1f << 16) | (0x3 << 22) | (0x3f << 10);
+    let flag_setting_ops = [
+        enc::ands_shifted(1, 0, 0, 0, 0, 0),
+        enc::adds_shifted(1, 0, 0, 0, 0, 0),
+        enc::subs_shifted(1, 0, 0, 0, 0, 0),
+    ];
+    let flag_homes = [u32::from(JIT_ABI.flags.pf), u32::from(JIT_ABI.flags.af)];
+    let result = output.code_words().iter().copied().find(|word| {
+        required
+            .iter()
+            .any(|template| word & !vary == template & !vary)
+    });
 
     assert!(
-        !output
-            .code_words()
-            .iter()
-            .any(|word| { word & !register_mask == ands_x && word & 0x1f == pf }),
-        "a live I64 result must not use the W32 PF home as canonical storage"
+        result.is_some(),
+        "{label}: expected a 64-bit ALU result write"
     );
+    assert!(
+        result.is_some_and(|word| !flag_homes.contains(&(word & 0x1f))),
+        "{label}: a live I64 result must not use a W32 PF/AF home as canonical storage"
+    );
+    assert!(
+        !output.code_words().iter().any(|word| {
+            flag_setting_ops
+                .iter()
+                .any(|template| word & !vary == template & !vary)
+                && flag_homes.contains(&(word & 0x1f))
+        }),
+        "{label}: a flag-setting I64 write must not target a W32 PF/AF home"
+    );
+}
+
+#[test]
+fn live_wide_results_avoid_flag_homes_across_producers() {
+    const AND_STORE: &[u8] = &[
+        0x48, 0x23, 0xc8, // and rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+        0xf4, // hlt
+    ];
+    const OR_STORE: &[u8] = &[
+        0x48, 0x0b, 0xc8, // or rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+        0xf4,
+    ];
+    const XOR_STORE: &[u8] = &[
+        0x48, 0x33, 0xc8, // xor rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+        0xf4,
+    ];
+    const ADD_STORE: &[u8] = &[
+        0x48, 0x03, 0xc8, // add rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+        0xf4,
+    ];
+    const AND_ALU: &[u8] = &[
+        0x48, 0x23, 0xc8, // and rcx, rax
+        0x48, 0x03, 0xd1, // add rdx, rcx
+        0xf4,
+    ];
+
+    let and = enc::and_shifted(1, 0, 0, 0, 0, 0);
+    let ands = enc::ands_shifted(1, 0, 0, 0, 0, 0);
+    let orr = enc::orr_shifted(1, 0, 0, 0, 0, 0);
+    let eor = enc::eor_shifted(1, 0, 0, 0, 0, 0);
+    let adds = enc::adds_shifted(1, 0, 0, 0, 0, 0);
+
+    let allocation_stress = RegisterConstraints::ARM64EC_SCRATCH_BUDGET
+        .reserve_gpr(20)
+        .reserve_gpr(22)
+        .reserve_gpr(24)
+        .reserve_vector(16)
+        .reserve_vector(17);
+
+    for (bytes, label, required) in [
+        (AND_STORE, "and+store", &[ands][..]),
+        (OR_STORE, "or+store", &[orr][..]),
+        (XOR_STORE, "xor+store", &[eor][..]),
+        (ADD_STORE, "add+store", &[adds][..]),
+        (AND_ALU, "and+add", &[and, ands][..]),
+    ] {
+        for constraints in [
+            RegisterConstraints::NONE,
+            RegisterConstraints::ARM64EC_SCRATCH_BUDGET,
+            allocation_stress,
+        ] {
+            assert_live_wide_result_avoids_flag_homes(bytes, constraints, label, required);
+        }
+    }
 }
 
 #[test]

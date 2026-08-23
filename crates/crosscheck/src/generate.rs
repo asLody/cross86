@@ -1650,6 +1650,7 @@ pub fn deterministic_lowering_hazard_cases(
     }
     if allow_memory {
         cases.extend(build_carry_rmw_edge_cases(rng, guest_mode));
+        cases.extend(build_wide_flag_home_store_cases(rng, guest_mode));
     }
     if allow_memory && let Some(case) = build_targeted_setcc_address_matrix_case(rng, guest_mode) {
         cases.push(case);
@@ -5392,6 +5393,57 @@ fn build_targeted_cmp_imm_return_case(
         &encoded,
         CaseKind::FocusedSequence,
     )
+}
+
+pub(crate) fn build_wide_flag_home_store_cases(
+    rng: &mut impl Rng,
+    guest_mode: GuestMode,
+) -> Vec<GeneratedCase> {
+    if guest_mode != GuestMode::X86_64 {
+        return Vec::new();
+    }
+
+    const AND_STORE: &[u8] = &[
+        0x48, 0x23, 0xc8, // and rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+    ];
+    const OR_STORE: &[u8] = &[
+        0x48, 0x0b, 0xc8, // or rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+    ];
+    const XOR_STORE: &[u8] = &[
+        0x48, 0x33, 0xc8, // xor rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+    ];
+    const ADD_STORE: &[u8] = &[
+        0x48, 0x03, 0xc8, // add rcx, rax
+        0x48, 0x89, 0x0b, // mov [rbx], rcx
+    ];
+    const AND_ALU: &[u8] = &[
+        0x48, 0x23, 0xc8, // and rcx, rax
+        0x48, 0x03, 0xd1, // add rdx, rcx
+    ];
+
+    [AND_STORE, OR_STORE, XOR_STORE, ADD_STORE, AND_ALU]
+        .into_iter()
+        .filter_map(|encoded| {
+            let instructions = decode_program_for_mode(guest_mode, encoded)?;
+            let mut request =
+                build_request_for_mode(rng, encoded, MemorySetup::ReadWrite, guest_mode);
+            request.gpr[0] = 0x1111_2222_3333_4444;
+            request.gpr[1] = 0xaaaa_bbbb_cccc_dddd;
+            request.gpr[2] = 0x0123_4567_89ab_cdef;
+            request.gpr[3] = request.mem_base + 0x200;
+            request.gpr[4] = guest_rsp(guest_mode);
+            refresh_stack_init(&mut request);
+            finalize_case_from_request(
+                &mut request,
+                instructions,
+                encoded,
+                CaseKind::FocusedSequence,
+            )
+        })
+        .collect()
 }
 
 fn build_targeted_rmw_exit_pf_source_case(
@@ -21383,6 +21435,40 @@ mod tests {
             .expect("atomic focused sequence generation test completed");
     }
 
+    fn has_wide_flag_home_store_shape(case: &GeneratedCase) -> bool {
+        let mut produced = None;
+        for inst in &case.instructions {
+            if inst.code() == Code::Mov_rm64_r64
+                && inst.op0_kind() != OpKind::Register
+                && produced == Some(inst.op1_register())
+            {
+                return true;
+            }
+            if matches!(inst.code(), Code::Add_rm64_r64 | Code::Add_r64_rm64)
+                && inst.op0_kind() == OpKind::Register
+                && inst.op1_kind() == OpKind::Register
+                && produced.is_some_and(|reg| inst.op1_register() == reg)
+            {
+                return true;
+            }
+            if matches!(
+                inst.code(),
+                Code::And_rm64_r64
+                    | Code::And_r64_rm64
+                    | Code::Or_rm64_r64
+                    | Code::Or_r64_rm64
+                    | Code::Xor_rm64_r64
+                    | Code::Xor_r64_rm64
+                    | Code::Add_rm64_r64
+                    | Code::Add_r64_rm64
+            ) && inst.op0_kind() == OpKind::Register
+            {
+                produced = Some(inst.op0_register());
+            }
+        }
+        false
+    }
+
     fn has_flag_join_hazard_shape(case: &GeneratedCase) -> bool {
         let bytes = &case.request.code_bytes[..case.request.code_len as usize];
         bytes.windows(3).any(|window| window == [0x0F, 0x92, 0xC1])
@@ -22105,6 +22191,11 @@ mod tests {
                         cases.iter().any(has_cmp_imm_return_shape),
                         guest_mode == GuestMode::X86_64,
                         "CMP/RET target-preservation hazard must stay x86-64-only"
+                    );
+                    assert_eq!(
+                        cases.iter().any(has_wide_flag_home_store_shape),
+                        guest_mode == GuestMode::X86_64,
+                        "live-wide flag-home store hazards must stay x86-64-only"
                     );
                     assert!(
                         cases

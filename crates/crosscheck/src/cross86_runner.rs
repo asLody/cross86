@@ -1384,7 +1384,8 @@ mod tests {
         ALLOCATION_STRESS_CONSTRAINTS, Cross86Error, Cross86Runner, Cross86RunnerOptions,
         cross86_test_guard, host_page_size, run_cross86,
     };
-    use crate::generate::guest_rsp;
+    use crate::compare;
+    use crate::generate::{self, guest_rsp};
     use crate::state::{GPR_COUNT, MemoryLayout, STACK_WINDOW_SIZE, TestRequest, TestResponse};
     use backend_aarch64::{FpAccuracy, TscClock, cpuid::CpuidTable};
     use runtime::code::BlockBudget;
@@ -1409,6 +1410,113 @@ mod tests {
             Cross86RunnerOptions::default().fp_accuracy,
             FpAccuracy::Exact
         );
+    }
+
+    fn live_wide_hazard_request(program: &[u8]) -> TestRequest {
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 0x1111_2222_3333_4444;
+        request.gpr[1] = 0xaaaa_bbbb_cccc_dddd;
+        request.gpr[2] = 0x0123_4567_89ab_cdef;
+        request.gpr[3] = mem_base + 0x200;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(program);
+        request.instruction_starts[0] = 1;
+        if program.len() > 3 {
+            request.instruction_starts[3] = 1;
+        }
+        request
+    }
+
+    #[test]
+    fn constrained_live_wide_and_store_preserves_high_bits() {
+        let _guard = cross86_test_guard();
+        let rax = 0x1111_2222_3333_4444;
+        let rcx = 0xaaaa_bbbb_cccc_dddd;
+        let expected = rax & rcx;
+        let request = live_wide_hazard_request(&[
+            0x48, 0x23, 0xc8, // and rcx, rax
+            0x48, 0x89, 0x0b, // mov [rbx], rcx
+        ]);
+
+        let runner = Cross86Runner::new_with_options(
+            GuestMode::X86_64,
+            Cross86RunnerOptions {
+                register_constraints: ALLOCATION_STRESS_CONSTRAINTS,
+                ..Cross86RunnerOptions::default()
+            },
+        )
+        .expect("constrained runner");
+        let response = runner
+            .run(&request)
+            .expect("live-wide AND+store must execute");
+
+        assert!(!response.faulted);
+        assert_eq!(response.gpr[1], expected);
+        assert_eq!(
+            u64::from_le_bytes(
+                response.mem_out[0x200..0x208]
+                    .try_into()
+                    .expect("stored qword")
+            ),
+            expected,
+            "constrained allocation must not truncate a live I64 into the PF/AF home"
+        );
+    }
+
+    #[test]
+    fn constrained_live_wide_hazards_match_default_allocation() {
+        let _guard = cross86_test_guard();
+        let default = Cross86Runner::new(GuestMode::X86_64).expect("default runner");
+        let constrained = Cross86Runner::new_with_options(
+            GuestMode::X86_64,
+            Cross86RunnerOptions {
+                register_constraints: ALLOCATION_STRESS_CONSTRAINTS,
+                ..Cross86RunnerOptions::default()
+            },
+        )
+        .expect("constrained runner");
+
+        for (program, label) in [
+            (&[0x48, 0x23, 0xc8, 0x48, 0x89, 0x0b][..], "and+store"),
+            (&[0x48, 0x0b, 0xc8, 0x48, 0x89, 0x0b][..], "or+store"),
+            (&[0x48, 0x33, 0xc8, 0x48, 0x89, 0x0b][..], "xor+store"),
+            (&[0x48, 0x03, 0xc8, 0x48, 0x89, 0x0b][..], "add+store"),
+            (&[0x48, 0x23, 0xc8, 0x48, 0x03, 0xd1][..], "and+add"),
+        ] {
+            let request = live_wide_hazard_request(program);
+            let normal = default
+                .run(&request)
+                .unwrap_or_else(|error| panic!("{label}: default execution failed: {error}"));
+            let tight = constrained
+                .run(&request)
+                .unwrap_or_else(|error| panic!("{label}: constrained execution failed: {error}"));
+            assert!(!normal.faulted, "{label}: default execution faulted");
+            assert!(!tight.faulted, "{label}: constrained execution faulted");
+
+            let (undefined_flags_mask, fault_undefined_flags_mask) =
+                generate::undefined_flag_masks_for_request(&request);
+            let mismatches = compare::compare(
+                GuestMode::X86_64,
+                &normal,
+                &tight,
+                undefined_flags_mask,
+                fault_undefined_flags_mask,
+                request.mem_len as usize,
+            );
+            assert!(
+                mismatches.is_empty(),
+                "{label}: default and constrained allocation must agree: {mismatches:?}"
+            );
+        }
     }
 
     #[test]

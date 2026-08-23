@@ -15,7 +15,8 @@ use capstone::prelude::*;
 use clap::{Parser, ValueEnum};
 use crosscheck::compare;
 use crosscheck::cross86_runner::{
-    ALLOCATION_STRESS_CONSTRAINTS, Cross86ExecutionMode, Cross86Runner, Cross86RunnerOptions,
+    ALLOCATION_STRESS_CONSTRAINTS, Cross86Error, Cross86ExecutionMode, Cross86Runner,
+    Cross86RunnerOptions,
 };
 use crosscheck::features::{X86Features, cross86_runtime_features};
 use crosscheck::invariants;
@@ -115,6 +116,8 @@ struct Cli {
     block_boundary_matrix: bool,
 
     /// Compile each case again with a constrained register file and compare results.
+    ///
+    /// Works for generated runs and `--replay-corpus` (no native oracle required).
     #[arg(long)]
     allocator_cross_check: bool,
 
@@ -2901,9 +2904,9 @@ fn replay_request(path: &Path, cli: &Cli, guest_mode: GuestMode, disasm: &Option
 }
 
 fn replay_corpus(root: &Path, cli: &Cli, disasm: &Option<Capstone>) {
-    if cli.cross86_self_diff || cli.allocator_cross_check || cli.prefix_step_budget.is_some() {
+    if cli.cross86_self_diff || cli.prefix_step_budget.is_some() {
         eprintln!(
-            "error: --replay-corpus currently supports reference comparison or --cross86-only"
+            "error: --replay-corpus currently supports reference comparison, --cross86-only, or --allocator-cross-check"
         );
         std::process::exit(2);
     }
@@ -2971,7 +2974,7 @@ fn replay_corpus_mode(
     requests: &[(usize, PathBuf, TestRequest)],
 ) -> CorpusReplayStats {
     let mut ref_runner = build_reference_runner(cli, guest_mode, false);
-    if ref_runner.is_none() && !cli.cross86_only {
+    if ref_runner.is_none() && !cli.cross86_only && !cli.allocator_cross_check {
         eprintln!("error: --replay-corpus requires an available reference runner");
         std::process::exit(2);
     }
@@ -3032,7 +3035,18 @@ fn replay_corpus_mode(
         cross86_warm_results.push(warm);
     }
 
-    if cli.cross86_only {
+    let allocator_stats = cli.allocator_cross_check.then(|| {
+        replay_corpus_allocator_cross_check(
+            cli,
+            guest_mode,
+            runner_options,
+            disasm,
+            requests,
+            &cases,
+            &cross86_cold_results,
+        )
+    });
+    if cli.cross86_only || ref_runner.is_none() {
         let cold_failures = cross86_cold_results
             .iter()
             .filter(|result| result.is_err())
@@ -3041,17 +3055,26 @@ fn replay_corpus_mode(
             .iter()
             .filter(|result| result.as_ref().is_some_and(Result::is_err))
             .count();
-        let failures = cold_failures + warm_failures;
+        let mut failures = cold_failures + warm_failures;
+        let mut matched = cases.len() * 2 - failures;
+        if let Some(allocator) = &allocator_stats {
+            failures += allocator.failed;
+            matched += allocator.matched;
+            println!(
+                "trace corpus {:?}: allocator cross-check {} matched, {} failed",
+                guest_mode, allocator.matched, allocator.failed
+            );
+        }
         println!(
             "trace corpus {:?}: {} requests, {} cold+warm executions, {} cross86 errors",
             guest_mode,
             cases.len(),
             cases.len() * 2,
-            failures
+            cold_failures + warm_failures
         );
         return CorpusReplayStats {
             requests: cases.len(),
-            matched: cases.len() * 2 - failures,
+            matched,
             failed: failures,
         };
     }
@@ -3201,6 +3224,149 @@ fn replay_corpus_mode(
             }
         }
         if cli.stop_on_first_failure && failed != 0 {
+            break;
+        }
+    }
+
+    if let Some(allocator) = allocator_stats {
+        failed += allocator.failed;
+        matched += allocator.matched;
+    }
+
+    CorpusReplayStats {
+        requests: cases.len(),
+        matched,
+        failed,
+    }
+}
+
+fn replay_corpus_allocator_cross_check(
+    cli: &Cli,
+    guest_mode: GuestMode,
+    runner_options: Cross86RunnerOptions,
+    disasm: &Option<Capstone>,
+    requests: &[(usize, PathBuf, TestRequest)],
+    cases: &[generate::GeneratedCase],
+    default_results: &[Result<TestResponse, Cross86Error>],
+) -> CorpusReplayStats {
+    let runner = Cross86Runner::new_with_options(
+        guest_mode,
+        Cross86RunnerOptions {
+            register_constraints: ALLOCATION_STRESS_CONSTRAINTS,
+            ..runner_options
+        },
+    )
+    .unwrap_or_else(|error| panic!("failed to initialize constrained cross86 runner: {error}"));
+    let seed = cli.seed.unwrap_or(0);
+    let mut matched = 0_usize;
+    let mut failed = 0_usize;
+
+    for (index, case) in cases.iter().enumerate() {
+        let default = match default_results.get(index) {
+            Some(Ok(default)) => default,
+            Some(Err(error)) => {
+                failed += 1;
+                let detail = format!("cross86 default execution error: {error}");
+                eprintln!(
+                    "corpus allocation mismatch [{}]: {detail}",
+                    requests[index].1.display()
+                );
+                save_failure_artifacts(
+                    cli,
+                    seed,
+                    requests[index].0,
+                    "trace-corpus-allocation-error",
+                    case,
+                    &detail,
+                );
+                if cli.stop_on_first_failure {
+                    break;
+                }
+                continue;
+            }
+            None => {
+                failed += 1;
+                if cli.stop_on_first_failure {
+                    break;
+                }
+                continue;
+            }
+        };
+        let constrained = match runner.run_with_mode_and_cache_invalidation(
+            &case.request,
+            Cross86ExecutionMode::Normal,
+            true,
+        ) {
+            Ok(constrained) => constrained,
+            Err(error) => {
+                failed += 1;
+                let detail = format!("constrained allocation error: {error}");
+                eprintln!(
+                    "corpus allocation mismatch [{}]: {detail}",
+                    requests[index].1.display()
+                );
+                save_failure_artifacts(
+                    cli,
+                    seed,
+                    requests[index].0,
+                    "trace-corpus-allocation-error",
+                    case,
+                    &detail,
+                );
+                if cli.stop_on_first_failure {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let mut default = default.clone();
+        let mut constrained = constrained;
+        canonicalize_x87_busy_bit_for_case(case, &mut default);
+        canonicalize_x87_busy_bit_for_case(case, &mut constrained);
+        let mismatches = compare::compare(
+            guest_mode,
+            &default,
+            &constrained,
+            case.undefined_flags_mask,
+            case.fault_undefined_flags_mask,
+            case.request.mem_len as usize,
+        );
+        if mismatches.is_empty() {
+            matched += 1;
+            continue;
+        }
+
+        failed += 1;
+        let mut detail = format!("source={}\n", requests[index].1.display());
+        for mismatch in &mismatches {
+            let _ = writeln!(detail, "{mismatch}");
+        }
+        eprintln!(
+            "corpus allocation mismatch [{}]: {}",
+            requests[index].1.display(),
+            fmt_inst(disasm, case)
+        );
+        for mismatch in &mismatches {
+            eprintln!("  {mismatch}");
+        }
+        save_failure_artifacts(
+            cli,
+            seed,
+            requests[index].0,
+            "trace-corpus-allocation-mismatch",
+            case,
+            &detail,
+        );
+        save_failure_response_artifacts(
+            cli,
+            seed,
+            requests[index].0,
+            "trace-corpus-allocation-mismatch",
+            Some(&default),
+            Some(&constrained),
+        );
+        if cli.stop_on_first_failure {
             break;
         }
     }
