@@ -21,18 +21,16 @@ use runtime::memory::FrontendMemoryError;
 use crate::state::{FpRegisterFormat, GPR_COUNT, STACK_WINDOW_SIZE, TestRequest, TestResponse};
 
 /// A smaller, non-contiguous register file used to expose allocation-sensitive
-/// lowering while preserving the production runtime ABI and scratch banks.
-pub const ALLOCATION_STRESS_CONSTRAINTS: RegisterConstraints = RegisterConstraints::NONE
-    .reserve_gpr(20)
-    .reserve_gpr(22)
-    .reserve_gpr(24)
-    .reserve_vector(2)
-    .reserve_vector(4)
-    .reserve_vector(6)
-    .reserve_vector(8)
-    .reserve_vector(10)
-    .reserve_vector(12)
-    .reserve_vector(14);
+/// lowering. It removes the Linux-only scratch/vector capacity first, matching
+/// the ARM64EC budget, then further constrains GPR allocation for stress.
+pub const ALLOCATION_STRESS_CONSTRAINTS: RegisterConstraints =
+    RegisterConstraints::ARM64EC_SCRATCH_BUDGET
+        .reserve_gpr(20)
+        .reserve_gpr(22)
+        .reserve_gpr(24)
+        // AAPCS64 allocates V16/V17; ARM64EC reserves them for the guest ABI.
+        .reserve_vector(16)
+        .reserve_vector(17);
 
 const TEST_STACK_SIGNAL_SCRATCH_SIZE: usize = 0x1_0000;
 const TEST_STACK_MAP_SIZE: usize =
@@ -1395,6 +1393,23 @@ mod tests {
         assert_eq!(
             Cross86RunnerOptions::default().fp_accuracy,
             FpAccuracy::Exact
+        );
+    }
+
+    #[test]
+    fn allocation_stress_removes_linux_only_scratch_and_vector_capacity() {
+        assert_eq!(
+            ALLOCATION_STRESS_CONSTRAINTS.gpr_mask(),
+            (1 << 20) | (1 << 22) | (1 << 24)
+        );
+        assert_eq!(
+            ALLOCATION_STRESS_CONSTRAINTS.vector_mask(),
+            (1 << 16) | (1 << 17)
+        );
+        assert_eq!(ALLOCATION_STRESS_CONSTRAINTS.scratch_gpr_mask(), 1 << 18);
+        assert_eq!(
+            ALLOCATION_STRESS_CONSTRAINTS.scratch_vector_mask(),
+            (1 << 2) | (1 << 3) | (1 << 4)
         );
     }
 
