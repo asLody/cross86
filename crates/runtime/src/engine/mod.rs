@@ -453,12 +453,23 @@ where
                 self.smc_tracker
                     .as_ref()
                     .map_or(crate::backend::CodeValidation::None, |tracker| {
+                        let frontend_requires_validation =
+                            self.frontend.requires_code_validation(request.guest_rip);
                         let mut tracker = tracker.lock();
-                        tracker.prepare_code_read(
-                            request.guest_rip,
-                            request.guest_rip.saturating_add(1),
-                        );
-                        if tracker.requires_code_validation(request.guest_rip) {
+                        if frontend_requires_validation {
+                            tracker.prepare_guarded_code_read(
+                                request.guest_rip,
+                                request.guest_rip.saturating_add(1),
+                            );
+                        } else {
+                            tracker.prepare_code_read(
+                                request.guest_rip,
+                                request.guest_rip.saturating_add(1),
+                            );
+                        }
+                        if frontend_requires_validation
+                            || tracker.requires_code_validation(request.guest_rip)
+                        {
                             crate::backend::CodeValidation::Entry
                         } else {
                             crate::backend::CodeValidation::None

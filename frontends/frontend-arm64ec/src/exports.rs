@@ -367,7 +367,7 @@ pub extern "system" fn BTCpu64NotifyMemoryDirty(address: *mut c_void, size: usiz
         return;
     }
     if ntdll::uses_wine_synchronous_notifications()
-        && crate::memory::is_translated_only_writable_range(address as u64, size)
+        && crate::memory::is_entry_validated_code_range(address as u64, size)
     {
         // These pages remain writable by design. Their translated entries
         // validate guest bytes before execution, so retiring on every Wine

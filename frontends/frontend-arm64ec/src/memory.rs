@@ -9,6 +9,8 @@ use crate::abi::x64_code_range;
 use crate::ntdll::{self, MemoryBasicInformation};
 
 const MEM_COMMIT: u32 = 0x1000;
+const MEM_PRIVATE: u32 = 0x0002_0000;
+const MEM_IMAGE: u32 = 0x0100_0000;
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
@@ -238,6 +240,11 @@ impl Frontend for Arm64EcFrontend {
     fn query_memory_perms(&self, guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
         cached_memory_perms(guest_addr)
     }
+
+    fn requires_code_validation(&self, guest_rip: u64) -> bool {
+        cached_x64_code_range(guest_rip).is_ok_and(|range| range.is_some())
+            && is_entry_validated_code_range(guest_rip, 1)
+    }
 }
 
 pub(crate) fn resolve_native_leaf_ffs(address: u64) -> Option<u64> {
@@ -399,7 +406,12 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 mapping_end,
                 code_start,
                 code_end,
-                entry_validated: !executable,
+                entry_validated: !executable
+                    || entry_validates_private_writable_code(
+                        info.protection,
+                        info.kind,
+                        ntdll::uses_wine_synchronous_notifications(),
+                    ),
                 stamp: 0,
             });
         }
@@ -440,7 +452,7 @@ pub(crate) fn mapping_sequence() -> u64 {
     CODE_RANGE_SEQUENCE.load(Ordering::Acquire)
 }
 
-pub(crate) fn is_translated_only_writable_range(address: u64, size: usize) -> bool {
+pub(crate) fn is_entry_validated_code_range(address: u64, size: usize) -> bool {
     let Some(end) = address.checked_add(size as u64) else {
         return false;
     };
@@ -565,16 +577,17 @@ fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
     is_executable(value) || wine_synchronous && protection(value).contains(MemoryPerms::READ)
 }
 
-fn is_translated_only_writable(perms: MemoryPerms) -> bool {
-    perms.contains(MemoryPerms::READ | MemoryPerms::WRITE) && !perms.contains(MemoryPerms::EXEC)
+fn entry_validates_private_writable_code(value: u32, kind: u32, wine_synchronous: bool) -> bool {
+    wine_synchronous && kind == MEM_PRIVATE && protection(value).contains(MemoryPerms::WRITE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeRangeCache, CodeRangeCacheEntry, MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS,
-        PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
-        allows_x64_translation, is_translated_only_writable, pure_integer_word,
+        CodeRangeCache, CodeRangeCacheEntry, MEM_IMAGE, MEM_PRIVATE, MemoryPerms,
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PermissionCache, PermissionCacheEntry, allows_x64_translation,
+        entry_validates_private_writable_code, pure_integer_word,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -662,13 +675,26 @@ mod tests {
     }
 
     #[test]
-    fn translated_only_writable_permissions_exclude_native_code() {
-        assert!(is_translated_only_writable(
-            MemoryPerms::READ | MemoryPerms::WRITE
+    fn wine_entry_validates_private_writable_x64_mappings() {
+        assert!(entry_validates_private_writable_code(
+            PAGE_EXECUTE_READWRITE,
+            MEM_PRIVATE,
+            true
         ));
-        assert!(!is_translated_only_writable(MemoryPerms::READ));
-        assert!(!is_translated_only_writable(
-            MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC
+        assert!(!entry_validates_private_writable_code(
+            PAGE_EXECUTE_READWRITE,
+            MEM_IMAGE,
+            true
+        ));
+        assert!(!entry_validates_private_writable_code(
+            PAGE_EXECUTE_READ,
+            MEM_PRIVATE,
+            true
+        ));
+        assert!(!entry_validates_private_writable_code(
+            PAGE_EXECUTE_READWRITE,
+            MEM_PRIVATE,
+            false
         ));
     }
 }

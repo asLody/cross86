@@ -204,10 +204,25 @@ where
         };
         loop {
             let generation = self.cache.generation();
+            let mut code_validation = request.code_validation;
             if let Some(ref tracker) = self.smc_tracker {
-                tracker
-                    .lock()
-                    .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
+                let frontend_requires_validation =
+                    self.frontend.requires_code_validation(request.guest_rip);
+                let mut tracker = tracker.lock();
+                if frontend_requires_validation {
+                    tracker.prepare_guarded_code_read(
+                        request.guest_rip,
+                        request.guest_rip.saturating_add(1),
+                    );
+                } else {
+                    tracker
+                        .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
+                }
+                if frontend_requires_validation
+                    || tracker.requires_code_validation(request.guest_rip)
+                {
+                    code_validation = crate::backend::CodeValidation::Entry;
+                }
             }
             {
                 let _cache_read = self.cache.read_guard();
@@ -221,7 +236,8 @@ where
 
             let request = request
                 .with_single_instruction()
-                .with_guest_mode(guest_mode);
+                .with_guest_mode(guest_mode)
+                .with_code_validation(code_validation);
             let source = CompilationSource {
                 inner: &self.frontend,
                 executable_range_cache: SpinMutex::new(None),

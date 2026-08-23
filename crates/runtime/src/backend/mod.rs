@@ -503,6 +503,15 @@ pub trait Frontend: CodeSource {
         Ok(MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC)
     }
 
+    /// Whether direct translations starting at `guest_rip` must validate their
+    /// source bytes on every entry. Frontends should answer from the same
+    /// mapping metadata used by `query_executable_range` rather than issuing a
+    /// second memory query.
+    #[inline]
+    fn requires_code_validation(&self, _guest_rip: u64) -> bool {
+        false
+    }
+
     #[inline]
     fn smc_write_aliases(&self, _range: GuestRange) -> Vec<SmcWriteAlias> {
         Vec::new()

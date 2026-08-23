@@ -1,3 +1,4 @@
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashMap;
@@ -48,7 +49,8 @@ impl PendingCodeWrite {
 struct PageRecord {
     state: CodePageState,
     perms: MemoryPerms,
-    blocks: HashMap<u64, Vec<PageWatch>>,
+    coarse_invalidate: Option<GuestRange>,
+    blocks: BTreeMap<u64, Vec<PageWatch>>,
     dirty_ranges: Vec<GuestRange>,
     write_faults: u16,
 }
@@ -123,8 +125,9 @@ impl SmcTracker {
                 let perms = frontend
                     .query_memory_perms(page)
                     .unwrap_or(MemoryPerms::empty());
-                self.register_page(block_id, page, *range, perms, true);
-                if !covered.contains(&page) {
+                if self.register_page(block_id, page, *range, perms, true)
+                    && !covered.contains(&page)
+                {
                     covered.push(page);
                 }
             }
@@ -137,14 +140,17 @@ impl SmcTracker {
                     end: alias.exec_end,
                 };
                 for page in self.page_range(alias.write_start, alias.write_end) {
-                    self.register_page(block_id, page, invalidate, alias.write_perms, false);
-                    if !covered.contains(&page) {
+                    if self.register_page(block_id, page, invalidate, alias.write_perms, false)
+                        && !covered.contains(&page)
+                    {
                         covered.push(page);
                     }
                 }
             }
         }
-        self.block_pages.insert(block_id, covered);
+        if !covered.is_empty() {
+            self.block_pages.insert(block_id, covered);
+        }
     }
 
     fn register_page(
@@ -154,9 +160,24 @@ impl SmcTracker {
         invalidate: GuestRange,
         perms: MemoryPerms,
         direct_code: bool,
-    ) {
+    ) -> bool {
         let page_size = self.page_size();
         let host_page = self.host_page(page);
+        let coarse_invalidate = direct_code
+            .then(|| {
+                self.pages
+                    .get(&page)
+                    .and_then(|record| record.coarse_invalidate)
+            })
+            .flatten()
+            .or_else(|| {
+                (initial_page_state(perms, direct_code) == CodePageState::Guarded).then_some(
+                    GuestRange {
+                        start: page,
+                        end: page.saturating_add(page_size),
+                    },
+                )
+            });
         let rec = match self.pages.get_mut(&page) {
             Some(rec) => {
                 if perms.contains(MemoryPerms::WRITE) {
@@ -167,11 +188,17 @@ impl SmcTracker {
             None => self.pages.entry(page).or_insert(PageRecord {
                 state: initial_page_state(perms, direct_code),
                 perms,
-                blocks: HashMap::new(),
+                coarse_invalidate,
+                blocks: BTreeMap::new(),
                 dirty_ranges: Vec::new(),
                 write_faults: 0,
             }),
         };
+        if let Some(invalidate) = coarse_invalidate {
+            rec.state = CodePageState::Guarded;
+            rec.coarse_invalidate = Some(invalidate);
+            return false;
+        }
         let ranges = rec.blocks.entry(block_id).or_default();
         let watch = PageWatch { invalidate };
         if !ranges.contains(&watch) {
@@ -185,6 +212,35 @@ impl SmcTracker {
         {
             rec.state = CodePageState::Stable;
         }
+        true
+    }
+
+    /// Prepare direct code for compilation, seeding translated-only writable
+    /// pages before the first cache entry is built. Such pages stay writable
+    /// and rely on generated entry guards rather than write-fault tracking.
+    pub fn prepare_guarded_code_read(&mut self, guest_start: u64, guest_end: u64) -> usize {
+        let page_size = self.page_size();
+        for page in self.page_range(guest_start, guest_end) {
+            if self.pages.contains_key(&page) {
+                continue;
+            }
+            let perms = MemoryPerms::READ | MemoryPerms::WRITE;
+            self.pages.insert(
+                page,
+                PageRecord {
+                    state: CodePageState::Guarded,
+                    perms,
+                    coarse_invalidate: Some(GuestRange {
+                        start: page,
+                        end: page.saturating_add(page_size),
+                    }),
+                    blocks: BTreeMap::new(),
+                    dirty_ranges: Vec::new(),
+                    write_faults: 0,
+                },
+            );
+        }
+        self.prepare_code_read(guest_start, guest_end)
     }
 
     pub fn unregister_block(&mut self, block_id: u64) {
@@ -538,6 +594,9 @@ impl PageRecord {
 
     fn invalidate_ranges(&self) -> Vec<GuestRange> {
         let mut out = Vec::new();
+        if let Some(range) = self.coarse_invalidate {
+            out.push(range);
+        }
         for watches in self.blocks.values() {
             for watch in watches {
                 if !out.contains(&watch.invalidate) {
@@ -731,24 +790,55 @@ mod tests {
     }
 
     #[test]
-    fn writable_translated_only_page_starts_with_entry_validation() {
+    fn writable_page_block_index_survives_churn_with_a_live_block() {
         let mut tracker = SmcTracker::new(mock_platform());
-        register_range(
-            &mut tracker,
-            &TestFrontend {
-                perms: MemoryPerms::READ | MemoryPerms::WRITE,
-            },
-            0x1000,
-            0x1010,
+        let frontend = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC,
+        };
+        register_range(&mut tracker, &frontend, 0x1000, 0x1010);
+
+        for block_id in 0x2000..0x4000 {
+            tracker.register_block(
+                &frontend,
+                block_id,
+                &[GuestRange {
+                    start: 0x1000,
+                    end: 0x1010,
+                }],
+            );
+            tracker.unregister_block(block_id);
+        }
+
+        assert_eq!(
+            tracker.pages.get(&0x1000).map(PageRecord::block_count),
+            Some(1)
         );
+    }
+
+    #[test]
+    fn prepared_writable_page_stays_coarse_with_executable_permissions() {
+        let mut tracker = SmcTracker::new(mock_platform());
+        let frontend = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC,
+        };
+        assert_eq!(tracker.prepare_guarded_code_read(0x1000, 0x1001), 0);
+        assert!(tracker.requires_code_validation(0x1000));
+        register_range(&mut tracker, &frontend, 0x1000, 0x1010);
 
         assert!(
             tracker
                 .pages
                 .get(&0x1000)
-                .is_some_and(PageRecord::is_guarded)
+                .is_some_and(|record| record.is_guarded() && record.block_count() == 0)
         );
         assert!(tracker.requires_code_validation(0x1000));
+        assert_eq!(
+            tracker.code_mismatch_ranges(0x1000),
+            vec![GuestRange {
+                start: 0x1000,
+                end: 0x2000,
+            }]
+        );
         assert_eq!(tracker.prepare_code_read(0x1000, 0x1001), 0);
     }
 
