@@ -10,6 +10,11 @@ native_clang="$toolchain/bin/aarch64-w64-mingw32-clang"
 arm64ec_dlltool="$toolchain/bin/arm64ec-w64-mingw32-dlltool"
 linker="$toolchain/bin/lld-link"
 builtins="$("$clang" --print-libgcc-file-name)"
+ntdll_import="$("$clang" -print-file-name=libntdll.a)"
+[[ -f "$ntdll_import" ]] || {
+  echo "ARM64EC compiler did not provide libntdll.a: $ntdll_import" >&2
+  exit 1
+}
 
 export CC_arm64ec_pc_windows_msvc="$clang"
 export AR_arm64ec_pc_windows_msvc="$toolchain/bin/llvm-lib"
@@ -50,7 +55,7 @@ mkdir -p "$out"
   "$out/arm64ec-load-config.o" \
   "$out/frontend_arm64ec.lib" \
   "$out/libntdll-cross86.a" \
-  "$toolchain/arm64ec-w64-mingw32/lib/libntdll.a" \
+  "$ntdll_import" \
   "$builtins"
 
 printf 'Wine builtin DLL\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0' \
