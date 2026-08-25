@@ -1132,21 +1132,15 @@ impl<C: AllocClass> RegisterFile<C> {
                 .get()
                 .and_then(C::register)
             {
-                self.clear_resident(old, access.value);
+                // Moving the canonical SSA location must not invalidate an
+                // older fixed state home that still holds guest-visible state.
+                self.unassign(old, access.value);
             }
             state.relocate(access.value, location);
         }
         self.static_values[register.index() as usize] = Some(access.value);
         self.live_in[register.index() as usize] = None;
         Ok(())
-    }
-
-    fn clear_resident(&mut self, register: Register<C>, value: ValueId) {
-        self.unassign(register, value);
-        let resident = &mut self.static_values[register.index() as usize];
-        if *resident == Some(value) {
-            *resident = None;
-        }
     }
 
     fn track_static_access(
