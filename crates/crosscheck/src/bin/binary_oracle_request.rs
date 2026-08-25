@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use crosscheck::generate::{
-    TEST_RSP_X64, TraceGuidedOptions, build_trace_guided_case_variant, trace_guided_program,
+    TEST_RSP_X64, TraceGuidedOptions, build_trace_guided_case_variant,
+    canonicalize_request_rflags, trace_guided_program,
 };
 use crosscheck::state::{MAX_CODE_LEN, STACK_WINDOW_SIZE, TestRequest};
 use iced_x86::{
@@ -20,6 +21,7 @@ use rand::rngs::StdRng;
 use runtime::frontend::GuestMode;
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const RFLAGS_IF: u64 = 1 << 9;
 const MAX_HAZARD_INSTRUCTIONS: usize = 48;
 
 #[derive(Debug, Parser)]
@@ -367,6 +369,10 @@ fn write_request(
     let mut rng = StdRng::seed_from_u64(args.seed ^ va);
     let mut case = build_trace_guided_case_variant(&mut rng, &program, args.variant)
         .ok_or("failed to synthesize architectural state for the selected window")?;
+    // User-mode native runners cannot provide an IF=0 oracle: POPF cannot
+    // clear IF at CPL3, and PUSHF observes the host's enabled interrupt flag.
+    let rflags = case.request.rflags | RFLAGS_IF;
+    canonicalize_request_rflags(&mut case.request, rflags);
     if let Some(target) = args.return_target {
         seed_return_target(&mut case.request, target);
     }
