@@ -8,7 +8,7 @@ use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
 use super::{
     Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DATATYPE_MISALIGNMENT,
-    EXCEPTION_WRITE_FAULT, ExceptionRecord,
+    EXCEPTION_STACK_OVERFLOW, EXCEPTION_WRITE_FAULT, ExceptionRecord,
 };
 use crate::abi::{Arm64EcContext, CONTEXT_GPRS, CONTEXT_RIP, current_cpu_area};
 use crate::process;
@@ -191,6 +191,7 @@ fn record_for_generated(
         TrapVector::Of => EXCEPTION_INT_OVERFLOW,
         TrapVector::Br => EXCEPTION_ARRAY_BOUNDS_EXCEEDED,
         TrapVector::Ud => super::EXCEPTION_ILLEGAL_INSTRUCTION,
+        TrapVector::Ss => EXCEPTION_STACK_OVERFLOW,
         TrapVector::Gp => {
             if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2d {
                 record.number_parameters = 1;

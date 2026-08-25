@@ -270,6 +270,9 @@ fn trap_fault(kind: aarch64_ir::TrapKind) -> runtime::fault::SynchronousFault {
         TrapKind::BoundRange => SynchronousFault::exception(TrapVector::Br),
         TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
         TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
+        TrapKind::StackSegment { error_code } => {
+            SynchronousFault::exception_with_code(TrapVector::Ss, error_code)
+        }
         TrapKind::X87Exception(exception) => {
             let cause = match exception {
                 aarch64_ir::X87Exception::Invalid => ExceptionCause::FloatingInvalid,

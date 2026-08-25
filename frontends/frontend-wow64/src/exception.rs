@@ -23,6 +23,7 @@ const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
 const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
 const EXCEPTION_INT_OVERFLOW: u32 = 0xc000_0095;
 const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xc000_0096;
+const EXCEPTION_STACK_OVERFLOW: u32 = 0xc000_00fd;
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
 const GUEST_FAULT_TRAP: u32 = 0xd420_0000 | (0xc0df << 5);
 const INTERRUPT_POLL: u32 = 0xd420_0000 | (0xcafe << 5);
@@ -205,6 +206,7 @@ fn publish_guest_exception(record: &mut ExceptionRecord, context: &GuestContext)
         TrapVector::Of => EXCEPTION_INT_OVERFLOW,
         TrapVector::Br => EXCEPTION_ARRAY_BOUNDS_EXCEEDED,
         TrapVector::Ud => EXCEPTION_ILLEGAL_INSTRUCTION,
+        TrapVector::Ss => EXCEPTION_STACK_OVERFLOW,
         TrapVector::Gp => EXCEPTION_PRIV_INSTRUCTION,
         TrapVector::Pf => {
             record.number_parameters = 2;

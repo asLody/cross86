@@ -57,6 +57,8 @@ pub enum TrapVector {
     Br = 5,
     /// #UD — Invalid Opcode
     Ud = 6,
+    /// #SS — Stack-Segment Fault
+    Ss = 12,
     /// #GP — General Protection
     Gp = 13,
     /// #PF — Page Fault
@@ -79,6 +81,7 @@ impl TrapVector {
             4 => Some(Self::Of),
             5 => Some(Self::Br),
             6 => Some(Self::Ud),
+            12 => Some(Self::Ss),
             13 => Some(Self::Gp),
             14 => Some(Self::Pf),
             16 => Some(Self::Mf),
@@ -97,6 +100,7 @@ impl TrapVector {
             Self::Of => "#OF",
             Self::Br => "#BR",
             Self::Ud => "#UD",
+            Self::Ss => "#SS",
             Self::Gp => "#GP",
             Self::Pf => "#PF",
             Self::Mf => "#MF",

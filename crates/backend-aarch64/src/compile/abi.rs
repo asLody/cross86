@@ -1795,6 +1795,9 @@ fn emit_exit_record(
             TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
             TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
             TrapKind::X87Exception(exception) => x87_fault(exception),
+            TrapKind::StackSegment { error_code } => {
+                SynchronousFault::exception_with_code(TrapVector::Ss, error_code)
+            }
             TrapKind::GeneralProtection { error_code } => {
                 SynchronousFault::exception_with_code(TrapVector::Gp, error_code)
             }

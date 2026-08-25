@@ -608,7 +608,15 @@ impl LiftCtx<'_, '_> {
     pub(super) fn push_value(&mut self, value: ValueId, ty: Type) -> Result<ValueId, LiftError> {
         let sp = stack_view(self.mode)?;
         let old_sp = self.state.read_gpr(self.block, self.source, sp)?;
-        let access = self.memory_access(access_size(ty))?;
+        let size = access_size(ty);
+        let access = self.memory_access(size)?;
+        if self.mode == GuestMode::X86_64 {
+            let step = self
+                .block
+                .immediate(self.source, sp.ty(), u64::from(size.bytes()))?;
+            let store_address = self.block.sub(self.source, old_sp, step, sp.ty())?;
+            self.check_canonical_stack_address(store_address)?;
+        }
         let [new_sp, stored_value] = self
             .block
             .push(self.source, value, old_sp, access)?
@@ -634,6 +642,7 @@ impl LiftCtx<'_, '_> {
     pub(super) fn pop_value(&mut self, ty: Type, extra: u64) -> Result<ValueId, LiftError> {
         let sp = stack_view(self.mode)?;
         let old_sp = self.state.read_gpr(self.block, self.source, sp)?;
+        self.check_canonical_stack_address(old_sp)?;
         let access = self.memory_access(access_size(ty))?;
         let results = self.block.pop(self.source, old_sp, ty, access)?;
         let (mut new_sp, value) = (results[0], results[1]);
@@ -652,6 +661,28 @@ impl LiftCtx<'_, '_> {
             8 => Ok(Type::I64),
             _ => self.unsupported(),
         }
+    }
+
+    fn check_canonical_stack_address(&mut self, address: ValueId) -> Result<(), LiftError> {
+        if self.mode != GuestMode::X86_64 {
+            return Ok(());
+        }
+
+        let shift = self.block.immediate(self.source, Type::I64, 16)?;
+        let low_48 = self
+            .block
+            .shift_left(self.source, address, shift, Type::I64)?;
+        let canonical = self
+            .block
+            .shift_right_signed(self.source, low_48, shift, Type::I64)?;
+        let noncanonical =
+            self.icmp(canonical, address, aarch64_ir::NzcvCondition::NotEqual)?;
+        self.block.trap_if(
+            self.source,
+            noncanonical,
+            aarch64_ir::TrapKind::StackSegment { error_code: 0 },
+        )?;
+        Ok(())
     }
 }
 
@@ -723,22 +754,20 @@ fn stack_view(mode: GuestMode) -> Result<GprView, LiftError> {
 
 #[cfg(test)]
 mod tests {
-    use aarch64_ir::{GuestMode, MemoryOrder, Opcode};
+    use aarch64_ir::{GuestMode, MemoryOrder, Opcode, TrapKind};
     use iced_x86::{Decoder, DecoderOptions};
 
     use crate::{DecodedBlock, LiftOptions, lift};
 
-    #[test]
-    fn x86_div_rm32_assembles_edx_eax_without_a_64_bit_guest_view() {
-        let instruction =
-            Decoder::with_ip(32, &[0xf7, 0xf1], 0x1000, DecoderOptions::NONE).decode();
+    fn lift_single(mode: GuestMode, bits: u32, bytes: &[u8]) -> aarch64_ir::SuperBlock {
+        let instruction = Decoder::with_ip(bits, bytes, 0x1000, DecoderOptions::NONE).decode();
         let instructions = [instruction];
         let blocks = [DecodedBlock::new(
             &instructions,
             crate::lift::BlockEntry::Primary,
         )];
-        let ir = lift(
-            GuestMode::X86,
+        lift(
+            mode,
             LiftOptions {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
@@ -751,11 +780,49 @@ mod tests {
             },
             &blocks,
         )
-        .unwrap_or_else(|error| panic!("32-bit DIV must lift: {error:?}"));
+        .unwrap_or_else(|error| panic!("instruction must lift: {error:?}"))
+    }
+
+    #[test]
+    fn x86_div_rm32_assembles_edx_eax_without_a_64_bit_guest_view() {
+        let ir = lift_single(GuestMode::X86, 32, &[0xf7, 0xf1]);
 
         assert!(
             ir.instructions()
                 .any(|(_, instruction)| instruction.opcode() == Opcode::UnsignedDivide)
         );
+    }
+
+    #[test]
+    fn x64_ret_checks_stack_address_before_pop() {
+        let ir = lift_single(GuestMode::X86_64, 64, &[0xc3]);
+        let mut saw_stack_segment_trap = false;
+
+        for (_, instruction) in ir.instructions() {
+            match instruction.opcode() {
+                Opcode::TrapIf => {
+                    saw_stack_segment_trap |= TrapKind::decode(instruction.aux())
+                        == Some(TrapKind::StackSegment { error_code: 0 });
+                }
+                Opcode::Pop => {
+                    assert!(saw_stack_segment_trap, "RET pop must be protected by #SS");
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        panic!("RET must lower through Pop");
+    }
+
+    #[test]
+    fn x86_ret_does_not_emit_canonical_stack_check() {
+        let ir = lift_single(GuestMode::X86, 32, &[0xc3]);
+
+        assert!(!ir.instructions().any(|(_, instruction)| {
+            instruction.opcode() == Opcode::TrapIf
+                && TrapKind::decode(instruction.aux())
+                    == Some(TrapKind::StackSegment { error_code: 0 })
+        }));
     }
 }

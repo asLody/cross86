@@ -39,7 +39,7 @@ pub(crate) fn signal(exception: SynchronousFault) -> Option<u8> {
         TrapVector::De | TrapVector::Mf | TrapVector::Xm => Some(SIGFPE),
         TrapVector::Db | TrapVector::Bp => Some(SIGTRAP),
         TrapVector::Ud => Some(SIGILL),
-        TrapVector::Ac => Some(SIGBUS),
+        TrapVector::Ss | TrapVector::Ac => Some(SIGBUS),
         TrapVector::Of | TrapVector::Br | TrapVector::Gp | TrapVector::Pf => Some(SIGSEGV),
     }
 }
@@ -69,6 +69,7 @@ pub(crate) fn si_code(exception: SynchronousFault) -> u8 {
                 SEGV_MAPERR
             }
         }
+        Some(TrapVector::Ss) => SI_KERNEL,
         Some(TrapVector::Ac) => BUS_ADRALN,
         Some(TrapVector::Mf | TrapVector::Xm) => match exception.exception_cause() {
             Some(ExceptionCause::FloatingDivideByZero) => FPE_FLTDIV,

@@ -662,6 +662,7 @@ fn parse_trap_value(line_no: usize, raw: &str) -> Result<u8, String> {
         "of" | "#of" => Ok(runtime::fault::TrapVector::Of as u8),
         "br" | "#br" => Ok(runtime::fault::TrapVector::Br as u8),
         "ud" | "#ud" => Ok(runtime::fault::TrapVector::Ud as u8),
+        "ss" | "#ss" => Ok(runtime::fault::TrapVector::Ss as u8),
         "gp" | "#gp" => Ok(runtime::fault::TrapVector::Gp as u8),
         "pf" | "#pf" => Ok(runtime::fault::TrapVector::Pf as u8),
         "ac" | "#ac" => Ok(runtime::fault::TrapVector::Ac as u8),

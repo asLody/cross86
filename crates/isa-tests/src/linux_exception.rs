@@ -24,7 +24,7 @@ pub fn signal(exception: SynchronousFault) -> Option<u8> {
         TrapVector::De | TrapVector::Mf | TrapVector::Xm => Some(SIGFPE),
         TrapVector::Db | TrapVector::Bp => Some(SIGTRAP),
         TrapVector::Ud => Some(SIGILL),
-        TrapVector::Ac => Some(SIGBUS),
+        TrapVector::Ss | TrapVector::Ac => Some(SIGBUS),
         TrapVector::Of | TrapVector::Br | TrapVector::Gp | TrapVector::Pf => Some(SIGSEGV),
     }
 }
@@ -48,6 +48,7 @@ pub fn si_code(exception: SynchronousFault) -> u8 {
         Some(TrapVector::Bp) => SI_KERNEL,
         Some(TrapVector::Ud) => 2,
         Some(TrapVector::Pf) => 1 + u8::from(exception.error_code & 1 != 0),
+        Some(TrapVector::Ss) => SI_KERNEL,
         Some(TrapVector::Ac) => 1,
         Some(TrapVector::Mf | TrapVector::Xm) => match exception.exception_cause() {
             Some(ExceptionCause::FloatingDivideByZero) => 3,

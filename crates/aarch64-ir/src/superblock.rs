@@ -38,6 +38,7 @@ pub enum TrapKind {
     Overflow,
     InvalidOpcode,
     X87Exception(X87Exception),
+    StackSegment { error_code: u16 },
     GeneralProtection { error_code: u16 },
 }
 
@@ -54,6 +55,7 @@ pub enum X87Exception {
 
 impl TrapKind {
     const GENERAL_PROTECTION: u64 = 1 << 16;
+    const STACK_SEGMENT: u64 = 2 << 16;
 
     #[must_use]
     pub const fn encode(self) -> u64 {
@@ -65,6 +67,7 @@ impl TrapKind {
             Self::Overflow => 4,
             Self::InvalidOpcode => 5,
             Self::X87Exception(exception) => 6 + exception as u64,
+            Self::StackSegment { error_code } => Self::STACK_SEGMENT | error_code as u64,
             Self::GeneralProtection { error_code } => Self::GENERAL_PROTECTION | error_code as u64,
         }
     }
@@ -88,6 +91,9 @@ impl TrapKind {
                 _ => unreachable!(),
             }),
             Self::GENERAL_PROTECTION..=0x1_ffff => Self::GeneralProtection {
+                error_code: encoded as u16,
+            },
+            Self::STACK_SEGMENT..=0x2_ffff => Self::StackSegment {
                 error_code: encoded as u16,
             },
             _ => return None,
