@@ -32,8 +32,16 @@ struct Args {
     image: PathBuf,
 
     /// Virtual address of the first instruction, including the image base.
-    #[arg(long, value_parser = parse_u64, required_unless_present = "scan_wide_flag_homes")]
+    #[arg(
+        long,
+        value_parser = parse_u64,
+        required_unless_present_any = ["scan_wide_flag_homes", "scan_linear_windows", "va_file"]
+    )]
     va: Option<u64>,
+
+    /// Read FEX-observed basic-block entry VAs from a text file and emit a replay corpus.
+    #[arg(long)]
+    va_file: Option<PathBuf>,
 
     /// Number of instructions to copy from the source image.
     #[arg(long, default_value_t = 1)]
@@ -43,13 +51,29 @@ struct Args {
     #[arg(long)]
     scan_wide_flag_homes: bool,
 
+    /// Scan executable sections linearly and emit basic-block replay requests.
+    #[arg(long)]
+    scan_linear_windows: bool,
+
     /// Write scan hits as request files under this directory.
-    #[arg(long, requires = "scan_wide_flag_homes")]
+    #[arg(long)]
     output_dir: Option<PathBuf>,
 
     /// Maximum number of scan hits to emit as request files.
     #[arg(long, default_value_t = 64)]
     limit: usize,
+
+    /// Keep every Nth decoded instruction start when scanning linear windows.
+    #[arg(long, default_value_t = 1, requires = "scan_linear_windows")]
+    linear_stride: usize,
+
+    /// Start offset within the linear scan stride.
+    #[arg(long, default_value_t = 0, requires = "scan_linear_windows")]
+    linear_offset: usize,
+
+    /// Maximum instructions decoded for each FEX-observed basic block.
+    #[arg(long, default_value_t = 32, requires = "va_file")]
+    block_max_instructions: usize,
 
     /// Synthetic architectural-state variant used by the trace-guided generator.
     #[arg(long, default_value_t = 0)]
@@ -68,7 +92,10 @@ struct Args {
     allow_unconstrained_memory: bool,
 
     /// Output crosscheck request file.
-    #[arg(long, required_unless_present = "scan_wide_flag_homes")]
+    #[arg(
+        long,
+        required_unless_present_any = ["scan_wide_flag_homes", "scan_linear_windows", "va_file"]
+    )]
     output: Option<PathBuf>,
 }
 
@@ -84,18 +111,84 @@ fn main() -> Result<(), Box<dyn Error>> {
         return scan_image(&args, &file);
     }
 
+    if args.scan_linear_windows {
+        return scan_linear_image(&args, &file);
+    }
+
+    if let Some(va_file) = &args.va_file {
+        return write_fex_corpus(&args, &file, va_file);
+    }
+
     if args.instructions == 0 {
         return Err("--instructions must be non-zero".into());
     }
     let va = args
         .va
-        .ok_or("--va is required unless --scan-wide-flag-homes")?;
+        .ok_or("--va is required unless scanning or --va-file is used")?;
     let output = args
         .output
         .as_ref()
-        .ok_or("--output is required unless --scan-wide-flag-homes")?;
+        .ok_or("--output is required unless scanning or --va-file is used")?;
     let (section, code) = extract_window(&file, va, args.instructions)?;
-    write_request(&args, va, &section, &code, output)?;
+    write_request(&args, va, &section, &code, output, false)?;
+    Ok(())
+}
+
+fn write_fex_corpus(
+    args: &Args,
+    file: &object::File<'_>,
+    va_file: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    if args.block_max_instructions == 0 {
+        return Err("--block-max-instructions must be non-zero".into());
+    }
+    let output_dir = args
+        .output_dir
+        .as_ref()
+        .ok_or("--output-dir is required with --va-file")?;
+    fs::create_dir_all(output_dir)?;
+
+    let entries = fs::read_to_string(va_file)?;
+    let mut observed = 0_usize;
+    let mut emitted = 0_usize;
+    let mut rejected = 0_usize;
+    for line in entries.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        observed += 1;
+        if emitted >= args.limit {
+            break;
+        }
+        let va = match parse_u64(line) {
+            Ok(va) => va,
+            Err(_) => {
+                rejected += 1;
+                continue;
+            }
+        };
+        let (section, code) = match extract_basic_block(file, va, args.block_max_instructions) {
+            Ok(window) => window,
+            Err(_) => {
+                rejected += 1;
+                continue;
+            }
+        };
+        let output = output_dir.join(format!("va-{va:x}.bin"));
+        match write_request(args, va, &section, &code, &output, true) {
+            Ok(()) => emitted += 1,
+            Err(_) => rejected += 1,
+        }
+    }
+    println!(
+        "image={} observed={} emitted={} rejected={} output_dir={}",
+        args.image.display(),
+        observed,
+        emitted,
+        rejected,
+        output_dir.display()
+    );
     Ok(())
 }
 
@@ -151,7 +244,7 @@ fn scan_image(args: &Args, file: &object::File<'_>) -> Result<(), Box<dyn Error>
             continue;
         }
         let output = dir.join(format!("va-{:x}.bin", window.va));
-        match write_request(args, window.va, section, &window.code, &output) {
+        match write_request(args, window.va, section, &window.code, &output, false) {
             Ok(()) => emitted += 1,
             Err(_) => rejected += 1,
         }
@@ -162,12 +255,104 @@ fn scan_image(args: &Args, file: &object::File<'_>) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+fn scan_linear_image(args: &Args, file: &object::File<'_>) -> Result<(), Box<dyn Error>> {
+    if args.instructions == 0 {
+        return Err("--instructions must be non-zero".into());
+    }
+    if args.linear_stride == 0 {
+        return Err("--linear-stride must be non-zero".into());
+    }
+    if args.linear_offset >= args.linear_stride {
+        return Err("--linear-offset must be smaller than --linear-stride".into());
+    }
+    let output_dir = args
+        .output_dir
+        .as_ref()
+        .ok_or("--output-dir is required with --scan-linear-windows")?;
+    fs::create_dir_all(output_dir)?;
+
+    let mut starts = 0_usize;
+    let mut sampled = 0_usize;
+    let mut emitted = 0_usize;
+    let mut rejected = 0_usize;
+    let mut invalid = 0_usize;
+
+    'sections: for section in file.sections() {
+        if !section_is_executable(&section) {
+            continue;
+        }
+        let start = section.address();
+        let data = section.data()?;
+        let section_name = section.name()?.to_owned();
+        let mut offset = 0_usize;
+        while offset < data.len() {
+            let Some(va) = start.checked_add(offset as u64) else {
+                break;
+            };
+            let mut decoder = Decoder::with_ip(64, &data[offset..], va, DecoderOptions::AMD);
+            if !decoder.can_decode() {
+                break;
+            }
+            let instruction = match catch_unwind(AssertUnwindSafe(|| decoder.decode())) {
+                Ok(instruction) => instruction,
+                Err(_) => {
+                    invalid += 1;
+                    offset += 1;
+                    continue;
+                }
+            };
+            let len = decoder.position();
+            if decoder.last_error() != DecoderError::None || len == 0 {
+                invalid += 1;
+                offset += 1;
+                continue;
+            }
+
+            let start_index = starts;
+            starts += 1;
+            if start_index % args.linear_stride == args.linear_offset {
+                sampled += 1;
+                if emitted < args.limit {
+                    let output = output_dir.join(format!("va-{va:x}.bin"));
+                    match decode_basic_block_bytes(&data[offset..], va, args.instructions).and_then(
+                        |code| write_request(args, va, &section_name, &code, &output, true),
+                    ) {
+                        Ok(()) => emitted += 1,
+                        Err(_) => rejected += 1,
+                    }
+                } else {
+                    break 'sections;
+                }
+            }
+
+            offset += len;
+            if instruction.flow_control() != FlowControl::Next {
+                // Keep scanning linearly after control-flow boundaries: obfuscated PE
+                // sections often contain many independent block entries.
+            }
+        }
+    }
+
+    println!(
+        "image={} linear-window starts={} sampled={} emitted={} rejected={} invalid={} output_dir={}",
+        args.image.display(),
+        starts,
+        sampled,
+        emitted,
+        rejected,
+        invalid,
+        output_dir.display()
+    );
+    Ok(())
+}
+
 fn write_request(
     args: &Args,
     va: u64,
     section: &str,
     code: &[u8],
     output: &std::path::Path,
+    quiet: bool,
 ) -> Result<(), Box<dyn Error>> {
     let program = trace_guided_program(
         GuestMode::X86_64,
@@ -191,15 +376,17 @@ fn write_request(
     }
     let mut file = File::create(output)?;
     case.request.write_to(&mut file)?;
-    println!(
-        "image={} section={} va={:#x} instructions={} bytes={} request={}",
-        args.image.display(),
-        section,
-        va,
-        program.instructions().len(),
-        format_code(va, code),
-        output.display(),
-    );
+    if !quiet {
+        println!(
+            "image={} section={} va={:#x} instructions={} bytes={} request={}",
+            args.image.display(),
+            section,
+            va,
+            program.instructions().len(),
+            format_code(va, code),
+            output.display(),
+        );
+    }
     Ok(())
 }
 
@@ -363,6 +550,90 @@ fn extract_window(
         return Ok((section.name()?.to_owned(), code));
     }
     Err(format!("virtual address {va:#x} is not inside an executable section").into())
+}
+
+fn extract_basic_block(
+    file: &object::File<'_>,
+    va: u64,
+    instruction_limit: usize,
+) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+    for section in file.sections() {
+        if !section_is_executable(&section) {
+            continue;
+        }
+        let start = section.address();
+        let data = section.data()?;
+        let Some(offset) = va
+            .checked_sub(start)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            continue;
+        };
+        if offset >= data.len() {
+            continue;
+        }
+
+        return Ok((
+            section.name()?.to_owned(),
+            decode_basic_block_bytes(&data[offset..], va, instruction_limit)?,
+        ));
+    }
+    Err(format!("virtual address {va:#x} is not inside an executable section").into())
+}
+
+fn decode_basic_block_bytes(
+    bytes: &[u8],
+    va: u64,
+    instruction_limit: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::AMD);
+    let mut end = 0_usize;
+    for index in 0..instruction_limit {
+        if !decoder.can_decode() {
+            return Err(format!("image ended after {index} decoded instructions").into());
+        }
+        let instruction = decoder.decode();
+        if decoder.last_error() != DecoderError::None {
+            return Err(format!("invalid instruction at {:#x}", instruction.ip()).into());
+        }
+        if environment_dependent(&instruction) {
+            return Err(format!(
+                "environment-dependent instruction at {:#x}",
+                instruction.ip()
+            )
+            .into());
+        }
+        if decoder.position() > MAX_CODE_LEN {
+            break;
+        }
+        end = decoder.position();
+        if instruction.flow_control() != FlowControl::Next {
+            break;
+        }
+    }
+    if end == 0 {
+        return Err(format!("empty basic block at {va:#x}").into());
+    }
+    Ok(bytes[..end].to_vec())
+}
+
+fn environment_dependent(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.mnemonic(),
+        Mnemonic::Cpuid
+            | Mnemonic::Rdpmc
+            | Mnemonic::Rdtsc
+            | Mnemonic::Rdtscp
+            | Mnemonic::Rdpid
+            | Mnemonic::Rdrand
+            | Mnemonic::Rdseed
+            | Mnemonic::Sgdt
+            | Mnemonic::Sidt
+            | Mnemonic::Sldt
+            | Mnemonic::Smsw
+            | Mnemonic::Str
+            | Mnemonic::Xgetbv
+    )
 }
 
 fn decode_window(

@@ -455,13 +455,7 @@ fn normalize_software_breakpoint(
     if end == 0 || request.guest_sigtrap_ends.get(end - 1).copied() != Some(1) {
         return;
     }
-    let Some(start) = request.instruction_starts[..end]
-        .iter()
-        .rposition(|&is_start| is_start != 0)
-    else {
-        return;
-    };
-    let rip = code_start + start as u64;
+    let rip = code_start + (end - 1) as u64;
     response.final_rip = rip;
     response.fault_rip = rip;
 }
@@ -2484,6 +2478,29 @@ mod tests {
             response.fault_rip,
             super::crosscheck_guest_rip(GuestMode::X86_64)
         );
+    }
+
+    #[test]
+    fn prefixed_breakpoint_reports_opcode_byte() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.code_bytes[..2].copy_from_slice(&[0x3e, 0xcc]);
+        request.code_len = 2;
+        request.instruction_starts[0] = 1;
+        request.guest_sigtrap_ends[1] = 1;
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        let expected = super::crosscheck_guest_rip(GuestMode::X86_64) + 1;
+        assert!(response.faulted);
+        assert!(response.fault_generated);
+        assert_eq!(response.fault_signal, isa_tests::linux_exception::SIGTRAP);
+        assert_eq!(response.fault_trap, TrapVector::Bp as u8);
+        assert_eq!(response.final_rip, expected);
+        assert_eq!(response.fault_rip, expected);
     }
 
     /// Campaign seed 424242 case 1096, checked in verbatim: `lock xor
