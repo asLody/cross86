@@ -173,7 +173,8 @@ where
             target_context,
             target_budget,
         ) {
-            Ok(block) => block,
+            Ok(Some(block)) => block,
+            Ok(None) => return 0,
             Err(error) => {
                 if exit_tag != ExitTag::Ret {
                     return 0;

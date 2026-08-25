@@ -1035,8 +1035,7 @@ fn concurrent_resolution_allows_progress() {
     }
 
     let calls = engine.backend.compile_calls.load(Ordering::Relaxed);
-    assert!(calls >= 1);
-    assert!(calls <= 12);
+    assert_eq!(calls, 1);
 }
 
 #[test]
@@ -1542,6 +1541,33 @@ fn cache_primary_entry_is_an_exact_target_but_not_a_direct_link_target() {
     };
     assert!(engine.cache.lookup(key).is_some());
     assert!(engine.cache.lookup_direct_link_target(key).is_none());
+}
+
+#[test]
+fn cache_only_primary_does_not_recompile_for_direct_linking() {
+    let code = [0x90_u8; 32];
+    let primary_rip = code.as_ptr() as u64;
+    let entry_rip = primary_rip + 4;
+    let backend = CacheOnlyAliasBackend::new(primary_rip, entry_rip);
+    let engine: Engine<CacheOnlyAliasBackend, TestFrontend> = Engine::new(
+        backend,
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let mut thread_engine = engine.new_thread(TestFrontend);
+
+    thread_engine
+        .resolve_block(CompileRequest::new(primary_rip))
+        .unwrap_or_else(|err| panic!("primary compile failed: {err:?}"));
+
+    assert!(
+        thread_engine
+            .resolve_direct_link_target(entry_rip, GuestMode::X86_64, BlockBudget::DEFAULT)
+            .is_none(),
+        "cache-only entries must fall back to dispatcher execution",
+    );
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

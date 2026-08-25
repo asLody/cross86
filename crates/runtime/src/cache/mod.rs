@@ -12,15 +12,29 @@ use spin::RwLock;
 
 use crate::backend::CacheDomain;
 use crate::block::{CompiledBlock, CompiledUnit, GuestRange};
-use crate::sync::SpinMutex;
+use crate::sync::{SpinMutex, SpinMutexGuard};
 
 mod gate;
 
 use gate::{CacheInvalidationLock, CacheReadGuard};
 
 const DEFAULT_SHARD_COUNT: usize = 64;
+const COMPILE_GATE_COUNT: usize = 1024;
 const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
 const COVER_PAGE_SHIFT: u32 = 12;
+
+const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());
+
+#[derive(Debug)]
+#[repr(align(64))]
+struct CompileGate(SpinMutex<()>);
+
+impl CompileGate {
+    #[inline]
+    const fn new() -> Self {
+        Self(SpinMutex::new(()))
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct CacheKey {
@@ -112,6 +126,7 @@ pub struct PublishUnitResult {
 pub struct BlockCache {
     invalidation_lock: CacheInvalidationLock,
     publish_lock: SpinMutex<()>,
+    compile_gates: Box<[CompileGate]>,
     shards: Vec<RwLock<CacheShard>>,
     shard_mask: usize,
     units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
@@ -139,9 +154,14 @@ impl BlockCache {
         let shards = (0..shard_count)
             .map(|_| RwLock::new(CacheShard::default()))
             .collect();
+        let compile_gates = (0..COMPILE_GATE_COUNT)
+            .map(|_| CompileGate::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             invalidation_lock: CacheInvalidationLock::default(),
             publish_lock: SpinMutex::new(()),
+            compile_gates,
             shards,
             shard_mask: shard_count - 1,
             units: SpinMutex::new(HashMap::new()),
@@ -159,6 +179,17 @@ impl BlockCache {
     #[inline]
     pub(crate) fn generation(&self) -> usize {
         self.invalidation_lock.generation()
+    }
+
+    /// Serializes compilation of the same cache key while allowing unrelated
+    /// misses to compile concurrently. The cache is always rechecked after
+    /// taking this gate because another thread may have published while waiting.
+    #[must_use]
+    #[inline]
+    pub(crate) fn compile_guard(&self, key: CacheKey) -> SpinMutexGuard<'_, ()> {
+        self.compile_gates[key.shard_hash() & (COMPILE_GATE_COUNT - 1)]
+            .0
+            .lock()
     }
 
     #[must_use]

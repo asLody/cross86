@@ -168,6 +168,7 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
             budget,
         )
         .ok()
+        .flatten()
     }
 
     pub(super) fn resolve_direct_link_target_in(
@@ -176,7 +177,7 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
         guest_mode: GuestMode,
         context: TranslationContext,
         budget: BlockBudget,
-    ) -> Result<CompiledBlock, EngineError<B::Error>>
+    ) -> Result<Option<CompiledBlock>, EngineError<B::Error>>
     where
         B: Backend,
         F: Frontend,
@@ -187,7 +188,14 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
         };
         let entry = self.engine.cache.lookup_direct_link_target(key);
         if let Some(entry) = entry {
-            return Ok(entry.block);
+            return Ok(Some(entry.block));
+        }
+        if self.engine.cache.lookup(key).is_some() {
+            // This guest RIP already has an exact cache-only entry. Recompiling
+            // cannot make an indirect trampoline linkable; its primary access
+            // policy is determined by the translated control flow. Let the
+            // caller resume through the dispatcher instead.
+            return Ok(None);
         }
 
         self.engine
@@ -199,6 +207,7 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
                 ResolveStrategy::DirectLinkTarget,
             )
             .map(BlockOrigin::into_block)
+            .map(|block| block.is_direct_link_target().then_some(block))
     }
 
     #[must_use]

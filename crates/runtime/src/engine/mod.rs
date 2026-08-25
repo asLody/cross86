@@ -449,6 +449,25 @@ where
                 }
             }
 
+            let _compile_guard = self.cache.compile_guard(key);
+
+            // A competing resolver may have published this key while this
+            // thread waited for the compile gate. Invalidation may also have
+            // advanced the generation, in which case the miss must restart.
+            {
+                let _cache_read = self.cache.read_guard();
+                if self.cache.generation() != cache_generation {
+                    continue;
+                }
+                let cached_entry = match strategy {
+                    ResolveStrategy::ExactResume => self.cache.lookup(key),
+                    ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+                };
+                if let Some(entry) = cached_entry {
+                    return Ok(BlockOrigin::Cached(entry));
+                }
+            }
+
             let code_validation =
                 self.smc_tracker
                     .as_ref()
