@@ -919,7 +919,11 @@ impl FlagState {
             value
         };
         block.store_pf(source, pf)?;
-        block.invalidate_flags(source, FlagMask::AF)?;
+        // Logic instructions leave AF architecturally undefined, but hardware
+        // exposes it as cleared through PUSHF/LAHF. AF is stored as an
+        // auxiliary raw source, so matching PF's raw source makes the packed
+        // AF bit resolve to zero.
+        block.store_af(source, pf)?;
         self.recovery = RecoveryFlags::Logic {
             value,
             bits: ty.bit_width().unwrap_or(0) as u8,
@@ -1207,7 +1211,9 @@ impl FlagState {
         let value = block.sub_with_flags(source, input, input)?;
         let pf = raw_byte(block, source, value, ty)?;
         block.store_pf(source, pf)?;
-        block.invalidate_flags(source, FlagMask::AF)?;
+        // XOR/SUB zero idioms expose AF as cleared on real hardware. Store the
+        // same raw source as PF so the packed AF bit resolves to zero.
+        block.store_af(source, pf)?;
         self.cf_inverted = true;
         self.recovery = RecoveryFlags::Logic {
             value,
