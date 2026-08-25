@@ -10266,6 +10266,12 @@ pub fn trace_guided_program(
         }
         return None;
     }
+    if trace_window_has_nonfinal_cross86_exit(&instructions) {
+        if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+            eprintln!("trace reject: non-final instruction can leave the translated block");
+        }
+        return None;
+    }
     let mut has_memory = false;
     let mut has_control = false;
     for inst in &instructions {
@@ -10552,6 +10558,26 @@ pub fn trace_guided_control_case(
     build_trace_guided_case(rng, &program)
 }
 
+fn trace_window_has_nonfinal_cross86_exit(instructions: &[Instruction]) -> bool {
+    instructions
+        .get(..instructions.len().saturating_sub(1))
+        .is_some_and(|prefix| prefix.iter().any(can_leave_cross86_block))
+}
+
+fn can_leave_cross86_block(inst: &Instruction) -> bool {
+    matches!(
+        inst.code(),
+        Code::Div_rm8
+            | Code::Div_rm16
+            | Code::Div_rm32
+            | Code::Div_rm64
+            | Code::Idiv_rm8
+            | Code::Idiv_rm16
+            | Code::Idiv_rm32
+            | Code::Idiv_rm64
+    )
+}
+
 fn top_level_return_uses_unmodeled_stack_target(
     instructions: &[Instruction],
     guest_mode: GuestMode,
@@ -10561,7 +10587,9 @@ fn top_level_return_uses_unmodeled_stack_target(
     };
     if !matches!(
         filter::classify(last).safe_kind(),
-        Some(filter::SafeKind::ControlFlow(filter::ControlFlowKind::Return))
+        Some(filter::SafeKind::ControlFlow(
+            filter::ControlFlowKind::Return
+        ))
     ) {
         return false;
     }
@@ -11115,6 +11143,9 @@ fn instruction_undefined_flags(inst: &Instruction) -> u32 {
         Mnemonic::And | Mnemonic::Or | Mnemonic::Test | Mnemonic::Xor
     ) {
         undefined &= !RflagsBits::AF;
+    }
+    if matches!(inst.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
+        undefined |= tracked_flag_bits();
     }
     if inst.mnemonic() == Mnemonic::Imul && inst.op_count() >= 2 {
         undefined &= !RflagsBits::PF;
@@ -19995,6 +20026,33 @@ mod tests {
     }
 
     #[test]
+    fn trace_guided_case_rejects_nonfinal_cross86_exits() {
+        let mut rng = StdRng::seed_from_u64(0x7472_6163_652d_6465);
+
+        assert!(
+            trace_guided_case(
+                &mut rng,
+                GuestMode::X86_64,
+                &[
+                    0x48, 0xf7, 0xf9, // idiv rcx
+                    0x48, 0x83, 0xc4, 0x20, // add rsp, 0x20
+                ],
+            )
+            .is_none(),
+            "cross86 terminates the translated block at a possible integer divide exit"
+        );
+        assert!(
+            trace_guided_program(
+                GuestMode::X86_64,
+                &[0x48, 0xf7, 0xf9],
+                TraceGuidedOptions::default()
+            )
+            .is_some(),
+            "a possible integer divide exit is self-contained at the end of the window"
+        );
+    }
+
+    #[test]
     fn trace_guided_memory_case_preserves_displacement_relationships() {
         let mut rng = StdRng::seed_from_u64(0x7472_6163_652d_6d65);
         let encoded = [
@@ -20551,6 +20609,15 @@ mod tests {
         assert_ne!(mask & rflags_bits_to_mask(RflagsBits::ZF), 0);
         assert_ne!(mask & rflags_bits_to_mask(RflagsBits::SF), 0);
         assert_eq!(mask & rflags_bits_to_mask(RflagsBits::PF), 0);
+    }
+
+    #[test]
+    fn divide_marks_arithmetic_flags_undefined() {
+        for code in [Code::Div_rm64, Code::Idiv_rm64] {
+            let inst = Instruction::with1(code, Register::RCX).expect("div rcx");
+
+            assert_eq!(instruction_undefined_flags(&inst), tracked_flag_bits());
+        }
     }
 
     #[test]
