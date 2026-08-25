@@ -10260,6 +10260,12 @@ pub fn trace_guided_program(
         }
         return None;
     };
+    if top_level_return_uses_unmodeled_stack_target(&instructions, guest_mode) {
+        if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+            eprintln!("trace reject: top-level return target is overwritten in-window");
+        }
+        return None;
+    }
     let mut has_memory = false;
     let mut has_control = false;
     for inst in &instructions {
@@ -10544,6 +10550,139 @@ pub fn trace_guided_control_case(
         return None;
     }
     build_trace_guided_case(rng, &program)
+}
+
+fn top_level_return_uses_unmodeled_stack_target(
+    instructions: &[Instruction],
+    guest_mode: GuestMode,
+) -> bool {
+    let Some(last) = instructions.last() else {
+        return false;
+    };
+    if !matches!(
+        filter::classify(last).safe_kind(),
+        Some(filter::SafeKind::ControlFlow(filter::ControlFlowKind::Return))
+    ) {
+        return false;
+    }
+
+    // The default synthetic stack is seeded with the request end address in
+    // every pointer slot, so a top-level RET is self-contained as long as the
+    // slot it pops still contains that seeded value. Track simple stack-pointer
+    // motion and reject only when the final return slot was overwritten by the
+    // copied window, e.g. `push [mem]; ret`.
+    let stack_pointer = match guest_mode {
+        GuestMode::X86_64 => Register::RSP,
+        GuestMode::X86 => Register::ESP,
+    };
+    let pointer_bytes = guest_pointer_bytes(guest_mode) as i64;
+    let mut sp_delta = 0_i64;
+    let mut written = Vec::<(i64, i64)>::new();
+    let mut info_factory = InstructionInfoFactory::new();
+    for inst in &instructions[..instructions.len() - 1] {
+        if mnemonic_starts_with(inst, "Push") {
+            sp_delta = sp_delta.checked_sub(pointer_bytes).unwrap_or(i64::MIN);
+            written.push((sp_delta, sp_delta + pointer_bytes));
+            continue;
+        }
+        if mnemonic_starts_with(inst, "Pop") {
+            sp_delta = sp_delta.checked_add(pointer_bytes).unwrap_or(i64::MAX);
+            continue;
+        }
+
+        let info = info_factory.info(inst);
+        for memory in info.used_memory() {
+            if !matches!(
+                memory.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) || memory.base().full_register() != stack_pointer.full_register()
+                || memory.index() != Register::None
+            {
+                continue;
+            }
+            let start = sp_delta.saturating_add(memory.displacement() as i64);
+            let len = i64::try_from(memory.memory_size().size()).unwrap_or(pointer_bytes);
+            written.push((start, start.saturating_add(len.max(1))));
+        }
+
+        if info.used_registers().iter().any(|register| {
+            matches!(
+                register.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) && register.register().full_register() == stack_pointer.full_register()
+        }) && !apply_simple_stack_pointer_update(inst, stack_pointer, &mut sp_delta)
+        {
+            return true;
+        }
+    }
+
+    let return_slot = (sp_delta, sp_delta.saturating_add(pointer_bytes));
+    written
+        .iter()
+        .any(|&(start, end)| start < return_slot.1 && return_slot.0 < end)
+}
+
+fn mnemonic_starts_with(inst: &Instruction, prefix: &str) -> bool {
+    format!("{:?}", inst.mnemonic()).starts_with(prefix)
+}
+
+fn apply_simple_stack_pointer_update(
+    inst: &Instruction,
+    stack_pointer: Register,
+    sp_delta: &mut i64,
+) -> bool {
+    if inst.op0_kind() != OpKind::Register
+        || inst.op0_register().full_register() != stack_pointer.full_register()
+    {
+        return false;
+    }
+    match inst.mnemonic() {
+        Mnemonic::Add => {
+            let Some(imm) = immediate_i64(inst, 1) else {
+                return false;
+            };
+            *sp_delta = sp_delta.saturating_add(imm);
+            true
+        }
+        Mnemonic::Sub => {
+            let Some(imm) = immediate_i64(inst, 1) else {
+                return false;
+            };
+            *sp_delta = sp_delta.saturating_sub(imm);
+            true
+        }
+        Mnemonic::Lea => {
+            if inst.op1_kind() != OpKind::Memory
+                || inst.memory_base().full_register() != stack_pointer.full_register()
+                || inst.memory_index() != Register::None
+            {
+                return false;
+            }
+            *sp_delta = sp_delta.saturating_add(inst.memory_displacement64() as i64);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn immediate_i64(inst: &Instruction, operand: u32) -> Option<i64> {
+    Some(match inst.op_kind(operand) {
+        OpKind::Immediate8 => i64::from(inst.immediate8()),
+        OpKind::Immediate8to16 => i64::from(inst.immediate8to16() as i16),
+        OpKind::Immediate8to32 => i64::from(inst.immediate8to32() as i32),
+        OpKind::Immediate8to64 => inst.immediate8to64() as i64,
+        OpKind::Immediate16 => i64::from(inst.immediate16()),
+        OpKind::Immediate32 => i64::from(inst.immediate32()),
+        OpKind::Immediate32to64 => inst.immediate32to64() as i64,
+        OpKind::Immediate64 => inst.immediate64() as i64,
+        _ => return None,
+    })
 }
 
 fn trace_control_flow_is_closed_acyclic(
@@ -10971,6 +11110,12 @@ fn single_instruction_undefined_flags_mask(inst: &Instruction, init_rcx: u64) ->
 fn instruction_undefined_flags(inst: &Instruction) -> u32 {
     let mut undefined = (inst.rflags_undefined() | selector_query_undefined_flags(inst.code()))
         & tracked_flag_bits();
+    if matches!(
+        inst.mnemonic(),
+        Mnemonic::And | Mnemonic::Or | Mnemonic::Test | Mnemonic::Xor
+    ) {
+        undefined &= !RflagsBits::AF;
+    }
     if inst.mnemonic() == Mnemonic::Imul && inst.op_count() >= 2 {
         undefined &= !RflagsBits::PF;
     }
@@ -19912,6 +20057,25 @@ mod tests {
     }
 
     #[test]
+    fn trace_guided_control_case_rejects_overwritten_top_level_return_target() {
+        let mut rng = StdRng::seed_from_u64(0x7472_6163_652d_7274);
+
+        assert!(trace_guided_control_case(&mut rng, GuestMode::X86_64, &[0xc3], false).is_some());
+        assert!(
+            trace_guided_control_case(
+                &mut rng,
+                GuestMode::X86_64,
+                &[
+                    0xff, 0x34, 0xc2, // push qword [rdx + rax*8]
+                    0xc3, // ret
+                ],
+                true,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn trace_guided_control_case_rejects_loops_and_external_edges() {
         let mut rng = StdRng::seed_from_u64(0x7472_6163_652d_6372);
 
@@ -20374,6 +20538,22 @@ mod tests {
     }
 
     #[test]
+    fn logic_af_is_observed_clear_for_taint_analysis() {
+        let xor = Instruction::with2(Code::Xor_r64_rm64, Register::R10, Register::R13)
+            .expect("xor r10, r13");
+        let pushf = Instruction::with(Code::Pushfq);
+        let imul = Instruction::with2(Code::Imul_r64_rm64, Register::RCX, Register::RDX)
+            .expect("imul rcx, rdx");
+        let mask = analyze_program_flags(&[xor, pushf, imul]).expect("logic AF is modeled");
+
+        assert_eq!(instruction_undefined_flags(&xor) & RflagsBits::AF, 0);
+        assert_ne!(mask & rflags_bits_to_mask(RflagsBits::AF), 0);
+        assert_ne!(mask & rflags_bits_to_mask(RflagsBits::ZF), 0);
+        assert_ne!(mask & rflags_bits_to_mask(RflagsBits::SF), 0);
+        assert_eq!(mask & rflags_bits_to_mask(RflagsBits::PF), 0);
+    }
+
+    #[test]
     fn selector_query_sequence_carries_undefined_mask() {
         let lar = Instruction::with2(Code::Lar_r64_r64m16, Register::RBX, Register::ECX)
             .expect("lar rbx, ecx");
@@ -20417,12 +20597,12 @@ mod tests {
 
     #[test]
     fn zero_count_rep_compare_preserves_undefined_prefix_flags() {
-        let test = Instruction::with2(Code::Test_rm64_r64, Register::RBX, Register::RDX)
-            .expect("test rbx, rdx");
+        let imul = Instruction::with2(Code::Imul_r64_rm64, Register::RBX, Register::RDX)
+            .expect("imul rbx, rdx");
         let scan = Instruction::with_scasq(64, RepPrefixKind::Repe).expect("repe scasq");
 
         assert_ne!(
-            analyze_program_flags(&[test, scan]).expect("conditional string flags")
+            analyze_program_flags(&[imul, scan]).expect("conditional string flags")
                 & rflags_bits_to_mask(RflagsBits::AF),
             0
         );
