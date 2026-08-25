@@ -7,7 +7,7 @@ use backend_aarch64::{
     Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
     TsoMode,
 };
-use runtime::code::{CodeHeap, CodeHeapConfig};
+use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 
@@ -60,6 +60,10 @@ const CROSS86_TRANSFER_LOG_ENV: [u16; 20] = [
 ];
 
 const ARM64EC_WINE_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
+const ARM64EC_WINE_BLOCK_BUDGET: BlockBudget = BlockBudget {
+    instruction_limit: 1024,
+    block_limit: 256,
+};
 
 pub type Backend = Arc<Aarch64Backend>;
 pub type ProcessEngine = Engine<Backend, Arm64EcFrontend>;
@@ -94,6 +98,7 @@ pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
         let features = host_features();
         let platform = ntdll::code_heap_platform();
+        let is_wine = ntdll::uses_wine_synchronous_notifications();
         let options = translation_options();
         let perf_map = ntdll::environment_variable_is_one(&CROSS86_PERF_MAP_ENV);
         let transfer_log = ntdll::environment_variable_is_one(&CROSS86_TRANSFER_LOG_ENV);
@@ -104,14 +109,14 @@ pub fn initialize() -> &'static Process {
             backend = backend.with_compile_observer(observer);
         }
         let backend = Arc::new(backend);
-        let code_heap = CodeHeap::new(
-            code_heap_config_for_platform(ntdll::uses_wine_synchronous_notifications()),
-            platform,
-        );
+        let code_heap = CodeHeap::new(code_heap_config_for_platform(is_wine), platform);
+        let engine_config = EngineConfig::default()
+            .with_block_budget(block_budget_for_platform(is_wine))
+            .with_smc_platform(ntdll::smc_platform());
         let mut engine = Engine::new(
             Arc::clone(&backend),
             Arm64EcFrontend,
-            EngineConfig::default().with_smc_platform(ntdll::smc_platform()),
+            engine_config,
             code_heap,
         );
         engine.set_cpuid_helper(cross86_cpuid_helper);
@@ -241,6 +246,14 @@ fn code_heap_config_for_platform(is_wine: bool) -> CodeHeapConfig {
         }
     } else {
         CodeHeapConfig::default()
+    }
+}
+
+const fn block_budget_for_platform(is_wine: bool) -> BlockBudget {
+    if is_wine {
+        ARM64EC_WINE_BLOCK_BUDGET
+    } else {
+        BlockBudget::DEFAULT
     }
 }
 
