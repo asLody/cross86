@@ -270,7 +270,7 @@ impl CallRetStack {
             // live allocation. Invalidation can only turn a match into a miss.
             (ptr as *const CallRetEntry).read_volatile()
         };
-        (entry.guest_rip == guest_rip).then_some(next)
+        (entry.host_target != 0 && entry.guest_rip == guest_rip).then_some(next)
     }
 
     #[inline]
@@ -436,5 +436,23 @@ mod tests {
         assert_eq!(stack.pop_matching(top, 0x1234), Some(layout.end));
         assert_eq!(stack.pop_matching(top, 0x4321), None);
         assert_eq!(stack.pop_matching(layout.end, 0x1234), None);
+    }
+
+    #[test]
+    fn matching_pop_rejects_empty_or_invalidated_entries() {
+        let stack = CallRetStack::heap();
+        let layout = stack.layout();
+        let top = layout.end - CALLRET_STACK_ENTRY_SIZE as u64;
+
+        assert_eq!(stack.pop_matching(layout.end, super::CALLRET_EMPTY_GUEST_RIP), None);
+
+        unsafe {
+            // SAFETY: `top` is the final regular entry in the owned stack.
+            (top as *mut CallRetEntry).write(CallRetEntry {
+                guest_rip: 0,
+                host_target: 0,
+            });
+        }
+        assert_eq!(stack.pop_matching(top, 0), None);
     }
 }

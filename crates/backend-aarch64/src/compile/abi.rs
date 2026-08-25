@@ -348,6 +348,8 @@ impl<'a> ExitEmitter<'a> {
             CALLRET_SP.into(),
             CALLRET_STEP,
         ));
+        let empty = self.words.len();
+        self.words.push(enc::cbz(1, TRANSFER_VALUE.into(), 0));
         self.words.push(enc::sub_shifted(
             1,
             ABI_SCRATCH.into(),
@@ -360,6 +362,11 @@ impl<'a> ExitEmitter<'a> {
         self.words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
         self.words.push(enc::br(TRANSFER_VALUE.into()));
         let fallback = self.words.len();
+        self.words[empty] = enc::cbz(
+            1,
+            TRANSFER_VALUE.into(),
+            branch19_delta(empty, fallback)?,
+        );
         self.words[mismatch] =
             enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
         self.words.push(enc::ldr_uoff(
@@ -391,6 +398,11 @@ impl<'a> ExitEmitter<'a> {
                 CALLRET_SP.into(),
                 CALLRET_STEP,
             ))
+        {
+            return Ok(false);
+        }
+        let empty = hot.len;
+        if !hot.push(enc::cbz(1, TRANSFER_VALUE.into(), 0))
             || !hot.push(enc::sub_shifted(
                 1,
                 ABI_SCRATCH.into(),
@@ -411,6 +423,14 @@ impl<'a> ExitEmitter<'a> {
 
         let fallback = self.words.len();
         emit_cache(self.words, exit, self.decoded)?;
+        hot.set(
+            empty,
+            enc::cbz(
+                1,
+                TRANSFER_VALUE.into(),
+                branch19_delta(patch_start + empty, fallback)?,
+            ),
+        );
         hot.set(
             mismatch,
             enc::cbnz(
