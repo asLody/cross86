@@ -603,6 +603,14 @@ fn decode_basic_block_bytes(
             )
             .into());
         }
+        if !x86_lifter::supports_instruction(&instruction) {
+            return Err(format!(
+                "unsupported cross86 instruction at {:#x}: {:?}",
+                instruction.ip(),
+                instruction.code()
+            )
+            .into());
+        }
         if decoder.position() > MAX_CODE_LEN {
             break;
         }

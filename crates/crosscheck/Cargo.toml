@@ -34,6 +34,7 @@ path = "src/bin/binary_oracle_request.rs"
 backend-aarch64 = { path = "../backend-aarch64" }
 runtime = { path = "../runtime" }
 isa-tests = { path = "../isa-tests" }
+x86-lifter.workspace = true
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "encoder", "block_encoder", "instr_info", "op_code_info", "no_std"] }
 capstone = "0.12"
 rand = "0.9"
