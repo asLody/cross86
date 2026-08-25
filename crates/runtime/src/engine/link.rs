@@ -96,14 +96,8 @@ where
                 }
             } else {
                 let target_rip = guest_context.rip;
-                guest_context.runtime.exit = ExitRecord {
-                    tag: exit_tag as u8,
-                    flags: EXIT_RECORD_VALID,
-                    reserved: 0,
-                    rip: target_rip,
-                    arg0: 0,
-                    arg1: 0,
-                };
+                let source_rip = guest_context.runtime.exit.rip;
+                guest_context.runtime.exit = cached_transfer_exit(exit_tag, source_rip, target_rip);
             }
         } else if !record_ptr.is_null() {
             return 0;
@@ -135,6 +129,11 @@ where
         let target_rip = thread
             .frontend_thread
             .canonicalize_transfer_target(target_rip);
+        let source_rip = guest_context.runtime.exit.rip;
+        thread
+            .engine
+            .backend
+            .on_transfer_miss(source_rip, target_rip, exit_tag, guest_context);
         if cached_exit_tag(record_ptr).is_some() {
             thread.ret_cache.note_miss(target_rip);
             guest_context.runtime.ret_cache_ptr = thread.ret_cache.as_ptr() as u64;
@@ -232,6 +231,18 @@ where
     resolved
 }
 
+fn cached_transfer_exit(exit_tag: ExitTag, source_rip: u64, target_rip: u64) -> ExitRecord {
+    debug_assert!(matches!(exit_tag, ExitTag::Call | ExitTag::Indirect));
+    ExitRecord {
+        tag: exit_tag as u8,
+        flags: EXIT_RECORD_VALID | EXIT_NEXT_RIP_IN_ARG0,
+        reserved: 0,
+        rip: source_rip,
+        arg0: target_rip,
+        arg1: 0,
+    }
+}
+
 fn publish_return_target_fault(guest_context: &mut GuestContext, fault: ExecutionFault) {
     // A canonical RET target faults on the subsequent instruction fetch. The
     // stack pop and immediate cleanup have already retired at that boundary.
@@ -291,7 +302,7 @@ fn set_link_exit_record(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_canonical_x86_64, publish_return_target_fault};
+    use super::{cached_transfer_exit, is_canonical_x86_64, publish_return_target_fault};
     use crate::block::{EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitRecord, ExitTag};
     use crate::context::{Gpr, GuestContext};
     use crate::fault::{ExecutionFault, SynchronousFault, TrapVector};
@@ -333,5 +344,15 @@ mod tests {
         assert_eq!(context.runtime.exit.rip, target_rip);
         assert_eq!(context.runtime.exit.arg0, target_rip);
         assert_eq!(context.runtime.fault, fault.exception);
+    }
+
+    #[test]
+    fn cached_indirect_miss_preserves_source_and_target() {
+        let record = cached_transfer_exit(ExitTag::Indirect, 0x1234, 0x5678);
+
+        assert_eq!(record.exit_tag(), Some(ExitTag::Indirect));
+        assert!(record.next_rip_in_arg0());
+        assert_eq!(record.rip, 0x1234);
+        assert_eq!(record.arg0, 0x5678);
     }
 }

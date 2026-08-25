@@ -7,7 +7,7 @@ use runtime::compile::{CompileRequest, TranslationContext};
 use runtime::code::CompiledBlock;
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
-use runtime::execution::{Backend, LinkExit};
+use runtime::execution::{Backend, ExitTag, LinkExit};
 use runtime::fault::{ExceptionCause, ExecutionFault, SynchronousFault, TrapVector};
 use runtime::memory::FrontendMemoryError;
 
@@ -104,10 +104,28 @@ impl Backend for Aarch64Backend {
 
     fn on_block_invalidated(&self, block: CompiledBlock) {
         self.ctx.links().invalidate(block);
+        if let Some(observer) = &self.observer {
+            observer.invalidated(block);
+        }
     }
 
     fn on_block_republished(&self, block: CompiledBlock) {
         self.ctx.links().reactivate(block);
+        if let Some(observer) = &self.observer {
+            observer.republished(block);
+        }
+    }
+
+    fn on_transfer_miss(
+        &self,
+        source_rip: u64,
+        target_rip: u64,
+        exit_tag: ExitTag,
+        context: &GuestContext,
+    ) {
+        if let Some(observer) = &self.observer {
+            observer.transfer_miss(source_rip, target_rip, exit_tag, context);
+        }
     }
 
     fn patch_direct_call_site(

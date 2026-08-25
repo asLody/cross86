@@ -943,6 +943,7 @@ fn dummy_code_heap_platform() -> CodeHeapPlatform {
     CodeHeapPlatform {
         page_size: || 4096,
         map_exec_region: |_| None,
+        commit_exec_range: |_, _| true,
         unmap_exec_region: |_, _| false,
         protect_guard_page: |_, _| {},
         begin_write_window: || {},

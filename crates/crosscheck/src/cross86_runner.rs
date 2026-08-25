@@ -1315,6 +1315,7 @@ fn code_heap_platform() -> CodeHeapPlatform {
                 Some(ptr as usize)
             }
         },
+        commit_exec_range: |_, _| true,
         unmap_exec_region: |base, size| unsafe { libc::munmap(base as *mut _, size) == 0 },
         protect_guard_page: |addr, len| unsafe {
             let _ = libc::mprotect(addr as *mut _, len, libc::PROT_NONE);

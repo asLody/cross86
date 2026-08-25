@@ -20,6 +20,7 @@ mod failure;
 mod memory;
 mod memory_events;
 mod ntdll;
+mod perf_map;
 mod process;
 mod thread;
 mod xstate;

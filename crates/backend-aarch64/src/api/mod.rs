@@ -18,9 +18,10 @@ use crate::exception::{FaultAction, HostFaultKind};
 use crate::recovery::{FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::error::BackendError;
 use alloc::sync::Arc;
-use runtime::code::CodeHeapPlatform;
+use runtime::code::{CodeHeapPlatform, CompiledBlock};
 use runtime::compile::{CompileRequest, TranslationContext};
 use runtime::context::GuestContext;
+use runtime::execution::ExitTag;
 use translation_trace::FrontendEvent;
 
 /// Immutable artifacts produced by one backend compilation.
@@ -70,6 +71,19 @@ pub trait CompileObserver: core::fmt::Debug + Send + Sync {
     fn compiled(&self, record: CompileRecord<'_>);
 
     fn published(&self, _output: &Aarch64CompileOutput, _entry_addr: u64) {}
+
+    fn invalidated(&self, _block: CompiledBlock) {}
+
+    fn republished(&self, _block: CompiledBlock) {}
+
+    fn transfer_miss(
+        &self,
+        _source_rip: u64,
+        _target_rip: u64,
+        _exit_tag: ExitTag,
+        _context: &GuestContext,
+    ) {
+    }
 }
 
 #[derive(Debug)]

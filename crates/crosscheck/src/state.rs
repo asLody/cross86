@@ -9,7 +9,7 @@ use runtime::context::{VECTOR_REG_COUNT, VECTOR_REG_SIZE};
 /// Number of x86-64 general-purpose registers (RAX..R15).
 pub const GPR_COUNT: usize = 16;
 /// Maximum encoded program length in bytes.
-pub const MAX_CODE_LEN: usize = 512;
+pub const MAX_CODE_LEN: usize = 1024;
 /// Guest page size used by ordinary single-page crosscheck memory layouts.
 pub const MEM_PAGE_SIZE: usize = 4096;
 /// Largest host page size we currently support in crosscheck fault layouts.

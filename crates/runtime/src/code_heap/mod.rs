@@ -32,8 +32,10 @@ pub const DEFAULT_ENTRY_ALIGN_BYTES: usize = 16;
 pub struct CodeHeapPlatform {
     /// Return the system page size in bytes (e.g. 4096 or 16384).
     pub page_size: fn() -> usize,
-    /// Map a region of read-write-executable memory. Returns base address.
+    /// Map or reserve a region of executable memory. Returns base address.
     pub map_exec_region: fn(size_bytes: usize) -> Option<usize>,
+    /// Ensure `[addr, addr+len_bytes)` is writable/executable before code is copied.
+    pub commit_exec_range: fn(addr: usize, len_bytes: usize) -> bool,
     /// Unmap a previously mapped region. Returns true on success.
     pub unmap_exec_region: fn(base_addr: usize, size_bytes: usize) -> bool,
     /// Set a page range to inaccessible (guard page).
@@ -244,6 +246,20 @@ impl CodeHeap {
         code_bytes: usize,
     ) -> Result<CodeHeapEntry, CodeHeapError> {
         let dest = region.base_addr.saturating_add(offset_bytes);
+        let page = (self.platform.page_size)().max(1);
+        let commit_start = dest & !(page - 1);
+        let Some(commit_end_unaligned) = dest.checked_add(code_bytes) else {
+            return Err(self.block_too_large(code_bytes));
+        };
+        let Some(commit_end) = align_up(commit_end_unaligned, page) else {
+            return Err(self.block_too_large(code_bytes));
+        };
+        let commit_bytes = commit_end.saturating_sub(commit_start);
+        if !(self.platform.commit_exec_range)(commit_start, commit_bytes) {
+            return Err(CodeHeapError::RegionAllocFailed {
+                requested_bytes: commit_bytes,
+            });
+        }
 
         with_write_window(&self.platform, || unsafe {
             // SAFETY: caller reserved a unique [offset, offset+len) range via CAS.
@@ -393,6 +409,7 @@ mod tests {
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     enum PlatformEvent {
+        Commit { addr: usize, len: usize },
         BeginWrite,
         EndWrite,
         Sync { addr: usize, len: usize },
@@ -424,6 +441,10 @@ mod tests {
 
     fn recording_platform() -> CodeHeapPlatform {
         CodeHeapPlatform {
+            commit_exec_range: |addr, len| {
+                push_platform_event(PlatformEvent::Commit { addr, len });
+                true
+            },
             begin_write_window: || push_platform_event(PlatformEvent::BeginWrite),
             end_write_window: || push_platform_event(PlatformEvent::EndWrite),
             sync_instruction_visibility: |addr, len| {
@@ -454,6 +475,7 @@ mod tests {
                     Some(ptr as usize)
                 }
             },
+            commit_exec_range: |_, _| true,
             unmap_exec_region: |base_addr, size_bytes| {
                 use alloc::alloc::{Layout, dealloc};
                 let Some(layout) = Layout::from_size_align(size_bytes, 16).ok() else {
@@ -513,6 +535,10 @@ mod tests {
         assert_eq!(
             take_platform_events(),
             vec![
+                PlatformEvent::Commit {
+                    addr: entry.entry.get() as usize,
+                    len: 16,
+                },
                 PlatformEvent::BeginWrite,
                 PlatformEvent::EndWrite,
                 PlatformEvent::Sync {

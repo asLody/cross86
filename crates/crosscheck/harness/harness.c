@@ -37,7 +37,7 @@
 
 /* Protocol constants — must match state.rs exactly. */
 #define GPR_COUNT    16
-#define MAX_CODE_LEN 512
+#define MAX_CODE_LEN 1024
 #define MEM_PAGE_SIZE 4096
 #define MAX_HOST_PAGE_SIZE 65536
 #define MAX_MEM_BYTES (MAX_HOST_PAGE_SIZE * 2)

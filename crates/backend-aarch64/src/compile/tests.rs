@@ -650,6 +650,65 @@ fn guarded_decode_stops_after_first_memory_write() {
 }
 
 #[test]
+fn guarded_decode_follows_direct_branch_chain() {
+    let bytes = [
+        0xe9, 5, 0, 0, 0, // jmp 0x100a
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // unreachable padding
+        0xe9, 5, 0, 0, 0, // jmp 0x1014
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // unreachable padding
+        0xc3, // ret
+    ];
+    let output = compile_request(
+        &bytes,
+        CompileRequest::new(0x1000)
+            .with_code_validation(CodeValidation::Entry)
+            .with_budget(BlockBudget {
+                instruction_limit: 32,
+                block_limit: 8,
+            }),
+    );
+    let version = output
+        .code_version()
+        .unwrap_or_else(|| panic!("guarded compilation must retain its source version"));
+
+    assert_eq!(output.instruction_count, 3);
+    assert_eq!(version.ranges().len(), 3);
+    assert_eq!(version.ranges()[0].guest_start(), 0x1000);
+    assert_eq!(version.ranges()[0].bytes(), &bytes[..5]);
+    assert_eq!(version.ranges()[1].guest_start(), 0x100a);
+    assert_eq!(version.ranges()[1].bytes(), &bytes[10..15]);
+    assert_eq!(version.ranges()[2].guest_start(), 0x1014);
+    assert_eq!(version.ranges()[2].bytes(), &bytes[20..21]);
+    assert_eq!(output.entrypoints().len(), 1);
+}
+
+#[test]
+fn guarded_decode_does_not_publish_call_fallthrough() {
+    let bytes = [
+        0xe8, 0, 0, 0, 0,    // call 0x1005
+        0xc3, // ret
+    ];
+    let output = compile_request(
+        &bytes,
+        CompileRequest::new(0x1000)
+            .with_code_validation(CodeValidation::Entry)
+            .with_budget(BlockBudget {
+                instruction_limit: 32,
+                block_limit: 8,
+            }),
+    );
+    let version = output
+        .code_version()
+        .unwrap_or_else(|| panic!("guarded compilation must retain its source version"));
+
+    assert_eq!(output.instruction_count, 1);
+    assert_eq!(version.ranges().len(), 1);
+    assert_eq!(version.ranges()[0].guest_start(), 0x1000);
+    assert_eq!(version.ranges()[0].bytes(), &bytes[..5]);
+    assert_eq!(output.entrypoints().len(), 1);
+}
+
+#[test]
 fn fast_vector_fp_avoids_exact_status_reconstruction() {
     let bytes = [
         0xc4, 0x41, 0x7d, 0x5b, 0xc9, // vcvtps2dq ymm9,ymm9
@@ -3342,6 +3401,25 @@ fn compiles_constant_carry_merged_with_deferred_flags() {
 fn compiles_operand_prefixed_near_returns() {
     assert!(!compile(&[0x66, 0xc3]).code_words().is_empty());
     assert!(!compile(&[0x66, 0xc2, 0x10, 0x00]).code_words().is_empty());
+}
+
+#[test]
+fn primary_indirect_trampoline_is_cache_only() {
+    let output = compile(&[0xff, 0xe6]); // jmp rsi
+    let primary = output.primary_entrypoint().unwrap();
+
+    assert_eq!(primary.access, EntrypointAccess::PrimaryCache);
+    assert!(output.primary_direct_link_entrypoint().is_none());
+}
+
+#[test]
+fn primary_indirect_after_state_update_remains_direct_linkable() {
+    let output = compile(&[
+        0x48, 0x89, 0xde, // mov rsi, rbx
+        0xff, 0xe6, // jmp rsi
+    ]);
+
+    assert!(output.primary_direct_link_entrypoint().is_some());
 }
 
 #[test]

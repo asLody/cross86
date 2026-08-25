@@ -188,6 +188,45 @@ impl BlockCache {
             .and_then(|entries| preferred_direct_link_entry(key, entries))
     }
 
+    pub(crate) fn lookup_preferred_existing_candidate(
+        &self,
+        domain: CacheDomain,
+        guest_start: u64,
+        guest_end: u64,
+        primary_entry_count: usize,
+        instruction_count: u16,
+        cut_at_budget: bool,
+    ) -> Option<CachedEntrypoint> {
+        let _publish = self.publish_lock.lock();
+        let key = CacheKey {
+            guest_rip: guest_start,
+            domain,
+        };
+        let existing_primary = self.lookup_locked(key)?;
+        if existing_primary.unit_guest_start != guest_start {
+            return None;
+        }
+
+        let units = self.units.lock();
+        let existing_key = CacheKey {
+            guest_rip: existing_primary.unit_guest_start,
+            domain,
+        };
+        let existing = &units.get(&existing_key)?.unit;
+        let existing_entry_count = existing.entry_blocks().len();
+        if primary_entry_count != existing_entry_count {
+            return (primary_entry_count <= existing_entry_count).then_some(existing_primary);
+        }
+        (!candidate_entry_is_preferred_over(
+            guest_start,
+            guest_end,
+            instruction_count,
+            cut_at_budget,
+            existing.primary_block(),
+        ))
+        .then_some(existing_primary)
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn publish_unit(
@@ -732,6 +771,25 @@ fn preferred_direct_link_entry(
         }
     }
     best
+}
+
+#[inline]
+fn candidate_entry_is_preferred_over(
+    guest_start: u64,
+    guest_end: u64,
+    instruction_count: u16,
+    cut_at_budget: bool,
+    existing: CompiledBlock,
+) -> bool {
+    let candidate_len = guest_end.saturating_sub(guest_start);
+    let existing_len = existing.guest_len();
+    if candidate_len != existing_len {
+        return candidate_len > existing_len;
+    }
+    if instruction_count != existing.instruction_count {
+        return instruction_count > existing.instruction_count;
+    }
+    !cut_at_budget && existing.cut_at_budget
 }
 
 impl Default for BlockCache {

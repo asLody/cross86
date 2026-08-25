@@ -10,7 +10,7 @@ use super::{
     Arm64Context, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DATATYPE_MISALIGNMENT,
     EXCEPTION_WRITE_FAULT, ExceptionRecord,
 };
-use crate::abi::{Arm64EcContext, current_cpu_area};
+use crate::abi::{Arm64EcContext, CONTEXT_GPRS, CONTEXT_RIP, current_cpu_area};
 use crate::process;
 use crate::thread::{self, ThreadState};
 
@@ -250,11 +250,33 @@ unsafe extern "system" fn cross86_continue_handler(pointers: *mut ExceptionPoint
     let Some(context) = (unsafe { pointers.context.as_mut() }) else {
         return 0;
     };
+    let (code, address) = unsafe {
+        pointers
+            .record
+            .as_ref()
+            .map(|record| {
+                (
+                    record.exception_code as u64,
+                    record.exception_address as u64,
+                )
+            })
+            .unwrap_or((0, 0))
+    };
+    let rip = unsafe { context.read_u64(CONTEXT_RIP) };
+    let rsp = unsafe { context.read_u64(CONTEXT_GPRS[4]) };
     let cpu_area = current_cpu_area();
     let Some(state) = (unsafe { thread::from_cpu_area(cpu_area) }) else {
+        crate::perf_map::log_transfer_event(
+            b"continue_handler_no_state",
+            &[code, address, rip, rsp],
+        );
         return 0;
     };
-    let _ = state.redirect_exception_continue(context);
+    let redirected = state.redirect_exception_continue(context);
+    crate::perf_map::log_transfer_event(
+        b"continue_handler",
+        &[code, address, rip, rsp, u64::from(redirected)],
+    );
     0
 }
 
@@ -307,6 +329,18 @@ unsafe fn write_exception_frame(
     state.save_exception(unsafe { (*frame).context.pc }, unsafe {
         (*frame).context.sp
     });
+    crate::perf_map::log_transfer_event(
+        b"exception_frame",
+        &[
+            record.exception_code as u64,
+            record.exception_address as u64,
+            record.exception_information[0] as u64,
+            record.exception_information[1] as u64,
+            frame_address,
+            unsafe { (*frame).context.pc },
+            unsafe { (*frame).context.sp },
+        ],
+    );
     Some(frame_address)
 }
 

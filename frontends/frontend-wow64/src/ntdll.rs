@@ -308,6 +308,7 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
     CodeHeapPlatform {
         page_size: || 4096,
         map_exec_region: |size| allocate(size, PAGE_EXECUTE_READWRITE),
+        commit_exec_range: |_, _| true,
         unmap_exec_region: |address, _| free(address),
         protect_guard_page: |address, size| {
             let _ = protect(address, size, PAGE_NOACCESS);

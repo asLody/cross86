@@ -173,8 +173,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         } else {
             usize::from(request.instruction_limit.max(1))
         };
-        let validate_code = request.code_validation == CodeValidation::Entry;
-        let block_limit = if request.single_instruction || validate_code {
+        let block_limit = if request.single_instruction {
             1
         } else {
             usize::from(request.block_limit.max(1))
@@ -244,10 +243,11 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             let index = self.insert(block);
             if self.blocks[index].stop() == DecodeStop::Budget {
                 self.cut_at_budget = true;
-            } else if !self.request.single_instruction
-                && self.request.code_validation == CodeValidation::None
-            {
-                self.discover_successors(index);
+            } else if !self.request.single_instruction {
+                self.discover_successors(
+                    index,
+                    self.request.code_validation == CodeValidation::None,
+                );
             }
         }
 
@@ -334,7 +334,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         true
     }
 
-    fn discover_successors(&mut self, index: usize) {
+    fn discover_successors(&mut self, index: usize, allow_entrypoint_successors: bool) {
         let block = &self.blocks[index];
         let last = block
             .instructions(&self.instructions)
@@ -357,7 +357,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                     self.add_successor(next_ip, last.near_branch_target());
                 }
-                FlowControl::Call | FlowControl::IndirectCall => {
+                FlowControl::Call | FlowControl::IndirectCall if allow_entrypoint_successors => {
                     self.add_entrypoint_successor(next_ip);
                 }
                 _ => {}

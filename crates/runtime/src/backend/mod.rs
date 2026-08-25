@@ -768,6 +768,17 @@ pub trait Backend: Compiler {
     #[inline]
     fn on_block_republished(&self, _block: CompiledBlock) {}
 
+    /// Reports a cold transfer before its target is resolved and linked.
+    #[inline]
+    fn on_transfer_miss(
+        &self,
+        _source_rip: u64,
+        _target_rip: u64,
+        _exit_tag: ExitTag,
+        _context: &GuestContext,
+    ) {
+    }
+
     #[inline]
     fn patch_direct_call_site(
         &self,
@@ -862,6 +873,17 @@ where
     #[inline]
     fn on_block_republished(&self, block: CompiledBlock) {
         B::on_block_republished(self.as_ref(), block);
+    }
+
+    #[inline]
+    fn on_transfer_miss(
+        &self,
+        source_rip: u64,
+        target_rip: u64,
+        exit_tag: ExitTag,
+        context: &GuestContext,
+    ) {
+        B::on_transfer_miss(self.as_ref(), source_rip, target_rip, exit_tag, context);
     }
 
     #[inline]

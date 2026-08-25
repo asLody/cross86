@@ -52,9 +52,13 @@ impl ExceptionStack {
         let Some(resume) = self.frames.last_mut() else {
             return;
         };
-        if unsafe { context.read_u64(CONTEXT_RIP) } != resume.rip
-            || unsafe { context.read_u64(CONTEXT_GPRS[4]) } != resume.rsp
-        {
+        let context_rip = unsafe { context.read_u64(CONTEXT_RIP) };
+        let context_rsp = unsafe { context.read_u64(CONTEXT_GPRS[4]) };
+        if context_rip != resume.rip || context_rsp != resume.rsp {
+            crate::perf_map::log_transfer_event(
+                b"exception_patch_miss",
+                &[context_rip, context_rsp, resume.rip, resume.rsp],
+            );
             return;
         }
 
@@ -66,23 +70,45 @@ impl ExceptionStack {
             );
         }
         resume.context = Some(NonNull::from(context));
+        crate::perf_map::log_transfer_event(b"exception_patch", &[resume.rip, resume.rsp]);
     }
 
     pub(crate) fn redirect_continue(&mut self, context: &mut Arm64EcContext) -> bool {
         let Some(resume) = self.frames.last_mut() else {
+            crate::perf_map::log_transfer_event(b"exception_redirect_no_frame", &[]);
             return false;
         };
         let Some(bound_context) = resume.context else {
+            let context_rip = unsafe { context.read_u64(CONTEXT_RIP) };
+            let context_rsp = unsafe { context.read_u64(CONTEXT_GPRS[4]) };
+            crate::perf_map::log_transfer_event(
+                b"exception_redirect_no_context",
+                &[context_rip, context_rsp, resume.rip, resume.rsp],
+            );
             return false;
         };
         if !core::ptr::eq(bound_context.as_ptr(), context) {
+            let context_rip = unsafe { context.read_u64(CONTEXT_RIP) };
+            let context_rsp = unsafe { context.read_u64(CONTEXT_GPRS[4]) };
+            crate::perf_map::log_transfer_event(
+                b"exception_redirect_context_miss",
+                &[
+                    context_rip,
+                    context_rsp,
+                    resume.rip,
+                    resume.rsp,
+                    bound_context.as_ptr() as u64,
+                    context as *mut Arm64EcContext as u64,
+                ],
+            );
             return false;
         }
 
         let rflags = unsafe { context.read_u32(CONTEXT_EFLAGS) };
         let flags = unsafe { context.read_u32(crate::abi::CONTEXT_FLAGS) };
+        let continuation_rip = unsafe { context.read_u64(CONTEXT_RIP) };
         resume.continuation = Some(Continuation {
-            rip: unsafe { context.read_u64(CONTEXT_RIP) },
+            rip: continuation_rip,
             trap_flag: rflags & TF as u32 != 0,
             ymm_hi: if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
                 context_bridge::read_ymm(context)
@@ -97,6 +123,10 @@ impl ExceptionStack {
                 crate::abi::cross86_arm64ec_resume as *const () as u64,
             );
         }
+        crate::perf_map::log_transfer_event(
+            b"exception_redirect",
+            &[resume.rip, resume.rsp, continuation_rip],
+        );
         true
     }
 
@@ -117,6 +147,7 @@ impl ExceptionStack {
         let auxiliary_flags = resume.auxiliary_flags;
         self.frames.pop();
         restore_auxiliary_flags(guest, auxiliary_flags);
+        crate::perf_map::log_transfer_event(b"exception_import_resume", &[guest.rip, guest.gpr[4]]);
     }
 
     pub(crate) fn import_redirected_continue(&mut self, guest: &mut GuestContext) -> bool {
@@ -149,6 +180,10 @@ impl ExceptionStack {
 
         self.frames.pop();
         restore_auxiliary_flags(guest, auxiliary_flags);
+        crate::perf_map::log_transfer_event(
+            b"exception_import_redirect",
+            &[guest.rip, guest.gpr[4]],
+        );
         true
     }
 }

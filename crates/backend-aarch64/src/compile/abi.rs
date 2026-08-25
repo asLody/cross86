@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
@@ -13,7 +13,7 @@ use aarch64_ir::{
 use iced_x86::FlowControl;
 use runtime::callret::CALLRET_STACK_ENTRY_SIZE;
 use runtime::code::{
-    CodeVersion, EntrypointTemplate, JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN,
+    CodeRange, CodeVersion, EntrypointTemplate, JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN,
     JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
 use runtime::compile::{CodeSource, CompileRequest, StaticTarget};
@@ -515,70 +515,31 @@ impl EntryGuard {
     }
 
     fn new(version: CodeVersion) -> Result<Self, BackendError> {
-        let [range] = version.ranges() else {
-            return Err(BackendError::InvalidCodeVersion);
-        };
-        if range.bytes().is_empty() {
+        let ranges = version.ranges();
+        if ranges.is_empty() || ranges.iter().any(|range| range.bytes().is_empty()) {
             return Err(BackendError::InvalidCodeVersion);
         }
 
-        let mut storage = [0_u32; 64];
+        let capacity = ranges
+            .len()
+            .checked_mul(32)
+            .and_then(|words| words.checked_add(32))
+            .ok_or(BackendError::CodeTooLarge)?;
+        let mut storage = vec![0_u32; capacity];
         let mut writer = CodeWriter::new(&mut storage);
-        writer
-            .emit_mov_imm(ABI_SCRATCH, true, range.guest_start() as i64)
-            .map_err(BackendError::AbiAssembly)?;
         jit!(writer
             ; mov W(CODEGEN_RESULT), WZR
             ; mov W(CACHE_ADDR), WZR
         )
         .map_err(BackendError::AbiAssembly)?;
 
-        let chunks = range.bytes().len() / 8;
-        if chunks != 0 {
-            writer
-                .emit_mov_imm(30, true, chunks as i64)
-                .map_err(BackendError::AbiAssembly)?;
-            let loop_head = writer.pos();
-            jit!(writer
-                ; ldr X(TRANSFER_VALUE), [X(ABI_SCRATCH)], #8_i64
-                ; crc32x W(CACHE_ADDR), W(CACHE_ADDR), X(TRANSFER_VALUE)
-                ; crc32cx W(CODEGEN_RESULT), W(CODEGEN_RESULT), X(TRANSFER_VALUE)
-                ; sub X(30), X(30), #1
-            )
-            .map_err(BackendError::AbiAssembly)?;
-            let branch = writer.pos();
-            writer
-                .emit_word(enc::cbnz(1, 30, branch19_delta(branch, loop_head)?))
-                .map_err(BackendError::AbiAssembly)?;
+        for range in ranges {
+            emit_code_range_crc(&mut writer, range)?;
         }
 
-        let remainder = range.bytes().len() & 7;
-        if remainder & 4 != 0 {
-            jit!(writer
-                ; ldr W(TRANSFER_VALUE), [X(ABI_SCRATCH)], #4_i64
-                ; crc32w W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
-                ; crc32cw W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
-            )
-            .map_err(BackendError::AbiAssembly)?;
-        }
-        if remainder & 2 != 0 {
-            jit!(writer
-                ; ldrh W(TRANSFER_VALUE), [X(ABI_SCRATCH)], #2_i64
-                ; crc32h W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
-                ; crc32ch W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
-            )
-            .map_err(BackendError::AbiAssembly)?;
-        }
-        if remainder & 1 != 0 {
-            jit!(writer
-                ; ldrb W(TRANSFER_VALUE), [X(ABI_SCRATCH)]
-                ; crc32b W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
-                ; crc32cb W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
-            )
-            .map_err(BackendError::AbiAssembly)?;
-        }
-
-        let expected_crc = crc32(range.bytes(), 0xedb8_8320);
+        let expected_crc = ranges.iter().fold(0, |crc, range| {
+            crc32_update(crc, range.bytes(), 0xedb8_8320)
+        });
         writer
             .emit_mov_imm(ABI_SCRATCH, false, i64::from(expected_crc))
             .map_err(BackendError::AbiAssembly)?;
@@ -589,7 +550,9 @@ impl EntryGuard {
             .emit_word(enc::cbnz(0, CACHE_ADDR.into(), 0))
             .map_err(BackendError::AbiAssembly)?;
 
-        let expected_crc_c = crc32(range.bytes(), 0x82f6_3b78);
+        let expected_crc_c = ranges.iter().fold(0, |crc, range| {
+            crc32_update(crc, range.bytes(), 0x82f6_3b78)
+        });
         writer
             .emit_mov_imm(ABI_SCRATCH, false, i64::from(expected_crc_c))
             .map_err(BackendError::AbiAssembly)?;
@@ -602,12 +565,66 @@ impl EntryGuard {
 
         let len = writer.pos();
         drop(writer);
+        storage.truncate(len);
         Ok(Self {
             version,
-            words: storage[..len].to_vec(),
+            words: storage,
             mismatches: [(crc_mismatch, CACHE_ADDR), (crc_c_mismatch, CODEGEN_RESULT)],
         })
     }
+}
+
+fn emit_code_range_crc(writer: &mut CodeWriter<'_>, range: &CodeRange) -> Result<(), BackendError> {
+    writer
+        .emit_mov_imm(ABI_SCRATCH, true, range.guest_start() as i64)
+        .map_err(BackendError::AbiAssembly)?;
+
+    let chunks = range.bytes().len() / 8;
+    if chunks != 0 {
+        writer
+            .emit_mov_imm(30, true, chunks as i64)
+            .map_err(BackendError::AbiAssembly)?;
+        let loop_head = writer.pos();
+        jit!(writer
+            ; ldr X(TRANSFER_VALUE), [X(ABI_SCRATCH)], #8_i64
+            ; crc32x W(CACHE_ADDR), W(CACHE_ADDR), X(TRANSFER_VALUE)
+            ; crc32cx W(CODEGEN_RESULT), W(CODEGEN_RESULT), X(TRANSFER_VALUE)
+            ; sub X(30), X(30), #1
+        )
+        .map_err(BackendError::AbiAssembly)?;
+        let branch = writer.pos();
+        writer
+            .emit_word(enc::cbnz(1, 30, branch19_delta(branch, loop_head)?))
+            .map_err(BackendError::AbiAssembly)?;
+    }
+
+    let remainder = range.bytes().len() & 7;
+    if remainder & 4 != 0 {
+        jit!(writer
+            ; ldr W(TRANSFER_VALUE), [X(ABI_SCRATCH)], #4_i64
+            ; crc32w W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
+            ; crc32cw W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
+        )
+        .map_err(BackendError::AbiAssembly)?;
+    }
+    if remainder & 2 != 0 {
+        jit!(writer
+            ; ldrh W(TRANSFER_VALUE), [X(ABI_SCRATCH)], #2_i64
+            ; crc32h W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
+            ; crc32ch W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
+        )
+        .map_err(BackendError::AbiAssembly)?;
+    }
+    if remainder & 1 != 0 {
+        jit!(writer
+            ; ldrb W(TRANSFER_VALUE), [X(ABI_SCRATCH)]
+            ; crc32b W(CACHE_ADDR), W(CACHE_ADDR), W(TRANSFER_VALUE)
+            ; crc32cb W(CODEGEN_RESULT), W(CODEGEN_RESULT), W(TRANSFER_VALUE)
+        )
+        .map_err(BackendError::AbiAssembly)?;
+    }
+
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1062,12 +1079,14 @@ impl RuntimeAbi {
             }
             emit_code_changed_exit(&mut words, request.guest_rip)?;
         }
+        let primary_direct_link = primary_allows_direct_link(&exits, request.guest_rip);
         let mut entrypoints = Vec::with_capacity(block_entries.len() + 1);
-        entrypoints.push(EntrypointTemplate::primary_direct(
+        entrypoints.push(EntrypointTemplate::primary(
             request.guest_rip,
             0,
             prologue,
             prologue,
+            primary_direct_link,
         ));
         for entry in block_entries {
             entrypoints.push(if let Some(linked) = entry.linked {
@@ -1161,6 +1180,16 @@ fn emit_runtime_entry(
         linked_offset,
         true,
     ))
+}
+
+fn primary_allows_direct_link(exits: &[CompiledExit], guest_rip: u64) -> bool {
+    !matches!(
+        exits,
+        [exit]
+            if exit.guest_ip() == Some(guest_rip)
+                && exit.reason() == ExitReason::Indirect
+                && matches!(exit.target(), CompiledExitTarget::Register(_))
+    )
 }
 
 fn emit_framed_entry(
@@ -1472,6 +1501,14 @@ fn emit_cache_miss(
     if exit.reason() == ExitReason::Return {
         emit_return_miss_record(words, exit, decoded, gpr(TRANSFER_VALUE))?;
     } else {
+        let source_rip = exit.guest_ip().ok_or(BackendError::EmptyBlock)?;
+        emit_u64(words, ABI_SCRATCH, source_rip);
+        words.push(enc::str_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
+        ));
         words.push(enc::str_uoff(
             1,
             TRANSFER_VALUE.into(),
@@ -2489,8 +2526,8 @@ fn align_frame(bytes: u32) -> Result<u32, BackendError> {
         .ok_or(BackendError::CodeTooLarge)
 }
 
-fn crc32(bytes: &[u8], polynomial: u32) -> u32 {
-    bytes.iter().fold(0, |crc, &byte| {
+fn crc32_update(initial: u32, bytes: &[u8], polynomial: u32) -> u32 {
+    bytes.iter().fold(initial, |crc, &byte| {
         let mut crc = crc ^ u32::from(byte);
         for _ in 0..8 {
             crc = (crc >> 1) ^ (polynomial & 0_u32.wrapping_sub(crc & 1));

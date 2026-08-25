@@ -14,6 +14,7 @@ pub fn linux_code_heap_platform() -> CodeHeapPlatform {
     CodeHeapPlatform {
         page_size,
         map_exec_region,
+        commit_exec_range: |_, _| true,
         unmap_exec_region,
         protect_guard_page,
         begin_write_window,

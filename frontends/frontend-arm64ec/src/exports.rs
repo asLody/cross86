@@ -72,6 +72,7 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
         process.begin_termination();
     } else {
         process.finish_termination();
+        crate::perf_map::flush();
     }
 }
 

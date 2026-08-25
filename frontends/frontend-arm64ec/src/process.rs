@@ -18,6 +18,49 @@ use crate::deferred_invalidation::{
 use crate::memory::Arm64EcFrontend;
 use crate::ntdll;
 
+const CROSS86_PERF_MAP_ENV: [u16; 16] = [
+    b'C' as u16,
+    b'R' as u16,
+    b'O' as u16,
+    b'S' as u16,
+    b'S' as u16,
+    b'8' as u16,
+    b'6' as u16,
+    b'_' as u16,
+    b'P' as u16,
+    b'E' as u16,
+    b'R' as u16,
+    b'F' as u16,
+    b'_' as u16,
+    b'M' as u16,
+    b'A' as u16,
+    b'P' as u16,
+];
+const CROSS86_TRANSFER_LOG_ENV: [u16; 20] = [
+    b'C' as u16,
+    b'R' as u16,
+    b'O' as u16,
+    b'S' as u16,
+    b'S' as u16,
+    b'8' as u16,
+    b'6' as u16,
+    b'_' as u16,
+    b'T' as u16,
+    b'R' as u16,
+    b'A' as u16,
+    b'N' as u16,
+    b'S' as u16,
+    b'F' as u16,
+    b'E' as u16,
+    b'R' as u16,
+    b'_' as u16,
+    b'L' as u16,
+    b'O' as u16,
+    b'G' as u16,
+];
+
+const ARM64EC_WINE_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
+
 pub type Backend = Arc<Aarch64Backend>;
 pub type ProcessEngine = Engine<Backend, Arm64EcFrontend>;
 
@@ -52,8 +95,19 @@ pub fn initialize() -> &'static Process {
         let features = host_features();
         let platform = ntdll::code_heap_platform();
         let options = translation_options();
-        let backend = Arc::new(Aarch64Backend::new(features, options, platform));
-        let code_heap = CodeHeap::new(CodeHeapConfig::default(), platform);
+        let perf_map = ntdll::environment_variable_is_one(&CROSS86_PERF_MAP_ENV);
+        let transfer_log = ntdll::environment_variable_is_one(&CROSS86_TRANSFER_LOG_ENV);
+        let mut backend = Aarch64Backend::new(features, options, platform);
+        if (perf_map || transfer_log)
+            && let Some(observer) = crate::perf_map::initialize(perf_map, transfer_log)
+        {
+            backend = backend.with_compile_observer(observer);
+        }
+        let backend = Arc::new(backend);
+        let code_heap = CodeHeap::new(
+            code_heap_config_for_platform(ntdll::uses_wine_synchronous_notifications()),
+            platform,
+        );
         let mut engine = Engine::new(
             Arc::clone(&backend),
             Arm64EcFrontend,
@@ -174,6 +228,22 @@ impl Process {
     }
 }
 
+fn code_heap_config_for_platform(is_wine: bool) -> CodeHeapConfig {
+    if is_wine {
+        // Wine's ARM64EC executable-code VADs are committed at coarse granularity:
+        // committing one page can make the whole VAD resident. Keep slabs small so
+        // large games with heavy cold-start compilation do not amplify hundreds of
+        // MiB of emitted code into multi-GiB RSS spikes.
+        CodeHeapConfig {
+            initial_capacity_bytes: ARM64EC_WINE_CODE_HEAP_REGION_BYTES,
+            max_capacity_bytes: ARM64EC_WINE_CODE_HEAP_REGION_BYTES,
+            entry_align_bytes: CodeHeapConfig::default().entry_align_bytes,
+        }
+    } else {
+        CodeHeapConfig::default()
+    }
+}
+
 fn translation_options() -> TranslationOptions {
     let semantics = backend_aarch64::SemanticPolicy {
         deliver_pending_x87_exceptions: false,
@@ -233,8 +303,11 @@ fn read_host_counter_hz() -> u32 {
 #[cfg(test)]
 mod tests {
     use backend_aarch64::TsoMode;
+    use runtime::code::CodeHeapConfig;
 
-    use super::tso_mode_for_platform;
+    use super::{
+        ARM64EC_WINE_CODE_HEAP_REGION_BYTES, code_heap_config_for_platform, tso_mode_for_platform,
+    };
 
     #[test]
     fn wine_requires_tso_emulation_without_host_support() {
@@ -249,5 +322,26 @@ mod tests {
     #[test]
     fn native_windows_uses_its_process_memory_model() {
         assert_eq!(tso_mode_for_platform(false, false), TsoMode::Relaxed);
+    }
+
+    #[test]
+    fn wine_uses_small_code_heap_regions() {
+        let config = code_heap_config_for_platform(true);
+        assert_eq!(
+            config.initial_capacity_bytes,
+            ARM64EC_WINE_CODE_HEAP_REGION_BYTES
+        );
+        assert_eq!(
+            config.max_capacity_bytes,
+            ARM64EC_WINE_CODE_HEAP_REGION_BYTES
+        );
+    }
+
+    #[test]
+    fn native_windows_keeps_default_code_heap_regions() {
+        assert_eq!(
+            code_heap_config_for_platform(false),
+            CodeHeapConfig::default()
+        );
     }
 }

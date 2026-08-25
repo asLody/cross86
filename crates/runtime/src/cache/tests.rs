@@ -159,6 +159,37 @@ fn generation_aware_publish_rechecks_after_taking_publish_lock() {
     assert!(cache.lookup(sample_key(0x1000)).is_none());
 }
 
+#[test]
+fn preferred_existing_candidate_skips_equivalent_publish() {
+    let cache = BlockCache::default();
+    let key = sample_key(0x1000);
+    let existing = sample_block(1, 0x1000, 0x1020);
+    let _ = cache.publish_unit(key.domain, sample_unit(existing, &[]));
+
+    let preferred = cache
+        .lookup_preferred_existing_candidate(key.domain, 0x1000, 0x1020, 1, 1, false)
+        .expect("equivalent candidate should keep the existing unit");
+
+    assert_eq!(preferred.block, existing);
+}
+
+#[test]
+fn preferred_existing_candidate_allows_better_publish() {
+    let cache = BlockCache::default();
+    let key = sample_key(0x1000);
+    let _ = cache.publish_unit(
+        key.domain,
+        sample_unit(sample_block(1, 0x1000, 0x1020), &[]),
+    );
+
+    assert!(
+        cache
+            .lookup_preferred_existing_candidate(key.domain, 0x1000, 0x1030, 1, 1, false)
+            .is_none(),
+        "longer candidate should still be allowed to publish"
+    );
+}
+
 fn cached_unit(domain: CacheDomain, unit: CompiledUnit) -> CachedUnit {
     CachedUnit { domain, unit }
 }

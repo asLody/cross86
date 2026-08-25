@@ -2,8 +2,8 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use crate::backend::{
-    Backend, CodeSource, CompileOutput, CompileRequest, ExecutableRange, ExecutionExtent, Frontend,
-    FrontendMemoryError, GuestMode, TranslationContext,
+    Backend, CodeSource, CodeValidation, CompileOutput, CompileRequest, ExecutableRange,
+    ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
 use crate::cache::CacheKey;
@@ -61,6 +61,10 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
 #[inline]
 fn valid_entry_offset(offset: u32, code_len_bytes: u32) -> Option<u32> {
     (offset < code_len_bytes).then_some(offset)
+}
+
+fn should_protect_code_reads(code_validation: CodeValidation) -> bool {
+    code_validation == CodeValidation::None
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -189,6 +193,33 @@ where
         })
     }
 
+    fn preferred_existing_for_output<T: CompileOutput>(
+        &self,
+        domain: crate::backend::CacheDomain,
+        request_rip: u64,
+        output: &T,
+    ) -> Option<crate::cache::CachedEntrypoint> {
+        if output.guest_start() != request_rip || output.guest_end() <= output.guest_start() {
+            return None;
+        }
+        let primary_entry_count = output
+            .entrypoints()
+            .iter()
+            .filter(|template| template.is_primary())
+            .count();
+        if primary_entry_count == 0 {
+            return None;
+        }
+        self.cache.lookup_preferred_existing_candidate(
+            domain,
+            output.guest_start(),
+            output.guest_end(),
+            primary_entry_count,
+            output.instruction_count(),
+            output.cut_at_budget(),
+        )
+    }
+
     pub(super) fn resolve_instruction(
         &self,
         request: CompileRequest,
@@ -221,9 +252,19 @@ where
                 if frontend_requires_validation
                     || tracker.requires_code_validation(request.guest_rip)
                 {
-                    code_validation = crate::backend::CodeValidation::Entry;
+                    code_validation = CodeValidation::Entry;
                 }
             }
+            {
+                let _cache_read = self.cache.read_guard();
+                if self.cache.generation() != generation {
+                    continue;
+                }
+                if let Some(entry) = self.cache.lookup(key) {
+                    return Ok(BlockOrigin::Cached(entry));
+                }
+            }
+            self.reuse_smc_code(key, code_validation);
             {
                 let _cache_read = self.cache.read_guard();
                 if self.cache.generation() != generation {
@@ -242,22 +283,27 @@ where
                 inner: &self.frontend,
                 executable_range_cache: SpinMutex::new(None),
                 smc_tracker: self.smc_tracker.as_ref(),
-                protect_code_reads: true,
+                protect_code_reads: should_protect_code_reads(code_validation),
             };
             Cross86Telemetry.increment(&Cross86Telemetry.compile_instruction_attempts);
             let compiled = self
                 .backend
                 .compile_in(request, &source, context)
                 .map_err(EngineError::Backend)?;
-            let published = self.publish_output(request.guest_rip, &compiled)?;
-            let primary_block = published.unit.primary_block();
-            let primary_entry_addr = primary_block.entry_addr();
-            let mut compiled = Some(compiled);
-            let _cache_read = self.cache.read_guard();
             if self.cache.generation() != generation {
                 Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
                 continue;
             }
+            if let Some(existing) =
+                self.preferred_existing_for_output(domain, request.guest_rip, &compiled)
+            {
+                Cross86Telemetry.increment(&Cross86Telemetry.compile_kept_existing);
+                return Ok(BlockOrigin::Cached(existing));
+            }
+            let published = self.publish_output(request.guest_rip, &compiled)?;
+            let primary_block = published.unit.primary_block();
+            let primary_entry_addr = primary_block.entry_addr();
+            let mut compiled = Some(compiled);
             let Some((publish_result, _)) = self.cache.publish_unit_with_generation(
                 domain,
                 published.unit,
@@ -344,7 +390,7 @@ where
             inner: &self.frontend,
             executable_range_cache: SpinMutex::new(None),
             smc_tracker: self.smc_tracker.as_ref(),
-            protect_code_reads: true,
+            protect_code_reads: should_protect_code_reads(code_validation),
         };
         Cross86Telemetry.increment(&Cross86Telemetry.compile_unit_attempts);
         let mut compiled = self
@@ -352,14 +398,19 @@ where
             .compile_in(compile_request, &source, context)
             .map_err(EngineError::Backend)?;
 
-        let published = self.publish_output(compile_rip, &compiled)?;
-        let primary_block = published.unit.primary_block();
-        let primary_entry_addr = primary_block.entry_addr();
-        let _cache_read = self.cache.read_guard();
         if self.cache.generation() != cache_generation {
             Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
             return Ok(UnitPublishOutcome::Invalidated);
         }
+        if let Some(existing) = self.preferred_existing_for_output(domain, compile_rip, &compiled) {
+            Cross86Telemetry.increment(&Cross86Telemetry.compile_kept_existing);
+            return Ok(UnitPublishOutcome::KeptExisting {
+                existing_primary: existing.block,
+            });
+        }
+        let published = self.publish_output(compile_rip, &compiled)?;
+        let primary_block = published.unit.primary_block();
+        let primary_entry_addr = primary_block.entry_addr();
         let Some((publish_result, _retired_units)) = self.cache.publish_unit_with_generation(
             domain,
             published.unit,

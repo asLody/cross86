@@ -1,7 +1,6 @@
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 
 use runtime::code::{
     CodeHeapPlatform, CodePatchWord, CompiledBlock, HostAddr, patch_code_u64, patch_code_word,
@@ -45,17 +44,42 @@ pub(crate) struct LinkIndex {
 struct LinkTable {
     sites: HashMap<HostAddr, LinkSite>,
     outgoing: HashMap<HostAddr, Vec<HostAddr>>,
-    incoming: BTreeMap<HostAddr, BTreeSet<HostAddr>>,
+    incoming: HashMap<HostAddr, HashSet<HostAddr>>,
+    incoming_pages: HashMap<usize, HashSet<HostAddr>>,
 }
 
 impl LinkTable {
-    fn unlink(&mut self, site: HostAddr, target: HostAddr) {
+    fn insert_incoming(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
+        let new_target = !self.incoming.contains_key(&target);
+        self.incoming.entry(target).or_default().insert(site);
+        if new_target {
+            self.incoming_pages
+                .entry(target.get() as usize / page_size)
+                .or_default()
+                .insert(target);
+        }
+    }
+
+    fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<HashSet<HostAddr>> {
+        let incoming = self.incoming.remove(&target)?;
+        let page = target.get() as usize / page_size;
+        let remove_page = self.incoming_pages.get_mut(&page).is_some_and(|targets| {
+            targets.remove(&target);
+            targets.is_empty()
+        });
+        if remove_page {
+            self.incoming_pages.remove(&page);
+        }
+        Some(incoming)
+    }
+
+    fn unlink(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
         let remove_target = self.incoming.get_mut(&target).is_some_and(|sites| {
             sites.remove(&site);
             sites.is_empty()
         });
         if remove_target {
-            self.incoming.remove(&target);
+            let _ = self.remove_target(target, page_size);
         }
     }
 }
@@ -126,6 +150,7 @@ impl LinkIndex {
     }
 
     pub(crate) fn patch(&self, site_addr: u64, linked_target: u64, cache_target: u64) -> bool {
+        let page_size = (self.platform.page_size)().max(1);
         let site_addr = HostAddr::new(site_addr);
         let mut table = self.table.lock();
         let Some(site) = table.sites.get(&site_addr).copied() else {
@@ -161,9 +186,9 @@ impl LinkIndex {
             patch_code_u64(&self.platform, site.veneer_target_addr, target.get());
         }
         if let Some(previous) = site.linked_target {
-            table.unlink(site_addr, previous);
+            table.unlink(site_addr, previous, page_size);
         }
-        table.incoming.entry(target).or_default().insert(site_addr);
+        table.insert_incoming(site_addr, target, page_size);
         let Some(site) = table.sites.get_mut(&site_addr) else {
             unreachable!("link site disappeared while locked");
         };
@@ -180,6 +205,7 @@ impl LinkIndex {
             return;
         };
         let end = HostAddr::new(end_addr);
+        let page_size = (self.platform.page_size)().max(1);
         let mut table = self.table.lock();
         let mut patches = alloc::vec::Vec::new();
 
@@ -190,7 +216,7 @@ impl LinkIndex {
                     .get(&site_addr)
                     .and_then(|site| site.linked_target)
                 {
-                    table.unlink(site_addr, target);
+                    table.unlink(site_addr, target, page_size);
                 }
                 if let Some(site) = table.sites.get_mut(&site_addr) {
                     // A racing thread may already hold this continuation.
@@ -208,13 +234,21 @@ impl LinkIndex {
             }
         }
 
-        let targets: alloc::vec::Vec<_> = table
-            .incoming
-            .range(start..end)
-            .map(|(&target, _)| target)
-            .collect();
+        let first_page = start.get() as usize / page_size;
+        let last_page = end.get().saturating_sub(1) as usize / page_size;
+        let mut targets = alloc::vec::Vec::new();
+        for page in first_page..=last_page {
+            if let Some(page_targets) = table.incoming_pages.get(&page) {
+                targets.extend(
+                    page_targets
+                        .iter()
+                        .copied()
+                        .filter(|target| *target >= start && *target < end),
+                );
+            }
+        }
         for target in targets {
-            let Some(incoming) = table.incoming.remove(&target) else {
+            let Some(incoming) = table.remove_target(target, page_size) else {
                 continue;
             };
             for patch in incoming {
@@ -277,6 +311,7 @@ mod tests {
         CodeHeapPlatform {
             page_size: || 4096,
             map_exec_region: |_| None,
+            commit_exec_range: |_, _| true,
             unmap_exec_region: |_, _| true,
             protect_guard_page: |_, _| {},
             begin_write_window: || {},
@@ -297,6 +332,29 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!("test buffer is small")),
             ..CompiledBlock::default()
         }
+    }
+
+    #[test]
+    fn incoming_page_index_tracks_many_sites() {
+        let mut table = LinkTable::default();
+        let target = HostAddr::new(0x20_0100);
+        for index in 0..4096_u64 {
+            table.insert_incoming(HostAddr::new(0x40_0000 + index * 4), target, 4096);
+        }
+
+        assert_eq!(table.incoming.get(&target).map(HashSet::len), Some(4096));
+        assert!(
+            table
+                .incoming_pages
+                .get(&(target.get() as usize / 4096))
+                .is_some_and(|targets| targets.contains(&target))
+        );
+        assert_eq!(
+            table.remove_target(target, 4096).map(|sites| sites.len()),
+            Some(4096)
+        );
+        assert!(table.incoming.is_empty());
+        assert!(table.incoming_pages.is_empty());
     }
 
     #[test]

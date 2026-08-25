@@ -33,6 +33,15 @@ const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
 const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
 const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const FILE_SHARE_READ: u32 = 0x01;
+const FILE_SHARE_DELETE: u32 = 0x04;
+const FILE_OVERWRITE_IF: u32 = 0x05;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
@@ -116,6 +125,106 @@ struct UnicodeString {
     length: u16,
     capacity: u16,
     buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: *mut c_void,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+
+pub(crate) struct PerfMapFile(usize);
+
+impl PerfMapFile {
+    pub(crate) fn create(path: &[u16]) -> Option<Self> {
+        let length = u16::try_from(path.len().checked_mul(size_of::<u16>())?).ok()?;
+        let name = UnicodeString {
+            length,
+            capacity: length,
+            buffer: path.as_ptr(),
+        };
+        let attributes = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: ptr::null_mut(),
+            object_name: &name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: ptr::null_mut(),
+            security_quality_of_service: ptr::null_mut(),
+        };
+        let mut handle = ptr::null_mut();
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let result = unsafe {
+            NtCreateFile(
+                &mut handle,
+                GENERIC_WRITE | SYNCHRONIZE,
+                &attributes,
+                &mut status,
+                ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                FILE_OVERWRITE_IF,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                ptr::null(),
+                0,
+            )
+        };
+        if result < 0 || handle.is_null() {
+            unsafe {
+                DbgPrint(
+                    c"cross86: perf map NtCreateFile failed: %#x\n"
+                        .as_ptr()
+                        .cast(),
+                    result as u32,
+                );
+            }
+            return None;
+        }
+        Some(Self(handle as usize))
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) -> bool {
+        let Ok(length) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        unsafe {
+            NtWriteFile(
+                self.0 as *mut c_void,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut status,
+                bytes.as_ptr().cast(),
+                length,
+                ptr::null(),
+                ptr::null(),
+            ) >= 0
+        }
+    }
+}
+
+impl Drop for PerfMapFile {
+    fn drop(&mut self) {
+        unsafe {
+            NtClose(self.0 as *mut c_void);
+        }
+    }
 }
 
 pub fn environment_variable_is_one(name: &[u16]) -> bool {
@@ -418,7 +527,7 @@ pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
                 CURRENT_PROCESS,
                 &mut address,
                 &mut region_size,
-                MEM_COMMIT | MEM_RESERVE,
+                MEM_RESERVE,
                 PAGE_EXECUTE_READWRITE,
                 &parameter,
                 1,
@@ -430,7 +539,7 @@ pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
                 CURRENT_PROCESS,
                 &mut address,
                 &mut region_size,
-                MEM_COMMIT | MEM_RESERVE,
+                MEM_RESERVE,
                 PAGE_EXECUTE_READWRITE,
                 &parameter,
                 1,
@@ -438,6 +547,42 @@ pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
         }
     };
     if status < 0 { Err(status) } else { Ok(address) }
+}
+
+pub fn commit_ec_code(address: *mut c_void, size: usize) -> Result<(), i32> {
+    let _notifications = memory_events::suppress();
+    let mut address = address;
+    let mut region_size = size;
+    let parameter = MemoryExtendedParameter {
+        kind: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
+        value: MEM_EXTENDED_PARAMETER_EC_CODE,
+    };
+    let status = if unsafe { WineSyscallDispatcher.is_null() } {
+        unsafe {
+            NtAllocateVirtualMemoryEx(
+                CURRENT_PROCESS,
+                &mut address,
+                &mut region_size,
+                MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+                &parameter,
+                1,
+            )
+        }
+    } else {
+        unsafe {
+            NtAllocateVirtualMemoryExWine(
+                CURRENT_PROCESS,
+                &mut address,
+                &mut region_size,
+                MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+                &parameter,
+                1,
+            )
+        }
+    };
+    if status < 0 { Err(status) } else { Ok(()) }
 }
 
 pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32, i32> {
@@ -622,6 +767,7 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
     CodeHeapPlatform {
         page_size: || 4096,
         map_exec_region: |size| allocate_ec_code(size).ok().map(|address| address as usize),
+        commit_exec_range: |address, size| commit_ec_code(address as *mut c_void, size).is_ok(),
         unmap_exec_region: |address, _| free(address as *mut c_void),
         protect_guard_page: |address, size| {
             let _ = protect(address as *mut c_void, size, PAGE_NOACCESS);
@@ -820,6 +966,30 @@ unsafe extern "system" {
         information_size: usize,
         return_size: *mut usize,
     ) -> i32;
+    fn NtCreateFile(
+        file: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> i32;
+    fn NtWriteFile(
+        file: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        io_status: *mut IoStatusBlock,
+        buffer: *const c_void,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> i32;
     fn NtReadVirtualMemory(
         process: *mut c_void,
         address: *const c_void,
@@ -870,6 +1040,7 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
+    fn DbgPrint(format: *const u8, ...) -> i32;
     fn NtAllocateVirtualMemoryNative(
         process: *mut c_void,
         address: *mut *mut c_void,

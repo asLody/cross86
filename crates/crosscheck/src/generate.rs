@@ -10214,6 +10214,7 @@ fn needs_frame_pointer_seed(code: Code) -> bool {
 pub struct TraceGuidedOptions {
     pub allow_memory: bool,
     pub allow_control: bool,
+    pub allow_unconstrained_memory: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -10253,11 +10254,19 @@ pub fn trace_guided_program(
     encoded: &[u8],
     options: TraceGuidedOptions,
 ) -> Option<TraceGuidedProgram> {
-    let instructions = decode_program_for_mode(guest_mode, encoded)?;
+    let Some(instructions) = decode_program_for_mode(guest_mode, encoded) else {
+        if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+            eprintln!("trace reject: decode failed for {} bytes", encoded.len());
+        }
+        return None;
+    };
     let mut has_memory = false;
     let mut has_control = false;
     for inst in &instructions {
         if requires_unmodeled_trace_input(inst) {
+            if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+                eprintln!("trace reject: unmodeled {:#x} {:?}", inst.ip(), inst.code());
+            }
             return None;
         }
         match filter::classify(inst) {
@@ -10279,7 +10288,16 @@ pub fn trace_guided_program(
                 has_control = true;
                 has_memory |= memory != filter::MemoryAccess::None;
             }
-            _ => return None,
+            other => {
+                if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+                    eprintln!(
+                        "trace reject: filter {:#x} {:?}: {other:?}",
+                        inst.ip(),
+                        inst.code()
+                    );
+                }
+                return None;
+            }
         }
     }
     if (has_memory && !options.allow_memory) || (has_control && !options.allow_control) {
@@ -10288,10 +10306,27 @@ pub fn trace_guided_program(
     if has_control
         && !trace_control_flow_is_closed_acyclic(&instructions, guest_mode, encoded.len())
     {
+        if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+            eprintln!("trace reject: control flow is not closed and acyclic");
+        }
         return None;
     }
     let memory_constraints = if has_memory {
-        Some(trace_memory_constraints(&instructions, guest_mode)?)
+        match trace_memory_constraints(&instructions, guest_mode) {
+            Some(constraints) => Some(constraints),
+            None => {
+                if !options.allow_unconstrained_memory {
+                    if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+                        eprintln!("trace reject: memory inputs are not self-contained");
+                    }
+                    return None;
+                }
+                if std::env::var_os("CROSSCHECK_TRACE_REJECT").is_some() {
+                    eprintln!("trace note: using unconstrained memory inputs");
+                }
+                None
+            }
+        }
     } else {
         None
     };
@@ -10476,6 +10511,7 @@ pub fn trace_guided_memory_case(
         TraceGuidedOptions {
             allow_memory: true,
             allow_control: false,
+            allow_unconstrained_memory: false,
         },
     )?;
     if !program.uses_memory() {
@@ -10501,6 +10537,7 @@ pub fn trace_guided_control_case(
         TraceGuidedOptions {
             allow_memory,
             allow_control: true,
+            allow_unconstrained_memory: false,
         },
     )?;
     if !program.has_control_flow() {
@@ -10831,6 +10868,7 @@ fn finalize_decoded_case_from_request(
         }
         CaseKind::WrappedCountMemory => analyze_program_flags(wrapped_prefix)?,
         CaseKind::ControlFlow => 0,
+        CaseKind::TraceGuided => rflags_bits_to_mask(tracked_flag_bits()),
         _ => analyze_program_flags(&canonical_instructions)?,
     };
     let fault_undefined_flags_mask = match kind {
@@ -10841,6 +10879,7 @@ fn finalize_decoded_case_from_request(
         | CaseKind::WrappedCountFault
         | CaseKind::StringRep => analyze_program_flags(prefix)?,
         CaseKind::ControlFlow => 0,
+        CaseKind::TraceGuided => rflags_bits_to_mask(tracked_flag_bits()),
         _ => undefined_flags_mask,
     };
 
@@ -11104,9 +11143,7 @@ fn has_runtime_dependent_value_result(inst: &Instruction) -> bool {
 }
 
 fn requires_unmodeled_trace_input(inst: &Instruction) -> bool {
-    has_runtime_dependent_value_result(inst)
-        || has_unmodeled_x87_precision(inst)
-        || writes_unmodeled_rsp(inst)
+    has_runtime_dependent_value_result(inst) || has_unmodeled_x87_precision(inst)
 }
 
 fn has_unmodeled_x87_precision(inst: &Instruction) -> bool {
@@ -11143,19 +11180,6 @@ fn has_unmodeled_x87_precision(inst: &Instruction) -> bool {
             | Mnemonic::Fscale
             | Mnemonic::Fxtract
     )
-}
-
-fn writes_unmodeled_rsp(inst: &Instruction) -> bool {
-    if matches!(inst.flow_control(), FlowControl::Call | FlowControl::Return) {
-        return false;
-    }
-    let mut info_factory = InstructionInfoFactory::new();
-    info_factory.info(inst).used_registers().iter().any(|used| {
-        matches!(
-            used.access(),
-            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-        ) && used.register().full_register() == Register::RSP
-    })
 }
 
 /// crosscheck uses this to override iced-x86's conservative flag metadata for

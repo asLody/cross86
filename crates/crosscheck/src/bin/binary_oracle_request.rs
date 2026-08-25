@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fs::{self, File};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -61,6 +62,10 @@ struct Args {
     /// Replace the top stack word with this target and start immediately below stack top.
     #[arg(long, value_parser = parse_u64)]
     return_target: Option<u64>,
+
+    /// Allow trace-guided requests whose memory inputs cannot be made self-contained.
+    #[arg(long)]
+    allow_unconstrained_memory: bool,
 
     /// Output crosscheck request file.
     #[arg(long, required_unless_present = "scan_wide_flag_homes")]
@@ -170,6 +175,7 @@ fn write_request(
         TraceGuidedOptions {
             allow_memory: true,
             allow_control: true,
+            allow_unconstrained_memory: args.allow_unconstrained_memory,
         },
     )
     .ok_or("window cannot be represented as a self-contained crosscheck request")?;
@@ -213,20 +219,34 @@ struct LiveWide {
 }
 
 fn scan_section(start: u64, data: &[u8]) -> Vec<HazardWindow> {
-    let mut decoder = Decoder::with_ip(64, data, start, DecoderOptions::AMD);
     let mut live = Vec::<LiveWide>::new();
     let mut windows = Vec::new();
+    let mut offset = 0_usize;
 
-    while decoder.can_decode() {
-        let inst_va = decoder.ip();
-        let inst_offset = decoder.position();
-        let inst = decoder.decode();
+    while offset < data.len() {
+        let Some(inst_va) = start.checked_add(offset as u64) else {
+            break;
+        };
+        let inst_offset = offset;
+        let mut decoder = Decoder::with_ip(64, &data[offset..], inst_va, DecoderOptions::AMD);
+        if !decoder.can_decode() {
+            break;
+        }
+        let inst = match catch_unwind(AssertUnwindSafe(|| decoder.decode())) {
+            Ok(inst) => inst,
+            Err(_) => {
+                live.clear();
+                offset += 1;
+                continue;
+            }
+        };
         if decoder.last_error() != DecoderError::None {
             live.clear();
+            offset += 1;
             continue;
         }
 
-        let end = decoder.position();
+        let end = offset + decoder.position();
         live.retain_mut(|value| {
             value.since += 1;
             if consumes_live_wide(&inst, value.reg) {
@@ -244,6 +264,7 @@ fn scan_section(start: u64, data: &[u8]) -> Vec<HazardWindow> {
             }
             !overwrites_register(&inst, value.reg) && value.since < MAX_HAZARD_INSTRUCTIONS
         });
+        offset = end;
 
         if inst.flow_control() != FlowControl::Next {
             live.clear();

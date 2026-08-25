@@ -437,6 +437,7 @@ mod tests {
         CodeHeapPlatform {
             page_size: || 4096,
             map_exec_region: |_| None,
+            commit_exec_range: |_, _| true,
             unmap_exec_region: |_, _| true,
             protect_guard_page: |_, _| {},
             begin_write_window: || {},

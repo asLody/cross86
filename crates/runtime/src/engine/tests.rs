@@ -41,6 +41,7 @@ fn test_platform() -> CodeHeapPlatform {
                 Some(ptr as usize)
             }
         },
+        commit_exec_range: |_, _| true,
         unmap_exec_region: |base_addr, size_bytes| {
             use alloc::alloc::{Layout, dealloc};
             let Some(layout) = Layout::from_size_align(size_bytes, 4096).ok() else {
@@ -168,6 +169,34 @@ impl Frontend for WritableFrontend {
 }
 
 impl FrontendThread for WritableFrontend {}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct EntryValidatedWritableFrontend;
+
+impl CodeSource for EntryValidatedWritableFrontend {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        TestFrontend.query_executable_range(guest_rip)
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        TestFrontend.read_code(guest_rip, dst)
+    }
+}
+
+impl Frontend for EntryValidatedWritableFrontend {
+    fn query_memory_perms(&self, _guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
+        Ok(MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC)
+    }
+
+    fn requires_code_validation(&self, _guest_rip: u64) -> bool {
+        true
+    }
+}
+
+impl FrontendThread for EntryValidatedWritableFrontend {}
 
 #[derive(Copy, Clone, Debug, Default)]
 struct ReadOnlyFrontend;
@@ -2385,6 +2414,102 @@ fn smc_reuses_a_previous_code_version() {
         .unwrap_or_else(|err| panic!("restored resolve failed: {err:?}"));
     assert!(matches!(restored, BlockOrigin::Cached(_)));
     assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn smc_reuses_a_previous_single_instruction_code_version() {
+    let engine: Engine<MockBackend, WritableFrontend> = Engine::new(
+        MockBackend::default(),
+        WritableFrontend,
+        smc_engine_config(),
+        test_code_heap(),
+    );
+    let mut code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+
+    let _ = engine
+        .resolve_instruction(request, TranslationContext::BASELINE)
+        .unwrap_or_else(|err| panic!("initial instruction resolve failed: {err:?}"));
+    let _ = engine
+        .handle_smc_fault(request.guest_rip)
+        .expect("first SMC fault should be handled");
+    code[0] = 0xCC;
+    core::hint::black_box(&code);
+    let changed = engine
+        .resolve_instruction(request, TranslationContext::BASELINE)
+        .unwrap_or_else(|err| panic!("changed instruction resolve failed: {err:?}"));
+    assert!(matches!(changed, BlockOrigin::Compiled(_)));
+
+    let _ = engine
+        .handle_smc_fault(request.guest_rip)
+        .expect("second SMC fault should be handled");
+    code[0] = 0x90;
+    core::hint::black_box(&code);
+    let restored = engine
+        .resolve_instruction(request, TranslationContext::BASELINE)
+        .unwrap_or_else(|err| panic!("restored instruction resolve failed: {err:?}"));
+    assert!(matches!(restored, BlockOrigin::Cached(_)));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn entry_validated_unit_compile_does_not_reprotect_write_open_page() {
+    let engine: Engine<MockBackend, WritableFrontend> = Engine::new(
+        MockBackend::default(),
+        WritableFrontend,
+        smc_engine_config(),
+        test_code_heap(),
+    );
+    let code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+
+    let _ = engine
+        .resolve_block(request)
+        .unwrap_or_else(|err| panic!("initial resolve failed: {err:?}"));
+    let _ = engine
+        .handle_smc_fault(request.guest_rip)
+        .expect("tracked SMC fault should be handled");
+
+    let protects_before = SMC_PROTECT_COUNT.load(Ordering::Relaxed);
+    let generation = engine.cache.generation();
+    let _ = engine
+        .compile_and_publish_unit(
+            request.guest_rip,
+            request.guest_mode,
+            TranslationContext::BASELINE,
+            BlockBudget::DEFAULT,
+            crate::backend::CodeValidation::Entry,
+            generation,
+        )
+        .unwrap_or_else(|err| panic!("entry-validated compile failed: {err:?}"));
+    assert_eq!(SMC_PROTECT_COUNT.load(Ordering::Relaxed), protects_before);
+}
+
+#[test]
+fn entry_validated_multi_page_block_registration_does_not_protect_writable_code() {
+    let engine: Engine<TierBackend, EntryValidatedWritableFrontend> = Engine::new(
+        TierBackend::new(false).with_guest_len(0x2000),
+        EntryValidatedWritableFrontend,
+        EngineConfig::default().with_smc_platform(SmcPlatform {
+            page_size: smc_page_size,
+            protect_page: smc_order_protect,
+            restore_page: smc_order_restore,
+        }),
+        test_code_heap(),
+    );
+    let code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+    let _ = take_smc_order_events();
+
+    let result = engine
+        .resolve_block(request)
+        .unwrap_or_else(|err| panic!("entry-validated resolve failed: {err:?}"));
+    assert!(matches!(result, BlockOrigin::Compiled(_)));
+    assert!(
+        !take_smc_order_events()
+            .into_iter()
+            .any(|event| event == SmcOrderEvent::Protect)
+    );
 }
 
 #[test]

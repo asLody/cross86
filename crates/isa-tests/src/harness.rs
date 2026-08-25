@@ -302,6 +302,7 @@ fn code_heap_platform() -> CodeHeapPlatform {
                 Some(ptr as usize)
             }
         },
+        commit_exec_range: |_, _| true,
         unmap_exec_region: |base_addr, size_bytes| unsafe {
             // SAFETY: unmapping region returned by mmap.
             libc::munmap(base_addr as *mut _, size_bytes) == 0

@@ -1,4 +1,3 @@
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashMap;
@@ -50,7 +49,7 @@ struct PageRecord {
     state: CodePageState,
     perms: MemoryPerms,
     coarse_invalidate: Option<GuestRange>,
-    blocks: BTreeMap<u64, Vec<PageWatch>>,
+    blocks: HashMap<u64, Vec<PageWatch>>,
     dirty_ranges: Vec<GuestRange>,
     write_faults: u16,
 }
@@ -125,7 +124,8 @@ impl SmcTracker {
                 let perms = frontend
                     .query_memory_perms(page)
                     .unwrap_or(MemoryPerms::empty());
-                if self.register_page(block_id, page, *range, perms, true)
+                let entry_validated = frontend.requires_code_validation(page);
+                if self.register_page(block_id, page, *range, perms, true, entry_validated)
                     && !covered.contains(&page)
                 {
                     covered.push(page);
@@ -140,8 +140,14 @@ impl SmcTracker {
                     end: alias.exec_end,
                 };
                 for page in self.page_range(alias.write_start, alias.write_end) {
-                    if self.register_page(block_id, page, invalidate, alias.write_perms, false)
-                        && !covered.contains(&page)
+                    if self.register_page(
+                        block_id,
+                        page,
+                        invalidate,
+                        alias.write_perms,
+                        false,
+                        false,
+                    ) && !covered.contains(&page)
                     {
                         covered.push(page);
                     }
@@ -160,9 +166,11 @@ impl SmcTracker {
         invalidate: GuestRange,
         perms: MemoryPerms,
         direct_code: bool,
+        entry_validated: bool,
     ) -> bool {
         let page_size = self.page_size();
         let host_page = self.host_page(page);
+        let initial_state = initial_page_state(perms, direct_code, entry_validated);
         let coarse_invalidate = direct_code
             .then(|| {
                 self.pages
@@ -171,12 +179,10 @@ impl SmcTracker {
             })
             .flatten()
             .or_else(|| {
-                (initial_page_state(perms, direct_code) == CodePageState::Guarded).then_some(
-                    GuestRange {
-                        start: page,
-                        end: page.saturating_add(page_size),
-                    },
-                )
+                (initial_state == CodePageState::Guarded).then_some(GuestRange {
+                    start: page,
+                    end: page.saturating_add(page_size),
+                })
             });
         let rec = match self.pages.get_mut(&page) {
             Some(rec) => {
@@ -186,10 +192,10 @@ impl SmcTracker {
                 rec
             }
             None => self.pages.entry(page).or_insert(PageRecord {
-                state: initial_page_state(perms, direct_code),
+                state: initial_state,
                 perms,
                 coarse_invalidate,
-                blocks: BTreeMap::new(),
+                blocks: HashMap::new(),
                 dirty_ranges: Vec::new(),
                 write_faults: 0,
             }),
@@ -234,7 +240,7 @@ impl SmcTracker {
                         start: page,
                         end: page.saturating_add(page_size),
                     }),
-                    blocks: BTreeMap::new(),
+                    blocks: HashMap::new(),
                     dirty_ranges: Vec::new(),
                     write_faults: 0,
                 },
@@ -555,12 +561,18 @@ impl SmcTracker {
     }
 }
 
-fn initial_page_state(perms: MemoryPerms, direct_code: bool) -> CodePageState {
+fn initial_page_state(
+    perms: MemoryPerms,
+    direct_code: bool,
+    entry_validated: bool,
+) -> CodePageState {
     if !perms.contains(MemoryPerms::WRITE) {
         CodePageState::Stable
-    } else if direct_code && !perms.contains(MemoryPerms::EXEC) {
-        // Translated-only code can remain host-writable because its generated
-        // AArch64 entry validates the guest bytes before every execution.
+    } else if direct_code && (entry_validated || !perms.contains(MemoryPerms::EXEC)) {
+        // Entry-validated code can remain host-writable because its generated
+        // AArch64 entry validates the guest bytes before execution. Wine also
+        // exposes translated-only x64 code as non-executable host pages; those
+        // require the same validation-only SMC strategy.
         CodePageState::Guarded
     } else {
         CodePageState::Writing
@@ -953,6 +965,27 @@ mod tests {
 
         let rec = tracker.pages.get(&0x1000);
         assert!(rec.is_some_and(|r| r.is_write_protected() && r.block_count() == 2));
+    }
+
+    #[test]
+    fn one_page_tracks_many_compiled_blocks() {
+        let mut tracker = SmcTracker::new(mock_platform());
+        let frontend = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::EXEC,
+        };
+        let range = GuestRange {
+            start: 0x1000,
+            end: 0x1002,
+        };
+
+        for index in 0..4096_u64 {
+            tracker.register_block(&frontend, 0x10_0000 + index * 16, &[range]);
+        }
+
+        assert_eq!(
+            tracker.pages.get(&0x1000).map(PageRecord::block_count),
+            Some(4096)
+        );
     }
 
     #[test]

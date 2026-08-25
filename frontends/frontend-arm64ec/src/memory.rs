@@ -9,8 +9,6 @@ use crate::abi::x64_code_range;
 use crate::ntdll::{self, MemoryBasicInformation};
 
 const MEM_COMMIT: u32 = 0x1000;
-const MEM_PRIVATE: u32 = 0x0002_0000;
-const MEM_IMAGE: u32 = 0x0100_0000;
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
@@ -407,9 +405,8 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 code_start,
                 code_end,
                 entry_validated: !executable
-                    || entry_validates_private_writable_code(
+                    || entry_validates_wine_writable_code(
                         info.protection,
-                        info.kind,
                         ntdll::uses_wine_synchronous_notifications(),
                     ),
                 stamp: 0,
@@ -577,17 +574,17 @@ fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
     is_executable(value) || wine_synchronous && protection(value).contains(MemoryPerms::READ)
 }
 
-fn entry_validates_private_writable_code(value: u32, kind: u32, wine_synchronous: bool) -> bool {
-    wine_synchronous && kind == MEM_PRIVATE && protection(value).contains(MemoryPerms::WRITE)
+fn entry_validates_wine_writable_code(value: u32, wine_synchronous: bool) -> bool {
+    wine_synchronous && protection(value).contains(MemoryPerms::WRITE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeRangeCache, CodeRangeCacheEntry, MEM_IMAGE, MEM_PRIVATE, MemoryPerms,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        PermissionCache, PermissionCacheEntry, allows_x64_translation,
-        entry_validates_private_writable_code, pure_integer_word,
+        CodeRangeCache, CodeRangeCacheEntry, MemoryPerms, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache,
+        PermissionCacheEntry, allows_x64_translation, entry_validates_wine_writable_code,
+        pure_integer_word,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -675,25 +672,15 @@ mod tests {
     }
 
     #[test]
-    fn wine_entry_validates_private_writable_x64_mappings() {
-        assert!(entry_validates_private_writable_code(
+    fn wine_entry_validates_writable_x64_mappings() {
+        assert!(entry_validates_wine_writable_code(
             PAGE_EXECUTE_READWRITE,
-            MEM_PRIVATE,
             true
         ));
-        assert!(!entry_validates_private_writable_code(
+        assert!(entry_validates_wine_writable_code(PAGE_READWRITE, true));
+        assert!(!entry_validates_wine_writable_code(PAGE_EXECUTE_READ, true));
+        assert!(!entry_validates_wine_writable_code(
             PAGE_EXECUTE_READWRITE,
-            MEM_IMAGE,
-            true
-        ));
-        assert!(!entry_validates_private_writable_code(
-            PAGE_EXECUTE_READ,
-            MEM_PRIVATE,
-            true
-        ));
-        assert!(!entry_validates_private_writable_code(
-            PAGE_EXECUTE_READWRITE,
-            MEM_PRIVATE,
             false
         ));
     }
