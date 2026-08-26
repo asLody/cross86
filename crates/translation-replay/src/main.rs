@@ -966,7 +966,6 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
         string_fault_semantics: StringFaultSemantics::Architectural,
         semantics: backend_aarch64::SemanticPolicy {
             precise_faults: config.precise_faults,
-            fault_noncanonical_addresses: !config.allow_noncanonical_addresses,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
             scale_small_tsc: true,

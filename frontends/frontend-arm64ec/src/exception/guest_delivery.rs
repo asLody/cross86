@@ -197,11 +197,6 @@ fn record_for_generated(
                 record.number_parameters = 1;
                 record.exception_information[0] = guest.gpr[0] as usize;
                 EXCEPTION_BREAKPOINT
-            } else if fault.exception_cause() == Some(ExceptionCause::MemoryAddress) {
-                record.number_parameters = 2;
-                record.exception_information[0] = EXCEPTION_READ_FAULT;
-                record.exception_information[1] = 0;
-                EXCEPTION_ACCESS_VIOLATION
             } else {
                 EXCEPTION_PRIV_INSTRUCTION
             }
@@ -500,23 +495,6 @@ mod tests {
         assert_eq!(
             generated_page_fault_address(EXCEPTION_READ_FAULT, 0, 0x4E1C),
             0
-        );
-    }
-
-    #[test]
-    fn generated_memory_address_fault_is_access_violation() {
-        let mut guest = GuestContext::default();
-        guest.rip = 0x168b_899b5;
-        let fault = SynchronousFault::with_cause(TrapVector::Gp, ExceptionCause::MemoryAddress, 0);
-
-        let exception = record_for_generated(ExceptionRecord::empty(), fault, &guest);
-
-        assert_eq!(exception.record.exception_code, EXCEPTION_ACCESS_VIOLATION);
-        assert_eq!(exception.record.exception_address as usize, 0x168b_899b5);
-        assert_eq!(exception.record.number_parameters, 2);
-        assert_eq!(
-            exception.record.exception_information[0],
-            EXCEPTION_READ_FAULT
         );
     }
 

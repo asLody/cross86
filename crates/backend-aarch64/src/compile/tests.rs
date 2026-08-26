@@ -140,30 +140,15 @@ fn lift_with(bytes: &[u8], options: TranslationOptions) -> aarch64_ir::SuperBloc
 }
 
 #[test]
-fn canonical_address_fault_policy_controls_memory_guards() {
+fn memory_accesses_do_not_emit_canonicality_branches() {
     let bytes = [
         0x48, 0x89, 0x18, // mov [rax],rbx
         0x0f, 0x0b, // ud2
     ];
-    let strict = lift_with(&bytes, TranslationOptions::default());
-    let mut semantics = crate::SemanticPolicy::precise();
-    semantics.fault_noncanonical_addresses = false;
-    let hybrid = lift_with(
-        &bytes,
-        TranslationOptions {
-            semantics,
-            ..TranslationOptions::default()
-        },
-    );
+    let ir = lift_with(&bytes, TranslationOptions::default());
 
     assert!(
-        strict
-            .instructions()
-            .any(|(_, instruction)| instruction.opcode() == Opcode::TrapIf)
-    );
-    assert!(
-        hybrid
-            .instructions()
+        ir.instructions()
             .all(|(_, instruction)| instruction.opcode() != Opcode::TrapIf)
     );
 }

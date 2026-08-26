@@ -270,9 +270,6 @@ fn trap_fault(kind: aarch64_ir::TrapKind) -> runtime::fault::SynchronousFault {
         TrapKind::BoundRange => SynchronousFault::exception(TrapVector::Br),
         TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
         TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
-        TrapKind::MemoryAddress => {
-            SynchronousFault::with_cause(TrapVector::Gp, ExceptionCause::MemoryAddress, 0)
-        }
         TrapKind::StackSegment { error_code } => {
             SynchronousFault::exception_with_code(TrapVector::Ss, error_code)
         }

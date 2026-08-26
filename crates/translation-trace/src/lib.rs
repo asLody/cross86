@@ -42,7 +42,6 @@ pub struct BackendConfig {
     pub fixed_tsc: bool,
     pub strict_simd_alignment: bool,
     pub precise_faults: bool,
-    pub allow_noncanonical_addresses: bool,
     pub fuse_memory_across_instructions: bool,
     pub callret_guard_pages: bool,
     pub interrupt_polling: bool,
@@ -453,8 +452,7 @@ fn encode_config(output: &mut Vec<u8>, config: BackendConfig) {
     output.push(config.x87_precision);
     output.push(config.precise_faults.into());
     output.push(config.fuse_memory_across_instructions.into());
-    output.push(config.allow_noncanonical_addresses.into());
-    output.extend_from_slice(&[0; 2]);
+    output.extend_from_slice(&[0; 3]);
     put_u64(output, config.guest_to_counter_multiplier);
     output.push(config.guest_to_counter_shift);
     output.extend_from_slice(&[0; 3]);
@@ -484,9 +482,8 @@ fn decode_config(input: &mut Reader<'_>) -> Result<BackendConfig, DecodeError> {
         x87_precision: input.u8()?,
         precise_faults: input.boolean()?,
         fuse_memory_across_instructions: input.boolean()?,
-        allow_noncanonical_addresses: input.boolean()?,
         guest_to_counter_multiplier: {
-            input.skip(2)?;
+            input.skip(3)?;
             input.u64()?
         },
         guest_to_counter_shift: input.u8()?,
@@ -798,7 +795,6 @@ mod tests {
                 host_features: 0x1234,
                 tso_mode: 2,
                 x87_precision: 1,
-                allow_noncanonical_addresses: true,
                 ..BackendConfig::default()
             },
             request: CompileRequest {
