@@ -225,6 +225,7 @@ dependencies = [
  "object",
  "rand",
  "runtime",
+ "x86-lifter",
 ]
 
 [[package]]
