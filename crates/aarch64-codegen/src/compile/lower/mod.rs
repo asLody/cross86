@@ -462,17 +462,10 @@ fn emit_block_instructions<B: StateBindings>(
                 Opcode::LoadMem | Opcode::Pop | Opcode::Push | Opcode::StoreMem
             ))
         .then(|| {
-            let mut lookahead = emitter
-                .layout
-                .instructions(block)?
-                .skip_while(|&(next_position, _)| next_position <= position);
+            let mut lookahead = instructions.clone();
             let mut skipped = 0;
             loop {
-                let (next_position, next_inst) = lookahead.next()?;
-                let next_instruction = *emitter
-                    .superblock
-                    .instruction(next_inst)
-                    .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+                let (next_position, next_inst, next_instruction) = lookahead.next()?;
                 let next = (next_position, next_inst, next_instruction);
                 let unused_noop =
                     matches!(instruction.opcode(), Opcode::LoadMem | Opcode::StoreMem)

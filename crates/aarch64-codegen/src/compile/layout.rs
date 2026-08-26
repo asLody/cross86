@@ -108,7 +108,8 @@ impl Layout {
     pub(super) fn instructions(
         &self,
         block: BlockId,
-    ) -> Option<impl DoubleEndedIterator<Item = (usize, InstId)> + ExactSizeIterator + '_> {
+    ) -> Option<impl DoubleEndedIterator<Item = (usize, InstId)> + ExactSizeIterator + Clone + '_>
+    {
         let (start, instructions) = self.instruction_slice(block)?;
         Some(
             instructions
