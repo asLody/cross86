@@ -314,6 +314,11 @@ impl ThreadState {
             .import_redirected_continue(&mut self.context)
     }
 
+    fn break_to_native(&self, target: u64) -> ControlFlow<DispatchTarget> {
+        crate::perf_map::log_execution_break(target, &self.context);
+        ControlFlow::Break(DispatchTarget::native(target))
+    }
+
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
             match classify_code_target(self.context.rip) {
@@ -379,7 +384,7 @@ impl ThreadState {
             let fault =
                 SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugSingleStep, 0);
             let target = exception::prepare_guest_fault(self, fault);
-            return ControlFlow::Break(DispatchTarget::native(target));
+            return self.break_to_native(target);
         }
         match exit_tag {
             Some(
@@ -409,25 +414,42 @@ impl ThreadState {
                         ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
                     let fault = self.context.runtime.fault;
                     let target = exception::prepare_guest_fault(self, fault);
-                    return ControlFlow::Break(DispatchTarget::native(target));
+                    return self.break_to_native(target);
                 }
             }
             Some(ExitTag::Trap) => {
+                crate::perf_map::log_transfer_event(
+                    b"trap_exit",
+                    &[
+                        result.host_exit_raw,
+                        result.block.guest_start,
+                        result.block.guest_end,
+                        result.exit_record.rip,
+                        self.context.rip,
+                        result.exit_record.arg0,
+                        result.exit_record.arg1,
+                    ],
+                );
                 self.context.rip = result.exit_record.rip;
                 let fault = result
                     .synchronous_fault
                     .unwrap_or_else(|| panic!("ARM64EC trap exit has no synchronous fault"));
                 let target = exception::prepare_guest_fault(self, fault);
-                return ControlFlow::Break(DispatchTarget::native(target));
+                return self.break_to_native(target);
             }
             Some(ExitTag::Syscall) => {
                 let target = {
                     let _callbacks = unsafe { CallbackGuard::enter() };
                     ntdll::process_pending_cross_process_work();
+                    if crate::syscall_fastpath::try_handle_nt_query_virtual_memory(
+                        &mut self.context,
+                    ) {
+                        return ControlFlow::Continue(());
+                    }
                     exception::prepare_syscall(self)
                         .unwrap_or_else(|| panic!("ARM64EC syscall has no dispatcher frame"))
                 };
-                return ControlFlow::Break(DispatchTarget::native(target));
+                return self.break_to_native(target);
             }
             Some(ExitTag::WriteFault) => {
                 let handled = {
@@ -449,7 +471,7 @@ impl ThreadState {
                     ExitRecord::with_tag_rip(ExitTag::Trap, result.exit_record.rip);
                 let fault = self.context.runtime.fault;
                 let target = exception::prepare_guest_fault(self, fault);
-                return ControlFlow::Break(DispatchTarget::native(target));
+                return self.break_to_native(target);
             }
             Some(
                 tag @ (ExitTag::Xsave
@@ -463,7 +485,7 @@ impl ThreadState {
                 if self.context.runtime.exit.exit_tag() == Some(ExitTag::Trap) {
                     let fault = self.context.runtime.fault;
                     let target = exception::prepare_guest_fault(self, fault);
-                    return ControlFlow::Break(DispatchTarget::native(target));
+                    return self.break_to_native(target);
                 }
             }
             tag => panic!("unsupported ARM64EC translated exit: {tag:?}"),
@@ -595,5 +617,11 @@ pub fn into_raw(state: ThreadState) -> *mut c_void {
 pub unsafe fn drop_raw(state: *mut c_void) {
     if !state.is_null() {
         drop(unsafe { Box::from_raw(state.cast::<ThreadState>()) });
+    }
+}
+
+pub unsafe fn log_exit_context(state: *mut c_void, thread_id: usize) {
+    if let Some(state) = unsafe { state.cast::<ThreadState>().as_ref() } {
+        crate::perf_map::log_thread_exit(thread_id, &state.context);
     }
 }

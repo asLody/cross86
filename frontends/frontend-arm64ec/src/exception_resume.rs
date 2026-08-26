@@ -55,10 +55,6 @@ impl ExceptionStack {
         let context_rip = unsafe { context.read_u64(CONTEXT_RIP) };
         let context_rsp = unsafe { context.read_u64(CONTEXT_GPRS[4]) };
         if context_rip != resume.rip || context_rsp != resume.rsp {
-            crate::perf_map::log_transfer_event(
-                b"exception_patch_miss",
-                &[context_rip, context_rsp, resume.rip, resume.rsp],
-            );
             return;
         }
 

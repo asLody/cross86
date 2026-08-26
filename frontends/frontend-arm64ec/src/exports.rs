@@ -169,6 +169,7 @@ fn terminate_thread(thread_handle: *mut c_void) -> i32 {
     let Some(process) = process::get() else {
         return STATUS_SUCCESS;
     };
+    unsafe { thread::log_exit_context(state, info.id) };
     match process.remove_thread(info.id, state) {
         ThreadRemoval::Missing => return STATUS_SUCCESS,
         ThreadRemoval::StateMismatch => return STATUS_UNSUCCESSFUL,
@@ -234,7 +235,11 @@ pub extern "system" fn NotifyMemoryAlloc(
         let _ = memory_events::begin(EventKind::Allocate, range(address, size));
         return;
     }
-    if let Some(pending) = memory_events::finish(EventKind::Allocate)
+    let pending = memory_events::finish(EventKind::Allocate);
+    if status == STATUS_SUCCESS && allocation_type & (MEM_RESET | MEM_RESET_UNDO) == 0 {
+        crate::syscall_fastpath::invalidate();
+    }
+    if let Some(pending) = pending
         && status == STATUS_SUCCESS
         && allocation_type & (MEM_RESET | MEM_RESET_UNDO) == 0
         && protection & PAGE_EXECUTE_MASK != 0
@@ -268,7 +273,11 @@ pub extern "system" fn NotifyMemoryFree(
         let _ = memory_events::begin(EventKind::Free, pending);
         return;
     }
-    if let Some(Some(pending)) = memory_events::finish(EventKind::Free)
+    let pending = memory_events::finish(EventKind::Free);
+    if status == STATUS_SUCCESS {
+        crate::syscall_fastpath::invalidate();
+    }
+    if let Some(Some(pending)) = pending
         && status == STATUS_SUCCESS
     {
         record_invalidation(
@@ -291,7 +300,11 @@ pub extern "system" fn NotifyMemoryProtect(
         let _ = memory_events::begin(EventKind::Protect, range(address, size));
         return;
     }
-    if let Some(pending) = memory_events::finish(EventKind::Protect)
+    let pending = memory_events::finish(EventKind::Protect);
+    if status == STATUS_SUCCESS {
+        crate::syscall_fastpath::invalidate();
+    }
+    if let Some(pending) = pending
         && status == STATUS_SUCCESS
     {
         record_invalidation(
@@ -314,6 +327,7 @@ pub extern "system" fn NotifyMapViewOfSection(
     if memory_events::is_suppressed() {
         return STATUS_SUCCESS;
     }
+    crate::syscall_fastpath::invalidate();
     record_invalidation(
         &Cross86Telemetry.arm64ec_map_requests,
         &Cross86Telemetry.arm64ec_map_removed,
@@ -326,6 +340,7 @@ pub extern "system" fn NotifyMapViewOfSection(
 pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32, _status: i32) {
     if after == 0 {
         let pending = allocation_range(address);
+        crate::syscall_fastpath::invalidate();
         if memory_events::begin(EventKind::Unmap, pending) {
             record_invalidation(
                 &Cross86Telemetry.arm64ec_unmap_requests,
@@ -449,6 +464,7 @@ fn record_invalidation(requests: &AtomicU64, removed: &AtomicU64, result: Option
     let Some(count) = result else {
         return;
     };
+    crate::syscall_fastpath::invalidate();
     Cross86Telemetry.increment(requests);
     Cross86Telemetry.add(removed, count);
 }

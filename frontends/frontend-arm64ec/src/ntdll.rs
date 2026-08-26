@@ -26,9 +26,9 @@ const CURRENT_THREAD: *mut c_void = (usize::MAX - 1) as *mut c_void;
 const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
 const THREAD_BASIC_INFORMATION_CLASS: u32 = 0;
 const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0;
-// Wine exposes the same private process-information contract used by FEX.
-// A successful request switches the current host process to hardware TSO.
-const PROCESS_FEX_HARDWARE_TSO_INFORMATION_CLASS: u32 = 2000;
+// Wine exposes a private process-information class that requests host hardware
+// TSO for the current process.
+const PROCESS_HARDWARE_TSO_INFORMATION_CLASS: u32 = 2000;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
 const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
@@ -77,7 +77,7 @@ pub(crate) fn enable_wine_hardware_tso() -> bool {
     unsafe {
         NtSetInformationProcess(
             CURRENT_PROCESS,
-            PROCESS_FEX_HARDWARE_TSO_INFORMATION_CLASS,
+            PROCESS_HARDWARE_TSO_INFORMATION_CLASS,
             ptr::from_ref(&enabled).cast_mut().cast(),
             size_of::<u32>() as u32,
         ) == 0
@@ -98,6 +98,9 @@ pub static mut WineNtFreeVirtualMemorySyscallId: u64 = 0;
 
 #[unsafe(no_mangle)]
 pub static mut WineNtProtectVirtualMemorySyscallId: u64 = 0;
+
+#[unsafe(no_mangle)]
+pub static mut WineNtQueryVirtualMemorySyscallId: u64 = 0;
 
 #[repr(C)]
 struct ExportDirectory {
@@ -347,6 +350,9 @@ pub fn initialize(module: *mut c_void) -> bool {
     let Some(protect_id) = syscall_id(module, exports, b"NtProtectVirtualMemory") else {
         return false;
     };
+    let Some(query_id) = syscall_id(module, exports, b"NtQueryVirtualMemory") else {
+        return false;
+    };
     let Some(flush) = export_address(module, exports, b"NtFlushInstructionCache") else {
         return false;
     };
@@ -356,6 +362,7 @@ pub fn initialize(module: *mut c_void) -> bool {
         WineNtAllocateVirtualMemoryExSyscallId = allocate_ex_id as u64;
         WineNtFreeVirtualMemorySyscallId = free_id as u64;
         WineNtProtectVirtualMemorySyscallId = protect_id as u64;
+        WineNtQueryVirtualMemorySyscallId = query_id as u64;
     }
     NT_FLUSH_INSTRUCTION_CACHE.store(flush as usize, Ordering::Release);
     true
@@ -615,21 +622,42 @@ pub fn free(address: *mut c_void) -> bool {
 }
 
 pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
-    let mut info = core::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
-    let status = unsafe {
+    crate::syscall_fastpath::query_current(address)
+}
+
+#[inline]
+pub(crate) fn query_virtual_memory_syscall_id() -> u64 {
+    unsafe { WineNtQueryVirtualMemorySyscallId }
+}
+
+#[inline]
+pub(crate) fn current_process_handle() -> u64 {
+    CURRENT_PROCESS as usize as u64
+}
+
+#[inline]
+pub(crate) fn memory_basic_information_class() -> u32 {
+    MEMORY_BASIC_INFORMATION_CLASS
+}
+
+#[inline]
+pub(crate) fn query_virtual_memory_raw(
+    process: u64,
+    address: u64,
+    information_class: u32,
+    information: u64,
+    information_size: usize,
+    return_size: u64,
+) -> i32 {
+    unsafe {
         NtQueryVirtualMemory(
-            CURRENT_PROCESS,
-            address as *const c_void,
-            MEMORY_BASIC_INFORMATION_CLASS,
-            info.as_mut_ptr().cast(),
-            core::mem::size_of::<MemoryBasicInformation>(),
-            ptr::null_mut(),
+            process as usize as *mut c_void,
+            address as usize as *const c_void,
+            information_class,
+            information as usize as *mut c_void,
+            information_size,
+            return_size as usize as *mut usize,
         )
-    };
-    if status < 0 {
-        Err(status)
-    } else {
-        Ok(unsafe { info.assume_init() })
     }
 }
 
@@ -662,6 +690,10 @@ pub fn write_memory(address: u64, source: &[u8]) -> Result<(), i32> {
     if memory_notification_model() == MemoryNotificationModel::WineSynchronous {
         require_writable_memory(address, source.len())?;
     }
+    write_memory_raw(address, source)
+}
+
+pub(crate) fn write_memory_raw(address: u64, source: &[u8]) -> Result<(), i32> {
     let mut written = 0;
     let status = unsafe {
         NtWriteVirtualMemory(

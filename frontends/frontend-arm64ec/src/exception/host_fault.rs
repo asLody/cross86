@@ -137,7 +137,20 @@ unsafe fn reset_inner(
                 native.pc = host_pc;
                 return ResetAction::Continue;
             }
-            FaultAction::Recover { state_pc } => break Some(state_pc),
+            FaultAction::Recover { state_pc } => {
+                crate::perf_map::log_transfer_event(
+                    b"host_fault_recover",
+                    &[
+                        native.pc,
+                        state_pc,
+                        exception.exception_code as u64,
+                        exception.exception_address as u64,
+                        exception.exception_information[0] as u64,
+                        exception.exception_information[1] as u64,
+                    ],
+                );
+                break Some(state_pc);
+            }
             FaultAction::Busy => spin_loop(),
             FaultAction::Unhandled => {
                 if recover_smc_fault(exception, process) {
@@ -218,6 +231,27 @@ fn recover_compiled_fault(
     let Ok(Some(site)) = site else {
         return ResetAction::Return(STATUS_SUCCESS);
     };
+    crate::perf_map::log_transfer_event(
+        b"host_fault_site",
+        &[
+            state_pc,
+            native.pc,
+            native.sp,
+            site.guest_ip,
+            site.host_return,
+            site.block_start,
+            site.block_end,
+            u64::from(site.instruction_count),
+            fault_kind_tag(site.kind),
+            fault_kind_detail(site.kind),
+            state.context.rip,
+            state.context.gpr[4],
+            exception.exception_code as u64,
+            exception.exception_address as u64,
+            exception.exception_information[0] as u64,
+            exception.exception_information[1] as u64,
+        ],
+    );
     if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
         && matches!(site.kind, FaultKind::Memory { write: true, .. })
     {
@@ -239,6 +273,22 @@ fn recover_compiled_fault(
     )
 }
 
+fn fault_kind_tag(kind: FaultKind) -> u64 {
+    match kind {
+        FaultKind::Memory { write, .. } => 1 + u64::from(write),
+        FaultKind::FloatingPoint { .. } => 3,
+        FaultKind::Trap(_) => 4,
+    }
+}
+
+fn fault_kind_detail(kind: FaultKind) -> u64 {
+    match kind {
+        FaultKind::Memory { bytes, .. } => u64::from(bytes),
+        FaultKind::FloatingPoint { active } => u64::from(active),
+        FaultKind::Trap(fault) => u64::from(fault.trap_vector().map_or(0xff, |v| v as u8)),
+    }
+}
+
 fn recover_runtime_signal(
     exception: &ExceptionRecord,
     native: &mut Arm64Context,
@@ -252,9 +302,24 @@ fn recover_runtime_signal(
             .backend
             .recover_signal(native.pc, &machine, &mut state.context)
     };
-    let Ok(Some(_frame_bytes)) = recovery else {
+    let Ok(Some(frame)) = recovery else {
         return ResetAction::Return(STATUS_SUCCESS);
     };
+    crate::perf_map::log_transfer_event(
+        b"runtime_signal_site",
+        &[
+            native.pc,
+            native.sp,
+            frame.host_return,
+            u64::from(frame.frame_bytes),
+            state.context.rip,
+            state.context.gpr[4],
+            exception.exception_code as u64,
+            exception.exception_address as u64,
+            exception.exception_information[0] as u64,
+            exception.exception_information[1] as u64,
+        ],
+    );
     if exception.exception_code == EXCEPTION_ILLEGAL_INSTRUCTION
         && unsafe { (native.pc as *const u32).read() } == SUSPEND_TRAP
     {
