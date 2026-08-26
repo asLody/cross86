@@ -1593,6 +1593,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_ss_noncanonical_address_faults_as_gp() {
+        let _guard = cross86_test_guard();
+        let program = [
+            0x36, 0x48, 0x8b, 0x4c, 0x28, 0xbc, // mov rcx, ss:[rax + rbp - 0x44]
+        ];
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[0] = 0x8000_0000_0000_0000;
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+        request.instruction_starts[0] = 1;
+
+        let runner = Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        let response = runner
+            .run(&request)
+            .expect("explicit ss noncanonical memory access must execute to a guest fault");
+
+        assert!(response.faulted);
+        assert_eq!(
+            response.fault_rip,
+            super::crosscheck_guest_rip(GuestMode::X86_64)
+        );
+        assert_eq!(response.fault_trap, TrapVector::Gp as u8);
+        assert_eq!(response.gpr[1], request.gpr[1]);
+    }
+
+    #[test]
     fn allocation_stress_removes_linux_only_scratch_and_vector_capacity() {
         assert_eq!(
             ALLOCATION_STRESS_CONSTRAINTS.gpr_mask(),

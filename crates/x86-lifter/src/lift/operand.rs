@@ -528,9 +528,12 @@ impl LiftCtx<'_, '_> {
             .block
             .shift_right_signed(self.source, low, shift, Type::I64)?;
         let invalid = self.icmp(address, canonical, NzcvCondition::NotEqual)?;
-        let trap = match self.inst.memory_segment() {
-            Register::SS => TrapKind::StackSegment { error_code: 0 },
-            _ => TrapKind::GeneralProtection { error_code: 0 },
+        let trap = if self.inst.segment_prefix() == Register::None
+            && self.inst.memory_segment() == Register::SS
+        {
+            TrapKind::StackSegment { error_code: 0 }
+        } else {
+            TrapKind::GeneralProtection { error_code: 0 }
         };
         self.block.trap_if(self.source, invalid, trap)?;
         Ok(())
