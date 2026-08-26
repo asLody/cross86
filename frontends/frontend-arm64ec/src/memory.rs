@@ -404,11 +404,12 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 mapping_end,
                 code_start,
                 code_end,
-                entry_validated: !executable
-                    || entry_validates_wine_writable_code(
-                        info.protection,
-                        ntdll::uses_wine_synchronous_notifications(),
-                    ),
+                // Wine reports x64 ARM64EC code through side metadata even when
+                // the host mapping is writable or non-executable. Its memory
+                // callbacks are synchronous, so translated entries should rely
+                // on normal SMC write protection/invalidation rather than a
+                // per-entry byte checksum on every hot block entry.
+                entry_validated: false,
                 stamp: 0,
             });
         }
@@ -574,17 +575,12 @@ fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
     is_executable(value) || wine_synchronous && protection(value).contains(MemoryPerms::READ)
 }
 
-fn entry_validates_wine_writable_code(value: u32, wine_synchronous: bool) -> bool {
-    wine_synchronous && protection(value).contains(MemoryPerms::WRITE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeRangeCache, CodeRangeCacheEntry, MemoryPerms, PAGE_EXECUTE_READ,
-        PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache,
-        PermissionCacheEntry, allows_x64_translation, entry_validates_wine_writable_code,
-        pure_integer_word,
+        CodeRangeCache, CodeRangeCacheEntry, MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS,
+        PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
+        allows_x64_translation, pure_integer_word,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -669,19 +665,5 @@ mod tests {
         assert!(allows_x64_translation(PAGE_READONLY, true));
         assert!(allows_x64_translation(PAGE_READWRITE, true));
         assert!(!allows_x64_translation(PAGE_NOACCESS, true));
-    }
-
-    #[test]
-    fn wine_entry_validates_writable_x64_mappings() {
-        assert!(entry_validates_wine_writable_code(
-            PAGE_EXECUTE_READWRITE,
-            true
-        ));
-        assert!(entry_validates_wine_writable_code(PAGE_READWRITE, true));
-        assert!(!entry_validates_wine_writable_code(PAGE_EXECUTE_READ, true));
-        assert!(!entry_validates_wine_writable_code(
-            PAGE_EXECUTE_READWRITE,
-            false
-        ));
     }
 }

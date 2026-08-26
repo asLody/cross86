@@ -221,9 +221,8 @@ impl SmcTracker {
         true
     }
 
-    /// Prepare direct code for compilation, seeding translated-only writable
-    /// pages before the first cache entry is built. Such pages stay writable
-    /// and rely on generated entry guards rather than write-fault tracking.
+    /// Prepare direct code for compilation when a frontend explicitly requires
+    /// generated entry guards rather than write-fault tracking.
     pub fn prepare_guarded_code_read(&mut self, guest_start: u64, guest_end: u64) -> usize {
         let page_size = self.page_size();
         for page in self.page_range(guest_start, guest_end) {
@@ -568,11 +567,9 @@ fn initial_page_state(
 ) -> CodePageState {
     if !perms.contains(MemoryPerms::WRITE) {
         CodePageState::Stable
-    } else if direct_code && (entry_validated || !perms.contains(MemoryPerms::EXEC)) {
-        // Entry-validated code can remain host-writable because its generated
-        // AArch64 entry validates the guest bytes before execution. Wine also
-        // exposes translated-only x64 code as non-executable host pages; those
-        // require the same validation-only SMC strategy.
+    } else if direct_code && entry_validated {
+        // Explicitly entry-validated code can remain host-writable because its
+        // generated AArch64 entry validates guest bytes before execution.
         CodePageState::Guarded
     } else {
         CodePageState::Writing
@@ -799,6 +796,23 @@ mod tests {
         );
         let rec = tracker.pages.get(&0x1000);
         assert!(rec.is_some_and(|r| r.is_write_protected() && r.block_count() == 1));
+    }
+
+    #[test]
+    fn non_executable_writable_code_uses_write_tracking() {
+        let mut tracker = SmcTracker::new(mock_platform());
+        register_range(
+            &mut tracker,
+            &TestFrontend {
+                perms: MemoryPerms::READ | MemoryPerms::WRITE,
+            },
+            0x1000,
+            0x1010,
+        );
+
+        let rec = tracker.pages.get(&0x1000);
+        assert!(rec.is_some_and(|r| r.is_write_protected() && r.block_count() == 1));
+        assert!(!tracker.requires_code_validation(0x1000));
     }
 
     #[test]
