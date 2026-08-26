@@ -137,12 +137,12 @@ impl CallFrame {
     }
 }
 
-pub(super) fn emit_context_helper(
+pub(super) fn emit_context_helper<const N: usize>(
     writer: &mut CodeWriter<'_>,
     call_clobbers: CallClobbers,
     state: Gpr,
     helper: HelperBinding,
-    arguments: [Option<ContextHelperArgument>; 2],
+    arguments: [Option<ContextHelperArgument>; N],
 ) -> Result<(), CompileError> {
     for (index, argument) in arguments.into_iter().enumerate() {
         let Some(argument) = argument else {

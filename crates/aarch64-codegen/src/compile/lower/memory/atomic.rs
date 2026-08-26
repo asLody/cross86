@@ -1,4 +1,6 @@
+use super::super::call::{ContextHelperArgument, emit_context_helper};
 use super::*;
+use crate::{AtomicHelper, StateBindings};
 
 #[derive(Copy, Clone)]
 pub(in crate::compile::lower) enum AtomicOp {
@@ -79,6 +81,37 @@ impl Emitter<'_, '_> {
 }
 
 impl LowerCtx<'_, '_, '_> {
+    fn use_atomic_helper(&self, access: MemoryAccess) -> bool {
+        !self.emitter.config.dynamic_unaligned_tso_patches && needs_alignment_patch(access)
+    }
+
+    fn emit_atomic_helper<B: StateBindings, const N: usize>(
+        &mut self,
+        bindings: &B,
+        helper: AtomicHelper,
+        access: MemoryAccess,
+        size: ScalarSize,
+        base: Gpr,
+        work: Gpr,
+        old: Gpr,
+        arguments: [Option<ContextHelperArgument>; N],
+    ) -> Result<(), CompileError> {
+        let binding = bindings
+            .atomic_helper(helper)
+            .ok_or(CompileError::InvalidStateRegisters)?;
+        let call_clobbers = self.emitter.config.call_clobbers();
+        let state_base = self.emitter.config.state_base;
+        self.probe_lse_atomic_pages(access, size, base, work)?;
+        emit_context_helper(self.writer(), call_clobbers, state_base, binding, arguments)?;
+        let result = binding
+            .context_argument(0)
+            .ok_or(CompileError::InvalidStateRegisters)?;
+        jit!(self.writer();
+            ldr X(old.index()), [X(state_base.index()), #i64::from(result.get())]
+        )?;
+        Ok(())
+    }
+
     fn defer_atomic(&mut self, spec: AtomicFallbackSpec) -> Result<(), CompileError> {
         // Byte atomics cannot be misaligned. Their ordinary memory metadata
         // already handles access faults, so they need no alignment fallback.
@@ -152,8 +185,9 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
-    pub(in crate::compile::lower) fn atomic_mem(
+    pub(in crate::compile::lower) fn atomic_mem<B: StateBindings>(
         &mut self,
+        bindings: &B,
         operation: AtomicOp,
         previous: ValueId,
         value: ValueId,
@@ -161,11 +195,12 @@ impl LowerCtx<'_, '_, '_> {
         index: ValueId,
     ) -> Result<(), CompileError> {
         let selected = self.selected_memory_operand(base, index)?;
-        self.atomic_selected(operation, previous, value, selected)
+        self.atomic_selected(bindings, operation, previous, value, selected)
     }
 
-    fn atomic_selected(
+    fn atomic_selected<B: StateBindings>(
         &mut self,
+        bindings: &B,
         operation: AtomicOp,
         previous: ValueId,
         value: ValueId,
@@ -187,6 +222,39 @@ impl LowerCtx<'_, '_, '_> {
         let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let work = self.scratch.take()?;
+        if self.use_atomic_helper(access) {
+            let helper = match operation {
+                AtomicOp::Add => AtomicHelper::Add {
+                    size: size.access_size(),
+                },
+                AtomicOp::Sub => AtomicHelper::Sub {
+                    size: size.access_size(),
+                },
+                AtomicOp::And => AtomicHelper::And {
+                    size: size.access_size(),
+                },
+                AtomicOp::Or => AtomicHelper::Or {
+                    size: size.access_size(),
+                },
+                AtomicOp::Xor => AtomicHelper::Xor {
+                    size: size.access_size(),
+                },
+            };
+            self.emit_atomic_helper(
+                bindings,
+                helper,
+                access,
+                size,
+                base,
+                work,
+                old,
+                [
+                    Some(ContextHelperArgument::Register(base)),
+                    Some(ContextHelperArgument::Register(input)),
+                ],
+            )?;
+            return self.finish(old, spill);
+        }
         let source = self.lse_atomic_source(operation, input, size)?;
         let fault = self.atomic_lse(operation, access, size, base, source, old)?;
         self.defer_atomic(AtomicFallbackSpec {
@@ -199,18 +267,20 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(old, spill)
     }
 
-    pub(in crate::compile::lower) fn atomic_neg_mem(
+    pub(in crate::compile::lower) fn atomic_neg_mem<B: StateBindings>(
         &mut self,
+        bindings: &B,
         previous: ValueId,
         base: ValueId,
         index: ValueId,
     ) -> Result<(), CompileError> {
         let selected = self.selected_memory_operand(base, index)?;
-        self.atomic_neg_selected(previous, selected)
+        self.atomic_neg_selected(bindings, previous, selected)
     }
 
-    fn atomic_neg_selected(
+    fn atomic_neg_selected<B: StateBindings>(
         &mut self,
+        bindings: &B,
         previous: ValueId,
         selected: SelectedMemory,
     ) -> Result<(), CompileError> {
@@ -227,6 +297,21 @@ impl LowerCtx<'_, '_, '_> {
         };
         let base = address.atomic_address(self, size, Some(old))?;
         let work = self.scratch.take()?;
+        if self.use_atomic_helper(access) {
+            self.emit_atomic_helper(
+                bindings,
+                AtomicHelper::Neg {
+                    size: size.access_size(),
+                },
+                access,
+                size,
+                base,
+                work,
+                old,
+                [Some(ContextHelperArgument::Register(base))],
+            )?;
+            return self.finish(old, spill);
+        }
         let fault = self.atomic_neg_lse(access, size, base, old)?;
         self.defer_atomic(AtomicFallbackSpec {
             access,
@@ -238,8 +323,9 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(old, spill)
     }
 
-    pub(in crate::compile::lower) fn compare_exchange_mem(
+    pub(in crate::compile::lower) fn compare_exchange_mem<B: StateBindings>(
         &mut self,
+        bindings: &B,
         previous: ValueId,
         expected: ValueId,
         replacement: ValueId,
@@ -247,7 +333,7 @@ impl LowerCtx<'_, '_, '_> {
         index: ValueId,
     ) -> Result<(), CompileError> {
         let selected = self.selected_memory_operand(base, index)?;
-        self.compare_exchange_selected(previous, expected, replacement, selected)
+        self.compare_exchange_selected(bindings, previous, expected, replacement, selected)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -389,8 +475,9 @@ impl LowerCtx<'_, '_, '_> {
         }
     }
 
-    fn compare_exchange_selected(
+    fn compare_exchange_selected<B: StateBindings>(
         &mut self,
+        bindings: &B,
         previous: ValueId,
         expected: ValueId,
         replacement: ValueId,
@@ -413,6 +500,25 @@ impl LowerCtx<'_, '_, '_> {
         let replacement = self.preserve_atomic_input(size, replacement, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let work = self.scratch.take()?;
+        if self.use_atomic_helper(access) {
+            self.emit_atomic_helper(
+                bindings,
+                AtomicHelper::CompareExchange {
+                    size: size.access_size(),
+                },
+                access,
+                size,
+                base,
+                work,
+                old,
+                [
+                    Some(ContextHelperArgument::Register(base)),
+                    Some(ContextHelperArgument::Register(expected)),
+                    Some(ContextHelperArgument::Register(replacement)),
+                ],
+            )?;
+            return self.finish(old, spill);
+        }
         size.move_gpr(&mut self.emitter.writer, old, expected)?;
         let fault = self.position()?;
         size.compare_exchange(&mut self.emitter.writer, old, replacement, base)?;
@@ -427,19 +533,21 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(old, spill)
     }
 
-    pub(in crate::compile::lower) fn exchange_mem(
+    pub(in crate::compile::lower) fn exchange_mem<B: StateBindings>(
         &mut self,
+        bindings: &B,
         previous: ValueId,
         value: ValueId,
         base: ValueId,
         index: ValueId,
     ) -> Result<(), CompileError> {
         let selected = self.selected_memory_operand(base, index)?;
-        self.exchange_selected(previous, value, selected)
+        self.exchange_selected(bindings, previous, value, selected)
     }
 
-    fn exchange_selected(
+    fn exchange_selected<B: StateBindings>(
         &mut self,
+        bindings: &B,
         previous: ValueId,
         value: ValueId,
         selected: SelectedMemory,
@@ -459,6 +567,24 @@ impl LowerCtx<'_, '_, '_> {
         let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let work = self.scratch.take()?;
+        if self.use_atomic_helper(access) {
+            self.emit_atomic_helper(
+                bindings,
+                AtomicHelper::Swap {
+                    size: size.access_size(),
+                },
+                access,
+                size,
+                base,
+                work,
+                old,
+                [
+                    Some(ContextHelperArgument::Register(base)),
+                    Some(ContextHelperArgument::Register(input)),
+                ],
+            )?;
+            return self.finish(old, spill);
+        }
         let fault = self.position()?;
         size.exchange(&mut self.emitter.writer, input, old, base)?;
         self.record_memory(fault, MemoryAccessKind::Store, access)?;
@@ -532,7 +658,7 @@ impl LowerCtx<'_, '_, '_> {
         let expected = self.scratch.take()?;
         let replacement = self.scratch.take()?;
         let load = self.position()?;
-        self.emit_word(size.load(old, HostAddress::Base(base)))?;
+        self.emit_word(size.load(old, HostAddress::base(base)))?;
         self.record_memory(load, MemoryAccessKind::Load, access)?;
 
         let retry = self.emitter.writer.pos();

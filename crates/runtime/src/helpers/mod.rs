@@ -11,6 +11,7 @@ mod sse_estimate_tables;
 use self::sse_estimate_tables::{RCP_TABLE, RSQRT_TABLE0, RSQRT_TABLE1};
 
 mod abi;
+mod atomic;
 mod bytes;
 mod defaults;
 mod divide;
@@ -20,6 +21,7 @@ mod x87;
 mod xstate;
 
 pub use abi::{CpuidResult, HelperPair128, HelperTable, HelperTableLayout};
+pub use atomic::cross86_atomic_op;
 pub use defaults::{cross86_cpuid_noop, cross86_environment_call_noop};
 pub use divide::{cross86_idiv128, cross86_udiv128, integer_divide};
 pub use random::cross86_rdrand_fallback;
@@ -689,6 +691,10 @@ mod tests {
             HelperTableLayout::SSE_ESTIMATE,
             offset_of!(HelperTable, sse_estimate)
         );
+        assert_eq!(
+            HelperTableLayout::ATOMIC_OP,
+            offset_of!(HelperTable, atomic_op)
+        );
         assert_eq!(HelperTableLayout::X87_OP, offset_of!(HelperTable, x87_op));
         assert_eq!(
             HelperTableLayout::X87_FXSAVE_LEGACY,
@@ -702,7 +708,7 @@ mod tests {
         assert_eq!(HelperTableLayout::XRSTOR, offset_of!(HelperTable, xrstor));
         assert_eq!(
             core::mem::size_of::<HelperTable>(),
-            12 * core::mem::size_of::<usize>()
+            13 * core::mem::size_of::<usize>()
         );
         assert_eq!(
             core::mem::align_of::<HelperTable>(),

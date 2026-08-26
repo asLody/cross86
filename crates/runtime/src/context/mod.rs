@@ -65,6 +65,7 @@ pub struct BackendState {
     pub callback_fast_rip: u64,
     /// Chained host entry for `callback_fast_rip`.
     pub callback_fast_host: u64,
+    pub atomic_helper_arg2: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -383,6 +384,7 @@ impl GuestContext {
         self.runtime.jit_miss_link_site = 0;
         self.backend.callback_fast_rip = 0;
         self.backend.callback_fast_host = 0;
+        self.backend.atomic_helper_arg2 = 0;
     }
 
     /// Replace the guest MXCSR image and keep the derived unmasked-exception
@@ -526,6 +528,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, callback_fast_rip);
     pub const CALLBACK_FAST_HOST: usize =
         Self::BACKEND + offset_of!(BackendState, callback_fast_host);
+    pub const ATOMIC_HELPER_ARG2: usize =
+        Self::BACKEND + offset_of!(BackendState, atomic_helper_arg2);
     pub const JIT_MISS_LINK_SITE: usize =
         Self::RUNTIME + offset_of!(RuntimeState, jit_miss_link_site);
     pub const RNG_STATE: usize = Self::RUNTIME + offset_of!(RuntimeState, rng_state);

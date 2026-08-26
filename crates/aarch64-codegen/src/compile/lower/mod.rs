@@ -197,6 +197,14 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         {
             (1, 0)
         }
+        Opcode::AtomicAddMem
+        | Opcode::AtomicSubMem
+        | Opcode::AtomicAndMem
+        | Opcode::AtomicOrMem
+        | Opcode::AtomicXorMem
+        | Opcode::AtomicNegMem
+        | Opcode::AtomicExchangeMem
+        | Opcode::AtomicCompareExchangeMem => (1, 0),
         Opcode::LoadSegmentLimit => (1, 2),
         _ => (0, 0),
     };
@@ -1415,28 +1423,28 @@ fn emit_instruction<B: StateBindings>(
                 ctx.pop(next_address, value, address)
             }
             AtomicAddMem(input, base, index) -> (previous) {
-                ctx.atomic_mem(memory::AtomicOp::Add, previous, input, base, index)
+                ctx.atomic_mem(bindings, memory::AtomicOp::Add, previous, input, base, index)
             }
             AtomicSubMem(input, base, index) -> (previous) {
-                ctx.atomic_mem(memory::AtomicOp::Sub, previous, input, base, index)
+                ctx.atomic_mem(bindings, memory::AtomicOp::Sub, previous, input, base, index)
             }
             AtomicAndMem(input, base, index) -> (previous) {
-                ctx.atomic_mem(memory::AtomicOp::And, previous, input, base, index)
+                ctx.atomic_mem(bindings, memory::AtomicOp::And, previous, input, base, index)
             }
             AtomicOrMem(input, base, index) -> (previous) {
-                ctx.atomic_mem(memory::AtomicOp::Or, previous, input, base, index)
+                ctx.atomic_mem(bindings, memory::AtomicOp::Or, previous, input, base, index)
             }
             AtomicXorMem(input, base, index) -> (previous) {
-                ctx.atomic_mem(memory::AtomicOp::Xor, previous, input, base, index)
+                ctx.atomic_mem(bindings, memory::AtomicOp::Xor, previous, input, base, index)
             }
             AtomicNegMem(base, index) -> (previous) {
-                ctx.atomic_neg_mem(previous, base, index)
+                ctx.atomic_neg_mem(bindings, previous, base, index)
             }
             AtomicExchangeMem(input, base, index) -> (previous) {
-                ctx.exchange_mem(previous, input, base, index)
+                ctx.exchange_mem(bindings, previous, input, base, index)
             }
             AtomicCompareExchangeMem(expected, replacement, base, index) -> (previous) {
-                ctx.compare_exchange_mem(previous, expected, replacement, base, index)
+                ctx.compare_exchange_mem(bindings, previous, expected, replacement, base, index)
             }
             AtomicCompareExchangePairMem(
                 expected_low,

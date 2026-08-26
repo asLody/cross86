@@ -117,6 +117,11 @@ impl<'ctx> BlockCompiler<'ctx> {
                 && !self.context.translation_options().semantics.precise_faults,
         )
         .with_precise_fault_flags(self.context.translation_options().semantics.precise_faults)
+        .with_dynamic_unaligned_tso_patches(
+            self.context
+                .translation_options()
+                .dynamic_unaligned_tso_patches,
+        )
         .with_x87_exception_status(
             self.context
                 .translation_options()

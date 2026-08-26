@@ -292,6 +292,11 @@ pub struct TranslationOptions {
     /// generated push path can recover stack exhaustion through the host fault
     /// handler instead of checking its lower bound on every guest call.
     pub callret_guard_pages: bool,
+    /// Let scalar AcqRel accesses with unknown runtime alignment start on the
+    /// acquire/release fast path and patch themselves after a host alignment
+    /// fault. Frontends without a generated-code host-fault path must disable
+    /// this and emit the barriered sequence up front.
+    pub dynamic_unaligned_tso_patches: bool,
     /// Emit cooperative interrupt polls at externally visible entries and
     /// control-flow backedges.
     pub interrupt_polling: bool,
@@ -344,6 +349,7 @@ impl TranslationOptions {
             fixed_tsc: false,
             strict_simd_alignment: false,
             callret_guard_pages: false,
+            dynamic_unaligned_tso_patches: true,
             interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
             string_fault_semantics: StringFaultSemantics::Architectural,

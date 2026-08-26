@@ -1244,6 +1244,62 @@ fn unaligned_atomic_fallbacks_are_independent_of_semantic_profile() {
     assert!(!has_covering_exclusive(&performance));
 }
 
+#[test]
+fn dynamic_unaligned_tso_patch_option_controls_unknown_alignment() {
+    let bytes = &[
+        0x44, 0x8b, 0x00, // mov r8d,[rax]
+        0xc3, // ret
+    ];
+    let dynamic = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    let barriered = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            dynamic_unaligned_tso_patches: false,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(!dynamic.tso_patches.is_empty());
+    assert!(barriered.tso_patches.is_empty());
+    assert!(barriered.code_words().contains(&enc::dmb(0x9)));
+}
+
+#[test]
+fn disabled_dynamic_unaligned_tso_patches_use_atomic_helper() {
+    let output = compile_with(
+        &[
+            0x4c, 0x87, 0x30, // xchg qword ptr [rax],r14
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions {
+            dynamic_unaligned_tso_patches: false,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(output.atomic_slow_paths.is_empty());
+    assert_eq!(output.atomic_fallback_offset(), None);
+
+    let registers = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let swpal_qword = enc::swpal(3, 0, 0, 0) & !registers;
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .all(|word| word & !registers != swpal_qword),
+        "ARM64EC/Wine helper path must not expose unaligned SWPAL to the host signal path"
+    );
+}
+
 #[cfg(feature = "arm64ec-abi-test")]
 #[test]
 fn arm64ec_atomic_burst_compiles_with_constrained_scratch() {

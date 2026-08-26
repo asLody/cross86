@@ -1,5 +1,5 @@
 use aarch64_codegen::{
-    Gpr, GprClass, HelperBinding, NativeFlags, RandomFallbackBinding, RegisterSet,
+    AtomicHelper, Gpr, GprClass, HelperBinding, NativeFlags, RandomFallbackBinding, RegisterSet,
     RuntimeCallBinding, StateBinding, StateBindings, StateOffset, VectorClass, VectorRegister,
     X87Helper, X87StateBinding,
 };
@@ -229,6 +229,20 @@ impl StateBindings for ContextBindings {
 
     fn xcr0(&self) -> Option<StateOffset> {
         state_offset(GuestContextLayout::XCR0)
+    }
+
+    fn atomic_helper(&self, helper: AtomicHelper) -> Option<HelperBinding> {
+        Some(
+            HelperBinding::new(
+                state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
+                state_offset(HelperTableLayout::ATOMIC_OP)?,
+                helper.operation(),
+            )
+            .with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
+            .with_context_argument(1, state_offset(GuestContextLayout::EXIT_ARG1)?)
+            .with_context_argument(2, state_offset(GuestContextLayout::ATOMIC_HELPER_ARG2)?)
+            .with_preserving_entry(state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)?),
+        )
     }
 
     fn random_fallback(&self) -> Option<RandomFallbackBinding> {

@@ -1274,9 +1274,10 @@ impl LowerCtx<'_, '_, '_> {
         self.emitter.writer.emit_word(size.masked_branch(value))?;
 
         let address = HostAddress::resolve(self, selected.address())?;
-        let address = match address {
-            HostAddress::Base(base) => base,
-            address => address.walking_base(self, size)?,
+        let address = if let Some(base) = address.base_register() {
+            base
+        } else {
+            address.walking_base(self, size)?
         };
         let fault = match access.order() {
             MemoryOrder::Relaxed => {
@@ -1285,7 +1286,7 @@ impl LowerCtx<'_, '_, '_> {
                 fault
             }
             MemoryOrder::AcqRel => {
-                let fault = self.acquire_load(access, size, HostAddress::Base(address), value)?;
+                let fault = self.acquire_load(access, size, HostAddress::base(address), value)?;
                 size.insert_lane(&mut self.emitter.writer, dst, value, lane)?;
                 fault
             }
@@ -1599,6 +1600,17 @@ impl LowerCtx<'_, '_, '_> {
         address: HostAddress,
         result: Gpr,
     ) -> Result<u32, CompileError> {
+        let needs_patchable_alignment = needs_alignment_patch(access);
+        if needs_patchable_alignment
+            && (!self.emitter.config.dynamic_unaligned_tso_patches
+                || address.needs_barriered_tso(size))
+        {
+            let fault = self.emit_word(size.load(result, address))?;
+            let writer = &mut self.emitter.writer;
+            jit!(writer; dmb 0x9_i64)?;
+            return Ok(fault);
+        }
+
         let features = self.emitter.config.features;
         let direct = features
             .contains(Aarch64Features::RCPC2)
@@ -1619,7 +1631,7 @@ impl LowerCtx<'_, '_, '_> {
             )?;
             fault
         };
-        if needs_alignment_patch(access) {
+        if needs_patchable_alignment {
             let barrier_word_offset = self.position()?;
             let writer = &mut self.emitter.writer;
             jit!(writer; nop)?;
@@ -1642,6 +1654,16 @@ impl LowerCtx<'_, '_, '_> {
         address: HostAddress,
         value: StoreOperand,
     ) -> Result<u32, CompileError> {
+        let needs_patchable_alignment = needs_alignment_patch(access);
+        if needs_patchable_alignment
+            && (!self.emitter.config.dynamic_unaligned_tso_patches
+                || address.needs_barriered_tso(size))
+        {
+            let writer = &mut self.emitter.writer;
+            jit!(writer; dmb 0xb_i64)?;
+            return self.emit_word(size.store(value, address));
+        }
+
         let direct = self
             .emitter
             .config
@@ -1659,7 +1681,7 @@ impl LowerCtx<'_, '_, '_> {
             size.release(&mut self.emitter.writer, value, base)?;
             fault
         };
-        if needs_alignment_patch(access) {
+        if needs_patchable_alignment {
             self.emitter
                 .metadata
                 .tso_patches

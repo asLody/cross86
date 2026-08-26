@@ -5,7 +5,7 @@ use super::super::integer::{Width, emit_constant};
 use super::super::{LowerCtx, Scratch};
 use super::AtomicOp;
 use crate::compile::CompileError;
-use crate::compile::selection::{AddressMode, MemoryAddress};
+use crate::compile::selection::{AddressMode, MemoryAddress, immediate_value};
 use crate::{Gpr, GprClass, RegisterSet, VectorRegister};
 
 pub(super) fn needs_alignment_patch(access: MemoryAccess) -> bool {
@@ -79,7 +79,13 @@ impl From<Gpr> for StoreOperand {
 }
 
 #[derive(Copy, Clone)]
-pub(super) enum HostAddress {
+pub(super) struct HostAddress {
+    mode: HostAddressMode,
+    base_low_bits: Option<u8>,
+}
+
+#[derive(Copy, Clone)]
+enum HostAddressMode {
     Base(Gpr),
     Scaled { base: Gpr, offset: u16 },
     Unscaled { base: Gpr, offset: i16 },
@@ -87,37 +93,124 @@ pub(super) enum HostAddress {
 }
 
 impl HostAddress {
+    pub(super) const fn base(base: Gpr) -> Self {
+        Self {
+            mode: HostAddressMode::Base(base),
+            base_low_bits: None,
+        }
+    }
+
     pub(super) fn resolve(
         ctx: &mut LowerCtx<'_, '_, '_>,
         address: MemoryAddress,
     ) -> Result<Self, CompileError> {
+        let base_low_bits =
+            immediate_value(ctx.emitter.superblock, address.base()).map(|value| value as u8);
         let base = ctx.input(address.base(), Width::X64)?;
-        Ok(match address.mode() {
-            AddressMode::Base => Self::Base(base),
-            AddressMode::Scaled(offset) => Self::Scaled { base, offset },
-            AddressMode::Unscaled(offset) => Self::Unscaled { base, offset },
-            AddressMode::Register { index, scaled } => Self::Register {
+        let mode = match address.mode() {
+            AddressMode::Base => HostAddressMode::Base(base),
+            AddressMode::Scaled(offset) => HostAddressMode::Scaled { base, offset },
+            AddressMode::Unscaled(offset) => HostAddressMode::Unscaled { base, offset },
+            AddressMode::Register { index, scaled } => HostAddressMode::Register {
                 base,
                 index: ctx.input(index, Width::X64)?,
                 scaled,
             },
+        };
+        Ok(Self {
+            mode,
+            base_low_bits,
         })
     }
 
+    pub(super) const fn base_register(self) -> Option<Gpr> {
+        match self.mode {
+            HostAddressMode::Base(base) => Some(base),
+            _ => None,
+        }
+    }
+
     pub(super) fn rcpc2(self, size: ScalarSize) -> Option<(Gpr, i16)> {
-        match self {
-            Self::Base(base) => Some((base, 0)),
-            Self::Scaled { base, offset } => {
+        match self.mode {
+            HostAddressMode::Base(base) => Some((base, 0)),
+            HostAddressMode::Scaled { base, offset } => {
                 let offset = i32::from(offset) << size.shift();
                 i16::try_from(offset)
                     .ok()
                     .filter(|offset| (-256..=255).contains(offset))
                     .map(|offset| (base, offset))
             }
-            Self::Unscaled { base, offset } if (-256..=255).contains(&offset) => {
+            HostAddressMode::Unscaled { base, offset } if (-256..=255).contains(&offset) => {
                 Some((base, offset))
             }
-            Self::Unscaled { .. } | Self::Register { .. } => None,
+            HostAddressMode::Unscaled { .. } | HostAddressMode::Register { .. } => None,
+        }
+    }
+
+    pub(super) fn needs_barriered_tso(self, size: ScalarSize) -> bool {
+        let mask = i32::from(size.bytes()) - 1;
+        if mask == 0 {
+            return false;
+        }
+        if let Some(low_bits) = self.address_low_bits(size) {
+            return i32::from(low_bits) & mask != 0;
+        }
+        match self.mode {
+            HostAddressMode::Unscaled { offset, .. } => i32::from(offset) & mask != 0,
+            HostAddressMode::Register { scaled, .. } => !scaled,
+            HostAddressMode::Base(_) | HostAddressMode::Scaled { .. } => false,
+        }
+    }
+
+    fn address_low_bits(self, size: ScalarSize) -> Option<u8> {
+        let base = self.base_low_bits?;
+        let offset = match self.mode {
+            HostAddressMode::Base(_) => 0,
+            HostAddressMode::Scaled { offset, .. } => i32::from(offset) << size.shift(),
+            HostAddressMode::Unscaled { offset, .. } => i32::from(offset),
+            HostAddressMode::Register { scaled: true, .. } => 0,
+            HostAddressMode::Register { scaled: false, .. } => return None,
+        };
+        Some(base.wrapping_add(offset as u8))
+    }
+
+    fn mode(self) -> HostAddressMode {
+        self.mode
+    }
+
+    fn is_base(self) -> bool {
+        matches!(self.mode, HostAddressMode::Base(_))
+    }
+
+    fn expect_non_base(self) -> HostAddressMode {
+        debug_assert!(!self.is_base());
+        self.mode
+    }
+
+    fn emit_address(
+        mode: HostAddressMode,
+        writer: &mut CodeWriter<'_>,
+        address: Gpr,
+        size_shift: u8,
+    ) -> Result<(), AssembleError> {
+        match mode {
+            HostAddressMode::Base(base) => jit!(writer; mov X(address.index()), X(base.index())),
+            HostAddressMode::Scaled { base, offset } => {
+                emit_address(writer, address, base, i64::from(offset) << size_shift)
+            }
+            HostAddressMode::Unscaled { base, offset } => {
+                emit_address(writer, address, base, i64::from(offset))
+            }
+            HostAddressMode::Register {
+                base,
+                index,
+                scaled,
+            } => {
+                let shift = if scaled { size_shift } else { 0 };
+                jit!(writer;
+                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
+                )
+            }
         }
     }
 
@@ -128,26 +221,7 @@ impl HostAddress {
     ) -> Result<Gpr, CompileError> {
         let address = ctx.scratch.take()?;
         let writer = &mut ctx.emitter.writer;
-        match self {
-            Self::Base(base) => jit!(writer; mov X(address.index()), X(base.index()))?,
-            Self::Scaled { base, offset } => {
-                let offset = i64::from(offset) << size.shift();
-                emit_address(writer, address, base, offset)?;
-            }
-            Self::Unscaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset))?;
-            }
-            Self::Register {
-                base,
-                index,
-                scaled,
-            } => {
-                let shift = if scaled { size.shift() } else { 0 };
-                jit!(writer;
-                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
-                )?;
-            }
-        }
+        Self::emit_address(self.mode(), writer, address, size.shift())?;
         Ok(address)
     }
 
@@ -155,15 +229,15 @@ impl HostAddress {
         self,
         ctx: &mut LowerCtx<'_, '_, '_>,
     ) -> Result<(Gpr, i16), CompileError> {
-        let direct = match self {
-            Self::Base(base) => Some((base, 0)),
-            Self::Scaled { base, offset } => {
+        let direct = match self.mode {
+            HostAddressMode::Base(base) => Some((base, 0)),
+            HostAddressMode::Scaled { base, offset } => {
                 pair_offset(i32::from(offset) << 5).map(|offset| (base, offset))
             }
-            Self::Unscaled { base, offset } => {
+            HostAddressMode::Unscaled { base, offset } => {
                 pair_offset(i32::from(offset)).map(|offset| (base, offset))
             }
-            Self::Register { .. } => None,
+            HostAddressMode::Register { .. } => None,
         };
         if let Some(address) = direct {
             return Ok(address);
@@ -171,25 +245,7 @@ impl HostAddress {
 
         let address = ctx.scratch.take()?;
         let writer = &mut ctx.emitter.writer;
-        match self {
-            Self::Base(_) => unreachable!("base pair address was handled directly"),
-            Self::Scaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset) << 5)?;
-            }
-            Self::Unscaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset))?;
-            }
-            Self::Register {
-                base,
-                index,
-                scaled,
-            } => {
-                let shift = if scaled { 5_u8 } else { 0_u8 };
-                jit!(writer;
-                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
-                )?;
-            }
-        }
+        Self::emit_address(self.expect_non_base(), writer, address, 5)?;
         Ok((address, 0))
     }
 
@@ -199,7 +255,7 @@ impl HostAddress {
         size: ScalarSize,
         clobbered: Option<Gpr>,
     ) -> Result<Gpr, CompileError> {
-        if let Self::Base(base) = self
+        if let Some(base) = self.base_register()
             && Some(base) != clobbered
         {
             return Ok(base);
@@ -207,26 +263,7 @@ impl HostAddress {
 
         let address = ctx.scratch.take()?;
         let writer = &mut ctx.emitter.writer;
-        match self {
-            Self::Base(base) => jit!(writer; mov X(address.index()), X(base.index()))?,
-            Self::Scaled { base, offset } => {
-                let offset = i64::from(offset) << size.shift();
-                emit_address(writer, address, base, offset)?;
-            }
-            Self::Unscaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset))?;
-            }
-            Self::Register {
-                base,
-                index,
-                scaled,
-            } => {
-                let shift = if scaled { size.shift() } else { 0 };
-                jit!(writer;
-                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
-                )?;
-            }
-        }
+        Self::emit_address(self.mode(), writer, address, size.shift())?;
         Ok(address)
     }
 
@@ -234,31 +271,13 @@ impl HostAddress {
         self,
         ctx: &mut LowerCtx<'_, '_, '_>,
     ) -> Result<Gpr, CompileError> {
-        if let Self::Base(base) = self {
+        if let Some(base) = self.base_register() {
             return Ok(base);
         }
 
         let address = ctx.scratch.take()?;
         let writer = &mut ctx.emitter.writer;
-        match self {
-            Self::Base(_) => unreachable!(),
-            Self::Scaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset) << 4)?;
-            }
-            Self::Unscaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset))?;
-            }
-            Self::Register {
-                base,
-                index,
-                scaled,
-            } => {
-                let shift = if scaled { 4_u8 } else { 0_u8 };
-                jit!(writer;
-                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
-                )?;
-            }
-        }
+        Self::emit_address(self.expect_non_base(), writer, address, 4)?;
         Ok(address)
     }
 
@@ -267,46 +286,29 @@ impl HostAddress {
         ctx: &mut LowerCtx<'_, '_, '_>,
         size: ScalarSize,
     ) -> Result<Gpr, CompileError> {
-        if let Self::Base(base) = self {
+        if let Some(base) = self.base_register() {
             return Ok(base);
         }
 
         let address = ctx.scratch.take()?;
         let writer = &mut ctx.emitter.writer;
-        match self {
-            Self::Base(_) => unreachable!(),
-            Self::Scaled { base, offset } => {
-                let offset = i64::from(offset) << size.shift();
-                emit_address(writer, address, base, offset)?;
-            }
-            Self::Unscaled { base, offset } => {
-                emit_address(writer, address, base, i64::from(offset))?;
-            }
-            Self::Register {
-                base,
-                index,
-                scaled,
-            } => {
-                let shift = if scaled { size.shift() } else { 0 };
-                jit!(writer;
-                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
-                )?;
-            }
-        }
+        Self::emit_address(self.expect_non_base(), writer, address, size.shift())?;
         Ok(address)
     }
 
     pub(super) fn load_vector(self, dst: VectorRegister, size: u32, opc: u32) -> u32 {
         let dst = u32::from(dst.index());
-        match self {
-            Self::Base(base) => enc::ldr_simd_uoff(size, opc, dst, u32::from(base.index()), 0),
-            Self::Scaled { base, offset } => {
+        match self.mode {
+            HostAddressMode::Base(base) => {
+                enc::ldr_simd_uoff(size, opc, dst, u32::from(base.index()), 0)
+            }
+            HostAddressMode::Scaled { base, offset } => {
                 enc::ldr_simd_uoff(size, opc, dst, u32::from(base.index()), u32::from(offset))
             }
-            Self::Unscaled { base, offset } => {
+            HostAddressMode::Unscaled { base, offset } => {
                 enc::ldur_simd(size, opc, dst, u32::from(base.index()), i32::from(offset))
             }
-            Self::Register {
+            HostAddressMode::Register {
                 base,
                 index,
                 scaled,
@@ -324,15 +326,17 @@ impl HostAddress {
 
     pub(super) fn store_vector(self, value: VectorRegister, size: u32, opc: u32) -> u32 {
         let value = u32::from(value.index());
-        match self {
-            Self::Base(base) => enc::str_simd_uoff(size, opc, value, u32::from(base.index()), 0),
-            Self::Scaled { base, offset } => {
+        match self.mode {
+            HostAddressMode::Base(base) => {
+                enc::str_simd_uoff(size, opc, value, u32::from(base.index()), 0)
+            }
+            HostAddressMode::Scaled { base, offset } => {
                 enc::str_simd_uoff(size, opc, value, u32::from(base.index()), u32::from(offset))
             }
-            Self::Unscaled { base, offset } => {
+            HostAddressMode::Unscaled { base, offset } => {
                 enc::stur_simd(size, opc, value, u32::from(base.index()), i32::from(offset))
             }
-            Self::Register {
+            HostAddressMode::Register {
                 base,
                 index,
                 scaled,
@@ -427,6 +431,15 @@ impl ScalarSize {
             Self::Word => 2,
             Self::Dword => 4,
             Self::Qword => 8,
+        }
+    }
+
+    pub(super) const fn access_size(self) -> AccessSize {
+        match self {
+            Self::Byte => AccessSize::Byte,
+            Self::Word => AccessSize::Word,
+            Self::Dword => AccessSize::Dword,
+            Self::Qword => AccessSize::Qword,
         }
     }
 
@@ -752,11 +765,11 @@ impl ScalarSize {
     }
 
     pub(super) fn load(self, dst: Gpr, address: HostAddress) -> u32 {
-        match address {
-            HostAddress::Base(base) => self.load_scaled(dst, base, 0),
-            HostAddress::Scaled { base, offset } => self.load_scaled(dst, base, offset),
-            HostAddress::Unscaled { base, offset } => self.load_unscaled(dst, base, offset),
-            HostAddress::Register {
+        match address.mode {
+            HostAddressMode::Base(base) => self.load_scaled(dst, base, 0),
+            HostAddressMode::Scaled { base, offset } => self.load_scaled(dst, base, offset),
+            HostAddressMode::Unscaled { base, offset } => self.load_unscaled(dst, base, offset),
+            HostAddressMode::Register {
                 base,
                 index,
                 scaled,
@@ -765,11 +778,11 @@ impl ScalarSize {
     }
 
     pub(super) fn store(self, value: StoreOperand, address: HostAddress) -> u32 {
-        match address {
-            HostAddress::Base(base) => self.store_scaled(value, base, 0),
-            HostAddress::Scaled { base, offset } => self.store_scaled(value, base, offset),
-            HostAddress::Unscaled { base, offset } => self.store_unscaled(value, base, offset),
-            HostAddress::Register {
+        match address.mode {
+            HostAddressMode::Base(base) => self.store_scaled(value, base, 0),
+            HostAddressMode::Scaled { base, offset } => self.store_scaled(value, base, offset),
+            HostAddressMode::Unscaled { base, offset } => self.store_unscaled(value, base, offset),
+            HostAddressMode::Register {
                 base,
                 index,
                 scaled,

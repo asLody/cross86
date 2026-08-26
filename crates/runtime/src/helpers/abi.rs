@@ -4,9 +4,9 @@ use core::mem::offset_of;
 use crate::context::GuestContext;
 
 use super::{
-    cross86_cpuid_noop, cross86_environment_call_noop, cross86_idiv128, cross86_rdrand_fallback,
-    cross86_sse_estimate, cross86_udiv128, cross86_x87_fxrstor_legacy, cross86_x87_fxsave_legacy,
-    cross86_x87_op, cross86_xrstor, cross86_xsave,
+    cross86_atomic_op, cross86_cpuid_noop, cross86_environment_call_noop, cross86_idiv128,
+    cross86_rdrand_fallback, cross86_sse_estimate, cross86_udiv128, cross86_x87_fxrstor_legacy,
+    cross86_x87_fxsave_legacy, cross86_x87_op, cross86_xrstor, cross86_xsave,
 };
 
 /// CPUID result for a single leaf/subleaf query.
@@ -32,6 +32,7 @@ pub struct HelperTable {
     pub environment_call: unsafe extern "C" fn(*mut GuestContext, u64),
     pub runtime_call: unsafe extern "C" fn(u64, u64, u64) -> HelperPair128,
     pub sse_estimate: unsafe extern "C" fn(*mut GuestContext, u64, u64, u64) -> HelperPair128,
+    pub atomic_op: unsafe extern "C" fn(*mut GuestContext, u64),
     pub x87_op: unsafe extern "C" fn(*mut GuestContext, u64),
     pub x87_fxsave_legacy: unsafe extern "C" fn(*mut GuestContext, u64),
     pub x87_fxrstor_legacy: unsafe extern "C" fn(*mut GuestContext, u64),
@@ -79,6 +80,7 @@ impl Default for HelperTable {
             environment_call: cross86_environment_call_noop,
             runtime_call: cross86_runtime_call,
             sse_estimate: cross86_sse_estimate,
+            atomic_op: cross86_atomic_op,
             x87_op: cross86_x87_op,
             x87_fxsave_legacy: cross86_x87_fxsave_legacy,
             x87_fxrstor_legacy: cross86_x87_fxrstor_legacy,
@@ -99,6 +101,7 @@ impl HelperTableLayout {
     pub const ENVIRONMENT_CALL: usize = offset_of!(HelperTable, environment_call);
     pub const RUNTIME_CALL: usize = offset_of!(HelperTable, runtime_call);
     pub const SSE_ESTIMATE: usize = offset_of!(HelperTable, sse_estimate);
+    pub const ATOMIC_OP: usize = offset_of!(HelperTable, atomic_op);
     pub const X87_OP: usize = offset_of!(HelperTable, x87_op);
     pub const X87_FXSAVE_LEGACY: usize = offset_of!(HelperTable, x87_fxsave_legacy);
     pub const X87_FXRSTOR_LEGACY: usize = offset_of!(HelperTable, x87_fxrstor_legacy);

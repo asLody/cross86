@@ -166,7 +166,7 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             value
         };
-        let address = HostAddress::Base(address);
+        let address = HostAddress::base(address);
         let relaxed = size.load(loaded, address);
         let fault = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -227,7 +227,7 @@ impl LowerCtx<'_, '_, '_> {
             if access.order() == MemoryOrder::Barriered {
                 jit!(self.writer(); dmb 0x9_i64)?;
             }
-            let address = HostAddress::Base(address_out);
+            let address = HostAddress::base(address_out);
             let relaxed = size.store(value.into(), address);
             let fault = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -282,7 +282,7 @@ impl LowerCtx<'_, '_, '_> {
         }
         let loop_start = writer.pos();
         let value = self.input(value, value_width)?;
-        let address = HostAddress::Base(address_out);
+        let address = HostAddress::base(address_out);
         let relaxed = size.store(value.into(), address);
         let fault = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -361,7 +361,7 @@ impl LowerCtx<'_, '_, '_> {
                 jit!(self.writer(); dmb 0x9_i64)?;
             }
 
-            let source_address = HostAddress::Base(source_reg);
+            let source_address = HostAddress::base(source_reg);
             let relaxed = size.load(value, source_address);
             let load = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -369,7 +369,7 @@ impl LowerCtx<'_, '_, '_> {
             };
             self.record_memory(load, MemoryAccessKind::Load, access)?;
 
-            let destination_address = HostAddress::Base(destination_reg);
+            let destination_address = HostAddress::base(destination_reg);
             let relaxed = size.store(value.into(), destination_address);
             let store = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -527,7 +527,7 @@ impl LowerCtx<'_, '_, '_> {
                 None
             };
         let loop_start = self.writer().pos();
-        let address = HostAddress::Base(address_out);
+        let address = HostAddress::base(address_out);
         let relaxed = size.load(loaded, address);
         let fault = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -674,7 +674,7 @@ impl LowerCtx<'_, '_, '_> {
             (source_out, source_value),
             (destination_out, destination_value),
         ] {
-            let address = HostAddress::Base(address);
+            let address = HostAddress::base(address);
             let relaxed = size.load(value, address);
             let fault = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -1029,7 +1029,7 @@ impl LowerCtx<'_, '_, '_> {
         } = copy;
         let distance = i64::from(access.size().bytes());
 
-        let source_address = HostAddress::Base(source);
+        let source_address = HostAddress::base(source);
         let load = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => {
                 self.emit_word(size.load(value, source_address))?
@@ -1043,7 +1043,7 @@ impl LowerCtx<'_, '_, '_> {
         ];
         self.record_string_memory(load, MemoryAccessKind::Load, access, false, None, &progress)?;
 
-        let destination_address = HostAddress::Base(destination);
+        let destination_address = HostAddress::base(destination);
         let store = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => {
                 self.emit_word(size.store(value.into(), destination_address))?

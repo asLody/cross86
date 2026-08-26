@@ -159,7 +159,7 @@ pub struct HelperBinding {
     table: StateOffset,
     entry: StateOffset,
     argument: u64,
-    context_arguments: [Option<StateOffset>; 2],
+    context_arguments: [Option<StateOffset>; 3],
     preserving_entry: Option<StateOffset>,
 }
 
@@ -222,7 +222,7 @@ impl HelperBinding {
             table,
             entry,
             argument,
-            context_arguments: [None; 2],
+            context_arguments: [None; 3],
             preserving_entry: None,
         }
     }
@@ -313,6 +313,42 @@ pub enum X87Helper {
     },
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AtomicHelper {
+    Add { size: aarch64_ir::AccessSize },
+    Sub { size: aarch64_ir::AccessSize },
+    And { size: aarch64_ir::AccessSize },
+    Or { size: aarch64_ir::AccessSize },
+    Xor { size: aarch64_ir::AccessSize },
+    Neg { size: aarch64_ir::AccessSize },
+    Swap { size: aarch64_ir::AccessSize },
+    CompareExchange { size: aarch64_ir::AccessSize },
+}
+
+impl AtomicHelper {
+    #[must_use]
+    pub const fn operation(self) -> u64 {
+        let (op, size) = match self {
+            Self::Add { size } => (0, size),
+            Self::Sub { size } => (1, size),
+            Self::And { size } => (2, size),
+            Self::Or { size } => (3, size),
+            Self::Xor { size } => (4, size),
+            Self::Neg { size } => (5, size),
+            Self::Swap { size } => (6, size),
+            Self::CompareExchange { size } => (7, size),
+        };
+        let size = match size {
+            aarch64_ir::AccessSize::Byte => 0,
+            aarch64_ir::AccessSize::Word => 1,
+            aarch64_ir::AccessSize::Dword => 2,
+            aarch64_ir::AccessSize::Qword => 3,
+            _ => 0,
+        };
+        size | (op << 8)
+    }
+}
+
 /// Storage assigned to one guest-state value at compilation boundaries.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StateBinding<R> {
@@ -382,6 +418,10 @@ pub trait StateBindings {
         None
     }
 
+    fn atomic_helper(&self, _helper: AtomicHelper) -> Option<HelperBinding> {
+        None
+    }
+
     fn random_fallback(&self) -> Option<RandomFallbackBinding> {
         None
     }
@@ -418,6 +458,7 @@ pub struct CompileConfig {
     x87_precision: X87Precision,
     track_x87_exception_status: bool,
     fuse_memory_across_instructions: bool,
+    dynamic_unaligned_tso_patches: bool,
     precise_fault_flags: bool,
 }
 
@@ -581,6 +622,7 @@ impl CompileConfig {
                 x87_precision: X87Precision::Extended,
                 track_x87_exception_status: true,
                 fuse_memory_across_instructions: false,
+                dynamic_unaligned_tso_patches: true,
                 precise_fault_flags: true,
             })
         }
@@ -617,6 +659,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_cross_instruction_memory_fusion(mut self, enabled: bool) -> Self {
         self.fuse_memory_across_instructions = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dynamic_unaligned_tso_patches(mut self, enabled: bool) -> Self {
+        self.dynamic_unaligned_tso_patches = enabled;
         self
     }
 
