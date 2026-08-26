@@ -1515,6 +1515,44 @@ mod tests {
     }
 
     #[test]
+    fn implicit_pf_af_writes_do_not_clobber_live_values() {
+        let _guard = cross86_test_guard();
+        let program = [
+            0x66, 0x41, 0xd3, 0xe0, // shl r8w, cl
+            0x41, 0x32, 0xc3, // xor al, r11b
+            0x49, 0xf7, 0xd9, // neg r9
+            0x40, 0xf6, 0xdf, // neg dil
+            0x32, 0xdb, // xor bl, bl
+            0x14, 0xa6, // adc al, 0xa6
+            0x41, 0xf7, 0xd9, // neg r9d
+        ];
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+        for offset in [0, 4, 7, 10, 13, 15, 17] {
+            request.instruction_starts[offset] = 1;
+        }
+
+        let runner = Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        let response = runner
+            .run(&request)
+            .expect("voices38 PF/AF scratch regression must execute");
+
+        assert!(!response.faulted);
+        assert_eq!(response.gpr[0], 0xa6);
+        assert_eq!(
+            response.gpr[9], 0,
+            "neg r9d must read the live r9 value, not a PF/AF scratch home"
+        );
+        assert_eq!(response.rflags & 0x8d5, 0x044);
+    }
+
+    #[test]
     fn allocation_stress_removes_linux_only_scratch_and_vector_capacity() {
         assert_eq!(
             ALLOCATION_STRESS_CONSTRAINTS.gpr_mask(),

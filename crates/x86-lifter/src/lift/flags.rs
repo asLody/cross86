@@ -918,6 +918,7 @@ impl FlagState {
             self.cf_inverted = false;
             value
         };
+        let pf = raw_byte(block, source, pf, ty)?;
         block.store_pf(source, pf)?;
         // Logic instructions leave AF architecturally undefined, but hardware
         // exposes it as cleared through PUSHF/LAHF. AF is stored as an
