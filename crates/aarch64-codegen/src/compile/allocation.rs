@@ -1251,7 +1251,10 @@ impl<C: AllocClass> RegisterFile<C> {
         active: ActiveValue,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
-        if let Some(register) = self.preferred_register(state, active.value) {
+        let pending_same_source_fault = state.value_source_has_pending_fault(active.value);
+        if !pending_same_source_fault
+            && let Some(register) = self.preferred_register(state, active.value)
+        {
             if self.register_is_free_for(register, active.value) {
                 self.assign(state, active, register);
                 return Ok(());
@@ -1262,7 +1265,8 @@ impl<C: AllocClass> RegisterFile<C> {
                 return Ok(());
             }
         }
-        if let Some(register) = self.coalesced_register(state, active) {
+        if !pending_same_source_fault && let Some(register) = self.coalesced_register(state, active)
+        {
             self.assign(state, active, register);
             return Ok(());
         }
@@ -1780,6 +1784,43 @@ impl AllocationState<'_> {
         self.next_uses
             .get(value.index())
             .is_some_and(|next| next & HAS_LOWERING_USE != 0)
+    }
+
+    fn value_source_has_pending_fault(&self, value: ValueId) -> bool {
+        let Some(ValueDef::Instruction { inst: producer, .. }) =
+            self.superblock.value(value).map(|value| value.definition())
+        else {
+            return false;
+        };
+        let Some(producer_source) = self
+            .superblock
+            .instruction(producer)
+            .and_then(|instruction| instruction.source())
+        else {
+            return false;
+        };
+        let Some(instructions) = self.layout.instructions(self.block) else {
+            return false;
+        };
+        // Values computed inside a faultable x86 instruction are speculative until
+        // the source retires. Do not let register preferences place them in a
+        // guest-visible state home before a same-source fault point; recovery must
+        // still observe the pre-instruction state if that fault fires.
+        for (position, inst) in instructions {
+            if position <= self.current_position {
+                continue;
+            }
+            let Some(instruction) = self.superblock.instruction(inst) else {
+                return false;
+            };
+            if instruction.source() != Some(producer_source) {
+                return false;
+            }
+            if instruction.properties().contains(OpProperties::MAY_FAULT) {
+                return true;
+            }
+        }
+        false
     }
 
     fn record_result(&mut self, result: ValueId) {

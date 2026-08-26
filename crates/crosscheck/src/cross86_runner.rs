@@ -4651,6 +4651,38 @@ mod tests {
     }
 
     #[test]
+    fn faulting_address_materialization_preserves_guest_base_register() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            rflags: 0x202,
+            ..TestRequest::default()
+        };
+        request.gpr[Gpr::Rsp.index()] = guest_rsp(request.guest_mode);
+        request.gpr[Gpr::Rdi.index()] = 0;
+        request.code_bytes[..0x20].copy_from_slice(&[
+            0xb8, 0x15, 0x0a, 0x35, 0x43, // mov eax, 0x43350a15
+            0x48, 0x8d, 0x0c, 0xc5, 0x31, 0x1a, 0x94, 0x75, // lea rcx, [rax*8+...]
+            0x48, 0xff, 0xc9, // dec rcx
+            0x44, 0x8b, 0x94, 0x07, 0xe7, 0xf5, 0xca, 0xbc, // mov r10d, [rdi+rax-...]
+            0x48, 0x8d, 0xbc, 0x07, 0xe7, 0xf5, 0xca, 0xbc, // lea rdi, [rdi+rax-...]
+        ]);
+        request.code_len = 0x20;
+        for offset in [0usize, 5, 0x0d, 0x10, 0x18] {
+            request.instruction_starts[offset] = 1;
+        }
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(response.faulted);
+        assert_eq!(
+            response.fault_rip,
+            super::crosscheck_guest_rip(GuestMode::X86_64) + 0x10
+        );
+        assert_eq!(response.fault_addr, 0xffff_ffff_ffff_fffc);
+        assert_eq!(response.gpr[Gpr::Rdi.index()], 0);
+    }
+
+    #[test]
     fn run_cross86_cmpsw_handles_flag_register_aliases() {
         let _guard = cross86_test_guard();
         let mem_base = crate::generate::TEST_MEM_BASE_X64;
