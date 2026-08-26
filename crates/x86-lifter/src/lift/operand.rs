@@ -1,7 +1,8 @@
 use aarch64_ir::{
     AccessSize, Alignment, AtomicCompareExchangeMemOperands, AtomicCompareExchangePairMemOperands,
-    FaultMode, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand, MemoryOrder, RestartMode,
-    Shift, ShiftType, StateSlot, Type, ValueId, VectorElementMemory, VectorLane,
+    FaultMode, GuestMode, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand, MemoryOrder,
+    NzcvCondition, RestartMode, Shift, ShiftType, StateSlot, TrapKind, Type, ValueId,
+    VectorElementMemory, VectorLane,
 };
 use iced_x86::{CodeSize, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
@@ -496,6 +497,45 @@ impl LiftCtx<'_, '_> {
         self.segment_address(offset, int_ty)
     }
 
+    fn check_canonical_operand_address(&mut self, operand: u32) -> Result<(), LiftError> {
+        let address = self.effective_address(operand)?;
+        self.check_canonical_memory_address(address)
+    }
+
+    fn check_canonical_memory_address(&mut self, address: ValueId) -> Result<(), LiftError> {
+        if self.mode != GuestMode::X86_64 {
+            return Ok(());
+        }
+
+        let ty = self
+            .block
+            .value_type(address)
+            .ok_or(LiftError::UnsupportedOperand {
+                ip: self.inst.ip(),
+                operand: 0,
+            })?;
+        let address = match ty {
+            Type::I64 => address,
+            Type::Address64 => self.block.address_to_int(self.source, address, Type::I64)?,
+            Type::I32 | Type::Address32 => return Ok(()),
+            _ => return Err(LiftError::UnsupportedType(ty)),
+        };
+        let shift = self.block.immediate(self.source, Type::I8, 16)?;
+        let low = self
+            .block
+            .shift_left(self.source, address, shift, Type::I64)?;
+        let canonical = self
+            .block
+            .shift_right_signed(self.source, low, shift, Type::I64)?;
+        let invalid = self.icmp(address, canonical, NzcvCondition::NotEqual)?;
+        let trap = match self.inst.memory_segment() {
+            Register::SS => TrapKind::StackSegment { error_code: 0 },
+            _ => TrapKind::GeneralProtection { error_code: 0 },
+        };
+        self.block.trap_if(self.source, invalid, trap)?;
+        Ok(())
+    }
+
     pub(super) fn offset_address(
         &mut self,
         address: ValueId,
@@ -731,6 +771,7 @@ impl LiftCtx<'_, '_> {
             let base = self.state.read_gpr(self.block, self.source, view)?;
             let index = self.state.read_gpr(self.block, self.source, index_view)?;
             if displacement == 0 && (scale == 1 || scale == u32::from(access.size().bytes())) {
+                self.check_canonical_operand_address(operand)?;
                 let access = self.block.add_memory(access)?;
                 return Ok(Some(AddressMode {
                     base,
@@ -753,6 +794,7 @@ impl LiftCtx<'_, '_> {
                     .add_shift(self.source, base, index, Type::I64, shift)?
             };
             let access = self.block.add_memory(access)?;
+            self.check_canonical_operand_address(operand)?;
             return Ok(Some(AddressMode {
                 base,
                 index: base,
@@ -764,6 +806,7 @@ impl LiftCtx<'_, '_> {
         };
         let base = self.state.read_gpr(self.block, self.source, view)?;
         let access = self.block.add_memory(access)?;
+        self.check_canonical_operand_address(operand)?;
         Ok(Some(AddressMode {
             base,
             index: base,
@@ -806,6 +849,7 @@ impl LiftCtx<'_, '_> {
         address: ValueId,
         access: MemoryAccess,
     ) -> Result<AddressMode, LiftError> {
+        self.check_canonical_memory_address(address)?;
         let (base, index, offset) = self.block.select_memory(address, access);
         let access = self.block.add_memory(access)?;
         Ok(AddressMode {
