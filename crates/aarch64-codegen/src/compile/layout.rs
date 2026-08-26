@@ -58,7 +58,7 @@ impl Layout {
                     Opcode::Immediate => {
                         let inst =
                             InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
-                        reusable_immediate(superblock, inst, instruction)
+                        reusable_immediate(superblock, block, inst, instruction)
                     }
                     _ if instruction.properties().contains(OpProperties::PURE) => {
                         let inst =
@@ -164,6 +164,7 @@ fn rotate_entry_loop(superblock: &SuperBlock, blocks: &mut [BlockId]) {
 
 fn reusable_immediate(
     superblock: &SuperBlock,
+    block: BlockId,
     inst: InstId,
     instruction: &aarch64_ir::Instruction,
 ) -> bool {
@@ -192,38 +193,31 @@ fn reusable_immediate(
     };
     words >= 2
         || (words == 1
-            && (reused_memory_index(superblock, result)
-                || reused_multiply_input(superblock, result)))
+            && (reused_memory_index(superblock, block, result)
+                || reused_multiply_input(superblock, block, result)))
 }
 
-fn reused_memory_index(superblock: &SuperBlock, value: ValueId) -> bool {
-    let mut containing_block = None;
+fn reused_memory_index(superblock: &SuperBlock, block: BlockId, value: ValueId) -> bool {
     let mut loads = 0_u16;
     let mut stores = 0_u16;
-    for (block, _) in superblock.blocks() {
-        let Some(instructions) = superblock.block_instructions(block) else {
+    let Some(instructions) = superblock.block_instructions(block) else {
+        return false;
+    };
+    for inst in instructions {
+        let Some(instruction) = superblock.instruction(inst) else {
             return false;
         };
-        for inst in instructions {
-            let Some(instruction) = superblock.instruction(inst) else {
-                return false;
-            };
-            let Some(operands) = superblock.operands(inst) else {
-                return false;
-            };
-            for (index, &operand) in operands.iter().enumerate() {
-                if operand != value {
-                    continue;
-                }
-                if containing_block.is_some_and(|owner| owner != block) {
-                    return false;
-                }
-                containing_block = Some(block);
-                match (instruction.opcode(), index) {
-                    (Opcode::LoadMem, 1) => loads += 1,
-                    (Opcode::StoreMem, 2) => stores += 1,
-                    _ => return false,
-                }
+        let Some(operands) = superblock.operands(inst) else {
+            return false;
+        };
+        for (index, &operand) in operands.iter().enumerate() {
+            if operand != value {
+                continue;
+            }
+            match (instruction.opcode(), index) {
+                (Opcode::LoadMem, 1) => loads += 1,
+                (Opcode::StoreMem, 2) => stores += 1,
+                _ => return false,
             }
         }
     }
@@ -232,37 +226,30 @@ fn reused_memory_index(superblock: &SuperBlock, value: ValueId) -> bool {
         && loads.saturating_add(stores) == superblock.use_count(value).unwrap_or(0)
 }
 
-fn reused_multiply_input(superblock: &SuperBlock, value: ValueId) -> bool {
-    let mut containing_block = None;
+fn reused_multiply_input(superblock: &SuperBlock, block: BlockId, value: ValueId) -> bool {
     let mut multiply = false;
     let mut flags = false;
     let mut uses = 0_u16;
-    for (block, _) in superblock.blocks() {
-        let Some(instructions) = superblock.block_instructions(block) else {
+    let Some(instructions) = superblock.block_instructions(block) else {
+        return false;
+    };
+    for inst in instructions {
+        let Some(instruction) = superblock.instruction(inst) else {
             return false;
         };
-        for inst in instructions {
-            let Some(instruction) = superblock.instruction(inst) else {
-                return false;
-            };
-            let Some(operands) = superblock.operands(inst) else {
-                return false;
-            };
-            for (index, &operand) in operands.iter().enumerate() {
-                if operand != value {
-                    continue;
-                }
-                if containing_block.is_some_and(|owner| owner != block) {
-                    return false;
-                }
-                containing_block = Some(block);
-                match (instruction.opcode(), index) {
-                    (Opcode::Mul, 0 | 1) => multiply = true,
-                    (Opcode::SignedMulRflags, 0 | 1) => flags = true,
-                    _ => return false,
-                }
-                uses += 1;
+        let Some(operands) = superblock.operands(inst) else {
+            return false;
+        };
+        for (index, &operand) in operands.iter().enumerate() {
+            if operand != value {
+                continue;
             }
+            match (instruction.opcode(), index) {
+                (Opcode::Mul, 0 | 1) => multiply = true,
+                (Opcode::SignedMulRflags, 0 | 1) => flags = true,
+                _ => return false,
+            }
+            uses += 1;
         }
     }
     multiply && flags && uses >= 2
