@@ -16,6 +16,7 @@ use crate::context::GuestContext;
 use crate::context::{SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
 #[cfg(target_arch = "x86_64")]
 use crate::fault::{SynchronousFault, TrapVector};
+use crate::memory::GuestRange;
 use crate::smc::SmcPlatform;
 use alloc::vec;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -270,6 +271,7 @@ struct MockOutput {
     instruction_count: u16,
     cut_at_budget: bool,
     entrypoints: Vec<EntrypointTemplate>,
+    covered_ranges: Vec<GuestRange>,
 }
 
 impl CompileOutput for MockOutput {
@@ -301,6 +303,11 @@ impl CompileOutput for MockOutput {
     #[inline]
     fn entrypoints(&self) -> &[EntrypointTemplate] {
         &self.entrypoints
+    }
+
+    #[inline]
+    fn covered_ranges(&self) -> &[GuestRange] {
+        &self.covered_ranges
     }
 }
 
@@ -337,6 +344,10 @@ impl Compiler for MockBackend {
                 0,
                 0,
             )],
+            covered_ranges: vec![GuestRange {
+                start: request.guest_rip,
+                end: request.guest_rip + 2,
+            }],
         })
     }
 
@@ -392,6 +403,10 @@ impl Compiler for ModeBackend {
                 0,
                 0,
             )],
+            covered_ranges: vec![GuestRange {
+                start: request.guest_rip,
+                end: request.guest_rip + 1,
+            }],
         })
     }
 }
@@ -453,6 +468,10 @@ impl Compiler for ExecuteBackend {
                 linked_offset,
                 linked_offset,
             )],
+            covered_ranges: vec![GuestRange {
+                start: request.guest_rip,
+                end: request.guest_rip.wrapping_add(guest_len),
+            }],
         })
     }
 }
@@ -515,6 +534,10 @@ impl Compiler for TierBackend {
                 0,
                 0,
             )],
+            covered_ranges: vec![GuestRange {
+                start: request.guest_rip,
+                end: request.guest_rip + self.guest_len,
+            }],
         })
     }
 }
@@ -1457,10 +1480,11 @@ fn compile_uses_configured_block_budget() {
 }
 
 #[test]
-fn entry_compilation_uses_one_budget() {
+fn interior_overlap_uses_a_bounded_compilation_budget() {
     let code = [0x90_u8; 32];
     let primary_rip = code.as_ptr() as u64;
     let interior_rip = primary_rip + 4;
+    let outside_rip = primary_rip + 24;
     let engine: Engine<TierBackend, TestFrontend> = Engine::new(
         TierBackend::new(false).with_guest_len(16),
         TestFrontend,
@@ -1474,11 +1498,27 @@ fn entry_compilation_uses_one_budget() {
     engine
         .resolve_block(CompileRequest::new(interior_rip))
         .unwrap_or_else(|err| panic!("interior compile failed: {err:?}"));
+    engine
+        .resolve_block(CompileRequest::new(outside_rip))
+        .unwrap_or_else(|err| panic!("outside compile failed: {err:?}"));
 
     assert_eq!(
         engine.backend.limits(),
-        vec![BlockBudget::DEFAULT.instruction_limit; 2]
+        vec![
+            BlockBudget::DEFAULT.instruction_limit,
+            64,
+            BlockBudget::DEFAULT.instruction_limit,
+        ]
     );
+}
+
+#[test]
+fn overlap_budget_never_increases_the_requested_budget() {
+    let budget = BlockBudget {
+        instruction_limit: 32,
+        block_limit: 8,
+    };
+    assert_eq!(overlapping_entry_budget(budget), budget);
 }
 
 #[test]

@@ -401,6 +401,28 @@ impl<B: Backend, F> Engine<B, F> {
     }
 }
 
+const OVERLAPPING_ENTRY_BUDGET: BlockBudget = BlockBudget {
+    instruction_limit: 64,
+    block_limit: 16,
+};
+
+#[must_use]
+const fn overlapping_entry_budget(budget: BlockBudget) -> BlockBudget {
+    BlockBudget {
+        instruction_limit: if budget.instruction_limit < OVERLAPPING_ENTRY_BUDGET.instruction_limit
+        {
+            budget.instruction_limit
+        } else {
+            OVERLAPPING_ENTRY_BUDGET.instruction_limit
+        },
+        block_limit: if budget.block_limit < OVERLAPPING_ENTRY_BUDGET.block_limit {
+            budget.block_limit
+        } else {
+            OVERLAPPING_ENTRY_BUDGET.block_limit
+        },
+    }
+}
+
 impl<B, F> Engine<B, F>
 where
     B: Backend,
@@ -497,7 +519,7 @@ where
                     });
             self.reuse_smc_code(key, code_validation);
 
-            {
+            let overlaps_compiled_code = {
                 let _cache_read = self.cache.read_guard();
                 if self.cache.generation() != cache_generation {
                     continue;
@@ -509,13 +531,18 @@ where
                 if let Some(entry) = cached_entry {
                     return Ok(BlockOrigin::Cached(entry));
                 }
-            }
+                self.cache.covers_rip(key.domain, request.guest_rip)
+            };
 
             let outcome = self.compile_and_publish_unit(
                 request.guest_rip,
                 key.domain.guest_mode,
                 context,
-                budget,
+                if overlaps_compiled_code {
+                    overlapping_entry_budget(budget)
+                } else {
+                    budget
+                },
                 code_validation,
                 cache_generation,
             )?;

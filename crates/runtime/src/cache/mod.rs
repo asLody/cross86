@@ -696,6 +696,18 @@ impl BlockCache {
         keys
     }
 
+    #[must_use]
+    pub(crate) fn covers_rip(&self, domain: CacheDomain, guest_rip: u64) -> bool {
+        let cover_pages = self.cover_pages.lock();
+        cover_pages
+            .get(&cover_page(guest_rip))
+            .is_some_and(|records| {
+                records.iter().any(|record| {
+                    record.domain == domain && guest_rip >= record.start && guest_rip < record.end
+                })
+            })
+    }
+
     #[cfg(test)]
     fn find_covering_record(&self, domain: CacheDomain, guest_rip: u64) -> Option<CoverRecord> {
         let cover_pages = self.cover_pages.lock();
