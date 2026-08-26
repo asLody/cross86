@@ -533,7 +533,9 @@ impl LiftCtx<'_, '_> {
         {
             TrapKind::StackSegment { error_code: 0 }
         } else {
-            TrapKind::GeneralProtection { error_code: 0 }
+            // Keep the GP vector but preserve that this came from memory addressing,
+            // so Windows frontends deliver AV instead of privileged-instruction.
+            TrapKind::MemoryAddress
         };
         self.block.trap_if(self.source, invalid, trap)?;
         Ok(())
