@@ -357,8 +357,16 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                     self.add_successor(next_ip, last.near_branch_target());
                 }
-                FlowControl::Call | FlowControl::IndirectCall if allow_entrypoint_successors => {
+                FlowControl::Call if allow_entrypoint_successors => {
                     self.add_entrypoint_successor(next_ip);
+                }
+                FlowControl::IndirectCall if allow_entrypoint_successors => {
+                    if !self
+                        .block_decoder
+                        .has_overlapping_indirect_call_thunks(next_ip)
+                    {
+                        self.add_entrypoint_successor(next_ip);
+                    }
                 }
                 _ => {}
             },

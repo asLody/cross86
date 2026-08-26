@@ -2786,6 +2786,36 @@ fn indirect_call_publishes_its_continuation() {
 }
 
 #[test]
+fn overlapping_indirect_call_thunks_do_not_decode_misaligned_continuations() {
+    let thunk = [0x41, 0xff, 0x15, 0, 0, 0, 0, 0];
+    let bytes = thunk.repeat(4);
+    let output = compile_multiblock(&bytes);
+
+    assert_eq!(output.instruction_count(), 1);
+    assert_eq!(CompileOutput::entrypoints(&output).len(), 1);
+    let [continuation] = output.pending_links.as_slice() else {
+        panic!("the deferred continuation must remain externally reachable");
+    };
+    assert_eq!(continuation.target_rip, 0x1007);
+}
+
+#[test]
+fn normal_indirect_call_keeps_its_inline_continuation() {
+    let output = compile_multiblock(&[
+        0xff, 0xd0, // call rax
+        0xff, 0xc3, // inc ebx
+        0xc3, // ret
+    ]);
+
+    assert_eq!(output.instruction_count(), 3);
+    assert!(
+        CompileOutput::entrypoints(&output)
+            .iter()
+            .any(|entry| entry.guest_rip == 0x1002)
+    );
+}
+
+#[test]
 fn dynamic_transfers_have_no_static_links() {
     for bytes in [&[0xff, 0xe0][..], &[0xc3][..]] {
         let output = compile(bytes);

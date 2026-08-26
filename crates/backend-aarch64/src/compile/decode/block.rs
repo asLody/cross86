@@ -15,6 +15,8 @@ use crate::shared::error::BackendError;
 const MAX_INSTRUCTION_BYTES: usize = 15;
 const MAX_BLOCK_BYTES: usize = 4096;
 const INITIAL_DECODE_BYTES: usize = 64;
+const OVERLAPPING_CALL_PROBE_BYTES: usize = 64;
+const OVERLAPPING_CALL_MAX_STRIDE: usize = 16;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum DecodeStop {
@@ -290,6 +292,43 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         })
     }
 
+    pub(super) fn has_overlapping_indirect_call_thunks(&self, continuation: u64) -> bool {
+        if let Some(offset) = continuation
+            .checked_sub(self.window_start)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset < self.window.len())
+        {
+            let end = offset
+                .saturating_add(OVERLAPPING_CALL_PROBE_BYTES)
+                .min(self.window.len());
+            return has_overlapping_indirect_call_thunks(
+                &self.window[offset..end],
+                self.bitness,
+                continuation,
+            );
+        }
+
+        let Ok(range) = self.source.query_executable_range(continuation) else {
+            return false;
+        };
+        if !range.contains(continuation) {
+            return false;
+        }
+        let available = usize::try_from(range.end - continuation)
+            .unwrap_or(usize::MAX)
+            .min(OVERLAPPING_CALL_PROBE_BYTES);
+        if available < 3 {
+            return false;
+        }
+
+        let mut bytes = [0_u8; OVERLAPPING_CALL_PROBE_BYTES];
+        let bytes = &mut bytes[..available];
+        if self.source.read_code(continuation, bytes).is_err() {
+            return false;
+        }
+        has_overlapping_indirect_call_thunks(bytes, self.bitness, continuation)
+    }
+
     fn fill_window(
         &mut self,
         guest_rip: u64,
@@ -319,6 +358,60 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         self.window_start = guest_rip;
         Ok(())
     }
+}
+
+fn has_overlapping_indirect_call_thunks(bytes: &[u8], bitness: u32, continuation: u64) -> bool {
+    let Some(first) = decode_probe(bytes, bitness, continuation) else {
+        return false;
+    };
+
+    // A real continuation starts at byte zero. A repeated call entry inside
+    // that first instruction is strong evidence that byte zero is padding
+    // between overlapping fixed-stride thunks, not useful speculative code.
+    for offset in 1..first.len() {
+        let Some(call) = decode_probe(&bytes[offset..], bitness, continuation + offset as u64)
+        else {
+            continue;
+        };
+        if call.flow_control() != FlowControl::IndirectCall {
+            continue;
+        }
+        for stride in 2..=OVERLAPPING_CALL_MAX_STRIDE {
+            if repeated_call(bytes, bitness, continuation, offset, stride, &call) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn decode_probe(bytes: &[u8], bitness: u32, rip: u64) -> Option<Instruction> {
+    let mut decoder = Decoder::with_ip(bitness, bytes, rip, DecoderOptions::AMD);
+    let instruction = decoder.decode();
+    (!instruction.is_invalid()).then_some(instruction)
+}
+
+fn repeated_call(
+    bytes: &[u8],
+    bitness: u32,
+    rip: u64,
+    offset: usize,
+    stride: usize,
+    first: &Instruction,
+) -> bool {
+    [stride, stride * 2].into_iter().all(|delta| {
+        let Some(start) = offset
+            .checked_add(delta)
+            .filter(|&start| start < bytes.len())
+        else {
+            return false;
+        };
+        decode_probe(&bytes[start..], bitness, rip + start as u64).is_some_and(|candidate| {
+            candidate.flow_control() == FlowControl::IndirectCall
+                && candidate.code() == first.code()
+                && candidate.len() == first.len()
+        })
+    })
 }
 
 fn writes_memory(instruction: &Instruction) -> bool {
