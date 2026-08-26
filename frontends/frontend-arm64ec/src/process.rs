@@ -62,8 +62,8 @@ const ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
 const ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES: usize = 64 * 1024 * 1024;
 const ARM64EC_WINE_MAX_CACHED_UNITS: usize = 256 * 1024;
 const ARM64EC_WINE_BLOCK_BUDGET: BlockBudget = BlockBudget {
-    instruction_limit: 1024,
-    block_limit: 256,
+    instruction_limit: 256,
+    block_limit: 64,
 };
 
 pub type Backend = Arc<Aarch64Backend>;
@@ -327,11 +327,11 @@ fn read_host_counter_hz() -> u32 {
 #[cfg(test)]
 mod tests {
     use backend_aarch64::TsoMode;
-    use runtime::code::CodeHeapConfig;
+    use runtime::code::{BlockBudget, CodeHeapConfig};
 
     use super::{
         ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES, ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES,
-        code_heap_config_for_platform, tso_mode_for_platform,
+        block_budget_for_platform, code_heap_config_for_platform, tso_mode_for_platform,
     };
 
     #[test]
@@ -368,5 +368,17 @@ mod tests {
             code_heap_config_for_platform(false),
             CodeHeapConfig::default()
         );
+    }
+
+    #[test]
+    fn wine_uses_bounded_cold_translation_units() {
+        assert_eq!(
+            block_budget_for_platform(true),
+            BlockBudget {
+                instruction_limit: 256,
+                block_limit: 64,
+            }
+        );
+        assert_eq!(block_budget_for_platform(false), BlockBudget::DEFAULT);
     }
 }
