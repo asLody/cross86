@@ -452,7 +452,6 @@ where
         strategy: ResolveStrategy,
     ) -> Result<BlockOrigin, EngineError<B::Error>> {
         loop {
-            self.enforce_cache_capacity();
             let cache_generation = self.cache.generation();
 
             // Cached units were validated before publication and invalidation takes
@@ -489,6 +488,11 @@ where
                 if let Some(entry) = cached_entry {
                     return Ok(BlockOrigin::Cached(entry));
                 }
+            }
+
+            self.enforce_cache_capacity();
+            if self.cache.generation() != cache_generation {
+                continue;
             }
 
             let code_validation =
@@ -571,10 +575,21 @@ where
         let Some(max_cached_units) = self.config.max_cached_units else {
             return;
         };
-        if max_cached_units == 0 || self.cache.unit_count() < max_cached_units {
+        let unit_count = self.cache.unit_count();
+        if max_cached_units == 0 || unit_count < max_cached_units {
             return;
         }
-        let _ = self.invalidate_all();
+
+        // Keep enough headroom that concurrent resolvers do not contend on an
+        // eviction for every publication, without discarding the whole cache.
+        let batch = (max_cached_units / 16).max(1);
+        let target = max_cached_units.saturating_sub(batch);
+        let removed = self
+            .cache
+            .evict_oldest_to_with(target, |unit| self.retire_cached_unit(&unit));
+        if removed != 0 {
+            self.invalidate_callret_stacks();
+        }
     }
 }
 

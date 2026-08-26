@@ -105,6 +105,46 @@ fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit
 }
 
 #[test]
+fn oldest_eviction_skips_stale_replacement_records() {
+    let cache = BlockCache::default();
+    let replaced = sample_key(0x1000);
+    let oldest_live = sample_key(0x2000);
+
+    let _ = cache.publish_unit(
+        replaced.domain,
+        sample_unit(sample_block(1, 0x1000, 0x1010), &[]),
+    );
+    let _ = cache.publish_unit(
+        oldest_live.domain,
+        sample_unit(sample_block(2, 0x2000, 0x2010), &[]),
+    );
+    let _ = cache.publish_unit(
+        replaced.domain,
+        sample_unit(sample_block(3, 0x1000, 0x1020), &[]),
+    );
+
+    assert_eq!(cache.evict_oldest_to_with(1, |_| {}), 1);
+    assert!(cache.lookup(oldest_live).is_none());
+    assert_eq!(
+        cache.lookup(replaced).map(|entry| entry.block.guest_end),
+        Some(0x1020)
+    );
+}
+
+#[test]
+fn full_invalidation_clears_eviction_order() {
+    let cache = BlockCache::default();
+    let key = sample_key(0x1000);
+    let _ = cache.publish_unit(
+        key.domain,
+        sample_unit(sample_block(1, 0x1000, 0x1010), &[]),
+    );
+
+    assert_eq!(cache.invalidate_all_with(|_| {}), 1);
+    assert!(cache.unit_order.lock().entries.is_empty());
+}
+
+#[test]
 fn uncovered_range_invalidation_does_not_wait_for_active_readers() {
     let cache = Arc::new(BlockCache::default());
     let read = cache.read_guard();

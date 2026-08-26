@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 #[cfg(test)]
@@ -20,6 +21,7 @@ use gate::{CacheInvalidationLock, CacheReadGuard};
 
 const DEFAULT_SHARD_COUNT: usize = 64;
 const COMPILE_GATE_COUNT: usize = 1024;
+const UNIT_ORDER_COMPACT_MIN: usize = 4096;
 const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
 const COVER_PAGE_SHIFT: u32 = 12;
 
@@ -89,18 +91,16 @@ struct UnitRecord {
     unit: CompiledUnit,
     domain: CacheDomain,
     entry_keys: Box<[CacheKey]>,
+    publication: u64,
+}
+
+#[derive(Debug, Default)]
+struct UnitOrder {
+    next_publication: u64,
+    entries: VecDeque<(CacheKey, u64)>,
 }
 
 impl UnitRecord {
-    #[must_use]
-    #[inline]
-    fn cached(&self) -> CachedUnit {
-        CachedUnit {
-            domain: self.domain,
-            unit: self.unit.clone(),
-        }
-    }
-
     #[must_use]
     #[inline]
     fn into_cached(self) -> CachedUnit {
@@ -139,6 +139,7 @@ pub struct BlockCache {
     shards: Vec<RwLock<CacheShard>>,
     shard_mask: usize,
     units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
+    unit_order: SpinMutex<UnitOrder>,
     cover_pages: SpinMutex<HashMap<u64, Vec<CoverRecord>>>,
 }
 
@@ -174,6 +175,7 @@ impl BlockCache {
             shards,
             shard_mask: shard_count - 1,
             units: SpinMutex::new(HashMap::new()),
+            unit_order: SpinMutex::new(UnitOrder::default()),
             cover_pages: SpinMutex::new(HashMap::new()),
         }
     }
@@ -430,6 +432,9 @@ impl BlockCache {
             on_retire(retired);
         }
 
+        let mut order = self.unit_order.lock();
+        let publication = order.next_publication;
+        order.next_publication = order.next_publication.wrapping_add(1);
         let mut units = self.units.lock();
         units.insert(
             unit_key,
@@ -437,13 +442,25 @@ impl BlockCache {
                 unit,
                 domain,
                 entry_keys,
+                publication,
             },
         );
+        order.entries.push_back((unit_key, publication));
+        if order.entries.len() >= UNIT_ORDER_COMPACT_MIN
+            && order.entries.len() > units.len().saturating_mul(2)
+        {
+            order.entries.retain(|(key, publication)| {
+                units
+                    .get(key)
+                    .is_some_and(|record| record.publication == *publication)
+            });
+        }
         let Some(record) = units.get(&unit_key) else {
             unreachable!("published unit record must exist");
         };
         self.insert_cover_records_for_unit(domain, &record.unit);
         drop(units);
+        drop(order);
 
         let publish_entry = |entry: CompiledBlock| {
             let key = CacheKey {
@@ -507,11 +524,48 @@ impl BlockCache {
         for shard in &self.shards {
             shard.write().entries.clear();
         }
+        self.unit_order.lock().entries.clear();
         self.cover_pages.lock().clear();
-        for unit in &retired_units {
-            on_removed(unit.clone());
+        let removed = retired_units.len();
+        for unit in retired_units {
+            on_removed(unit);
         }
-        retired_units.len()
+        removed
+    }
+
+    pub(crate) fn evict_oldest_to_with(
+        &self,
+        target_count: usize,
+        mut on_removed: impl FnMut(CachedUnit),
+    ) -> usize {
+        let _invalidation = self.invalidation_lock.invalidation();
+        let _publish = self.publish_lock.lock();
+        let mut order = self.unit_order.lock();
+        let mut units = self.units.lock();
+        let mut retired_units = Vec::with_capacity(units.len().saturating_sub(target_count));
+
+        while units.len() > target_count {
+            let Some((unit_key, publication)) = order.entries.pop_front() else {
+                break;
+            };
+            if !units
+                .get(&unit_key)
+                .is_some_and(|record| record.publication == publication)
+            {
+                continue;
+            }
+            if let Some(unit) = self.remove_unit_locked(&mut units, unit_key) {
+                retired_units.push(unit);
+            }
+        }
+        drop(units);
+        drop(order);
+
+        let removed = retired_units.len();
+        for unit in retired_units {
+            on_removed(unit);
+        }
+        removed
     }
 
     pub fn invalidate_guest_range_with(
@@ -664,7 +718,7 @@ impl BlockCache {
                 shard.entries.remove(key);
             }
         }
-        Some(record.cached())
+        Some(record.into_cached())
     }
 
     fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {

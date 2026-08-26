@@ -1000,6 +1000,36 @@ fn arc_backend_forwards_translation_context() {
 }
 
 #[test]
+fn cache_capacity_evicts_only_the_oldest_unit() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default().with_max_cached_units(Some(2)),
+        test_code_heap(),
+    );
+    let code = [0x90_u8; 8];
+    let base = code.as_ptr() as u64;
+    for offset in [0, 2, 4] {
+        engine
+            .resolve_block(CompileRequest::new(base + offset))
+            .unwrap_or_else(|err| panic!("compile at +{offset} failed: {err:?}"));
+    }
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 3);
+
+    let retained = engine
+        .resolve_block(CompileRequest::new(base + 2))
+        .unwrap_or_else(|err| panic!("second unit resolve failed: {err:?}"));
+    assert!(matches!(retained, BlockOrigin::Cached(_)));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 3);
+
+    let evicted = engine
+        .resolve_block(CompileRequest::new(base))
+        .unwrap_or_else(|err| panic!("oldest unit resolve failed: {err:?}"));
+    assert!(matches!(evicted, BlockOrigin::Compiled(_)));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
 fn rip_change_forces_miss() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),
