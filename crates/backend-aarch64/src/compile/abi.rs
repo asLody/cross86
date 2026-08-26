@@ -362,11 +362,7 @@ impl<'a> ExitEmitter<'a> {
         self.words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
         self.words.push(enc::br(TRANSFER_VALUE.into()));
         let fallback = self.words.len();
-        self.words[empty] = enc::cbz(
-            1,
-            TRANSFER_VALUE.into(),
-            branch19_delta(empty, fallback)?,
-        );
+        self.words[empty] = enc::cbz(1, TRANSFER_VALUE.into(), branch19_delta(empty, fallback)?);
         self.words[mismatch] =
             enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
         self.words.push(enc::ldr_uoff(
@@ -1795,6 +1791,9 @@ fn emit_exit_record(
             TrapKind::Overflow => SynchronousFault::exception(TrapVector::Of),
             TrapKind::InvalidOpcode => SynchronousFault::exception(TrapVector::Ud),
             TrapKind::X87Exception(exception) => x87_fault(exception),
+            TrapKind::MemoryAddress => {
+                SynchronousFault::with_cause(TrapVector::Gp, ExceptionCause::MemoryAddress, 0)
+            }
             TrapKind::StackSegment { error_code } => {
                 SynchronousFault::exception_with_code(TrapVector::Ss, error_code)
             }

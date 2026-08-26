@@ -38,6 +38,7 @@ pub enum TrapKind {
     Overflow,
     InvalidOpcode,
     X87Exception(X87Exception),
+    MemoryAddress,
     StackSegment { error_code: u16 },
     GeneralProtection { error_code: u16 },
 }
@@ -67,6 +68,7 @@ impl TrapKind {
             Self::Overflow => 4,
             Self::InvalidOpcode => 5,
             Self::X87Exception(exception) => 6 + exception as u64,
+            Self::MemoryAddress => 12,
             Self::StackSegment { error_code } => Self::STACK_SEGMENT | error_code as u64,
             Self::GeneralProtection { error_code } => Self::GENERAL_PROTECTION | error_code as u64,
         }
@@ -90,6 +92,7 @@ impl TrapKind {
                 5 => X87Exception::Precision,
                 _ => unreachable!(),
             }),
+            12 => Self::MemoryAddress,
             Self::GENERAL_PROTECTION..=0x1_ffff => Self::GeneralProtection {
                 error_code: encoded as u16,
             },
@@ -994,6 +997,13 @@ mod tests {
     fn hot_records_stay_compact() {
         assert_eq!(size_of::<Instruction>(), 32);
         assert_eq!(size_of::<Value>(), 8);
+    }
+
+    #[test]
+    fn memory_address_trap_round_trips() {
+        let trap = TrapKind::MemoryAddress;
+
+        assert_eq!(TrapKind::decode(trap.encode()), Some(trap));
     }
 
     #[test]

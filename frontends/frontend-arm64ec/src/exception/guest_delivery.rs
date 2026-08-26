@@ -197,6 +197,11 @@ fn record_for_generated(
                 record.number_parameters = 1;
                 record.exception_information[0] = guest.gpr[0] as usize;
                 EXCEPTION_BREAKPOINT
+            } else if fault.exception_cause() == Some(ExceptionCause::MemoryAddress) {
+                record.number_parameters = 2;
+                record.exception_information[0] = EXCEPTION_READ_FAULT;
+                record.exception_information[1] = 0;
+                EXCEPTION_ACCESS_VIOLATION
             } else {
                 EXCEPTION_PRIV_INSTRUCTION
             }
@@ -330,18 +335,18 @@ unsafe fn write_exception_frame(
     state.save_exception(unsafe { (*frame).context.pc }, unsafe {
         (*frame).context.sp
     });
-    crate::perf_map::log_transfer_event(
-        b"exception_frame",
-        &[
-            record.exception_code as u64,
-            record.exception_address as u64,
-            record.exception_information[0] as u64,
-            record.exception_information[1] as u64,
-            frame_address,
-            unsafe { (*frame).context.pc },
-            unsafe { (*frame).context.sp },
-        ],
-    );
+    let mut log_values = [0_u64; 7 + runtime::context::GPR_COUNT];
+    log_values[..7].copy_from_slice(&[
+        record.exception_code as u64,
+        record.exception_address as u64,
+        record.exception_information[0] as u64,
+        record.exception_information[1] as u64,
+        frame_address,
+        unsafe { (*frame).context.pc },
+        unsafe { (*frame).context.sp },
+    ]);
+    log_values[7..].copy_from_slice(&state.context.gpr);
+    crate::perf_map::log_transfer_event(b"exception_frame", &log_values);
     Some(frame_address)
 }
 
@@ -495,6 +500,23 @@ mod tests {
         assert_eq!(
             generated_page_fault_address(EXCEPTION_READ_FAULT, 0, 0x4E1C),
             0
+        );
+    }
+
+    #[test]
+    fn generated_memory_address_fault_is_access_violation() {
+        let mut guest = GuestContext::default();
+        guest.rip = 0x168b_899b5;
+        let fault = SynchronousFault::with_cause(TrapVector::Gp, ExceptionCause::MemoryAddress, 0);
+
+        let exception = record_for_generated(ExceptionRecord::empty(), fault, &guest);
+
+        assert_eq!(exception.record.exception_code, EXCEPTION_ACCESS_VIOLATION);
+        assert_eq!(exception.record.exception_address as usize, 0x168b_899b5);
+        assert_eq!(exception.record.number_parameters, 2);
+        assert_eq!(
+            exception.record.exception_information[0],
+            EXCEPTION_READ_FAULT
         );
     }
 
