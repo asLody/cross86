@@ -262,7 +262,10 @@ impl SemanticPolicy {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TranslationOptions {
+    /// Software memory-ordering strategy used when host hardware TSO is unavailable or disabled.
     pub tso_mode: TsoMode,
+    /// Prefer host hardware TSO when the frontend can enable it for this process.
+    pub use_hardware_tso: bool,
     /// Vector memory ops need their own switch so experiments can decouple
     /// bulk SSE memory traffic from scalar memory ordering. The correctness
     /// default still follows x86 TSO: vector stores inside a critical section
@@ -339,8 +342,9 @@ impl TranslationOptions {
     pub const fn default() -> Self {
         Self {
             // x86 guests assume total store ordering; AcqRel is the default
-            // correctness baseline. Relaxed is opt-in via CROSS86_TSO_MODE.
+            // software fallback when hardware TSO cannot be enabled.
             tso_mode: TsoMode::AcqRel,
+            use_hardware_tso: true,
             vector_tso_mode: VectorTsoMode::MatchTso,
             fp_accuracy: FpAccuracy::Fast,
             x87_precision: X87Precision::Extended,
@@ -355,6 +359,16 @@ impl TranslationOptions {
             string_fault_semantics: StringFaultSemantics::Architectural,
             semantics: SemanticPolicy::default(),
         }
+    }
+
+    /// Applies the result of frontend-specific host TSO negotiation.
+    #[must_use]
+    #[inline]
+    pub const fn with_hardware_tso_enabled(mut self, enabled: bool) -> Self {
+        if self.use_hardware_tso && enabled {
+            self.tso_mode = TsoMode::Relaxed;
+        }
+        self
     }
 }
 
@@ -401,6 +415,29 @@ mod tests {
             TranslationOptions::default().vector_tso_mode,
             VectorTsoMode::MatchTso
         );
+    }
+
+    #[test]
+    fn hardware_tso_overrides_the_software_fallback() {
+        for tso_mode in [TsoMode::Relaxed, TsoMode::AcqRel, TsoMode::Barriered] {
+            let options = TranslationOptions {
+                tso_mode,
+                ..TranslationOptions::default()
+            }
+            .with_hardware_tso_enabled(true);
+            assert_eq!(options.tso_mode, TsoMode::Relaxed);
+        }
+    }
+
+    #[test]
+    fn hardware_tso_can_be_disabled() {
+        let options = TranslationOptions {
+            tso_mode: TsoMode::Barriered,
+            use_hardware_tso: false,
+            ..TranslationOptions::default()
+        }
+        .with_hardware_tso_enabled(true);
+        assert_eq!(options.tso_mode, TsoMode::Barriered);
     }
 
     #[test]

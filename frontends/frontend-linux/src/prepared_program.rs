@@ -64,15 +64,11 @@ impl LinuxPreparedProgram {
             }
             Err(err) => return Err(LinuxPrepareError::Load(err)),
         };
-        // Automatic TSO policy: the Relaxed start and the clone-VM upgrade
-        // hook travel together, so a construction path that skips this block
-        // falls back to plain AcqRel (slower but always correct).
+        // Hardware TSO is an optional promotion over the configured software
+        // fallback. The process records whether negotiation actually succeeded.
         let mut translation_options = config.translation_options;
-        let host_tso_enabled = crate::host_tso::configure_for_guest(
-            guest_mode,
-            &mut translation_options,
-            config.tso_mode_from_env,
-        );
+        let host_tso_enabled =
+            crate::host_tso::configure_for_guest(guest_mode, &mut translation_options);
         process.set_host_tso_enabled(host_tso_enabled);
         let engine_config = config
             .engine_config

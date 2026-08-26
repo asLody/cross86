@@ -3,9 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
-use backend_aarch64::{
-    Aarch64Backend, SoftwareInterruptAbi, TranslationOptions, TscClock, TsoMode,
-};
+use backend_aarch64::{Aarch64Backend, SoftwareInterruptAbi, TranslationOptions, TscClock};
 use runtime::code::{CodeHeap, CodeHeapConfig};
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
 use runtime::{Engine, EngineConfig};
@@ -128,15 +126,13 @@ impl Process {
 }
 
 fn translation_options() -> TranslationOptions {
-    let mut options = TranslationOptions {
+    let options = TranslationOptions {
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         dynamic_unaligned_tso_patches: false,
         semantics: backend_aarch64::SemanticPolicy::precise(),
         ..TranslationOptions::default()
     };
-    if ntdll::enable_hardware_tso() {
-        options.tso_mode = TsoMode::Relaxed;
-    }
-    options
+    let hardware_tso = options.use_hardware_tso && ntdll::enable_hardware_tso();
+    options.with_hardware_tso_enabled(hardware_tso)
 }

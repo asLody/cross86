@@ -16,7 +16,6 @@ pub struct LinuxLaunchConfig {
     pub host_features: Option<HostFeatures>,
     pub cpuid_overrides: CpuidFeatureOverrides,
     pub translation_options: TranslationOptions,
-    pub(crate) tso_mode_from_env: bool,
     pub(crate) guest_root_prefix: Option<Vec<u8>>,
     pub block_link_enabled: bool,
     pub engine_config: EngineConfig,
@@ -37,7 +36,6 @@ impl Default for LinuxLaunchConfig {
                 semantics: SemanticPolicy::performance(),
                 ..TranslationOptions::default()
             },
-            tso_mode_from_env: false,
             guest_root_prefix: None,
             block_link_enabled: true,
             engine_config: EngineConfig::default(),
@@ -175,7 +173,9 @@ impl LinuxLaunchConfig {
             .transpose()?
         {
             self.translation_options.tso_mode = tso_mode;
-            self.tso_mode_from_env = true;
+        }
+        if let Some(enabled) = env_bool(environment, b"CROSS86_USE_HARDWARE_TSO")? {
+            self.translation_options.use_hardware_tso = enabled;
         }
         if let Some(vector_tso_mode) = env_value(environment, b"CROSS86_VECTOR_TSO_MODE")
             .map(parse_env_vector_tso_mode)

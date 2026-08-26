@@ -1,13 +1,9 @@
-use backend_aarch64::{TranslationOptions, TsoMode};
+use backend_aarch64::TranslationOptions;
 use runtime::frontend::GuestMode;
 
 use crate::{host_abi, hostcalls};
 
-pub(crate) fn configure_for_guest(
-    guest_mode: GuestMode,
-    options: &mut TranslationOptions,
-    tso_mode_from_env: bool,
-) -> bool {
+pub(crate) fn configure_for_guest(guest_mode: GuestMode, options: &mut TranslationOptions) -> bool {
     if !matches!(guest_mode, GuestMode::X86_64 | GuestMode::X86) {
         return false;
     }
@@ -16,11 +12,10 @@ pub(crate) fn configure_for_guest(
         return false;
     };
 
-    // Relaxed and Barriered ask for a software memory model. Drop hardware
-    // TSO so those knobs stay observable. AcqRel is the guest TSO contract:
-    // keep or enable the host TSO mode and emit relaxed loads/stores.
-    if matches!(options.tso_mode, TsoMode::Relaxed | TsoMode::Barriered) {
-        if tso_mode_from_env && host_mode == host_abi::PR_SET_MEM_MODEL_TSO {
+    // The configured mode is a software fallback. Hardware TSO supersedes it
+    // only when this option is enabled and process negotiation succeeds.
+    if !options.use_hardware_tso {
+        if host_mode == host_abi::PR_SET_MEM_MODEL_TSO {
             let _ = hostcalls::prctl(
                 host_abi::PR_SET_MEM_MODEL,
                 host_abi::PR_SET_MEM_MODEL_DEFAULT as usize,
@@ -33,7 +28,7 @@ pub(crate) fn configure_for_guest(
     }
 
     if host_mode == host_abi::PR_SET_MEM_MODEL_TSO {
-        options.tso_mode = TsoMode::Relaxed;
+        *options = options.with_hardware_tso_enabled(true);
         return true;
     }
     if host_mode != host_abi::PR_SET_MEM_MODEL_DEFAULT {
@@ -48,7 +43,7 @@ pub(crate) fn configure_for_guest(
     )
     .is_ok()
     {
-        options.tso_mode = TsoMode::Relaxed;
+        *options = options.with_hardware_tso_enabled(true);
         return true;
     }
     false

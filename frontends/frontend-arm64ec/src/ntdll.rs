@@ -26,8 +26,6 @@ const CURRENT_THREAD: *mut c_void = (usize::MAX - 1) as *mut c_void;
 const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
 const THREAD_BASIC_INFORMATION_CLASS: u32 = 0;
 const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0;
-// Wine exposes a private process-information class that requests host hardware
-// TSO for the current process.
 const PROCESS_HARDWARE_TSO_INFORMATION_CLASS: u32 = 2000;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
@@ -71,8 +69,7 @@ pub(crate) fn uses_wine_synchronous_notifications() -> bool {
     memory_notification_model() == MemoryNotificationModel::WineSynchronous
 }
 
-pub(crate) fn enable_wine_hardware_tso() -> bool {
-    debug_assert!(uses_wine_synchronous_notifications());
+pub(crate) fn enable_hardware_tso() -> bool {
     let enabled = 1_u32;
     unsafe {
         NtSetInformationProcess(
