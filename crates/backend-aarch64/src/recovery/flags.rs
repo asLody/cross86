@@ -264,7 +264,7 @@ fn shifted(
         ShiftType::Asr => native & OF != 0,
         ShiftType::Ror => return Err(RecoveryError::InvalidMetadata),
     };
-    Ok(common(result, bits)? | native & AF | flag(CF, carry) | flag(OF, overflow))
+    Ok(common(result, bits)? | flag(CF, carry) | flag(OF, overflow))
 }
 
 fn common(value: u64, bits: u8) -> Result<u32, RecoveryError> {
@@ -320,7 +320,7 @@ const fn flag(bit: u32, set: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CF, ZF, bzhi, shifted};
+    use super::{AF, CF, ZF, bzhi, shifted};
     use aarch64_ir::ShiftType;
 
     #[test]
@@ -334,6 +334,24 @@ mod tests {
         assert_eq!(
             shifted(0x8000_0001, 0x4000_0000, 0x21, 32, ShiftType::Lsr, native),
             shifted(0x8000_0001, 0x4000_0000, 1, 32, ShiftType::Lsr, native)
+        );
+    }
+
+    #[test]
+    fn shift_recovery_clears_af_for_non_zero_counts() {
+        let native = 0x8d5 | AF;
+
+        assert_eq!(
+            shifted(0x81, 0x81, 0, 8, ShiftType::Lsl, native),
+            Ok(native)
+        );
+        assert_eq!(
+            shifted(0x81, 0x40, 1, 8, ShiftType::Lsr, native).map(|flags| flags & AF),
+            Ok(0)
+        );
+        assert_eq!(
+            shifted(0x81, 0x40, 6, 8, ShiftType::Lsl, native).map(|flags| flags & AF),
+            Ok(0)
         );
     }
 
