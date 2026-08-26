@@ -11074,6 +11074,21 @@ pub fn undefined_flag_masks_for_request(request: &TestRequest) -> (u64, u64) {
     (undefined, fault_undefined)
 }
 
+pub fn fault_undefined_flags_mask_for_request_rip(
+    request: &TestRequest,
+    fault_rip: u64,
+) -> Option<u64> {
+    let instructions = decode_program_for_mode(
+        request.guest_mode,
+        &request.code_bytes[..request.code_len as usize],
+    )?;
+    let prefix_len = instructions
+        .iter()
+        .position(|inst| inst.ip() >= fault_rip)
+        .unwrap_or(instructions.len());
+    analyze_program_flags(&instructions[..prefix_len])
+}
+
 fn annotate_code_layout(req: &mut TestRequest, instructions: &[Instruction]) -> Option<()> {
     req.guest_sigtrap_ends = [0; MAX_CODE_LEN];
     req.instruction_starts = [0; MAX_CODE_LEN];
@@ -11113,7 +11128,10 @@ fn analyze_program_flags(instructions: &[Instruction]) -> Option<u64> {
         if has_runtime_dependent_flag_semantics(inst) {
             // A zero runtime count preserves incoming flags. A non-zero count
             // can make only the instruction's documented subset undefined.
-            tainted |= instruction_undefined_flags(inst);
+            // Iced's static RFLAGS metadata cannot express "OF undefined when
+            // the runtime count is greater than one", so model that explicitly
+            // for CL-count shifts/rotates.
+            tainted |= instruction_undefined_flags(inst) | runtime_dependent_undefined_flags(inst);
             continue;
         }
 
@@ -11207,43 +11225,7 @@ fn rflags_bits_to_mask(bits: u32) -> u64 {
 }
 
 fn has_runtime_dependent_flag_semantics(inst: &Instruction) -> bool {
-    let variable_count = matches!(
-        inst.code(),
-        Code::Rol_rm8_CL
-            | Code::Ror_rm8_CL
-            | Code::Rcl_rm8_CL
-            | Code::Rcr_rm8_CL
-            | Code::Shl_rm8_CL
-            | Code::Shr_rm8_CL
-            | Code::Sar_rm8_CL
-            | Code::Rol_rm16_CL
-            | Code::Rol_rm32_CL
-            | Code::Rol_rm64_CL
-            | Code::Ror_rm16_CL
-            | Code::Ror_rm32_CL
-            | Code::Ror_rm64_CL
-            | Code::Rcl_rm16_CL
-            | Code::Rcl_rm32_CL
-            | Code::Rcl_rm64_CL
-            | Code::Rcr_rm16_CL
-            | Code::Rcr_rm32_CL
-            | Code::Rcr_rm64_CL
-            | Code::Shl_rm16_CL
-            | Code::Shl_rm32_CL
-            | Code::Shl_rm64_CL
-            | Code::Shr_rm16_CL
-            | Code::Shr_rm32_CL
-            | Code::Shr_rm64_CL
-            | Code::Sar_rm16_CL
-            | Code::Sar_rm32_CL
-            | Code::Sar_rm64_CL
-            | Code::Shld_rm16_r16_CL
-            | Code::Shld_rm32_r32_CL
-            | Code::Shld_rm64_r64_CL
-            | Code::Shrd_rm16_r16_CL
-            | Code::Shrd_rm32_r32_CL
-            | Code::Shrd_rm64_r64_CL
-    ) || matches!(
+    let immediate_zero_count = matches!(
         inst.code(),
         Code::Rol_rm8_imm8
             | Code::Ror_rm8_imm8
@@ -11292,7 +11274,55 @@ fn has_runtime_dependent_flag_semantics(inst: &Instruction) -> bool {
                 | Code::Scasd_EAX_m32
                 | Code::Scasq_RAX_m64
         );
-    variable_count || conditional_string_compare
+    has_variable_count_shift_rotate(inst) || immediate_zero_count || conditional_string_compare
+}
+
+fn runtime_dependent_undefined_flags(inst: &Instruction) -> u32 {
+    if has_variable_count_shift_rotate(inst) {
+        RflagsBits::OF & tracked_flag_bits()
+    } else {
+        0
+    }
+}
+
+fn has_variable_count_shift_rotate(inst: &Instruction) -> bool {
+    matches!(
+        inst.code(),
+        Code::Rol_rm8_CL
+            | Code::Ror_rm8_CL
+            | Code::Rcl_rm8_CL
+            | Code::Rcr_rm8_CL
+            | Code::Shl_rm8_CL
+            | Code::Shr_rm8_CL
+            | Code::Sar_rm8_CL
+            | Code::Rol_rm16_CL
+            | Code::Rol_rm32_CL
+            | Code::Rol_rm64_CL
+            | Code::Ror_rm16_CL
+            | Code::Ror_rm32_CL
+            | Code::Ror_rm64_CL
+            | Code::Rcl_rm16_CL
+            | Code::Rcl_rm32_CL
+            | Code::Rcl_rm64_CL
+            | Code::Rcr_rm16_CL
+            | Code::Rcr_rm32_CL
+            | Code::Rcr_rm64_CL
+            | Code::Shl_rm16_CL
+            | Code::Shl_rm32_CL
+            | Code::Shl_rm64_CL
+            | Code::Shr_rm16_CL
+            | Code::Shr_rm32_CL
+            | Code::Shr_rm64_CL
+            | Code::Sar_rm16_CL
+            | Code::Sar_rm32_CL
+            | Code::Sar_rm64_CL
+            | Code::Shld_rm16_r16_CL
+            | Code::Shld_rm32_r32_CL
+            | Code::Shld_rm64_r64_CL
+            | Code::Shrd_rm16_r16_CL
+            | Code::Shrd_rm32_r32_CL
+            | Code::Shrd_rm64_r64_CL
+    )
 }
 
 fn has_undefined_result(inst: &Instruction, init_rcx: u64) -> bool {
@@ -20647,6 +20677,31 @@ mod tests {
             analyze_program_flags(&[shift]).expect("runtime-count shift mask"),
             rflags_bits_to_mask(undefined)
         );
+    }
+
+    #[test]
+    fn mid_block_fault_mask_uses_actual_fault_prefix() {
+        let program = [
+            0x48, 0x8d, 0xba, 0x11, 0xc7, 0x86, 0xc2, 0xff, 0xc8, 0x49, 0xc1, 0xf2, 0x4d, 0x40,
+            0x0f, 0x9a, 0xc7, 0x35, 0xb2, 0x0c, 0x09, 0x50, 0xc0, 0xea, 0xe5, 0x48, 0x8d, 0x8a,
+            0x83, 0x34, 0x01, 0xed, 0xc1, 0xc0, 0x02, 0xff, 0xc0, 0x52, 0x41, 0xd3, 0xf2, 0x48,
+            0xf7, 0x5c, 0x1c, 0xec, 0xf7, 0xd8, 0x80, 0xc1, 0x15, 0xd1, 0xc8, 0x2b, 0x4c, 0x1c,
+            0xee,
+        ];
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            ..TestRequest::default()
+        };
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+
+        let mask = fault_undefined_flags_mask_for_request_rip(
+            &request,
+            guest_encode_rip(request.guest_mode) + 0x29,
+        )
+        .expect("fault prefix mask");
+
+        assert_ne!(mask & rflags_bits_to_mask(RflagsBits::OF), 0);
     }
 
     #[test]

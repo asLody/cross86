@@ -2881,12 +2881,14 @@ fn replay_request(path: &Path, cli: &Cli, guest_mode: GuestMode, disasm: &Option
         };
         canonicalize_x87_busy_bit_for_case(&case, &mut cross86_resp);
         canonicalize_x87_busy_bit_for_case(&case, &mut ref_resp);
+        let fault_undefined_flags_mask =
+            fault_undefined_flags_mask_for_responses(&case, &cross86_resp, &ref_resp);
         let mismatches = compare::compare(
             guest_mode,
             &cross86_resp,
             &ref_resp,
             case.undefined_flags_mask,
-            case.fault_undefined_flags_mask,
+            fault_undefined_flags_mask,
             request.mem_len as usize,
         );
         let ref_runtime = runner.runtime(guest_mode);
@@ -3177,12 +3179,14 @@ fn replay_corpus_mode(
             runner.canonicalize_response(guest_mode, &mut reference);
             canonicalize_x87_busy_bit_for_case(case, &mut cross86);
             canonicalize_x87_busy_bit_for_case(case, &mut reference);
+            let fault_undefined_flags_mask =
+                fault_undefined_flags_mask_for_responses(case, &cross86, &reference);
             let mismatches = compare::compare(
                 guest_mode,
                 &cross86,
                 &reference,
                 case.undefined_flags_mask,
-                case.fault_undefined_flags_mask,
+                fault_undefined_flags_mask,
                 case.request.mem_len as usize,
             );
             if mismatch_is_acceptable(runtime, case, &cross86, &reference, &mismatches) {
@@ -3621,6 +3625,25 @@ fn mismatch_is_acceptable(
         || acceptable_reference_faulting_zero_effective_rotate_mismatch(case, mismatches)
         || acceptable_reference_faulting_zero_effective_shift_mismatch(case, mismatches)
         || acceptable_fxsave_pointer_mismatch(case, mismatches)
+}
+
+fn fault_undefined_flags_mask_for_responses(
+    case: &generate::GeneratedCase,
+    cross86_resp: &TestResponse,
+    ref_resp: &TestResponse,
+) -> u64 {
+    if cross86_resp.faulted
+        && ref_resp.faulted
+        && cross86_resp.fault_rip == ref_resp.fault_rip
+        && let Some(mask) = generate::fault_undefined_flags_mask_for_request_rip(
+            &case.request,
+            cross86_resp.fault_rip,
+        )
+    {
+        mask
+    } else {
+        case.fault_undefined_flags_mask
+    }
 }
 
 fn format_invariant_report(violations: &[invariants::InvariantViolation]) -> String {
