@@ -3,7 +3,7 @@ use aarch64_ir::{
 };
 use iced_x86::{Code, OpKind, Register};
 
-use crate::LiftError;
+use crate::{DescriptorTableSem, LiftError};
 
 use super::super::context::LiftCtx;
 use super::super::operand::{Destination, access_size};
@@ -86,11 +86,22 @@ impl LiftCtx<'_, '_> {
 
     pub(super) fn store_descriptor_table(
         &mut self,
-        base_size: AccessSize,
+        semantic: DescriptorTableSem,
     ) -> Result<(), LiftError> {
         self.require_operands(1)?;
+        let (base_size, limit, base) = match semantic {
+            // Keep descriptor tables in the conventional x86 kernel ranges.
+            // Software probes use these values to distinguish a supported x86
+            // environment from an all-zero stub.
+            DescriptorTableSem::Gdt32 => (AccessSize::Dword, 0_u16, 0xfffe_0000_u64),
+            DescriptorTableSem::Idt32 => (AccessSize::Dword, 0x0fff_u16, 0_u64),
+            DescriptorTableSem::Gdt64 => (AccessSize::Qword, 0_u16, 0xffff_ffff_fffe_0000_u64),
+            DescriptorTableSem::Idt64 => (AccessSize::Qword, 0x0fff_u16, 0xffff_fe00_0000_0000_u64),
+        };
         let address = self.effective_address(0)?;
-        let limit = self.block.immediate(self.source, Type::I16, 0)?;
+        let limit = self
+            .block
+            .immediate(self.source, Type::I16, u64::from(limit))?;
         let limit_address = self.temporal_address_mode(address, AccessSize::Word)?;
         self.block.store_mem(
             self.source,
@@ -106,7 +117,7 @@ impl LiftCtx<'_, '_> {
             AccessSize::Qword => Type::I64,
             _ => return self.unsupported(),
         };
-        let base = self.block.immediate(self.source, base_ty, 0)?;
+        let base = self.block.immediate(self.source, base_ty, base)?;
         let base_address = self.temporal_address_mode(base_address, base_size)?;
         self.block
             .store_mem(

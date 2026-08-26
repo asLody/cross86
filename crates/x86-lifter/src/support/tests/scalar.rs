@@ -1,6 +1,6 @@
 use super::*;
 use crate::support::is_terminator;
-use crate::{AdxSem, BitTestSem, TimestampSem};
+use crate::{AdxSem, BitTestSem, DescriptorTableSem, TimestampSem};
 
 #[test]
 fn classifies_scalar_and_control_families_exactly() {
@@ -389,23 +389,26 @@ fn classifies_scalar_and_control_families_exactly() {
     for code in [Code::Wrssd_m32_r32, Code::Wrssq_m64_r64] {
         assert_eq!(instruction_class(code), InstClass::Mov);
     }
-    for code in [
-        Code::Sgdt_m1632_16,
-        Code::Sgdt_m1632,
-        Code::Sidt_m1632_16,
-        Code::Sidt_m1632,
-    ] {
+    for code in [Code::Sgdt_m1632_16, Code::Sgdt_m1632] {
         assert_eq!(
             instruction_class(code),
-            InstClass::DescriptorTableStore(aarch64_ir::AccessSize::Dword)
+            InstClass::DescriptorTableStore(DescriptorTableSem::Gdt32)
         );
     }
-    for code in [Code::Sgdt_m1664, Code::Sidt_m1664] {
+    for code in [Code::Sidt_m1632_16, Code::Sidt_m1632] {
         assert_eq!(
             instruction_class(code),
-            InstClass::DescriptorTableStore(aarch64_ir::AccessSize::Qword)
+            InstClass::DescriptorTableStore(DescriptorTableSem::Idt32)
         );
     }
+    assert_eq!(
+        instruction_class(Code::Sgdt_m1664),
+        InstClass::DescriptorTableStore(DescriptorTableSem::Gdt64)
+    );
+    assert_eq!(
+        instruction_class(Code::Sidt_m1664),
+        InstClass::DescriptorTableStore(DescriptorTableSem::Idt64)
+    );
     for code in [
         Code::Lsl_r16_rm16,
         Code::Lsl_r32_r32m16,

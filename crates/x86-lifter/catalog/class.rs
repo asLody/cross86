@@ -188,6 +188,7 @@ semantic_enums! {
     X87StackSem { Exchange, Free, FreePop, Increment, Decrement }
     X87UnarySem { Negate, Absolute }
     TimestampSem { Counter, CounterAux }
+    DescriptorTableSem { Gdt32, Idt32, Gdt64, Idt64 }
     VectorTestSem { AllBits, Sign32, Sign64 }
 }
 
@@ -481,7 +482,7 @@ instruction_classes! {
         VectorShift(aarch64_ir::VectorShiftOp),
         VectorVariableShift(aarch64_ir::VectorShiftOp),
         Prefetch(aarch64_ir::PrefetchKind),
-        DescriptorTableStore(aarch64_ir::AccessSize),
+        DescriptorTableStore(DescriptorTableSem),
         StringLoad(aarch64_ir::AccessSize),
         StringStore(aarch64_ir::AccessSize),
         StringCopy(aarch64_ir::AccessSize),

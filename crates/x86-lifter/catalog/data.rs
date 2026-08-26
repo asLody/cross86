@@ -1,6 +1,8 @@
 use iced_x86::{Code, Mnemonic, OpCodeOperandKind};
 
-use super::{InstClass, LegacyAdjustSem, TimestampSem, X87LoadSem, operands::Operands};
+use super::{
+    DescriptorTableSem, InstClass, LegacyAdjustSem, TimestampSem, X87LoadSem, operands::Operands,
+};
 
 pub(super) fn classify(
     code: Code,
@@ -16,12 +18,14 @@ pub(super) fn classify(
         return Some(ReadSegmentSelector);
     }
     match code {
-        Code::Sgdt_m1632_16 | Code::Sgdt_m1632 | Code::Sidt_m1632_16 | Code::Sidt_m1632 => {
-            return Some(DescriptorTableStore(aarch64_ir::AccessSize::Dword));
+        Code::Sgdt_m1632_16 | Code::Sgdt_m1632 => {
+            return Some(DescriptorTableStore(DescriptorTableSem::Gdt32));
         }
-        Code::Sgdt_m1664 | Code::Sidt_m1664 => {
-            return Some(DescriptorTableStore(aarch64_ir::AccessSize::Qword));
+        Code::Sidt_m1632_16 | Code::Sidt_m1632 => {
+            return Some(DescriptorTableStore(DescriptorTableSem::Idt32));
         }
+        Code::Sgdt_m1664 => return Some(DescriptorTableStore(DescriptorTableSem::Gdt64)),
+        Code::Sidt_m1664 => return Some(DescriptorTableStore(DescriptorTableSem::Idt64)),
         Code::Lsl_r16_rm16 | Code::Lsl_r32_r32m16 | Code::Lsl_r64_r64m16 => {
             return Some(LoadSegmentLimit);
         }

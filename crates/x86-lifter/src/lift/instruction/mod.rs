@@ -29,7 +29,7 @@ pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
         InstClass::Umwait => ctx.umwait(),
         InstClass::Tpause => ctx.tpause(),
         InstClass::ReadShadowStackPointer => ctx.read_shadow_stack_pointer(),
-        InstClass::DescriptorTableStore(size) => ctx.store_descriptor_table(size),
+        InstClass::DescriptorTableStore(semantic) => ctx.store_descriptor_table(semantic),
         InstClass::Lea => ctx.lea(),
         InstClass::Mov => ctx.mov(),
         InstClass::ReadSegmentSelector => ctx.read_segment_selector(),
