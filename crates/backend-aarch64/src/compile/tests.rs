@@ -139,6 +139,35 @@ fn lift_with(bytes: &[u8], options: TranslationOptions) -> aarch64_ir::SuperBloc
         .unwrap_or_else(|error| panic!("production lifting failed: {error}"))
 }
 
+#[test]
+fn canonical_address_fault_policy_controls_memory_guards() {
+    let bytes = [
+        0x48, 0x89, 0x18, // mov [rax],rbx
+        0x0f, 0x0b, // ud2
+    ];
+    let strict = lift_with(&bytes, TranslationOptions::default());
+    let mut semantics = crate::SemanticPolicy::precise();
+    semantics.fault_noncanonical_addresses = false;
+    let hybrid = lift_with(
+        &bytes,
+        TranslationOptions {
+            semantics,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(
+        strict
+            .instructions()
+            .any(|(_, instruction)| instruction.opcode() == Opcode::TrapIf)
+    );
+    assert!(
+        hybrid
+            .instructions()
+            .all(|(_, instruction)| instruction.opcode() != Opcode::TrapIf)
+    );
+}
+
 fn compile_error(bytes: &[u8]) -> crate::BackendError {
     let rip = 0x1000;
     let backend = Aarch64Backend::new(

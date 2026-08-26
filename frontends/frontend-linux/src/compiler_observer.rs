@@ -327,6 +327,9 @@ impl CompilerObserver {
                 fixed_tsc: options.fixed_tsc,
                 strict_simd_alignment: options.strict_simd_alignment,
                 precise_faults: options.semantics.precise_faults,
+                allow_noncanonical_addresses: !options
+                    .semantics
+                    .fault_noncanonical_addresses,
                 fuse_memory_across_instructions: options.semantics.fuse_memory_across_instructions,
                 callret_guard_pages: options.callret_guard_pages,
                 interrupt_polling: options.interrupt_polling,

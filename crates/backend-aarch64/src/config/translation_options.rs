@@ -201,6 +201,9 @@ impl TscClock {
 pub struct SemanticPolicy {
     /// Preserve the complete guest state expected at synchronous fault boundaries.
     pub precise_faults: bool,
+    /// Reject non-canonical x86-64 linear addresses before the host memory access.
+    /// Hybrid ABIs may disable this when x64 code is allowed to consume native pointers.
+    pub fault_noncanonical_addresses: bool,
     /// Publish the parity flag observed on current x86 hardware after IMUL.
     /// The architecture documents PF as undefined, so performance profiles may omit it.
     pub observed_imul_parity: bool,
@@ -222,6 +225,7 @@ impl SemanticPolicy {
     pub const fn default() -> Self {
         Self {
             precise_faults: false,
+            fault_noncanonical_addresses: true,
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
@@ -236,6 +240,7 @@ impl SemanticPolicy {
     pub const fn precise() -> Self {
         Self {
             precise_faults: true,
+            fault_noncanonical_addresses: true,
             observed_imul_parity: true,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
@@ -250,6 +255,7 @@ impl SemanticPolicy {
     pub const fn performance() -> Self {
         Self {
             precise_faults: false,
+            fault_noncanonical_addresses: true,
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: false,
             track_x87_exception_status: false,

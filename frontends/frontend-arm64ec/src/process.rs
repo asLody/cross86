@@ -100,7 +100,7 @@ pub fn initialize() -> &'static Process {
         let features = host_features();
         let platform = ntdll::code_heap_platform();
         let is_wine = ntdll::uses_wine_synchronous_notifications();
-        let options = translation_options();
+        let options = translation_options(is_wine);
         let perf_map = ntdll::environment_variable_is_one(&CROSS86_PERF_MAP_ENV);
         let transfer_log = ntdll::environment_variable_is_one(&CROSS86_TRANSFER_LOG_ENV);
         let mut backend = Aarch64Backend::new(features, options, platform);
@@ -267,14 +267,10 @@ const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
     }
 }
 
-fn translation_options() -> TranslationOptions {
-    let semantics = backend_aarch64::SemanticPolicy {
-        deliver_pending_x87_exceptions: false,
-        track_x87_exception_status: false,
-        ..backend_aarch64::SemanticPolicy::precise()
-    };
+fn translation_options(is_wine: bool) -> TranslationOptions {
+    let semantics = semantic_policy_for_platform(is_wine);
     TranslationOptions {
-        tso_mode: configured_tso_mode(),
+        tso_mode: configured_tso_mode(is_wine),
         tsc: configured_tsc_clock(semantics.scale_small_tsc),
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
@@ -286,8 +282,18 @@ fn translation_options() -> TranslationOptions {
     }
 }
 
-fn configured_tso_mode() -> TsoMode {
-    let is_wine = ntdll::uses_wine_synchronous_notifications();
+const fn semantic_policy_for_platform(is_wine: bool) -> backend_aarch64::SemanticPolicy {
+    backend_aarch64::SemanticPolicy {
+        deliver_pending_x87_exceptions: false,
+        track_x87_exception_status: false,
+        // Wine ARM64EC passes native AArch64 pointers through x64 code. Those
+        // pointers are host-addressable but need not obey x86-64 canonicality.
+        fault_noncanonical_addresses: !is_wine,
+        ..backend_aarch64::SemanticPolicy::precise()
+    }
+}
+
+fn configured_tso_mode(is_wine: bool) -> TsoMode {
     // Native Windows owns the process memory model. Wine exposes an explicit
     // negotiation API, so relaxed accesses are valid only when it succeeds.
     let hardware_tso = is_wine && ntdll::enable_wine_hardware_tso();
@@ -331,7 +337,8 @@ mod tests {
 
     use super::{
         ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES, ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES,
-        block_budget_for_platform, code_heap_config_for_platform, tso_mode_for_platform,
+        block_budget_for_platform, code_heap_config_for_platform, semantic_policy_for_platform,
+        tso_mode_for_platform,
     };
 
     #[test]
@@ -347,6 +354,12 @@ mod tests {
     #[test]
     fn native_windows_uses_its_process_memory_model() {
         assert_eq!(tso_mode_for_platform(false, false), TsoMode::Relaxed);
+    }
+
+    #[test]
+    fn wine_accepts_host_addressable_hybrid_pointers() {
+        assert!(!semantic_policy_for_platform(true).fault_noncanonical_addresses);
+        assert!(semantic_policy_for_platform(false).fault_noncanonical_addresses);
     }
 
     #[test]

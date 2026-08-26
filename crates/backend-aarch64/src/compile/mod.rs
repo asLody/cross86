@@ -256,6 +256,9 @@ impl<'ctx> BlockCompiler<'ctx> {
                 memory_order: self.memory_order(),
                 processor_id: options.tsc.aux,
                 precise_faults: options.semantics.precise_faults,
+                fault_noncanonical_addresses: options
+                    .semantics
+                    .fault_noncanonical_addresses,
                 observed_imul_parity: options.semantics.observed_imul_parity,
                 deliver_pending_x87_exceptions: options.semantics.deliver_pending_x87_exceptions,
                 strict_simd_alignment: options.strict_simd_alignment,

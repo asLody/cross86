@@ -503,7 +503,7 @@ impl LiftCtx<'_, '_> {
     }
 
     fn check_canonical_memory_address(&mut self, address: ValueId) -> Result<(), LiftError> {
-        if self.mode != GuestMode::X86_64 {
+        if self.mode != GuestMode::X86_64 || !self.fault_noncanonical_addresses {
             return Ok(());
         }
 
