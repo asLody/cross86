@@ -1193,6 +1193,10 @@ impl FlagState {
         count: ValueId,
         direction: aarch64_ir::RotateDirection,
     ) -> Result<(), LiftError> {
+        // RotateFlags materializes carry in the inverted host representation when
+        // count is non-zero. For count zero it intentionally skips the NZCV write,
+        // so normalize the existing carry first and keep the metadata consistent.
+        self.rectify_carry(block, source, true)?;
         block.rotate_flags(source, result, count, direction)?;
         self.cf_inverted = true;
         self.use_native_recovery();
