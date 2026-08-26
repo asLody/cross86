@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use backend_aarch64::{
-    Aarch64Backend, Aarch64CompileOutput, HostFeatures, RegisterConstraints, TsoMode,
+    Aarch64Backend, Aarch64CompileOutput, CompileObserver, CompileRecord, CompileTiming,
+    HostFeatures, RegisterConstraints, TsoMode,
 };
 use capstone::prelude::*;
 use clap::Parser;
@@ -101,10 +103,49 @@ struct BenchPass {
     body_bytes: u64,
     tail_bytes: u64,
     failed: u64,
+    timing: CompileTiming,
+}
+
+#[derive(Debug, Default)]
+struct BenchObserver {
+    timing: Mutex<CompileTiming>,
+}
+
+impl BenchObserver {
+    fn reset(&self) {
+        *self.timing.lock().unwrap_or_else(|err| err.into_inner()) = CompileTiming::default();
+    }
+
+    fn timing(&self) -> CompileTiming {
+        *self.timing.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+impl CompileObserver for BenchObserver {
+    fn wants_timing(&self) -> bool {
+        true
+    }
+
+    fn compiled(&self, record: CompileRecord<'_>) {
+        let Some(next) = record.timing else {
+            return;
+        };
+        let mut total = self.timing.lock().unwrap_or_else(|err| err.into_inner());
+        total.decode += next.decode;
+        total.lift += next.lift;
+        total.optimize += next.optimize;
+        total.codegen += next.codegen;
+        total.schedule += next.schedule;
+        total.allocation += next.allocation;
+        total.emission += next.emission;
+        total.retained_ir += next.retained_ir;
+        total.abi += next.abi;
+    }
 }
 
 fn run_bench(
     backend: &Aarch64Backend,
+    observer: &BenchObserver,
     frontend: &BinaryFrontend,
     starts: &[u64],
     guest_mode: GuestMode,
@@ -113,6 +154,7 @@ fn run_bench(
 ) -> Result<(), String> {
     let mut best: Option<BenchPass> = None;
     for _ in 0..passes.max(1) {
+        observer.reset();
         let mut pass = BenchPass::default();
         let start = std::time::Instant::now();
         for &rip in starts {
@@ -140,6 +182,7 @@ fn run_bench(
             }
         }
         pass.nanos = start.elapsed().as_nanos();
+        pass.timing = observer.timing();
         if best.is_none_or(|current| pass.nanos < current.nanos) {
             best = Some(pass);
         }
@@ -173,6 +216,15 @@ fn run_bench(
         100.0 * pass.tail_bytes as f64 / pass.host_bytes.max(1) as f64
     );
     println!("compile_ms     {millis:.2}");
+    let timing = pass.timing;
+    println!(
+        "stage_ticks    decode={} lift={} optimize={} codegen={} abi={}",
+        timing.decode, timing.lift, timing.optimize, timing.codegen, timing.abi
+    );
+    println!(
+        "codegen_ticks  schedule={} allocation={} emission={} retained_ir={}",
+        timing.schedule, timing.allocation, timing.emission, timing.retained_ir
+    );
     println!("ns_per_inst    {:.1}", pass.nanos as f64 / insts);
     println!("bytes_per_inst {:.2}", pass.host_bytes as f64 / insts);
     println!("insts_per_unit {:.2}", insts / pass.units.max(1) as f64);
@@ -398,8 +450,22 @@ fn run(cli: Cli) -> Result<(), String> {
     if cli.arm64ec_scratch_budget {
         backend = backend.with_register_constraints(RegisterConstraints::ARM64EC_SCRATCH_BUDGET);
     }
+    let bench_observer = cli.bench.map(|_| Arc::new(BenchObserver::default()));
+    if let Some(observer) = &bench_observer {
+        backend = backend.with_compile_observer(observer.clone());
+    }
     if let Some(passes) = cli.bench {
-        return run_bench(&backend, &frontend, &starts, guest_mode, &cli, passes);
+        return run_bench(
+            &backend,
+            bench_observer
+                .as_deref()
+                .unwrap_or_else(|| unreachable!("bench observer is installed with --bench")),
+            &frontend,
+            &starts,
+            guest_mode,
+            &cli,
+            passes,
+        );
     }
 
     let cs = Capstone::new()
