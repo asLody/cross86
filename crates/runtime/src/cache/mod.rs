@@ -100,6 +100,15 @@ impl UnitRecord {
             unit: self.unit.clone(),
         }
     }
+
+    #[must_use]
+    #[inline]
+    fn into_cached(self) -> CachedUnit {
+        CachedUnit {
+            domain: self.domain,
+            unit: self.unit,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -190,6 +199,12 @@ impl BlockCache {
         self.compile_gates[key.shard_hash() & (COMPILE_GATE_COUNT - 1)]
             .0
             .lock()
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn unit_count(&self) -> usize {
+        self.units.lock().len()
     }
 
     #[must_use]
@@ -483,9 +498,10 @@ impl BlockCache {
 
         let retired_units = {
             let mut units = self.units.lock();
-            let retired = units.values().map(UnitRecord::cached).collect::<Vec<_>>();
-            units.clear();
-            retired
+            units
+                .drain()
+                .map(|(_, record)| record.into_cached())
+                .collect::<Vec<_>>()
         };
 
         for shard in &self.shards {

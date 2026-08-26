@@ -58,8 +58,9 @@ const CROSS86_TRANSFER_LOG_ENV: [u16; 20] = [
     b'O' as u16,
     b'G' as u16,
 ];
-
-const ARM64EC_WINE_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
+const ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
+const ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES: usize = 64 * 1024 * 1024;
+const ARM64EC_WINE_MAX_CACHED_UNITS: usize = 256 * 1024;
 const ARM64EC_WINE_BLOCK_BUDGET: BlockBudget = BlockBudget {
     instruction_limit: 1024,
     block_limit: 256,
@@ -112,6 +113,7 @@ pub fn initialize() -> &'static Process {
         let code_heap = CodeHeap::new(code_heap_config_for_platform(is_wine), platform);
         let engine_config = EngineConfig::default()
             .with_block_budget(block_budget_for_platform(is_wine))
+            .with_max_cached_units(max_cached_units_for_platform(is_wine))
             .with_smc_platform(ntdll::smc_platform());
         let mut engine = Engine::new(
             Arc::clone(&backend),
@@ -235,13 +237,13 @@ impl Process {
 
 fn code_heap_config_for_platform(is_wine: bool) -> CodeHeapConfig {
     if is_wine {
-        // Wine's ARM64EC executable-code VADs are committed at coarse granularity:
-        // committing one page can make the whole VAD resident. Keep slabs small so
-        // large games with heavy cold-start compilation do not amplify hundreds of
-        // MiB of emitted code into multi-GiB RSS spikes.
+        // Wine tracks committed executable-code VADs in the same address-space
+        // queries guest runtimes use for VirtualQuery. Start small to avoid
+        // overcommitting tiny programs, then grow slabs so large games do not
+        // create thousands of code VADs during cold-start compilation.
         CodeHeapConfig {
-            initial_capacity_bytes: ARM64EC_WINE_CODE_HEAP_REGION_BYTES,
-            max_capacity_bytes: ARM64EC_WINE_CODE_HEAP_REGION_BYTES,
+            initial_capacity_bytes: ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES,
+            max_capacity_bytes: ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES,
             entry_align_bytes: CodeHeapConfig::default().entry_align_bytes,
         }
     } else {
@@ -254,6 +256,14 @@ const fn block_budget_for_platform(is_wine: bool) -> BlockBudget {
         ARM64EC_WINE_BLOCK_BUDGET
     } else {
         BlockBudget::DEFAULT
+    }
+}
+
+const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
+    if is_wine {
+        Some(ARM64EC_WINE_MAX_CACHED_UNITS)
+    } else {
+        None
     }
 }
 
@@ -270,6 +280,7 @@ fn translation_options() -> TranslationOptions {
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
         callret_guard_pages: true,
+        dynamic_unaligned_tso_patches: false,
         semantics,
         ..TranslationOptions::default()
     }
@@ -319,7 +330,8 @@ mod tests {
     use runtime::code::CodeHeapConfig;
 
     use super::{
-        ARM64EC_WINE_CODE_HEAP_REGION_BYTES, code_heap_config_for_platform, tso_mode_for_platform,
+        ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES, ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES,
+        code_heap_config_for_platform, tso_mode_for_platform,
     };
 
     #[test]
@@ -338,15 +350,15 @@ mod tests {
     }
 
     #[test]
-    fn wine_uses_small_code_heap_regions() {
+    fn wine_code_heap_starts_small_and_grows() {
         let config = code_heap_config_for_platform(true);
         assert_eq!(
             config.initial_capacity_bytes,
-            ARM64EC_WINE_CODE_HEAP_REGION_BYTES
+            ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES
         );
         assert_eq!(
             config.max_capacity_bytes,
-            ARM64EC_WINE_CODE_HEAP_REGION_BYTES
+            ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES
         );
     }
 

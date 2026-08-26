@@ -430,6 +430,7 @@ where
         strategy: ResolveStrategy,
     ) -> Result<BlockOrigin, EngineError<B::Error>> {
         loop {
+            self.enforce_cache_capacity();
             let cache_generation = self.cache.generation();
 
             // Cached units were validated before publication and invalidation takes
@@ -537,6 +538,16 @@ where
             };
             return Ok(BlockOrigin::Compiled(primary_block));
         }
+    }
+
+    fn enforce_cache_capacity(&self) {
+        let Some(max_cached_units) = self.config.max_cached_units else {
+            return;
+        };
+        if max_cached_units == 0 || self.cache.unit_count() < max_cached_units {
+            return;
+        }
+        let _ = self.invalidate_all();
     }
 }
 

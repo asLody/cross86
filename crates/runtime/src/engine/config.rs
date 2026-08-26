@@ -8,6 +8,7 @@ pub struct EngineConfig {
     pub(super) domain: CacheDomain,
     pub(super) cache: CacheConfig,
     pub(super) block_budget: BlockBudget,
+    pub(super) max_cached_units: Option<usize>,
     pub(super) block_link_enabled: bool,
     pub(super) smc_platform: Option<SmcPlatform>,
 }
@@ -17,6 +18,7 @@ impl PartialEq for EngineConfig {
         self.domain == other.domain
             && self.cache == other.cache
             && self.block_budget == other.block_budget
+            && self.max_cached_units == other.max_cached_units
             && self.block_link_enabled == other.block_link_enabled
     }
 }
@@ -30,6 +32,7 @@ impl Default for EngineConfig {
             domain: CacheDomain::default(),
             cache: CacheConfig::default(),
             block_budget: BlockBudget::DEFAULT,
+            max_cached_units: None,
             block_link_enabled: true,
             smc_platform: None,
         }
@@ -55,6 +58,13 @@ impl EngineConfig {
     #[inline]
     pub const fn with_block_budget(mut self, block_budget: BlockBudget) -> Self {
         self.block_budget = block_budget;
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_max_cached_units(mut self, units: Option<usize>) -> Self {
+        self.max_cached_units = units;
         self
     }
 
@@ -88,6 +98,12 @@ impl EngineConfig {
     #[inline]
     pub const fn block_budget(&self) -> BlockBudget {
         self.block_budget
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn max_cached_units(&self) -> Option<usize> {
+        self.max_cached_units
     }
 
     #[must_use]
