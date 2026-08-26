@@ -680,7 +680,8 @@ CheckCall:
   b.hs cross86_check_call_end
   adrp x17, NtDllRedirectionLUT
   ldr x17, [x17, :lo12:NtDllRedirectionLUT]
-  ldr w11, [x17, x16, lsl #2]
-  add x11, x11, x9
+  ldr w16, [x17, x16, lsl #2]
+  cbz w16, cross86_check_call_end
+  add x11, x16, x9
 cross86_check_call_end:
   ret
