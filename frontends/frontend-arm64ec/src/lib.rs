@@ -18,6 +18,7 @@ mod exception;
 mod exception_resume;
 mod exports;
 mod failure;
+mod image_identity;
 mod memory;
 mod memory_events;
 mod ntdll;
