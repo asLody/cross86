@@ -271,6 +271,25 @@ fn publish_and_lookup_round_trip() {
 }
 
 #[test]
+fn shard_stamp_tracks_entry_publication_and_removal() {
+    let cache = BlockCache::default();
+    let key = sample_key(0x1800);
+    let (missing, empty_stamp) = cache.lookup_stamped(key);
+    assert!(missing.is_none());
+
+    let block = sample_block(1, key.guest_rip, key.guest_rip + 2);
+    let _ = cache.publish_unit(key.domain, sample_unit(block, &[]));
+    assert!(!cache.stamp_is_current(key, empty_stamp));
+
+    let (entry, live_stamp) = cache.lookup_stamped(key);
+    assert_eq!(entry.map(|entry| entry.block), Some(block));
+    assert!(cache.stamp_is_current(key, live_stamp));
+
+    assert!(cache.remove_unit_for_entry(key).is_some());
+    assert!(!cache.stamp_is_current(key, live_stamp));
+}
+
+#[test]
 fn units_with_same_guest_start_are_separated_by_domain() {
     let cache = BlockCache::default();
     let x64_domain = sample_key(0x1000).domain;

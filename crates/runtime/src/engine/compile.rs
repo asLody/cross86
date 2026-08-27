@@ -6,7 +6,7 @@ use crate::backend::{
     ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
-use crate::cache::CacheKey;
+use crate::cache::{CacheKey, CacheStamp};
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
 use crate::sync::SpinMutex;
@@ -76,7 +76,10 @@ pub(super) struct PublishedUnit {
 /// The publication outcome of one freshly compiled unit.
 pub(super) enum UnitPublishOutcome {
     /// The unit entered the cache and downstream consumers were notified.
-    Inserted { primary_block: CompiledBlock },
+    Inserted {
+        primary_block: CompiledBlock,
+        stamp: CacheStamp,
+    },
     /// The cache kept an existing preferred unit for this primary RIP.
     KeptExisting { existing_primary: CompiledBlock },
     /// Guest code changed while this unit was being compiled.
@@ -441,6 +444,9 @@ where
         self.backend
             .on_block_published(compiled, primary_entry_addr);
         Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
-        Ok(UnitPublishOutcome::Inserted { primary_block })
+        Ok(UnitPublishOutcome::Inserted {
+            primary_block,
+            stamp: publish_result.stamp,
+        })
     }
 }

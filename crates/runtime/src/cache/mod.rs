@@ -71,6 +71,9 @@ pub(crate) enum EntryCompilePressure {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CacheStamp(usize);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CacheConfig {
     pub shard_count: usize,
 }
@@ -152,13 +155,26 @@ struct CacheShard {
 }
 
 #[repr(align(64))]
-#[derive(Debug, Default)]
-struct CacheShardSlot(RwLock<CacheShard>);
+#[derive(Debug)]
+struct CacheShardSlot {
+    lock: RwLock<CacheShard>,
+    version: AtomicUsize,
+}
+
+impl Default for CacheShardSlot {
+    fn default() -> Self {
+        Self {
+            lock: RwLock::new(CacheShard::default()),
+            version: AtomicUsize::new(0),
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PublishUnitResult {
     pub primary: CachedEntrypoint,
     pub inserted: bool,
+    pub(crate) stamp: CacheStamp,
 }
 
 #[derive(Debug)]
@@ -260,32 +276,48 @@ impl BlockCache {
     #[must_use]
     #[inline]
     pub fn lookup(&self, key: CacheKey) -> Option<CachedEntrypoint> {
-        self.with_lookup(key, core::convert::identity)
+        self.lookup_stamped(key).0
     }
 
-    /// Runs `inspect` while publication and retirement are excluded from this
-    /// key's shard. This lets callers validate an entry and publish a derived
-    /// thread-local cache value without a stale-update window.
-    pub(crate) fn with_lookup<R>(
-        &self,
-        key: CacheKey,
-        inspect: impl FnOnce(Option<CachedEntrypoint>) -> R,
-    ) -> R {
-        let shard = self.shards[self.shard_index(key)].0.read();
+    #[must_use]
+    pub(crate) fn lookup_stamped(&self, key: CacheKey) -> (Option<CachedEntrypoint>, CacheStamp) {
+        let slot = &self.shards[self.shard_index(key)];
+        let shard = slot.lock.read();
         let entry = shard
             .entries
             .get(&key)
             .and_then(|entries| preferred_lookup_entry(key, entries));
-        inspect(entry)
+        let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
+        (entry, stamp)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn stamp_is_current(&self, key: CacheKey, stamp: CacheStamp) -> bool {
+        self.shards[self.shard_index(key)]
+            .version
+            .load(AtomicOrdering::Acquire)
+            == stamp.0
     }
 
     #[must_use]
     pub fn lookup_direct_link_target(&self, key: CacheKey) -> Option<CachedEntrypoint> {
-        let shard = self.shards[self.shard_index(key)].0.read();
-        shard
+        self.lookup_direct_link_target_stamped(key).0
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_direct_link_target_stamped(
+        &self,
+        key: CacheKey,
+    ) -> (Option<CachedEntrypoint>, CacheStamp) {
+        let slot = &self.shards[self.shard_index(key)];
+        let shard = slot.lock.read();
+        let entry = shard
             .entries
             .get(&key)
-            .and_then(|entries| preferred_direct_link_entry(key, entries))
+            .and_then(|entries| preferred_direct_link_entry(key, entries));
+        let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
+        (entry, stamp)
     }
 
     #[must_use]
@@ -293,7 +325,7 @@ impl BlockCache {
         &self,
         key: CacheKey,
     ) -> (Option<CachedEntrypoint>, Option<CachedEntrypoint>) {
-        let shard = self.shards[self.shard_index(key)].0.read();
+        let shard = self.shards[self.shard_index(key)].lock.read();
         shard
             .entries
             .get(&key)
@@ -396,7 +428,8 @@ impl BlockCache {
         };
 
         let mut units = self.units.lock();
-        if let Some(existing_primary) = self.lookup_locked(primary_key)
+        let (existing_primary, existing_stamp) = self.lookup_stamped(primary_key);
+        if let Some(existing_primary) = existing_primary
             && existing_primary.unit_guest_start == unit.guest_start()
         {
             let existing_unit_key = CacheKey {
@@ -409,6 +442,7 @@ impl BlockCache {
                         PublishUnitResult {
                             primary: existing_primary,
                             inserted: false,
+                            stamp: existing_stamp,
                         },
                         Vec::new(),
                     ));
@@ -435,7 +469,7 @@ impl BlockCache {
                 guest_rip: new_entry.guest_start,
                 domain,
             };
-            let shard = self.shards[self.shard_index(key)].0.read();
+            let shard = self.shards[self.shard_index(key)].lock.read();
             let Some(entries) = shard.entries.get(&key) else {
                 return;
             };
@@ -538,7 +572,8 @@ impl BlockCache {
                 guest_rip: entry.guest_start,
                 domain,
             };
-            let mut shard = self.shards[self.shard_index(key)].0.write();
+            let slot = &self.shards[self.shard_index(key)];
+            let mut shard = slot.lock.write();
             shard
                 .entries
                 .entry(key)
@@ -547,6 +582,7 @@ impl BlockCache {
                     block: entry,
                     unit_guest_start,
                 });
+            slot.version.fetch_add(1, AtomicOrdering::Release);
         };
         if let Some(entry) = single_new_entry {
             publish_entry(entry);
@@ -555,11 +591,17 @@ impl BlockCache {
                 publish_entry(entry);
             }
         }
+        let primary_stamp = CacheStamp(
+            self.shards[self.shard_index(primary_key)]
+                .version
+                .load(AtomicOrdering::Relaxed),
+        );
 
         Some((
             PublishUnitResult {
                 primary,
                 inserted: true,
+                stamp: primary_stamp,
             },
             retired_units,
         ))
@@ -593,7 +635,9 @@ impl BlockCache {
         };
 
         for shard in &self.shards {
-            shard.0.write().entries.clear();
+            let mut entries = shard.lock.write();
+            entries.entries.clear();
+            shard.version.fetch_add(1, AtomicOrdering::Release);
         }
         self.unit_order.lock().entries.clear();
         self.cover_pages.lock().clear();
@@ -753,7 +797,7 @@ impl BlockCache {
     #[must_use]
     #[inline]
     fn lookup_locked(&self, key: CacheKey) -> Option<CachedEntrypoint> {
-        let shard = self.shards[self.shard_index(key)].0.read();
+        let shard = self.shards[self.shard_index(key)].lock.read();
         shard
             .entries
             .get(&key)
@@ -785,7 +829,8 @@ impl BlockCache {
         let record = units.remove(&unit_key)?;
         self.remove_cover_records_for_unit(record.domain, &record.unit);
         for key in &*record.entry_keys {
-            let mut shard = self.shards[self.shard_index(*key)].0.write();
+            let slot = &self.shards[self.shard_index(*key)];
+            let mut shard = slot.lock.write();
             let mut remove_key = false;
             if let Some(entries) = shard.entries.get_mut(key) {
                 entries.retain(|entry| entry.unit_guest_start != unit_key.guest_rip);
@@ -794,6 +839,7 @@ impl BlockCache {
             if remove_key {
                 shard.entries.remove(key);
             }
+            slot.version.fetch_add(1, AtomicOrdering::Release);
         }
         Some(record.into_cached())
     }

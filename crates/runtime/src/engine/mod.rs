@@ -5,7 +5,7 @@ use crate::backend::{
     Backend, CacheDomain, CompileRequest, Frontend, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, ExitRecord};
-use crate::cache::{BlockCache, CacheKey, CachedEntrypoint, EntryCompilePressure};
+use crate::cache::{BlockCache, CacheKey, CacheStamp, CachedEntrypoint, EntryCompilePressure};
 use crate::callret::{CallRetStack, CallRetStackHandle};
 use crate::code_heap::{CodeHeap, CodeHeapError};
 use crate::context::GuestContext;
@@ -59,6 +59,47 @@ impl BlockOrigin {
             Self::Cached(entry) => entry.block,
             Self::Compiled(block) => block,
         }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ResolvedBlock {
+    origin: BlockOrigin,
+    stamp: Option<CacheStamp>,
+}
+
+impl ResolvedBlock {
+    #[must_use]
+    #[inline]
+    const fn cached(entry: CachedEntrypoint, stamp: CacheStamp) -> Self {
+        Self {
+            origin: BlockOrigin::Cached(entry),
+            stamp: Some(stamp),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    const fn compiled(block: CompiledBlock, stamp: CacheStamp) -> Self {
+        Self {
+            origin: BlockOrigin::Compiled(block),
+            stamp: Some(stamp),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    const fn unstamped(origin: BlockOrigin) -> Self {
+        Self {
+            origin,
+            stamp: None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    const fn into_block(self) -> CompiledBlock {
+        self.origin.into_block()
     }
 }
 
@@ -450,6 +491,7 @@ where
             budget,
             ResolveStrategy::ExactResume,
         )
+        .map(|resolved| resolved.origin)
     }
 
     fn resolve_block_for_budget(
@@ -459,7 +501,7 @@ where
         context: TranslationContext,
         budget: BlockBudget,
         strategy: ResolveStrategy,
-    ) -> Result<BlockOrigin, EngineError<B::Error>> {
+    ) -> Result<ResolvedBlock, EngineError<B::Error>> {
         loop {
             let cache_generation = self.cache.generation();
             let compile_sequence = self.cache.compile_sequence(key);
@@ -467,15 +509,17 @@ where
             // Shards protect each lookup and the generation rejects an invalidation
             // spanning it. Execution and link publication perform their own guarded
             // revalidation, so resolution does not join the contended global readers.
-            let cached_entry = match strategy {
-                ResolveStrategy::ExactResume => self.cache.lookup(key),
-                ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+            let (cached_entry, cache_stamp) = match strategy {
+                ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
+                ResolveStrategy::DirectLinkTarget => {
+                    self.cache.lookup_direct_link_target_stamped(key)
+                }
             };
             if self.cache.generation() != cache_generation {
                 continue;
             }
             if let Some(entry) = cached_entry {
-                return Ok(BlockOrigin::Cached(entry));
+                return Ok(ResolvedBlock::cached(entry, cache_stamp));
             }
 
             let _compile_guard = self.cache.compile_guard(key);
@@ -487,15 +531,17 @@ where
                 continue;
             }
             if self.cache.compile_sequence(key) != compile_sequence {
-                let cached_entry = match strategy {
-                    ResolveStrategy::ExactResume => self.cache.lookup(key),
-                    ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+                let (cached_entry, cache_stamp) = match strategy {
+                    ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
+                    ResolveStrategy::DirectLinkTarget => {
+                        self.cache.lookup_direct_link_target_stamped(key)
+                    }
                 };
                 if self.cache.generation() != cache_generation {
                     continue;
                 }
                 if let Some(entry) = cached_entry {
-                    return Ok(BlockOrigin::Cached(entry));
+                    return Ok(ResolvedBlock::cached(entry, cache_stamp));
                 }
             }
 
@@ -532,15 +578,17 @@ where
                     });
             self.reuse_smc_code(key, code_validation);
 
-            let cached_entry = match strategy {
-                ResolveStrategy::ExactResume => self.cache.lookup(key),
-                ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+            let (cached_entry, cache_stamp) = match strategy {
+                ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
+                ResolveStrategy::DirectLinkTarget => {
+                    self.cache.lookup_direct_link_target_stamped(key)
+                }
             };
             if self.cache.generation() != cache_generation {
                 continue;
             }
             if let Some(entry) = cached_entry {
-                return Ok(BlockOrigin::Cached(entry));
+                return Ok(ResolvedBlock::cached(entry, cache_stamp));
             }
             let entry_pressure = self
                 .cache
@@ -568,24 +616,32 @@ where
                 code_validation,
                 cache_generation,
             )?;
-            let primary_block = match outcome {
+            match outcome {
                 UnitPublishOutcome::Invalidated => continue,
                 UnitPublishOutcome::KeptExisting { existing_primary } => {
-                    let entry = match strategy {
-                        ResolveStrategy::ExactResume => self.cache.lookup(key),
+                    let (entry, cache_stamp) = match strategy {
+                        ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
                         ResolveStrategy::DirectLinkTarget => {
-                            self.cache.lookup_direct_link_target(key)
+                            self.cache.lookup_direct_link_target_stamped(key)
                         }
                     };
-                    let entry = entry.unwrap_or(CachedEntrypoint {
-                        block: existing_primary,
-                        unit_guest_start: existing_primary.guest_start,
-                    });
-                    return Ok(BlockOrigin::Cached(entry));
+                    if let Some(entry) = entry {
+                        return Ok(ResolvedBlock::cached(entry, cache_stamp));
+                    }
+                    return Ok(ResolvedBlock::unstamped(BlockOrigin::Cached(
+                        CachedEntrypoint {
+                            block: existing_primary,
+                            unit_guest_start: existing_primary.guest_start,
+                        },
+                    )));
                 }
-                UnitPublishOutcome::Inserted { primary_block } => primary_block,
-            };
-            return Ok(BlockOrigin::Compiled(primary_block));
+                UnitPublishOutcome::Inserted {
+                    primary_block,
+                    stamp,
+                } => {
+                    return Ok(ResolvedBlock::compiled(primary_block, stamp));
+                }
+            }
         }
     }
 

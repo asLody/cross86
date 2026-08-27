@@ -9,7 +9,7 @@ use crate::context::GuestContext;
 use crate::engine::link::{jit_miss_resolve, jit_miss_restore};
 use crate::engine::{
     BlockOrigin, Engine, EngineError, EngineThread, ExecutionResult, PreparedExecution,
-    ResolveStrategy,
+    ResolveStrategy, ResolvedBlock,
 };
 use crate::fault::{ExecutionFault, SynchronousFault};
 use crate::helpers::{HelperPair128, HelperTable};
@@ -124,13 +124,14 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
         F: Frontend,
     {
         self.resolve_block_in(request, TranslationContext::BASELINE)
+            .map(|resolved| resolved.origin)
     }
 
     fn resolve_block_in(
         &mut self,
         request: CompileRequest,
         context: TranslationContext,
-    ) -> Result<BlockOrigin, EngineError<B::Error>>
+    ) -> Result<ResolvedBlock, EngineError<B::Error>>
     where
         B: Backend,
         F: Frontend,
@@ -206,7 +207,7 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
                 budget,
                 ResolveStrategy::DirectLinkTarget,
             )
-            .map(BlockOrigin::into_block)
+            .map(ResolvedBlock::into_block)
             .map(|block| block.is_direct_link_target().then_some(block))
     }
 
@@ -400,22 +401,31 @@ where
         let context = self.refresh_translation_context(guest_context);
         let request = CompileRequest::new(guest_context.rip).with_guest_mode(guest_mode);
         let engine = self.engine;
-        let block_origin = self.resolve_block_in(request, context)?;
+        let resolved = self.resolve_block_in(request, context)?;
+        let block_origin = resolved.origin;
         let block = block_origin.into_block();
         let key = CacheKey {
             guest_rip: request.guest_rip,
             domain: engine.domain_for_context(guest_mode, context),
         };
         let can_link = self.can_link_transfer(guest_context, guest_mode);
-        let current = engine.cache.with_lookup(key, |entry| {
-            let current = entry.is_some_and(|entry| entry.block == block);
-            if current && can_link {
-                let _ = self.update_fast_cache_entry(block);
+        let mut current = resolved
+            .stamp
+            .is_some_and(|stamp| engine.cache.stamp_is_current(key, stamp));
+        if current && can_link {
+            let _ = self.update_fast_cache_entry(block);
+            if !resolved
+                .stamp
+                .is_some_and(|stamp| engine.cache.stamp_is_current(key, stamp))
+            {
+                self.ret_cache.invalidate(block.guest_start);
+                current = false;
             }
-            current
-        });
-        if !current || !can_link {
+        }
+        if !can_link {
             self.clear_fast_transfer_caches();
+        } else if !current {
+            self.ret_cache.invalidate(block.guest_start);
         }
 
         self.prepare_guest_context(guest_context);
