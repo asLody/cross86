@@ -134,10 +134,8 @@ mod tests {
         let server = {
             let service = Arc::clone(&service);
             thread::spawn(move || {
-                for _ in 0..2 {
-                    let (mut stream, _) = must(listener.accept(), "accept client");
-                    must(service.serve_connection(&mut stream), "serve client");
-                }
+                let (mut stream, _) = must(listener.accept(), "accept client");
+                must(service.serve_connection(&mut stream), "serve client");
             })
         };
         let provider = UnixArtifactCache::new(&socket);
@@ -152,6 +150,7 @@ mod tests {
             result => panic!("expected hit, got {result:?}"),
         }
 
+        drop(provider);
         must(server.join(), "join service thread");
         let _ = fs::remove_dir_all(root);
     }

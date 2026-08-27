@@ -1,12 +1,14 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{fmt, time::Duration};
 
 use cross86_code_cache::{
     ArtifactKey, CacheClient, CacheRead, CacheWrite, Digest, OwnedAcquireResult, OwnedCacheLease,
 };
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};
+use runtime::sync::SpinMutex;
 
 const DEFAULT_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
+const MAX_IDLE_CONNECTIONS: usize = 8;
 
 pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     type Stream: CacheRead + CacheWrite + Send + 'static;
@@ -14,17 +16,19 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>>;
 }
 
-#[derive(Clone, Debug)]
-pub struct ClientArtifactCache<C> {
-    connector: C,
+pub struct ClientArtifactCache<C: ArtifactConnector> {
+    shared: Arc<ClientPool<C>>,
     acquire_wait: Duration,
 }
 
-impl<C> ClientArtifactCache<C> {
+impl<C: ArtifactConnector> ClientArtifactCache<C> {
     #[must_use]
-    pub const fn new(connector: C) -> Self {
+    pub fn new(connector: C) -> Self {
         Self {
-            connector,
+            shared: Arc::new(ClientPool {
+                connector,
+                clients: SpinMutex::new(Vec::new()),
+            }),
             acquire_wait: DEFAULT_ACQUIRE_WAIT,
         }
     }
@@ -36,31 +40,86 @@ impl<C> ClientArtifactCache<C> {
     }
 
     #[must_use]
-    pub const fn connector(&self) -> &C {
-        &self.connector
+    pub fn connector(&self) -> &C {
+        &self.shared.connector
     }
 }
 
-impl<C: ArtifactConnector> ArtifactCache for ClientArtifactCache<C> {
-    fn acquire(&self, key: ArtifactKey) -> ArtifactAcquire {
-        let Some(client) = self.connector.connect(key.namespace.digest()) else {
-            return ArtifactAcquire::Unavailable;
-        };
-        match client.acquire_owned(key.digest(), self.acquire_wait) {
-            Ok(OwnedAcquireResult::Hit(artifact)) => ArtifactAcquire::Hit(artifact.bytes),
-            Ok(OwnedAcquireResult::Lease(lease)) => {
-                ArtifactAcquire::Lease(Box::new(ClientArtifactLease { lease }))
-            }
-            Ok(OwnedAcquireResult::Pending { .. }) | Err(_) => ArtifactAcquire::Unavailable,
+impl<C: ArtifactConnector> Clone for ClientArtifactCache<C> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            acquire_wait: self.acquire_wait,
         }
     }
 }
 
-struct ClientArtifactLease<S: CacheRead + CacheWrite> {
-    lease: OwnedCacheLease<S>,
+impl<C: ArtifactConnector> fmt::Debug for ClientArtifactCache<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientArtifactCache")
+            .field("connector", &self.shared.connector)
+            .field("acquire_wait", &self.acquire_wait)
+            .finish()
+    }
 }
 
-impl<S: CacheRead + CacheWrite> fmt::Debug for ClientArtifactLease<S> {
+struct ClientPool<C: ArtifactConnector> {
+    connector: C,
+    clients: SpinMutex<Vec<CacheClient<C::Stream>>>,
+}
+
+impl<C: ArtifactConnector> ClientPool<C> {
+    fn take(&self, namespace: Digest) -> Option<CacheClient<C::Stream>> {
+        let mut clients = self.clients.lock();
+        if let Some(index) = clients
+            .iter()
+            .position(|client| client.namespace() == namespace)
+        {
+            return Some(clients.swap_remove(index));
+        }
+        drop(clients);
+        self.connector.connect(namespace)
+    }
+
+    fn put(&self, client: CacheClient<C::Stream>) {
+        let mut clients = self.clients.lock();
+        if clients.len() < MAX_IDLE_CONNECTIONS {
+            clients.push(client);
+        }
+    }
+}
+
+impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
+    fn acquire(&self, key: ArtifactKey) -> ArtifactAcquire {
+        let Some(client) = self.shared.take(key.namespace.digest()) else {
+            return ArtifactAcquire::Unavailable;
+        };
+        match client.acquire_owned(key.digest(), self.acquire_wait) {
+            Ok(OwnedAcquireResult::Hit { artifact, client }) => {
+                self.shared.put(client);
+                ArtifactAcquire::Hit(artifact.bytes)
+            }
+            Ok(OwnedAcquireResult::Lease(lease)) => {
+                ArtifactAcquire::Lease(Box::new(ClientArtifactLease {
+                    lease,
+                    shared: Arc::clone(&self.shared),
+                }))
+            }
+            Ok(OwnedAcquireResult::Pending { client, .. }) => {
+                self.shared.put(client);
+                ArtifactAcquire::Unavailable
+            }
+            Err(_) => ArtifactAcquire::Unavailable,
+        }
+    }
+}
+
+struct ClientArtifactLease<C: ArtifactConnector> {
+    lease: OwnedCacheLease<C::Stream>,
+    shared: Arc<ClientPool<C>>,
+}
+
+impl<C: ArtifactConnector> fmt::Debug for ClientArtifactLease<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientArtifactLease")
             .field("key", &self.lease.key())
@@ -69,9 +128,11 @@ impl<S: CacheRead + CacheWrite> fmt::Debug for ClientArtifactLease<S> {
     }
 }
 
-impl<S: CacheRead + CacheWrite + Send + 'static> ArtifactLease for ClientArtifactLease<S> {
+impl<C: ArtifactConnector + 'static> ArtifactLease for ClientArtifactLease<C> {
     fn publish(self: Box<Self>, artifact: Vec<u8>) {
-        let Self { lease } = *self;
-        let _ = lease.publish(artifact);
+        let Self { lease, shared } = *self;
+        if let Ok((_stored, client)) = lease.publish_reusable(artifact) {
+            shared.put(client);
+        }
     }
 }
