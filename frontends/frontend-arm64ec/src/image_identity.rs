@@ -13,6 +13,12 @@ const IMAGE_CACHE_CAPACITY: usize = 128;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PE_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SECTION_COUNT: usize = 128;
+const MAX_RELOCATION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RELOCATION_COUNT: usize = 1_048_576;
+const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
+const IMAGE_REL_BASED_DIR64: u16 = 10;
 
 #[derive(Copy, Clone)]
 struct CacheEntry {
@@ -79,8 +85,22 @@ struct Section {
     characteristics: u32,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RelocationDirectory {
+    virtual_address: u32,
+    size: u32,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RelocationSite {
+    virtual_address: u32,
+    width: u8,
+}
+
 struct PeLayout {
     image_size: u32,
+    preferred_base: u64,
+    relocations: Option<RelocationDirectory>,
     header: Vec<u8>,
     sections: Vec<Section>,
 }
@@ -131,10 +151,16 @@ fn scan_image(address: u64) -> Option<CodeImage> {
     ) {
         return None;
     }
+    let relocations = read_base_relocations(base, &layout)?;
+    let relocation_delta = base.wrapping_sub(layout.preferred_base);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cross86-pe-image-v1\0");
+    hasher.update(b"cross86-pe-image-v2\0");
     hasher.update(&layout.header);
+    for relocation in &relocations {
+        hasher.update(&relocation.virtual_address.to_le_bytes());
+        hasher.update(&[relocation.width]);
+    }
     let mut buffer = vec![0; HASH_CHUNK_BYTES];
     let mut executable_sections = 0_u32;
     for section in layout
@@ -152,19 +178,100 @@ fn scan_image(address: u64) -> Option<CodeImage> {
         }
         hasher.update(&section.virtual_address.to_le_bytes());
         hasher.update(&section.mapped_size.to_le_bytes());
-        let mut cursor = section_start;
-        while cursor < section_end {
-            let len = usize::try_from((section_end - cursor).min(buffer.len() as u64)).ok()?;
-            read_process_memory(cursor, &mut buffer[..len]).ok()?;
-            hasher.update(&buffer[..len]);
-            cursor += len as u64;
-        }
+        hash_executable_section(
+            &mut hasher,
+            &mut buffer,
+            base,
+            section,
+            section_end,
+            &relocations,
+            relocation_delta,
+        )?;
         executable_sections = executable_sections.checked_add(1)?;
     }
     if executable_sections == 0 {
         return None;
     }
     CodeImage::new(CodeImageId::new(*hasher.finalize().as_bytes()), base, end)
+}
+
+fn hash_executable_section(
+    hasher: &mut blake3::Hasher,
+    buffer: &mut [u8],
+    base: u64,
+    section: &Section,
+    section_end: u64,
+    relocations: &[RelocationSite],
+    relocation_delta: u64,
+) -> Option<()> {
+    let section_rva_start = u64::from(section.virtual_address);
+    let section_rva_end = section_end.checked_sub(base)?;
+    let first =
+        relocations.partition_point(|site| u64::from(site.virtual_address) < section_rva_start);
+    if first > 0 {
+        let previous = relocations[first - 1];
+        if u64::from(previous.virtual_address).checked_add(u64::from(previous.width))?
+            > section_rva_start
+        {
+            return None;
+        }
+    }
+    let last =
+        relocations.partition_point(|site| u64::from(site.virtual_address) < section_rva_end);
+    let sites = &relocations[first..last];
+    let mut site_index = 0;
+    let mut cursor = section_rva_start;
+    while cursor < section_rva_end {
+        let mut len = usize::try_from((section_rva_end - cursor).min(buffer.len() as u64)).ok()?;
+        let mut chunk_end = cursor.checked_add(len as u64)?;
+        for site in &sites[site_index..] {
+            let site_start = u64::from(site.virtual_address);
+            let site_end = site_start.checked_add(u64::from(site.width))?;
+            if site_start >= chunk_end {
+                break;
+            }
+            if site_end > chunk_end {
+                len = usize::try_from(site_start.checked_sub(cursor)?).ok()?;
+                chunk_end = site_start;
+                break;
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        read_process_memory(base.checked_add(cursor)?, &mut buffer[..len]).ok()?;
+        while let Some(site) = sites.get(site_index) {
+            let site_start = u64::from(site.virtual_address);
+            let site_end = site_start.checked_add(u64::from(site.width))?;
+            if site_start < cursor || site_end > chunk_end {
+                break;
+            }
+            let offset = usize::try_from(site_start - cursor).ok()?;
+            normalize_relocation(
+                &mut buffer[offset..offset + usize::from(site.width)],
+                relocation_delta,
+            )?;
+            site_index += 1;
+        }
+        hasher.update(&buffer[..len]);
+        cursor = chunk_end;
+    }
+    (site_index == sites.len()).then_some(())
+}
+
+fn normalize_relocation(bytes: &mut [u8], delta: u64) -> Option<()> {
+    match bytes.len() {
+        4 => {
+            let value = u32::from_le_bytes(bytes.try_into().ok()?);
+            bytes.copy_from_slice(&value.wrapping_sub(delta as u32).to_le_bytes());
+        }
+        8 => {
+            let value = u64::from_le_bytes(bytes.try_into().ok()?);
+            bytes.copy_from_slice(&value.wrapping_sub(delta).to_le_bytes());
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 fn executable_range_is_writable(mut start: u64, end: u64) -> bool {
@@ -232,14 +339,45 @@ fn parse_pe_layout(header: Vec<u8>) -> Option<PeLayout> {
         return None;
     }
     let optional = pe_offset + 24;
-    if !matches!(read_u16(&header, optional)?, 0x10b | 0x20b) {
-        return None;
-    }
+    let magic = read_u16(&header, optional)?;
+    let (preferred_base, directory_count_offset, directory_table_offset) = match magic {
+        0x10b => (
+            u64::from(read_u32(&header, optional + 28)?),
+            optional + 92,
+            optional + 96,
+        ),
+        0x20b => (
+            read_u64(&header, optional + 24)?,
+            optional + 108,
+            optional + 112,
+        ),
+        _ => return None,
+    };
     let image_size = read_u32(&header, optional + 56)?;
     if image_size == 0 {
         return None;
     }
     let section_table = optional.checked_add(optional_size)?;
+    let directory_count = read_u32(&header, directory_count_offset)? as usize;
+    let relocations = if directory_count > IMAGE_DIRECTORY_ENTRY_BASERELOC {
+        let offset =
+            directory_table_offset.checked_add(IMAGE_DIRECTORY_ENTRY_BASERELOC.checked_mul(8)?)?;
+        if offset.checked_add(8)? > section_table {
+            return None;
+        }
+        let virtual_address = read_u32(&header, offset)?;
+        let size = read_u32(&header, offset + 4)?;
+        match (virtual_address, size) {
+            (0, 0) => None,
+            (0, _) | (_, 0) => return None,
+            _ => Some(RelocationDirectory {
+                virtual_address,
+                size,
+            }),
+        }
+    } else {
+        None
+    };
     let mut sections = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let offset = section_table.checked_add(index.checked_mul(40)?)?;
@@ -253,9 +391,79 @@ fn parse_pe_layout(header: Vec<u8>) -> Option<PeLayout> {
     }
     Some(PeLayout {
         image_size,
+        preferred_base,
+        relocations,
         header,
         sections,
     })
+}
+
+fn read_base_relocations(base: u64, layout: &PeLayout) -> Option<Vec<RelocationSite>> {
+    let Some(directory) = layout.relocations else {
+        return Some(Vec::new());
+    };
+    let size = usize::try_from(directory.size).ok()?;
+    if size > MAX_RELOCATION_BYTES
+        || directory.virtual_address.checked_add(directory.size)? > layout.image_size
+    {
+        return None;
+    }
+    let mut bytes = vec![0; size];
+    read_process_memory(
+        base.checked_add(u64::from(directory.virtual_address))?,
+        &mut bytes,
+    )
+    .ok()?;
+    parse_base_relocations(&bytes, layout.image_size)
+}
+
+fn parse_base_relocations(bytes: &[u8], image_size: u32) -> Option<Vec<RelocationSite>> {
+    let mut sites = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let page = read_u32(&bytes, cursor)?;
+        let block_size = usize::try_from(read_u32(&bytes, cursor + 4)?).ok()?;
+        if block_size < 8 || block_size % 2 != 0 {
+            return None;
+        }
+        let block_end = cursor.checked_add(block_size)?;
+        if block_end > bytes.len() {
+            return None;
+        }
+        let mut entry = cursor + 8;
+        while entry < block_end {
+            let encoded = read_u16(&bytes, entry)?;
+            entry += 2;
+            let kind = encoded >> 12;
+            let offset = u32::from(encoded & 0x0fff);
+            let width = match kind {
+                IMAGE_REL_BASED_ABSOLUTE => continue,
+                IMAGE_REL_BASED_HIGHLOW => 4,
+                IMAGE_REL_BASED_DIR64 => 8,
+                _ => return None,
+            };
+            let virtual_address = page.checked_add(offset)?;
+            if virtual_address.checked_add(u32::from(width))? > image_size
+                || sites.len() == MAX_RELOCATION_COUNT
+            {
+                return None;
+            }
+            sites.push(RelocationSite {
+                virtual_address,
+                width,
+            });
+        }
+        cursor = block_end;
+    }
+    sites.sort_unstable_by_key(|site| site.virtual_address);
+    let mut previous_end = 0;
+    for site in &sites {
+        if site.virtual_address < previous_end {
+            return None;
+        }
+        previous_end = site.virtual_address.checked_add(u32::from(site.width))?;
+    }
+    Some(sites)
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -266,6 +474,11 @@ fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    Some(u64::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
 }
 
 const fn ranges_overlap(left_start: u64, left_end: u64, right_start: u64, right_end: u64) -> bool {
@@ -301,7 +514,11 @@ mod tests {
         header[0x86..0x88].copy_from_slice(&1_u16.to_le_bytes());
         header[0x94..0x96].copy_from_slice(&0xf0_u16.to_le_bytes());
         header[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+        header[0xb0..0xb8].copy_from_slice(&0x0000_0001_4000_0000_u64.to_le_bytes());
         header[0xd0..0xd4].copy_from_slice(&0x5000_u32.to_le_bytes());
+        header[0x104..0x108].copy_from_slice(&16_u32.to_le_bytes());
+        header[0x130..0x134].copy_from_slice(&0x4000_u32.to_le_bytes());
+        header[0x134..0x138].copy_from_slice(&0x20_u32.to_le_bytes());
         let section = 0x188;
         header[section + 8..section + 12].copy_from_slice(&0x1234_u32.to_le_bytes());
         header[section + 12..section + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
@@ -309,6 +526,14 @@ mod tests {
         header[section + 36..section + 40].copy_from_slice(&IMAGE_SCN_MEM_EXECUTE.to_le_bytes());
         let layout = parse_pe_layout(header).unwrap_or_else(|| panic!("PE layout did not parse"));
         assert_eq!(layout.image_size, 0x5000);
+        assert_eq!(layout.preferred_base, 0x0000_0001_4000_0000);
+        assert_eq!(
+            layout.relocations,
+            Some(RelocationDirectory {
+                virtual_address: 0x4000,
+                size: 0x20,
+            })
+        );
         assert_eq!(
             layout.sections,
             [Section {
@@ -317,5 +542,61 @@ mod tests {
                 characteristics: IMAGE_SCN_MEM_EXECUTE,
             }]
         );
+    }
+
+    #[test]
+    fn relocation_normalization_removes_aslr_delta() {
+        let preferred32 = 0x1234_5678_u32;
+        let preferred64 = 0x0000_0001_4012_3456_u64;
+        let mut relocated32 = preferred32.wrapping_add(0x1000).to_le_bytes();
+        let mut relocated64 = preferred64.wrapping_add(0x2000_0000).to_le_bytes();
+
+        normalize_relocation(&mut relocated32, 0x1000)
+            .unwrap_or_else(|| panic!("HIGHLOW normalization failed"));
+        normalize_relocation(&mut relocated64, 0x2000_0000)
+            .unwrap_or_else(|| panic!("DIR64 normalization failed"));
+
+        assert_eq!(u32::from_le_bytes(relocated32), preferred32);
+        assert_eq!(u64::from_le_bytes(relocated64), preferred64);
+    }
+
+    #[test]
+    fn parses_supported_base_relocation_entries() {
+        let mut bytes = vec![0_u8; 14];
+        bytes[..4].copy_from_slice(&0x1000_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&14_u32.to_le_bytes());
+        bytes[8..10].copy_from_slice(&((IMAGE_REL_BASED_DIR64 << 12) | 0x20).to_le_bytes());
+        bytes[10..12].copy_from_slice(&(IMAGE_REL_BASED_ABSOLUTE << 12).to_le_bytes());
+        bytes[12..14].copy_from_slice(&((IMAGE_REL_BASED_HIGHLOW << 12) | 0x40).to_le_bytes());
+
+        assert_eq!(
+            parse_base_relocations(&bytes, 0x4000),
+            Some(vec![
+                RelocationSite {
+                    virtual_address: 0x1020,
+                    width: 8,
+                },
+                RelocationSite {
+                    virtual_address: 0x1040,
+                    width: 4,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_or_overlapping_base_relocations() {
+        let mut unknown = vec![0_u8; 10];
+        unknown[..4].copy_from_slice(&0x1000_u32.to_le_bytes());
+        unknown[4..8].copy_from_slice(&10_u32.to_le_bytes());
+        unknown[8..10].copy_from_slice(&(5_u16 << 12).to_le_bytes());
+        assert_eq!(parse_base_relocations(&unknown, 0x4000), None);
+
+        let mut overlap = vec![0_u8; 12];
+        overlap[..4].copy_from_slice(&0x1000_u32.to_le_bytes());
+        overlap[4..8].copy_from_slice(&12_u32.to_le_bytes());
+        overlap[8..10].copy_from_slice(&((IMAGE_REL_BASED_DIR64 << 12) | 0x20).to_le_bytes());
+        overlap[10..12].copy_from_slice(&((IMAGE_REL_BASED_DIR64 << 12) | 0x24).to_le_bytes());
+        assert_eq!(parse_base_relocations(&overlap, 0x4000), None);
     }
 }
