@@ -823,7 +823,7 @@ fn replay_unit(
     }
     if fuse_memory_across_instructions {
         config.semantics.precise_faults = false;
-        config.semantics.fuse_memory_across_instructions = true;
+        config.experimental_codegen.cross_instruction_memory_fusion = true;
         config.tsc = TscClock::scaled_minimum(config.tsc.counter_hz, TscClock::DEFAULT_GUEST_HZ);
     }
     let observer = Arc::new(CaptureObserver::default());
@@ -961,11 +961,13 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             value => return Err(format!("invalid software interrupt ABI {value}")),
         },
         string_fault_semantics: StringFaultSemantics::Architectural,
+        experimental_codegen: backend_aarch64::ExperimentalCodegenOptions {
+            cross_instruction_memory_fusion: config.fuse_memory_across_instructions,
+        },
         semantics: backend_aarch64::SemanticPolicy {
             precise_faults: config.precise_faults,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            fuse_memory_across_instructions: config.fuse_memory_across_instructions,
             ..backend_aarch64::SemanticPolicy::default()
         },
     })

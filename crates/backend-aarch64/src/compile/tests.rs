@@ -91,12 +91,16 @@ fn compile_precise_fault_flags(bytes: &[u8]) -> super::output::Aarch64CompileOut
 }
 
 fn performance_with_memory_fusion() -> TranslationOptions {
+    performance_with_memory_fusion_enabled(true)
+}
+
+fn performance_with_memory_fusion_enabled(enabled: bool) -> TranslationOptions {
     TranslationOptions {
         tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions: true,
-            ..crate::SemanticPolicy::performance()
+        experimental_codegen: crate::ExperimentalCodegenOptions {
+            cross_instruction_memory_fusion: enabled,
         },
+        semantics: crate::SemanticPolicy::performance(),
         ..TranslationOptions::default()
     }
 }
@@ -1511,14 +1515,7 @@ fn performance_store_pairing_preserves_intervening_register_redefinition() {
         0xc3, // ret
     ];
     let rip = 0x55f8_0e83_6460;
-    let options = TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions: true,
-            ..crate::SemanticPolicy::performance()
-        },
-        ..TranslationOptions::default()
-    };
+    let options = performance_with_memory_fusion();
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
         options,
@@ -1563,14 +1560,7 @@ fn performance_semantics_do_not_pair_immediate_stores() {
         0x48, 0xc7, 0x44, 0x24, 0x10, 0x34, 0x12, 0, 0,    // mov qword [rsp+16],0x1234
         0xc3, // ret
     ];
-    let options = |fuse_memory_across_instructions| TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions,
-            ..crate::SemanticPolicy::performance()
-        },
-        ..TranslationOptions::default()
-    };
+    let options = performance_with_memory_fusion_enabled;
     let separate = compile_with(
         bytes,
         CompileRequest::new(0x1000),
@@ -1594,14 +1584,7 @@ fn performance_does_not_pair_loads_into_live_registers() {
         0x48, 0x8b, 0x5c, 0x24, 0x10, // mov rbx,[rsp+16]
         0xc3, // ret
     ];
-    let options = |fuse_memory_across_instructions| TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions,
-            ..crate::SemanticPolicy::performance()
-        },
-        ..TranslationOptions::default()
-    };
+    let options = performance_with_memory_fusion_enabled;
     let separate = compile_with(
         bytes,
         CompileRequest::new(0x1000),
@@ -1620,14 +1603,7 @@ fn performance_does_not_pair_loads_into_live_registers() {
 
 #[test]
 fn cross_instruction_fusion_does_not_pair_live_vector_loads() {
-    let options = |fuse_memory_across_instructions| TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions,
-            ..crate::SemanticPolicy::performance()
-        },
-        ..TranslationOptions::default()
-    };
+    let options = performance_with_memory_fusion_enabled;
     let compile_pair = |bytes: &[u8]| {
         let separate = compile_with(
             bytes,

@@ -5,6 +5,7 @@ pub(crate) mod translation_options;
 pub use self::host_features::HostFeatures;
 pub use self::register_constraints::RegisterConstraints;
 pub use self::translation_options::{
-    FpAccuracy, PauseMode, SemanticPolicy, SoftwareInterruptAbi, StringFaultSemantics,
-    TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode, X87Precision,
+    ExperimentalCodegenOptions, FpAccuracy, PauseMode, SemanticPolicy, SoftwareInterruptAbi,
+    StringFaultSemantics, TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
+    X87Precision,
 };

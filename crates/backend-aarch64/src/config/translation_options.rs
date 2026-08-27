@@ -208,8 +208,6 @@ pub struct SemanticPolicy {
     pub deliver_pending_x87_exceptions: bool,
     /// Track arithmetic exception flags in the guest x87 status word.
     pub track_x87_exception_status: bool,
-    /// Allow memory operations from adjacent guest instructions to share one host access.
-    pub fuse_memory_across_instructions: bool,
 }
 
 impl SemanticPolicy {
@@ -221,7 +219,6 @@ impl SemanticPolicy {
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            fuse_memory_across_instructions: false,
         }
     }
 
@@ -233,7 +230,6 @@ impl SemanticPolicy {
             observed_imul_parity: true,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            fuse_memory_across_instructions: false,
         }
     }
 
@@ -245,7 +241,22 @@ impl SemanticPolicy {
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: false,
             track_x87_exception_status: false,
-            fuse_memory_across_instructions: false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExperimentalCodegenOptions {
+    /// Allow memory operations from adjacent guest instructions to share one host access.
+    pub cross_instruction_memory_fusion: bool,
+}
+
+impl ExperimentalCodegenOptions {
+    #[must_use]
+    #[inline]
+    pub const fn default() -> Self {
+        Self {
+            cross_instruction_memory_fusion: false,
         }
     }
 }
@@ -294,6 +305,7 @@ pub struct TranslationOptions {
     pub software_interrupt_abi: SoftwareInterruptAbi,
     /// Guest-visible progress published when a REP string operation faults.
     pub string_fault_semantics: StringFaultSemantics,
+    pub experimental_codegen: ExperimentalCodegenOptions,
     pub semantics: SemanticPolicy,
 }
 
@@ -342,6 +354,7 @@ impl TranslationOptions {
             interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
             string_fault_semantics: StringFaultSemantics::Architectural,
+            experimental_codegen: ExperimentalCodegenOptions::default(),
             semantics: SemanticPolicy::default(),
         }
     }
@@ -426,8 +439,12 @@ mod tests {
     }
 
     #[test]
-    fn performance_does_not_fuse_guest_memory_boundaries() {
-        assert!(!SemanticPolicy::performance().fuse_memory_across_instructions);
+    fn experimental_codegen_defaults_to_no_cross_instruction_fusion() {
+        assert!(
+            !TranslationOptions::default()
+                .experimental_codegen
+                .cross_instruction_memory_fusion
+        );
     }
 
     #[test]

@@ -327,7 +327,9 @@ impl CompilerObserver {
                 fixed_tsc: false,
                 strict_simd_alignment: options.strict_simd_alignment,
                 precise_faults: options.semantics.precise_faults,
-                fuse_memory_across_instructions: options.semantics.fuse_memory_across_instructions,
+                fuse_memory_across_instructions: options
+                    .experimental_codegen
+                    .cross_instruction_memory_fusion,
                 callret_guard_pages: options.callret_guard_pages,
                 interrupt_polling: options.interrupt_polling,
                 software_interrupt_abi: options.software_interrupt_abi as u8,

@@ -108,8 +108,8 @@ impl<'ctx> BlockCompiler<'ctx> {
         .with_cross_instruction_memory_fusion(
             self.context
                 .translation_options()
-                .semantics
-                .fuse_memory_across_instructions
+                .experimental_codegen
+                .cross_instruction_memory_fusion
                 && !self.context.translation_options().semantics.precise_faults,
         )
         .with_precise_fault_flags(self.context.translation_options().semantics.precise_faults)

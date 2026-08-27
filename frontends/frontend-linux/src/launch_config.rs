@@ -141,8 +141,8 @@ impl LinuxLaunchConfig {
         let scale_small_tsc = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")?.unwrap_or(true);
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
-                .semantics
-                .fuse_memory_across_instructions = enabled;
+                .experimental_codegen
+                .cross_instruction_memory_fusion = enabled;
         }
         if let Some(enabled) = env_bool(environment, b"CROSS86_DUMP_COMPILES")? {
             self.dump_compiles = enabled;
@@ -189,8 +189,8 @@ impl LinuxLaunchConfig {
         if self.translation_options.semantics.precise_faults
             && self
                 .translation_options
-                .semantics
-                .fuse_memory_across_instructions
+                .experimental_codegen
+                .cross_instruction_memory_fusion
         {
             return Err(
                 "cross-instruction memory fusion requires imprecise fault state".to_owned(),
