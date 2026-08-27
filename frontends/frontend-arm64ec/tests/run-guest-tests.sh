@@ -99,6 +99,30 @@ export WINESERVER="$wineserver"
 export WINEDEBUG="${WINEDEBUG:--all}"
 
 failed=0
+cat >"$out/config.json" <<'EOF'
+{
+  "version": 1,
+  "profiles": [
+    {
+      "match": { "executable": "hello.exe", "platform": "wine" },
+      "options": { "engine": { "block_instruction_limit": 16, "block_limit": 2 } }
+    }
+  ]
+}
+EOF
+config_dos="Z:${out//\//\\}\\config.json"
+set +e
+CROSS86_CONFIG="$config_dos" timeout 30s "$wine" "$out/hello.exe" \
+  >"$out/config-profile.stdout" 2>"$out/config-profile.stderr"
+status=$?
+set -e
+printf '%-14s status=%-3s expected=%s\n' config-profile "$status" 37
+if [[ "$status" -ne 37 ]]; then
+  failed=1
+  sed -n '1,80p' "$out/config-profile.stdout" >&2
+  sed -n '1,80p' "$out/config-profile.stderr" >&2
+fi
+
 for item in \
   hello:37 \
   hybrid-entry:37 \

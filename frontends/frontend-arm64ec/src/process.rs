@@ -1,3 +1,4 @@
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5,6 +6,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
     Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
+};
+use cross86_config::{
+    ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramIdentity, ProgramPlatform,
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
 use runtime::{Engine, EngineConfig};
@@ -15,48 +19,8 @@ use crate::deferred_invalidation::{
     InvalidationKind, PendingInvalidationAction, PendingInvalidations,
 };
 use crate::memory::Arm64EcFrontend;
-use crate::ntdll;
+use crate::{config_file, failure, ntdll};
 
-const CROSS86_PERF_MAP_ENV: [u16; 16] = [
-    b'C' as u16,
-    b'R' as u16,
-    b'O' as u16,
-    b'S' as u16,
-    b'S' as u16,
-    b'8' as u16,
-    b'6' as u16,
-    b'_' as u16,
-    b'P' as u16,
-    b'E' as u16,
-    b'R' as u16,
-    b'F' as u16,
-    b'_' as u16,
-    b'M' as u16,
-    b'A' as u16,
-    b'P' as u16,
-];
-const CROSS86_TRANSFER_LOG_ENV: [u16; 20] = [
-    b'C' as u16,
-    b'R' as u16,
-    b'O' as u16,
-    b'S' as u16,
-    b'S' as u16,
-    b'8' as u16,
-    b'6' as u16,
-    b'_' as u16,
-    b'T' as u16,
-    b'R' as u16,
-    b'A' as u16,
-    b'N' as u16,
-    b'S' as u16,
-    b'F' as u16,
-    b'E' as u16,
-    b'R' as u16,
-    b'_' as u16,
-    b'L' as u16,
-    b'O' as u16,
-    b'G' as u16,
-];
 const ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
 const ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES: usize = 64 * 1024 * 1024;
 const ARM64EC_WINE_MAX_CACHED_UNITS: usize = 256 * 1024;
@@ -74,6 +38,7 @@ pub struct Process {
     pub cpuid: CpuidTable,
     pub processor_info: ProcessorInfo,
     pub exception_dispatcher: usize,
+    pub telemetry_enabled: bool,
     continue_handler: AtomicUsize,
     pending_invalidations: PendingInvalidations,
     terminating: AtomicBool,
@@ -99,9 +64,12 @@ pub fn initialize() -> &'static Process {
         let features = host_features();
         let platform = ntdll::code_heap_platform();
         let is_wine = ntdll::uses_wine_synchronous_notifications();
-        let options = translation_options();
-        let perf_map = ntdll::environment_variable_is_one(&CROSS86_PERF_MAP_ENV);
-        let transfer_log = ntdll::environment_variable_is_one(&CROSS86_TRANSFER_LOG_ENV);
+        let resolved =
+            resolve_process_config(is_wine).unwrap_or_else(|error| failure::configuration(&error));
+        let config = resolved.config;
+        let options = config.translation;
+        let perf_map = config.diagnostics.perf_map;
+        let transfer_log = config.diagnostics.transfer_log;
         let mut backend = Aarch64Backend::new(features, options, platform);
         if (perf_map || transfer_log)
             && let Some(observer) = crate::perf_map::initialize(perf_map, transfer_log)
@@ -109,15 +77,11 @@ pub fn initialize() -> &'static Process {
             backend = backend.with_compile_observer(observer);
         }
         let backend = Arc::new(backend);
-        let code_heap = CodeHeap::new(code_heap_config_for_platform(is_wine), platform);
-        let engine_config = EngineConfig::default()
-            .with_block_budget(block_budget_for_platform(is_wine))
-            .with_max_cached_units(max_cached_units_for_platform(is_wine))
-            .with_smc_platform(ntdll::smc_platform());
+        let code_heap = CodeHeap::new(config.code_heap, platform);
         let mut engine = Engine::new(
             Arc::clone(&backend),
             Arm64EcFrontend,
-            engine_config,
+            config.engine,
             code_heap,
         );
         engine.set_cpuid_helper(cross86_cpuid_helper);
@@ -132,6 +96,7 @@ pub fn initialize() -> &'static Process {
             cpuid,
             processor_info,
             exception_dispatcher,
+            telemetry_enabled: config.diagnostics.telemetry,
             continue_handler: AtomicUsize::new(continue_handler),
             pending_invalidations: PendingInvalidations::new(),
             terminating: AtomicBool::new(false),
@@ -266,27 +231,92 @@ const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
     }
 }
 
-fn translation_options() -> TranslationOptions {
-    let options = TranslationOptions {
-        tsc: configured_tsc_clock(),
-        runtime_capabilities: backend_aarch64::RuntimeCapabilities {
-            callret_guard_pages: true,
-            interrupt_polling: true,
-            ..backend_aarch64::RuntimeCapabilities::default()
+fn resolve_process_config(is_wine: bool) -> Result<cross86_config::ResolvedProcessConfig, String> {
+    let base = platform_process_config(is_wine);
+    let path = ntdll::main_module_path()
+        .ok_or_else(|| String::from("failed to identify the process main module"))?;
+    let mut identity = ProgramIdentity::from_path(
+        String::from_utf16_lossy(&path),
+        if is_wine {
+            ProgramPlatform::Wine
+        } else {
+            ProgramPlatform::Windows
         },
-        guest_abi: backend_aarch64::GuestAbiOptions {
-            software_interrupt: SoftwareInterruptAbi::Windows,
-            string_faults: StringFaultSemantics::Windows,
-        },
-        ..TranslationOptions::default()
-    };
-    let hardware_tso = options.use_hardware_tso && ntdll::enable_hardware_tso();
-    options.with_hardware_tso_enabled(hardware_tso)
+    );
+    if let Some(steam_app_id) = ntdll::environment_variable_ascii(b"SteamAppId") {
+        identity = identity.with_steam_app_id(String::from_utf16_lossy(&steam_app_id));
+    }
+
+    let mut resolver = ConfigResolver::new(base);
+    for layer in config_file::load()? {
+        resolver
+            .push_document(layer.source, layer.document)
+            .map_err(|error| error.to_string())?;
+    }
+    let mut environment = ProcessConfigPatch::default();
+    environment.diagnostics.perf_map =
+        ntdll::environment_variable_is_one_ascii(b"CROSS86_PERF_MAP").then_some(true);
+    environment.diagnostics.transfer_log =
+        ntdll::environment_variable_is_one_ascii(b"CROSS86_TRANSFER_LOG").then_some(true);
+    environment.diagnostics.telemetry =
+        ntdll::environment_variable_is_one_ascii(b"CROSS86_TELEMETRY").then_some(true);
+    let mut resolved = resolver
+        .resolve(
+            &identity,
+            config_file::forced_profile()?.as_deref(),
+            &[("environment", &environment)],
+        )
+        .map_err(|error| error.to_string())?;
+    if resolved.config.diagnostics.dump_compiles
+        || resolved.config.diagnostics.compile_stats
+        || resolved.config.diagnostics.jit_map
+        || resolved.config.diagnostics.translation_trace.is_some()
+    {
+        return Err("selected diagnostics are not supported by the ARM64EC frontend".into());
+    }
+    resolved.config.translation.tsc = configured_tsc_clock(resolved.config.scale_small_tsc);
+    let hardware_tso = resolved.config.translation.use_hardware_tso && ntdll::enable_hardware_tso();
+    resolved.config.translation = resolved
+        .config
+        .translation
+        .with_hardware_tso_enabled(hardware_tso);
+    resolved.config.engine = resolved
+        .config
+        .engine
+        .with_smc_platform(ntdll::smc_platform());
+    Ok(resolved)
 }
 
-fn configured_tsc_clock() -> TscClock {
+fn platform_process_config(is_wine: bool) -> ProcessConfig {
+    ProcessConfig {
+        translation: TranslationOptions {
+            tsc: TscClock::raw(),
+            runtime_capabilities: backend_aarch64::RuntimeCapabilities {
+                callret_guard_pages: true,
+                interrupt_polling: true,
+                ..backend_aarch64::RuntimeCapabilities::default()
+            },
+            guest_abi: backend_aarch64::GuestAbiOptions {
+                software_interrupt: SoftwareInterruptAbi::Windows,
+                string_faults: StringFaultSemantics::Windows,
+            },
+            ..TranslationOptions::default()
+        },
+        engine: EngineConfig::default()
+            .with_block_budget(block_budget_for_platform(is_wine))
+            .with_max_cached_units(max_cached_units_for_platform(is_wine)),
+        code_heap: code_heap_config_for_platform(is_wine),
+        ..ProcessConfig::default()
+    }
+}
+
+fn configured_tsc_clock(scale_small: bool) -> TscClock {
     let counter_hz = read_host_counter_hz();
-    TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
+    if scale_small {
+        TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
+    } else {
+        TscClock::calibrated(counter_hz, counter_hz)
+    }
 }
 
 #[inline]
@@ -304,11 +334,12 @@ fn read_host_counter_hz() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use backend_aarch64::{SoftwareInterruptAbi, StringFaultSemantics};
     use runtime::code::{BlockBudget, CodeHeapConfig};
 
     use super::{
         ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES, ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES,
-        block_budget_for_platform, code_heap_config_for_platform,
+        block_budget_for_platform, code_heap_config_for_platform, platform_process_config,
     };
 
     #[test]
@@ -330,6 +361,21 @@ mod tests {
             code_heap_config_for_platform(false),
             CodeHeapConfig::default()
         );
+    }
+
+    #[test]
+    fn platform_base_owns_abi_and_runtime_capabilities() {
+        let config = platform_process_config(true);
+        assert_eq!(
+            config.translation.guest_abi.software_interrupt,
+            SoftwareInterruptAbi::Windows
+        );
+        assert_eq!(
+            config.translation.guest_abi.string_faults,
+            StringFaultSemantics::Windows
+        );
+        assert!(config.translation.runtime_capabilities.callret_guard_pages);
+        assert!(config.translation.runtime_capabilities.interrupt_polling);
     }
 
     #[test]

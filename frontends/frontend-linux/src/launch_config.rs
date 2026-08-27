@@ -102,6 +102,12 @@ impl LinuxLaunchConfig {
         let mut resolved = resolver
             .resolve(identity, self.forced_profile.as_deref(), &overrides)
             .map_err(|error| error.to_string())?;
+        if resolved.config.diagnostics.perf_map
+            || resolved.config.diagnostics.transfer_log
+            || resolved.config.diagnostics.telemetry
+        {
+            return Err("selected diagnostics are not supported by the Linux frontend".to_string());
+        }
         resolved.config.translation.tsc = configured_tsc_clock(resolved.config.scale_small_tsc);
         Ok(resolved)
     }

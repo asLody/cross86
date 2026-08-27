@@ -23,33 +23,13 @@ const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const MEM_RESET: u32 = 0x0008_0000;
 const MEM_RESET_UNDO: u32 = 0x0100_0000;
 const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
-const CROSS86_TELEMETRY_ENV: [u16; 17] = [
-    b'C' as u16,
-    b'R' as u16,
-    b'O' as u16,
-    b'S' as u16,
-    b'S' as u16,
-    b'8' as u16,
-    b'6' as u16,
-    b'_' as u16,
-    b'T' as u16,
-    b'E' as u16,
-    b'L' as u16,
-    b'E' as u16,
-    b'M' as u16,
-    b'E' as u16,
-    b'T' as u16,
-    b'R' as u16,
-    b'Y' as u16,
-];
-
 #[unsafe(no_mangle)]
 pub extern "system" fn ProcessInit() -> i32 {
     if let Err(status) = call_checker::install() {
         return status;
     }
-    Cross86Telemetry.set_enabled(ntdll::environment_variable_is_one(&CROSS86_TELEMETRY_ENV));
     let process = process::initialize();
+    Cross86Telemetry.set_enabled(process.telemetry_enabled);
     if process.exception_dispatcher == 0 {
         return STATUS_UNSUCCESSFUL;
     }

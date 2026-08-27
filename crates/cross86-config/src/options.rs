@@ -76,6 +76,8 @@ pub struct DiagnosticsConfig {
     pub perf_map: bool,
     /// Record ARM64EC native/translated transfers.
     pub transfer_log: bool,
+    /// Publish runtime telemetry counters.
+    pub telemetry: bool,
     /// Destination for structured translation traces.
     pub translation_trace: Option<String>,
 }
@@ -259,6 +261,8 @@ pub struct DiagnosticsConfigPatch {
     pub perf_map: Option<bool>,
     /// Enable ARM64EC native/translated transfer logging.
     pub transfer_log: Option<bool>,
+    /// Enable runtime telemetry publication.
+    pub telemetry: Option<bool>,
     /// Set the structured translation trace destination.
     pub translation_trace: Option<String>,
 }
@@ -270,6 +274,7 @@ impl DiagnosticsConfigPatch {
         assign(&mut config.jit_map, self.jit_map);
         assign(&mut config.perf_map, self.perf_map);
         assign(&mut config.transfer_log, self.transfer_log);
+        assign(&mut config.telemetry, self.telemetry);
         if let Some(path) = &self.translation_trace {
             config.translation_trace = Some(path.clone());
         }

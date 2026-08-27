@@ -1,3 +1,5 @@
+use alloc::vec;
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -33,13 +35,21 @@ const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
 const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_SHARE_READ: u32 = 0x01;
+const FILE_SHARE_WRITE: u32 = 0x02;
 const FILE_SHARE_DELETE: u32 = 0x04;
+const FILE_OPEN: u32 = 0x01;
 const FILE_OVERWRITE_IF: u32 = 0x05;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
+const STATUS_END_OF_FILE: i32 = 0xc000_0011_u32 as i32;
+const STATUS_NO_SUCH_FILE: i32 = 0xc000_000f_u32 as i32;
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xc000_0034_u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xc000_003a_u32 as i32;
 
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
@@ -156,6 +166,23 @@ struct IoStatusBlock {
     information: usize,
 }
 
+#[repr(C)]
+struct FileStandardInformation {
+    allocation_size: i64,
+    end_of_file: i64,
+    number_of_links: u32,
+    delete_pending: u8,
+    directory: u8,
+    _padding: [u8; 2],
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ReadFileError {
+    InvalidPath,
+    TooLarge,
+    NtStatus(i32),
+}
+
 pub(crate) struct PerfMapFile(usize);
 
 impl PerfMapFile {
@@ -260,6 +287,209 @@ pub fn environment_variable_is_one(name: &[u16]) -> bool {
             && value.length == size_of::<u16>() as u16
             && buffer[0] == u16::from(b'1')
     }
+}
+
+pub fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
+    let length = u16::try_from(name.len().checked_mul(size_of::<u16>())?).ok()?;
+    let name = UnicodeString {
+        length,
+        capacity: length,
+        buffer: name.as_ptr(),
+    };
+    // Windows limits one environment variable to 32,767 UTF-16 code units.
+    let mut buffer = vec![0_u16; 32_767];
+    let mut value = UnicodeString {
+        length: 0,
+        capacity: u16::MAX - 1,
+        buffer: buffer.as_mut_ptr(),
+    };
+    if unsafe { RtlQueryEnvironmentVariable_U(ptr::null_mut(), &name, &mut value) } != 0 {
+        return None;
+    }
+    buffer.truncate(usize::from(value.length) / size_of::<u16>());
+    Some(buffer)
+}
+
+pub fn environment_variable_ascii(name: &[u8]) -> Option<Vec<u16>> {
+    let name = name.iter().copied().map(u16::from).collect::<Vec<_>>();
+    environment_variable(&name)
+}
+
+pub fn environment_variable_is_one_ascii(name: &[u8]) -> bool {
+    let name = name.iter().copied().map(u16::from).collect::<Vec<_>>();
+    environment_variable_is_one(&name)
+}
+
+pub fn debug_print(message: &str) {
+    let length = message.len().min(i32::MAX as usize) as i32;
+    unsafe {
+        DbgPrint(c"cross86: %.*s\n".as_ptr().cast(), length, message.as_ptr());
+    }
+}
+
+pub fn main_module_path() -> Option<Vec<u16>> {
+    let peb = current_peb().cast::<u8>();
+    if peb.is_null() {
+        return None;
+    }
+    let image_base = unsafe { peb.add(0x10).cast::<*const c_void>().read() };
+    if image_base.is_null() {
+        return None;
+    }
+    let mut entry: *const LdrDataTableEntry = ptr::null();
+    if unsafe { LdrFindEntryForAddress(image_base, &mut entry) } < 0 || entry.is_null() {
+        return None;
+    }
+    unicode_string(unsafe { &(*entry).full_dll_name })
+}
+
+pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFileError> {
+    let path = nt_path(path).ok_or(ReadFileError::InvalidPath)?;
+    let length = u16::try_from(
+        path.len()
+            .checked_mul(size_of::<u16>())
+            .ok_or(ReadFileError::TooLarge)?,
+    )
+    .map_err(|_| ReadFileError::TooLarge)?;
+    let name = UnicodeString {
+        length,
+        capacity: length,
+        buffer: path.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            GENERIC_READ | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            ptr::null(),
+            0,
+        )
+    };
+    if matches!(
+        result,
+        STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
+    ) {
+        return Ok(None);
+    }
+    if result < 0 || handle.is_null() {
+        return Err(ReadFileError::NtStatus(result));
+    }
+    let handle = OwnedHandle(handle);
+    let mut information = FileStandardInformation {
+        allocation_size: 0,
+        end_of_file: 0,
+        number_of_links: 0,
+        delete_pending: 0,
+        directory: 0,
+        _padding: [0; 2],
+    };
+    let result = unsafe {
+        NtQueryInformationFile(
+            handle.raw(),
+            &mut status,
+            ptr::from_mut(&mut information).cast(),
+            size_of::<FileStandardInformation>() as u32,
+            FILE_STANDARD_INFORMATION_CLASS,
+        )
+    };
+    if result < 0 {
+        return Err(ReadFileError::NtStatus(result));
+    }
+    let size = usize::try_from(information.end_of_file).map_err(|_| ReadFileError::TooLarge)?;
+    if size > max_bytes {
+        return Err(ReadFileError::TooLarge);
+    }
+    let mut bytes = vec![0_u8; size];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let length = u32::try_from(bytes.len() - offset).map_err(|_| ReadFileError::TooLarge)?;
+        let result = unsafe {
+            NtReadFile(
+                handle.raw(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut status,
+                bytes[offset..].as_mut_ptr().cast(),
+                length,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if result == STATUS_END_OF_FILE {
+            break;
+        }
+        if result < 0 {
+            return Err(ReadFileError::NtStatus(result));
+        }
+        if status.information == 0 {
+            break;
+        }
+        if status.information > bytes.len() - offset {
+            return Err(ReadFileError::NtStatus(STATUS_UNSUCCESSFUL));
+        }
+        offset = offset
+            .checked_add(status.information)
+            .ok_or(ReadFileError::TooLarge)?;
+    }
+    bytes.truncate(offset);
+    Ok(Some(bytes))
+}
+
+fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
+    if value.buffer.is_null() || value.length % size_of::<u16>() as u16 != 0 {
+        return None;
+    }
+    let length = usize::from(value.length) / size_of::<u16>();
+    Some(unsafe { core::slice::from_raw_parts(value.buffer, length) }.to_vec())
+}
+
+fn nt_path(path: &[u16]) -> Option<Vec<u16>> {
+    const NT_PREFIX: &[u16] = &[b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: &[u16] = &[
+        b'\\' as u16,
+        b'?' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    if path.starts_with(NT_PREFIX) {
+        return Some(path.to_vec());
+    }
+    let mut result = Vec::new();
+    if path.len() >= 3 && path[1] == b':' as u16 && path[2] == b'\\' as u16 {
+        result.extend_from_slice(NT_PREFIX);
+        result.extend_from_slice(path);
+        return Some(result);
+    }
+    if path.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        result.extend_from_slice(UNC_PREFIX);
+        result.extend_from_slice(&path[2..]);
+        return Some(result);
+    }
+    None
 }
 
 #[repr(C)]
@@ -1044,6 +1274,24 @@ unsafe extern "system" {
         byte_offset: *const i64,
         key: *const u32,
     ) -> i32;
+    fn NtReadFile(
+        file: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        io_status: *mut IoStatusBlock,
+        buffer: *mut c_void,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> i32;
+    fn NtQueryInformationFile(
+        file: *mut c_void,
+        io_status: *mut IoStatusBlock,
+        information: *mut c_void,
+        length: u32,
+        information_class: u32,
+    ) -> i32;
     fn NtReadVirtualMemory(
         process: *mut c_void,
         address: *const c_void,
@@ -1130,12 +1378,13 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use core::ffi::c_void;
 
     use super::{
         MemoryNotificationModel, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
         PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-        memory_notification_model_for, protection_allows_write,
+        memory_notification_model_for, nt_path, protection_allows_write,
     };
 
     #[test]
@@ -1168,5 +1417,22 @@ mod tests {
         ] {
             assert!(protection_allows_write(protection));
         }
+    }
+
+    #[test]
+    fn dos_and_unc_paths_convert_to_nt_object_paths() {
+        fn wide(value: &str) -> Vec<u16> {
+            value.encode_utf16().collect()
+        }
+
+        assert_eq!(
+            nt_path(&wide(r"C:\games\config.json")),
+            Some(wide(r"\??\C:\games\config.json"))
+        );
+        assert_eq!(
+            nt_path(&wide(r"\\server\share\config.json")),
+            Some(wide(r"\??\UNC\server\share\config.json"))
+        );
+        assert_eq!(nt_path(&wide(r"relative\config.json")), None);
     }
 }

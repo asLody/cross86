@@ -255,6 +255,7 @@ name = "frontend-arm64ec"
 version = "0.1.0"
 dependencies = [
  "backend-aarch64",
+ "cross86-config",
  "crossbeam-queue",
  "iced-x86",
  "runtime",

@@ -27,6 +27,7 @@ struct ExceptionRecord {
 #[repr(usize)]
 enum FailureKind {
     Panic = 1,
+    Configuration = 2,
     BackendFrontend = 0x100,
     BackendExecutableRange,
     BackendReadCode,
@@ -49,6 +50,14 @@ enum FailureKind {
     InvalidExitTag,
     MissingSynchronousFault,
     UntrackedCodeChange,
+}
+
+pub fn configuration(message: &str) -> ! {
+    ntdll::debug_print(message);
+    let mut report = Report::new(0);
+    report.kind(FailureKind::Configuration);
+    report.parameters[3] = hash(message.as_bytes());
+    report.raise()
 }
 
 pub fn engine(context: &GuestContext, error: &EngineError<BackendError>) -> ! {
