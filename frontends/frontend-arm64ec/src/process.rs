@@ -273,7 +273,7 @@ fn translation_options() -> TranslationOptions {
         ..backend_aarch64::SemanticPolicy::precise()
     };
     let options = TranslationOptions {
-        tsc: configured_tsc_clock(semantics.scale_small_tsc),
+        tsc: configured_tsc_clock(),
         interrupt_polling: true,
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
@@ -285,13 +285,9 @@ fn translation_options() -> TranslationOptions {
     options.with_hardware_tso_enabled(hardware_tso)
 }
 
-fn configured_tsc_clock(scale_small: bool) -> TscClock {
+fn configured_tsc_clock() -> TscClock {
     let counter_hz = read_host_counter_hz();
-    if scale_small {
-        TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
-    } else {
-        TscClock::calibrated(counter_hz, counter_hz)
-    }
+    TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
 }
 
 #[inline]

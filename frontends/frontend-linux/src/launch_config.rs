@@ -141,9 +141,7 @@ impl LinuxLaunchConfig {
                 .semantics
                 .track_x87_exception_status = enabled;
         }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")? {
-            self.translation_options.semantics.scale_small_tsc = enabled;
-        }
+        let scale_small_tsc = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")?.unwrap_or(true);
         if let Some(enabled) = env_bool(environment, b"CROSS86_DEFER_PATH_FLAG_STORES")? {
             self.translation_options.semantics.defer_path_flag_stores = enabled;
         }
@@ -166,8 +164,7 @@ impl LinuxLaunchConfig {
         {
             self.translation_trace = Some(path.to_vec());
         }
-        self.translation_options.tsc =
-            configured_tsc_clock(self.translation_options.semantics.scale_small_tsc);
+        self.translation_options.tsc = configured_tsc_clock(scale_small_tsc);
         if let Some(tso_mode) = env_value(environment, b"CROSS86_TSO_MODE")
             .map(parse_env_tso_mode)
             .transpose()?
