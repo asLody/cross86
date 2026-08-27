@@ -575,8 +575,8 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
             Opcode::LoadPf | Opcode::LoadAf | Opcode::LoadNzcv => {
                 result_types(0) == Some(Type::I32)
             }
-            Opcode::StorePf => operand_types(0).is_some_and(Type::is_integer),
-            Opcode::StoreAf | Opcode::StoreNzcv => operand_types(0) == Some(Type::I32),
+            Opcode::StorePf | Opcode::StoreAf => operand_types(0).is_some_and(Type::is_integer),
+            Opcode::StoreNzcv => operand_types(0) == Some(Type::I32),
             Opcode::InvalidateFlags => FlagMask::decode(instruction.aux()).is_some(),
             Opcode::WriteRflags => {
                 operand_types(0) == Some(Type::I32)

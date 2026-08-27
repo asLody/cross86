@@ -918,7 +918,7 @@ impl FlagState {
             self.cf_inverted = false;
             value
         };
-        let pf = raw_byte(block, source, pf, ty)?;
+        let pf = raw_flag_source(block, source, pf, ty)?;
         block.store_pf(source, pf)?;
         // Logic instructions leave AF architecturally undefined, but hardware
         // exposes it as cleared through PUSHF/LAHF. AF is stored as an
@@ -1214,7 +1214,7 @@ impl FlagState {
             .value_type(input)
             .unwrap_or_else(|| unreachable!("zero idiom input is a valid value"));
         let value = block.sub_with_flags(source, input, input)?;
-        let pf = raw_byte(block, source, value, ty)?;
+        let pf = raw_flag_source(block, source, value, ty)?;
         block.store_pf(source, pf)?;
         // XOR/SUB zero idioms expose AF as cleared on real hardware. Store the
         // same raw source as PF so the packed AF bit resolves to zero.
@@ -1553,6 +1553,19 @@ fn raw_byte(
         Type::I32 => Ok(value),
         Type::I64 => block.truncate(source, value, Type::I32).map_err(Into::into),
         _ => Err(LiftError::UnsupportedType(ty)),
+    }
+}
+
+fn raw_flag_source(
+    block: &mut BlockBuilder<'_>,
+    source: SourceId,
+    value: ValueId,
+    ty: Type,
+) -> Result<ValueId, LiftError> {
+    if matches!(ty, Type::I8 | Type::I16) && block.value_type(value) == Some(ty) {
+        Ok(value)
+    } else {
+        raw_byte(block, source, value, ty)
     }
 }
 

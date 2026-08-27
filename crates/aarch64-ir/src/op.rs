@@ -2465,7 +2465,8 @@ aarch64_ir_macros::define_ops! {
     #[pure]
     LoadAf() -> (value: I32);
 
-    StoreAf(value: I32) -> ();
+    #[typevar(T: I8 | I16 | I32 | I64)]
+    StoreAf(value: T) -> ();
 
     #[pure]
     LoadNzcv() -> (value: I32);
