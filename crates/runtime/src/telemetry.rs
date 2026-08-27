@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const TELEMETRY_VERSION: u64 = 2;
+pub const TELEMETRY_VERSION: u64 = 3;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -41,6 +41,14 @@ pub struct Telemetry {
     pub arm64ec_dirty_removed: AtomicU64,
     pub arm64ec_read_file_requests: AtomicU64,
     pub arm64ec_read_file_removed: AtomicU64,
+    pub artifact_lookup_attempts: AtomicU64,
+    pub artifact_hits: AtomicU64,
+    pub artifact_leases: AtomicU64,
+    pub artifact_unavailable: AtomicU64,
+    pub artifact_decode_failures: AtomicU64,
+    pub artifact_export_failures: AtomicU64,
+    pub artifact_publish_attempts: AtomicU64,
+    pub artifact_aborted: AtomicU64,
 }
 
 impl Telemetry {
@@ -82,6 +90,14 @@ impl Telemetry {
             arm64ec_dirty_removed: AtomicU64::new(0),
             arm64ec_read_file_requests: AtomicU64::new(0),
             arm64ec_read_file_removed: AtomicU64::new(0),
+            artifact_lookup_attempts: AtomicU64::new(0),
+            artifact_hits: AtomicU64::new(0),
+            artifact_leases: AtomicU64::new(0),
+            artifact_unavailable: AtomicU64::new(0),
+            artifact_decode_failures: AtomicU64::new(0),
+            artifact_export_failures: AtomicU64::new(0),
+            artifact_publish_attempts: AtomicU64::new(0),
+            artifact_aborted: AtomicU64::new(0),
         }
     }
 
@@ -139,10 +155,12 @@ mod tests {
 
     #[test]
     fn exported_layout_is_stable() {
-        assert_eq!(size_of::<Telemetry>(), 36 * 8);
+        assert_eq!(size_of::<Telemetry>(), 44 * 8);
         assert_eq!(offset_of!(Telemetry, enabled), 8);
         assert_eq!(offset_of!(Telemetry, heap_retired_regions), 19 * 8);
         assert_eq!(offset_of!(Telemetry, arm64ec_read_file_removed), 35 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_lookup_attempts), 36 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_aborted), 43 * 8);
     }
 
     #[test]

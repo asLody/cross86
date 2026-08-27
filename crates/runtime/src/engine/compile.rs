@@ -20,13 +20,24 @@ use crate::telemetry::Cross86Telemetry;
 
 #[derive(Debug)]
 struct PendingArtifact {
-    lease: Box<dyn ArtifactLease>,
+    lease: Option<Box<dyn ArtifactLease>>,
     bytes: Vec<u8>,
 }
 
 impl PendingArtifact {
-    fn publish(self) {
-        self.lease.publish(self.bytes);
+    fn publish(mut self) {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
+        if let Some(lease) = self.lease.take() {
+            lease.publish(core::mem::take(&mut self.bytes));
+        }
+    }
+}
+
+impl Drop for PendingArtifact {
+    fn drop(&mut self) {
+        if self.lease.is_some() {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+        }
     }
 }
 
@@ -158,26 +169,40 @@ where
                 guest_code: image_digest,
                 guest_len: 0,
             };
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
             Some((cache.acquire(key), image))
         });
 
         match cache_context {
             Some((ArtifactAcquire::Hit(bytes), image)) => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
                 if let Some(output) = self.backend.decode_cache_artifact(&bytes, image) {
                     return Ok((output, None));
                 }
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
             }
             Some((ArtifactAcquire::Lease(lease), image)) => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_leases);
                 let output = self
                     .backend
                     .compile_cacheable_in(request, source, context)?;
-                let pending = self
-                    .backend
-                    .encode_cache_artifact(&output, image)
-                    .map(|bytes| PendingArtifact { lease, bytes });
+                let pending = match self.backend.encode_cache_artifact(&output, image) {
+                    Some(bytes) => Some(PendingArtifact {
+                        lease: Some(lease),
+                        bytes,
+                    }),
+                    None => {
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+                        None
+                    }
+                };
                 return Ok((output, pending));
             }
-            Some((ArtifactAcquire::Unavailable, _)) | None => {}
+            Some((ArtifactAcquire::Unavailable, _)) => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_unavailable);
+            }
+            None => {}
         }
 
         self.backend
