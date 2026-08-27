@@ -86,9 +86,15 @@ pub enum AcquireResult<'a, S: CacheRead + CacheWrite> {
 }
 
 pub enum OwnedAcquireResult<S: CacheRead + CacheWrite> {
-    Hit(StoredArtifact),
+    Hit {
+        artifact: StoredArtifact,
+        client: CacheClient<S>,
+    },
     Lease(OwnedCacheLease<S>),
-    Pending { retry_after: Duration },
+    Pending {
+        retry_after: Duration,
+        client: CacheClient<S>,
+    },
 }
 
 pub struct CacheClient<S: CacheRead + CacheWrite> {
@@ -180,10 +186,13 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
                 if Digest::hash(&hit.artifact) != hit.artifact_digest {
                     return Err(ClientError::ArtifactDigestMismatch);
                 }
-                Ok(OwnedAcquireResult::Hit(StoredArtifact {
-                    digest: hit.artifact_digest,
-                    bytes: hit.artifact,
-                }))
+                Ok(OwnedAcquireResult::Hit {
+                    artifact: StoredArtifact {
+                        digest: hit.artifact_digest,
+                        bytes: hit.artifact,
+                    },
+                    client: self,
+                })
             }
             MessageKind::Lease => {
                 let lease = LeaseResponse::decode(&response.payload)?;
@@ -198,6 +207,7 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
                 let pending = PendingResponse::decode(&response.payload)?;
                 Ok(OwnedAcquireResult::Pending {
                     retry_after: Duration::from_millis(u64::from(pending.retry_after_ms)),
+                    client: self,
                 })
             }
             MessageKind::Error => Err(decode_service_error(response)?),
@@ -338,7 +348,14 @@ impl<S: CacheRead + CacheWrite> OwnedCacheLease<S> {
         self.ttl
     }
 
-    pub fn publish(mut self, artifact: Vec<u8>) -> Result<StoredResponse, ClientError> {
+    pub fn publish(self, artifact: Vec<u8>) -> Result<StoredResponse, ClientError> {
+        self.publish_reusable(artifact).map(|(stored, _)| stored)
+    }
+
+    pub fn publish_reusable(
+        mut self,
+        artifact: Vec<u8>,
+    ) -> Result<(StoredResponse, CacheClient<S>), ClientError> {
         let artifact_digest = Digest::hash(&artifact);
         let artifact_len = artifact.len() as u64;
         let response = self.client.request(&PublishRequest {
@@ -351,7 +368,7 @@ impl<S: CacheRead + CacheWrite> OwnedCacheLease<S> {
         if stored.artifact_digest != artifact_digest || stored.artifact_len != artifact_len {
             return Err(ClientError::ArtifactDigestMismatch);
         }
-        Ok(stored)
+        Ok((stored, self.client))
     }
 
     pub fn abort(mut self) -> Result<(), ClientError> {
@@ -545,7 +562,13 @@ mod tests {
             OwnedAcquireResult::Lease(lease) => lease,
             _ => panic!("producer did not receive owned lease"),
         };
-        must(lease.publish(artifact.clone()), "owned publish failed");
+        let (_stored, mut producer) = must(
+            lease.publish_reusable(artifact.clone()),
+            "owned publish failed",
+        );
+        let stats = must(producer.stats(), "reused producer stats failed");
+        assert_eq!(stats.stores, 1);
+        drop(producer);
         assert!(producer_join.join().is_ok(), "producer thread panicked");
 
         let (consumer, consumer_join) = client(&service, namespace);
@@ -553,7 +576,7 @@ mod tests {
             consumer.acquire_owned(key, Duration::ZERO),
             "owned hit failed",
         ) {
-            OwnedAcquireResult::Hit(hit) => assert_eq!(hit.bytes, artifact),
+            OwnedAcquireResult::Hit { artifact: hit, .. } => assert_eq!(hit.bytes, artifact),
             _ => panic!("consumer did not receive owned hit"),
         }
         assert!(consumer_join.join().is_ok(), "consumer thread panicked");
