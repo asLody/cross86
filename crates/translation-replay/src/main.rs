@@ -952,7 +952,6 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             },
             aux: config.tsc_aux,
         },
-        fixed_tsc: config.fixed_tsc,
         strict_simd_alignment: config.strict_simd_alignment,
         callret_guard_pages: config.callret_guard_pages,
         interrupt_polling: config.interrupt_polling,

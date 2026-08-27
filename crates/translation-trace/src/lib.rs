@@ -39,6 +39,7 @@ pub struct BackendConfig {
     pub fp_accuracy: u8,
     pub x87_precision: u8,
     pub pause_mode: u8,
+    /// Legacy deterministic-execution bit retained for trace format compatibility.
     pub fixed_tsc: bool,
     pub strict_simd_alignment: bool,
     pub precise_faults: bool,

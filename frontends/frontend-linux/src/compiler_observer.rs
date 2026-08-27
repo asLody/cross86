@@ -324,7 +324,7 @@ impl CompilerObserver {
                 fp_accuracy: options.fp_accuracy as u8,
                 x87_precision: options.x87_precision as u8,
                 pause_mode: options.pause_mode as u8,
-                fixed_tsc: options.fixed_tsc,
+                fixed_tsc: false,
                 strict_simd_alignment: options.strict_simd_alignment,
                 precise_faults: options.semantics.precise_faults,
                 fuse_memory_across_instructions: options.semantics.fuse_memory_across_instructions,

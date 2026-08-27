@@ -272,10 +272,6 @@ pub struct TranslationOptions {
     /// TSC. Loader frontends should calibrate this from CNTFRQ_EL0 so RDTSC and
     /// CPUID leaf 0x15 describe the same clock.
     pub tsc: TscClock,
-    /// Diagnostic mode: make RDTSC/RDTSCP deterministic so loader startup
-    /// traces can be compared across translation modes without random seed
-    /// drift from timestamp reads.
-    pub fixed_tsc: bool,
     /// Diagnostic mode: preserve x86 MOVAPS/VMOVAPS alignment faults. Normal
     /// translation follows common DBT practice and assumes aligned SIMD memory
     /// operands are actually aligned, avoiding a branch-heavy check in hot
@@ -340,7 +336,6 @@ impl TranslationOptions {
             x87_precision: X87Precision::Extended,
             pause_mode: PauseMode::Ignore,
             tsc: TscClock::raw(),
-            fixed_tsc: false,
             strict_simd_alignment: false,
             callret_guard_pages: false,
             dynamic_unaligned_tso_patches: true,

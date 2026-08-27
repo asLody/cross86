@@ -122,9 +122,6 @@ impl LinuxLaunchConfig {
         self.engine_config = self
             .engine_config
             .with_block_linking(self.block_link_enabled);
-        if let Some(enabled) = env_bool(environment, b"CROSS86_FIXED_TSC")? {
-            self.translation_options.fixed_tsc = enabled;
-        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_STRICT_SIMD_ALIGNMENT")? {
             self.translation_options.strict_simd_alignment = enabled;
         }
