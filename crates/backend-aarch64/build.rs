@@ -108,8 +108,37 @@ fn emit_build_identity() {
     if output.status.success()
         && let Ok(commit) = String::from_utf8(output.stdout)
     {
-        println!("cargo:rustc-env=CROSS86_BUILD_COMMIT={}", commit.trim());
+        let identity = build_identity(commit.trim());
+        println!("cargo:rustc-env=CROSS86_BUILD_IDENTITY={identity}");
     }
+}
+
+fn build_identity(commit: &str) -> String {
+    let target = env::var("TARGET").unwrap_or_default();
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let debug_assertions = env::var("CARGO_CFG_DEBUG_ASSERTIONS").unwrap_or_default();
+    let mut features = env::vars()
+        .filter_map(|(name, value)| {
+            name.strip_prefix("CARGO_FEATURE_")
+                .map(|name| format!("{name}={value}"))
+        })
+        .collect::<Vec<_>>();
+    features.sort_unstable();
+    let rustc = env::var_os("RUSTC")
+        .and_then(|rustc| {
+            Command::new(rustc)
+                .args(["--version", "--verbose"])
+                .output()
+                .ok()
+        })
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .unwrap_or_default()
+        .replace(['\r', '\n'], "|");
+    format!(
+        "commit={commit};target={target};profile={profile};debug={debug_assertions};features={};rustc={rustc}",
+        features.join(",")
+    )
 }
 
 fn emit_rerun_hints() {

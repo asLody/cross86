@@ -149,7 +149,7 @@ impl Aarch64Backend {
         guest_mode: runtime::frontend::GuestMode,
         context: TranslationContext,
     ) -> Option<ArtifactNamespace> {
-        let build = option_env!("CROSS86_BUILD_COMMIT")?;
+        let build = option_env!("CROSS86_BUILD_IDENTITY")?;
         Some(self.cache_namespace_for_build(build, guest_mode, context))
     }
 
