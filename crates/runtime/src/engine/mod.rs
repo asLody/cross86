@@ -464,21 +464,18 @@ where
             let cache_generation = self.cache.generation();
             let compile_sequence = self.cache.compile_sequence(key);
 
-            // Cached units were validated before publication and invalidation takes
-            // the cache write gate before changing SMC state. Keep this common path
-            // ahead of the global SMC and reusable-code locks.
-            {
-                let _cache_read = self.cache.read_guard();
-                if self.cache.generation() != cache_generation {
-                    continue;
-                }
-                let cached_entry = match strategy {
-                    ResolveStrategy::ExactResume => self.cache.lookup(key),
-                    ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
-                };
-                if let Some(entry) = cached_entry {
-                    return Ok(BlockOrigin::Cached(entry));
-                }
+            // Shards protect each lookup and the generation rejects an invalidation
+            // spanning it. Execution and link publication perform their own guarded
+            // revalidation, so resolution does not join the contended global readers.
+            let cached_entry = match strategy {
+                ResolveStrategy::ExactResume => self.cache.lookup(key),
+                ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
+            };
+            if self.cache.generation() != cache_generation {
+                continue;
+            }
+            if let Some(entry) = cached_entry {
+                return Ok(BlockOrigin::Cached(entry));
             }
 
             let _compile_guard = self.cache.compile_guard(key);
@@ -490,14 +487,13 @@ where
                 continue;
             }
             if self.cache.compile_sequence(key) != compile_sequence {
-                let _cache_read = self.cache.read_guard();
-                if self.cache.generation() != cache_generation {
-                    continue;
-                }
                 let cached_entry = match strategy {
                     ResolveStrategy::ExactResume => self.cache.lookup(key),
                     ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
                 };
+                if self.cache.generation() != cache_generation {
+                    continue;
+                }
                 if let Some(entry) = cached_entry {
                     return Ok(BlockOrigin::Cached(entry));
                 }
@@ -536,24 +532,25 @@ where
                     });
             self.reuse_smc_code(key, code_validation);
 
-            let entry_pressure = {
-                let _cache_read = self.cache.read_guard();
-                if self.cache.generation() != cache_generation {
-                    continue;
-                }
-                let cached_entry = match strategy {
-                    ResolveStrategy::ExactResume => self.cache.lookup(key),
-                    ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
-                };
-                if let Some(entry) = cached_entry {
-                    return Ok(BlockOrigin::Cached(entry));
-                }
-                self.cache
-                    .entry_compile_pressure::<FRAGMENTED_PAGE_ROOT_LIMIT>(
-                        key.domain,
-                        request.guest_rip,
-                    )
+            let cached_entry = match strategy {
+                ResolveStrategy::ExactResume => self.cache.lookup(key),
+                ResolveStrategy::DirectLinkTarget => self.cache.lookup_direct_link_target(key),
             };
+            if self.cache.generation() != cache_generation {
+                continue;
+            }
+            if let Some(entry) = cached_entry {
+                return Ok(BlockOrigin::Cached(entry));
+            }
+            let entry_pressure = self
+                .cache
+                .entry_compile_pressure::<FRAGMENTED_PAGE_ROOT_LIMIT>(
+                    key.domain,
+                    request.guest_rip,
+                );
+            if self.cache.generation() != cache_generation {
+                continue;
+            }
 
             let compile_budget = match entry_pressure {
                 EntryCompilePressure::None => budget,
