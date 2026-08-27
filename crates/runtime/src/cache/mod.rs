@@ -256,11 +256,23 @@ impl BlockCache {
     #[must_use]
     #[inline]
     pub fn lookup(&self, key: CacheKey) -> Option<CachedEntrypoint> {
+        self.with_lookup(key, core::convert::identity)
+    }
+
+    /// Runs `inspect` while publication and retirement are excluded from this
+    /// key's shard. This lets callers validate an entry and publish a derived
+    /// thread-local cache value without a stale-update window.
+    pub(crate) fn with_lookup<R>(
+        &self,
+        key: CacheKey,
+        inspect: impl FnOnce(Option<CachedEntrypoint>) -> R,
+    ) -> R {
         let shard = self.shards[self.shard_index(key)].read();
-        shard
+        let entry = shard
             .entries
             .get(&key)
-            .and_then(|entries| preferred_lookup_entry(key, entries))
+            .and_then(|entries| preferred_lookup_entry(key, entries));
+        inspect(entry)
     }
 
     #[must_use]

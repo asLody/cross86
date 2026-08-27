@@ -402,24 +402,20 @@ where
         let engine = self.engine;
         let block_origin = self.resolve_block_in(request, context)?;
         let block = block_origin.into_block();
-        {
-            // Keep only the cache lookup and L1 publication in one
-            // invalidation snapshot. Compilation must not hold this guard:
-            // it allocates and can re-enter Windows memory notifications.
-            let _cache_read = engine.cache.read_guard();
-            let key = CacheKey {
-                guest_rip: request.guest_rip,
-                domain: engine.domain_for_context(guest_mode, context),
-            };
-            let current = engine
-                .cache
-                .lookup(key)
-                .is_some_and(|entry| entry.block == block);
-            if current && self.can_link_transfer(guest_context, guest_mode) {
+        let key = CacheKey {
+            guest_rip: request.guest_rip,
+            domain: engine.domain_for_context(guest_mode, context),
+        };
+        let can_link = self.can_link_transfer(guest_context, guest_mode);
+        let current = engine.cache.with_lookup(key, |entry| {
+            let current = entry.is_some_and(|entry| entry.block == block);
+            if current && can_link {
                 let _ = self.update_fast_cache_entry(block);
-            } else {
-                self.clear_fast_transfer_caches();
             }
+            current
+        });
+        if !current || !can_link {
+            self.clear_fast_transfer_caches();
         }
 
         self.prepare_guest_context(guest_context);
