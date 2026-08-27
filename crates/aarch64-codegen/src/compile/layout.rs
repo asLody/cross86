@@ -20,6 +20,8 @@ pub(super) struct Layout {
     instructions: Vec<InstId>,
     block_ranges: Vec<(u32, u32)>,
     machine_uses: Vec<u32>,
+    terminator_input_ranges: Vec<(u32, u32)>,
+    terminator_inputs: Vec<ValueId>,
     machine_input_ranges: Vec<(u32, u32)>,
     machine_inputs: Vec<MachineInput>,
 }
@@ -31,6 +33,8 @@ impl Layout {
         pool.give_insts(self.instructions);
         pool.give_block_ranges(self.block_ranges);
         pool.give_positions(self.machine_uses);
+        pool.give_block_ranges(self.terminator_input_ranges);
+        pool.give_values(self.terminator_inputs);
         pool.give_block_ranges(self.machine_input_ranges);
         pool.give_machine_inputs(self.machine_inputs);
     }
@@ -45,12 +49,21 @@ impl Layout {
         let representatives = value_representatives(superblock, pool.take_values());
         let mut uses = pool.take_positions();
         uses.resize(superblock.value_count(), 0);
+        let mut terminator_input_ranges = pool.take_block_ranges();
+        terminator_input_ranges.resize(block_count, (0, 0));
+        let mut terminator_inputs = pool.take_values();
         for (block, _) in superblock.blocks() {
+            let start =
+                u32::try_from(terminator_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
             visit_terminator_inputs(superblock, block, |value| {
                 let value = representatives[value.index()];
                 uses[value.index()] = uses[value.index()].saturating_add(1);
+                terminator_inputs.push(value);
                 Ok(())
             })?;
+            let end =
+                u32::try_from(terminator_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            terminator_input_ranges[block.index()] = (start, end);
         }
         if let Some(root) = root {
             let root = representatives[root.index()];
@@ -121,6 +134,8 @@ impl Layout {
             instructions,
             block_ranges,
             machine_uses: uses,
+            terminator_input_ranges,
+            terminator_inputs,
             machine_input_ranges,
             machine_inputs,
         };
@@ -147,6 +162,11 @@ impl Layout {
     pub(super) fn machine_inputs(&self, inst: InstId) -> Option<&[MachineInput]> {
         let &(start, end) = self.machine_input_ranges.get(inst.index())?;
         self.machine_inputs.get(start as usize..end as usize)
+    }
+
+    pub(super) fn terminator_inputs(&self, block: BlockId) -> Option<&[ValueId]> {
+        let &(start, end) = self.terminator_input_ranges.get(block.index())?;
+        self.terminator_inputs.get(start as usize..end as usize)
     }
 
     pub(super) fn instructions(

@@ -9,10 +9,7 @@ use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, Ve
 
 use super::layout::Layout;
 use super::scratch::BufferPool;
-use super::selection::{
-    MachineInputRole, is_scalar, uses_vector_register, value_representatives,
-    visit_terminator_inputs,
-};
+use super::selection::{MachineInputRole, is_scalar, uses_vector_register, value_representatives};
 use super::{CompileConfig, CompileError, RegisterBank, StateBindings};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -698,15 +695,16 @@ impl OperandInfo {
         for &block in layout.blocks() {
             let mut next_gpr = [None; 32];
             let mut next_vector = [None; 32];
-            visit_terminator_inputs(superblock, block, |value| {
-                let value = representatives[value.index()];
+            for &value in layout
+                .terminator_inputs(block)
+                .ok_or(CompileError::InvalidBlock(block))?
+            {
                 let slot = last_inputs
                     .get_mut(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
                 *slot = TERMINATOR_USE;
                 next_uses[value.index()] = 1 | HAS_LOWERING_USE;
-                Ok(())
-            })?;
+            }
             if root_block == Some(block)
                 && let Some(root) = root
             {
@@ -2170,10 +2168,13 @@ impl<'a> BlockAllocator<'a> {
     }
 
     fn record_terminator(&mut self) -> Result<(), CompileError> {
-        visit_terminator_inputs(self.superblock, self.block, |value| {
+        for &value in self
+            .layout
+            .terminator_inputs(self.block)
+            .ok_or(CompileError::InvalidBlock(self.block))?
+        {
             self.state.record_terminator_value(value);
-            Ok(())
-        })?;
+        }
         if let Some((root, _)) = self.state.result {
             self.state.record_terminator_value(root);
         }
