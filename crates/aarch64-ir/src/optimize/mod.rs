@@ -7,37 +7,17 @@ use crate::{BlockId, BranchTarget, SuperBlock, TerminatorKind};
 
 use crate::pool::BufferPool;
 /// Canonicalizes and removes dead operations in place.
-pub fn optimize(
-    superblock: &mut SuperBlock,
-    precise_fault_flags: bool,
-    defer_path_flag_stores: bool,
-) {
-    optimize_pooled(
-        superblock,
-        &BufferPool::default(),
-        precise_fault_flags,
-        defer_path_flag_stores,
-    )
+pub fn optimize(superblock: &mut SuperBlock, precise_fault_flags: bool) {
+    optimize_pooled(superblock, &BufferPool::default(), precise_fault_flags)
 }
 
 /// Canonicalizes and removes dead operations, taking temporary storage from `pool`.
-pub fn optimize_pooled(
-    superblock: &mut SuperBlock,
-    pool: &BufferPool,
-    precise_fault_flags: bool,
-    defer_path_flag_stores: bool,
-) {
+pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_fault_flags: bool) {
     debug_assert!(crate::verify(superblock).is_ok());
     let forward = has_only_forward_edges(superblock);
     alignment_checks::eliminate(superblock, pool);
     x87_stack::forward(superblock);
-    dead_flags::eliminate(
-        superblock,
-        pool,
-        forward,
-        precise_fault_flags,
-        defer_path_flag_stores,
-    );
+    dead_flags::eliminate(superblock, pool, forward, precise_fault_flags);
     dead_state::eliminate(superblock, pool, forward);
 }
 

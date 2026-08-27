@@ -208,8 +208,6 @@ pub struct SemanticPolicy {
     pub deliver_pending_x87_exceptions: bool,
     /// Track arithmetic exception flags in the guest x87 status word.
     pub track_x87_exception_status: bool,
-    /// Defer auxiliary flag publication onto only the branch paths that consume it.
-    pub defer_path_flag_stores: bool,
     /// Allow memory operations from adjacent guest instructions to share one host access.
     pub fuse_memory_across_instructions: bool,
 }
@@ -223,7 +221,6 @@ impl SemanticPolicy {
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -236,7 +233,6 @@ impl SemanticPolicy {
             observed_imul_parity: true,
             deliver_pending_x87_exceptions: true,
             track_x87_exception_status: true,
-            defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -249,7 +245,6 @@ impl SemanticPolicy {
             observed_imul_parity: false,
             deliver_pending_x87_exceptions: false,
             track_x87_exception_status: false,
-            defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -438,11 +433,6 @@ mod tests {
     #[test]
     fn performance_does_not_fuse_guest_memory_boundaries() {
         assert!(!SemanticPolicy::performance().fuse_memory_across_instructions);
-    }
-
-    #[test]
-    fn performance_defers_path_local_flag_stores() {
-        assert!(SemanticPolicy::performance().defer_path_flag_stores);
     }
 
     #[test]

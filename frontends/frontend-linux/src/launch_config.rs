@@ -142,9 +142,6 @@ impl LinuxLaunchConfig {
                 .track_x87_exception_status = enabled;
         }
         let scale_small_tsc = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")?.unwrap_or(true);
-        if let Some(enabled) = env_bool(environment, b"CROSS86_DEFER_PATH_FLAG_STORES")? {
-            self.translation_options.semantics.defer_path_flag_stores = enabled;
-        }
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
             self.translation_options
                 .semantics

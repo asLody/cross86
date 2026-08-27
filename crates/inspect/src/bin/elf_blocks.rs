@@ -835,10 +835,6 @@ fn inspect_ir(
     aarch64_ir::optimize(
         &mut optimized,
         backend.translation_options().semantics.precise_faults,
-        backend
-            .translation_options()
-            .semantics
-            .defer_path_flag_stores,
     );
     Ok(IrDump {
         lifted: lifted.display_with_ids().to_string(),
