@@ -1,0 +1,528 @@
+//! PE volatile-metadata lookup for per-instruction x86 memory ordering.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use runtime::compile::MemoryOrderOverride;
+use spin::RwLock;
+
+use crate::{memory, ntdll};
+
+const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
+const PE32_PLUS_OPTIONAL_HEADER_MAGIC: u16 = 0x20b;
+const PE32_PLUS_DATA_DIRECTORY_OFFSET: usize = 112;
+const LOAD_CONFIG_VOLATILE_METADATA_OFFSET: usize = 0x100;
+const LOAD_CONFIG_MIN_SIZE: usize = 0x108;
+const VOLATILE_METADATA_HEADER_SIZE: usize = 0x18;
+const MAX_METADATA_TABLE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AddressRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+impl AddressRange {
+    fn contains(self, address: u64) -> bool {
+        address >= self.start && address < self.end
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+struct ModuleMetadata {
+    mapping: AddressRange,
+    accesses: Box<[u64]>,
+    valid_ranges: Box<[AddressRange]>,
+}
+
+impl ModuleMetadata {
+    fn order(&self, address: u64) -> MemoryOrderOverride {
+        let range_index = self
+            .valid_ranges
+            .partition_point(|range| range.start <= address);
+        let Some(range) = range_index
+            .checked_sub(1)
+            .and_then(|index| self.valid_ranges.get(index))
+        else {
+            return MemoryOrderOverride::Inherit;
+        };
+        if !range.contains(address) {
+            return MemoryOrderOverride::Inherit;
+        }
+        if self.accesses.binary_search(&address).is_ok() {
+            MemoryOrderOverride::Ordered
+        } else {
+            MemoryOrderOverride::Relaxed
+        }
+    }
+}
+
+struct MetadataCache {
+    modules: Vec<ModuleMetadata>,
+    poisoned: Vec<AddressRange>,
+}
+
+impl MetadataCache {
+    const fn new() -> Self {
+        Self {
+            modules: Vec::new(),
+            poisoned: Vec::new(),
+        }
+    }
+
+    fn module(&self, address: u64) -> Option<&ModuleMetadata> {
+        let index = self
+            .modules
+            .partition_point(|module| module.mapping.start <= address)
+            .checked_sub(1)?;
+        self.modules[index]
+            .mapping
+            .contains(address)
+            .then_some(&self.modules[index])
+    }
+
+    fn insert(&mut self, module: ModuleMetadata) {
+        self.modules
+            .retain(|cached| !cached.mapping.overlaps(module.mapping));
+        let index = self
+            .modules
+            .partition_point(|cached| cached.mapping.start < module.mapping.start);
+        self.modules.insert(index, module);
+    }
+
+    fn is_poisoned(&self, address: u64) -> bool {
+        self.poisoned
+            .partition_point(|range| range.start <= address)
+            .checked_sub(1)
+            .and_then(|index| self.poisoned.get(index))
+            .is_some_and(|range| range.contains(address))
+    }
+
+    fn poison(&mut self, range: AddressRange) {
+        if range.start >= range.end {
+            return;
+        }
+        let mut merged = range;
+        self.poisoned.retain(|cached| {
+            if cached.overlaps(merged) || cached.end == merged.start || merged.end == cached.start {
+                merged.start = merged.start.min(cached.start);
+                merged.end = merged.end.max(cached.end);
+                false
+            } else {
+                true
+            }
+        });
+        let index = self
+            .poisoned
+            .partition_point(|cached| cached.start < merged.start);
+        self.poisoned.insert(index, merged);
+    }
+
+    fn remove_mapping(&mut self, range: Option<AddressRange>) {
+        let Some(range) = range else {
+            self.modules.clear();
+            self.poisoned.clear();
+            return;
+        };
+        self.modules
+            .retain(|module| !module.mapping.overlaps(range));
+        let old = core::mem::take(&mut self.poisoned);
+        for poisoned in old {
+            if !poisoned.overlaps(range) {
+                self.poisoned.push(poisoned);
+                continue;
+            }
+            if poisoned.start < range.start {
+                self.poisoned.push(AddressRange {
+                    start: poisoned.start,
+                    end: range.start.min(poisoned.end),
+                });
+            }
+            if poisoned.end > range.end {
+                self.poisoned.push(AddressRange {
+                    start: range.end.max(poisoned.start),
+                    end: poisoned.end,
+                });
+            }
+        }
+    }
+
+    fn poison_all_modules(&mut self) {
+        let mappings: Vec<_> = self.modules.iter().map(|module| module.mapping).collect();
+        self.modules.clear();
+        for mapping in mappings {
+            self.poison(mapping);
+        }
+    }
+}
+
+static CACHE: RwLock<MetadataCache> = RwLock::new(MetadataCache::new());
+
+pub(crate) fn memory_order_override(address: u64) -> MemoryOrderOverride {
+    {
+        let cache = CACHE.read();
+        if cache.is_poisoned(address) {
+            return MemoryOrderOverride::Inherit;
+        }
+        if let Some(module) = cache.module(address) {
+            return module.order(address);
+        }
+    }
+
+    load_module(address)
+}
+
+pub(crate) fn poison(range: Option<AddressRange>) {
+    let mut cache = CACHE.write();
+    match range {
+        Some(range) => cache.poison(range),
+        None => cache.poison_all_modules(),
+    }
+}
+
+pub(crate) fn remove_mapping(range: Option<AddressRange>) {
+    CACHE.write().remove_mapping(range);
+}
+
+fn load_module(address: u64) -> MemoryOrderOverride {
+    for _ in 0..2 {
+        let sequence = memory::mapping_sequence();
+        let Ok(info) = ntdll::query(address as usize) else {
+            return MemoryOrderOverride::Inherit;
+        };
+        let base = info.allocation_base as u64;
+        let Some((mapping_start, mapping_end)) = ntdll::allocation_range(address as usize) else {
+            return MemoryOrderOverride::Inherit;
+        };
+        if base == 0 || base != mapping_start || address >= mapping_end {
+            return MemoryOrderOverride::Inherit;
+        }
+        let mapping = AddressRange {
+            start: mapping_start,
+            end: mapping_end,
+        };
+        let module = parse_module(mapping);
+        if memory::mapping_sequence() != sequence {
+            continue;
+        }
+
+        let mut cache = CACHE.write();
+        if cache.is_poisoned(address) {
+            return MemoryOrderOverride::Inherit;
+        }
+        if let Some(existing) = cache.module(address) {
+            return existing.order(address);
+        }
+        let order = module.order(address);
+        cache.insert(module);
+        return order;
+    }
+    MemoryOrderOverride::Inherit
+}
+
+fn parse_module(mapping: AddressRange) -> ModuleMetadata {
+    let empty = || ModuleMetadata {
+        mapping,
+        accesses: Box::default(),
+        valid_ranges: Box::default(),
+    };
+    let Some((load_config, directory_size)) = load_config_directory(mapping) else {
+        return empty();
+    };
+    let Some(reported_size) = read_u32(load_config).map(|size| size as usize) else {
+        return empty();
+    };
+    if directory_size != reported_size || reported_size < LOAD_CONFIG_MIN_SIZE {
+        return empty();
+    }
+    let Some(metadata_address) = load_config
+        .checked_add(LOAD_CONFIG_VOLATILE_METADATA_OFFSET as u64)
+        .and_then(read_u64)
+    else {
+        return empty();
+    };
+    if !contains_bytes(mapping, metadata_address, VOLATILE_METADATA_HEADER_SIZE) {
+        return empty();
+    }
+    let Some(header) = read_bytes::<VOLATILE_METADATA_HEADER_SIZE>(metadata_address) else {
+        return empty();
+    };
+    let header_size = u32_at(&header, 0) as usize;
+    let version = u32_at(&header, 4);
+    let access_rva = u32_at(&header, 8) as u64;
+    let access_size = u32_at(&header, 12) as usize;
+    let ranges_rva = u32_at(&header, 16) as u64;
+    let ranges_size = u32_at(&header, 20) as usize;
+    if header_size < VOLATILE_METADATA_HEADER_SIZE
+        || version == 0
+        || access_size % 4 != 0
+        || access_size > MAX_METADATA_TABLE_BYTES
+        || ranges_size == 0
+        || ranges_size % 8 != 0
+        || ranges_size > MAX_METADATA_TABLE_BYTES
+    {
+        return empty();
+    }
+    let Some(access_address) = table_address(mapping, access_rva, access_size) else {
+        return empty();
+    };
+    let Some(ranges_address) = table_address(mapping, ranges_rva, ranges_size) else {
+        return empty();
+    };
+    let mut access_bytes = Vec::new();
+    access_bytes.resize(access_size, 0);
+    if memory::read_process_memory(access_address, &mut access_bytes).is_err() {
+        return empty();
+    }
+    let mut range_bytes = Vec::new();
+    range_bytes.resize(ranges_size, 0);
+    if memory::read_process_memory(ranges_address, &mut range_bytes).is_err() {
+        return empty();
+    }
+
+    let image_size = mapping.end - mapping.start;
+    let mut accesses = Vec::with_capacity(access_size / 4);
+    for chunk in access_bytes.chunks_exact(4) {
+        let rva = u32::from_le_bytes(chunk.try_into().unwrap_or_else(|_| unreachable!())) as u64;
+        if rva >= image_size
+            || accesses
+                .last()
+                .is_some_and(|previous| *previous >= mapping.start + rva)
+        {
+            return empty();
+        }
+        accesses.push(mapping.start + rva);
+    }
+
+    let mut valid_ranges = Vec::with_capacity(ranges_size / 8);
+    for chunk in range_bytes.chunks_exact(8) {
+        let start_rva =
+            u32::from_le_bytes(chunk[..4].try_into().unwrap_or_else(|_| unreachable!())) as u64;
+        let size =
+            u32::from_le_bytes(chunk[4..].try_into().unwrap_or_else(|_| unreachable!())) as u64;
+        let Some(end_rva) = start_rva.checked_add(size) else {
+            return empty();
+        };
+        if size == 0
+            || end_rva > image_size
+            || valid_ranges
+                .last()
+                .is_some_and(|previous: &AddressRange| previous.end > mapping.start + start_rva)
+        {
+            return empty();
+        }
+        valid_ranges.push(AddressRange {
+            start: mapping.start + start_rva,
+            end: mapping.start + end_rva,
+        });
+    }
+    if !accesses_are_covered(&accesses, &valid_ranges) {
+        return empty();
+    }
+    let valid_ranges = exclude_writable_ranges(&valid_ranges);
+
+    ModuleMetadata {
+        mapping,
+        accesses: accesses.into_boxed_slice(),
+        valid_ranges: valid_ranges.into_boxed_slice(),
+    }
+}
+
+fn table_address(mapping: AddressRange, rva: u64, size: usize) -> Option<u64> {
+    let start = mapping.start.checked_add(rva)?;
+    let end = start.checked_add(size as u64)?;
+    (start >= mapping.start && end <= mapping.end).then_some(start)
+}
+
+fn load_config_directory(mapping: AddressRange) -> Option<(u64, usize)> {
+    if !contains_bytes(mapping, mapping.start, 64) {
+        return None;
+    }
+    let dos = read_bytes::<64>(mapping.start)?;
+    if dos[..2] != *b"MZ" {
+        return None;
+    }
+    let nt_offset = u32_at(&dos, 0x3c) as u64;
+    let nt_address = mapping.start.checked_add(nt_offset)?;
+    if !contains_bytes(mapping, nt_address, 24) {
+        return None;
+    }
+    let nt = read_bytes::<24>(nt_address)?;
+    if nt[..4] != *b"PE\0\0" {
+        return None;
+    }
+    let optional_size = u16::from_le_bytes(nt[20..22].try_into().ok()?) as usize;
+    let load_config_offset = PE32_PLUS_DATA_DIRECTORY_OFFSET
+        .checked_add(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG.checked_mul(8)?)?;
+    if optional_size < load_config_offset + 8 {
+        return None;
+    }
+    let optional_address = nt_address.checked_add(24)?;
+    if !contains_bytes(mapping, optional_address, optional_size) {
+        return None;
+    }
+    let mut optional = Vec::new();
+    optional.resize(optional_size, 0);
+    memory::read_process_memory(optional_address, &mut optional).ok()?;
+    if u16::from_le_bytes(optional[..2].try_into().ok()?) != PE32_PLUS_OPTIONAL_HEADER_MAGIC {
+        return None;
+    }
+    let image_size = u32_at(&optional, 56) as u64;
+    let directory_count = u32_at(&optional, 108) as usize;
+    if directory_count <= IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
+        || image_size == 0
+        || image_size > mapping.end - mapping.start
+    {
+        return None;
+    }
+    let rva = u32_at(&optional, load_config_offset) as u64;
+    let size = u32_at(&optional, load_config_offset + 4) as usize;
+    let address = mapping.start.checked_add(rva)?;
+    let inside_image = rva
+        .checked_add(size as u64)
+        .is_some_and(|end| end <= image_size);
+    (size != 0 && inside_image && contains_bytes(mapping, address, size)).then_some((address, size))
+}
+
+fn contains_bytes(mapping: AddressRange, start: u64, size: usize) -> bool {
+    start >= mapping.start
+        && start
+            .checked_add(size as u64)
+            .is_some_and(|end| end <= mapping.end)
+}
+
+fn accesses_are_covered(accesses: &[u64], ranges: &[AddressRange]) -> bool {
+    let mut access_index = 0;
+    for range in ranges {
+        if accesses
+            .get(access_index)
+            .is_some_and(|address| *address < range.start)
+        {
+            return false;
+        }
+        while accesses
+            .get(access_index)
+            .is_some_and(|address| *address < range.end)
+        {
+            access_index += 1;
+        }
+    }
+    access_index == accesses.len()
+}
+
+fn exclude_writable_ranges(ranges: &[AddressRange]) -> Vec<AddressRange> {
+    let mut result: Vec<AddressRange> = Vec::new();
+    for range in ranges {
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let Ok(info) = ntdll::query(cursor as usize) else {
+                break;
+            };
+            let region_start = (info.base_address as u64).max(cursor);
+            let region_end = (info.base_address as u64)
+                .saturating_add(info.region_size as u64)
+                .min(range.end);
+            if region_end <= cursor {
+                break;
+            }
+            if !memory::protection(info.protection).contains(runtime::memory::MemoryPerms::WRITE) {
+                if let Some(last) = result.last_mut()
+                    && last.end == region_start
+                {
+                    last.end = region_end;
+                } else {
+                    result.push(AddressRange {
+                        start: region_start,
+                        end: region_end,
+                    });
+                }
+            }
+            cursor = region_end;
+        }
+    }
+    result
+}
+
+fn read_u32(address: u64) -> Option<u32> {
+    read_bytes::<4>(address).map(u32::from_le_bytes)
+}
+
+fn read_u64(address: u64) -> Option<u64> {
+    read_bytes::<8>(address).map(u64::from_le_bytes)
+}
+
+fn read_bytes<const N: usize>(address: u64) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    memory::read_process_memory(address, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AddressRange, MemoryOrderOverride, MetadataCache, ModuleMetadata};
+
+    #[test]
+    fn valid_ranges_relax_only_unlisted_instructions() {
+        let module = ModuleMetadata {
+            mapping: AddressRange {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            accesses: [0x1810, 0x1900].into(),
+            valid_ranges: [AddressRange {
+                start: 0x1800,
+                end: 0x1a00,
+            }]
+            .into(),
+        };
+        assert_eq!(module.order(0x17ff), MemoryOrderOverride::Inherit);
+        assert_eq!(module.order(0x1800), MemoryOrderOverride::Relaxed);
+        assert_eq!(module.order(0x1810), MemoryOrderOverride::Ordered);
+        assert_eq!(module.order(0x1900), MemoryOrderOverride::Ordered);
+        assert_eq!(module.order(0x19ff), MemoryOrderOverride::Relaxed);
+        assert_eq!(module.order(0x1a00), MemoryOrderOverride::Inherit);
+    }
+
+    #[test]
+    fn writable_ranges_remain_poisoned_until_the_mapping_is_replaced() {
+        let mapping = AddressRange {
+            start: 0x1000,
+            end: 0x3000,
+        };
+        let mut cache = MetadataCache::new();
+        cache.insert(ModuleMetadata {
+            mapping,
+            accesses: [].into(),
+            valid_ranges: [mapping].into(),
+        });
+        cache.poison(AddressRange {
+            start: 0x1800,
+            end: 0x1900,
+        });
+        assert!(cache.is_poisoned(0x1880));
+        assert!(!cache.is_poisoned(0x1700));
+
+        cache.remove_mapping(Some(AddressRange {
+            start: 0x1840,
+            end: 0x18c0,
+        }));
+        assert!(cache.is_poisoned(0x1820));
+        assert!(!cache.is_poisoned(0x1880));
+        assert!(cache.is_poisoned(0x18e0));
+
+        cache.remove_mapping(Some(mapping));
+        assert!(!cache.is_poisoned(0x1820));
+        assert!(!cache.is_poisoned(0x18e0));
+        assert!(cache.module(0x1880).is_none());
+    }
+}

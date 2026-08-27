@@ -303,6 +303,46 @@ impl CodeSource for ReplayFrontend {
             ))),
         }
     }
+
+    fn memory_order_override(&self, guest_rip: u64) -> runtime::compile::MemoryOrderOverride {
+        let Ok(mut state) = self.state.lock() else {
+            return runtime::compile::MemoryOrderOverride::Inherit;
+        };
+        let Some(event) = state.events.get(state.cursor).cloned() else {
+            // Traces predating per-instruction ordering have no such events.
+            return runtime::compile::MemoryOrderOverride::Inherit;
+        };
+        let FrontendEvent::MemoryOrder { .. } = event else {
+            return runtime::compile::MemoryOrderOverride::Inherit;
+        };
+        state.cursor += 1;
+        match event {
+            FrontendEvent::MemoryOrder {
+                guest_rip: expected,
+                order,
+            } if expected == guest_rip => match order {
+                translation_trace::MemoryOrderOverride::Inherit => {
+                    runtime::compile::MemoryOrderOverride::Inherit
+                }
+                translation_trace::MemoryOrderOverride::Relaxed => {
+                    runtime::compile::MemoryOrderOverride::Relaxed
+                }
+                translation_trace::MemoryOrderOverride::Ordered => {
+                    runtime::compile::MemoryOrderOverride::Ordered
+                }
+            },
+            FrontendEvent::MemoryOrder {
+                guest_rip: expected,
+                ..
+            } => {
+                state.error.get_or_insert_with(|| {
+                    format!("expected memory-order query at {guest_rip:#x}, got {expected:#x}")
+                });
+                runtime::compile::MemoryOrderOverride::Inherit
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl Frontend for ReplayFrontend {}
@@ -915,6 +955,8 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             2 => TsoMode::Relaxed,
             value => return Err(format!("invalid TSO mode {value}")),
         },
+        // Traces record the effective mode after frontend hardware-TSO negotiation.
+        use_hardware_tso: false,
         vector_tso_mode: match config.vector_tso_mode {
             0 => VectorTsoMode::Relaxed,
             1 => VectorTsoMode::MatchTso,

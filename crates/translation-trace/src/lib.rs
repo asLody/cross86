@@ -123,6 +123,25 @@ impl MemoryError {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MemoryOrderOverride {
+    Inherit = 0,
+    Relaxed = 1,
+    Ordered = 2,
+}
+
+impl MemoryOrderOverride {
+    fn decode(value: u8) -> Result<Self, DecodeError> {
+        match value {
+            0 => Ok(Self::Inherit),
+            1 => Ok(Self::Relaxed),
+            2 => Ok(Self::Ordered),
+            _ => Err(DecodeError::InvalidMemoryOrder(value)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FrontendEvent {
     ExecutableRange {
@@ -132,6 +151,10 @@ pub enum FrontendEvent {
     CodeRead {
         guest_rip: u64,
         result: Result<Vec<u8>, MemoryError>,
+    },
+    MemoryOrder {
+        guest_rip: u64,
+        order: MemoryOrderOverride,
     },
 }
 
@@ -213,6 +236,7 @@ pub enum DecodeError {
     TrailingPayload,
     InvalidBoolean(u8),
     InvalidMemoryError(u8),
+    InvalidMemoryOrder(u8),
     UnknownEvent(u8),
     LengthOverflow,
 }
@@ -236,6 +260,9 @@ impl fmt::Display for DecodeError {
             }
             Self::InvalidMemoryError(value) => {
                 write!(formatter, "invalid translation trace memory error {value}")
+            }
+            Self::InvalidMemoryOrder(value) => {
+                write!(formatter, "invalid translation trace memory order {value}")
             }
             Self::UnknownEvent(kind) => {
                 write!(formatter, "unknown translation trace event {kind}")
@@ -593,6 +620,11 @@ fn encode_event(output: &mut Vec<u8>, event: &FrontendEvent) -> Result<(), Encod
                 Err(error) => output.push(*error as u8),
             }
         }
+        FrontendEvent::MemoryOrder { guest_rip, order } => {
+            output.push(3);
+            put_u64(output, *guest_rip);
+            output.push(*order as u8);
+        }
     }
     Ok(())
 }
@@ -620,6 +652,10 @@ fn decode_event(input: &mut Reader<'_>) -> Result<FrontendEvent, DecodeError> {
             } else {
                 Err(MemoryError::decode(result)?)
             },
+        }),
+        3 => Ok(FrontendEvent::MemoryOrder {
+            guest_rip,
+            order: MemoryOrderOverride::decode(result)?,
         }),
         _ => Err(DecodeError::UnknownEvent(kind)),
     }
@@ -832,6 +868,10 @@ mod tests {
                 FrontendEvent::CodeRead {
                     guest_rip: 0x4000,
                     result: Ok(vec![0x90, 0xc3]),
+                },
+                FrontendEvent::MemoryOrder {
+                    guest_rip: 0x4000,
+                    order: MemoryOrderOverride::Ordered,
                 },
             ],
             ir: b"block b0\n".to_vec(),

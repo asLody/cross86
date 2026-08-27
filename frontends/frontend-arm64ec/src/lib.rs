@@ -24,6 +24,7 @@ mod perf_map;
 mod process;
 mod syscall_fastpath;
 mod thread;
+mod volatile_metadata;
 mod xstate;
 
 pub use exports::*;

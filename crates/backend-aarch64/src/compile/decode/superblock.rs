@@ -2,8 +2,7 @@ use alloc::vec::Vec;
 
 use iced_x86::{FlowControl, Instruction, OpKind};
 use runtime::code::{CodeRange, CodeVersion};
-use runtime::compile::CodeSource;
-use runtime::compile::{CodeValidation, CompileRequest};
+use runtime::compile::{CodeSource, CodeValidation, CompileRequest, MemoryOrderOverride};
 use runtime::frontend::GuestMode;
 use runtime::memory::GuestRange;
 use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock};
@@ -34,7 +33,10 @@ pub(in crate::compile) struct DecodedSuperBlock {
 }
 
 impl DecodedSuperBlock {
-    pub(in crate::compile) fn lift_blocks(&self) -> Vec<LiftBlock<'_>> {
+    pub(in crate::compile) fn lift_blocks<'a>(
+        &'a self,
+        memory_orders: &'a [aarch64_ir::MemoryOrder],
+    ) -> Vec<LiftBlock<'a>> {
         self.blocks
             .iter()
             .map(|block| {
@@ -45,9 +47,30 @@ impl DecodedSuperBlock {
                 } else {
                     BlockEntry::Internal
                 };
-                LiftBlock::new(block.instructions(&self.instructions), entry)
+                LiftBlock::with_memory_orders(
+                    block.instructions(&self.instructions),
+                    block.memory_orders(memory_orders),
+                    entry,
+                )
             })
             .collect()
+    }
+
+    pub(in crate::compile) fn fill_memory_orders(
+        &self,
+        source: &dyn CodeSource,
+        inherited: aarch64_ir::MemoryOrder,
+        ordered: aarch64_ir::MemoryOrder,
+        orders: &mut Vec<aarch64_ir::MemoryOrder>,
+    ) {
+        orders.clear();
+        orders.extend(self.instructions.iter().map(|instruction| {
+            resolve_memory_order(
+                source.memory_order_override(instruction.ip()),
+                inherited,
+                ordered,
+            )
+        }));
     }
 
     pub(in crate::compile) fn guest_start(&self) -> u64 {
@@ -138,6 +161,18 @@ impl DecodedSuperBlock {
         guest_rip
             .and_then(|guest_rip| self.instruction(guest_rip))
             .map_or(FlowControl::Next, Instruction::flow_control)
+    }
+}
+
+fn resolve_memory_order(
+    override_order: MemoryOrderOverride,
+    inherited: aarch64_ir::MemoryOrder,
+    ordered: aarch64_ir::MemoryOrder,
+) -> aarch64_ir::MemoryOrder {
+    match override_order {
+        MemoryOrderOverride::Inherit => inherited,
+        MemoryOrderOverride::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
+        MemoryOrderOverride::Ordered => ordered,
     }
 }
 
@@ -470,6 +505,28 @@ mod tests {
     use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
     use super::*;
+
+    #[test]
+    fn volatile_metadata_order_is_at_least_acquire_release() {
+        use aarch64_ir::MemoryOrder::{AcqRel, Barriered, Relaxed};
+
+        assert_eq!(
+            resolve_memory_order(MemoryOrderOverride::Inherit, Barriered, Barriered),
+            Barriered
+        );
+        assert_eq!(
+            resolve_memory_order(MemoryOrderOverride::Relaxed, Barriered, Barriered),
+            Relaxed
+        );
+        assert_eq!(
+            resolve_memory_order(MemoryOrderOverride::Ordered, Relaxed, AcqRel),
+            AcqRel
+        );
+        assert_eq!(
+            resolve_memory_order(MemoryOrderOverride::Ordered, Relaxed, Relaxed),
+            Relaxed
+        );
+    }
 
     struct Code<'a> {
         start: u64,

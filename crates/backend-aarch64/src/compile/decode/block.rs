@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use aarch64_ir::MemoryOrder;
 use iced_x86::{
     Code, Decoder, DecoderError, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
     OpAccess,
@@ -53,6 +54,10 @@ impl DecodedBlock {
     }
 
     pub(super) fn instructions<'a>(&self, arena: &'a [Instruction]) -> &'a [Instruction] {
+        &arena[self.instructions.clone()]
+    }
+
+    pub(super) fn memory_orders<'a>(&self, arena: &'a [MemoryOrder]) -> &'a [MemoryOrder] {
         &arena[self.instructions.clone()]
     }
 

@@ -43,6 +43,14 @@ pub struct LiftOptions {
     pub software_interrupt_abi: SoftwareInterruptAbi,
 }
 
+impl LiftOptions {
+    #[must_use]
+    const fn with_memory_order(mut self, memory_order: MemoryOrder) -> Self {
+        self.memory_order = memory_order;
+        self
+    }
+}
+
 pub(super) type BlockBuilder<'a> = aarch64_ir::BlockBuilder<'a, aarch64_ir::Open>;
 
 pub fn lift(
@@ -139,6 +147,8 @@ pub fn lift_pooled_timed(
         } else {
             instructions.len()
         };
+        let last_options = options
+            .with_memory_order(input.memory_order(instructions.len() - 1, options.memory_order));
 
         let flags = entry_flags[block_index].unwrap_or_else(FlagState::new);
         let mut state = GuestState::new(state_layout, flags);
@@ -168,7 +178,16 @@ pub fn lift_pooled_timed(
             if requires_statepoint(instruction, options.deliver_pending_x87_exceptions) {
                 state.set_statepoint(&mut block, source)?;
             }
-            let mut ctx = LiftCtx::new(&mut block, &mut state, instruction, source, mode, options);
+            let instruction_options =
+                options.with_memory_order(input.memory_order(inst_index, options.memory_order));
+            let mut ctx = LiftCtx::new(
+                &mut block,
+                &mut state,
+                instruction,
+                source,
+                mode,
+                instruction_options,
+            );
             instruction::lift(&mut ctx)?;
             block.clear_statepoint();
         }
@@ -202,20 +221,22 @@ pub fn lift_pooled_timed(
             && options.deliver_pending_x87_exceptions
             && crate::support::delivers_pending_x87(last)
         {
-            let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+            let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, last_options);
             ctx.x87_pending_exception()?;
         }
         let flow = cfg.flow(block_index)?;
         match resolve_flow(&body_blocks, flow) {
             Terminator::Jump { target, transfer } => {
                 let (transfer_value, return_address) = if transfer == Transfer::Call {
-                    let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+                    let mut ctx =
+                        LiftCtx::new(&mut block, &mut state, last, source, mode, last_options);
                     let (target, return_address) = ctx.prepare_call()?;
                     (target, Some(return_address))
                 } else if transfer == Transfer::None {
                     (None, None)
                 } else {
-                    let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+                    let mut ctx =
+                        LiftCtx::new(&mut block, &mut state, last, source, mode, last_options);
                     (ctx.prepare_transfer(transfer)?, None)
                 };
                 state.flags_mut().finish(&mut block, source)?;
@@ -260,7 +281,8 @@ pub fn lift_pooled_timed(
             Terminator::Branch { taken, skipped } => {
                 state.flags_mut().finish(&mut block, source)?;
                 let (condition, transfer_value) = {
-                    let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, options);
+                    let mut ctx =
+                        LiftCtx::new(&mut block, &mut state, last, source, mode, last_options);
                     ctx.branch_condition()?
                 };
                 state.flush(&mut block)?;
@@ -432,4 +454,59 @@ fn branch_target(
             target: exit_target(value, dynamic)?,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use aarch64_ir::{GuestMode, MemoryOperand, MemoryOrder, Opcode};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    use super::{BlockEntry, DecodedBlock, LiftOptions, SoftwareInterruptAbi, lift};
+
+    #[test]
+    fn decoded_instruction_memory_orders_override_the_block_default() {
+        let bytes = [0x48, 0x8b, 0x03, 0x48, 0x89, 0x11];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            instructions.push(decoder.decode());
+        }
+        let orders = [MemoryOrder::Relaxed, MemoryOrder::AcqRel];
+        let blocks = [DecodedBlock::with_memory_orders(
+            &instructions,
+            &orders,
+            BlockEntry::Primary,
+        )];
+        let ir = lift(
+            GuestMode::X86_64,
+            LiftOptions {
+                memory_order: MemoryOrder::Barriered,
+                processor_id: 0,
+                precise_faults: false,
+                reproduce_imul_parity: false,
+                deliver_pending_x87_exceptions: true,
+                strict_simd_alignment: false,
+                interrupt_polling: false,
+                software_interrupt_abi: SoftwareInterruptAbi::Linux,
+            },
+            &blocks,
+        )
+        .expect("lift");
+
+        assert_eq!(memory_order(&ir, Opcode::LoadMem), MemoryOrder::Relaxed);
+        assert_eq!(memory_order(&ir, Opcode::StoreMem), MemoryOrder::AcqRel);
+    }
+
+    fn memory_order(ir: &aarch64_ir::SuperBlock, opcode: Opcode) -> MemoryOrder {
+        let instruction = ir
+            .instructions()
+            .find_map(|(_, instruction)| (instruction.opcode() == opcode).then_some(instruction))
+            .unwrap_or_else(|| panic!("missing {opcode:?} in:\n{}", ir.display()));
+        let memory = MemoryOperand::decode(instruction.aux()).expect("memory operand");
+        ir.memory_access(memory.access())
+            .expect("memory access")
+            .order()
+    }
 }

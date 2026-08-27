@@ -54,6 +54,26 @@ impl CodeSource for InputRecorder<'_> {
     fn classify_static_target(&self, guest_rip: u64) -> runtime::compile::StaticTarget {
         self.source.classify_static_target(guest_rip)
     }
+
+    fn memory_order_override(&self, guest_rip: u64) -> runtime::compile::MemoryOrderOverride {
+        let order = self.source.memory_order_override(guest_rip);
+        let recorded = match order {
+            runtime::compile::MemoryOrderOverride::Inherit => {
+                translation_trace::MemoryOrderOverride::Inherit
+            }
+            runtime::compile::MemoryOrderOverride::Relaxed => {
+                translation_trace::MemoryOrderOverride::Relaxed
+            }
+            runtime::compile::MemoryOrderOverride::Ordered => {
+                translation_trace::MemoryOrderOverride::Ordered
+            }
+        };
+        self.events.lock().push(FrontendEvent::MemoryOrder {
+            guest_rip,
+            order: recorded,
+        });
+        order
+    }
 }
 
 const fn memory_error(error: FrontendMemoryError) -> MemoryError {

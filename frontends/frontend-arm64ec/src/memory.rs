@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use runtime::compile::{CodeSource, StaticTarget};
+use runtime::compile::{CodeSource, MemoryOrderOverride, StaticTarget};
 use runtime::frontend::Frontend;
 use runtime::memory::{ExecutableRange, FrontendMemoryError, MemoryPerms};
 use spin::RwLock;
@@ -227,6 +227,10 @@ impl CodeSource for Arm64EcFrontend {
             crate::abi::CodeTarget::Arm64Ec(_) => StaticTarget::Native,
             crate::abi::CodeTarget::X64(_) => StaticTarget::Translated,
         }
+    }
+
+    fn memory_order_override(&self, guest_rip: u64) -> MemoryOrderOverride {
+        crate::volatile_metadata::memory_order_override(guest_rip)
     }
 }
 
@@ -507,7 +511,10 @@ fn ranges_overlap(left_start: u64, left_end: u64, right_start: u64, right_end: u
     left_start < right_end && right_start < left_end
 }
 
-fn read_process_memory(mut address: u64, mut dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+pub(crate) fn read_process_memory(
+    mut address: u64,
+    mut dst: &mut [u8],
+) -> Result<(), FrontendMemoryError> {
     while !dst.is_empty() {
         let info = query(address)?;
         let perms = protection(info.protection);
@@ -538,7 +545,7 @@ fn query(address: u64) -> Result<MemoryBasicInformation, FrontendMemoryError> {
     Ok(info)
 }
 
-fn protection(value: u32) -> MemoryPerms {
+pub(crate) fn protection(value: u32) -> MemoryPerms {
     let base = value & 0xff;
     let mut perms = MemoryPerms::empty();
     if matches!(

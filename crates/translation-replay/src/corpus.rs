@@ -261,6 +261,7 @@ impl CorpusExporter {
             generate::TraceGuidedOptions {
                 allow_memory: self.allow_memory,
                 allow_control: self.allow_control,
+                allow_unconstrained_memory: false,
             },
         )?;
         if (self.require_memory && !program.uses_memory())

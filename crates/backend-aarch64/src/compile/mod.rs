@@ -10,7 +10,7 @@ use aarch64_codegen::CounterScale;
 use aarch64_ir::{
     BlockId, BranchCondition, BranchTarget, ExitTarget, SuperBlock, TerminatorKind, ValueId,
 };
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
 
 use crate::config::TsoMode;
@@ -74,7 +74,14 @@ impl<'ctx> BlockCompiler<'ctx> {
         let mut decoded = self.decode(request, decode_frontend, buffers)?;
         let decoded_at = read_counter(timed);
         let (mut ir, lift_timing) = loop {
-            match self.lift_decoded(request, &decoded, source, &buffers.ir, timed) {
+            match self.lift_decoded(
+                request,
+                &decoded,
+                decode_frontend,
+                &buffers.ir,
+                &mut buffers.instruction_memory_orders,
+                timed,
+            ) {
                 Ok(lifted) => break lifted,
                 Err(error) if remove_failed_lift_block(&mut decoded, &error) => continue,
                 Err(error) => return Err(error),
@@ -222,7 +229,14 @@ impl<'ctx> BlockCompiler<'ctx> {
         };
         let mut decoded = self.decode(request, source, buffers)?;
         let ir = loop {
-            match self.lift_decoded(request, &decoded, source, &buffers.ir, false) {
+            match self.lift_decoded(
+                request,
+                &decoded,
+                source,
+                &buffers.ir,
+                &mut buffers.instruction_memory_orders,
+                false,
+            ) {
                 Ok((ir, _)) => break Ok(ir),
                 Err(error) if remove_failed_lift_block(&mut decoded, &error) => continue,
                 Err(error) => break Err(error),
@@ -250,9 +264,16 @@ impl<'ctx> BlockCompiler<'ctx> {
         decoded: &DecodedSuperBlock,
         source: &dyn CodeSource,
         pool: &aarch64_ir::BufferPool,
+        memory_orders: &mut Vec<aarch64_ir::MemoryOrder>,
         timed: bool,
     ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
-        let blocks = decoded.lift_blocks();
+        decoded.fill_memory_orders(
+            source,
+            self.memory_order(),
+            self.volatile_memory_order(),
+            memory_orders,
+        );
+        let blocks = decoded.lift_blocks(memory_orders);
         let options = self.context.translation_options();
         x86_lifter::lift_pooled_timed(
             guest_mode(request.guest_mode),
@@ -299,6 +320,16 @@ impl<'ctx> BlockCompiler<'ctx> {
             TsoMode::Barriered => aarch64_ir::MemoryOrder::Barriered,
             TsoMode::AcqRel => aarch64_ir::MemoryOrder::AcqRel,
             TsoMode::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
+        }
+    }
+
+    #[inline]
+    fn volatile_memory_order(&self) -> aarch64_ir::MemoryOrder {
+        let options = self.context.translation_options();
+        match (options.tso_mode, options.use_hardware_tso) {
+            (TsoMode::Relaxed, true) => aarch64_ir::MemoryOrder::Relaxed,
+            (TsoMode::Barriered, _) => aarch64_ir::MemoryOrder::Barriered,
+            (TsoMode::AcqRel | TsoMode::Relaxed, _) => aarch64_ir::MemoryOrder::AcqRel,
         }
     }
 

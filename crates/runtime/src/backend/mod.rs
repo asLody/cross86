@@ -399,6 +399,19 @@ pub enum StaticTarget {
     Native,
 }
 
+/// Per-instruction override supplied by guest image metadata.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MemoryOrderOverride {
+    /// Use the translation profile's default ordering.
+    #[default]
+    Inherit = 0,
+    /// The instruction is covered by metadata and needs no software TSO ordering.
+    Relaxed = 1,
+    /// The instruction is listed as a volatile access and must remain ordered.
+    Ordered = 2,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NativeTransfer {
     pub cache_entry: u64,
@@ -488,6 +501,15 @@ pub trait CodeSource: Sync {
     #[inline]
     fn classify_static_target(&self, _guest_rip: u64) -> StaticTarget {
         StaticTarget::Translated
+    }
+
+    /// Override memory ordering for one decoded guest instruction.
+    ///
+    /// Image metadata may relax instructions inside a complete valid range while
+    /// retaining ordering for explicitly listed volatile accesses.
+    #[inline]
+    fn memory_order_override(&self, _guest_rip: u64) -> MemoryOrderOverride {
+        MemoryOrderOverride::Inherit
     }
 }
 
