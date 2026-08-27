@@ -32,8 +32,9 @@ use crate::link::PendingLink;
 use crate::shared::abi::JIT_ABI;
 use crate::shared::error::BackendError;
 
+use super::AddressMode;
 use super::decode::DecodedSuperBlock;
-use super::output::Aarch64CompileOutput;
+use super::output::{Aarch64CompileOutput, GuestAddressRelocation};
 use super::tso::TsoPatch;
 
 const STATE_BASE: u8 = JIT_ABI.context;
@@ -130,6 +131,47 @@ struct ExitEmitter<'a> {
     callret_stack: CallRetStackMode,
     pending_links: Vec<PendingLink>,
     return_stubs: [Option<usize>; 32],
+    address_relocations: &'a mut AddressRelocations,
+}
+
+struct AddressRelocations {
+    mode: AddressMode,
+    code_start: usize,
+    entries: Vec<GuestAddressRelocation>,
+}
+
+impl AddressRelocations {
+    fn new(mode: AddressMode, code_start: usize) -> Self {
+        Self {
+            mode,
+            code_start,
+            entries: Vec::new(),
+        }
+    }
+
+    fn emit(
+        &mut self,
+        words: &mut Vec<u32>,
+        register: u8,
+        guest_address: u64,
+    ) -> Result<(), BackendError> {
+        if self.mode == AddressMode::Compact {
+            emit_u64(words, register, guest_address);
+            return Ok(());
+        }
+        let start = words.len();
+        emit_u64_fixed(words, register, guest_address);
+        let word_offset = start
+            .checked_sub(self.code_start)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or(BackendError::CodeTooLarge)?;
+        self.entries.push(GuestAddressRelocation {
+            word_offset,
+            register,
+            guest_address,
+        });
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -206,14 +248,20 @@ impl<'a> ExitEmitter<'a> {
         }
         if single_instruction {
             self.redirect(branch)?;
-            return emit_runtime_exit(self.words, exit, self.decoded, self.frame);
+            return emit_runtime_exit(
+                self.words,
+                exit,
+                self.decoded,
+                self.frame,
+                self.address_relocations,
+            );
         }
         if let Some(target) = native_target(exit, self.source) {
             self.redirect(branch)?;
             if exit.reason() == ExitReason::Call {
                 return self.emit_call(exit, Some(target));
             }
-            return emit_native_exit(self.words, target, self.frame);
+            return emit_native_exit(self.words, target, self.frame, self.address_relocations);
         }
         if exit.reason() == ExitReason::Return && self.try_emit_inline_ret(exit, branch)? {
             return Ok(());
@@ -226,7 +274,14 @@ impl<'a> ExitEmitter<'a> {
             return Ok(());
         }
         if exit.reason() == ExitReason::Indirect
-            && try_emit_inline_cached_exit(self.words, exit, self.decoded, self.frame, branch)?
+            && try_emit_inline_cached_exit(
+                self.words,
+                exit,
+                self.decoded,
+                self.frame,
+                branch,
+                self.address_relocations,
+            )?
         {
             return Ok(());
         }
@@ -257,10 +312,21 @@ impl<'a> ExitEmitter<'a> {
                 )?);
                 Ok(())
             }
-            _ if cache_target(exit).is_some() => {
-                emit_cached_exit(self.words, exit, self.decoded, self.frame, self.body_start)
-            }
-            _ => emit_runtime_exit(self.words, exit, self.decoded, self.frame),
+            _ if cache_target(exit).is_some() => emit_cached_exit(
+                self.words,
+                exit,
+                self.decoded,
+                self.frame,
+                self.body_start,
+                self.address_relocations,
+            ),
+            _ => emit_runtime_exit(
+                self.words,
+                exit,
+                self.decoded,
+                self.frame,
+                self.address_relocations,
+            ),
         }
     }
 
@@ -303,7 +369,8 @@ impl<'a> ExitEmitter<'a> {
         )?;
 
         if let Some(target) = native_target {
-            emit_u64(self.words, TRANSFER_VALUE, target);
+            self.address_relocations
+                .emit(self.words, TRANSFER_VALUE, target)?;
             self.words.push(enc::movz(1, 30, 1, 0));
             emit_shared_tail(self.words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
         } else {
@@ -316,7 +383,7 @@ impl<'a> ExitEmitter<'a> {
                     self.code_start,
                 )?),
                 CompiledExitTarget::Register(_) => {
-                    emit_cache(self.words, exit, self.decoded)?;
+                    emit_cache(self.words, exit, self.decoded, self.address_relocations)?;
                 }
                 CompiledExitTarget::None => {
                     return Err(BackendError::ExitSite {
@@ -373,7 +440,7 @@ impl<'a> ExitEmitter<'a> {
             STATE_BASE.into(),
             scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
         ));
-        emit_cache(self.words, exit, self.decoded)
+        emit_cache(self.words, exit, self.decoded, self.address_relocations)
     }
 
     fn try_emit_inline_ret(
@@ -420,7 +487,7 @@ impl<'a> ExitEmitter<'a> {
         }
 
         let fallback = self.words.len();
-        emit_cache(self.words, exit, self.decoded)?;
+        emit_cache(self.words, exit, self.decoded, self.address_relocations)?;
         hot.set(
             empty,
             enc::cbz(
@@ -1002,6 +1069,7 @@ impl RuntimeAbi {
         guard: Option<EntryGuard>,
         callret_guard_pages: bool,
         source: &dyn CodeSource,
+        address_mode: AddressMode,
     ) -> Result<Aarch64CompileOutput, BackendError> {
         let CompiledCodeParts {
             mut words,
@@ -1047,6 +1115,7 @@ impl RuntimeAbi {
             emit_shared_tail(&mut words, GuestContextLayout::JIT_RECOVERY_ENTRY)?;
         }
 
+        let mut address_relocations = AddressRelocations::new(address_mode, code_word_offset);
         let pending_links = ExitEmitter {
             words: &mut words,
             decoded,
@@ -1058,6 +1127,7 @@ impl RuntimeAbi {
             callret_stack: CallRetStackMode::from_guard_pages(callret_guard_pages),
             pending_links: Vec::new(),
             return_stubs: [None; 32],
+            address_relocations: &mut address_relocations,
         }
         .emit_all(&exits, request.single_instruction)?;
         let tso_patches = emit_tso_fallbacks(
@@ -1095,7 +1165,7 @@ impl RuntimeAbi {
                     .ok_or(BackendError::CodeTooLarge)?;
                 words[branch] = enc::cbnz(0, register.into(), branch19_delta(branch, mismatch)?);
             }
-            emit_code_changed_exit(&mut words, request.guest_rip)?;
+            emit_code_changed_exit(&mut words, request.guest_rip, &mut address_relocations)?;
         }
         let primary_direct_link = primary_allows_direct_link(&exits, request.guest_rip);
         let mut entrypoints = Vec::with_capacity(block_entries.len() + 1);
@@ -1150,6 +1220,7 @@ impl RuntimeAbi {
             recovery_immediates,
             source_map,
             pending_links,
+            guest_address_relocations: address_relocations.entries,
             code_version: guard.map(|guard| guard.version),
         })
     }
@@ -1405,9 +1476,10 @@ fn emit_cached_exit(
     decoded: &DecodedSuperBlock,
     frame: u32,
     _body_start: usize,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
     emit_exit_prefix(words, frame);
-    emit_cache(words, exit, decoded)
+    emit_cache(words, exit, decoded, address_relocations)
 }
 
 fn try_emit_inline_cached_exit(
@@ -1416,6 +1488,7 @@ fn try_emit_inline_cached_exit(
     decoded: &DecodedSuperBlock,
     frame: u32,
     patch_start: usize,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<bool, BackendError> {
     let Some((_, patch_end)) = inline_patch_bounds(words, exit, patch_start)? else {
         return Ok(false);
@@ -1430,7 +1503,7 @@ fn try_emit_inline_cached_exit(
     }
     let runtime = words.len();
     emit_exit_prefix(words, frame);
-    emit_cache_miss(words, exit, decoded)?;
+    emit_cache_miss(words, exit, decoded, address_relocations)?;
 
     hot.set(
         tag_miss,
@@ -1488,17 +1561,19 @@ fn emit_cache(
     words: &mut Vec<u32>,
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
     let target = cache_target(exit)
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
     emit_cache_lookup(words, target, exit.reason() == ExitReason::Call)?;
-    emit_cache_miss(words, exit, decoded)
+    emit_cache_miss(words, exit, decoded, address_relocations)
 }
 
 fn emit_cache_miss(
     words: &mut Vec<u32>,
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
     let target = cache_target(exit)
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
@@ -1511,10 +1586,16 @@ fn emit_cache_miss(
         0,
     ));
     if exit.reason() == ExitReason::Return {
-        emit_return_miss_record(words, exit, decoded, gpr(TRANSFER_VALUE))?;
+        emit_return_miss_record(
+            words,
+            exit,
+            decoded,
+            gpr(TRANSFER_VALUE),
+            address_relocations,
+        )?;
     } else {
         let source_rip = exit.guest_ip().ok_or(BackendError::EmptyBlock)?;
-        emit_u64(words, ABI_SCRATCH, source_rip);
+        address_relocations.emit(words, ABI_SCRATCH, source_rip)?;
         words.push(enc::str_uoff(
             1,
             ABI_SCRATCH.into(),
@@ -1578,6 +1659,7 @@ fn emit_return_miss_record(
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
     target: Gpr,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
     let source_rip = exit.guest_ip().ok_or(BackendError::EmptyBlock)?;
     let instruction = decoded
@@ -1590,7 +1672,7 @@ fn emit_return_miss_record(
     let stack_increment = x86_lifter::near_return_stack_increment(mode, instruction)
         .ok_or(BackendError::EmptyBlock)?;
 
-    emit_u64(words, ABI_SCRATCH, source_rip);
+    address_relocations.emit(words, ABI_SCRATCH, source_rip)?;
     words.push(enc::str_uoff(
         1,
         ABI_SCRATCH.into(),
@@ -1735,21 +1817,31 @@ fn emit_runtime_exit(
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
     frame: u32,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
     emit_exit_prefix(words, frame);
-    emit_exit_record(words, exit, decoded)?;
+    emit_exit_record(words, exit, decoded, address_relocations)?;
     emit_shared_tail(words, GuestContextLayout::JIT_RETURN_ENTRY)
 }
 
-fn emit_native_exit(words: &mut Vec<u32>, target: u64, frame: u32) -> Result<(), BackendError> {
+fn emit_native_exit(
+    words: &mut Vec<u32>,
+    target: u64,
+    frame: u32,
+    address_relocations: &mut AddressRelocations,
+) -> Result<(), BackendError> {
     emit_exit_prefix(words, frame);
-    emit_u64(words, TRANSFER_VALUE, target);
+    address_relocations.emit(words, TRANSFER_VALUE, target)?;
     words.push(enc::movz(1, 30, 0, 0));
     emit_shared_tail(words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)
 }
 
-fn emit_code_changed_exit(words: &mut Vec<u32>, guest_rip: u64) -> Result<(), BackendError> {
-    emit_u64(words, TRANSFER_VALUE, guest_rip);
+fn emit_code_changed_exit(
+    words: &mut Vec<u32>,
+    guest_rip: u64,
+    address_relocations: &mut AddressRelocations,
+) -> Result<(), BackendError> {
+    address_relocations.emit(words, TRANSFER_VALUE, guest_rip)?;
     words.push(enc::str_uoff(
         1,
         TRANSFER_VALUE.into(),
@@ -1775,6 +1867,7 @@ fn emit_exit_record(
     words: &mut Vec<u32>,
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
+    address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
     if let ExitReason::Trap(kind) = exit.reason() {
         let fault = match kind {
@@ -1829,11 +1922,11 @@ fn emit_exit_record(
     let target = match exit.target() {
         CompiledExitTarget::None => {
             let target = exit.guest_ip().unwrap_or(decoded.guest_end());
-            emit_u64(words, TRANSFER_VALUE, target);
+            address_relocations.emit(words, TRANSFER_VALUE, target)?;
             TRANSFER_VALUE
         }
         CompiledExitTarget::Guest(target) => {
-            emit_u64(words, TRANSFER_VALUE, target);
+            address_relocations.emit(words, TRANSFER_VALUE, target)?;
             TRANSFER_VALUE
         }
         CompiledExitTarget::Register(register) => register.index(),
@@ -1850,7 +1943,7 @@ fn emit_exit_record(
     ) || divide.is_some();
     if has_continuation {
         let source = exit.guest_ip().unwrap_or(decoded.guest_start());
-        emit_u64(words, ABI_SCRATCH, source);
+        address_relocations.emit(words, ABI_SCRATCH, source)?;
         words.push(enc::str_uoff(
             1,
             ABI_SCRATCH.into(),
@@ -1875,7 +1968,7 @@ fn emit_exit_record(
             let continuation = decoded
                 .next_ip(exit.guest_ip())
                 .unwrap_or(decoded.guest_end());
-            emit_u64(words, TRANSFER_VALUE, continuation);
+            address_relocations.emit(words, TRANSFER_VALUE, continuation)?;
         }
         let continuation = if argument_in_arg1 {
             TRANSFER_VALUE
@@ -2530,6 +2623,17 @@ fn emit_u64(words: &mut Vec<u32>, register: u8, value: u64) {
         } else {
             emitted = true;
             enc::movz(1, register.into(), half, shift)
+        });
+    }
+}
+
+fn emit_u64_fixed(words: &mut Vec<u32>, register: u8, value: u64) {
+    for shift in 0..4 {
+        let half = ((value >> (shift * 16)) & 0xffff) as u32;
+        words.push(if shift == 0 {
+            enc::movz(1, register.into(), half, shift)
+        } else {
+            enc::movk(1, register.into(), half, shift)
         });
     }
 }

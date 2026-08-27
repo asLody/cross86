@@ -743,6 +743,19 @@ pub trait Compiler: Sync {
         self.compile(request, code)
     }
 
+    /// Compile an output whose process-dependent addresses are described by
+    /// backend relocation metadata. Backends without a portable form retain
+    /// the normal compilation path and can decline export after compilation.
+    #[inline]
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        code: &dyn CodeSource,
+        context: TranslationContext,
+    ) -> Result<Self::Output, Self::Error> {
+        self.compile_in(request, code, context)
+    }
+
     /// Classify guest state that affects generated code but is not part of the
     /// frontend guest mode.
     #[inline]
@@ -850,6 +863,16 @@ where
         context: TranslationContext,
     ) -> Result<Self::Output, Self::Error> {
         B::compile_in(self.as_ref(), request, code, context)
+    }
+
+    #[inline]
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        code: &dyn CodeSource,
+        context: TranslationContext,
+    ) -> Result<Self::Output, Self::Error> {
+        B::compile_cacheable_in(self.as_ref(), request, code, context)
     }
 
     #[inline]

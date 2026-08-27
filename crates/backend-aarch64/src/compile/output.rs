@@ -40,6 +40,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) recovery_immediates: Vec<RecoveryImmediate>,
     pub(crate) source_map: CompiledSourceMap,
     pub(crate) pending_links: Vec<PendingLink>,
+    pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
     pub(crate) code_version: Option<CodeVersion>,
 }
 
@@ -135,6 +136,18 @@ impl Aarch64CompileOutput {
     pub const fn literal_pool_offset(&self) -> Option<u32> {
         self.literal_pool_offset
     }
+
+    #[must_use]
+    pub fn guest_address_relocations(&self) -> &[GuestAddressRelocation] {
+        &self.guest_address_relocations
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GuestAddressRelocation {
+    pub word_offset: u32,
+    pub register: u8,
+    pub guest_address: u64,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]

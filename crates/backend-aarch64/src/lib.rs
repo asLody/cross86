@@ -22,7 +22,7 @@ mod shared;
 
 pub use crate::api::{
     Aarch64Backend, Aarch64CompileOutput, BackendError, CompileObserver, CompileRecord,
-    CompileTiming,
+    CompileTiming, GuestAddressRelocation,
 };
 pub use crate::config::{
     ExperimentalCodegenOptions, FpAccuracy, GuestAbiOptions, HostFeatures, PauseMode,

@@ -37,6 +37,16 @@ impl Compiler for Aarch64Backend {
         self.compiler().compile_in(request, source, context)
     }
 
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+    ) -> Result<Self::Output, Self::Error> {
+        self.compiler()
+            .compile_cacheable_in(request, source, context)
+    }
+
     fn context(&self, _guest_context: &GuestContext) -> TranslationContext {
         TranslationContext::new(0)
     }

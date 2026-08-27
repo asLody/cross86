@@ -5,7 +5,7 @@ use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
 use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
-use runtime::compile::{CodeValidation, CompileOutput, CompileRequest};
+use runtime::compile::{CodeValidation, CompileOutput, CompileRequest, TranslationContext};
 use runtime::context::{GuestContext, GuestContextLayout};
 use runtime::execution::Backend;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -135,6 +135,23 @@ fn compile_with(
         .unwrap_or_else(|error| panic!("production compilation failed: {error}"))
 }
 
+fn compile_cacheable(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    let rip = 0x1000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    backend
+        .compiler()
+        .compile_cacheable_in(
+            CompileRequest::new(rip),
+            &Code { rip, bytes },
+            TranslationContext::BASELINE,
+        )
+        .unwrap_or_else(|error| panic!("cacheable compilation failed: {error}"))
+}
+
 fn compile_with_constraints(
     bytes: &[u8],
     options: TranslationOptions,
@@ -168,6 +185,36 @@ fn lift_with(bytes: &[u8], options: TranslationOptions) -> aarch64_ir::SuperBloc
         .compiler()
         .lift(CompileRequest::new(rip), &Code { rip, bytes })
         .unwrap_or_else(|error| panic!("production lifting failed: {error}"))
+}
+
+#[test]
+fn cacheable_compilation_records_fixed_guest_address_slots() {
+    let bytes = [0x0f, 0x0b]; // ud2
+    let compact = compile(&bytes);
+    assert!(compact.guest_address_relocations().is_empty());
+
+    let cacheable = compile_cacheable(&bytes);
+    assert!(!cacheable.guest_address_relocations().is_empty());
+    for relocation in cacheable.guest_address_relocations() {
+        let start = relocation.word_offset as usize;
+        let slot = cacheable
+            .code_words()
+            .get(start..start + 4)
+            .unwrap_or_else(|| panic!("relocation slot is outside generated code"));
+        let address = slot.iter().enumerate().fold(0_u64, |value, (lane, word)| {
+            value | (u64::from((word >> 5) & 0xffff) << (lane * 16))
+        });
+        assert_eq!(address, relocation.guest_address);
+        assert_eq!(slot[0] & 0xff80_0000, 0xd280_0000);
+        for (lane, &word) in slot[1..].iter().enumerate() {
+            assert_eq!(word & 0xff80_0000, 0xf280_0000);
+            assert_eq!((word >> 21) & 3, (lane + 1) as u32);
+        }
+        assert!(
+            slot.iter()
+                .all(|word| (word & 31) == u32::from(relocation.register))
+        );
+    }
 }
 
 #[test]

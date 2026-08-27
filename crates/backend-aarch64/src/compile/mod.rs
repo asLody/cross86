@@ -53,6 +53,25 @@ impl<'ctx> BlockCompiler<'ctx> {
         source: &dyn CodeSource,
         context: TranslationContext,
     ) -> Result<Aarch64CompileOutput, BackendError> {
+        self.compile_with_address_mode(request, source, context, AddressMode::Compact)
+    }
+
+    pub fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
+        self.compile_with_address_mode(request, source, context, AddressMode::Relocatable)
+    }
+
+    fn compile_with_address_mode(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        address_mode: AddressMode,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
         let timed = self
             .observer
             .is_some_and(|observer| observer.wants_timing());
@@ -103,6 +122,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 .runtime_capabilities
                 .callret_guard_pages,
             decode_frontend,
+            address_mode,
         )?;
         let lowered_at = read_counter(timed);
         let input = recorder.map(InputRecorder::into_events);
@@ -337,6 +357,12 @@ impl<'ctx> BlockCompiler<'ctx> {
         let scale = self.context.translation_options().tsc.guest_to_counter;
         CounterScale::new(scale.multiplier, scale.shift)
     }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum AddressMode {
+    Compact,
+    Relocatable,
 }
 
 fn remove_failed_lift_block(decoded: &mut DecodedSuperBlock, error: &BackendError) -> bool {
