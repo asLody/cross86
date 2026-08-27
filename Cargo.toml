@@ -9,6 +9,7 @@ members = [
   "crates/x86-lifter",
   "crates/backend-aarch64",
   "crates/cross86-config",
+  "crates/cross86-code-cache",
   "crates/crosscheck",
   "crates/gvisor-runner",
   "crates/inspect",
@@ -41,6 +42,7 @@ todo = "deny"
 
 [workspace.dependencies]
 aarch64-asm = { path = "crates/aarch64-asm" }
+blake3 = "1.8.2"
 bitflags = "2.6"
 iced-x86 = { version = "1.21.0", default-features = false }
 serde = { version = "1.0", default-features = false }

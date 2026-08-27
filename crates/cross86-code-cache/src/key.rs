@@ -1,0 +1,255 @@
+use core::fmt;
+
+const KEY_DOMAIN: &[u8] = b"cross86-artifact-key-v1\0";
+const NAMESPACE_DOMAIN: &[u8] = b"cross86-artifact-namespace-v1\0";
+
+/// One 256-bit content digest used by the cache protocol.
+#[derive(Copy, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+pub struct Digest([u8; Self::LEN]);
+
+impl Digest {
+    pub const LEN: usize = 32;
+    pub const ZERO: Self = Self([0; Self::LEN]);
+
+    #[must_use]
+    pub const fn new(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub fn hash(bytes: &[u8]) -> Self {
+        Self(*blake3::hash(bytes).as_bytes())
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn to_hex(self) -> [u8; Self::LEN * 2] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut output = [0; Self::LEN * 2];
+        let mut index = 0;
+        while index < Self::LEN {
+            let byte = self.0[index];
+            output[index * 2] = HEX[(byte >> 4) as usize];
+            output[index * 2 + 1] = HEX[(byte & 0xf) as usize];
+            index += 1;
+        }
+        output
+    }
+}
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex = self.to_hex();
+        let text = core::str::from_utf8(&hex).map_err(|_| fmt::Error)?;
+        f.debug_tuple("Digest").field(&text).finish()
+    }
+}
+
+/// x86 execution mode encoded in an artifact key.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum GuestMode {
+    X86 = 1,
+    X86_64 = 2,
+}
+
+impl GuestMode {
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::X86),
+            2 => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+}
+
+/// Compatibility namespace shared by every artifact produced by one backend profile.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ArtifactNamespace {
+    pub engine_build: Digest,
+    pub backend_abi: Digest,
+    pub translation_profile: Digest,
+    pub required_host_features: u64,
+    pub guest_mode: GuestMode,
+}
+
+impl ArtifactNamespace {
+    pub const ENCODED_LEN: usize = Digest::LEN * 3 + 8 + 1;
+
+    #[must_use]
+    pub fn digest(self) -> Digest {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(NAMESPACE_DOMAIN);
+        hasher.update(&self.encode());
+        Digest::new(*hasher.finalize().as_bytes())
+    }
+
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut output = [0; Self::ENCODED_LEN];
+        let mut offset = 0;
+        put_digest(&mut output, &mut offset, self.engine_build);
+        put_digest(&mut output, &mut offset, self.backend_abi);
+        put_digest(&mut output, &mut offset, self.translation_profile);
+        output[offset..offset + 8].copy_from_slice(&self.required_host_features.to_le_bytes());
+        offset += 8;
+        output[offset] = self.guest_mode as u8;
+        output
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return None;
+        }
+        let mut offset = 0;
+        let engine_build = take_digest(bytes, &mut offset)?;
+        let backend_abi = take_digest(bytes, &mut offset)?;
+        let translation_profile = take_digest(bytes, &mut offset)?;
+        let required_host_features = take_u64(bytes, &mut offset)?;
+        let guest_mode = GuestMode::decode(*bytes.get(offset)?)?;
+        Some(Self {
+            engine_build,
+            backend_abi,
+            translation_profile,
+            required_host_features,
+            guest_mode,
+        })
+    }
+}
+
+/// Address-independent identity of one translated guest entry.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ArtifactKey {
+    pub namespace: ArtifactNamespace,
+    pub image: Digest,
+    pub entry_rva: u64,
+    pub guest_code: Digest,
+    pub guest_len: u32,
+}
+
+impl ArtifactKey {
+    pub const ENCODED_LEN: usize = ArtifactNamespace::ENCODED_LEN + Digest::LEN * 2 + 8 + 4;
+
+    #[must_use]
+    pub fn digest(self) -> Digest {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(KEY_DOMAIN);
+        hasher.update(&self.encode());
+        Digest::new(*hasher.finalize().as_bytes())
+    }
+
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut output = [0; Self::ENCODED_LEN];
+        let mut offset = 0;
+        let namespace = self.namespace.encode();
+        output[..namespace.len()].copy_from_slice(&namespace);
+        offset += namespace.len();
+        put_digest(&mut output, &mut offset, self.image);
+        output[offset..offset + 8].copy_from_slice(&self.entry_rva.to_le_bytes());
+        offset += 8;
+        put_digest(&mut output, &mut offset, self.guest_code);
+        output[offset..offset + 4].copy_from_slice(&self.guest_len.to_le_bytes());
+        output
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return None;
+        }
+        let namespace = ArtifactNamespace::decode(&bytes[..ArtifactNamespace::ENCODED_LEN])?;
+        let mut offset = ArtifactNamespace::ENCODED_LEN;
+        let image = take_digest(bytes, &mut offset)?;
+        let entry_rva = take_u64(bytes, &mut offset)?;
+        let guest_code = take_digest(bytes, &mut offset)?;
+        let guest_len = take_u32(bytes, &mut offset)?;
+        Some(Self {
+            namespace,
+            image,
+            entry_rva,
+            guest_code,
+            guest_len,
+        })
+    }
+}
+
+fn put_digest(output: &mut [u8], offset: &mut usize, digest: Digest) {
+    output[*offset..*offset + Digest::LEN].copy_from_slice(digest.as_bytes());
+    *offset += Digest::LEN;
+}
+
+fn take_digest(input: &[u8], offset: &mut usize) -> Option<Digest> {
+    let end = offset.checked_add(Digest::LEN)?;
+    let bytes = input.get(*offset..end)?.try_into().ok()?;
+    *offset = end;
+    Some(Digest::new(bytes))
+}
+
+fn take_u64(input: &[u8], offset: &mut usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let bytes = input.get(*offset..end)?.try_into().ok()?;
+    *offset = end;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn take_u32(input: &[u8], offset: &mut usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let bytes = input.get(*offset..end)?.try_into().ok()?;
+    *offset = end;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key() -> ArtifactKey {
+        ArtifactKey {
+            namespace: ArtifactNamespace {
+                engine_build: Digest::hash(b"build"),
+                backend_abi: Digest::hash(b"abi"),
+                translation_profile: Digest::hash(b"profile"),
+                required_host_features: 0x1234,
+                guest_mode: GuestMode::X86_64,
+            },
+            image: Digest::hash(b"image"),
+            entry_rva: 0x5678,
+            guest_code: Digest::hash(b"guest code"),
+            guest_len: 42,
+        }
+    }
+
+    #[test]
+    fn artifact_key_round_trips() {
+        let key = sample_key();
+        assert_eq!(ArtifactKey::decode(&key.encode()), Some(key));
+    }
+
+    #[test]
+    fn key_digest_changes_with_semantic_inputs() {
+        let key = sample_key();
+        let mut changed = key;
+        changed.entry_rva += 1;
+        assert_ne!(key.digest(), changed.digest());
+        changed = key;
+        changed.namespace.required_host_features ^= 1;
+        assert_ne!(key.digest(), changed.digest());
+        changed = key;
+        changed.guest_code = Digest::hash(b"other code");
+        assert_ne!(key.digest(), changed.digest());
+    }
+
+    #[test]
+    fn key_decoder_rejects_unknown_mode_and_wrong_length() {
+        let key = sample_key();
+        let mut encoded = key.encode();
+        encoded[ArtifactNamespace::ENCODED_LEN - 1] = 0xff;
+        assert_eq!(ArtifactKey::decode(&encoded), None);
+        assert_eq!(ArtifactKey::decode(&encoded[..encoded.len() - 1]), None);
+    }
+}
