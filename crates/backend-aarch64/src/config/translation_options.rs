@@ -254,7 +254,7 @@ impl SemanticPolicy {
             deliver_pending_x87_exceptions: false,
             track_x87_exception_status: false,
             scale_small_tsc: true,
-            defer_path_flag_stores: false,
+            defer_path_flag_stores: true,
             fuse_memory_across_instructions: false,
         }
     }
@@ -443,6 +443,11 @@ mod tests {
     #[test]
     fn performance_does_not_fuse_guest_memory_boundaries() {
         assert!(!SemanticPolicy::performance().fuse_memory_across_instructions);
+    }
+
+    #[test]
+    fn performance_defers_path_local_flag_stores() {
+        assert!(SemanticPolicy::performance().defer_path_flag_stores);
     }
 
     #[test]
