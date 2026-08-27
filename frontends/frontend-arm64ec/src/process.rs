@@ -268,8 +268,7 @@ const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
 
 fn translation_options() -> TranslationOptions {
     let semantics = backend_aarch64::SemanticPolicy {
-        deliver_pending_x87_exceptions: false,
-        track_x87_exception_status: false,
+        x87_exceptions: backend_aarch64::X87ExceptionMode::Ignore,
         ..backend_aarch64::SemanticPolicy::precise()
     };
     let options = TranslationOptions {

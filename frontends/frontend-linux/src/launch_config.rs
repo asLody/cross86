@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use backend_aarch64::{
     FpAccuracy, HostFeatures, SemanticPolicy, TranslationOptions, TscClock, TsoMode, VectorTsoMode,
-    cpuid::CpuidFeatureOverrides,
+    X87ExceptionMode, cpuid::CpuidFeatureOverrides,
 };
 use runtime::code::CodeHeapConfig;
 use runtime::execution::EngineConfig;
@@ -62,14 +62,9 @@ mod tests {
     }
 
     #[test]
-    fn environment_overrides_x87_exception_semantics() {
-        let environment = LinuxHostEnvironment::new(
-            [b"loader"],
-            [
-                b"CROSS86_DELIVER_PENDING_X87_EXCEPTIONS=1".as_slice(),
-                b"CROSS86_TRACK_X87_EXCEPTION_STATUS=1".as_slice(),
-            ],
-        );
+    fn environment_selects_coherent_x87_exception_mode() {
+        let environment =
+            LinuxHostEnvironment::new([b"loader"], [b"CROSS86_X87_EXCEPTIONS=status".as_slice()]);
         let config = LinuxLaunchConfig {
             host_features: Some(HostFeatures::empty()),
             ..LinuxLaunchConfig::default()
@@ -77,17 +72,9 @@ mod tests {
         .apply_environment(&environment)
         .expect("valid boolean overrides must parse");
 
-        assert!(
-            config
-                .translation_options
-                .semantics
-                .deliver_pending_x87_exceptions
-        );
-        assert!(
-            config
-                .translation_options
-                .semantics
-                .track_x87_exception_status
+        assert_eq!(
+            config.translation_options.semantics.x87_exceptions,
+            X87ExceptionMode::StatusOnly
         );
     }
 }
@@ -128,15 +115,11 @@ impl LinuxLaunchConfig {
         if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULTS")? {
             self.translation_options.semantics.precise_faults = enabled;
         }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_DELIVER_PENDING_X87_EXCEPTIONS")? {
-            self.translation_options
-                .semantics
-                .deliver_pending_x87_exceptions = enabled;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_TRACK_X87_EXCEPTION_STATUS")? {
-            self.translation_options
-                .semantics
-                .track_x87_exception_status = enabled;
+        if let Some(mode) = env_value(environment, b"CROSS86_X87_EXCEPTIONS")
+            .map(parse_env_x87_exception_mode)
+            .transpose()?
+        {
+            self.translation_options.semantics.x87_exceptions = mode;
         }
         let scale_small_tsc = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")?.unwrap_or(true);
         if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
@@ -255,6 +238,15 @@ fn parse_env_x87_precision(value: &[u8]) -> Result<backend_aarch64::X87Precision
         core::str::from_utf8(value).map_err(|_| "expected utf-8 x87 precision".to_owned())?;
     backend_aarch64::X87Precision::from_name(mode)
         .ok_or_else(|| "expected Extended/Double".to_owned())
+}
+
+fn parse_env_x87_exception_mode(value: &[u8]) -> Result<X87ExceptionMode, String> {
+    let mode =
+        core::str::from_utf8(value).map_err(|_| "expected utf-8 x87 exception mode".to_owned())?;
+    if mode.eq_ignore_ascii_case("status") {
+        return Ok(X87ExceptionMode::StatusOnly);
+    }
+    X87ExceptionMode::from_name(mode).ok_or_else(|| "expected Precise/Status/Ignore".to_owned())
 }
 
 fn parse_env_u16(value: &[u8]) -> Result<u16, String> {

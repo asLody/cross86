@@ -288,7 +288,7 @@ fn performance_x87_omits_pending_exception_delivery() {
     assert_eq!(
         count_status_reads(TranslationOptions {
             semantics: crate::SemanticPolicy {
-                deliver_pending_x87_exceptions: false,
+                x87_exceptions: crate::X87ExceptionMode::StatusOnly,
                 ..crate::SemanticPolicy::precise()
             },
             ..TranslationOptions::default()
@@ -306,8 +306,7 @@ fn performance_x87_forwards_arithmetic_without_status_transactions() {
             HostFeatures::empty(),
             TranslationOptions {
                 semantics: crate::SemanticPolicy {
-                    deliver_pending_x87_exceptions: false,
-                    track_x87_exception_status: false,
+                    x87_exceptions: crate::X87ExceptionMode::Ignore,
                     ..crate::SemanticPolicy::precise()
                 },
                 ..TranslationOptions::default()
@@ -393,8 +392,7 @@ fn performance_x87_forwards_self_loop_arithmetic_within_the_block() {
                     ..crate::RuntimeCapabilities::default()
                 },
                 semantics: crate::SemanticPolicy {
-                    deliver_pending_x87_exceptions: false,
-                    track_x87_exception_status: false,
+                    x87_exceptions: crate::X87ExceptionMode::Ignore,
                     ..crate::SemanticPolicy::precise()
                 },
                 ..TranslationOptions::default()

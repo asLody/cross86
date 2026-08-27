@@ -971,8 +971,7 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
         },
         semantics: backend_aarch64::SemanticPolicy {
             precise_faults: config.precise_faults,
-            deliver_pending_x87_exceptions: true,
-            track_x87_exception_status: true,
+            x87_exceptions: backend_aarch64::X87ExceptionMode::Precise,
             ..backend_aarch64::SemanticPolicy::default()
         },
     })

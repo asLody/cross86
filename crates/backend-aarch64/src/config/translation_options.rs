@@ -54,6 +54,30 @@ define_reflective_enum! {
 define_reflective_enum! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     #[repr(u8)]
+    pub enum X87ExceptionMode {
+        Precise = 0,
+        StatusOnly = 1,
+        Ignore = 2,
+    }
+}
+
+impl X87ExceptionMode {
+    #[must_use]
+    #[inline]
+    pub const fn delivers_pending(self) -> bool {
+        matches!(self, Self::Precise)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn tracks_status(self) -> bool {
+        !matches!(self, Self::Ignore)
+    }
+}
+
+define_reflective_enum! {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u8)]
     pub enum PauseMode {
         Ignore = 0,
         Yield = 1,
@@ -204,10 +228,8 @@ pub struct SemanticPolicy {
     /// Publish the parity flag observed on current x86 hardware after IMUL.
     /// The architecture documents PF as undefined, so performance profiles may omit it.
     pub observed_imul_parity: bool,
-    /// Deliver deferred x87 exceptions before x87 instructions with wait semantics.
-    pub deliver_pending_x87_exceptions: bool,
-    /// Track arithmetic exception flags in the guest x87 status word.
-    pub track_x87_exception_status: bool,
+    /// Guest-visible x87 exception tracking and deferred-delivery behavior.
+    pub x87_exceptions: X87ExceptionMode,
 }
 
 impl SemanticPolicy {
@@ -217,8 +239,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             observed_imul_parity: false,
-            deliver_pending_x87_exceptions: true,
-            track_x87_exception_status: true,
+            x87_exceptions: X87ExceptionMode::Precise,
         }
     }
 
@@ -228,8 +249,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: true,
             observed_imul_parity: true,
-            deliver_pending_x87_exceptions: true,
-            track_x87_exception_status: true,
+            x87_exceptions: X87ExceptionMode::Precise,
         }
     }
 
@@ -239,8 +259,7 @@ impl SemanticPolicy {
         Self {
             precise_faults: false,
             observed_imul_parity: false,
-            deliver_pending_x87_exceptions: false,
-            track_x87_exception_status: false,
+            x87_exceptions: X87ExceptionMode::Ignore,
         }
     }
 }

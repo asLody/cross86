@@ -126,7 +126,8 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.context
                 .translation_options()
                 .semantics
-                .track_x87_exception_status,
+                .x87_exceptions
+                .tracks_status(),
         )
         .with_block_entry_words(1)
         .with_prologue_words(RuntimeAbi::prologue_words)
@@ -260,7 +261,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 processor_id: options.tsc.aux,
                 precise_faults: options.semantics.precise_faults,
                 observed_imul_parity: options.semantics.observed_imul_parity,
-                deliver_pending_x87_exceptions: options.semantics.deliver_pending_x87_exceptions,
+                deliver_pending_x87_exceptions: options.semantics.x87_exceptions.delivers_pending(),
                 strict_simd_alignment: options.strict_simd_alignment,
                 interrupt_polling: options.runtime_capabilities.interrupt_polling,
                 software_interrupt_abi: match options.guest_abi.software_interrupt {
