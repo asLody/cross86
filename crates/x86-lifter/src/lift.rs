@@ -169,15 +169,13 @@ pub fn lift_pooled_timed(
                 block.set_entry_source(source)?;
             }
             last_source = Some(source);
-            state.begin_instruction(source);
-            if inst_index == 0 && interrupt_blocks[block_index] {
-                state.set_statepoint(&mut block, source)?;
-                block.interrupt_poll(source)?;
-                block.clear_statepoint();
-            }
-            if requires_statepoint(instruction, options.deliver_pending_x87_exceptions) {
-                state.set_statepoint(&mut block, source)?;
-            }
+            prepare_instruction(
+                &mut block,
+                &mut state,
+                source,
+                inst_index == 0 && interrupt_blocks[block_index],
+                requires_statepoint(instruction, options.deliver_pending_x87_exceptions),
+            )?;
             let instruction_options =
                 options.with_memory_order(input.memory_order(inst_index, options.memory_order));
             let mut ctx = LiftCtx::new(
@@ -207,16 +205,14 @@ pub fn lift_pooled_timed(
             }
             source
         };
-        state.begin_instruction(source);
-        if body_len == 0 && interrupt_blocks[block_index] {
-            state.set_statepoint(&mut block, source)?;
-            block.interrupt_poll(source)?;
-            block.clear_statepoint();
-        }
-        if is_terminator(last) && requires_statepoint(last, options.deliver_pending_x87_exceptions)
-        {
-            state.set_statepoint(&mut block, source)?;
-        }
+        prepare_instruction(
+            &mut block,
+            &mut state,
+            source,
+            body_len == 0 && interrupt_blocks[block_index],
+            is_terminator(last)
+                && requires_statepoint(last, options.deliver_pending_x87_exceptions),
+        )?;
         if is_terminator(last)
             && options.deliver_pending_x87_exceptions
             && crate::support::delivers_pending_x87(last)
@@ -331,6 +327,25 @@ pub fn lift_pooled_timed(
             finish_detail: [0; 6],
         },
     ))
+}
+
+fn prepare_instruction(
+    block: &mut BlockBuilder<'_>,
+    state: &mut GuestState,
+    source: aarch64_ir::SourceId,
+    interrupt_poll: bool,
+    statepoint: bool,
+) -> Result<(), LiftError> {
+    state.begin_instruction(source);
+    if interrupt_poll {
+        state.set_statepoint(block, source)?;
+        block.interrupt_poll(source)?;
+        block.clear_statepoint();
+    }
+    if statepoint {
+        state.set_statepoint(block, source)?;
+    }
+    Ok(())
 }
 
 fn predecessor_counts(cfg: &Cfg<'_>, block_count: usize) -> Result<Vec<u16>, LiftError> {
