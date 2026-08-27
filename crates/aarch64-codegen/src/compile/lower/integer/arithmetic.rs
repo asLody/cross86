@@ -590,6 +590,17 @@ impl LowerCtx<'_, '_, '_> {
             Type::I16 => 16_u8,
             _ => return Err(CompileError::UnsupportedType(ty)),
         };
+        if subtract && lhs == rhs {
+            let (dst, spill) = self.output_or_scratch(result)?;
+            let flags = self.emitter.config.flags();
+            jit!(self.writer(); sbcs W(dst.index()), WZR, WZR)?;
+            canonicalize(&mut self.emitter.writer, dst, Width::W32, ty)?;
+            jit!(self.writer();
+                mov W(flags.pf().index()), W(dst.index());
+                mov W(flags.af().index()), WZR
+            )?;
+            return self.finish(dst, spill);
+        }
         let lhs = self.gpr_input(lhs, Width::W32)?;
         let rhs = self.gpr_input(rhs, Width::W32)?;
         let lhs_register = lhs.register();
