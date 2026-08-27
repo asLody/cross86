@@ -1061,6 +1061,7 @@ struct ActiveValue {
 struct RegisterFile<C: RegisterClass> {
     fixed: RegisterSet<C>,
     allocatable: RegisterSet<C>,
+    occupied: RegisterSet<C>,
     assigned: [Option<ActiveValue>; 32],
     static_values: [Option<ValueId>; 32],
     // Fixed homes read before their first block-local definition.
@@ -1072,6 +1073,7 @@ impl<C: AllocClass> RegisterFile<C> {
         Self {
             fixed,
             allocatable: C::bank(config).allocatable,
+            occupied: RegisterSet::EMPTY,
             assigned: [None; 32],
             static_values: [None; 32],
             live_in: [None; 32],
@@ -1079,13 +1081,31 @@ impl<C: AllocClass> RegisterFile<C> {
     }
 
     fn occupied(&self) -> RegisterSet<C> {
-        self.allocatable
-            .iter()
-            .filter(|register| {
-                let index = register.index() as usize;
-                self.assigned[index].is_some() || self.live_in[index].is_some()
-            })
-            .fold(RegisterSet::EMPTY, RegisterSet::with)
+        #[cfg(debug_assertions)]
+        {
+            let expected = self
+                .allocatable
+                .iter()
+                .filter(|register| {
+                    let index = register.index() as usize;
+                    self.assigned[index].is_some() || self.live_in[index].is_some()
+                })
+                .fold(RegisterSet::EMPTY, RegisterSet::with);
+            debug_assert_eq!(self.occupied, expected);
+        }
+        self.occupied
+    }
+
+    fn refresh_occupied(&mut self, register: Register<C>) {
+        if !self.allocatable.contains(register) {
+            return;
+        }
+        let index = register.index() as usize;
+        self.occupied = if self.assigned[index].is_some() || self.live_in[index].is_some() {
+            self.occupied.with(register)
+        } else {
+            self.occupied.without(register)
+        };
     }
 
     fn available_during(&self, before: RegisterSet<C>) -> RegisterSet<C> {
@@ -1098,6 +1118,7 @@ impl<C: AllocClass> RegisterFile<C> {
         };
         self.static_values[register.index() as usize] = Some(access.value);
         self.live_in[register.index() as usize] = None;
+        self.refresh_occupied(register);
     }
 
     fn commit_static_write(
@@ -1127,6 +1148,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         self.static_values[register.index() as usize] = Some(access.value);
         self.live_in[register.index() as usize] = None;
+        self.refresh_occupied(register);
         Ok(())
     }
 
@@ -1142,6 +1164,7 @@ impl<C: AllocClass> RegisterFile<C> {
         match kind {
             StaticAccessKind::Read if !defined.contains(register) => {
                 self.live_in[register.index() as usize].get_or_insert(access.value);
+                self.refresh_occupied(register);
             }
             StaticAccessKind::Write => defined.insert(register),
             StaticAccessKind::Read => {}
@@ -1242,6 +1265,7 @@ impl<C: AllocClass> RegisterFile<C> {
         });
         state.relocate(value, destination);
         self.assigned[register.index() as usize] = Some(active);
+        self.refresh_occupied(register);
         Ok(())
     }
 
@@ -1596,12 +1620,14 @@ impl<C: AllocClass> RegisterFile<C> {
         if self.fixed.contains(register) {
             self.static_values[index] = Some(active.value);
         }
+        self.refresh_occupied(register);
     }
 
     fn unassign(&mut self, register: Register<C>, value: ValueId) {
         let resident = &mut self.assigned[register.index() as usize];
         if resident.is_some_and(|range| range.value == value) {
             *resident = None;
+            self.refresh_occupied(register);
         }
     }
 }
