@@ -1,6 +1,8 @@
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use backend_aarch64::BackendError;
+use cross86_config::{AppliedConfig, ProgramIdentity, ProgramPlatform};
 
 use crate::launch::{
     LinuxPrepareError, LinuxRunnableProgram, LinuxSharedProgram, LinuxSharedRuntime,
@@ -18,6 +20,7 @@ pub struct LinuxPreparedProgram {
     runtime: LinuxRuntime,
     load_info: LinuxProgramLoadInfo,
     invocation: LinuxInvocation,
+    applied_config: Vec<AppliedConfig>,
 }
 
 impl LinuxPreparedProgram {
@@ -50,6 +53,11 @@ impl LinuxPreparedProgram {
     ) -> Result<Self, LinuxPrepareError> {
         let (resolved_invocation, guest_mode) = resolve_initial_program(invocation)?;
         invocation = resolved_invocation;
+        let identity = config_identity(&invocation);
+        let resolved_config = config
+            .resolve_process_config(&identity)
+            .map_err(LinuxPrepareError::Config)?;
+        let process_config = resolved_config.config;
         let trace_shared = snap::install_env(&mut invocation);
         let process = LinuxProcess::with_default_address_space(guest_mode)
             .map_err(LinuxPrepareError::AddressSpace)?;
@@ -66,24 +74,22 @@ impl LinuxPreparedProgram {
         };
         // Hardware TSO is an optional promotion over the configured software
         // fallback. The process records whether negotiation actually succeeded.
-        let mut translation_options = config.translation_options;
+        let mut translation_options = process_config.translation;
         let host_tso_enabled =
             crate::host_tso::configure_for_guest(guest_mode, &mut translation_options);
         process.set_host_tso_enabled(host_tso_enabled);
-        let engine_config = config
-            .engine_config
-            .with_block_linking(config.block_link_enabled);
-        let observer = (config.dump_compiles
-            || config.compile_stats
-            || config.jit_map
-            || config.translation_trace.is_some())
+        let diagnostics = process_config.diagnostics;
+        let observer = (diagnostics.dump_compiles
+            || diagnostics.compile_stats
+            || diagnostics.jit_map
+            || diagnostics.translation_trace.is_some())
         .then(|| {
             crate::compiler_observer::new(
                 process.clone(),
-                config.dump_compiles,
-                config.compile_stats,
-                config.jit_map,
-                config.translation_trace.clone(),
+                diagnostics.dump_compiles,
+                diagnostics.compile_stats,
+                diagnostics.jit_map,
+                diagnostics.translation_trace.map(String::into_bytes),
             )
         });
         let runtime = LinuxRuntime::new_with_observer(
@@ -91,8 +97,8 @@ impl LinuxPreparedProgram {
             config.host_features.unwrap_or_else(linux_host_features),
             config.cpuid_overrides,
             translation_options,
-            engine_config,
-            config.code_heap_config,
+            process_config.engine,
+            process_config.code_heap,
             observer,
         );
 
@@ -100,6 +106,7 @@ impl LinuxPreparedProgram {
             runtime,
             load_info,
             invocation,
+            applied_config: resolved_config.applied,
         })
     }
 
@@ -121,6 +128,11 @@ impl LinuxPreparedProgram {
     #[must_use]
     pub fn invocation(&self) -> &LinuxInvocation {
         &self.invocation
+    }
+
+    #[must_use]
+    pub fn applied_config(&self) -> &[AppliedConfig] {
+        &self.applied_config
     }
 
     pub fn new_main_thread(&self) -> Result<LinuxMainThread<'_>, LinuxRunError<BackendError>> {
@@ -210,6 +222,18 @@ fn resolve_initial_program(
     }
 }
 
+fn config_identity(invocation: &LinuxInvocation) -> ProgramIdentity {
+    let path = String::from_utf8_lossy(invocation.program_path()).into_owned();
+    let mut identity = ProgramIdentity::from_path(path, ProgramPlatform::Linux);
+    if let Some(steam_app_id) =
+        crate::config_environment::value_in(invocation.envp(), b"SteamAppId")
+            .and_then(|value| core::str::from_utf8(value).ok())
+    {
+        identity = identity.with_steam_app_id(steam_app_id);
+    }
+    identity
+}
+
 fn can_probe_script(err: &LinuxProcessLoadError) -> bool {
     matches!(
         err,
@@ -250,6 +274,8 @@ fn is_loader_env(entry: &[u8]) -> bool {
         b"CROSS86_COMPILE_STATS=",
         b"CROSS86_JIT_MAP=",
         b"CROSS86_TRANSLATION_TRACE=",
+        b"CROSS86_CONFIG=",
+        b"CROSS86_PROFILE=",
     ];
 
     PREFIXES.iter().any(|prefix| entry.starts_with(prefix))

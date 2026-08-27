@@ -56,6 +56,7 @@ pub trait LinuxRunnableProgram: LinuxProgram {
 pub enum LinuxPrepareError {
     HostEnvironment(LinuxHostEnvError),
     HostFeatures(String),
+    Config(String),
     Script(i32),
     AddressSpace(HostError),
     Load(LinuxProcessLoadError),

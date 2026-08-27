@@ -1,29 +1,24 @@
-use alloc::borrow::ToOwned;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use backend_aarch64::{
-    FpAccuracy, HostFeatures, TranslationOptions, TscClock, TsoMode, VectorTsoMode,
-    X87ExceptionMode, cpuid::CpuidFeatureOverrides,
+use backend_aarch64::{HostFeatures, TscClock, cpuid::CpuidFeatureOverrides};
+use cross86_config::{
+    ConfigDocument, ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramIdentity,
+    ResolvedProcessConfig,
 };
-use runtime::code::CodeHeapConfig;
-use runtime::execution::EngineConfig;
 
-use crate::{LinuxHostEnvironment, host_features_from_env};
+use crate::config_file::LoadedConfigLayer;
+use crate::{LinuxHostEnvironment, config_environment, config_file, host_features_from_env};
 
 #[derive(Clone, Debug)]
 pub struct LinuxLaunchConfig {
     pub host_features: Option<HostFeatures>,
     pub cpuid_overrides: CpuidFeatureOverrides,
-    pub translation_options: TranslationOptions,
+    pub process_config: ProcessConfig,
     pub(crate) guest_root_prefix: Option<Vec<u8>>,
-    pub block_link_enabled: bool,
-    pub engine_config: EngineConfig,
-    pub code_heap_config: CodeHeapConfig,
-    pub(crate) dump_compiles: bool,
-    pub(crate) compile_stats: bool,
-    pub(crate) jit_map: bool,
-    pub(crate) translation_trace: Option<Vec<u8>>,
+    config_layers: Vec<LoadedConfigLayer>,
+    forced_profile: Option<String>,
+    environment_overrides: ProcessConfigPatch,
     gdb_runtime_breaks: bool,
 }
 
@@ -32,52 +27,24 @@ impl Default for LinuxLaunchConfig {
         Self {
             host_features: None,
             cpuid_overrides: CpuidFeatureOverrides::none(),
-            translation_options: TranslationOptions::default(),
+            process_config: ProcessConfig::default(),
             guest_root_prefix: None,
-            block_link_enabled: true,
-            engine_config: EngineConfig::default(),
-            code_heap_config: CodeHeapConfig::default(),
-            dump_compiles: false,
-            compile_stats: false,
-            jit_map: false,
-            translation_trace: None,
+            config_layers: Vec::new(),
+            forced_profile: None,
+            environment_overrides: ProcessConfigPatch::default(),
             gdb_runtime_breaks: false,
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use backend_aarch64::SemanticPolicy;
-
-    #[test]
-    fn linux_uses_default_performance_semantics() {
-        assert_eq!(
-            LinuxLaunchConfig::default().translation_options.semantics,
-            SemanticPolicy::performance()
-        );
-    }
-
-    #[test]
-    fn environment_selects_coherent_x87_exception_mode() {
-        let environment =
-            LinuxHostEnvironment::new([b"loader"], [b"CROSS86_X87_EXCEPTIONS=status".as_slice()]);
-        let config = LinuxLaunchConfig {
-            host_features: Some(HostFeatures::empty()),
-            ..LinuxLaunchConfig::default()
-        }
-        .apply_environment(&environment)
-        .expect("valid boolean overrides must parse");
-
-        assert_eq!(
-            config.translation_options.semantics.x87_exceptions,
-            X87ExceptionMode::StatusOnly
-        );
-    }
-}
-
 impl LinuxLaunchConfig {
+    pub fn add_config_document(&mut self, source: impl Into<String>, document: ConfigDocument) {
+        self.config_layers.push(LoadedConfigLayer {
+            source: source.into(),
+            document,
+        });
+    }
+
     #[must_use]
     pub(crate) const fn with_gdb_runtime_breaks(mut self) -> Self {
         self.gdb_runtime_breaks = true;
@@ -91,166 +58,53 @@ impl LinuxLaunchConfig {
         if self.host_features.is_none() {
             self.host_features = Some(host_features_from_env(environment)?);
         }
-        if let Some(value) = env_value(environment, b"CROSS86_GUEST_FEATURES") {
+        if let Some(value) = config_environment::value(environment, b"CROSS86_GUEST_FEATURES") {
             self.cpuid_overrides = CpuidFeatureOverrides::parse(value)?;
         }
-        if let Some(value) = env_value(environment, b"CROSS86_ROOTFS") {
+        if let Some(value) = config_environment::value(environment, b"CROSS86_ROOTFS") {
             let Some(root_prefix) = crate::guest_path::guest_root_prefix_from_path(value) else {
-                return Err("CROSS86_ROOTFS must name an absolute Linux rootfs".to_owned());
+                return Err("CROSS86_ROOTFS must name an absolute Linux rootfs".to_string());
             };
             self.guest_root_prefix = Some(root_prefix);
         }
 
-        if let Some(enabled) = env_bool(environment, b"CROSS86_BLOCK_LINK")? {
-            self.block_link_enabled = enabled;
-        }
-        self.engine_config = self
-            .engine_config
-            .with_block_linking(self.block_link_enabled);
-        if let Some(enabled) = env_bool(environment, b"CROSS86_STRICT_SIMD_ALIGNMENT")? {
-            self.translation_options.strict_simd_alignment = enabled;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_PRECISE_FAULTS")? {
-            self.translation_options.semantics.precise_faults = enabled;
-        }
-        if let Some(mode) = env_value(environment, b"CROSS86_X87_EXCEPTIONS")
-            .map(parse_env_x87_exception_mode)
+        self.config_layers = config_file::load(environment)?;
+        self.forced_profile = config_environment::value(environment, b"CROSS86_PROFILE")
+            .map(|value| {
+                core::str::from_utf8(value)
+                    .map(String::from)
+                    .map_err(|_| "CROSS86_PROFILE must be UTF-8".to_string())
+            })
             .transpose()?
-        {
-            self.translation_options.semantics.x87_exceptions = mode;
-        }
-        let scale_small_tsc = env_bool(environment, b"CROSS86_SCALE_SMALL_TSC")?.unwrap_or(true);
-        if let Some(enabled) = env_bool(environment, b"CROSS86_FUSE_MEMORY_ACROSS_INSTRUCTIONS")? {
-            self.translation_options
-                .experimental_codegen
-                .cross_instruction_memory_fusion = enabled;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_DUMP_COMPILES")? {
-            self.dump_compiles = enabled;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_COMPILE_STATS")? {
-            self.compile_stats = enabled;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_JIT_MAP")? {
-            self.jit_map = enabled;
-        }
-        if let Some(path) = env_value(environment, b"CROSS86_TRANSLATION_TRACE")
-            && !path.is_empty()
-        {
-            self.translation_trace = Some(path.to_vec());
-        }
-        self.translation_options.tsc = configured_tsc_clock(scale_small_tsc);
-        if let Some(tso_mode) = env_value(environment, b"CROSS86_TSO_MODE")
-            .map(parse_env_tso_mode)
-            .transpose()?
-        {
-            self.translation_options.tso_mode = tso_mode;
-        }
-        if let Some(enabled) = env_bool(environment, b"CROSS86_USE_HARDWARE_TSO")? {
-            self.translation_options.use_hardware_tso = enabled;
-        }
-        if let Some(vector_tso_mode) = env_value(environment, b"CROSS86_VECTOR_TSO_MODE")
-            .map(parse_env_vector_tso_mode)
-            .transpose()?
-        {
-            self.translation_options.vector_tso_mode = vector_tso_mode;
-        }
-        if let Some(fp_accuracy) = env_value(environment, b"CROSS86_FP_ACCURACY")
-            .map(parse_env_fp_accuracy)
-            .transpose()?
-        {
-            self.translation_options.fp_accuracy = fp_accuracy;
-        }
-        if let Some(x87_precision) = env_value(environment, b"CROSS86_X87_PRECISION")
-            .map(parse_env_x87_precision)
-            .transpose()?
-        {
-            self.translation_options.x87_precision = x87_precision;
-        }
-        if self.translation_options.semantics.precise_faults
-            && self
-                .translation_options
-                .experimental_codegen
-                .cross_instruction_memory_fusion
-        {
-            return Err(
-                "cross-instruction memory fusion requires imprecise fault state".to_owned(),
-            );
-        }
-
-        apply_block_budget_env_overrides(environment, &mut self)?;
-        if self.gdb_runtime_breaks {
-            self.disable_hot_linking();
-        }
+            .filter(|profile| !profile.is_empty());
+        self.environment_overrides = config_environment::process_overrides(environment)?;
         Ok(self)
     }
 
-    fn disable_hot_linking(&mut self) {
-        self.block_link_enabled = false;
-        self.engine_config = self.engine_config.with_block_linking(false);
+    pub(crate) fn resolve_process_config(
+        &self,
+        identity: &ProgramIdentity,
+    ) -> Result<ResolvedProcessConfig, String> {
+        let mut resolver = ConfigResolver::new(self.process_config.clone());
+        for layer in &self.config_layers {
+            resolver
+                .push_document(layer.source.clone(), layer.document.clone())
+                .map_err(|error| error.to_string())?;
+        }
+
+        let mut debugger_override = ProcessConfigPatch::default();
+        debugger_override.engine.block_linking = self.gdb_runtime_breaks.then_some(false);
+        let mut overrides = Vec::with_capacity(2);
+        overrides.push(("environment", &self.environment_overrides));
+        if self.gdb_runtime_breaks {
+            overrides.push(("debugger", &debugger_override));
+        }
+        let mut resolved = resolver
+            .resolve(identity, self.forced_profile.as_deref(), &overrides)
+            .map_err(|error| error.to_string())?;
+        resolved.config.translation.tsc = configured_tsc_clock(resolved.config.scale_small_tsc);
+        Ok(resolved)
     }
-}
-
-fn env_value<'a>(environment: &'a LinuxHostEnvironment, key: &[u8]) -> Option<&'a [u8]> {
-    environment
-        .envp()
-        .iter()
-        .find_map(|entry| split_env(entry, key))
-}
-
-fn env_bool(environment: &LinuxHostEnvironment, key: &[u8]) -> Result<Option<bool>, String> {
-    env_value(environment, key).map(parse_env_bool).transpose()
-}
-
-fn split_env<'a>(entry: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let value = entry.strip_prefix(key)?;
-    value.strip_prefix(b"=")
-}
-
-fn parse_env_bool(value: &[u8]) -> Result<bool, String> {
-    match value {
-        b"1" | b"true" | b"TRUE" | b"yes" | b"YES" | b"on" | b"ON" => Ok(true),
-        b"0" | b"false" | b"FALSE" | b"no" | b"NO" | b"off" | b"OFF" => Ok(false),
-        _ => Err("expected 0/1/true/false".to_owned()),
-    }
-}
-
-fn parse_env_tso_mode(value: &[u8]) -> Result<TsoMode, String> {
-    let mode = core::str::from_utf8(value).map_err(|_| "expected utf-8 tso mode".to_owned())?;
-    TsoMode::from_name(mode).ok_or_else(|| "expected Barriered/AcqRel/Relaxed".to_owned())
-}
-
-fn parse_env_vector_tso_mode(value: &[u8]) -> Result<VectorTsoMode, String> {
-    let mode =
-        core::str::from_utf8(value).map_err(|_| "expected utf-8 vector tso mode".to_owned())?;
-    VectorTsoMode::from_name(mode).ok_or_else(|| "expected Relaxed/MatchTso".to_owned())
-}
-
-fn parse_env_fp_accuracy(value: &[u8]) -> Result<FpAccuracy, String> {
-    let mode = core::str::from_utf8(value).map_err(|_| "expected utf-8 fp accuracy".to_owned())?;
-    FpAccuracy::from_name(mode).ok_or_else(|| "expected Exact/Fast".to_owned())
-}
-
-fn parse_env_x87_precision(value: &[u8]) -> Result<backend_aarch64::X87Precision, String> {
-    let mode =
-        core::str::from_utf8(value).map_err(|_| "expected utf-8 x87 precision".to_owned())?;
-    backend_aarch64::X87Precision::from_name(mode)
-        .ok_or_else(|| "expected Extended/Double".to_owned())
-}
-
-fn parse_env_x87_exception_mode(value: &[u8]) -> Result<X87ExceptionMode, String> {
-    let mode =
-        core::str::from_utf8(value).map_err(|_| "expected utf-8 x87 exception mode".to_owned())?;
-    if mode.eq_ignore_ascii_case("status") {
-        return Ok(X87ExceptionMode::StatusOnly);
-    }
-    X87ExceptionMode::from_name(mode).ok_or_else(|| "expected Precise/Status/Ignore".to_owned())
-}
-
-fn parse_env_u16(value: &[u8]) -> Result<u16, String> {
-    let text = core::str::from_utf8(value).map_err(|_| "expected utf-8 integer".to_owned())?;
-    text.parse::<u16>()
-        .map_err(|_| "expected unsigned 16-bit integer".to_owned())
 }
 
 fn configured_tsc_clock(scale_small: bool) -> TscClock {
@@ -276,25 +130,98 @@ fn read_host_counter_hz() -> u32 {
     0
 }
 
-fn apply_block_budget_env_overrides(
-    environment: &LinuxHostEnvironment,
-    config: &mut LinuxLaunchConfig,
-) -> Result<(), String> {
-    let mut budget = config.engine_config.block_budget();
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
 
-    if let Some(value) = env_value(environment, b"CROSS86_BLOCK_INSTRUCTION_LIMIT")
-        .map(parse_env_u16)
-        .transpose()?
-    {
-        budget.instruction_limit = value.max(1);
-    }
-    if let Some(value) = env_value(environment, b"CROSS86_BLOCK_LIMIT")
-        .map(parse_env_u16)
-        .transpose()?
-    {
-        budget.block_limit = value.max(1);
-    }
-    config.engine_config = config.engine_config.with_block_budget(budget);
+    use backend_aarch64::{SemanticPolicy, X87ExceptionMode};
+    use cross86_config::{ProgramIdentity, ProgramPlatform};
 
-    Ok(())
+    use super::*;
+
+    #[test]
+    fn linux_uses_default_performance_semantics() {
+        assert_eq!(
+            LinuxLaunchConfig::default()
+                .process_config
+                .translation
+                .semantics,
+            SemanticPolicy::performance()
+        );
+    }
+
+    #[test]
+    fn environment_selects_coherent_x87_exception_mode() {
+        let environment =
+            LinuxHostEnvironment::new([b"loader"], [b"CROSS86_X87_EXCEPTIONS=status".as_slice()]);
+        let config = LinuxLaunchConfig {
+            host_features: Some(HostFeatures::empty()),
+            ..LinuxLaunchConfig::default()
+        }
+        .apply_environment(&environment);
+        let config = match config {
+            Ok(config) => config,
+            Err(error) => panic!("failed to apply environment: {error}"),
+        };
+        let identity = ProgramIdentity::from_path("/bin/demo", ProgramPlatform::Linux);
+        let resolved = match config.resolve_process_config(&identity) {
+            Ok(resolved) => resolved,
+            Err(error) => panic!("failed to resolve process config: {error}"),
+        };
+
+        assert_eq!(
+            resolved.config.translation.semantics.x87_exceptions,
+            X87ExceptionMode::StatusOnly
+        );
+    }
+
+    #[test]
+    fn external_config_selects_program_profile_before_environment_override() {
+        let path = alloc::format!("/tmp/cross86-config-test-{}.json", std::process::id());
+        let json = br#"{
+            "version": 1,
+            "profiles": [{
+                "match": { "executable": "demo" },
+                "options": { "engine": { "block_limit": 9 } }
+            }]
+        }"#;
+        if let Err(error) = std::fs::write(&path, json) {
+            panic!("failed to write temporary config: {error}");
+        }
+        let environment = LinuxHostEnvironment::new(
+            [b"loader"],
+            vec![
+                alloc::format!("CROSS86_CONFIG={path}").into_bytes(),
+                b"CROSS86_BLOCK_LIMIT=5".to_vec(),
+            ],
+        );
+        let config = LinuxLaunchConfig {
+            host_features: Some(HostFeatures::empty()),
+            ..LinuxLaunchConfig::default()
+        }
+        .apply_environment(&environment);
+        let _ = std::fs::remove_file(&path);
+        let config = match config {
+            Ok(config) => config,
+            Err(error) => panic!("failed to load temporary config: {error}"),
+        };
+        let identity = ProgramIdentity::from_path("/games/demo", ProgramPlatform::Linux);
+        let resolved = match config.resolve_process_config(&identity) {
+            Ok(resolved) => resolved,
+            Err(error) => panic!("failed to resolve temporary config: {error}"),
+        };
+        assert_eq!(resolved.config.engine.block_budget().block_limit, 5);
+        assert!(
+            resolved
+                .applied
+                .iter()
+                .any(|source| source.rule_index.is_some())
+        );
+        assert!(
+            resolved
+                .applied
+                .iter()
+                .any(|source| source.layer == "environment")
+        );
+    }
 }

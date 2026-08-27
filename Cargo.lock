@@ -269,6 +269,7 @@ dependencies = [
  "aarch64-asm",
  "backend-aarch64",
  "bitflags",
+ "cross86-config",
  "iced-x86",
  "lock_api",
  "object",

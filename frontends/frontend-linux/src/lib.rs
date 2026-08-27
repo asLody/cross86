@@ -14,6 +14,8 @@ mod allocator;
 mod callret;
 mod clone;
 mod compiler_observer;
+mod config_environment;
+mod config_file;
 mod debugger;
 mod elf;
 mod entry;
