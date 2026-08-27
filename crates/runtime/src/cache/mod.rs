@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 #[cfg(test)]
 extern crate std;
@@ -29,12 +30,30 @@ const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());
 
 #[derive(Debug)]
 #[repr(align(64))]
-struct CompileGate(SpinMutex<()>);
+struct CompileGate {
+    lock: SpinMutex<()>,
+    sequence: AtomicUsize,
+}
 
 impl CompileGate {
     #[inline]
     const fn new() -> Self {
-        Self(SpinMutex::new(()))
+        Self {
+            lock: SpinMutex::new(()),
+            sequence: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub(crate) struct CompileGateGuard<'a> {
+    _guard: SpinMutexGuard<'a, ()>,
+    sequence: &'a AtomicUsize,
+}
+
+impl Drop for CompileGateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.sequence.fetch_add(1, AtomicOrdering::Release);
     }
 }
 
@@ -193,14 +212,24 @@ impl BlockCache {
     }
 
     /// Serializes compilation of the same cache key while allowing unrelated
-    /// misses to compile concurrently. The cache is always rechecked after
-    /// taking this gate because another thread may have published while waiting.
+    /// misses to compile concurrently. The sequence records completed holders,
+    /// so callers only repeat a cache lookup when another resolver intervened.
     #[must_use]
     #[inline]
-    pub(crate) fn compile_guard(&self, key: CacheKey) -> SpinMutexGuard<'_, ()> {
-        self.compile_gates[key.shard_hash() & (COMPILE_GATE_COUNT - 1)]
-            .0
-            .lock()
+    pub(crate) fn compile_sequence(&self, key: CacheKey) -> usize {
+        self.compile_gate(key)
+            .sequence
+            .load(AtomicOrdering::Acquire)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn compile_guard(&self, key: CacheKey) -> CompileGateGuard<'_> {
+        let gate = self.compile_gate(key);
+        CompileGateGuard {
+            _guard: gate.lock.lock(),
+            sequence: &gate.sequence,
+        }
     }
 
     #[must_use]
@@ -683,6 +712,12 @@ impl BlockCache {
     #[inline]
     fn shard_index(&self, key: CacheKey) -> usize {
         key.shard_hash() & self.shard_mask
+    }
+
+    #[must_use]
+    #[inline]
+    fn compile_gate(&self, key: CacheKey) -> &CompileGate {
+        &self.compile_gates[key.shard_hash() & (COMPILE_GATE_COUNT - 1)]
     }
 
     #[must_use]

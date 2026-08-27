@@ -453,6 +453,7 @@ where
     ) -> Result<BlockOrigin, EngineError<B::Error>> {
         loop {
             let cache_generation = self.cache.generation();
+            let compile_sequence = self.cache.compile_sequence(key);
 
             // Cached units were validated before publication and invalidation takes
             // the cache write gate before changing SMC state. Keep this common path
@@ -476,7 +477,10 @@ where
             // A competing resolver may have published this key while this
             // thread waited for the compile gate. Invalidation may also have
             // advanced the generation, in which case the miss must restart.
-            {
+            if self.cache.generation() != cache_generation {
+                continue;
+            }
+            if self.cache.compile_sequence(key) != compile_sequence {
                 let _cache_read = self.cache.read_guard();
                 if self.cache.generation() != cache_generation {
                     continue;
