@@ -1,4 +1,5 @@
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
@@ -350,6 +351,7 @@ impl fmt::Display for ArtifactError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ArtifactError {}
 
 fn encode_mov_wide_slot(words: &mut [u32], register: u8, value: u64) -> Result<(), ArtifactError> {

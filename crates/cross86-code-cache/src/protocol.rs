@@ -1,10 +1,9 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
-use crate::Digest;
+use crate::{Digest, MAX_PAYLOAD_LEN};
 
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
