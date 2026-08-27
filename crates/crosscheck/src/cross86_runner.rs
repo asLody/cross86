@@ -3004,7 +3004,7 @@ mod tests {
         }
     }
 
-    fn assert_zero_count_double_shift_mem_cl_does_not_fault_or_store(
+    fn assert_zero_count_double_shift_mem_cl_faults_without_modifying_memory(
         code_bytes: &[u8],
         width: usize,
         initial_bits: u64,
@@ -3033,6 +3033,7 @@ mod tests {
             .copy_from_slice(&initial_bits.to_le_bytes()[..width]);
 
         let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
+        let mut baseline: Option<crate::state::TestResponse> = None;
         for mode in [
             super::Cross86ExecutionMode::Normal,
             super::Cross86ExecutionMode::SingleStep,
@@ -3040,16 +3041,28 @@ mod tests {
             let response = runner
                 .run_with_mode(&request, mode)
                 .unwrap_or_else(|err| panic!("{name} {mode:?} failed: {err}"));
-            assert!(!response.faulted, "{name} {mode:?} unexpectedly faulted");
+            assert!(response.faulted, "{name} {mode:?} should fault");
             assert_eq!(
                 &response.mem_out[mem_offset..mem_offset + width],
                 &initial_bits.to_le_bytes()[..width],
-                "{name} {mode:?} unexpectedly wrote memory",
+                "{name} {mode:?} unexpectedly modified faulting memory",
             );
             assert_eq!(
                 response.rflags, request.rflags,
                 "{name} {mode:?} unexpectedly changed flags",
             );
+            if let Some(expected) = &baseline {
+                assert_eq!(
+                    response.fault_signal, expected.fault_signal,
+                    "{name} {mode:?}"
+                );
+                assert_eq!(response.fault_trap, expected.fault_trap, "{name} {mode:?}");
+                assert_eq!(response.fault_addr, expected.fault_addr, "{name} {mode:?}");
+                assert_eq!(response.fault_rip, expected.fault_rip, "{name} {mode:?}");
+                assert_eq!(response.final_rip, expected.final_rip, "{name} {mode:?}");
+            } else {
+                baseline = Some(response);
+            }
         }
     }
 
@@ -3391,26 +3404,26 @@ mod tests {
     }
 
     #[test]
-    fn zero_count_shld_shrd_memory_cl_do_not_store_readonly_tail() {
-        assert_zero_count_double_shift_mem_cl_does_not_fault_or_store(
+    fn zero_count_shld_shrd_memory_cl_fault_on_readonly_tail() {
+        assert_zero_count_double_shift_mem_cl_faults_without_modifying_memory(
             &[0x0F, 0xA5, 0x17],
             4,
             0x89ab_cdef,
             "shld dword ptr [rdi], edx, cl",
         );
-        assert_zero_count_double_shift_mem_cl_does_not_fault_or_store(
+        assert_zero_count_double_shift_mem_cl_faults_without_modifying_memory(
             &[0x0F, 0xAD, 0x17],
             4,
             0x89ab_cdef,
             "shrd dword ptr [rdi], edx, cl",
         );
-        assert_zero_count_double_shift_mem_cl_does_not_fault_or_store(
+        assert_zero_count_double_shift_mem_cl_faults_without_modifying_memory(
             &[0x48, 0x0F, 0xA5, 0x17],
             8,
             0x0123_4567_89ab_cdef,
             "shld qword ptr [rdi], rdx, cl",
         );
-        assert_zero_count_double_shift_mem_cl_does_not_fault_or_store(
+        assert_zero_count_double_shift_mem_cl_faults_without_modifying_memory(
             &[0x48, 0x0F, 0xAD, 0x17],
             8,
             0x0123_4567_89ab_cdef,
