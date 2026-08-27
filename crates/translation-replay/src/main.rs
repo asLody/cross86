@@ -958,12 +958,14 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             interrupt_polling: config.interrupt_polling,
             ..backend_aarch64::RuntimeCapabilities::default()
         },
-        software_interrupt_abi: match config.software_interrupt_abi {
-            0 => SoftwareInterruptAbi::Linux,
-            1 => SoftwareInterruptAbi::Windows,
-            value => return Err(format!("invalid software interrupt ABI {value}")),
+        guest_abi: backend_aarch64::GuestAbiOptions {
+            software_interrupt: match config.software_interrupt_abi {
+                0 => SoftwareInterruptAbi::Linux,
+                1 => SoftwareInterruptAbi::Windows,
+                value => return Err(format!("invalid software interrupt ABI {value}")),
+            },
+            string_faults: StringFaultSemantics::Architectural,
         },
-        string_fault_semantics: StringFaultSemantics::Architectural,
         experimental_codegen: backend_aarch64::ExperimentalCodegenOptions {
             cross_instruction_memory_fusion: config.fuse_memory_across_instructions,
         },

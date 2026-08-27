@@ -104,7 +104,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 .translation_options()
                 .runtime_capabilities
                 .interrupt_polling,
-            self.context.translation_options().string_fault_semantics,
+            self.context.translation_options().guest_abi.string_faults,
             self.context.register_constraints(),
         )
         .with_host_page_size(self.context.host_page_size())
@@ -263,7 +263,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 deliver_pending_x87_exceptions: options.semantics.deliver_pending_x87_exceptions,
                 strict_simd_alignment: options.strict_simd_alignment,
                 interrupt_polling: options.runtime_capabilities.interrupt_polling,
-                software_interrupt_abi: match options.software_interrupt_abi {
+                software_interrupt_abi: match options.guest_abi.software_interrupt {
                     crate::SoftwareInterruptAbi::Linux => x86_lifter::SoftwareInterruptAbi::Linux,
                     crate::SoftwareInterruptAbi::Windows => {
                         x86_lifter::SoftwareInterruptAbi::Windows

@@ -132,7 +132,10 @@ fn translation_options() -> TranslationOptions {
             interrupt_polling: true,
             ..backend_aarch64::RuntimeCapabilities::default()
         },
-        software_interrupt_abi: SoftwareInterruptAbi::Windows,
+        guest_abi: backend_aarch64::GuestAbiOptions {
+            software_interrupt: SoftwareInterruptAbi::Windows,
+            ..backend_aarch64::GuestAbiOptions::default()
+        },
         semantics: backend_aarch64::SemanticPolicy::precise(),
         ..TranslationOptions::default()
     };

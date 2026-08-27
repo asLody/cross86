@@ -284,6 +284,25 @@ impl RuntimeCapabilities {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GuestAbiOptions {
+    /// ABI assigned to legacy software-interrupt syscall entry points.
+    pub software_interrupt: SoftwareInterruptAbi,
+    /// Guest-visible progress published when a REP string operation faults.
+    pub string_faults: StringFaultSemantics,
+}
+
+impl GuestAbiOptions {
+    #[must_use]
+    #[inline]
+    pub const fn default() -> Self {
+        Self {
+            software_interrupt: SoftwareInterruptAbi::Linux,
+            string_faults: StringFaultSemantics::Architectural,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TranslationOptions {
     /// Software memory-ordering strategy used when host hardware TSO is unavailable or disabled.
     pub tso_mode: TsoMode,
@@ -310,42 +329,29 @@ pub struct TranslationOptions {
     /// operands are actually aligned, avoiding a branch-heavy check in hot
     /// memcpy/memset loops.
     pub strict_simd_alignment: bool,
-    /// Operating-system ABI assigned to legacy software-interrupt syscall
-    /// entry points such as Linux `int 0x80` and Windows `int 0x2e`.
-    pub software_interrupt_abi: SoftwareInterruptAbi,
-    /// Guest-visible progress published when a REP string operation faults.
-    pub string_fault_semantics: StringFaultSemantics,
+    pub guest_abi: GuestAbiOptions,
     pub runtime_capabilities: RuntimeCapabilities,
     pub experimental_codegen: ExperimentalCodegenOptions,
     pub semantics: SemanticPolicy,
 }
 
-macro_rules! impl_option_scalars {
-    ($type:ident { $( $field:ident ),+ $(,)? }) => {
-        impl $type {
-            #[inline]
-            pub fn each_scalar<F>(&self, mut visit: F)
-            where
-                F: FnMut(&'static str, &'static str),
-            {
-                $(
-                    visit(stringify!($field), self.$field.reflect_name());
-                )+
-            }
-        }
-    };
-}
-
-impl_option_scalars!(TranslationOptions {
-    tso_mode,
-    vector_tso_mode,
-    pause_mode,
-    fp_accuracy,
-    x87_precision,
-    software_interrupt_abi
-});
-
 impl TranslationOptions {
+    #[inline]
+    pub fn each_scalar<F>(&self, mut visit: F)
+    where
+        F: FnMut(&'static str, &'static str),
+    {
+        visit("tso_mode", self.tso_mode.reflect_name());
+        visit("vector_tso_mode", self.vector_tso_mode.reflect_name());
+        visit("pause_mode", self.pause_mode.reflect_name());
+        visit("fp_accuracy", self.fp_accuracy.reflect_name());
+        visit("x87_precision", self.x87_precision.reflect_name());
+        visit(
+            "software_interrupt_abi",
+            self.guest_abi.software_interrupt.reflect_name(),
+        );
+    }
+
     #[must_use]
     #[inline]
     pub const fn default() -> Self {
@@ -360,8 +366,7 @@ impl TranslationOptions {
             pause_mode: PauseMode::Ignore,
             tsc: TscClock::raw(),
             strict_simd_alignment: false,
-            software_interrupt_abi: SoftwareInterruptAbi::Linux,
-            string_fault_semantics: StringFaultSemantics::Architectural,
+            guest_abi: GuestAbiOptions::default(),
             runtime_capabilities: RuntimeCapabilities::default(),
             experimental_codegen: ExperimentalCodegenOptions::default(),
             semantics: SemanticPolicy::default(),
