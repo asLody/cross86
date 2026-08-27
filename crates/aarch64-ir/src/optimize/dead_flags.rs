@@ -227,8 +227,10 @@ fn scan_block<const REVISIT: bool>(
             || instruction.opcode() == Opcode::ReadState;
         let unused_write = effects.write.intersect(required).is_empty();
         let removable_flags = unused_write && (effects.removable || effects.replacement.is_some());
+        let results_are_unused = (removable_value || removable_flags || !unused_write)
+            .then(|| results_unused(superblock, inst));
         let result_is_dead =
-            (removable_value || removable_flags) && results_unused(superblock, inst);
+            (removable_value || removable_flags) && results_are_unused == Some(true);
         if removable_value && result_is_dead {
             if REVISIT {
                 dead[index] = true;
@@ -251,7 +253,7 @@ fn scan_block<const REVISIT: bool>(
                     superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
                 }
             }
-        } else if results_unused(superblock, inst) {
+        } else if results_are_unused == Some(true) {
             discard_flag_result(superblock, inst, instruction);
         }
 
@@ -323,13 +325,13 @@ fn rewrite_narrow_zero_compare(superblock: &mut SuperBlock, inst: InstId, requir
     let Some(instruction) = superblock.instruction(inst).copied() else {
         return;
     };
+    if instruction.opcode() != Opcode::SubNzcv {
+        return;
+    }
     let Some(size) = IntegerSize::decode(instruction.aux()) else {
         return;
     };
-    if instruction.opcode() != Opcode::SubNzcv
-        || size.bits() >= 32
-        || required.intersect(NZCV) != FlagMask::ZF
-    {
+    if size.bits() >= 32 || required.intersect(NZCV) != FlagMask::ZF {
         return;
     }
     let Some([lhs, rhs]) = superblock
