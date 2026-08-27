@@ -24,6 +24,7 @@ pub enum MessageKind {
     Pending = 0x104,
     Stored = 0x105,
     StatsResult = 0x106,
+    Aborted = 0x107,
     Error = 0x1ff,
 }
 
@@ -41,6 +42,7 @@ impl MessageKind {
             0x104 => Self::Pending,
             0x105 => Self::Stored,
             0x106 => Self::StatsResult,
+            0x107 => Self::Aborted,
             0x1ff => Self::Error,
             _ => return None,
         })
@@ -209,6 +211,11 @@ pub struct HelloRequest {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct HelloResponse {
+    pub namespace: Digest,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AcquireRequest {
     pub key: Digest,
     pub wait_ms: u32,
@@ -227,6 +234,12 @@ pub struct AbortRequest {
     pub key: Digest,
     pub lease: [u8; 16],
 }
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub struct AbortResponse;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub struct StatsRequest;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HitResponse {
@@ -307,6 +320,28 @@ macro_rules! fixed_digest_message {
 }
 
 fixed_digest_message!(HelloRequest, MessageKind::Hello, namespace);
+fixed_digest_message!(HelloResponse, MessageKind::HelloOk, namespace);
+
+macro_rules! empty_message {
+    ($ty:ty, $kind:expr) => {
+        impl MessagePayload for $ty {
+            const KIND: MessageKind = $kind;
+            fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+                Ok(Vec::new())
+            }
+            fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+                if bytes.is_empty() {
+                    Ok(Self)
+                } else {
+                    Err(ProtocolError::TrailingPayload)
+                }
+            }
+        }
+    };
+}
+
+empty_message!(AbortResponse, MessageKind::Aborted);
+empty_message!(StatsRequest, MessageKind::Stats);
 
 impl MessagePayload for AcquireRequest {
     const KIND: MessageKind = MessageKind::Acquire;

@@ -1,0 +1,706 @@
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::{
+    AbortRequest, AbortResponse, AcquireRequest, ArtifactStore, Digest, ErrorCode, ErrorResponse,
+    Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
+    PendingResponse, ProtocolError, PublishRequest, StatsRequest, StatsResponse, StoreConfig,
+    StoreError, StoredArtifact, StoredResponse,
+};
+
+const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(10);
+const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+pub struct ServiceConfig {
+    pub store: StoreConfig,
+    pub lease_ttl: Duration,
+    pub retry_delay: Duration,
+}
+
+impl ServiceConfig {
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: StoreConfig::new(root),
+            lease_ttl: DEFAULT_LEASE_TTL,
+            retry_delay: DEFAULT_RETRY_DELAY,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+struct LeaseKey {
+    namespace: Digest,
+    artifact: Digest,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct LeaseEntry {
+    token: [u8; 16],
+    expires: Instant,
+    publishing: bool,
+}
+
+#[derive(Debug, Default)]
+struct ServiceState {
+    leases: HashMap<LeaseKey, LeaseEntry>,
+}
+
+#[derive(Debug, Default)]
+struct ServiceStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    leases: AtomicU64,
+    stores: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl ServiceStats {
+    fn snapshot(&self) -> StatsResponse {
+        StatsResponse {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            leases: self.leases.load(Ordering::Relaxed),
+            stores: self.stores.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+enum AcquireOutcome {
+    Hit(StoredArtifact),
+    Lease([u8; 16]),
+    Pending,
+}
+
+struct OwnedLeases<'a> {
+    service: &'a CacheService,
+    namespace: Digest,
+    leases: Vec<(Digest, [u8; 16])>,
+}
+
+impl<'a> OwnedLeases<'a> {
+    fn new(service: &'a CacheService, namespace: Digest) -> Self {
+        Self {
+            service,
+            namespace,
+            leases: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, key: Digest, lease: [u8; 16]) {
+        self.leases.push((key, lease));
+    }
+
+    fn remove(&mut self, key: Digest, lease: [u8; 16]) {
+        self.leases
+            .retain(|(owned_key, owned_lease)| *owned_key != key || *owned_lease != lease);
+    }
+}
+
+impl Drop for OwnedLeases<'_> {
+    fn drop(&mut self) {
+        self.service.release_owned(self.namespace, &self.leases);
+    }
+}
+
+#[derive(Debug)]
+pub struct CacheService {
+    store: ArtifactStore,
+    config: ServiceConfig,
+    state: Mutex<ServiceState>,
+    changed: Condvar,
+    token_sequence: AtomicU64,
+    stats: ServiceStats,
+}
+
+impl CacheService {
+    pub fn new(config: ServiceConfig) -> Result<Self, StoreError> {
+        Ok(Self {
+            store: ArtifactStore::new(config.store.clone())?,
+            config,
+            state: Mutex::new(ServiceState::default()),
+            changed: Condvar::new(),
+            token_sequence: AtomicU64::new(0),
+            stats: ServiceStats::default(),
+        })
+    }
+
+    pub fn serve_connection(&self, stream: &mut (impl Read + Write)) -> Result<(), ProtocolError> {
+        let hello = match Frame::read_from(stream) {
+            Ok(frame) if frame.header.kind == MessageKind::Hello => frame,
+            Ok(frame) => {
+                self.write_error(
+                    stream,
+                    frame.header.request_id,
+                    ErrorCode::InvalidRequest,
+                    "first message must be Hello",
+                )?;
+                return Ok(());
+            }
+            Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let request = match HelloRequest::decode(&hello.payload) {
+            Ok(request) => request,
+            Err(error) => {
+                self.write_error(
+                    stream,
+                    hello.header.request_id,
+                    ErrorCode::InvalidRequest,
+                    &error.to_string(),
+                )?;
+                return Ok(());
+            }
+        };
+        HelloResponse {
+            namespace: request.namespace,
+        }
+        .to_frame(hello.header.request_id)?
+        .write_to(stream)?;
+
+        let namespace = request.namespace;
+        let mut owned = OwnedLeases::new(self, namespace);
+        loop {
+            let frame = match Frame::read_from(stream) {
+                Ok(frame) => frame,
+                Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            match frame.header.kind {
+                MessageKind::Acquire => {
+                    let request = match AcquireRequest::decode(&frame.payload) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            self.write_error(
+                                stream,
+                                frame.header.request_id,
+                                ErrorCode::InvalidRequest,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    match self.acquire(namespace, request.key, request.wait_ms) {
+                        Ok(AcquireOutcome::Hit(artifact)) => HitResponse {
+                            artifact_digest: artifact.digest,
+                            artifact: artifact.bytes,
+                        }
+                        .to_frame(frame.header.request_id)?
+                        .write_to(stream)?,
+                        Ok(AcquireOutcome::Lease(lease)) => {
+                            owned.insert(request.key, lease);
+                            LeaseResponse {
+                                lease,
+                                ttl_ms: duration_ms(self.config.lease_ttl),
+                            }
+                            .to_frame(frame.header.request_id)?
+                            .write_to(stream)?;
+                        }
+                        Ok(AcquireOutcome::Pending) => PendingResponse {
+                            retry_after_ms: duration_ms(self.config.retry_delay),
+                        }
+                        .to_frame(frame.header.request_id)?
+                        .write_to(stream)?,
+                        Err(error) => {
+                            self.write_store_error(stream, frame.header.request_id, error)?
+                        }
+                    }
+                }
+                MessageKind::Publish => {
+                    let request = match PublishRequest::decode(&frame.payload) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            self.write_error(
+                                stream,
+                                frame.header.request_id,
+                                ErrorCode::InvalidRequest,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    match self.publish(namespace, &request) {
+                        Ok(()) => {
+                            owned.remove(request.key, request.lease);
+                            StoredResponse {
+                                artifact_digest: request.artifact_digest,
+                                artifact_len: request.artifact.len() as u64,
+                            }
+                            .to_frame(frame.header.request_id)?
+                            .write_to(stream)?;
+                        }
+                        Err(PublishError::LeaseMismatch) => self.write_error(
+                            stream,
+                            frame.header.request_id,
+                            ErrorCode::LeaseMismatch,
+                            "cache lease does not match",
+                        )?,
+                        Err(PublishError::Store(error)) => {
+                            self.write_store_error(stream, frame.header.request_id, error)?
+                        }
+                    }
+                }
+                MessageKind::Abort => {
+                    let request = match AbortRequest::decode(&frame.payload) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            self.write_error(
+                                stream,
+                                frame.header.request_id,
+                                ErrorCode::InvalidRequest,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    if self.abort(namespace, request.key, request.lease) {
+                        owned.remove(request.key, request.lease);
+                        AbortResponse
+                            .to_frame(frame.header.request_id)?
+                            .write_to(stream)?;
+                    } else {
+                        self.write_error(
+                            stream,
+                            frame.header.request_id,
+                            ErrorCode::LeaseMismatch,
+                            "cache lease does not match",
+                        )?;
+                    }
+                }
+                MessageKind::Stats => {
+                    if StatsRequest::decode(&frame.payload).is_err() {
+                        self.write_error(
+                            stream,
+                            frame.header.request_id,
+                            ErrorCode::InvalidRequest,
+                            "invalid stats request",
+                        )?;
+                        continue;
+                    }
+                    self.stats
+                        .snapshot()
+                        .to_frame(frame.header.request_id)?
+                        .write_to(stream)?;
+                }
+                _ => self.write_error(
+                    stream,
+                    frame.header.request_id,
+                    ErrorCode::InvalidRequest,
+                    "unexpected response message",
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    fn acquire(
+        &self,
+        namespace: Digest,
+        artifact: Digest,
+        wait_ms: u32,
+    ) -> Result<AcquireOutcome, StoreError> {
+        let key = LeaseKey {
+            namespace,
+            artifact,
+        };
+        let wait = Duration::from_millis(u64::from(wait_ms)).min(MAX_ACQUIRE_WAIT);
+        let deadline = Instant::now() + wait;
+        if let Some(hit) = self.load_cached(namespace, artifact)? {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(AcquireOutcome::Hit(hit));
+        }
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        loop {
+            if let Some(hit) = self.load_cached(namespace, artifact)? {
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(AcquireOutcome::Hit(hit));
+            }
+            let now = Instant::now();
+            let mut state = lock_unpoisoned(&self.state);
+            if state
+                .leases
+                .get(&key)
+                .is_some_and(|lease| !lease.publishing && lease.expires <= now)
+            {
+                state.leases.remove(&key);
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = state.leases.entry(key) {
+                let token = self.next_token(key);
+                entry.insert(LeaseEntry {
+                    token,
+                    expires: now + self.config.lease_ttl,
+                    publishing: false,
+                });
+                self.stats.leases.fetch_add(1, Ordering::Relaxed);
+                return Ok(AcquireOutcome::Lease(token));
+            }
+            if wait.is_zero() || now >= deadline {
+                return Ok(AcquireOutcome::Pending);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let result = self.changed.wait_timeout(state, remaining);
+            state = match result {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+            drop(state);
+        }
+    }
+
+    fn publish(&self, namespace: Digest, request: &PublishRequest) -> Result<(), PublishError> {
+        if Digest::hash(&request.artifact) != request.artifact_digest {
+            return Err(PublishError::Store(StoreError::DigestMismatch));
+        }
+        let key = LeaseKey {
+            namespace,
+            artifact: request.key,
+        };
+        {
+            let mut state = lock_unpoisoned(&self.state);
+            let Some(lease) = state.leases.get_mut(&key) else {
+                return Err(PublishError::LeaseMismatch);
+            };
+            if lease.token != request.lease
+                || (!lease.publishing && lease.expires <= Instant::now())
+            {
+                return Err(PublishError::LeaseMismatch);
+            }
+            lease.publishing = true;
+            lease.expires = Instant::now() + self.config.lease_ttl;
+        }
+
+        let result = self.store.store(
+            namespace,
+            request.key,
+            request.artifact_digest,
+            &request.artifact,
+        );
+        let mut state = lock_unpoisoned(&self.state);
+        if state
+            .leases
+            .get(&key)
+            .is_some_and(|lease| lease.token == request.lease)
+        {
+            state.leases.remove(&key);
+        }
+        drop(state);
+        self.changed.notify_all();
+        result.map_err(PublishError::Store)?;
+        self.stats.stores.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .bytes
+            .fetch_add(request.artifact.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn abort(&self, namespace: Digest, artifact: Digest, token: [u8; 16]) -> bool {
+        let key = LeaseKey {
+            namespace,
+            artifact,
+        };
+        let mut state = lock_unpoisoned(&self.state);
+        let matches = state
+            .leases
+            .get(&key)
+            .is_some_and(|lease| lease.token == token && !lease.publishing);
+        if matches {
+            state.leases.remove(&key);
+        }
+        drop(state);
+        if matches {
+            self.changed.notify_all();
+        }
+        matches
+    }
+
+    fn release_owned(&self, namespace: Digest, owned: &[(Digest, [u8; 16])]) {
+        for &(key, token) in owned {
+            self.abort(namespace, key, token);
+        }
+    }
+
+    fn load_cached(
+        &self,
+        namespace: Digest,
+        artifact: Digest,
+    ) -> Result<Option<StoredArtifact>, StoreError> {
+        match self.store.load(namespace, artifact) {
+            Ok(value) => Ok(value),
+            Err(StoreError::Corrupt | StoreError::DigestMismatch) => {
+                self.store.remove(namespace, artifact)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn next_token(&self, key: LeaseKey) -> [u8; 16] {
+        let sequence = self.token_sequence.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cross86-cache-lease-v1\0");
+        hasher.update(key.namespace.as_bytes());
+        hasher.update(key.artifact.as_bytes());
+        hasher.update(&sequence.to_le_bytes());
+        hasher.update(&nanos.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut token = [0; 16];
+        token.copy_from_slice(&digest.as_bytes()[..16]);
+        token
+    }
+
+    fn write_error(
+        &self,
+        stream: &mut (impl Read + Write),
+        request_id: u64,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<(), ProtocolError> {
+        ErrorResponse {
+            code,
+            message: message.to_owned(),
+        }
+        .to_frame(request_id)?
+        .write_to(stream)
+    }
+
+    fn write_store_error(
+        &self,
+        stream: &mut (impl Read + Write),
+        request_id: u64,
+        error: StoreError,
+    ) -> Result<(), ProtocolError> {
+        let code = match &error {
+            StoreError::DigestMismatch => ErrorCode::DigestMismatch,
+            StoreError::Io(_) | StoreError::TooLarge(_) | StoreError::Corrupt => {
+                ErrorCode::StoreFailure
+            }
+        };
+        self.write_error(stream, request_id, code, &error.to_string())
+    }
+}
+
+enum PublishError {
+    LeaseMismatch,
+    Store(StoreError),
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn duration_ms(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::thread;
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn must<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
+
+    fn service(name: &str) -> (Arc<CacheService>, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "cross86-service-{name}-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut config = ServiceConfig::new(&root);
+        config.lease_ttl = Duration::from_millis(100);
+        let service = match CacheService::new(config) {
+            Ok(service) => Arc::new(service),
+            Err(error) => panic!("service setup failed: {error}"),
+        };
+        (service, root)
+    }
+
+    #[cfg(unix)]
+    fn connection(service: &Arc<CacheService>) -> (UnixStream, thread::JoinHandle<()>) {
+        let (client, mut server) = must(UnixStream::pair(), "UnixStream pair failed");
+        let service = Arc::clone(service);
+        let join = thread::spawn(move || {
+            must(
+                service.serve_connection(&mut server),
+                "cache connection failed",
+            );
+        });
+        (client, join)
+    }
+
+    #[cfg(unix)]
+    fn exchange<M: MessagePayload>(stream: &mut UnixStream, request_id: u64, message: &M) -> Frame {
+        let frame = must(message.to_frame(request_id), "request encoding failed");
+        must(frame.write_to(stream), "request write failed");
+        must(Frame::read_from(stream), "response read failed")
+    }
+
+    #[cfg(unix)]
+    fn handshake(stream: &mut UnixStream, namespace: Digest) {
+        let response = exchange(stream, 1, &HelloRequest { namespace });
+        assert_eq!(response.header.kind, MessageKind::HelloOk);
+        assert_eq!(
+            must(
+                HelloResponse::decode(&response.payload),
+                "hello response decode failed",
+            )
+            .namespace,
+            namespace
+        );
+    }
+
+    #[test]
+    fn one_producer_publishes_for_waiting_consumer() {
+        let (service, root) = service("waiter");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let lease = match service.acquire(namespace, key, 0) {
+            Ok(AcquireOutcome::Lease(lease)) => lease,
+            _ => panic!("first acquire must own the lease"),
+        };
+        let waiter = Arc::clone(&service);
+        let join = thread::spawn(move || waiter.acquire(namespace, key, 1000));
+        thread::sleep(Duration::from_millis(10));
+        let artifact = b"artifact".to_vec();
+        let request = PublishRequest {
+            key,
+            lease,
+            artifact_digest: Digest::hash(&artifact),
+            artifact: artifact.clone(),
+        };
+        if service.publish(namespace, &request).is_err() {
+            panic!("publish failed");
+        }
+        let outcome = match join.join() {
+            Ok(Ok(outcome)) => outcome,
+            _ => panic!("waiter failed"),
+        };
+        match outcome {
+            AcquireOutcome::Hit(hit) => assert_eq!(hit.bytes, artifact),
+            _ => panic!("waiter did not receive the artifact"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn expired_lease_can_be_taken_over() {
+        let (service, root) = service("expiry");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        assert!(matches!(
+            service.acquire(namespace, key, 0),
+            Ok(AcquireOutcome::Lease(_))
+        ));
+        thread::sleep(Duration::from_millis(120));
+        assert!(matches!(
+            service.acquire(namespace, key, 0),
+            Ok(AcquireOutcome::Lease(_))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protocol_publishes_then_hits_from_another_connection() {
+        let (service, root) = service("protocol");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let artifact = b"portable artifact".to_vec();
+
+        let (mut producer, producer_join) = connection(&service);
+        handshake(&mut producer, namespace);
+        let lease_frame = exchange(&mut producer, 2, &AcquireRequest { key, wait_ms: 0 });
+        assert_eq!(lease_frame.header.kind, MessageKind::Lease);
+        let lease = must(
+            LeaseResponse::decode(&lease_frame.payload),
+            "lease response decode failed",
+        )
+        .lease;
+        let stored = exchange(
+            &mut producer,
+            3,
+            &PublishRequest {
+                key,
+                lease,
+                artifact_digest: Digest::hash(&artifact),
+                artifact: artifact.clone(),
+            },
+        );
+        assert_eq!(stored.header.kind, MessageKind::Stored);
+        drop(producer);
+        assert!(producer_join.join().is_ok(), "producer thread panicked");
+
+        let (mut consumer, consumer_join) = connection(&service);
+        handshake(&mut consumer, namespace);
+        let hit_frame = exchange(&mut consumer, 2, &AcquireRequest { key, wait_ms: 0 });
+        assert_eq!(hit_frame.header.kind, MessageKind::Hit);
+        let hit = must(
+            HitResponse::decode(&hit_frame.payload),
+            "hit response decode failed",
+        );
+        assert_eq!(hit.artifact, artifact);
+        assert_eq!(hit.artifact_digest, Digest::hash(&hit.artifact));
+        drop(consumer);
+        assert!(consumer_join.join().is_ok(), "consumer thread panicked");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnect_releases_owned_lease_immediately() {
+        let (service, root) = service("disconnect");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+
+        let (mut first, first_join) = connection(&service);
+        handshake(&mut first, namespace);
+        let first_frame = exchange(&mut first, 2, &AcquireRequest { key, wait_ms: 0 });
+        let first_lease = must(
+            LeaseResponse::decode(&first_frame.payload),
+            "first lease decode failed",
+        )
+        .lease;
+        drop(first);
+        assert!(first_join.join().is_ok(), "first connection panicked");
+
+        let (mut second, second_join) = connection(&service);
+        handshake(&mut second, namespace);
+        let second_frame = exchange(&mut second, 2, &AcquireRequest { key, wait_ms: 0 });
+        assert_eq!(second_frame.header.kind, MessageKind::Lease);
+        let second_lease = must(
+            LeaseResponse::decode(&second_frame.payload),
+            "second lease decode failed",
+        )
+        .lease;
+        assert_ne!(second_lease, first_lease);
+        drop(second);
+        assert!(second_join.join().is_ok(), "second connection panicked");
+        let _ = fs::remove_dir_all(root);
+    }
+}
