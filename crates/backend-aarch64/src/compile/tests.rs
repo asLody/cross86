@@ -1283,6 +1283,20 @@ fn dynamic_unaligned_tso_patch_option_controls_unknown_alignment() {
     assert!(!dynamic.tso_patches.is_empty());
     assert!(barriered.tso_patches.is_empty());
     assert!(barriered.code_words().contains(&enc::dmb(0x9)));
+
+    let register_offset = compile_with(
+        &[
+            0x44, 0x8b, 0x04, 0x08, // mov r8d,[rax+rcx]
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    assert!(
+        !register_offset.tso_patches.is_empty(),
+        "runtime register offsets need dynamic alignment patching"
+    );
 }
 
 #[test]

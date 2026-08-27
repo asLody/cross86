@@ -157,7 +157,7 @@ impl HostAddress {
         }
         match self.mode {
             HostAddressMode::Unscaled { offset, .. } => i32::from(offset) & mask != 0,
-            HostAddressMode::Register { scaled, .. } => !scaled,
+            HostAddressMode::Register { .. } => false,
             HostAddressMode::Base(_) | HostAddressMode::Scaled { .. } => false,
         }
     }

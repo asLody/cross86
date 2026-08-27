@@ -278,7 +278,6 @@ fn translation_options() -> TranslationOptions {
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
         callret_guard_pages: true,
-        dynamic_unaligned_tso_patches: false,
         semantics,
         ..TranslationOptions::default()
     };
