@@ -24,6 +24,7 @@ pub(super) struct Layout {
     terminator_inputs: Vec<ValueId>,
     machine_input_ranges: Vec<(u32, u32)>,
     machine_inputs: Vec<MachineInput>,
+    pending_source_faults: Vec<u32>,
 }
 
 impl Layout {
@@ -37,6 +38,7 @@ impl Layout {
         pool.give_values(self.terminator_inputs);
         pool.give_block_ranges(self.machine_input_ranges);
         pool.give_machine_inputs(self.machine_inputs);
+        pool.give_positions(self.pending_source_faults);
     }
 
     #[inline(never)]
@@ -129,6 +131,30 @@ impl Layout {
             block_ranges[block.index()] = (start, end);
         }
 
+        let mut pending_source_faults = pool.take_positions();
+        pending_source_faults.resize(instructions.len(), 0);
+        for &block in &blocks {
+            let &(start, end) = block_ranges
+                .get(block.index())
+                .ok_or(CompileError::InvalidBlock(block))?;
+            let mut next_source = None;
+            let mut pending_fault = false;
+            for position in (start as usize..end as usize).rev() {
+                let inst = instructions[position];
+                let instruction = superblock
+                    .instruction(inst)
+                    .ok_or(CompileError::InvalidInstruction(inst))?;
+                let source = instruction.source();
+                if source.is_none() || source != next_source {
+                    pending_fault = false;
+                }
+                pending_source_faults[position] = u32::from(pending_fault);
+                pending_fault |=
+                    source.is_some() && instruction.properties().contains(OpProperties::MAY_FAULT);
+                next_source = source;
+            }
+        }
+
         let layout = Self {
             blocks,
             instructions,
@@ -138,6 +164,7 @@ impl Layout {
             terminator_inputs,
             machine_input_ranges,
             machine_inputs,
+            pending_source_faults,
         };
         pool.give_values(representatives);
         Ok(layout)
@@ -167,6 +194,12 @@ impl Layout {
     pub(super) fn terminator_inputs(&self, block: BlockId) -> Option<&[ValueId]> {
         let &(start, end) = self.terminator_input_ranges.get(block.index())?;
         self.terminator_inputs.get(start as usize..end as usize)
+    }
+
+    pub(super) fn source_has_pending_fault(&self, position: usize) -> bool {
+        self.pending_source_faults
+            .get(position)
+            .is_some_and(|pending| *pending != 0)
     }
 
     pub(super) fn instructions(

@@ -1265,7 +1265,7 @@ impl<C: AllocClass> RegisterFile<C> {
         active: ActiveValue,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
-        let pending_same_source_fault = state.value_source_has_pending_fault(active.value);
+        let pending_same_source_fault = state.current_source_has_pending_fault();
         if !pending_same_source_fault
             && let Some(register) = self.preferred_register(state, active.value)
         {
@@ -1802,45 +1802,10 @@ impl AllocationState<'_> {
             .is_some_and(|next| next & HAS_LOWERING_USE != 0)
     }
 
-    fn value_source_has_pending_fault(&self, value: ValueId) -> bool {
-        let Some(ValueDef::Instruction { inst: producer, .. }) =
-            self.superblock.value(value).map(|value| value.definition())
-        else {
-            return false;
-        };
-        let Some(producer_source) = self
-            .superblock
-            .instruction(producer)
-            .and_then(|instruction| instruction.source())
-        else {
-            return false;
-        };
-        let Some((block_start, instructions)) = self.layout.instruction_slice(self.block) else {
-            return false;
-        };
-        let Some(next) = self
-            .current_position
-            .checked_sub(block_start)
-            .and_then(|offset| offset.checked_add(1))
-        else {
-            return false;
-        };
-        // Values computed inside a faultable x86 instruction are speculative until
-        // the source retires. Do not let register preferences place them in a
-        // guest-visible state home before a same-source fault point; recovery must
-        // still observe the pre-instruction state if that fault fires.
-        for &inst in instructions.get(next..).unwrap_or_default() {
-            let Some(instruction) = self.superblock.instruction(inst) else {
-                return false;
-            };
-            if instruction.source() != Some(producer_source) {
-                return false;
-            }
-            if instruction.properties().contains(OpProperties::MAY_FAULT) {
-                return true;
-            }
-        }
-        false
+    fn current_source_has_pending_fault(&self) -> bool {
+        // Results are speculative until every fault point belonging to the same
+        // guest instruction retires. Layout precomputes this over each source run.
+        self.layout.source_has_pending_fault(self.current_position)
     }
 
     fn record_result(&mut self, result: ValueId) {
