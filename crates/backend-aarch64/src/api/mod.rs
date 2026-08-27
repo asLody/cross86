@@ -19,7 +19,8 @@ use crate::context::BackendContext;
 use crate::exception::{FaultAction, HostFaultKind};
 use crate::recovery::{FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::error::BackendError;
-use alloc::sync::Arc;
+use alloc::{format, sync::Arc};
+use cross86_code_cache::{ArtifactNamespace, Digest, GuestMode as CacheGuestMode};
 use runtime::code::{CodeHeapPlatform, CompiledBlock};
 use runtime::compile::{CompileRequest, TranslationContext};
 use runtime::context::GuestContext;
@@ -142,6 +143,40 @@ impl Aarch64Backend {
         BlockCompiler::new(&self.ctx, self.observer.as_deref())
     }
 
+    #[must_use]
+    pub fn cache_namespace(
+        &self,
+        guest_mode: runtime::frontend::GuestMode,
+        context: TranslationContext,
+    ) -> Option<ArtifactNamespace> {
+        let build = option_env!("CROSS86_BUILD_COMMIT")?;
+        Some(self.cache_namespace_for_build(build, guest_mode, context))
+    }
+
+    fn cache_namespace_for_build(
+        &self,
+        build: &str,
+        guest_mode: runtime::frontend::GuestMode,
+        context: TranslationContext,
+    ) -> ArtifactNamespace {
+        let profile = format!(
+            "options={:?};registers={:?};context={:#x}",
+            self.ctx.translation_options(),
+            self.ctx.register_constraints(),
+            context.value()
+        );
+        ArtifactNamespace {
+            engine_build: Digest::hash(build.as_bytes()),
+            backend_abi: Digest::hash(b"cross86-aarch64-artifact-v1"),
+            translation_profile: Digest::hash(profile.as_bytes()),
+            required_host_features: self.ctx.host_features().bits(),
+            guest_mode: match guest_mode {
+                runtime::frontend::GuestMode::X86 => CacheGuestMode::X86,
+                runtime::frontend::GuestMode::X86_64 => CacheGuestMode::X86_64,
+            },
+        }
+    }
+
     /// Reconstruct sparse guest state for a precise fault in published code.
     pub fn recover_fault<S: MachineState>(
         &self,
@@ -178,5 +213,91 @@ impl Aarch64Backend {
         machine: &S,
     ) -> FaultAction {
         self.ctx.exceptions().action(host_pc, kind, machine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend(features: HostFeatures, options: TranslationOptions) -> Aarch64Backend {
+        Aarch64Backend::new(features, options, runtime::platform::native_platform())
+    }
+
+    #[test]
+    fn cache_namespace_covers_codegen_inputs() {
+        let baseline = backend(HostFeatures::REQUIRED, TranslationOptions::default());
+        let namespace = baseline.cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+
+        let different_context = baseline.cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::new(1),
+        );
+        assert_ne!(
+            namespace.translation_profile,
+            different_context.translation_profile
+        );
+
+        let mut options = TranslationOptions::default();
+        options.strict_simd_alignment = true;
+        let different_options = backend(HostFeatures::REQUIRED, options).cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.translation_profile,
+            different_options.translation_profile
+        );
+
+        let constrained = baseline.cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        let constrained_backend = backend(HostFeatures::REQUIRED, TranslationOptions::default())
+            .with_register_constraints(RegisterConstraints::NONE.reserve_gpr(9));
+        let different_registers = constrained_backend.cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            constrained.translation_profile,
+            different_registers.translation_profile
+        );
+
+        let different_features = backend(
+            HostFeatures::REQUIRED | HostFeatures::RCPC,
+            TranslationOptions::default(),
+        )
+        .cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.required_host_features,
+            different_features.required_host_features
+        );
+
+        let different_build = baseline.cache_namespace_for_build(
+            "build-b",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(namespace.engine_build, different_build.engine_build);
+
+        let different_mode = baseline.cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(namespace.guest_mode, different_mode.guest_mode);
     }
 }

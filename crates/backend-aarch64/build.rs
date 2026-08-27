@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Clone, Debug)]
 struct CodeBinding {
@@ -27,6 +28,7 @@ struct OpDecl {
 
 fn main() {
     emit_rerun_hints();
+    emit_build_identity();
 
     let out_dir = out_dir();
     let code_names = collect_code_names();
@@ -53,6 +55,60 @@ fn main() {
         if !preview.is_empty() {
             println!("cargo:warning=unbound code preview: {}", preview);
         }
+    }
+}
+
+fn emit_build_identity() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let Some(root) = manifest.parent().and_then(Path::parent) else {
+        return;
+    };
+    let root_text = root.to_string_lossy();
+    for git_path in ["HEAD", "index"] {
+        if let Ok(output) = Command::new("git")
+            .args([
+                "-C",
+                root_text.as_ref(),
+                "rev-parse",
+                "--git-path",
+                git_path,
+            ])
+            .output()
+            && output.status.success()
+            && let Ok(path) = String::from_utf8(output.stdout)
+        {
+            let path = Path::new(path.trim());
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            };
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let clean = Command::new("git")
+        .args([
+            "-C",
+            root_text.as_ref(),
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
+    if !clean {
+        return;
+    }
+    let Ok(output) = Command::new("git")
+        .args(["-C", root_text.as_ref(), "rev-parse", "--verify", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if output.status.success()
+        && let Ok(commit) = String::from_utf8(output.stdout)
+    {
+        println!("cargo:rustc-env=CROSS86_BUILD_COMMIT={}", commit.trim());
     }
 }
 
