@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 use aarch64_ir::{ExitReason, FlagArithmetic, FlagMask, MemoryAccess, ShiftType, StateSlot, Type};
 
@@ -160,6 +161,11 @@ impl CodeBufferState {
         }
     }
 
+    #[must_use]
+    pub fn for_loaded_code(words: &[u32]) -> Self {
+        Self::new(words)
+    }
+
     pub fn update(&mut self, words: &[u32]) {
         let allocation = words.as_ptr() as usize;
         if self.allocation == allocation {
@@ -219,7 +225,7 @@ impl CompiledBlockEntry {
 }
 
 /// Precise guest instruction boundary in generated code.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledStatepoint {
     pub(super) guest_ip: u64,
     pub(super) word_offset: u32,
@@ -285,6 +291,17 @@ impl CompiledStatepoint {
         self.guest_ip
     }
 
+    pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
+        let Some(offset) = self.guest_ip.checked_sub(old_base) else {
+            return false;
+        };
+        let Some(guest_ip) = new_base.checked_add(offset) else {
+            return false;
+        };
+        self.guest_ip = guest_ip;
+        true
+    }
+
     #[must_use]
     pub fn flags(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
         self.flags.resolve(recipes)
@@ -297,7 +314,7 @@ impl CompiledStatepoint {
 }
 
 /// Allocated guest state value associated with one precise statepoint.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledRecoveryValue {
     word_offset: u32,
     slot: StateSlot,
@@ -330,7 +347,7 @@ impl CompiledRecoveryValue {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct CompiledFlagRef(u32);
 
@@ -385,11 +402,11 @@ impl CompiledFlagRef {
 }
 
 /// Scalar source read from a signal frame or the compiled spill area.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct RecoveryScalar(u64);
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryImmediate {
     value: u64,
     ty: Type,
@@ -510,7 +527,7 @@ impl RecoveryScalar {
 }
 
 /// Cold-path arithmetic flag computation for one precise statepoint.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CompiledFlags {
     Native {
         carry_inverted: bool,
@@ -564,7 +581,7 @@ pub enum CompiledFlags {
 }
 
 /// Native arithmetic flags saved before a multi-step faultable instruction.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct CompiledFlagSnapshot(u8);
 
@@ -633,7 +650,7 @@ pub enum CompiledExitTarget {
     Register(Gpr),
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledFault {
     pub(super) word_offset: u32,
     pub(super) guest_ip: u64,
@@ -649,6 +666,17 @@ impl CompiledFault {
     #[must_use]
     pub const fn guest_ip(self) -> u64 {
         self.guest_ip
+    }
+
+    pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
+        let Some(offset) = self.guest_ip.checked_sub(old_base) else {
+            return false;
+        };
+        let Some(guest_ip) = new_base.checked_add(offset) else {
+            return false;
+        };
+        self.guest_ip = guest_ip;
+        true
     }
 
     #[must_use]
@@ -667,7 +695,7 @@ impl CompiledFault {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CompiledFaultKind {
     Memory(CompiledMemoryFault),
     FloatingPoint { active: Gpr },
@@ -675,7 +703,7 @@ pub enum CompiledFaultKind {
     Trap(aarch64_ir::TrapKind),
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledMemoryFault {
     access: MemoryAccess,
     attributes: u8,
@@ -724,7 +752,7 @@ impl CompiledMemoryFault {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MemoryAccessKind {
     Load,
     Store,

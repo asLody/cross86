@@ -1391,7 +1391,7 @@ impl AuxValue for IntegerSize {
 }
 
 /// AArch64 shifted-register modifier.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum ShiftType {
     Lsl,
@@ -1567,7 +1567,7 @@ impl AuxValue for CarryDomain {
 }
 
 /// Compact set of x86 arithmetic flags used by partial flag updates.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 pub struct FlagMask(u8);
 

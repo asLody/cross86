@@ -8,7 +8,9 @@
 
 mod runtime_adapter;
 
-pub use crate::compile::output::{Aarch64CompileOutput, GuestAddressRelocation};
+pub use crate::compile::output::{
+    Aarch64CompileOutput, CacheMetadataError, GuestAddressRelocation,
+};
 use crate::compile::{BlockCompiler, RuntimeStubs};
 use crate::config::RegisterConstraints;
 use crate::config::host_features::HostFeatures;

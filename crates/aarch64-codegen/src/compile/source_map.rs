@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::iter::FusedIterator;
 
 use aarch64_ir::GuestMode;
+use serde::{Deserialize, Serialize};
 
 /// Guest instruction boundary in the emitted AArch64 body.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -30,14 +31,14 @@ impl CompiledSourceMapEntry {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct SourceDelta {
     word: u32,
     guest: i32,
 }
 
 /// Host-to-guest instruction boundaries relative to one unit-local base.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledSourceMap {
     mode: GuestMode,
     first_word: u32,
@@ -67,6 +68,20 @@ impl CompiledSourceMap {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let Some(offset) = self.first_guest.checked_sub(old_base) else {
+            return false;
+        };
+        let Some(first_guest) = new_base.checked_add(offset) else {
+            return false;
+        };
+        self.first_guest = first_guest;
+        true
     }
 
     #[must_use]

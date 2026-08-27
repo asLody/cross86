@@ -1,11 +1,13 @@
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
 use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{BlockBudget, EntrypointAccess};
 use runtime::compile::CodeSource;
-use runtime::compile::{CodeValidation, CompileOutput, CompileRequest, TranslationContext};
+use runtime::compile::{
+    CodeImage, CodeImageId, CodeValidation, CompileOutput, CompileRequest, TranslationContext,
+};
 use runtime::context::{GuestContext, GuestContextLayout};
 use runtime::execution::Backend;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -215,6 +217,63 @@ fn cacheable_compilation_records_fixed_guest_address_slots() {
                 .all(|word| (word & 31) == u32::from(relocation.register))
         );
     }
+}
+
+#[test]
+fn cache_metadata_round_trips_at_a_different_image_base() {
+    let bytes = [
+        0x48, 0x8b, 0x00, // mov rax,[rax]
+        0x0f, 0x0b, // ud2
+    ];
+    let output = compile_cacheable(&bytes);
+    let image_id = CodeImageId::new([0x5a; CodeImageId::LEN]);
+    let original_image = CodeImage::new(image_id, 0x1000, 0x2000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let relocated_image = CodeImage::new(image_id, 0x5000, 0x6000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let metadata = output
+        .encode_cache_metadata(original_image)
+        .unwrap_or_else(|error| panic!("metadata encode failed: {error}"));
+    assert!(matches!(
+        super::output::Aarch64CompileOutput::decode_cache_metadata(
+            vec![aarch64_asm::enc::nop()],
+            &metadata,
+            relocated_image,
+        ),
+        Err(super::output::CacheMetadataError::InvalidMetadata)
+    ));
+    let decoded = super::output::Aarch64CompileOutput::decode_cache_metadata(
+        output.code_words().to_vec(),
+        &metadata,
+        relocated_image,
+    )
+    .unwrap_or_else(|error| panic!("metadata decode failed: {error}"));
+
+    assert_eq!(decoded.guest_start, output.guest_start + 0x4000);
+    assert_eq!(decoded.guest_end, output.guest_end + 0x4000);
+    assert_eq!(decoded.code_words(), output.code_words());
+    assert!(decoded.guest_address_relocations().is_empty());
+    assert_eq!(decoded.faults.len(), output.faults.len());
+    for (decoded, original) in decoded.faults.iter().zip(&output.faults) {
+        assert_eq!(decoded.guest_ip(), original.guest_ip() + 0x4000);
+    }
+    for (decoded, original) in decoded.statepoints().iter().zip(output.statepoints()) {
+        assert_eq!(decoded.guest_ip(), original.guest_ip() + 0x4000);
+    }
+}
+
+#[test]
+fn cache_metadata_rejects_cross_image_guest_addresses() {
+    let mut output = compile_cacheable(&[0x0f, 0x0b]);
+    let image = CodeImage::new(CodeImageId::new([1; CodeImageId::LEN]), 0x1000, 0x2000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    output.guest_address_relocations[0].guest_address = 0x3000;
+    assert!(matches!(
+        output.encode_cache_metadata(image),
+        Err(super::output::CacheMetadataError::AddressOutsideImage(
+            0x3000
+        ))
+    ));
 }
 
 #[test]

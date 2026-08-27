@@ -58,6 +58,19 @@ impl<C> PartialEq for Register<C> {
     }
 }
 
+impl<C: RegisterClass> serde::Serialize for Register<C> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.index)
+    }
+}
+
+impl<'de, C: RegisterClass> serde::Deserialize<'de> for Register<C> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let index = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(index).ok_or_else(|| serde::de::Error::custom("invalid AArch64 register"))
+    }
+}
+
 impl<C: RegisterClass> Register<C> {
     #[must_use]
     pub const fn new(index: u8) -> Option<Self> {

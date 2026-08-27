@@ -89,7 +89,7 @@ impl RecoveryRange {
 }
 
 /// Arithmetic operation used to reconstruct x86 flags after a host fault.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FlagArithmetic {
     Add,
     Sub,

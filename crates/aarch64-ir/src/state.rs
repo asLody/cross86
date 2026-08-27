@@ -26,7 +26,7 @@ impl FlagValue {
 }
 
 /// Architecturally visible guest state location.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StateSlot {
     Gpr(u8),
     Vector(u8),

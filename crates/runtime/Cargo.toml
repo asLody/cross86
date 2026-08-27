@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
+serde = { workspace = true, features = ["alloc", "derive"] }
 libc = "0.2"
 libm = "0.2"
 spin = { version = "0.10.0", default-features = false, features = ["rwlock"] }

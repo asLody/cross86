@@ -244,7 +244,7 @@ impl CompileRequest {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EntrypointAccess {
     /// Internal metadata label only; runtime lookup must not resume here.
     Internal,
@@ -278,7 +278,7 @@ impl EntrypointAccess {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntrypointTemplate {
     pub guest_rip: u64,
     pub dispatcher_offset: u32,

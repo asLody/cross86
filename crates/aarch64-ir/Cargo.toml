@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 aarch64-asm.workspace = true
 aarch64-ir-macros.workspace = true
+serde = { workspace = true, features = ["alloc", "derive"] }
 
 [lints]
 workspace = true
