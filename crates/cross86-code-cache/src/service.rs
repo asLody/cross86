@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
@@ -16,6 +18,7 @@ const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
+const STORE_QUEUE_DEPTH: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -96,18 +99,15 @@ impl MemoryCache {
         Some(result)
     }
 
-    fn insert(&mut self, key: LeaseKey, digest: Digest, bytes: &[u8]) {
+    fn insert(&mut self, key: LeaseKey, digest: Digest, bytes: Arc<[u8]>) {
         self.remove(key);
         if bytes.len() > self.capacity_bytes {
             return;
         }
+        let byte_len = bytes.len();
         let age = self.allocate_age();
-        let entry = MemoryEntry {
-            digest,
-            bytes: Arc::from(bytes),
-            age,
-        };
-        self.used_bytes = self.used_bytes.saturating_add(bytes.len());
+        let entry = MemoryEntry { digest, bytes, age };
+        self.used_bytes = self.used_bytes.saturating_add(byte_len);
         self.ages.insert((age, key.namespace, key.artifact), ());
         self.entries.insert(key, entry);
         while self.used_bytes > self.capacity_bytes {
@@ -135,6 +135,91 @@ impl MemoryCache {
         let age = self.next_age;
         self.next_age = self.next_age.wrapping_add(1).max(1);
         age
+    }
+}
+
+enum StoreJob {
+    Artifact {
+        namespace: Digest,
+        key: Digest,
+        digest: Digest,
+        bytes: Arc<[u8]>,
+    },
+    #[cfg(test)]
+    Flush(mpsc::Sender<()>),
+}
+
+struct StoreWriter {
+    sender: Option<SyncSender<StoreJob>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl StoreWriter {
+    fn new(store: Arc<ArtifactStore>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(STORE_QUEUE_DEPTH);
+        let worker = thread::Builder::new()
+            .name("cross86-cache-writer".to_owned())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    match job {
+                        StoreJob::Artifact {
+                            namespace,
+                            key,
+                            digest,
+                            bytes,
+                        } => {
+                            let _ = store.store(namespace, key, digest, &bytes);
+                        }
+                        #[cfg(test)]
+                        StoreJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            sender: Some(sender),
+            worker: Mutex::new(worker),
+        }
+    }
+
+    fn enqueue(&self, job: StoreJob) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        let _ = sender.try_send(job);
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        let (done, completed) = mpsc::channel();
+        if sender.send(StoreJob::Flush(done)).is_ok() {
+            let _ = completed.recv();
+        }
+    }
+}
+
+impl core::fmt::Debug for StoreWriter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StoreWriter").finish_non_exhaustive()
+    }
+}
+
+impl Drop for StoreWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -199,7 +284,8 @@ impl Drop for OwnedLeases<'_> {
 
 #[derive(Debug)]
 pub struct CacheService {
-    store: ArtifactStore,
+    writer: StoreWriter,
+    store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
     config: ServiceConfig,
     state: Mutex<ServiceState>,
@@ -210,9 +296,13 @@ pub struct CacheService {
 
 impl CacheService {
     pub fn new(config: ServiceConfig) -> Result<Self, StoreError> {
-        let memory_capacity_bytes = config.memory_capacity_bytes;
+        let memory_capacity_bytes = config
+            .memory_capacity_bytes
+            .max(config.store.max_artifact_bytes);
+        let store = Arc::new(ArtifactStore::new(config.store.clone())?);
         Ok(Self {
-            store: ArtifactStore::new(config.store.clone())?,
+            writer: StoreWriter::new(Arc::clone(&store)),
+            store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
             config,
             state: Mutex::new(ServiceState::default()),
@@ -470,12 +560,17 @@ impl CacheService {
             lease.expires = Instant::now() + self.config.lease_ttl;
         }
 
-        let result = self.store.store(
+        let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
+        self.memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, request.artifact_digest, Arc::clone(&artifact));
+        self.writer.enqueue(StoreJob::Artifact {
             namespace,
-            request.key,
-            request.artifact_digest,
-            &request.artifact,
-        );
+            key: request.key,
+            digest: request.artifact_digest,
+            bytes: artifact,
+        });
         let mut state = lock_unpoisoned(&self.state);
         if state
             .leases
@@ -486,11 +581,6 @@ impl CacheService {
         }
         drop(state);
         self.changed.notify_all();
-        result.map_err(PublishError::Store)?;
-        self.memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, request.artifact_digest, &request.artifact);
         self.stats.stores.fetch_add(1, Ordering::Relaxed);
         self.stats
             .bytes
@@ -546,7 +636,7 @@ impl CacheService {
                 self.memory
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(key, value.digest, &value.bytes);
+                    .insert(key, value.digest, Arc::from(value.bytes.as_slice()));
                 Ok(Some(value))
             }
             Ok(None) => Ok(None),
@@ -673,10 +763,10 @@ mod tests {
             },
         ];
         let mut cache = MemoryCache::new(8);
-        cache.insert(keys[0], Digest::hash(b"one!"), b"one!");
-        cache.insert(keys[1], Digest::hash(b"two!"), b"two!");
+        cache.insert(keys[0], Digest::hash(b"one!"), Arc::from(&b"one!"[..]));
+        cache.insert(keys[1], Digest::hash(b"two!"), Arc::from(&b"two!"[..]));
         assert!(cache.get(keys[0]).is_some());
-        cache.insert(keys[2], Digest::hash(b"tri!"), b"tri!");
+        cache.insert(keys[2], Digest::hash(b"tri!"), Arc::from(&b"tri!"[..]));
 
         assert!(cache.get(keys[0]).is_some());
         assert!(cache.get(keys[1]).is_none());
@@ -702,6 +792,7 @@ mod tests {
         if let Err(error) = service.publish(namespace, &request) {
             panic!("publish failed: {error:?}");
         }
+        service.writer.flush();
         if let Err(error) = service.store.remove(namespace, key) {
             panic!("disk removal failed: {error}");
         }
@@ -710,6 +801,7 @@ mod tests {
             Ok(AcquireOutcome::Hit(hit)) => assert_eq!(hit.bytes, artifact),
             result => panic!("expected memory hit, got {result:?}"),
         }
+        service.writer.flush();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -777,6 +869,7 @@ mod tests {
             AcquireOutcome::Hit(hit) => assert_eq!(hit.bytes, artifact),
             _ => panic!("waiter did not receive the artifact"),
         }
+        service.writer.flush();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -794,6 +887,7 @@ mod tests {
             service.acquire(namespace, key, 0),
             Ok(AcquireOutcome::Lease(_))
         ));
+        service.writer.flush();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -840,6 +934,7 @@ mod tests {
         assert_eq!(hit.artifact_digest, Digest::hash(&hit.artifact));
         drop(consumer);
         assert!(consumer_join.join().is_ok(), "consumer thread panicked");
+        service.writer.flush();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -873,6 +968,7 @@ mod tests {
         assert_ne!(second_lease, first_lease);
         drop(second);
         assert!(second_join.join().is_ok(), "second connection panicked");
+        service.writer.flush();
         let _ = fs::remove_dir_all(root);
     }
 }
