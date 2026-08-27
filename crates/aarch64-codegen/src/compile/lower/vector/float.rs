@@ -750,17 +750,14 @@ impl LowerCtx<'_, '_, '_> {
         if self.emitter.config.fp_exception_mask.is_some() {
             self.emit_fp_to_int_pair(operation, value, high_result, lower, upper)?;
         } else {
-            let saved_nzcv = self.scratch.take()?;
-            jit!(self.writer(); mrs X(saved_nzcv.index()), S3_3_C4_C2_0)?;
             let scratch = self.scratch.checkpoint();
             let vectors = self.vector_scratch.checkpoint();
-            self.emit_vector_f64_to_i32(operation, value, lower, false)?;
+            self.emit_vector_f64_to_i32(operation, value, lower, true)?;
             self.scratch.restore(scratch);
             self.vector_scratch.restore(vectors);
-            self.emit_vector_f64_to_i32(operation, high_result, upper, false)?;
+            self.emit_vector_f64_to_i32(operation, high_result, upper, true)?;
             jit!(self.writer();
-                zip1 V(value.index()).d2, V(value.index()).d2, V(high_result.index()).d2;
-                msr S3_3_C4_C2_0, X(saved_nzcv.index())
+                zip1 V(value.index()).d2, V(value.index()).d2, V(high_result.index()).d2
             )?;
         }
         self.commit_fp_vector(result, value)
@@ -956,88 +953,68 @@ impl LowerCtx<'_, '_, '_> {
             .features
             .contains(Aarch64Features::FRINTTS)
         {
-            let rounded = self.vector_scratch.take()?;
-            let wide = self.vector_scratch.take()?;
             match operation.rounding() {
                 FpRoundingMode::Current => jit!(self.writer();
-                    frint32x V(rounded.index()).d2, V(input.index()).d2
+                    frint32x V(dst.index()).d2, V(input.index()).d2
                 )?,
                 FpRoundingMode::TowardZero => jit!(self.writer();
-                    frint32z V(rounded.index()).d2, V(input.index()).d2
+                    frint32z V(dst.index()).d2, V(input.index()).d2
                 )?,
             }
             jit!(self.writer();
-                fcvtzs V(wide.index()).d2, V(rounded.index()).d2;
-                xtn V(dst.index()).s2, V(wide.index()).d2
+                fcvtzs V(dst.index()).d2, V(dst.index()).d2;
+                xtn V(dst.index()).s2, V(dst.index()).d2
             )?;
             return Ok(());
         }
 
-        let input = match operation.rounding() {
+        let saved_state = self.scratch.take()?;
+        let lower = self.scratch.take()?;
+        let upper = self.scratch.take()?;
+        let status = self.scratch.take()?;
+        jit!(self.writer(); mrs X(saved_state.index()), S3_3_C4_C4_1)?;
+        if preserve_nzcv {
+            jit!(self.writer();
+                mrs X(status.index()), S3_3_C4_C2_0;
+                bfi X(saved_state.index()), X(status.index()), #32, #32
+            )?;
+        }
+
+        jit!(self.writer(); msr S3_3_C4_C4_1, XZR)?;
+        let lower_input = match operation.rounding() {
             FpRoundingMode::TowardZero => input,
             FpRoundingMode::Current => {
-                let rounded = self.vector_scratch.take()?;
-                jit!(self.writer();
-                    frintx V(rounded.index()).d2, V(input.index()).d2
-                )?;
-                rounded
+                jit!(self.writer(); frintx D(dst.index()), D(input.index()))?;
+                dst
             }
         };
-        let upper = self.vector_scratch.take()?;
+        emit_fp_to_signed(self.writer(), FpSize::F64, Width::W32, lower, lower_input)?;
+        jit!(self.writer(); mrs X(status.index()), S3_3_C4_C4_1)?;
+        emit_indefinite_if_invalid(self.writer(), lower, status)?;
+
         jit!(self.writer();
-            dup V(upper.index()).d2, V(input.index()).d2[1]
+            msr S3_3_C4_C4_1, XZR;
+            dup V(dst.index()).d2, V(input.index()).d2[1]
         )?;
-
-        let result = self.scratch.take()?;
-        let constant = self.scratch.take()?;
-        let saved_nzcv = preserve_nzcv.then(|| self.scratch.take()).transpose()?;
-        let limit = self.vector_scratch.take()?;
-        emit_constant(
-            self.writer(),
-            Width::X64,
-            constant,
-            signed_limit_bits(FpSize::F64, Width::W32),
-        )?;
-        emit_bits_to_fp(self.writer(), FpSize::F64, limit, constant)?;
-
-        if let Some(saved_nzcv) = saved_nzcv {
-            jit!(self.writer(); mrs X(saved_nzcv.index()), S3_3_C4_C2_0)?;
+        if operation.rounding() == FpRoundingMode::Current {
+            jit!(self.writer(); frintx D(dst.index()), D(dst.index()))?;
         }
-        emit_fp_to_signed(self.writer(), FpSize::F64, Width::W32, result, input)?;
-        emit_compare(
-            self.writer(),
-            FpSize::F64,
-            FpCompareKind::Quiet,
-            limit,
-            input,
-        )?;
-        emit_constant(
-            self.writer(),
-            Width::W32,
-            constant,
-            signed_indefinite(Width::W32),
-        )?;
-        emit_valid_or_indefinite(self.writer(), Width::W32, result, constant)?;
+        emit_fp_to_signed(self.writer(), FpSize::F64, Width::W32, upper, dst)?;
+        jit!(self.writer(); mrs X(status.index()), S3_3_C4_C4_1)?;
+        emit_indefinite_if_invalid(self.writer(), upper, status)?;
+
+        jit!(self.writer(); msr S3_3_C4_C4_1, X(saved_state.index()))?;
+        if preserve_nzcv {
+            jit!(self.writer();
+                lsr X(status.index()), X(saved_state.index()), #32;
+                msr S3_3_C4_C2_0, X(status.index())
+            )?;
+        }
         jit!(self.writer();
             movi V(dst.index()).b16, #0;
-            ins V(dst.index()).s[0], W(result.index())
+            ins V(dst.index()).s[0], W(lower.index());
+            ins V(dst.index()).s[1], W(upper.index())
         )?;
-
-        emit_fp_to_signed(self.writer(), FpSize::F64, Width::W32, result, upper)?;
-        emit_compare(
-            self.writer(),
-            FpSize::F64,
-            FpCompareKind::Quiet,
-            limit,
-            upper,
-        )?;
-        emit_valid_or_indefinite(self.writer(), Width::W32, result, constant)?;
-        jit!(self.writer();
-            ins V(dst.index()).s[1], W(result.index())
-        )?;
-        if let Some(saved_nzcv) = saved_nzcv {
-            jit!(self.writer(); msr S3_3_C4_C2_0, X(saved_nzcv.index()))?;
-        }
         Ok(())
     }
 
@@ -2306,6 +2283,18 @@ fn emit_valid_or_indefinite(
             csel X(result.index()), X(result.index()), X(indefinite.index()), gt
         )?,
     }
+    Ok(())
+}
+
+fn emit_indefinite_if_invalid(
+    writer: &mut CodeWriter<'_>,
+    result: crate::Gpr,
+    status: crate::Gpr,
+) -> Result<(), CompileError> {
+    let valid = writer.pos();
+    writer.emit_word(enc::tbz(0, 0, u32::from(status.index()), 0))?;
+    emit_constant(writer, Width::W32, result, signed_indefinite(Width::W32))?;
+    patch_relocation(writer, valid, writer.pos(), BranchRelocKind::Tbz14)?;
     Ok(())
 }
 

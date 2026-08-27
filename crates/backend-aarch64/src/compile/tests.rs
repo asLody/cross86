@@ -2569,6 +2569,33 @@ fn exact_fma_pair_compiles_under_arm64ec_scratch_pressure() {
 }
 
 #[test]
+fn wide_fp_to_signed_pair_compiles_with_arm64ec_scratch_banks() {
+    let constraints = RegisterConstraints::ARM64EC_SCRATCH_BUDGET
+        .reserve_gpr(20)
+        .reserve_gpr(21)
+        .reserve_gpr(22)
+        .reserve_gpr(23)
+        .reserve_gpr(24)
+        .reserve_gpr(30)
+        .reserve_vector(5)
+        .reserve_vector(6)
+        .reserve_vector(7)
+        .reserve_vector(8)
+        .reserve_vector(9)
+        .reserve_vector(10)
+        .reserve_vector(11)
+        .reserve_vector(12);
+
+    let output = compile_with_constraints(
+        &[0xc5, 0xfd, 0xe6, 0xc1], // vcvttpd2dq xmm0,ymm1
+        TranslationOptions::default(),
+        constraints,
+    );
+
+    assert_eq!(output.instruction_count(), 1);
+}
+
+#[test]
 fn production_entry_compiles_exchange_and_flag_pressure_sequence() {
     let bytes = [
         0x87, 0x07, 0x48, 0x0f, 0xc9, 0x49, 0xb8, 0xa9, 0xe5, 0x2c, 0x09, 0x5a, 0xed, 0xdd, 0x16,
