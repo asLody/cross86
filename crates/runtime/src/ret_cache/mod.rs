@@ -27,6 +27,15 @@ pub(crate) struct AtomicRetCacheEntry {
     host_chained_entry: AtomicU64,
 }
 
+impl Default for AtomicRetCacheEntry {
+    fn default() -> Self {
+        Self {
+            guest_rip: AtomicU64::new(0),
+            host_chained_entry: AtomicU64::new(0),
+        }
+    }
+}
+
 impl AtomicRetCacheEntry {
     #[inline]
     pub(crate) fn publish(&self, guest_rip: u64, host_chained_entry: u64) {

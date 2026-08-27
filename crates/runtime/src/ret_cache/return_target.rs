@@ -1,6 +1,9 @@
-use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use alloc::vec::Vec;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+use crate::sync::SpinMutex;
 
 use super::{
     AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_INDEX_BITS,
@@ -19,41 +22,61 @@ const RET_CACHE_ZERO_MISS_TAG: u64 = u64::MAX;
 
 #[repr(C, align(64))]
 pub struct ReturnTargetCache {
-    entries: [AtomicRetCacheEntry; RET_CACHE_MAX_SIZE],
-    active_mask: AtomicUsize,
+    active: AtomicPtr<CacheTable>,
+    retired: SpinMutex<Vec<Box<CacheTable>>>,
     sampled_misses: AtomicU32,
     sampled_conflicts: AtomicU32,
+}
+
+struct CacheTable {
+    entries: Box<[AtomicRetCacheEntry]>,
+}
+
+impl CacheTable {
+    fn new(size: usize) -> Box<Self> {
+        let entries = (0..size)
+            .map(|_| AtomicRetCacheEntry::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Box::new(Self { entries })
+    }
+
+    #[inline]
+    fn mask(&self) -> usize {
+        self.entries.len() - 1
+    }
 }
 
 impl ReturnTargetCache {
     #[must_use]
     pub fn new_boxed() -> Box<Self> {
-        let layout = Layout::new::<Self>();
-        let raw = unsafe { alloc_zeroed(layout) }.cast::<Self>();
-        if raw.is_null() {
-            handle_alloc_error(layout);
-        }
-        let cache = unsafe { Box::from_raw(raw) };
-        cache
-            .active_mask
-            .store(RET_CACHE_SIZE - 1, Ordering::Relaxed);
+        let active = Box::into_raw(CacheTable::new(RET_CACHE_SIZE));
+        let cache = Box::new(Self {
+            active: AtomicPtr::new(active),
+            retired: SpinMutex::new(Vec::new()),
+            sampled_misses: AtomicU32::new(0),
+            sampled_conflicts: AtomicU32::new(0),
+        });
         cache.mark_zero_miss();
         cache
     }
 
     #[inline]
     fn index(&self, guest_rip: u64) -> usize {
-        index_with_mask(guest_rip, self.active_mask.load(Ordering::Acquire))
+        index_with_mask(guest_rip, self.active().mask())
     }
 
     #[inline]
     pub fn update(&self, guest_rip: u64, host_chained_entry: u64) {
-        self.entries[self.index(guest_rip)].publish(guest_rip, host_chained_entry);
+        let active = self.active();
+        active.entries[index_with_mask(guest_rip, active.mask())]
+            .publish(guest_rip, host_chained_entry);
     }
 
     #[inline]
     pub fn invalidate(&self, guest_rip: u64) {
-        self.entries[self.index(guest_rip)].invalidate(guest_rip);
+        let active = self.active();
+        active.entries[index_with_mask(guest_rip, active.mask())].invalidate(guest_rip);
         if guest_rip == 0 {
             self.mark_zero_miss();
         }
@@ -61,8 +84,7 @@ impl ReturnTargetCache {
 
     #[inline]
     pub fn clear(&self) {
-        let active = self.active_mask.load(Ordering::Acquire) + 1;
-        for entry in &self.entries[..active] {
+        for entry in &self.active().entries {
             entry.clear();
         }
         self.mark_zero_miss();
@@ -71,20 +93,20 @@ impl ReturnTargetCache {
     #[must_use]
     #[inline]
     pub fn as_ptr(&self) -> *const RetCacheEntry {
-        self.entries.as_ptr().cast()
+        self.active().entries.as_ptr().cast()
     }
 
     #[must_use]
     #[inline]
     pub fn scaled_mask(&self) -> u64 {
-        (self.active_mask.load(Ordering::Acquire) as u64) << RET_CACHE_ENTRY_SHIFT
+        (self.active().mask() as u64) << RET_CACHE_ENTRY_SHIFT
     }
 
     /// Observe one generated-cache miss and grow when conflicts dominate a sample.
     #[inline]
     pub(crate) fn note_miss(&self, guest_rip: u64) {
         let index = self.index(guest_rip);
-        let current = self.entries[index].tag();
+        let current = self.active().entries[index].tag();
         let conflict = current != 0 && current != guest_rip;
         if conflict {
             self.sampled_conflicts.fetch_add(1, Ordering::Relaxed);
@@ -104,26 +126,56 @@ impl ReturnTargetCache {
     #[inline]
     #[cfg(test)]
     pub(crate) fn snapshot(&self, guest_rip: u64) -> RetCacheEntry {
-        self.entries[self.index(guest_rip)].snapshot()
+        let active = self.active();
+        active.entries[index_with_mask(guest_rip, active.mask())].snapshot()
     }
 
     #[inline]
     fn mark_zero_miss(&self) {
-        self.entries[self.index(0)].publish(RET_CACHE_ZERO_MISS_TAG, 0);
+        let active = self.active();
+        active.entries[index_with_mask(0, active.mask())].publish(RET_CACHE_ZERO_MISS_TAG, 0);
     }
 
     fn grow(&self) {
-        let mask = self.active_mask.load(Ordering::Acquire);
-        let active = mask + 1;
-        if active >= RET_CACHE_MAX_SIZE {
+        let active = self.active();
+        let current_size = active.entries.len();
+        if current_size >= RET_CACHE_MAX_SIZE {
             return;
         }
-        let next = active * 2;
-        for entry in &self.entries[..next] {
-            entry.clear();
-        }
-        self.active_mask.store(next - 1, Ordering::Release);
+        let next = Box::into_raw(CacheTable::new(current_size * 2));
+        let previous = self.active.swap(next, Ordering::AcqRel);
+        let previous = unsafe {
+            // SAFETY: the pointer came from Box::into_raw and is no longer active.
+            Box::from_raw(previous)
+        };
+        // Generated code can retain the old entries pointer until the miss
+        // resolver resumes it with the new pointer. Keep old tables alive for
+        // the owning EngineThread lifetime instead of adding a hot-path epoch.
+        self.retired.lock().push(previous);
         self.mark_zero_miss();
+    }
+
+    #[inline]
+    fn active(&self) -> &CacheTable {
+        let active = self.active.load(Ordering::Acquire);
+        debug_assert!(!active.is_null());
+        unsafe {
+            // SAFETY: active is initialized in new_boxed and active/retired
+            // tables remain allocated until this cache is dropped.
+            &*active
+        }
+    }
+}
+
+impl Drop for ReturnTargetCache {
+    fn drop(&mut self) {
+        let active = self.active.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !active.is_null() {
+            drop(unsafe {
+                // SAFETY: Drop has exclusive access and removed the active pointer.
+                Box::from_raw(active)
+            });
+        }
     }
 }
 
@@ -186,6 +238,8 @@ mod tests {
         let first = 0x0000_7fff_0000_1000;
         let conflict = first + (1_u64 << (RET_CACHE_INDEX_BITS + RET_CACHE_GUEST_SHIFT));
         let initial_mask = cache.scaled_mask();
+        assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE);
+        assert!(cache.retired.lock().is_empty());
 
         for _ in 0..SAMPLE_MISSES {
             cache.update(first, 0x1234);
@@ -193,6 +247,8 @@ mod tests {
         }
 
         assert_eq!(cache.scaled_mask(), (initial_mask << 1) | 0x10);
+        assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE * 2);
+        assert_eq!(cache.retired.lock().len(), 1);
         cache.update(conflict, 0x5678);
         assert_eq!(cache.snapshot(conflict).host_chained_entry, 0x5678);
     }
