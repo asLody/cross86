@@ -7,12 +7,10 @@
 extern crate alloc;
 
 mod artifact;
-#[cfg(feature = "std")]
 mod client;
 mod key;
 #[cfg(feature = "std")]
 mod paths;
-#[cfg(feature = "std")]
 mod protocol;
 #[cfg(feature = "std")]
 mod service;
@@ -25,9 +23,9 @@ pub use artifact::{
     Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,
     RelocationTarget,
 };
-#[cfg(feature = "std")]
 pub use client::{
     AcquireResult, CacheClient, CacheLease, ClientError, OwnedAcquireResult, OwnedCacheLease,
+    StoredArtifact,
 };
 pub use key::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
@@ -35,14 +33,13 @@ pub use key::{
 };
 #[cfg(feature = "std")]
 pub use paths::{default_cache_dir, default_unix_socket_path};
-#[cfg(feature = "std")]
 pub use protocol::{
-    AbortRequest, AbortResponse, AcquireRequest, ErrorCode, ErrorResponse, Frame, FrameHeader,
-    HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
-    PROTOCOL_VERSION, PendingResponse, ProtocolError, PublishRequest, StatsRequest, StatsResponse,
-    StoredResponse,
+    AbortRequest, AbortResponse, AcquireRequest, CacheRead, CacheWrite, ErrorCode, ErrorResponse,
+    Frame, FrameHeader, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind,
+    MessagePayload, PROTOCOL_VERSION, PendingResponse, ProtocolError, PublishRequest, StatsRequest,
+    StatsResponse, StoredResponse,
 };
 #[cfg(feature = "std")]
 pub use service::{CacheService, ServiceConfig};
 #[cfg(feature = "std")]
-pub use store::{ArtifactStore, StoreConfig, StoreError, StoredArtifact};
+pub use store::{ArtifactStore, StoreConfig, StoreError};

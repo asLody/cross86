@@ -1,4 +1,7 @@
-use std::fmt;
+use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
+use core::fmt;
+
+#[cfg(feature = "std")]
 use std::io::{self, Read, Write};
 
 use crate::{Digest, MAX_PAYLOAD_LEN};
@@ -7,6 +10,36 @@ pub const PROTOCOL_VERSION: u16 = 1;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
+
+/// Minimal framed transport used by both hosted and loader frontends.
+pub trait CacheRead {
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), ProtocolError>;
+}
+
+pub trait CacheWrite {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), ProtocolError>;
+    fn flush(&mut self) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Read> CacheRead for T {
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), ProtocolError> {
+        Read::read_exact(self, bytes).map_err(ProtocolError::Io)
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Write> CacheWrite for T {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
+        Write::write_all(self, bytes).map_err(ProtocolError::Io)
+    }
+
+    fn flush(&mut self) -> Result<(), ProtocolError> {
+        Write::flush(self).map_err(ProtocolError::Io)
+    }
+}
 
 /// One protocol message discriminator.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -136,30 +169,30 @@ impl Frame {
         })
     }
 
-    pub fn read_from(reader: &mut impl Read) -> Result<Self, ProtocolError> {
+    pub fn read_from(reader: &mut impl CacheRead) -> Result<Self, ProtocolError> {
         let mut encoded = [0; HEADER_LEN];
-        reader.read_exact(&mut encoded).map_err(ProtocolError::Io)?;
+        reader.read_exact(&mut encoded)?;
         let header = FrameHeader::decode(&encoded)?;
         let mut payload = vec![0; header.payload_len as usize];
-        reader.read_exact(&mut payload).map_err(ProtocolError::Io)?;
+        reader.read_exact(&mut payload)?;
         Ok(Self { header, payload })
     }
 
-    pub fn write_to(&self, writer: &mut impl Write) -> Result<(), ProtocolError> {
+    pub fn write_to(&self, writer: &mut impl CacheWrite) -> Result<(), ProtocolError> {
         if self.payload.len() != self.header.payload_len as usize {
             return Err(ProtocolError::LengthMismatch);
         }
-        writer
-            .write_all(&self.header.encode())
-            .map_err(ProtocolError::Io)?;
-        writer.write_all(&self.payload).map_err(ProtocolError::Io)?;
-        writer.flush().map_err(ProtocolError::Io)
+        writer.write_all(&self.header.encode())?;
+        writer.write_all(&self.payload)?;
+        writer.flush()
     }
 }
 
 #[derive(Debug)]
 pub enum ProtocolError {
+    #[cfg(feature = "std")]
     Io(io::Error),
+    Transport,
     InvalidMagic,
     UnsupportedVersion(u16),
     UnknownKind(u16),
@@ -172,7 +205,9 @@ pub enum ProtocolError {
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "std")]
             Self::Io(error) => write!(f, "protocol I/O failed: {error}"),
+            Self::Transport => f.write_str("protocol transport failed"),
             Self::InvalidMagic => f.write_str("invalid protocol magic"),
             Self::UnsupportedVersion(version) => {
                 write!(f, "unsupported protocol version {version}")
@@ -186,8 +221,10 @@ impl fmt::Display for ProtocolError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ProtocolError {}
 
+#[cfg(feature = "std")]
 impl From<io::Error> for ProtocolError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -531,7 +568,7 @@ impl MessagePayload for ErrorResponse {
         if len > MAX_ERROR_MESSAGE_LEN {
             return Err(ProtocolError::InvalidPayload);
         }
-        let message = std::str::from_utf8(cursor.bytes(len)?)
+        let message = core::str::from_utf8(cursor.bytes(len)?)
             .map_err(|_| ProtocolError::InvalidPayload)?
             .to_owned();
         cursor.finish()?;

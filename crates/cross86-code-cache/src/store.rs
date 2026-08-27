@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::Digest;
+use crate::{Digest, StoredArtifact};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86A";
 const ARTIFACT_VERSION: u16 = 1;
@@ -25,12 +25,6 @@ impl StoreConfig {
             max_artifact_bytes: crate::MAX_PAYLOAD_LEN,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoredArtifact {
-    pub digest: Digest,
-    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug)]

@@ -1,12 +1,20 @@
-use std::fmt;
-use std::io::{self, Read, Write};
-use std::time::Duration;
+use alloc::vec::Vec;
+use core::{fmt, time::Duration};
+
+#[cfg(feature = "std")]
+use std::io;
 
 use crate::{
-    AbortRequest, AbortResponse, AcquireRequest, Digest, ErrorResponse, Frame, HelloRequest,
-    HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload, PendingResponse,
-    ProtocolError, PublishRequest, StatsRequest, StatsResponse, StoredArtifact, StoredResponse,
+    AbortRequest, AbortResponse, AcquireRequest, CacheRead, CacheWrite, Digest, ErrorResponse,
+    Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
+    PendingResponse, ProtocolError, PublishRequest, StatsRequest, StatsResponse, StoredResponse,
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredArtifact {
+    pub digest: Digest,
+    pub bytes: Vec<u8>,
+}
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -48,6 +56,7 @@ impl fmt::Display for ClientError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -63,31 +72,32 @@ impl From<ProtocolError> for ClientError {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<io::Error> for ClientError {
     fn from(error: io::Error) -> Self {
         Self::Protocol(ProtocolError::Io(error))
     }
 }
 
-pub enum AcquireResult<'a, S: Read + Write> {
+pub enum AcquireResult<'a, S: CacheRead + CacheWrite> {
     Hit(StoredArtifact),
     Lease(CacheLease<'a, S>),
     Pending { retry_after: Duration },
 }
 
-pub enum OwnedAcquireResult<S: Read + Write> {
+pub enum OwnedAcquireResult<S: CacheRead + CacheWrite> {
     Hit(StoredArtifact),
     Lease(OwnedCacheLease<S>),
     Pending { retry_after: Duration },
 }
 
-pub struct CacheClient<S: Read + Write> {
+pub struct CacheClient<S: CacheRead + CacheWrite> {
     stream: Option<S>,
     namespace: Digest,
     next_request_id: u64,
 }
 
-impl<S: Read + Write> CacheClient<S> {
+impl<S: CacheRead + CacheWrite> CacheClient<S> {
     pub fn connect_transport(stream: S, namespace: Digest) -> Result<Self, ClientError> {
         let mut client = Self {
             stream: Some(stream),
@@ -237,7 +247,7 @@ impl<S: Read + Write> CacheClient<S> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "std", unix))]
 impl CacheClient<std::os::unix::net::UnixStream> {
     pub fn connect(
         path: impl AsRef<std::path::Path>,
@@ -255,7 +265,7 @@ impl CacheClient<std::os::unix::net::UnixStream> {
     }
 }
 
-pub struct CacheLease<'a, S: Read + Write> {
+pub struct CacheLease<'a, S: CacheRead + CacheWrite> {
     client: &'a mut CacheClient<S>,
     key: Digest,
     token: [u8; 16],
@@ -263,7 +273,7 @@ pub struct CacheLease<'a, S: Read + Write> {
     active: bool,
 }
 
-impl<S: Read + Write> CacheLease<'_, S> {
+impl<S: CacheRead + CacheWrite> CacheLease<'_, S> {
     #[must_use]
     pub const fn key(&self) -> Digest {
         self.key
@@ -302,7 +312,7 @@ impl<S: Read + Write> CacheLease<'_, S> {
     }
 }
 
-impl<S: Read + Write> Drop for CacheLease<'_, S> {
+impl<S: CacheRead + CacheWrite> Drop for CacheLease<'_, S> {
     fn drop(&mut self) {
         if self.active {
             self.client.disconnect();
@@ -310,14 +320,14 @@ impl<S: Read + Write> Drop for CacheLease<'_, S> {
     }
 }
 
-pub struct OwnedCacheLease<S: Read + Write> {
+pub struct OwnedCacheLease<S: CacheRead + CacheWrite> {
     client: CacheClient<S>,
     key: Digest,
     token: [u8; 16],
     ttl: Duration,
 }
 
-impl<S: Read + Write> OwnedCacheLease<S> {
+impl<S: CacheRead + CacheWrite> OwnedCacheLease<S> {
     #[must_use]
     pub const fn key(&self) -> Digest {
         self.key
