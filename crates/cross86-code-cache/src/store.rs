@@ -1,6 +1,8 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Digest, StoredArtifact};
@@ -8,6 +10,7 @@ use crate::{Digest, StoredArtifact};
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86A";
 const ARTIFACT_VERSION: u16 = 1;
 const HEADER_LEN: usize = 112;
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -15,6 +18,7 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct StoreConfig {
     pub root: PathBuf,
     pub max_artifact_bytes: usize,
+    pub max_total_bytes: u64,
 }
 
 impl StoreConfig {
@@ -23,6 +27,7 @@ impl StoreConfig {
         Self {
             root: root.into(),
             max_artifact_bytes: crate::MAX_PAYLOAD_LEN,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -57,12 +62,19 @@ impl From<io::Error> for StoreError {
 #[derive(Debug)]
 pub struct ArtifactStore {
     config: StoreConfig,
+    index: Mutex<StoreIndex>,
 }
 
 impl ArtifactStore {
     pub fn new(config: StoreConfig) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.root)?;
-        Ok(Self { config })
+        let index = StoreIndex::scan(&config.root)?;
+        let store = Self {
+            config,
+            index: Mutex::new(index),
+        };
+        store.enforce_limit();
+        Ok(store)
     }
 
     pub fn load(
@@ -71,7 +83,7 @@ impl ArtifactStore {
         key: Digest,
     ) -> Result<Option<StoredArtifact>, StoreError> {
         let path = self.artifact_path(namespace, key);
-        let mut file = match File::open(path) {
+        let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StoreError::Io(error)),
@@ -101,6 +113,7 @@ impl ArtifactStore {
         if Digest::hash(&bytes) != decoded.artifact_digest {
             return Err(StoreError::DigestMismatch);
         }
+        self.touch(&path, metadata.len());
         Ok(Some(StoredArtifact {
             digest: decoded.artifact_digest,
             bytes,
@@ -115,6 +128,10 @@ impl ArtifactStore {
         artifact: &[u8],
     ) -> Result<(), StoreError> {
         if artifact.len() > self.config.max_artifact_bytes {
+            return Err(StoreError::TooLarge(artifact.len()));
+        }
+        let stored_len = (HEADER_LEN as u64).saturating_add(artifact.len() as u64);
+        if stored_len > self.config.max_total_bytes {
             return Err(StoreError::TooLarge(artifact.len()));
         }
         if Digest::hash(artifact) != artifact_digest {
@@ -154,6 +171,8 @@ impl ArtifactStore {
             match fs::hard_link(&temporary, &path) {
                 Ok(()) => {
                     let _ = fs::remove_file(&temporary);
+                    self.touch(&path, stored_len);
+                    self.enforce_limit();
                     Ok(())
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -174,9 +193,16 @@ impl ArtifactStore {
     }
 
     pub fn remove(&self, namespace: Digest, key: Digest) -> Result<(), StoreError> {
-        match fs::remove_file(self.artifact_path(namespace, key)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        let path = self.artifact_path(namespace, key);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                self.forget(&path);
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.forget(&path);
+                Ok(())
+            }
             Err(error) => Err(StoreError::Io(error)),
         }
     }
@@ -189,6 +215,137 @@ impl ArtifactStore {
             .join(namespace_hex)
             .join(&key_hex[..2])
             .join(format!("{key_hex}.c86a"))
+    }
+
+    fn touch(&self, path: &Path, bytes: u64) {
+        self.index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .touch(path.to_path_buf(), bytes);
+    }
+
+    fn forget(&self, path: &Path) {
+        self.index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
+    }
+
+    fn enforce_limit(&self) {
+        loop {
+            let victim = self
+                .index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_oldest_over(self.config.max_total_bytes);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Err(error) = fs::remove_file(&victim.path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                self.index
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .restore(victim);
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexedArtifact {
+    path: PathBuf,
+    bytes: u64,
+    age: u64,
+}
+
+#[derive(Debug, Default)]
+struct StoreIndex {
+    total_bytes: u64,
+    next_age: u64,
+    entries: HashMap<PathBuf, IndexedArtifact>,
+    ages: BTreeMap<(u64, PathBuf), ()>,
+}
+
+impl StoreIndex {
+    fn scan(root: &Path) -> Result<Self, StoreError> {
+        let mut index = Self::default();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    directories.push(entry.path());
+                    continue;
+                }
+                let path = entry.path();
+                if !file_type.is_file()
+                    || path.extension().is_none_or(|extension| extension != "c86a")
+                {
+                    continue;
+                }
+                let metadata = entry.metadata()?;
+                let age = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_nanos() as u64);
+                index.insert_at(path, metadata.len(), age);
+            }
+        }
+        Ok(index)
+    }
+
+    fn touch(&mut self, path: PathBuf, bytes: u64) {
+        let age = self.next_age();
+        self.insert_at(path, bytes, age);
+    }
+
+    fn insert_at(&mut self, path: PathBuf, bytes: u64, age: u64) {
+        if let Some(previous) = self.entries.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
+            self.ages.remove(&(previous.age, previous.path));
+        }
+        self.next_age = self.next_age.max(age.saturating_add(1));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let artifact = IndexedArtifact {
+            path: path.clone(),
+            bytes,
+            age,
+        };
+        self.ages.insert((age, path.clone()), ());
+        self.entries.insert(path, artifact);
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some(previous) = self.entries.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
+            self.ages.remove(&(previous.age, previous.path));
+        }
+    }
+
+    fn pop_oldest_over(&mut self, limit: u64) -> Option<IndexedArtifact> {
+        if self.total_bytes <= limit {
+            return None;
+        }
+        let (_, path) = self.ages.first_key_value()?.0.clone();
+        let artifact = self.entries.remove(&path)?;
+        self.ages.remove(&(artifact.age, path));
+        self.total_bytes = self.total_bytes.saturating_sub(artifact.bytes);
+        Some(artifact)
+    }
+
+    fn restore(&mut self, artifact: IndexedArtifact) {
+        self.insert_at(artifact.path, artifact.bytes, artifact.age);
+    }
+
+    fn next_age(&mut self) -> u64 {
+        let age = self.next_age;
+        self.next_age = self.next_age.wrapping_add(1).max(1);
+        age
     }
 }
 
@@ -304,6 +461,37 @@ mod tests {
             ),
             Err(StoreError::DigestMismatch)
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn store_evicts_the_least_recently_used_artifact_at_capacity() {
+        let root = test_root("capacity");
+        let mut config = StoreConfig::new(&root);
+        config.max_total_bytes = (HEADER_LEN as u64 + 4) * 2;
+        let store = match ArtifactStore::new(config) {
+            Ok(store) => store,
+            Err(error) => panic!("store setup failed: {error}"),
+        };
+        let namespace = Digest::hash(b"namespace");
+        let keys = [
+            Digest::hash(b"first"),
+            Digest::hash(b"second"),
+            Digest::hash(b"third"),
+        ];
+        for (key, artifact) in [(keys[0], b"one!"), (keys[1], b"two!")] {
+            if let Err(error) = store.store(namespace, key, Digest::hash(artifact), artifact) {
+                panic!("initial store failed: {error}");
+            }
+        }
+        assert!(matches!(store.load(namespace, keys[0]), Ok(Some(_))));
+        if let Err(error) = store.store(namespace, keys[2], Digest::hash(b"tri!"), b"tri!") {
+            panic!("capacity store failed: {error}");
+        }
+
+        assert!(matches!(store.load(namespace, keys[0]), Ok(Some(_))));
+        assert!(matches!(store.load(namespace, keys[1]), Ok(None)));
+        assert!(matches!(store.load(namespace, keys[2]), Ok(Some(_))));
         let _ = fs::remove_dir_all(root);
     }
 }
