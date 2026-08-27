@@ -1799,17 +1799,21 @@ impl AllocationState<'_> {
         else {
             return false;
         };
-        let Some(instructions) = self.layout.instructions(self.block) else {
+        let Some((block_start, instructions)) = self.layout.instruction_slice(self.block) else {
+            return false;
+        };
+        let Some(next) = self
+            .current_position
+            .checked_sub(block_start)
+            .and_then(|offset| offset.checked_add(1))
+        else {
             return false;
         };
         // Values computed inside a faultable x86 instruction are speculative until
         // the source retires. Do not let register preferences place them in a
         // guest-visible state home before a same-source fault point; recovery must
         // still observe the pre-instruction state if that fault fires.
-        for (position, inst) in instructions {
-            if position <= self.current_position {
-                continue;
-            }
+        for &inst in instructions.get(next..).unwrap_or_default() {
             let Some(instruction) = self.superblock.instruction(inst) else {
                 return false;
             };
