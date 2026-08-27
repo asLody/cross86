@@ -15,6 +15,10 @@ use super::block::{BlockDecoder, DecodeStop, DecodedBlock};
 
 const MAX_FORWARD_BRANCH_DISTANCE: u64 = 16 * 1024;
 const MAX_BACKEDGE_DISTANCE: u64 = 128;
+// Protected writable code commonly chains tiny blocks with far direct jumps. Bound
+// that linear expansion separately so ordinary CFG discovery keeps its locality.
+const MAX_SPARSE_DIRECT_BRANCHES: usize = 8;
+const MAX_SPARSE_DIRECT_SOURCE_INSTRUCTIONS: usize = 4;
 
 pub(in crate::compile) struct DecodedSuperBlock {
     blocks: Vec<DecodedBlock>,
@@ -157,6 +161,7 @@ struct SuperBlockDecoder<'source, 'buffer> {
     instruction_limit: usize,
     block_limit: usize,
     instruction_count: usize,
+    sparse_direct_branches: usize,
     cut_at_budget: bool,
 }
 
@@ -191,6 +196,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             instruction_limit,
             block_limit,
             instruction_count: 0,
+            sparse_direct_branches: 0,
             cut_at_budget: false,
         }
     }
@@ -355,7 +361,12 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
                     self.add_successor(next_ip, target);
                 }
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
-                    self.add_successor(next_ip, last.near_branch_target());
+                    let source_instructions = block.instructions(&self.instructions).len();
+                    self.add_direct_successor(
+                        next_ip,
+                        last.near_branch_target(),
+                        source_instructions,
+                    );
                 }
                 FlowControl::Call if allow_entrypoint_successors => {
                     self.add_entrypoint_successor(next_ip);
@@ -382,14 +393,36 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
         if !self.accepts_successor(source_end, target) {
             return;
         }
-        if self.has_block(target) || self.pending.contains(target) {
+        self.queue_successor(target);
+    }
+
+    fn add_direct_successor(&mut self, source_end: u64, target: u64, source_instructions: usize) {
+        if self.accepts_successor(source_end, target) {
+            self.queue_successor(target);
             return;
+        }
+        if source_instructions > MAX_SPARSE_DIRECT_SOURCE_INSTRUCTIONS
+            || self.request.code_validation != CodeValidation::Entry
+            || self.sparse_direct_branches >= MAX_SPARSE_DIRECT_BRANCHES
+            || self.rejected.contains(target)
+            || !self.block_decoder.is_translated_target(target)
+        {
+            return;
+        }
+        if self.queue_successor(target) {
+            self.sparse_direct_branches += 1;
+        }
+    }
+
+    fn queue_successor(&mut self, target: u64) -> bool {
+        if self.has_block(target) || self.pending.contains(target) {
+            return false;
         }
         if self.instruction_count >= self.instruction_limit {
             self.cut_at_budget = true;
-            return;
+            return false;
         }
-        self.pending.insert(target);
+        self.pending.insert(target)
     }
 
     fn accepts_successor(&self, source_end: u64, target: u64) -> bool {
@@ -431,6 +464,8 @@ fn covered_ranges(blocks: &[DecodedBlock]) -> Vec<GuestRange> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use runtime::code::BlockBudget;
     use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
@@ -481,6 +516,231 @@ mod tests {
 
     fn decode_bytes(bytes: &[u8]) -> DecodedSuperBlock {
         try_decode_bytes(bytes).unwrap()
+    }
+
+    struct SparseCode<'a> {
+        ranges: &'a [(u64, &'a [u8])],
+    }
+
+    impl CodeSource for SparseCode<'_> {
+        fn query_executable_range(
+            &self,
+            guest_rip: u64,
+        ) -> Result<ExecutableRange, FrontendMemoryError> {
+            self.ranges
+                .iter()
+                .find_map(|&(start, bytes)| {
+                    let end = start.checked_add(bytes.len() as u64)?;
+                    (start..end)
+                        .contains(&guest_rip)
+                        .then_some(ExecutableRange { start, end })
+                })
+                .ok_or(FrontendMemoryError::Unmapped)
+        }
+
+        fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+            let read_end = guest_rip
+                .checked_add(dst.len() as u64)
+                .ok_or(FrontendMemoryError::Fault)?;
+            let (start, bytes) = self
+                .ranges
+                .iter()
+                .copied()
+                .find(|&(start, bytes)| {
+                    let end = start.saturating_add(bytes.len() as u64);
+                    guest_rip >= start && read_end <= end
+                })
+                .ok_or(FrontendMemoryError::Fault)?;
+            let offset =
+                usize::try_from(guest_rip - start).map_err(|_| FrontendMemoryError::Fault)?;
+            dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
+            Ok(())
+        }
+    }
+
+    struct NativeTargetCode<'a> {
+        code: SparseCode<'a>,
+        native_target: u64,
+    }
+
+    impl CodeSource for NativeTargetCode<'_> {
+        fn query_executable_range(
+            &self,
+            guest_rip: u64,
+        ) -> Result<ExecutableRange, FrontendMemoryError> {
+            self.code.query_executable_range(guest_rip)
+        }
+
+        fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+            self.code.read_code(guest_rip, dst)
+        }
+
+        fn classify_static_target(&self, guest_rip: u64) -> runtime::compile::StaticTarget {
+            if guest_rip == self.native_target {
+                runtime::compile::StaticTarget::Native
+            } else {
+                runtime::compile::StaticTarget::Translated
+            }
+        }
+    }
+
+    fn direct_jump(source: u64, target: u64) -> [u8; 5] {
+        let displacement = i32::try_from(target as i64 - (source + 5) as i64).unwrap();
+        let mut bytes = [0; 5];
+        bytes[0] = 0xe9;
+        bytes[1..].copy_from_slice(&displacement.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn short_unconditional_block_follows_far_direct_target() {
+        let first = direct_jump(0x1003, 0x9000);
+        let source = [
+            0x90, 0x90, 0x90, first[0], first[1], first[2], first[3], first[4],
+        ];
+        let target = [0xc3];
+        let ranges = [(0x1000, &source[..]), (0x9000, &target[..])];
+        let decoded = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &SparseCode { ranges: &ranges },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.blocks.len(), 2);
+        assert_eq!(
+            decoded.covered_ranges(),
+            &[
+                GuestRange {
+                    start: 0x1000,
+                    end: 0x1008
+                },
+                GuestRange {
+                    start: 0x9000,
+                    end: 0x9001
+                },
+            ]
+        );
+        let version = decoded.code_version().unwrap();
+        assert_eq!(version.ranges().len(), 2);
+        assert_eq!(version.ranges()[0].bytes(), &source);
+        assert_eq!(version.ranges()[1].bytes(), &target);
+    }
+
+    #[test]
+    fn far_direct_chain_obeys_block_budget() {
+        let first = direct_jump(0x1000, 0x9000);
+        let second = direct_jump(0x9000, 0x11000);
+        let target = [0xc3];
+        let ranges = [
+            (0x1000, &first[..]),
+            (0x9000, &second[..]),
+            (0x11000, &target[..]),
+        ];
+        let decoded = decode(
+            CompileRequest::new(0x1000)
+                .with_budget(BlockBudget {
+                    instruction_limit: 8,
+                    block_limit: 2,
+                })
+                .with_code_validation(CodeValidation::Entry),
+            &SparseCode { ranges: &ranges },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.blocks.len(), 2);
+        assert!(decoded.cut_at_budget());
+    }
+
+    #[test]
+    fn far_direct_chain_has_an_independent_sparse_limit() {
+        let owned = (0..10_u64)
+            .map(|index| {
+                let address = 0x1000 + index * 0x8000;
+                let bytes = if index == 9 {
+                    vec![0xc3]
+                } else {
+                    direct_jump(address, address + 0x8000).to_vec()
+                };
+                (address, bytes)
+            })
+            .collect::<Vec<_>>();
+        let ranges = owned
+            .iter()
+            .map(|(address, bytes)| (*address, bytes.as_slice()))
+            .collect::<Vec<_>>();
+        let decoded = decode(
+            CompileRequest::new(0x1000)
+                .with_budget(BlockBudget {
+                    instruction_limit: 32,
+                    block_limit: 32,
+                })
+                .with_code_validation(CodeValidation::Entry),
+            &SparseCode { ranges: &ranges },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.blocks.len(), 1 + MAX_SPARSE_DIRECT_BRANCHES);
+        assert!(!decoded.cut_at_budget());
+    }
+
+    #[test]
+    fn large_block_does_not_follow_far_direct_target() {
+        let jump = direct_jump(0x1005, 0x9000);
+        let source = [
+            0x90, 0x90, 0x90, 0x90, 0x90, jump[0], jump[1], jump[2], jump[3], jump[4],
+        ];
+        let target = [0xc3];
+        let ranges = [(0x1000, &source[..]), (0x9000, &target[..])];
+        let decoded = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &SparseCode { ranges: &ranges },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.blocks.len(), 1);
+    }
+
+    #[test]
+    fn far_direct_branch_does_not_decode_native_target() {
+        let jump = direct_jump(0x1000, 0x9000);
+        let target = [0xc3];
+        let ranges = [(0x1000, &jump[..]), (0x9000, &target[..])];
+        let decoded = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &NativeTargetCode {
+                code: SparseCode { ranges: &ranges },
+                native_target: 0x9000,
+            },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.blocks.len(), 1);
+    }
+
+    #[test]
+    fn immutable_code_keeps_normal_far_branch_boundary() {
+        let jump = direct_jump(0x1000, 0x9000);
+        let target = [0xc3];
+        let ranges = [(0x1000, &jump[..]), (0x9000, &target[..])];
+        let decoded = decode(
+            CompileRequest::new(0x1000),
+            &SparseCode { ranges: &ranges },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.blocks.len(), 1);
     }
 
     #[test]

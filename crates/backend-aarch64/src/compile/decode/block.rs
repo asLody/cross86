@@ -329,6 +329,10 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         has_overlapping_indirect_call_thunks(bytes, self.bitness, continuation)
     }
 
+    pub(super) fn is_translated_target(&self, target: u64) -> bool {
+        self.source.classify_static_target(target) == runtime::compile::StaticTarget::Translated
+    }
+
     fn fill_window(
         &mut self,
         guest_rip: u64,
