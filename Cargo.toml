@@ -8,6 +8,7 @@ members = [
   "crates/aarch64-ir-macros",
   "crates/x86-lifter",
   "crates/backend-aarch64",
+  "crates/cross86-config",
   "crates/crosscheck",
   "crates/gvisor-runner",
   "crates/inspect",
@@ -42,6 +43,8 @@ todo = "deny"
 aarch64-asm = { path = "crates/aarch64-asm" }
 bitflags = "2.6"
 iced-x86 = { version = "1.21.0", default-features = false }
+serde = { version = "1.0", default-features = false }
+serde_json = { version = "1.0", default-features = false }
 aarch64-ir = { path = "crates/aarch64-ir" }
 aarch64-ir-macros = { path = "crates/aarch64-ir-macros" }
 x86-lifter = { path = "crates/x86-lifter" }
