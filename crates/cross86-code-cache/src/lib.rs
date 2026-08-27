@@ -18,6 +18,7 @@ mod service;
 mod store;
 
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+pub const WINDOWS_PIPE_BASENAME: &str = "cross86-code-cache-v1";
 
 pub use artifact::{
     Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,

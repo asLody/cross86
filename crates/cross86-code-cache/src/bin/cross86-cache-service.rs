@@ -1,15 +1,16 @@
 //! Cross-process artifact cache service for cross86 frontends.
 
 use std::env;
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use cross86_code_cache::{
-    CacheService, ServiceConfig, default_cache_dir, default_unix_socket_path,
-};
+#[cfg(unix)]
+use cross86_code_cache::default_unix_socket_path;
+use cross86_code_cache::{CacheService, ServiceConfig, default_cache_dir};
 
 fn main() {
     if let Err(error) = run() {
@@ -22,11 +23,13 @@ fn run() -> Result<(), String> {
     let options = Options::parse(env::args().skip(1))?;
     #[cfg(unix)]
     return run_unix(options).map_err(|error| error.to_string());
-    #[cfg(not(unix))]
-    {
+    #[cfg(windows)]
+    return run_windows(options).map_err(|error| error.to_string());
+    #[cfg(not(any(unix, windows)))]
+    return {
         let _ = options;
-        Err("this cache service build currently requires Unix domain sockets".to_owned())
-    }
+        Err("this cache service build requires Unix sockets or Windows named pipes".to_owned())
+    };
 }
 
 #[derive(Debug)]
@@ -37,7 +40,7 @@ struct Options {
 
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
-        let mut socket = default_unix_socket_path();
+        let mut socket = default_endpoint();
         let mut cache_dir = default_cache_dir();
         let mut args = args.peekable();
         while let Some(argument) = args.next() {
@@ -62,6 +65,20 @@ impl Options {
             }
         }
         Ok(Self { socket, cache_dir })
+    }
+}
+
+fn default_endpoint() -> PathBuf {
+    #[cfg(unix)]
+    {
+        default_unix_socket_path()
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(
+            r"\\.\pipe\{}",
+            cross86_code_cache::WINDOWS_PIPE_BASENAME
+        ))
     }
 }
 
@@ -114,6 +131,72 @@ fn run_unix(options: Options) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn run_windows(options: Options) -> io::Result<()> {
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    let name = options
+        .socket
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let service = Arc::new(
+        CacheService::new(ServiceConfig::new(&options.cache_dir))
+            .map_err(|error| io::Error::other(error.to_string()))?,
+    );
+    eprintln!(
+        "cross86-cache-service: pipe={} cache={}",
+        options.socket.display(),
+        options.cache_dir.display()
+    );
+    loop {
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                ptr::null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) } != 0;
+        if !connected
+            && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
+        {
+            drop(unsafe { File::from_raw_handle(handle as _) });
+            continue;
+        }
+        let service = Arc::clone(&service);
+        let handle = handle as usize;
+        thread::spawn(move || {
+            let mut stream = unsafe { File::from_raw_handle(handle as _) };
+            if let Err(error) = service.serve_connection(&mut stream) {
+                eprintln!("cross86-cache-service: client failed: {error}");
+            }
+            unsafe {
+                DisconnectNamedPipe(stream.as_raw_handle() as _);
+            }
+        });
+    }
 }
 
 #[cfg(unix)]

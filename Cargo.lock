@@ -258,6 +258,7 @@ name = "cross86-code-cache"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

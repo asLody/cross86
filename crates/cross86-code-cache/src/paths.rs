@@ -24,6 +24,10 @@ pub fn default_unix_socket_path() -> PathBuf {
 
 #[must_use]
 pub fn default_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("cross86/code-cache");
+    }
     if let Some(cache) = env::var_os("XDG_CACHE_HOME") {
         return PathBuf::from(cache).join("cross86/code-cache");
     }
