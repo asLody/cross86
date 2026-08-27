@@ -21,8 +21,8 @@ mod recovery;
 mod shared;
 
 pub use crate::api::{
-    Aarch64Backend, Aarch64CompileOutput, BackendError, CacheMetadataError, CompileObserver,
-    CompileRecord, CompileTiming, GuestAddressRelocation,
+    Aarch64Backend, Aarch64CompileOutput, BackendError, CacheArtifactError, CacheMetadataError,
+    CompileObserver, CompileRecord, CompileTiming, GuestAddressRelocation,
 };
 pub use crate::config::{
     ExperimentalCodegenOptions, FpAccuracy, GuestAbiOptions, HostFeatures, PauseMode,

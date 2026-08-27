@@ -277,6 +277,39 @@ fn cache_metadata_rejects_cross_image_guest_addresses() {
 }
 
 #[test]
+fn cache_artifact_relocates_code_and_metadata_together() {
+    let output = compile_cacheable(&[0x0f, 0x0b]);
+    let image_id = CodeImageId::new([0xa5; CodeImageId::LEN]);
+    let original_image = CodeImage::new(image_id, 0x1000, 0x2000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let relocated_image = CodeImage::new(image_id, 0x9000, 0xa000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let encoded = output
+        .encode_cache_artifact(original_image)
+        .unwrap_or_else(|error| panic!("artifact encode failed: {error}"));
+    let decoded =
+        super::output::Aarch64CompileOutput::decode_cache_artifact(&encoded, relocated_image)
+            .unwrap_or_else(|error| panic!("artifact decode failed: {error}"));
+
+    assert_eq!(decoded.guest_start, output.guest_start + 0x8000);
+    for relocation in output.guest_address_relocations() {
+        let start = relocation.word_offset as usize;
+        let slot = &decoded.code_words()[start..start + 4];
+        let relocated_address = slot.iter().enumerate().fold(0_u64, |value, (lane, word)| {
+            value | (u64::from((word >> 5) & 0xffff) << (lane * 16))
+        });
+        assert_eq!(relocated_address, relocation.guest_address + 0x8000);
+    }
+
+    let mut corrupt = encoded;
+    corrupt[0] ^= 0xff;
+    assert!(
+        super::output::Aarch64CompileOutput::decode_cache_artifact(&corrupt, relocated_image)
+            .is_err()
+    );
+}
+
+#[test]
 fn memory_accesses_do_not_emit_canonicality_branches() {
     let bytes = [
         0x48, 0x89, 0x18, // mov [rax],rbx

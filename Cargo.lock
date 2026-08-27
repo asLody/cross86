@@ -109,6 +109,7 @@ dependencies = [
  "aarch64-codegen",
  "aarch64-ir",
  "bitflags",
+ "cross86-code-cache",
  "hashbrown",
  "iced-x86",
  "libc",

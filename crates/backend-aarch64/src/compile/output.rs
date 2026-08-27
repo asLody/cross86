@@ -4,6 +4,10 @@ use aarch64_codegen::{
     CodeBufferState, CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledSourceMap,
     CompiledStatepoint, RecoveryImmediate,
 };
+use cross86_code_cache::{
+    Aarch64Artifact, ArtifactError, Digest, Relocation, RelocationKind, RelocationResolver,
+    RelocationTarget,
+};
 
 use runtime::code::{CodeVersion, EntrypointTemplate};
 use runtime::compile::{CodeImage, CompileOutput};
@@ -165,6 +169,42 @@ impl Aarch64CompileOutput {
         output.validate_code_offsets()?;
         output.validate_image_addresses(image)?;
         Ok(output)
+    }
+
+    pub fn encode_cache_artifact(&self, image: CodeImage) -> Result<Vec<u8>, CacheArtifactError> {
+        let metadata = self.encode_cache_metadata(image)?;
+        let relocations = self
+            .guest_address_relocations
+            .iter()
+            .map(|relocation| {
+                let rva = image.rva(relocation.guest_address).ok_or(
+                    CacheMetadataError::AddressOutsideImage(relocation.guest_address),
+                )?;
+                Ok(Relocation {
+                    word_offset: relocation.word_offset,
+                    kind: RelocationKind::Aarch64MovWide64 {
+                        register: relocation.register,
+                    },
+                    target: RelocationTarget::PrimaryImageRva(rva),
+                })
+            })
+            .collect::<Result<Vec<_>, CacheMetadataError>>()?;
+        Aarch64Artifact {
+            code_words: self.code_words().to_vec(),
+            relocations,
+            metadata,
+        }
+        .encode()
+        .map_err(CacheArtifactError::Artifact)
+    }
+
+    pub fn decode_cache_artifact(
+        artifact: &[u8],
+        image: CodeImage,
+    ) -> Result<Self, CacheArtifactError> {
+        let artifact = Aarch64Artifact::decode(artifact)?;
+        let code_words = artifact.relocate(&PrimaryImageResolver(image.base))?;
+        Self::decode_cache_metadata(code_words, &artifact.metadata, image).map_err(Into::into)
     }
 
     fn validate_image_addresses(&self, image: CodeImage) -> Result<(), CacheMetadataError> {
@@ -414,6 +454,51 @@ impl core::fmt::Display for CacheMetadataError {
 }
 
 impl core::error::Error for CacheMetadataError {}
+
+#[derive(Debug)]
+pub enum CacheArtifactError {
+    Artifact(ArtifactError),
+    Metadata(CacheMetadataError),
+}
+
+impl core::fmt::Display for CacheArtifactError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Artifact(error) => write!(f, "cache artifact is invalid: {error}"),
+            Self::Metadata(error) => write!(f, "cache artifact metadata is invalid: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for CacheArtifactError {}
+
+impl From<ArtifactError> for CacheArtifactError {
+    fn from(error: ArtifactError) -> Self {
+        Self::Artifact(error)
+    }
+}
+
+impl From<CacheMetadataError> for CacheArtifactError {
+    fn from(error: CacheMetadataError) -> Self {
+        Self::Metadata(error)
+    }
+}
+
+struct PrimaryImageResolver(u64);
+
+impl RelocationResolver for PrimaryImageResolver {
+    fn primary_image_base(&self) -> u64 {
+        self.0
+    }
+
+    fn image_base(&self, _image: Digest) -> Option<u64> {
+        None
+    }
+
+    fn shared_code_base(&self) -> u64 {
+        0
+    }
+}
 
 fn validate_address(image: CodeImage, address: u64) -> Result<(), CacheMetadataError> {
     if image.contains(address) {
