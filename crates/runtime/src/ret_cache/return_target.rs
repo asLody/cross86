@@ -2,7 +2,10 @@ use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use super::{AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_INDEX_BITS, RetCacheEntry};
+use super::{
+    AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_INDEX_BITS,
+    RetCacheEntry,
+};
 
 pub const RET_CACHE_SIZE: usize = 65_536;
 const RET_CACHE_MAX_SIZE: usize = 1_048_576;
@@ -132,7 +135,7 @@ pub const fn target_cache_index(guest_rip: u64) -> usize {
 
 #[inline]
 const fn index_with_mask(guest_rip: u64, mask: usize) -> usize {
-    (guest_rip as usize) & mask
+    ((guest_rip >> RET_CACHE_GUEST_SHIFT) as usize) & mask
 }
 
 impl core::fmt::Debug for ReturnTargetCache {
@@ -181,7 +184,7 @@ mod tests {
     fn conflict_pressure_grows_the_active_cache() {
         let cache = ReturnTargetCache::new_boxed();
         let first = 0x0000_7fff_0000_1000;
-        let conflict = first + (1_u64 << (RET_CACHE_INDEX_BITS + 17));
+        let conflict = first + (1_u64 << (RET_CACHE_INDEX_BITS + RET_CACHE_GUEST_SHIFT));
         let initial_mask = cache.scaled_mask();
 
         for _ in 0..SAMPLE_MISSES {
@@ -195,14 +198,14 @@ mod tests {
     }
 
     #[test]
-    fn indexing_uses_every_low_address_bit() {
+    fn indexing_distinguishes_nearby_instruction_regions() {
         let first = 0x0000_7fff_0000_1000;
-        let adjacent = first + 1;
+        let nearby = first + (1 << RET_CACHE_GUEST_SHIFT);
 
         assert_ne!(
             target_cache_index(first),
-            target_cache_index(adjacent),
-            "adjacent x86 instruction addresses must occupy distinct entries"
+            target_cache_index(nearby),
+            "nearby x86 instruction regions must occupy distinct entries"
         );
     }
 
@@ -211,7 +214,7 @@ mod tests {
         let cache = ReturnTargetCache::new_boxed();
         let mask = cache.scaled_mask();
         let guest_rip = 0x0000_7fff_1234_5678;
-        let offset = (guest_rip << RET_CACHE_ENTRY_SHIFT) & mask;
+        let offset = (guest_rip << (RET_CACHE_ENTRY_SHIFT - RET_CACHE_GUEST_SHIFT)) & mask;
         assert_eq!(
             offset as usize,
             cache.index(guest_rip) * core::mem::size_of::<RetCacheEntry>()
