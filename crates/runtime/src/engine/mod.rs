@@ -402,8 +402,8 @@ impl<B: Backend, F> Engine<B, F> {
 }
 
 const OVERLAPPING_ENTRY_BUDGET: BlockBudget = BlockBudget {
-    instruction_limit: 32,
-    block_limit: 8,
+    instruction_limit: 16,
+    block_limit: 4,
 };
 
 #[must_use]

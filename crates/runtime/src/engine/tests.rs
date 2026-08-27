@@ -1536,7 +1536,7 @@ fn interior_overlap_uses_a_bounded_compilation_budget() {
         engine.backend.limits(),
         vec![
             BlockBudget::DEFAULT.instruction_limit,
-            32,
+            16,
             BlockBudget::DEFAULT.instruction_limit,
         ]
     );
@@ -1545,8 +1545,8 @@ fn interior_overlap_uses_a_bounded_compilation_budget() {
 #[test]
 fn overlap_budget_never_increases_the_requested_budget() {
     let budget = BlockBudget {
-        instruction_limit: 32,
-        block_limit: 8,
+        instruction_limit: 8,
+        block_limit: 2,
     };
     assert_eq!(overlapping_entry_budget(budget), budget);
 }
