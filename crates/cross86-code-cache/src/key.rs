@@ -131,11 +131,12 @@ pub struct ArtifactCompileKey {
     pub instruction_limit: u16,
     pub block_limit: u16,
     pub single_instruction: bool,
+    pub record_source_map: bool,
     pub code_validation: ArtifactCodeValidation,
 }
 
 impl ArtifactCompileKey {
-    pub const ENCODED_LEN: usize = ArtifactDomainKey::ENCODED_LEN + 8 + 2 + 2 + 1 + 1;
+    pub const ENCODED_LEN: usize = ArtifactDomainKey::ENCODED_LEN + 8 + 2 + 2 + 1 + 1 + 1;
 
     fn encode_into(self, output: &mut [u8]) {
         self.domain
@@ -145,7 +146,8 @@ impl ArtifactCompileKey {
         output[offset + 8..offset + 10].copy_from_slice(&self.instruction_limit.to_le_bytes());
         output[offset + 10..offset + 12].copy_from_slice(&self.block_limit.to_le_bytes());
         output[offset + 12] = u8::from(self.single_instruction);
-        output[offset + 13] = self.code_validation as u8;
+        output[offset + 13] = u8::from(self.record_source_map);
+        output[offset + 14] = self.code_validation as u8;
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -162,13 +164,19 @@ impl ArtifactCompileKey {
             1 => true,
             _ => return None,
         };
-        let code_validation = ArtifactCodeValidation::decode(bytes[offset + 13])?;
+        let record_source_map = match bytes[offset + 13] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let code_validation = ArtifactCodeValidation::decode(bytes[offset + 14])?;
         Some(Self {
             domain,
             context,
             instruction_limit,
             block_limit,
             single_instruction,
+            record_source_map,
             code_validation,
         })
     }
@@ -356,6 +364,7 @@ mod tests {
                 instruction_limit: 5000,
                 block_limit: 256,
                 single_instruction: false,
+                record_source_map: true,
                 code_validation: ArtifactCodeValidation::None,
             },
             guest_code: Digest::hash(b"guest code"),
@@ -385,6 +394,9 @@ mod tests {
         changed.compile.context += 1;
         assert_ne!(key.digest(), changed.digest());
         changed = key;
+        changed.compile.record_source_map = !changed.compile.record_source_map;
+        assert_ne!(key.digest(), changed.digest());
+        changed = key;
         changed.compile.domain.environment ^= 1;
         assert_ne!(key.digest(), changed.digest());
     }
@@ -397,7 +409,7 @@ mod tests {
         assert_eq!(ArtifactKey::decode(&encoded), None);
         encoded = key.encode();
         let compile = ArtifactNamespace::ENCODED_LEN + Digest::LEN + 8;
-        encoded[compile + ArtifactDomainKey::ENCODED_LEN + 12] = 2;
+        encoded[compile + ArtifactDomainKey::ENCODED_LEN + 13] = 2;
         assert_eq!(ArtifactKey::decode(&encoded), None);
         encoded = key.encode();
         encoded[compile + 4] = 0xff;
