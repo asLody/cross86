@@ -6,12 +6,12 @@ use aarch64_ir::{
     ValueId,
 };
 
-use super::CompileError;
 use super::scratch::BufferPool;
 use super::selection::{
     MachineInput, is_tombstone, value_representatives, visit_machine_inputs,
     visit_terminator_inputs,
 };
+use super::{CallClobbers, CompileError};
 
 /// Emission order and compact instruction ranges for one superblock.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,6 +25,7 @@ pub(super) struct Layout {
     machine_input_ranges: Vec<(u32, u32)>,
     machine_inputs: Vec<MachineInput>,
     pending_source_faults: Vec<u32>,
+    lowering_word_overhead: usize,
 }
 
 impl Layout {
@@ -45,6 +46,7 @@ impl Layout {
     pub(super) fn new(
         superblock: &SuperBlock,
         root: Option<ValueId>,
+        call_clobbers: CallClobbers,
         pool: &BufferPool,
     ) -> Result<Self, CompileError> {
         let block_count = superblock.blocks().count();
@@ -74,7 +76,10 @@ impl Layout {
         let mut machine_input_ranges = pool.take_block_ranges();
         machine_input_ranges.resize(superblock.instruction_count(), (0, 0));
         let mut machine_inputs = pool.take_machine_inputs();
+        let mut lowering_word_overhead = 0_usize;
         for (inst, instruction) in superblock.instructions() {
+            lowering_word_overhead = lowering_word_overhead
+                .saturating_add(super::lower::word_overhead(*instruction, call_clobbers));
             if is_tombstone(instruction.opcode())
                 || (instruction.properties().contains(OpProperties::PURE)
                     && superblock.result_ids(inst).is_none())
@@ -165,6 +170,7 @@ impl Layout {
             machine_input_ranges,
             machine_inputs,
             pending_source_faults,
+            lowering_word_overhead,
         };
         pool.give_values(representatives);
         Ok(layout)
@@ -200,6 +206,10 @@ impl Layout {
         self.pending_source_faults
             .get(position)
             .is_some_and(|pending| *pending != 0)
+    }
+
+    pub(super) const fn lowering_word_overhead(&self) -> usize {
+        self.lowering_word_overhead
     }
 
     pub(super) fn instructions(
@@ -403,8 +413,13 @@ mod tests {
         let superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-        let layout = Layout::new(&superblock, None, &BufferPool::default())
-            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+        let layout = Layout::new(
+            &superblock,
+            None,
+            CallClobbers::NONE,
+            &BufferPool::default(),
+        )
+        .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
 
         assert_eq!(layout.blocks(), &[entry, taken, skipped]);
     }
@@ -457,8 +472,13 @@ mod tests {
         let superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-        let layout = Layout::new(&superblock, None, &BufferPool::default())
-            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+        let layout = Layout::new(
+            &superblock,
+            None,
+            CallClobbers::NONE,
+            &BufferPool::default(),
+        )
+        .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
 
         assert_eq!(layout.blocks(), &[loop_head, entry, exit]);
     }
@@ -499,8 +519,13 @@ mod tests {
         let superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-        let layout = Layout::new(&superblock, None, &BufferPool::default())
-            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+        let layout = Layout::new(
+            &superblock,
+            None,
+            CallClobbers::NONE,
+            &BufferPool::default(),
+        )
+        .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
         let scheduled = layout
             .instructions(entry)
             .unwrap_or_else(|| panic!("entry instructions must exist"))
@@ -567,8 +592,13 @@ mod tests {
         let superblock = builder
             .finish()
             .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
-        let layout = Layout::new(&superblock, None, &BufferPool::default())
-            .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
+        let layout = Layout::new(
+            &superblock,
+            None,
+            CallClobbers::NONE,
+            &BufferPool::default(),
+        )
+        .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
         let scheduled = layout
             .instructions(entry)
             .unwrap_or_else(|| panic!("entry instructions must exist"))

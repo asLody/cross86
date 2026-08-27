@@ -1075,7 +1075,7 @@ pub fn compile_value<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, false)?;
     let pool = BufferPool::default();
-    let layout = Layout::new(superblock, Some(root), &pool)?;
+    let layout = Layout::new(superblock, Some(root), config.call_clobbers(), &pool)?;
     let mut allocation = Allocation::for_value(superblock, &layout, bindings, root, config)?;
     allocation.allocate(superblock, &layout, config)?;
     let retained = allocation.retained_count();
@@ -1086,7 +1086,7 @@ pub fn compile_value<B: StateBindings>(
     let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
     let capacity = reserved_body_word_offset
         .saturating_add(retained.saturating_mul(16))
-        .saturating_add(lowering_word_overhead(superblock, config.call_clobbers()))
+        .saturating_add(layout.lowering_word_overhead())
         .saturating_add(8)
         .max(1);
     let mut words = vec![0; capacity];
@@ -1125,7 +1125,7 @@ pub fn compile_with<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, true)?;
     let started = read_counter(config.timer);
-    let layout = Layout::new(superblock, None, pool)?;
+    let layout = Layout::new(superblock, None, config.call_clobbers(), pool)?;
     let scheduled_at = read_counter(config.timer);
     let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
     let allocated_at = read_counter(config.timer);
@@ -1135,7 +1135,7 @@ pub fn compile_with<B: StateBindings>(
         .and_then(|count| count.checked_mul(16))
         .ok_or(CompileError::CodeTooLarge)?;
     let reserved_body_word_offset = config.required_prologue_words(maximum_spill_bytes)?;
-    let lowering_words = lowering_word_overhead(superblock, config.call_clobbers());
+    let lowering_words = layout.lowering_word_overhead();
     let capacity = reserved_body_word_offset
         .saturating_add(
             retained
@@ -1201,15 +1201,6 @@ pub fn compile_with<B: StateBindings>(
     allocation.recycle(pool);
     layout.recycle(pool);
     Ok(code)
-}
-
-fn lowering_word_overhead(superblock: &SuperBlock, call_clobbers: CallClobbers) -> usize {
-    superblock
-        .instruction_slice()
-        .iter()
-        .copied()
-        .map(|instruction| lower::word_overhead(instruction, call_clobbers))
-        .sum()
 }
 
 #[inline]
