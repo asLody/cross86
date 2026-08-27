@@ -8,6 +8,7 @@ extern crate alloc;
 mod abi;
 #[cfg(not(test))]
 mod allocator;
+mod cache_service;
 mod call_checker;
 mod callret;
 mod config_file;

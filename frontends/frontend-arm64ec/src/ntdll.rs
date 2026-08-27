@@ -185,6 +185,115 @@ pub enum ReadFileError {
 
 pub(crate) struct PerfMapFile(usize);
 
+#[derive(Debug)]
+pub(crate) struct NamedPipe(usize);
+
+impl NamedPipe {
+    pub(crate) fn read_exact(&self, bytes: &mut [u8]) -> bool {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length = u32::try_from(bytes.len() - offset).unwrap_or(u32::MAX);
+            let mut status = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            let result = unsafe {
+                NtReadFile(
+                    self.0 as *mut c_void,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut status,
+                    bytes[offset..].as_mut_ptr().cast(),
+                    length,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            };
+            if result < 0 || status.information == 0 || status.information > bytes.len() - offset {
+                return false;
+            }
+            offset += status.information;
+        }
+        true
+    }
+
+    pub(crate) fn write_all(&self, bytes: &[u8]) -> bool {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length = u32::try_from(bytes.len() - offset).unwrap_or(u32::MAX);
+            let mut status = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            let result = unsafe {
+                NtWriteFile(
+                    self.0 as *mut c_void,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut status,
+                    bytes[offset..].as_ptr().cast(),
+                    length,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            };
+            if result < 0 || status.information == 0 || status.information > bytes.len() - offset {
+                return false;
+            }
+            offset += status.information;
+        }
+        true
+    }
+}
+
+impl Drop for NamedPipe {
+    fn drop(&mut self) {
+        unsafe {
+            NtClose(self.0 as *mut c_void);
+        }
+    }
+}
+
+pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
+    let length = u16::try_from(path.len().checked_mul(size_of::<u16>())?).ok()?;
+    let name = UnicodeString {
+        length,
+        capacity: length,
+        buffer: path.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            ptr::null(),
+            0,
+        )
+    };
+    (result >= 0 && !handle.is_null()).then_some(NamedPipe(handle as usize))
+}
+
 impl PerfMapFile {
     pub(crate) fn create(path: &[u16]) -> Option<Self> {
         let length = u16::try_from(path.len().checked_mul(size_of::<u16>())?).ok()?;

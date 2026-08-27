@@ -84,6 +84,7 @@ pub fn initialize() -> &'static Process {
             config.engine,
             code_heap,
         );
+        engine = engine.with_artifact_cache(Arc::new(crate::cache_service::connect()));
         engine.set_cpuid_helper(cross86_cpuid_helper);
         let cpuid = CpuidTable::new(features, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);

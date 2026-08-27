@@ -332,6 +332,8 @@ version = "0.1.0"
 dependencies = [
  "backend-aarch64",
  "blake3",
+ "cross86-cache-provider",
+ "cross86-code-cache",
  "cross86-config",
  "crossbeam-queue",
  "iced-x86",
