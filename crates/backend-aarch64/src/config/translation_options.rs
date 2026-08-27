@@ -255,7 +255,7 @@ impl SemanticPolicy {
             track_x87_exception_status: false,
             scale_small_tsc: true,
             defer_path_flag_stores: false,
-            fuse_memory_across_instructions: true,
+            fuse_memory_across_instructions: false,
         }
     }
 }
@@ -438,6 +438,11 @@ mod tests {
         }
         .with_hardware_tso_enabled(true);
         assert_eq!(options.tso_mode, TsoMode::Barriered);
+    }
+
+    #[test]
+    fn performance_does_not_fuse_guest_memory_boundaries() {
+        assert!(!SemanticPolicy::performance().fuse_memory_across_instructions);
     }
 
     #[test]

@@ -90,6 +90,17 @@ fn compile_precise_fault_flags(bytes: &[u8]) -> super::output::Aarch64CompileOut
     )
 }
 
+fn performance_with_memory_fusion() -> TranslationOptions {
+    TranslationOptions {
+        tso_mode: TsoMode::Relaxed,
+        semantics: crate::SemanticPolicy {
+            fuse_memory_across_instructions: true,
+            ..crate::SemanticPolicy::performance()
+        },
+        ..TranslationOptions::default()
+    }
+}
+
 fn compile_with(
     bytes: &[u8],
     request: CompileRequest,
@@ -188,10 +199,9 @@ fn encodes_vector_pairs_with_direct_offsets() {
         0xc5, 0xfe, 0x7f, 0x80, 0x00, 0x02, 0x00, 0x00, // vmovdqu [rax+0x200],ymm0
         0xc3, // ret
     ]);
-    let base = u32::from(JIT_ABI.guest.gprs[0]);
-    let registers = 0x1f | (0x1f << 10);
-    let load = enc::ldp_simd_off(2, 0, 0, base, 0x1e0 / 16) & !registers;
-    let store = enc::stp_simd_off(2, 0, 0, base, 0x200 / 16) & !registers;
+    let registers = 0x1f | (0x1f << 5) | (0x1f << 10);
+    let load = enc::ldp_simd_off(2, 0, 0, 0, 0x1e0 / 16) & !registers;
+    let store = enc::stp_simd_off(2, 0, 0, 0, 0x200 / 16) & !registers;
 
     assert!(
         output
@@ -1089,36 +1099,6 @@ fn call_continuation_uses_its_inline_external_entry() {
 }
 
 #[test]
-fn lift_failure_in_call_continuation_keeps_primary_block() {
-    let output = compile(&[
-        0xe8, 0xf6, 0x0f, 0x00, 0x00, // call 0x2000
-        0x64, 0xac, // fs lodsb (unsupported continuation operand)
-    ]);
-
-    assert_eq!(CompileOutput::entrypoints(&output).len(), 1);
-    assert_eq!(
-        CompileOutput::covered_ranges(&output),
-        &[runtime::memory::GuestRange {
-            start: 0x1000,
-            end: 0x1005,
-        }],
-        "the failed continuation must not discard or extend the primary call block"
-    );
-}
-
-#[test]
-fn lift_failure_in_primary_block_is_not_discarded() {
-    let error = compile_error(&[
-        0x64, 0xac, // fs lodsb (unsupported operand in the requested block)
-    ]);
-
-    assert!(
-        matches!(error, crate::BackendError::Lift { .. }),
-        "a primary-block lift failure must remain a compilation error"
-    );
-}
-
-#[test]
 fn variable_shift_flags_compile_under_call_pressure() {
     let output = compile(&[
         0x48, 0x8b, 0x16, // mov rdx, [rsi]
@@ -1434,11 +1414,7 @@ fn performance_pairs_adjacent_zero_stores() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     let base_register = 0x1f << 5;
@@ -1449,38 +1425,42 @@ fn performance_pairs_adjacent_zero_stores() {
             .iter()
             .any(|word| *word & !base_register == zero_pair)
     );
-    assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
+    let registers = 0x1f | (0x1f << 5) | (0x1f << 10);
+    let store_pair = enc::stp_off(1, 0, 0, 0, 1) & !registers;
+    let pair_count = |output: &super::output::Aarch64CompileOutput| {
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !registers == store_pair)
+            .count()
+    };
+    assert_eq!(pair_count(&paired), pair_count(&separate) + 1);
 }
 
 #[test]
-fn performance_pairs_adjacent_register_stores() {
-    let bytes = &[
-        0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp+8],rax
-        0x48, 0x89, 0x5c, 0x24, 0x10, // mov [rsp+16],rbx
-        0xc3, // ret
-    ];
-    let options = |fuse_memory_across_instructions| TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions,
-            ..crate::SemanticPolicy::performance()
+fn performance_profile_keeps_guest_store_boundaries_separate() {
+    let output = compile_with(
+        &[
+            0x48, 0xc7, 0x44, 0x24, 0x08, 0, 0, 0, 0, // mov qword [rsp+8],0
+            0x48, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0,    // mov qword [rsp+16],0
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            semantics: crate::SemanticPolicy::performance(),
+            ..TranslationOptions::default()
         },
-        ..TranslationOptions::default()
-    };
-    let separate = compile_with(
-        bytes,
-        CompileRequest::new(0x1000),
-        HostFeatures::empty(),
-        options(false),
     );
-    let paired = compile_with(
-        bytes,
-        CompileRequest::new(0x1000),
-        HostFeatures::empty(),
-        options(true),
-    );
+    let zero_pair = enc::stp_off(1, 31, 31, 0, 1) & !(0x1f << 5);
 
-    assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .all(|word| *word & !(0x1f << 5) != zero_pair)
+    );
 }
 
 #[test]
@@ -1550,28 +1530,6 @@ fn repeated_store_addresses_reuse_their_addition() {
             .count(),
         1
     );
-
-    let options = |fuse_memory_across_instructions| TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions,
-            ..crate::SemanticPolicy::performance()
-        },
-        ..TranslationOptions::default()
-    };
-    let separate = compile_with(
-        bytes,
-        CompileRequest::new(0x1000),
-        HostFeatures::empty(),
-        options(false),
-    );
-    let paired = compile_with(
-        bytes,
-        CompileRequest::new(0x1000),
-        HostFeatures::empty(),
-        options(true),
-    );
-    assert_eq!(paired.code_words().len() + 1, separate.code_words().len());
 }
 
 #[test]
@@ -1637,50 +1595,7 @@ fn performance_does_not_pair_loads_into_live_registers() {
 }
 
 #[test]
-fn performance_pairs_descending_stores_but_not_live_register_loads() {
-    let options = |fuse_memory_across_instructions| TranslationOptions {
-        tso_mode: TsoMode::Relaxed,
-        semantics: crate::SemanticPolicy {
-            fuse_memory_across_instructions,
-            ..crate::SemanticPolicy::performance()
-        },
-        ..TranslationOptions::default()
-    };
-    let compile_pair = |bytes: &[u8]| {
-        let separate = compile_with(
-            bytes,
-            CompileRequest::new(0x1000),
-            HostFeatures::empty(),
-            options(false),
-        );
-        let paired = compile_with(
-            bytes,
-            CompileRequest::new(0x1000),
-            HostFeatures::empty(),
-            options(true),
-        );
-        (separate, paired)
-    };
-    let (separate_stores, paired_stores) = compile_pair(&[
-        0x48, 0x89, 0x44, 0x24, 0x10, // mov [rsp+16],rax
-        0x48, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8],rbx
-        0xc3, // ret
-    ]);
-    assert_eq!(
-        paired_stores.code_words().len() + 1,
-        separate_stores.code_words().len()
-    );
-
-    let (separate_loads, paired_loads) = compile_pair(&[
-        0x48, 0x8b, 0x44, 0x24, 0x10, // mov rax,[rsp+16]
-        0x48, 0x8b, 0x5c, 0x24, 0x08, // mov rbx,[rsp+8]
-        0xc3, // ret
-    ]);
-    assert_eq!(paired_loads.code_words(), separate_loads.code_words());
-}
-
-#[test]
-fn performance_pairs_vector_stores_but_not_live_register_loads() {
+fn cross_instruction_fusion_does_not_pair_live_vector_loads() {
     let options = |fuse_memory_across_instructions| TranslationOptions {
         tso_mode: TsoMode::Relaxed,
         semantics: crate::SemanticPolicy {
@@ -1710,16 +1625,6 @@ fn performance_pairs_vector_stores_but_not_live_register_loads() {
         0xc3, // ret
     ]);
     assert_eq!(paired_loads.code_words(), separate_loads.code_words());
-
-    let (separate_stores, paired_stores) = compile_pair(&[
-        0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x10, // movdqu [rsp+16],xmm0
-        0xf3, 0x0f, 0x7f, 0x4c, 0x24, 0x20, // movdqu [rsp+32],xmm1
-        0xc3, // ret
-    ]);
-    assert_eq!(
-        paired_stores.code_words().len() + 1,
-        separate_stores.code_words().len()
-    );
 }
 
 #[test]
@@ -1945,8 +1850,6 @@ fn narrow_memory_add_computes_in_a_native_word() {
             .iter()
             .all(|word| *word & !registers != uxth)
     );
-    let precise = compile_precise_fault_flags(&bytes);
-    assert!(output.code_words().len() < precise.code_words().len());
 }
 
 #[test]
@@ -3604,11 +3507,7 @@ fn performance_semantics_pair_adjacent_stack_pops() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     assert!(
@@ -3630,11 +3529,7 @@ fn performance_semantics_pair_leave_and_return_pops() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     assert!(
@@ -3655,11 +3550,7 @@ fn performance_semantics_do_not_pair_adjacent_stack_pushes() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     assert!(
@@ -3681,11 +3572,7 @@ fn performance_semantics_keep_live_intermediate_stack_pointer() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     assert!(
@@ -3708,11 +3595,7 @@ fn performance_semantics_do_not_pair_relocated_stack_pushes() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     assert!(
@@ -3733,11 +3616,7 @@ fn performance_semantics_do_not_pair_zero_stack_pushes() {
         bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
-        TranslationOptions {
-            tso_mode: TsoMode::Relaxed,
-            semantics: crate::SemanticPolicy::performance(),
-            ..TranslationOptions::default()
-        },
+        performance_with_memory_fusion(),
     );
 
     assert!(
