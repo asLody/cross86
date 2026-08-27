@@ -151,6 +151,10 @@ struct CacheShard {
     entries: HashMap<CacheKey, Vec<CachedEntrypoint>>,
 }
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CacheShardSlot(RwLock<CacheShard>);
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PublishUnitResult {
     pub primary: CachedEntrypoint,
@@ -162,7 +166,7 @@ pub struct BlockCache {
     invalidation_lock: CacheInvalidationLock,
     publish_lock: SpinMutex<()>,
     compile_gates: Box<[CompileGate]>,
-    shards: Vec<RwLock<CacheShard>>,
+    shards: Vec<CacheShardSlot>,
     shard_mask: usize,
     units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
     unit_order: SpinMutex<UnitOrder>,
@@ -188,7 +192,7 @@ impl BlockCache {
     pub fn new(config: CacheConfig) -> Self {
         let shard_count = config.effective_shard_count();
         let shards = (0..shard_count)
-            .map(|_| RwLock::new(CacheShard::default()))
+            .map(|_| CacheShardSlot::default())
             .collect();
         let compile_gates = (0..COMPILE_GATE_COUNT)
             .map(|_| CompileGate::new())
@@ -267,7 +271,7 @@ impl BlockCache {
         key: CacheKey,
         inspect: impl FnOnce(Option<CachedEntrypoint>) -> R,
     ) -> R {
-        let shard = self.shards[self.shard_index(key)].read();
+        let shard = self.shards[self.shard_index(key)].0.read();
         let entry = shard
             .entries
             .get(&key)
@@ -277,7 +281,7 @@ impl BlockCache {
 
     #[must_use]
     pub fn lookup_direct_link_target(&self, key: CacheKey) -> Option<CachedEntrypoint> {
-        let shard = self.shards[self.shard_index(key)].read();
+        let shard = self.shards[self.shard_index(key)].0.read();
         shard
             .entries
             .get(&key)
@@ -289,7 +293,7 @@ impl BlockCache {
         &self,
         key: CacheKey,
     ) -> (Option<CachedEntrypoint>, Option<CachedEntrypoint>) {
-        let shard = self.shards[self.shard_index(key)].read();
+        let shard = self.shards[self.shard_index(key)].0.read();
         shard
             .entries
             .get(&key)
@@ -431,7 +435,7 @@ impl BlockCache {
                 guest_rip: new_entry.guest_start,
                 domain,
             };
-            let shard = self.shards[self.shard_index(key)].read();
+            let shard = self.shards[self.shard_index(key)].0.read();
             let Some(entries) = shard.entries.get(&key) else {
                 return;
             };
@@ -534,7 +538,7 @@ impl BlockCache {
                 guest_rip: entry.guest_start,
                 domain,
             };
-            let mut shard = self.shards[self.shard_index(key)].write();
+            let mut shard = self.shards[self.shard_index(key)].0.write();
             shard
                 .entries
                 .entry(key)
@@ -589,7 +593,7 @@ impl BlockCache {
         };
 
         for shard in &self.shards {
-            shard.write().entries.clear();
+            shard.0.write().entries.clear();
         }
         self.unit_order.lock().entries.clear();
         self.cover_pages.lock().clear();
@@ -749,7 +753,7 @@ impl BlockCache {
     #[must_use]
     #[inline]
     fn lookup_locked(&self, key: CacheKey) -> Option<CachedEntrypoint> {
-        let shard = self.shards[self.shard_index(key)].read();
+        let shard = self.shards[self.shard_index(key)].0.read();
         shard
             .entries
             .get(&key)
@@ -781,7 +785,7 @@ impl BlockCache {
         let record = units.remove(&unit_key)?;
         self.remove_cover_records_for_unit(record.domain, &record.unit);
         for key in &*record.entry_keys {
-            let mut shard = self.shards[self.shard_index(*key)].write();
+            let mut shard = self.shards[self.shard_index(*key)].0.write();
             let mut remove_key = false;
             if let Some(entries) = shard.entries.get_mut(key) {
                 entries.retain(|entry| entry.unit_guest_start != unit_key.guest_rip);
