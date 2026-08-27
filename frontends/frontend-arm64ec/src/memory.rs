@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use runtime::compile::{CodeImage, CodeSource, MemoryOrderOverride, StaticTarget};
+use runtime::compile::{CodeImage, CodeSource, GuestRange, MemoryOrderOverride, StaticTarget};
 use runtime::frontend::Frontend;
 use runtime::memory::{ExecutableRange, FrontendMemoryError, MemoryPerms};
 use spin::RwLock;
@@ -224,6 +224,10 @@ impl CodeSource for Arm64EcFrontend {
 
     fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
         crate::image_identity::query(guest_address)
+    }
+
+    fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
+        crate::image_identity::ranges_are_portable(image, ranges)
     }
 
     fn classify_static_target(&self, guest_rip: u64) -> StaticTarget {

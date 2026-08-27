@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use runtime::compile::{CodeImage, CodeImageId};
+use runtime::compile::{CodeImage, CodeImageId, GuestRange};
 use spin::RwLock;
 
 use crate::memory::{mapping_sequence, read_process_memory};
@@ -20,10 +20,15 @@ const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
 const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 
-#[derive(Copy, Clone)]
 struct CacheEntry {
     image: CodeImage,
+    executable_relocations: Vec<RelocationSite>,
     stamp: u64,
+}
+
+struct ScannedImage {
+    image: CodeImage,
+    executable_relocations: Vec<RelocationSite>,
 }
 
 struct ImageCache {
@@ -49,8 +54,9 @@ impl ImageCache {
         Some(self.entries[index].image)
     }
 
-    fn insert(&mut self, image: CodeImage) {
-        self.entries.retain(|entry| entry.image.base != image.base);
+    fn insert(&mut self, scanned: ScannedImage) {
+        self.entries
+            .retain(|entry| entry.image.base != scanned.image.base);
         if self.entries.len() == IMAGE_CACHE_CAPACITY {
             let victim = self
                 .entries
@@ -61,7 +67,38 @@ impl ImageCache {
             self.entries.swap_remove(victim);
         }
         let stamp = self.next_stamp();
-        self.entries.push(CacheEntry { image, stamp });
+        self.entries.push(CacheEntry {
+            image: scanned.image,
+            executable_relocations: scanned.executable_relocations,
+            stamp,
+        });
+    }
+
+    fn ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
+        let Some(entry) = self.entries.iter().find(|entry| entry.image == image) else {
+            return false;
+        };
+        let Some(image_len) = image.end.checked_sub(image.base) else {
+            return false;
+        };
+        ranges.iter().all(|range| {
+            let Some(start) = range.start.checked_sub(image.base) else {
+                return false;
+            };
+            let Some(end) = range.end.checked_sub(image.base) else {
+                return false;
+            };
+            if start >= end || end > image_len {
+                return false;
+            }
+            let first = entry.executable_relocations.partition_point(|site| {
+                u64::from(site.virtual_address).saturating_add(u64::from(site.width)) <= start
+            });
+            !entry
+                .executable_relocations
+                .get(first)
+                .is_some_and(|site| relocation_overlaps_range(*site, start, end))
+        })
     }
 
     fn invalidate(&mut self, range: Option<(u64, u64)>) {
@@ -99,6 +136,7 @@ struct RelocationSite {
 
 struct PeLayout {
     image_size: u32,
+    preferred_base: u64,
     relocations: Option<RelocationDirectory>,
     header: Vec<u8>,
     sections: Vec<Section>,
@@ -116,7 +154,7 @@ pub fn query(address: u64) -> Option<CodeImage> {
             continue;
         }
 
-        let image = scan_image(address)?;
+        let scanned = scan_image(address)?;
         if mapping_sequence() != sequence {
             continue;
         }
@@ -127,8 +165,8 @@ pub fn query(address: u64) -> Option<CodeImage> {
         if let Some(cached) = cache.find(address) {
             return Some(cached);
         }
-        cache.insert(image);
-        return Some(image);
+        cache.insert(scanned);
+        return cache.find(address);
     }
     None
 }
@@ -137,7 +175,13 @@ pub fn invalidate(range: Option<(u64, u64)>) {
     CACHE.write().invalidate(range);
 }
 
-fn scan_image(address: u64) -> Option<CodeImage> {
+pub fn ranges_are_portable(image: CodeImage, ranges: &[GuestRange]) -> bool {
+    let sequence = mapping_sequence();
+    let portable = CACHE.read().ranges_are_portable(image, ranges);
+    portable && mapping_sequence() == sequence
+}
+
+fn scan_image(address: u64) -> Option<ScannedImage> {
     let mapping = ntdll::query(usize::try_from(address).ok()?).ok()?;
     if mapping.kind != MEM_IMAGE || mapping.allocation_base.is_null() {
         return None;
@@ -151,6 +195,7 @@ fn scan_image(address: u64) -> Option<CodeImage> {
         return None;
     }
     let relocations = read_base_relocations(base, &layout)?;
+    let relocation_delta = base.wrapping_sub(layout.preferred_base);
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"cross86-pe-image-v2\0");
@@ -161,6 +206,7 @@ fn scan_image(address: u64) -> Option<CodeImage> {
     }
     let mut buffer = vec![0; HASH_CHUNK_BYTES];
     let mut executable_sections = 0_u32;
+    let mut executable_relocations = Vec::new();
     for section in layout
         .sections
         .iter()
@@ -174,25 +220,32 @@ fn scan_image(address: u64) -> Option<CodeImage> {
         {
             return None;
         }
-        // PE relocations inside guest code can alter data immediates as well as
-        // addresses used by control flow. The portable backend does not yet
-        // describe those decoded immediates, so cross-ASLR reuse must remain
-        // disabled for any executable section containing a relocation.
         let section_rva_end = section_end.checked_sub(base)?;
-        if relocations.iter().any(|site| {
+        executable_relocations.extend(relocations.iter().copied().filter(|site| {
             relocation_overlaps_range(*site, u64::from(section.virtual_address), section_rva_end)
-        }) {
-            return None;
-        }
+        }));
         hasher.update(&section.virtual_address.to_le_bytes());
         hasher.update(&section.mapped_size.to_le_bytes());
-        hash_executable_section(&mut hasher, &mut buffer, base, section, section_end)?;
+        hash_executable_section(
+            &mut hasher,
+            &mut buffer,
+            base,
+            section,
+            section_end,
+            &relocations,
+            relocation_delta,
+        )?;
         executable_sections = executable_sections.checked_add(1)?;
     }
     if executable_sections == 0 {
         return None;
     }
-    CodeImage::new(CodeImageId::new(*hasher.finalize().as_bytes()), base, end)
+    let image = CodeImage::new(CodeImageId::new(*hasher.finalize().as_bytes()), base, end)?;
+    executable_relocations.sort_unstable_by_key(|site| site.virtual_address);
+    Some(ScannedImage {
+        image,
+        executable_relocations,
+    })
 }
 
 fn relocation_overlaps_range(site: RelocationSite, start: u64, end: u64) -> bool {
@@ -207,15 +260,75 @@ fn hash_executable_section(
     base: u64,
     section: &Section,
     section_end: u64,
+    relocations: &[RelocationSite],
+    relocation_delta: u64,
 ) -> Option<()> {
     let section_rva_start = u64::from(section.virtual_address);
     let section_rva_end = section_end.checked_sub(base)?;
+    let first =
+        relocations.partition_point(|site| u64::from(site.virtual_address) < section_rva_start);
+    if first > 0 {
+        let previous = relocations[first - 1];
+        if u64::from(previous.virtual_address).checked_add(u64::from(previous.width))?
+            > section_rva_start
+        {
+            return None;
+        }
+    }
+    let last =
+        relocations.partition_point(|site| u64::from(site.virtual_address) < section_rva_end);
+    let sites = &relocations[first..last];
+    let mut site_index = 0;
     let mut cursor = section_rva_start;
     while cursor < section_rva_end {
-        let len = usize::try_from((section_rva_end - cursor).min(buffer.len() as u64)).ok()?;
+        let mut len = usize::try_from((section_rva_end - cursor).min(buffer.len() as u64)).ok()?;
+        let mut chunk_end = cursor.checked_add(len as u64)?;
+        for site in &sites[site_index..] {
+            let site_start = u64::from(site.virtual_address);
+            let site_end = site_start.checked_add(u64::from(site.width))?;
+            if site_start >= chunk_end {
+                break;
+            }
+            if site_end > chunk_end {
+                len = usize::try_from(site_start.checked_sub(cursor)?).ok()?;
+                chunk_end = site_start;
+                break;
+            }
+        }
+        if len == 0 {
+            return None;
+        }
         read_process_memory(base.checked_add(cursor)?, &mut buffer[..len]).ok()?;
+        while let Some(site) = sites.get(site_index) {
+            let site_start = u64::from(site.virtual_address);
+            let site_end = site_start.checked_add(u64::from(site.width))?;
+            if site_start < cursor || site_end > chunk_end {
+                break;
+            }
+            let offset = usize::try_from(site_start - cursor).ok()?;
+            normalize_relocation(
+                &mut buffer[offset..offset + usize::from(site.width)],
+                relocation_delta,
+            )?;
+            site_index += 1;
+        }
         hasher.update(&buffer[..len]);
-        cursor = cursor.checked_add(len as u64)?;
+        cursor = chunk_end;
+    }
+    (site_index == sites.len()).then_some(())
+}
+
+fn normalize_relocation(bytes: &mut [u8], delta: u64) -> Option<()> {
+    match bytes.len() {
+        4 => {
+            let value = u32::from_le_bytes(bytes.try_into().ok()?);
+            bytes.copy_from_slice(&value.wrapping_sub(delta as u32).to_le_bytes());
+        }
+        8 => {
+            let value = u64::from_le_bytes(bytes.try_into().ok()?);
+            bytes.copy_from_slice(&value.wrapping_sub(delta).to_le_bytes());
+        }
+        _ => return None,
     }
     Some(())
 }
@@ -286,9 +399,17 @@ fn parse_pe_layout(header: Vec<u8>) -> Option<PeLayout> {
     }
     let optional = pe_offset + 24;
     let magic = read_u16(&header, optional)?;
-    let (directory_count_offset, directory_table_offset) = match magic {
-        0x10b => (optional + 92, optional + 96),
-        0x20b => (optional + 108, optional + 112),
+    let (preferred_base, directory_count_offset, directory_table_offset) = match magic {
+        0x10b => (
+            u64::from(read_u32(&header, optional + 28)?),
+            optional + 92,
+            optional + 96,
+        ),
+        0x20b => (
+            read_u64(&header, optional + 24)?,
+            optional + 108,
+            optional + 112,
+        ),
         _ => return None,
     };
     let image_size = read_u32(&header, optional + 56)?;
@@ -329,6 +450,7 @@ fn parse_pe_layout(header: Vec<u8>) -> Option<PeLayout> {
     }
     Some(PeLayout {
         image_size,
+        preferred_base,
         relocations,
         header,
         sections,
@@ -413,6 +535,11 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
 }
 
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    Some(u64::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
 const fn ranges_overlap(left_start: u64, left_end: u64, right_start: u64, right_end: u64) -> bool {
     left_start < right_end && right_start < left_end
 }
@@ -428,8 +555,14 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         let second = CodeImage::new(CodeImageId::new([2; 32]), 0x4000, 0x5000)
             .unwrap_or_else(|| unreachable!());
-        cache.insert(first);
-        cache.insert(second);
+        cache.insert(ScannedImage {
+            image: first,
+            executable_relocations: Vec::new(),
+        });
+        cache.insert(ScannedImage {
+            image: second,
+            executable_relocations: Vec::new(),
+        });
         cache.invalidate(Some((0x2000, 0x2800)));
         assert!(cache.find(0x1800).is_none());
         assert_eq!(cache.find(0x4800), Some(second));
@@ -458,6 +591,7 @@ mod tests {
         header[section + 36..section + 40].copy_from_slice(&IMAGE_SCN_MEM_EXECUTE.to_le_bytes());
         let layout = parse_pe_layout(header).unwrap_or_else(|| panic!("PE layout did not parse"));
         assert_eq!(layout.image_size, 0x5000);
+        assert_eq!(layout.preferred_base, 0x0000_0001_4000_0000);
         assert_eq!(
             layout.relocations,
             Some(RelocationDirectory {
@@ -473,6 +607,22 @@ mod tests {
                 characteristics: IMAGE_SCN_MEM_EXECUTE,
             }]
         );
+    }
+
+    #[test]
+    fn relocation_normalization_removes_aslr_delta() {
+        let preferred32 = 0x1234_5678_u32;
+        let preferred64 = 0x0000_0001_4012_3456_u64;
+        let mut relocated32 = preferred32.wrapping_add(0x1000).to_le_bytes();
+        let mut relocated64 = preferred64.wrapping_add(0x2000_0000).to_le_bytes();
+
+        normalize_relocation(&mut relocated32, 0x1000)
+            .unwrap_or_else(|| panic!("HIGHLOW normalization failed"));
+        normalize_relocation(&mut relocated64, 0x2000_0000)
+            .unwrap_or_else(|| panic!("DIR64 normalization failed"));
+
+        assert_eq!(u32::from_le_bytes(relocated32), preferred32);
+        assert_eq!(u64::from_le_bytes(relocated64), preferred64);
     }
 
     #[test]
@@ -533,5 +683,41 @@ mod tests {
         assert!(!relocation_overlaps_range(before, 0x1000, 0x2000));
         assert!(relocation_overlaps_range(crossing, 0x1000, 0x2000));
         assert!(relocation_overlaps_range(inside, 0x1000, 0x2000));
+    }
+
+    #[test]
+    fn image_cache_rejects_only_ranges_covering_executable_relocations() {
+        let mut cache = ImageCache::new();
+        let image = CodeImage::new(CodeImageId::new([3; 32]), 0x1_0000, 0x1_4000)
+            .unwrap_or_else(|| unreachable!());
+        cache.insert(ScannedImage {
+            image,
+            executable_relocations: vec![RelocationSite {
+                virtual_address: 0x1120,
+                width: 8,
+            }],
+        });
+
+        assert!(cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: image.base + 0x1000,
+                end: image.base + 0x1100,
+            }]
+        ));
+        assert!(!cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: image.base + 0x111f,
+                end: image.base + 0x1130,
+            }]
+        ));
+        assert!(cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: image.base + 0x1200,
+                end: image.base + 0x1300,
+            }]
+        ));
     }
 }
