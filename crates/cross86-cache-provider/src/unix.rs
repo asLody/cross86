@@ -1,33 +1,28 @@
-use std::fmt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cross86_code_cache::{
-    ArtifactKey, CacheClient, OwnedAcquireResult, OwnedCacheLease, default_unix_socket_path,
-};
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};
+use cross86_code_cache::{CacheClient, Digest, default_unix_socket_path};
+use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache};
 
-const DEFAULT_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
+use crate::{ArtifactConnector, ClientArtifactCache};
 
 #[derive(Clone, Debug)]
 pub struct UnixArtifactCache {
-    socket: PathBuf,
-    acquire_wait: Duration,
+    inner: ClientArtifactCache<UnixConnector>,
 }
 
 impl UnixArtifactCache {
     #[must_use]
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
-            socket: socket.into(),
-            acquire_wait: DEFAULT_ACQUIRE_WAIT,
+            inner: ClientArtifactCache::new(UnixConnector::new(socket)),
         }
     }
 
     #[must_use]
     pub fn with_acquire_wait(mut self, wait: Duration) -> Self {
-        self.acquire_wait = wait;
+        self.inner = self.inner.with_acquire_wait(wait);
         self
     }
 
@@ -38,43 +33,34 @@ impl UnixArtifactCache {
 
     #[must_use]
     pub fn socket(&self) -> &std::path::Path {
-        &self.socket
+        &self.inner.connector().socket
     }
 }
 
 impl ArtifactCache for UnixArtifactCache {
-    fn acquire(&self, key: ArtifactKey) -> ArtifactAcquire {
-        let Some(client) = CacheClient::connect_if_available(&self.socket, key.namespace.digest())
-        else {
-            return ArtifactAcquire::Unavailable;
-        };
-        match client.acquire_owned(key.digest(), self.acquire_wait) {
-            Ok(OwnedAcquireResult::Hit(artifact)) => ArtifactAcquire::Hit(artifact.bytes),
-            Ok(OwnedAcquireResult::Lease(lease)) => {
-                ArtifactAcquire::Lease(Box::new(UnixArtifactLease { lease }))
-            }
-            Ok(OwnedAcquireResult::Pending { .. }) | Err(_) => ArtifactAcquire::Unavailable,
+    fn acquire(&self, key: cross86_code_cache::ArtifactKey) -> ArtifactAcquire {
+        self.inner.acquire(key)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct UnixConnector {
+    socket: PathBuf,
+}
+
+impl UnixConnector {
+    fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
         }
     }
 }
 
-struct UnixArtifactLease {
-    lease: OwnedCacheLease<UnixStream>,
-}
+impl ArtifactConnector for UnixConnector {
+    type Stream = UnixStream;
 
-impl fmt::Debug for UnixArtifactLease {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnixArtifactLease")
-            .field("key", &self.lease.key())
-            .field("ttl", &self.lease.ttl())
-            .finish()
-    }
-}
-
-impl ArtifactLease for UnixArtifactLease {
-    fn publish(self: Box<Self>, artifact: Vec<u8>) {
-        let Self { lease } = *self;
-        let _ = lease.publish(artifact);
+    fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>> {
+        CacheClient::connect_if_available(&self.socket, namespace)
     }
 }
 
@@ -83,8 +69,9 @@ mod tests {
     use super::*;
     use cross86_code_cache::{
         ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-        ArtifactNamespace, CacheService, Digest, GuestMode, ServiceConfig,
+        ArtifactKey, ArtifactNamespace, CacheService, Digest, GuestMode, ServiceConfig,
     };
+    use std::fmt;
     use std::fs;
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;

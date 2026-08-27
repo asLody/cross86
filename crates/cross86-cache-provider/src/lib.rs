@@ -1,10 +1,16 @@
 //! Runtime adapter for the cross86 compiled-artifact cache service.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![allow(missing_docs)]
 
-#[cfg(unix)]
+extern crate alloc;
+
+mod client;
+
+#[cfg(all(feature = "std", unix))]
 mod unix;
 
-#[cfg(unix)]
+pub use client::{ArtifactConnector, ClientArtifactCache};
+#[cfg(all(feature = "std", unix))]
 pub use unix::UnixArtifactCache;

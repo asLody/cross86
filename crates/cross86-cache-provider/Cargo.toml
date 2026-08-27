@@ -6,8 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["std"]
+std = ["cross86-code-cache/std"]
+
 [dependencies]
-cross86-code-cache = { path = "../cross86-code-cache" }
+cross86-code-cache = { path = "../cross86-code-cache", default-features = false }
 runtime = { path = "../runtime" }
 
 [lints]
