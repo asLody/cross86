@@ -590,6 +590,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "cross86-code-cache",
  "hashbrown",
  "libc",
  "libm",

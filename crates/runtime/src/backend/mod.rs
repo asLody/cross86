@@ -813,6 +813,28 @@ pub trait Compiler: Sync {
         self.compile_in(request, code, context)
     }
 
+    /// Compatibility namespace for portable artifacts produced by this backend.
+    #[inline]
+    fn cache_namespace(
+        &self,
+        _guest_mode: GuestMode,
+        _context: TranslationContext,
+    ) -> Option<cross86_code_cache::ArtifactNamespace> {
+        None
+    }
+
+    /// Serialize one cacheable output before process-local publication consumes it.
+    #[inline]
+    fn encode_cache_artifact(&self, _output: &Self::Output, _image: CodeImage) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Reconstruct an output for this process from a portable artifact.
+    #[inline]
+    fn decode_cache_artifact(&self, _artifact: &[u8], _image: CodeImage) -> Option<Self::Output> {
+        None
+    }
+
     /// Classify guest state that affects generated code but is not part of the
     /// frontend guest mode.
     #[inline]
@@ -930,6 +952,25 @@ where
         context: TranslationContext,
     ) -> Result<Self::Output, Self::Error> {
         B::compile_cacheable_in(self.as_ref(), request, code, context)
+    }
+
+    #[inline]
+    fn cache_namespace(
+        &self,
+        guest_mode: GuestMode,
+        context: TranslationContext,
+    ) -> Option<cross86_code_cache::ArtifactNamespace> {
+        B::cache_namespace(self.as_ref(), guest_mode, context)
+    }
+
+    #[inline]
+    fn encode_cache_artifact(&self, output: &Self::Output, image: CodeImage) -> Option<Vec<u8>> {
+        B::encode_cache_artifact(self.as_ref(), output, image)
+    }
+
+    #[inline]
+    fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
+        B::decode_cache_artifact(self.as_ref(), artifact, image)
     }
 
     #[inline]

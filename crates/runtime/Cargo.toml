@@ -10,6 +10,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+cross86-code-cache = { path = "../cross86-code-cache", default-features = false }
 hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
 serde = { workspace = true, features = ["alloc", "derive"] }
 libc = "0.2"

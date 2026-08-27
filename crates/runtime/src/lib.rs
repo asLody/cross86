@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod artifact_cache;
 mod backend;
 mod block;
 mod cache;

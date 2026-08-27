@@ -1,14 +1,16 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
+use alloc::vec::Vec;
 use core::mem;
 use runtime::compile::Compiler;
-use runtime::compile::{CompileRequest, TranslationContext};
+use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
 use runtime::code::CompiledBlock;
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
 use runtime::execution::{Backend, ExitTag, LinkExit};
 use runtime::fault::{ExceptionCause, ExecutionFault, SynchronousFault, TrapVector};
+use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
 
 use super::{Aarch64Backend, BackendError};
@@ -45,6 +47,22 @@ impl Compiler for Aarch64Backend {
     ) -> Result<Self::Output, Self::Error> {
         self.compiler()
             .compile_cacheable_in(request, source, context)
+    }
+
+    fn cache_namespace(
+        &self,
+        guest_mode: GuestMode,
+        context: TranslationContext,
+    ) -> Option<cross86_code_cache::ArtifactNamespace> {
+        Aarch64Backend::cache_namespace(self, guest_mode, context)
+    }
+
+    fn encode_cache_artifact(&self, output: &Self::Output, image: CodeImage) -> Option<Vec<u8>> {
+        output.encode_cache_artifact(image).ok()
+    }
+
+    fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
+        Aarch64CompileOutput::decode_cache_artifact(artifact, image).ok()
     }
 
     fn context(&self, _guest_context: &GuestContext) -> TranslationContext {
