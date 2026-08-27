@@ -340,6 +340,7 @@ dependencies = [
  "runtime",
  "spin 0.10.0",
  "windows-aarch64",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

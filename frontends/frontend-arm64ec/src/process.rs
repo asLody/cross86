@@ -11,6 +11,8 @@ use cross86_config::{
     ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramIdentity, ProgramPlatform,
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
+use runtime::compile::TranslationContext;
+use runtime::frontend::GuestMode;
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 
@@ -77,6 +79,9 @@ pub fn initialize() -> &'static Process {
             backend = backend.with_compile_observer(observer);
         }
         let backend = Arc::new(backend);
+        let artifact_cache = backend
+            .cache_namespace(GuestMode::X86_64, TranslationContext::BASELINE)
+            .and_then(|_| crate::cache_service::connect());
         let code_heap = CodeHeap::new(config.code_heap, platform);
         let mut engine = Engine::new(
             Arc::clone(&backend),
@@ -84,7 +89,9 @@ pub fn initialize() -> &'static Process {
             config.engine,
             code_heap,
         );
-        engine = engine.with_artifact_cache(Arc::new(crate::cache_service::connect()));
+        if let Some(cache) = artifact_cache {
+            engine = engine.with_artifact_cache(Arc::new(cache));
+        }
         engine.set_cpuid_helper(cross86_cpuid_helper);
         let cpuid = CpuidTable::new(features, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);

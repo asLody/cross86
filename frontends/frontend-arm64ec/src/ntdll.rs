@@ -452,6 +452,14 @@ pub fn main_module_path() -> Option<Vec<u16>> {
     unicode_string(unsafe { &(*entry).full_dll_name })
 }
 
+pub(crate) fn module_path_for_address(address: *const c_void) -> Option<Vec<u16>> {
+    let mut entry: *const LdrDataTableEntry = ptr::null();
+    if unsafe { LdrFindEntryForAddress(address, &mut entry) } < 0 || entry.is_null() {
+        return None;
+    }
+    unicode_string(unsafe { &(*entry).full_dll_name })
+}
+
 pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFileError> {
     let path = nt_path(path).ok_or(ReadFileError::InvalidPath)?;
     let length = u16::try_from(
@@ -663,6 +671,14 @@ pub struct OwnedHandle(*mut c_void);
 impl OwnedHandle {
     pub fn raw(&self) -> *mut c_void {
         self.0
+    }
+}
+
+pub(crate) fn close_handle(handle: *mut c_void) {
+    if !handle.is_null() {
+        unsafe {
+            NtClose(handle);
+        }
     }
 }
 
