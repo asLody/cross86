@@ -388,7 +388,10 @@ fn performance_x87_forwards_self_loop_arithmetic_within_the_block() {
             CompileRequest::new(0x1000),
             HostFeatures::empty(),
             TranslationOptions {
-                interrupt_polling,
+                runtime_capabilities: crate::RuntimeCapabilities {
+                    interrupt_polling,
+                    ..crate::RuntimeCapabilities::default()
+                },
                 semantics: crate::SemanticPolicy {
                     deliver_pending_x87_exceptions: false,
                     track_x87_exception_status: false,
@@ -615,7 +618,10 @@ fn interrupt_poll_is_emitted_at_the_primary_entry() {
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
         TranslationOptions {
-            interrupt_polling: true,
+            runtime_capabilities: crate::RuntimeCapabilities {
+                interrupt_polling: true,
+                ..crate::RuntimeCapabilities::default()
+            },
             ..TranslationOptions::default()
         },
     );
@@ -648,7 +654,10 @@ fn interrupt_poll_is_emitted_at_an_internal_backedge_target() {
         }),
         HostFeatures::empty(),
         TranslationOptions {
-            interrupt_polling: true,
+            runtime_capabilities: crate::RuntimeCapabilities {
+                interrupt_polling: true,
+                ..crate::RuntimeCapabilities::default()
+            },
             ..TranslationOptions::default()
         },
     );
@@ -1283,7 +1292,10 @@ fn dynamic_unaligned_tso_patch_option_controls_unknown_alignment() {
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
         TranslationOptions {
-            dynamic_unaligned_tso_patches: false,
+            runtime_capabilities: crate::RuntimeCapabilities {
+                dynamic_unaligned_tso_patches: false,
+                ..crate::RuntimeCapabilities::default()
+            },
             ..TranslationOptions::default()
         },
     );
@@ -1317,7 +1329,10 @@ fn disabled_dynamic_unaligned_tso_patches_use_atomic_helper() {
         CompileRequest::new(0x1000),
         HostFeatures::LSE,
         TranslationOptions {
-            dynamic_unaligned_tso_patches: false,
+            runtime_capabilities: crate::RuntimeCapabilities {
+                dynamic_unaligned_tso_patches: false,
+                ..crate::RuntimeCapabilities::default()
+            },
             ..TranslationOptions::default()
         },
     );
@@ -2675,7 +2690,10 @@ fn heap_callret_stack_push_checks_its_lower_bound() {
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
         TranslationOptions {
-            callret_guard_pages: true,
+            runtime_capabilities: crate::RuntimeCapabilities {
+                callret_guard_pages: true,
+                ..crate::RuntimeCapabilities::default()
+            },
             ..TranslationOptions::default()
         },
     );

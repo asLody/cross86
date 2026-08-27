@@ -127,9 +127,12 @@ impl Process {
 
 fn translation_options() -> TranslationOptions {
     let options = TranslationOptions {
-        interrupt_polling: true,
+        runtime_capabilities: backend_aarch64::RuntimeCapabilities {
+            dynamic_unaligned_tso_patches: false,
+            interrupt_polling: true,
+            ..backend_aarch64::RuntimeCapabilities::default()
+        },
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
-        dynamic_unaligned_tso_patches: false,
         semantics: backend_aarch64::SemanticPolicy::precise(),
         ..TranslationOptions::default()
     };

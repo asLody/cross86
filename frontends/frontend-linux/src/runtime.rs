@@ -85,7 +85,7 @@ impl LinuxRuntime {
         code_heap_config: CodeHeapConfig,
         observer: Option<Arc<dyn CompileObserver>>,
     ) -> Self {
-        translation_options.callret_guard_pages = true;
+        translation_options.runtime_capabilities.callret_guard_pages = true;
         let platform = linux_code_heap_platform();
         let mut backend = Aarch64Backend::new(host_features, translation_options, platform);
         if let Some(observer) = observer.as_ref() {

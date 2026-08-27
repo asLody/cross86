@@ -274,10 +274,13 @@ fn translation_options() -> TranslationOptions {
     };
     let options = TranslationOptions {
         tsc: configured_tsc_clock(),
-        interrupt_polling: true,
+        runtime_capabilities: backend_aarch64::RuntimeCapabilities {
+            callret_guard_pages: true,
+            interrupt_polling: true,
+            ..backend_aarch64::RuntimeCapabilities::default()
+        },
         software_interrupt_abi: SoftwareInterruptAbi::Windows,
         string_fault_semantics: StringFaultSemantics::Windows,
-        callret_guard_pages: true,
         semantics,
         ..TranslationOptions::default()
     };

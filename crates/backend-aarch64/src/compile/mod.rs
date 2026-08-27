@@ -100,7 +100,10 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.context.host_features(),
             self.context.translation_options().fp_accuracy,
             self.context.translation_options().x87_precision,
-            self.context.translation_options().interrupt_polling,
+            self.context
+                .translation_options()
+                .runtime_capabilities
+                .interrupt_polling,
             self.context.translation_options().string_fault_semantics,
             self.context.register_constraints(),
         )
@@ -116,6 +119,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         .with_dynamic_unaligned_tso_patches(
             self.context
                 .translation_options()
+                .runtime_capabilities
                 .dynamic_unaligned_tso_patches,
         )
         .with_x87_exception_status(
@@ -147,7 +151,10 @@ impl<'ctx> BlockCompiler<'ctx> {
             request,
             &decoded,
             guard,
-            self.context.translation_options().callret_guard_pages,
+            self.context
+                .translation_options()
+                .runtime_capabilities
+                .callret_guard_pages,
             decode_frontend,
         )?;
         let lowered_at = read_counter(timed);
@@ -255,7 +262,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 observed_imul_parity: options.semantics.observed_imul_parity,
                 deliver_pending_x87_exceptions: options.semantics.deliver_pending_x87_exceptions,
                 strict_simd_alignment: options.strict_simd_alignment,
-                interrupt_polling: options.interrupt_polling,
+                interrupt_polling: options.runtime_capabilities.interrupt_polling,
                 software_interrupt_abi: match options.software_interrupt_abi {
                     crate::SoftwareInterruptAbi::Linux => x86_lifter::SoftwareInterruptAbi::Linux,
                     crate::SoftwareInterruptAbi::Windows => {

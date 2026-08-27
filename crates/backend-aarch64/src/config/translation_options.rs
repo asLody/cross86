@@ -262,6 +262,28 @@ impl ExperimentalCodegenOptions {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeCapabilities {
+    /// The runtime provides a guard page below each call/return stack.
+    pub callret_guard_pages: bool,
+    /// Generated AcqRel accesses may patch alignment faults into cold fallbacks.
+    pub dynamic_unaligned_tso_patches: bool,
+    /// The runtime consumes cooperative interrupt polls at entries and backedges.
+    pub interrupt_polling: bool,
+}
+
+impl RuntimeCapabilities {
+    #[must_use]
+    #[inline]
+    pub const fn default() -> Self {
+        Self {
+            callret_guard_pages: false,
+            dynamic_unaligned_tso_patches: true,
+            interrupt_polling: false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TranslationOptions {
     /// Software memory-ordering strategy used when host hardware TSO is unavailable or disabled.
     pub tso_mode: TsoMode,
@@ -288,23 +310,12 @@ pub struct TranslationOptions {
     /// operands are actually aligned, avoiding a branch-heavy check in hot
     /// memcpy/memset loops.
     pub strict_simd_alignment: bool,
-    /// The runtime provides a guard page below each call/return stack, so the
-    /// generated push path can recover stack exhaustion through the host fault
-    /// handler instead of checking its lower bound on every guest call.
-    pub callret_guard_pages: bool,
-    /// Let scalar AcqRel accesses with unknown runtime alignment start on the
-    /// acquire/release fast path and patch themselves after a host alignment
-    /// fault. Frontends without a generated-code host-fault path must disable
-    /// this and emit the barriered sequence up front.
-    pub dynamic_unaligned_tso_patches: bool,
-    /// Emit cooperative interrupt polls at externally visible entries and
-    /// control-flow backedges.
-    pub interrupt_polling: bool,
     /// Operating-system ABI assigned to legacy software-interrupt syscall
     /// entry points such as Linux `int 0x80` and Windows `int 0x2e`.
     pub software_interrupt_abi: SoftwareInterruptAbi,
     /// Guest-visible progress published when a REP string operation faults.
     pub string_fault_semantics: StringFaultSemantics,
+    pub runtime_capabilities: RuntimeCapabilities,
     pub experimental_codegen: ExperimentalCodegenOptions,
     pub semantics: SemanticPolicy,
 }
@@ -349,11 +360,9 @@ impl TranslationOptions {
             pause_mode: PauseMode::Ignore,
             tsc: TscClock::raw(),
             strict_simd_alignment: false,
-            callret_guard_pages: false,
-            dynamic_unaligned_tso_patches: true,
-            interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
             string_fault_semantics: StringFaultSemantics::Architectural,
+            runtime_capabilities: RuntimeCapabilities::default(),
             experimental_codegen: ExperimentalCodegenOptions::default(),
             semantics: SemanticPolicy::default(),
         }

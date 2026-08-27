@@ -441,7 +441,7 @@ fn run(cli: Cli) -> Result<(), String> {
         ..backend_aarch64::TranslationOptions::default()
     };
     translation_options.semantics.precise_faults = cli.precise_faults;
-    translation_options.interrupt_polling = cli.interrupt_polling;
+    translation_options.runtime_capabilities.interrupt_polling = cli.interrupt_polling;
     let mut backend = Aarch64Backend::new(
         host_features,
         translation_options,

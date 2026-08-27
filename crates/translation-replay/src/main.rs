@@ -953,8 +953,11 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             aux: config.tsc_aux,
         },
         strict_simd_alignment: config.strict_simd_alignment,
-        callret_guard_pages: config.callret_guard_pages,
-        interrupt_polling: config.interrupt_polling,
+        runtime_capabilities: backend_aarch64::RuntimeCapabilities {
+            callret_guard_pages: config.callret_guard_pages,
+            interrupt_polling: config.interrupt_polling,
+            ..backend_aarch64::RuntimeCapabilities::default()
+        },
         software_interrupt_abi: match config.software_interrupt_abi {
             0 => SoftwareInterruptAbi::Linux,
             1 => SoftwareInterruptAbi::Windows,

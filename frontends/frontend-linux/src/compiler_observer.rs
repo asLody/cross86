@@ -330,8 +330,8 @@ impl CompilerObserver {
                 fuse_memory_across_instructions: options
                     .experimental_codegen
                     .cross_instruction_memory_fusion,
-                callret_guard_pages: options.callret_guard_pages,
-                interrupt_polling: options.interrupt_polling,
+                callret_guard_pages: options.runtime_capabilities.callret_guard_pages,
+                interrupt_polling: options.runtime_capabilities.interrupt_polling,
                 software_interrupt_abi: options.software_interrupt_abi as u8,
                 counter_hz: options.tsc.counter_hz,
                 guest_hz: options.tsc.guest_hz,
