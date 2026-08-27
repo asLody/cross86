@@ -605,18 +605,13 @@ impl LiftCtx<'_, '_> {
         )
     }
 
+    // Stack accesses rely on the faulting memory operation instead of a separate
+    // canonical-address predicate on every push, pop, call, and return.
     pub(super) fn push_value(&mut self, value: ValueId, ty: Type) -> Result<ValueId, LiftError> {
         let sp = stack_view(self.mode)?;
         let old_sp = self.state.read_gpr(self.block, self.source, sp)?;
         let size = access_size(ty);
         let access = self.memory_access(size)?;
-        if self.mode == GuestMode::X86_64 {
-            let step = self
-                .block
-                .immediate(self.source, sp.ty(), u64::from(size.bytes()))?;
-            let store_address = self.block.sub(self.source, old_sp, step, sp.ty())?;
-            self.check_canonical_stack_address(store_address)?;
-        }
         let [new_sp, stored_value] = self
             .block
             .push(self.source, value, old_sp, access)?
@@ -642,7 +637,6 @@ impl LiftCtx<'_, '_> {
     pub(super) fn pop_value(&mut self, ty: Type, extra: u64) -> Result<ValueId, LiftError> {
         let sp = stack_view(self.mode)?;
         let old_sp = self.state.read_gpr(self.block, self.source, sp)?;
-        self.check_canonical_stack_address(old_sp)?;
         let access = self.memory_access(access_size(ty))?;
         let results = self.block.pop(self.source, old_sp, ty, access)?;
         let (mut new_sp, value) = (results[0], results[1]);
@@ -661,27 +655,6 @@ impl LiftCtx<'_, '_> {
             8 => Ok(Type::I64),
             _ => self.unsupported(),
         }
-    }
-
-    fn check_canonical_stack_address(&mut self, address: ValueId) -> Result<(), LiftError> {
-        if self.mode != GuestMode::X86_64 {
-            return Ok(());
-        }
-
-        let shift = self.block.immediate(self.source, Type::I64, 16)?;
-        let low_48 = self
-            .block
-            .shift_left(self.source, address, shift, Type::I64)?;
-        let canonical = self
-            .block
-            .shift_right_signed(self.source, low_48, shift, Type::I64)?;
-        let noncanonical = self.icmp(canonical, address, aarch64_ir::NzcvCondition::NotEqual)?;
-        self.block.trap_if(
-            self.source,
-            noncanonical,
-            aarch64_ir::TrapKind::StackSegment { error_code: 0 },
-        )?;
-        Ok(())
     }
 }
 
@@ -793,35 +766,18 @@ mod tests {
     }
 
     #[test]
-    fn x64_ret_checks_stack_address_before_pop() {
-        let ir = lift_single(GuestMode::X86_64, 64, &[0xc3]);
-        let mut saw_stack_segment_trap = false;
-
-        for (_, instruction) in ir.instructions() {
-            match instruction.opcode() {
-                Opcode::TrapIf => {
-                    saw_stack_segment_trap |= TrapKind::decode(instruction.aux())
-                        == Some(TrapKind::StackSegment { error_code: 0 });
-                }
-                Opcode::Pop => {
-                    assert!(saw_stack_segment_trap, "RET pop must be protected by #SS");
-                    return;
-                }
-                _ => {}
-            }
+    fn ret_relies_on_the_pop_memory_fault() {
+        for (mode, bitness) in [(GuestMode::X86, 32), (GuestMode::X86_64, 64)] {
+            let ir = lift_single(mode, bitness, &[0xc3]);
+            assert!(
+                ir.instructions()
+                    .any(|(_, instruction)| instruction.opcode() == Opcode::Pop)
+            );
+            assert!(!ir.instructions().any(|(_, instruction)| {
+                instruction.opcode() == Opcode::TrapIf
+                    && TrapKind::decode(instruction.aux())
+                        == Some(TrapKind::StackSegment { error_code: 0 })
+            }));
         }
-
-        panic!("RET must lower through Pop");
-    }
-
-    #[test]
-    fn x86_ret_does_not_emit_canonical_stack_check() {
-        let ir = lift_single(GuestMode::X86, 32, &[0xc3]);
-
-        assert!(!ir.instructions().any(|(_, instruction)| {
-            instruction.opcode() == Opcode::TrapIf
-                && TrapKind::decode(instruction.aux())
-                    == Some(TrapKind::StackSegment { error_code: 0 })
-        }));
     }
 }
