@@ -186,11 +186,11 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
             guest_rip,
             domain: self.engine.domain_for_context(guest_mode, context),
         };
-        let entry = self.engine.cache.lookup_direct_link_target(key);
-        if let Some(entry) = entry {
+        let (entry, direct) = self.engine.cache.lookup_with_direct_link_target(key);
+        if let Some(entry) = direct {
             return Ok(Some(entry.block));
         }
-        if self.engine.cache.lookup(key).is_some() {
+        if entry.is_some() {
             // This guest RIP already has an exact cache-only entry. Recompiling
             // cannot make an indirect trampoline linkable; its primary access
             // policy is determined by the translated control flow. Let the

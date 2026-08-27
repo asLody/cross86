@@ -236,6 +236,18 @@ impl BlockCache {
             .and_then(|entries| preferred_direct_link_entry(key, entries))
     }
 
+    #[must_use]
+    pub(crate) fn lookup_with_direct_link_target(
+        &self,
+        key: CacheKey,
+    ) -> (Option<CachedEntrypoint>, Option<CachedEntrypoint>) {
+        let shard = self.shards[self.shard_index(key)].read();
+        shard
+            .entries
+            .get(&key)
+            .map_or((None, None), |entries| preferred_entries(key, entries))
+    }
+
     pub(crate) fn lookup_preferred_existing_candidate(
         &self,
         domain: CacheDomain,
@@ -849,7 +861,17 @@ fn compare_cover_records(a: &CoverRecord, b: &CoverRecord) -> Ordering {
 #[must_use]
 #[inline]
 fn preferred_lookup_entry(key: CacheKey, entries: &[CachedEntrypoint]) -> Option<CachedEntrypoint> {
+    preferred_entries(key, entries).0
+}
+
+#[must_use]
+#[inline]
+fn preferred_entries(
+    key: CacheKey,
+    entries: &[CachedEntrypoint],
+) -> (Option<CachedEntrypoint>, Option<CachedEntrypoint>) {
     let mut best = None;
+    let mut direct = None;
     for &candidate in entries {
         if candidate.block.guest_start != key.guest_rip {
             continue;
@@ -860,8 +882,17 @@ fn preferred_lookup_entry(key: CacheKey, entries: &[CachedEntrypoint]) -> Option
         {
             best = Some(candidate);
         }
+        if candidate.block.is_direct_link_target()
+            && direct
+                .map(|current: CachedEntrypoint| {
+                    candidate.block.is_preferred_entry_over(current.block)
+                })
+                .unwrap_or(true)
+        {
+            direct = Some(candidate);
+        }
     }
-    best
+    (best, direct)
 }
 
 #[must_use]
@@ -870,20 +901,7 @@ fn preferred_direct_link_entry(
     key: CacheKey,
     entries: &[CachedEntrypoint],
 ) -> Option<CachedEntrypoint> {
-    let mut best = None;
-    for &candidate in entries {
-        if candidate.block.guest_start != key.guest_rip || !candidate.block.is_direct_link_target()
-        {
-            continue;
-        }
-        if best
-            .map(|current: CachedEntrypoint| candidate.block.is_preferred_entry_over(current.block))
-            .unwrap_or(true)
-        {
-            best = Some(candidate);
-        }
-    }
-    best
+    preferred_entries(key, entries).1
 }
 
 #[inline]
