@@ -370,8 +370,10 @@ impl Compiler for MockBackend {
 
 static ARTIFACT_CODE: [u8; 2] = [0x90, 0xc3];
 
-#[derive(Copy, Clone, Debug, Default)]
-struct ArtifactFrontend;
+#[derive(Copy, Clone, Debug)]
+struct ArtifactFrontend {
+    portable_artifacts: bool,
+}
 
 impl CodeSource for ArtifactFrontend {
     fn query_executable_range(
@@ -397,6 +399,14 @@ impl CodeSource for ArtifactFrontend {
             base + ARTIFACT_CODE.len() as u64,
         )?;
         image.contains(guest_address).then_some(image)
+    }
+
+    fn cache_artifact_ranges_are_portable(
+        &self,
+        _image: CodeImage,
+        _ranges: &[GuestRange],
+    ) -> bool {
+        self.portable_artifacts
     }
 }
 
@@ -1186,13 +1196,24 @@ fn artifact_engine(
     Arc<ArtifactState>,
     Arc<TestArtifactCache>,
 ) {
+    artifact_engine_with_portability(mode, true)
+}
+
+fn artifact_engine_with_portability(
+    mode: ArtifactCacheMode,
+    portable_artifacts: bool,
+) -> (
+    Engine<ArtifactBackend, ArtifactFrontend>,
+    Arc<ArtifactState>,
+    Arc<TestArtifactCache>,
+) {
     let state = Arc::new(ArtifactState::default());
     let cache = Arc::new(TestArtifactCache::new(mode, Arc::clone(&state)));
     let engine = Engine::new(
         ArtifactBackend {
             state: Arc::clone(&state),
         },
-        ArtifactFrontend,
+        ArtifactFrontend { portable_artifacts },
         EngineConfig::default().with_domain(CacheDomain::new(
             EnvironmentId::from_tag(*b"TEST"),
             GuestMode::X86_64,
@@ -1251,6 +1272,37 @@ fn portable_artifact_lease_publishes_only_after_local_registration() {
             .as_slice(),
         b"portable-artifact"
     );
+}
+
+#[test]
+fn nonportable_artifact_hit_falls_back_to_local_compilation() {
+    let (engine, state, _cache) = artifact_engine_with_portability(
+        ArtifactCacheMode::Hit(b"portable-artifact".to_vec()),
+        false,
+    );
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("nonportable artifact fallback failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn nonportable_compilation_aborts_remote_artifact_lease() {
+    let (engine, state, _cache) = artifact_engine_with_portability(ArtifactCacheMode::Lease, false);
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("nonportable artifact compile failed: {error:?}"));
+
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+    assert_eq!(state.aborted_leases.load(Ordering::Relaxed), 1);
 }
 
 #[test]

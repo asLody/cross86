@@ -551,6 +551,21 @@ pub trait CodeSource: Sync {
         None
     }
 
+    /// Return whether every decoded guest-code range can be reused in another
+    /// process that maps the same image at a different address.
+    ///
+    /// Frontends override this for loader-relocated or otherwise process-local
+    /// instruction bytes. The runtime checks both imported and newly compiled
+    /// artifacts, after the backend has reported the complete covered ranges.
+    #[inline]
+    fn cache_artifact_ranges_are_portable(
+        &self,
+        _image: CodeImage,
+        _ranges: &[GuestRange],
+    ) -> bool {
+        true
+    }
+
     /// Classify a statically known control-flow target.
     ///
     /// Most frontends translate every guest target. Hybrid frontends can mark

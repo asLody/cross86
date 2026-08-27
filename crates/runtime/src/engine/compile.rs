@@ -11,7 +11,7 @@ use crate::backend::{
     Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
     ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
-use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
+use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId};
 use crate::cache::{CacheKey, CacheStamp};
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
@@ -84,6 +84,11 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     #[inline]
     fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
         self.inner.code_image(guest_address)
+    }
+
+    #[inline]
+    fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
+        self.inner.cache_artifact_ranges_are_portable(image, ranges)
     }
 
     #[inline]
@@ -177,24 +182,36 @@ where
             Some((ArtifactAcquire::Hit(bytes), image)) => {
                 Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
                 if let Some(output) = self.backend.decode_cache_artifact(&bytes, image) {
-                    return Ok((output, None));
+                    if source.cache_artifact_ranges_are_portable(image, output.covered_ranges()) {
+                        return Ok((output, None));
+                    }
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+                } else {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
                 }
-                Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
             }
             Some((ArtifactAcquire::Lease(lease), image)) => {
                 Cross86Telemetry.increment(&Cross86Telemetry.artifact_leases);
                 let output = self
                     .backend
                     .compile_cacheable_in(request, source, context)?;
-                let pending = match self.backend.encode_cache_artifact(&output, image) {
-                    Some(bytes) => Some(PendingArtifact {
-                        lease: Some(lease),
-                        bytes,
-                    }),
-                    None => {
-                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
-                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
-                        None
+                let pending = if !source
+                    .cache_artifact_ranges_are_portable(image, output.covered_ranges())
+                {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+                    None
+                } else {
+                    match self.backend.encode_cache_artifact(&output, image) {
+                        Some(bytes) => Some(PendingArtifact {
+                            lease: Some(lease),
+                            bytes,
+                        }),
+                        None => {
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+                            None
+                        }
                     }
                 };
                 return Ok((output, pending));
