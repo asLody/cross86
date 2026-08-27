@@ -1265,7 +1265,8 @@ impl<C: AllocClass> RegisterFile<C> {
         active: ActiveValue,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
-        let pending_same_source_fault = state.current_source_has_pending_fault();
+        let pending_same_source_fault = state.current_source_has_pending_fault()
+            && !state.current_result_is_static_read(active.value);
         if !pending_same_source_fault
             && let Some(register) = self.preferred_register(state, active.value)
         {
@@ -1752,6 +1753,18 @@ impl AllocationState<'_> {
                 ValueDef::Instruction { inst, .. } => Some(inst) == self.current_inst,
                 ValueDef::Alias { .. } => false,
             })
+    }
+
+    fn current_result_is_static_read(&self, value: ValueId) -> bool {
+        self.current_inst
+            .and_then(|inst| self.superblock.instruction(inst))
+            .is_some_and(|instruction| instruction.opcode() == Opcode::ReadState)
+            && self
+                .static_accesses
+                .get(self.current_position)
+                .copied()
+                .flatten()
+                .is_some_and(|access| access.value == value)
     }
 
     fn is_late_input(&self, value: ValueId) -> bool {

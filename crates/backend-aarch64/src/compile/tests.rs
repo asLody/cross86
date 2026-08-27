@@ -164,6 +164,30 @@ fn memory_accesses_do_not_emit_canonicality_branches() {
     );
 }
 
+#[test]
+fn faulting_store_reads_pinned_gprs_without_relocation() {
+    let output = compile_with(
+        &[
+            0x4c, 0x89, 0x60, 0x20, // mov [rax+0x20],r12
+            0xc3, // ret
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        },
+    );
+    let direct = enc::str_uoff(
+        1,
+        u32::from(JIT_ABI.guest.gprs[12]),
+        u32::from(JIT_ABI.guest.gprs[0]),
+        4,
+    );
+
+    assert!(output.code_words().contains(&direct));
+}
+
 fn compile_error(bytes: &[u8]) -> crate::BackendError {
     let rip = 0x1000;
     let backend = Aarch64Backend::new(
