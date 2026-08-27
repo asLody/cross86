@@ -1,0 +1,14 @@
+[package]
+name = "cross86-cache-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cross86-code-cache = { path = "../cross86-code-cache" }
+runtime = { path = "../runtime" }
+
+[lints]
+workspace = true

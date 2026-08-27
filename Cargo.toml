@@ -10,6 +10,7 @@ members = [
   "crates/backend-aarch64",
   "crates/cross86-config",
   "crates/cross86-code-cache",
+  "crates/cross86-cache-provider",
   "crates/crosscheck",
   "crates/gvisor-runner",
   "crates/inspect",

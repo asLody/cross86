@@ -246,6 +246,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cross86-cache-provider"
+version = "0.1.0"
+dependencies = [
+ "cross86-code-cache",
+ "runtime",
+]
+
+[[package]]
 name = "cross86-code-cache"
 version = "0.1.0"
 dependencies = [
