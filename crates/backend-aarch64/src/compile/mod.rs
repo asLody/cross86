@@ -6,7 +6,7 @@ mod input;
 pub(crate) mod output;
 pub(crate) mod tso;
 
-use aarch64_codegen::CounterScale;
+use aarch64_codegen::{CompileConfig, CounterScale};
 use aarch64_ir::{
     BlockId, BranchCondition, BranchTarget, ExitTarget, SuperBlock, TerminatorKind, ValueId,
 };
@@ -73,20 +73,8 @@ impl<'ctx> BlockCompiler<'ctx> {
             .map_or(source, |recorder| recorder as &dyn CodeSource);
         let mut decoded = self.decode(request, decode_frontend, buffers)?;
         let decoded_at = read_counter(timed);
-        let (mut ir, lift_timing) = loop {
-            match self.lift_decoded(
-                request,
-                &decoded,
-                decode_frontend,
-                &buffers.ir,
-                &mut buffers.instruction_memory_orders,
-                timed,
-            ) {
-                Ok(lifted) => break lifted,
-                Err(error) if remove_failed_lift_block(&mut decoded, &error) => continue,
-                Err(error) => return Err(error),
-            }
-        };
+        let (mut ir, lift_timing) =
+            self.lift_with_pruning(request, &mut decoded, decode_frontend, buffers, timed)?;
         let lifted_at = read_counter(timed);
         aarch64_ir::optimize_pooled(
             &mut ir,
@@ -94,58 +82,9 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.context.translation_options().semantics.precise_faults,
         );
         let optimized_at = read_counter(timed);
-        let guard = if request.code_validation == CodeValidation::Entry {
-            let version = decoded
-                .code_version()
-                .ok_or(BackendError::InvalidCodeVersion)?;
-            Some(RuntimeAbi::entry_guard(version)?)
-        } else {
-            None
-        };
+        let guard = self.entry_guard(request, &decoded)?;
         let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
-        let compile_config = RuntimeAbi::compile_config(
-            self.context.host_features(),
-            self.context.translation_options().fp_accuracy,
-            self.context.translation_options().x87_precision,
-            self.context
-                .translation_options()
-                .runtime_capabilities
-                .interrupt_polling,
-            self.context.translation_options().guest_abi.string_faults,
-            self.context.register_constraints(),
-        )
-        .with_host_page_size(self.context.host_page_size())
-        .with_cross_instruction_memory_fusion(
-            self.context
-                .translation_options()
-                .experimental_codegen
-                .cross_instruction_memory_fusion
-                && !self.context.translation_options().semantics.precise_faults,
-        )
-        .with_precise_fault_flags(self.context.translation_options().semantics.precise_faults)
-        .with_dynamic_unaligned_tso_patches(
-            self.context
-                .translation_options()
-                .runtime_capabilities
-                .dynamic_unaligned_tso_patches,
-        )
-        .with_x87_exception_status(
-            self.context
-                .translation_options()
-                .semantics
-                .x87_exceptions
-                .tracks_status(),
-        )
-        .with_block_entry_words(1)
-        .with_prologue_words(RuntimeAbi::prologue_words)
-        .with_prologue_extra_words(guard_words)
-        .with_counter_scale(self.counter_scale())
-        .with_deadline_scale(self.deadline_scale())
-        // Async host signals can interrupt any translated instruction. Keep
-        // the compact PC map available even when no diagnostic observer is
-        // attached so the signal path can reconstruct the guest boundary.
-        .with_source_map(true)
-        .with_timer(timed.then_some(read_host_counter as fn() -> u64));
+        let compile_config = self.codegen_config(guard_words, timed);
         let code =
             aarch64_codegen::compile_with(&ir, &ContextBindings, compile_config, &buffers.codegen)
                 .map_err(|error| BackendError::Codegen {
@@ -203,9 +142,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             });
         }
         ir.recycle(&buffers.ir);
-        let mut instructions = decoded.into_instructions();
-        instructions.clear();
-        buffers.decoded_instructions = instructions;
+        recycle_decoded(decoded, buffers);
         Ok(output)
     }
 
@@ -228,23 +165,10 @@ impl<'ctx> BlockCompiler<'ctx> {
             }
         };
         let mut decoded = self.decode(request, source, buffers)?;
-        let ir = loop {
-            match self.lift_decoded(
-                request,
-                &decoded,
-                source,
-                &buffers.ir,
-                &mut buffers.instruction_memory_orders,
-                false,
-            ) {
-                Ok((ir, _)) => break Ok(ir),
-                Err(error) if remove_failed_lift_block(&mut decoded, &error) => continue,
-                Err(error) => break Err(error),
-            }
-        };
-        let mut instructions = decoded.into_instructions();
-        instructions.clear();
-        buffers.decoded_instructions = instructions;
+        let ir = self
+            .lift_with_pruning(request, &mut decoded, source, buffers, false)
+            .map(|(ir, _)| ir);
+        recycle_decoded(decoded, buffers);
         ir
     }
 
@@ -314,6 +238,75 @@ impl<'ctx> BlockCompiler<'ctx> {
         })
     }
 
+    fn lift_with_pruning(
+        &self,
+        request: CompileRequest,
+        decoded: &mut DecodedSuperBlock,
+        source: &dyn CodeSource,
+        buffers: &mut CompilationBuffers,
+        timed: bool,
+    ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
+        loop {
+            match self.lift_decoded(
+                request,
+                decoded,
+                source,
+                &buffers.ir,
+                &mut buffers.instruction_memory_orders,
+                timed,
+            ) {
+                Ok(lifted) => return Ok(lifted),
+                Err(error) if remove_failed_lift_block(decoded, &error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn entry_guard(
+        &self,
+        request: CompileRequest,
+        decoded: &DecodedSuperBlock,
+    ) -> Result<Option<self::abi::EntryGuard>, BackendError> {
+        if request.code_validation != CodeValidation::Entry {
+            return Ok(None);
+        }
+        let version = decoded
+            .code_version()
+            .ok_or(BackendError::InvalidCodeVersion)?;
+        RuntimeAbi::entry_guard(version).map(Some)
+    }
+
+    fn codegen_config(&self, guard_words: usize, timed: bool) -> CompileConfig {
+        let options = self.context.translation_options();
+        RuntimeAbi::compile_config(
+            self.context.host_features(),
+            options.fp_accuracy,
+            options.x87_precision,
+            options.runtime_capabilities.interrupt_polling,
+            options.guest_abi.string_faults,
+            self.context.register_constraints(),
+        )
+        .with_host_page_size(self.context.host_page_size())
+        .with_cross_instruction_memory_fusion(
+            options.experimental_codegen.cross_instruction_memory_fusion
+                && !options.semantics.precise_faults,
+        )
+        .with_precise_fault_flags(options.semantics.precise_faults)
+        .with_dynamic_unaligned_tso_patches(
+            options.runtime_capabilities.dynamic_unaligned_tso_patches,
+        )
+        .with_x87_exception_status(options.semantics.x87_exceptions.tracks_status())
+        .with_block_entry_words(1)
+        .with_prologue_words(RuntimeAbi::prologue_words)
+        .with_prologue_extra_words(guard_words)
+        .with_counter_scale(self.counter_scale())
+        .with_deadline_scale(self.deadline_scale())
+        // Async host signals can interrupt any translated instruction. Keep
+        // the compact PC map available even without a diagnostic observer.
+        .with_source_map(true)
+        .with_timer(timed.then_some(read_host_counter as fn() -> u64))
+    }
+
     #[inline]
     fn memory_order(&self) -> aarch64_ir::MemoryOrder {
         match self.context.translation_options().tso_mode {
@@ -353,6 +346,12 @@ fn remove_failed_lift_block(decoded: &mut DecodedSuperBlock, error: &BackendErro
     error
         .ip()
         .is_some_and(|guest_rip| decoded.remove_failed_block(guest_rip))
+}
+
+fn recycle_decoded(decoded: DecodedSuperBlock, buffers: &mut CompilationBuffers) {
+    let mut instructions = decoded.into_instructions();
+    instructions.clear();
+    buffers.decoded_instructions = instructions;
 }
 
 #[inline]
