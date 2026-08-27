@@ -318,7 +318,7 @@ mod tests {
                 memory_order: MemoryOrder::Relaxed,
                 processor_id: 0,
                 precise_faults: false,
-                observed_imul_parity: false,
+                reproduce_imul_parity: false,
                 deliver_pending_x87_exceptions: true,
                 strict_simd_alignment: false,
                 interrupt_polling: false,

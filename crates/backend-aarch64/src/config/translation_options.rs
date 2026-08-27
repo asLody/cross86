@@ -225,9 +225,9 @@ impl TscClock {
 pub struct SemanticPolicy {
     /// Preserve the complete guest state expected at synchronous fault boundaries.
     pub precise_faults: bool,
-    /// Publish the parity flag observed on current x86 hardware after IMUL.
+    /// Reproduce the de-facto parity flag produced by x86 hardware after IMUL.
     /// The architecture documents PF as undefined, so performance profiles may omit it.
-    pub observed_imul_parity: bool,
+    pub reproduce_imul_parity: bool,
     /// Guest-visible x87 exception tracking and deferred-delivery behavior.
     pub x87_exceptions: X87ExceptionMode,
 }
@@ -238,7 +238,7 @@ impl SemanticPolicy {
     pub const fn default() -> Self {
         Self {
             precise_faults: false,
-            observed_imul_parity: false,
+            reproduce_imul_parity: false,
             x87_exceptions: X87ExceptionMode::Precise,
         }
     }
@@ -248,7 +248,7 @@ impl SemanticPolicy {
     pub const fn precise() -> Self {
         Self {
             precise_faults: true,
-            observed_imul_parity: true,
+            reproduce_imul_parity: true,
             x87_exceptions: X87ExceptionMode::Precise,
         }
     }
@@ -258,7 +258,7 @@ impl SemanticPolicy {
     pub const fn performance() -> Self {
         Self {
             precise_faults: false,
-            observed_imul_parity: false,
+            reproduce_imul_parity: false,
             x87_exceptions: X87ExceptionMode::Ignore,
         }
     }
