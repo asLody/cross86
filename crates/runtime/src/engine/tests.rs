@@ -1536,7 +1536,7 @@ fn interior_overlap_uses_a_bounded_compilation_budget() {
         engine.backend.limits(),
         vec![
             BlockBudget::DEFAULT.instruction_limit,
-            64,
+            32,
             BlockBudget::DEFAULT.instruction_limit,
         ]
     );
