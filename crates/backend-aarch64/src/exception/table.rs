@@ -220,7 +220,7 @@ impl PublishedBlock {
         self.tso_sites.iter().find_map(|site| {
             let role = if site.hot_pc() == host_pc {
                 TsoRole::Hot
-            } else if site.cold_pc() == host_pc {
+            } else if site.cold_pc() == Some(host_pc) {
                 TsoRole::Cold
             } else {
                 return None;

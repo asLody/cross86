@@ -1297,15 +1297,9 @@ fn emit_tso_fallbacks(
             } => {
                 let fault = add_word_offset(body_start, fault_word_offset)?;
                 let barrier = add_word_offset(body_start, barrier_word_offset)?;
-                let resume = barrier.checked_add(1).ok_or(BackendError::CodeTooLarge)?;
-                let fallback = words.len();
-                words.push(relaxed_word);
-                words.push(enc::dmb(0x9));
-                words.push(enc::b(branch_delta(fallback + 2, resume)?));
                 patches.push(TsoPatch::Load {
                     fault_offset: published_byte_offset(code_start, fault)?,
                     barrier_offset: published_byte_offset(code_start, barrier)?,
-                    fallback_offset: published_byte_offset(code_start, fallback)?,
                     relaxed_word,
                 });
             }
