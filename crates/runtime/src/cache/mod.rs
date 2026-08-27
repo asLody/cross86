@@ -305,11 +305,18 @@ impl BlockCache {
         instruction_count: u16,
         cut_at_budget: bool,
     ) -> Option<CachedEntrypoint> {
-        let _publish = self.publish_lock.lock();
         let key = CacheKey {
             guest_rip: guest_start,
             domain,
         };
+
+        // Existing candidates are rare. Avoid serializing every completed
+        // compilation on publish_lock when this shard has no matching entry.
+        // A concurrent publication after this miss is harmless: final
+        // publication performs the authoritative preference check.
+        self.lookup(key)?;
+
+        let _publish = self.publish_lock.lock();
         let existing_primary = self.lookup_locked(key)?;
         if existing_primary.unit_guest_start != guest_start {
             return None;
