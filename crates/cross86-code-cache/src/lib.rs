@@ -11,6 +11,8 @@ mod artifact;
 mod client;
 mod key;
 #[cfg(feature = "std")]
+mod paths;
+#[cfg(feature = "std")]
 mod protocol;
 #[cfg(feature = "std")]
 mod service;
@@ -31,6 +33,8 @@ pub use key::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
     ArtifactKey, ArtifactNamespace, Digest, GuestMode,
 };
+#[cfg(feature = "std")]
+pub use paths::{default_cache_dir, default_unix_socket_path};
 #[cfg(feature = "std")]
 pub use protocol::{
     AbortRequest, AbortResponse, AcquireRequest, ErrorCode, ErrorResponse, Frame, FrameHeader,

@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use cross86_code_cache::{CacheService, ServiceConfig};
+use cross86_code_cache::{
+    CacheService, ServiceConfig, default_cache_dir, default_unix_socket_path,
+};
 
 fn main() {
     if let Err(error) = run() {
@@ -35,7 +37,7 @@ struct Options {
 
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
-        let mut socket = default_socket_path();
+        let mut socket = default_unix_socket_path();
         let mut cache_dir = default_cache_dir();
         let mut args = args.peekable();
         while let Some(argument) = args.next() {
@@ -61,36 +63,6 @@ impl Options {
         }
         Ok(Self { socket, cache_dir })
     }
-}
-
-fn default_socket_path() -> PathBuf {
-    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("cross86/code-cache.sock");
-    }
-    let user = env::var("USER")
-        .unwrap_or_else(|_| "unknown".to_owned())
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    env::temp_dir()
-        .join(format!("cross86-{user}"))
-        .join("code-cache.sock")
-}
-
-fn default_cache_dir() -> PathBuf {
-    if let Some(cache) = env::var_os("XDG_CACHE_HOME") {
-        return PathBuf::from(cache).join("cross86/code-cache");
-    }
-    if let Some(home) = env::var_os("HOME") {
-        return PathBuf::from(home).join(".cache/cross86/code-cache");
-    }
-    env::temp_dir().join("cross86-code-cache")
 }
 
 #[cfg(unix)]
