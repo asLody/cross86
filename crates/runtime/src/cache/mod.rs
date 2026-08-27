@@ -64,6 +64,13 @@ pub struct CacheKey {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EntryCompilePressure {
+    None,
+    Overlap,
+    Fragmented,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CacheConfig {
     pub shard_count: usize,
 }
@@ -797,16 +804,41 @@ impl BlockCache {
         keys
     }
 
+    /// Classifies a miss as an interior entry, a fragmented page with many
+    /// independent roots, or an ordinary first entry.
     #[must_use]
-    pub(crate) fn covers_rip(&self, domain: CacheDomain, guest_rip: u64) -> bool {
+    pub(crate) fn entry_compile_pressure<const ROOT_LIMIT: usize>(
+        &self,
+        domain: CacheDomain,
+        guest_rip: u64,
+    ) -> EntryCompilePressure {
+        const { assert!(ROOT_LIMIT != 0) };
+        let page = cover_page(guest_rip);
         let cover_pages = self.cover_pages.lock();
-        cover_pages
-            .get(&cover_page(guest_rip))
-            .is_some_and(|records| {
-                records.iter().any(|record| {
-                    record.domain == domain && guest_rip >= record.start && guest_rip < record.end
-                })
-            })
+        let Some(records) = cover_pages.get(&page) else {
+            return EntryCompilePressure::None;
+        };
+        let mut roots = [0_u64; ROOT_LIMIT];
+        let mut root_count = 0;
+        for record in records {
+            if record.domain != domain {
+                continue;
+            }
+            if guest_rip >= record.start && guest_rip < record.end {
+                return EntryCompilePressure::Overlap;
+            }
+            if cover_page(record.unit_guest_start) != page
+                || roots[..root_count].contains(&record.unit_guest_start)
+            {
+                continue;
+            }
+            roots[root_count] = record.unit_guest_start;
+            root_count += 1;
+            if root_count == ROOT_LIMIT {
+                return EntryCompilePressure::Fragmented;
+            }
+        }
+        EntryCompilePressure::None
     }
 
     #[cfg(test)]

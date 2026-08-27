@@ -5,7 +5,7 @@ use crate::backend::{
     Backend, CacheDomain, CompileRequest, Frontend, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, ExitRecord};
-use crate::cache::{BlockCache, CacheKey, CachedEntrypoint};
+use crate::cache::{BlockCache, CacheKey, CachedEntrypoint, EntryCompilePressure};
 use crate::callret::{CallRetStack, CallRetStackHandle};
 use crate::code_heap::{CodeHeap, CodeHeapError};
 use crate::context::GuestContext;
@@ -405,20 +405,29 @@ const OVERLAPPING_ENTRY_BUDGET: BlockBudget = BlockBudget {
     instruction_limit: 16,
     block_limit: 4,
 };
+const FRAGMENTED_ENTRY_BUDGET: BlockBudget = BlockBudget {
+    instruction_limit: 64,
+    block_limit: 16,
+};
+const FRAGMENTED_PAGE_ROOT_LIMIT: usize = 4;
 
 #[must_use]
 const fn overlapping_entry_budget(budget: BlockBudget) -> BlockBudget {
+    bounded_entry_budget(budget, OVERLAPPING_ENTRY_BUDGET)
+}
+
+#[must_use]
+const fn bounded_entry_budget(budget: BlockBudget, bound: BlockBudget) -> BlockBudget {
     BlockBudget {
-        instruction_limit: if budget.instruction_limit < OVERLAPPING_ENTRY_BUDGET.instruction_limit
-        {
+        instruction_limit: if budget.instruction_limit < bound.instruction_limit {
             budget.instruction_limit
         } else {
-            OVERLAPPING_ENTRY_BUDGET.instruction_limit
+            bound.instruction_limit
         },
-        block_limit: if budget.block_limit < OVERLAPPING_ENTRY_BUDGET.block_limit {
+        block_limit: if budget.block_limit < bound.block_limit {
             budget.block_limit
         } else {
-            OVERLAPPING_ENTRY_BUDGET.block_limit
+            bound.block_limit
         },
     }
 }
@@ -527,7 +536,7 @@ where
                     });
             self.reuse_smc_code(key, code_validation);
 
-            let overlaps_compiled_code = {
+            let entry_pressure = {
                 let _cache_read = self.cache.read_guard();
                 if self.cache.generation() != cache_generation {
                     continue;
@@ -539,18 +548,26 @@ where
                 if let Some(entry) = cached_entry {
                     return Ok(BlockOrigin::Cached(entry));
                 }
-                self.cache.covers_rip(key.domain, request.guest_rip)
+                self.cache
+                    .entry_compile_pressure::<FRAGMENTED_PAGE_ROOT_LIMIT>(
+                        key.domain,
+                        request.guest_rip,
+                    )
+            };
+
+            let compile_budget = match entry_pressure {
+                EntryCompilePressure::None => budget,
+                EntryCompilePressure::Overlap => overlapping_entry_budget(budget),
+                EntryCompilePressure::Fragmented => {
+                    bounded_entry_budget(budget, FRAGMENTED_ENTRY_BUDGET)
+                }
             };
 
             let outcome = self.compile_and_publish_unit(
                 request.guest_rip,
                 key.domain.guest_mode,
                 context,
-                if overlaps_compiled_code {
-                    overlapping_entry_budget(budget)
-                } else {
-                    budget
-                },
+                compile_budget,
                 code_validation,
                 cache_generation,
             )?;
