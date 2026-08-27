@@ -58,6 +58,66 @@ pub enum GuestMode {
     X86_64 = 2,
 }
 
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum ArtifactCodeValidation {
+    None = 0,
+    Entry = 1,
+}
+
+impl ArtifactCodeValidation {
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::Entry),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ArtifactCompileKey {
+    pub context: u64,
+    pub instruction_limit: u16,
+    pub block_limit: u16,
+    pub single_instruction: bool,
+    pub code_validation: ArtifactCodeValidation,
+}
+
+impl ArtifactCompileKey {
+    pub const ENCODED_LEN: usize = 8 + 2 + 2 + 1 + 1;
+
+    fn encode_into(self, output: &mut [u8]) {
+        output[..8].copy_from_slice(&self.context.to_le_bytes());
+        output[8..10].copy_from_slice(&self.instruction_limit.to_le_bytes());
+        output[10..12].copy_from_slice(&self.block_limit.to_le_bytes());
+        output[12] = u8::from(self.single_instruction);
+        output[13] = self.code_validation as u8;
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return None;
+        }
+        let context = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+        let instruction_limit = u16::from_le_bytes(bytes[8..10].try_into().ok()?);
+        let block_limit = u16::from_le_bytes(bytes[10..12].try_into().ok()?);
+        let single_instruction = match bytes[12] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let code_validation = ArtifactCodeValidation::decode(bytes[13])?;
+        Some(Self {
+            context,
+            instruction_limit,
+            block_limit,
+            single_instruction,
+            code_validation,
+        })
+    }
+}
+
 impl GuestMode {
     fn decode(raw: u8) -> Option<Self> {
         match raw {
@@ -128,12 +188,14 @@ pub struct ArtifactKey {
     pub namespace: ArtifactNamespace,
     pub image: Digest,
     pub entry_rva: u64,
+    pub compile: ArtifactCompileKey,
     pub guest_code: Digest,
     pub guest_len: u32,
 }
 
 impl ArtifactKey {
-    pub const ENCODED_LEN: usize = ArtifactNamespace::ENCODED_LEN + Digest::LEN * 2 + 8 + 4;
+    pub const ENCODED_LEN: usize =
+        ArtifactNamespace::ENCODED_LEN + Digest::LEN * 2 + 8 + ArtifactCompileKey::ENCODED_LEN + 4;
 
     #[must_use]
     pub fn digest(self) -> Digest {
@@ -153,6 +215,9 @@ impl ArtifactKey {
         put_digest(&mut output, &mut offset, self.image);
         output[offset..offset + 8].copy_from_slice(&self.entry_rva.to_le_bytes());
         offset += 8;
+        self.compile
+            .encode_into(&mut output[offset..offset + ArtifactCompileKey::ENCODED_LEN]);
+        offset += ArtifactCompileKey::ENCODED_LEN;
         put_digest(&mut output, &mut offset, self.guest_code);
         output[offset..offset + 4].copy_from_slice(&self.guest_len.to_le_bytes());
         output
@@ -166,12 +231,17 @@ impl ArtifactKey {
         let mut offset = ArtifactNamespace::ENCODED_LEN;
         let image = take_digest(bytes, &mut offset)?;
         let entry_rva = take_u64(bytes, &mut offset)?;
+        let compile = ArtifactCompileKey::decode(
+            bytes.get(offset..offset + ArtifactCompileKey::ENCODED_LEN)?,
+        )?;
+        offset += ArtifactCompileKey::ENCODED_LEN;
         let guest_code = take_digest(bytes, &mut offset)?;
         let guest_len = take_u32(bytes, &mut offset)?;
         Some(Self {
             namespace,
             image,
             entry_rva,
+            compile,
             guest_code,
             guest_len,
         })
@@ -219,6 +289,13 @@ mod tests {
             },
             image: Digest::hash(b"image"),
             entry_rva: 0x5678,
+            compile: ArtifactCompileKey {
+                context: 3,
+                instruction_limit: 5000,
+                block_limit: 256,
+                single_instruction: false,
+                code_validation: ArtifactCodeValidation::None,
+            },
             guest_code: Digest::hash(b"guest code"),
             guest_len: 42,
         }
@@ -242,6 +319,9 @@ mod tests {
         changed = key;
         changed.guest_code = Digest::hash(b"other code");
         assert_ne!(key.digest(), changed.digest());
+        changed = key;
+        changed.compile.context += 1;
+        assert_ne!(key.digest(), changed.digest());
     }
 
     #[test]
@@ -249,6 +329,10 @@ mod tests {
         let key = sample_key();
         let mut encoded = key.encode();
         encoded[ArtifactNamespace::ENCODED_LEN - 1] = 0xff;
+        assert_eq!(ArtifactKey::decode(&encoded), None);
+        encoded = key.encode();
+        let compile = ArtifactNamespace::ENCODED_LEN + Digest::LEN + 8;
+        encoded[compile + 12] = 2;
         assert_eq!(ArtifactKey::decode(&encoded), None);
         assert_eq!(ArtifactKey::decode(&encoded[..encoded.len() - 1]), None);
     }

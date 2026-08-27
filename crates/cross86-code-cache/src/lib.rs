@@ -27,7 +27,9 @@ pub use artifact::{
 pub use client::{
     AcquireResult, CacheClient, CacheLease, ClientError, OwnedAcquireResult, OwnedCacheLease,
 };
-pub use key::{ArtifactKey, ArtifactNamespace, Digest, GuestMode};
+pub use key::{
+    ArtifactCodeValidation, ArtifactCompileKey, ArtifactKey, ArtifactNamespace, Digest, GuestMode,
+};
 #[cfg(feature = "std")]
 pub use protocol::{
     AbortRequest, AbortResponse, AcquireRequest, ErrorCode, ErrorResponse, Frame, FrameHeader,
