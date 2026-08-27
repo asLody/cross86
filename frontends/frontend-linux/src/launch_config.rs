@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use backend_aarch64::{
-    FpAccuracy, HostFeatures, SemanticPolicy, TranslationOptions, TscClock, TsoMode, VectorTsoMode,
+    FpAccuracy, HostFeatures, TranslationOptions, TscClock, TsoMode, VectorTsoMode,
     X87ExceptionMode, cpuid::CpuidFeatureOverrides,
 };
 use runtime::code::CodeHeapConfig;
@@ -32,10 +32,7 @@ impl Default for LinuxLaunchConfig {
         Self {
             host_features: None,
             cpuid_overrides: CpuidFeatureOverrides::none(),
-            translation_options: TranslationOptions {
-                semantics: SemanticPolicy::performance(),
-                ..TranslationOptions::default()
-            },
+            translation_options: TranslationOptions::default(),
             guest_root_prefix: None,
             block_link_enabled: true,
             engine_config: EngineConfig::default(),
@@ -52,9 +49,10 @@ impl Default for LinuxLaunchConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backend_aarch64::SemanticPolicy;
 
     #[test]
-    fn linux_defaults_to_explicit_performance_semantics() {
+    fn linux_uses_default_performance_semantics() {
         assert_eq!(
             LinuxLaunchConfig::default().translation_options.semantics,
             SemanticPolicy::performance()

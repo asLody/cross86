@@ -60,6 +60,22 @@ fn compile(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
     compile_request(bytes, CompileRequest::new(0x1000))
 }
 
+fn compile_precise(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        precise_options(),
+    )
+}
+
+fn precise_options() -> TranslationOptions {
+    TranslationOptions {
+        semantics: crate::SemanticPolicy::precise(),
+        ..TranslationOptions::default()
+    }
+}
+
 fn compile_multiblock(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
     compile_request(
         bytes,
@@ -284,7 +300,7 @@ fn performance_x87_omits_pending_exception_delivery() {
             .count()
     };
 
-    assert_eq!(count_status_reads(TranslationOptions::default()), 1);
+    assert_eq!(count_status_reads(precise_options()), 1);
     assert_eq!(
         count_status_reads(TranslationOptions {
             semantics: crate::SemanticPolicy {
@@ -319,7 +335,7 @@ fn performance_x87_forwards_arithmetic_without_status_transactions() {
         0xc3, // ret
     ];
     let arithmetic = compile_performance(arithmetic_bytes);
-    let exact_arithmetic = compile(arithmetic_bytes);
+    let exact_arithmetic = compile_precise(arithmetic_bytes);
     let fp_registers = 0x1f | (0x1f << 5) | (0x1f << 16);
     for operation in [enc::fadd_scalar(1, 0, 0, 0), enc::fsub_scalar(1, 0, 0, 0)] {
         let encoding = operation & !fp_registers;
@@ -430,7 +446,7 @@ fn performance_x87_forwards_self_loop_arithmetic_within_the_block() {
 
 #[test]
 fn x87_ssa_arithmetic_retains_precise_exception_sites() {
-    let output = compile(&[
+    let output = compile_precise(&[
         0xdc, 0xc1, // fadd st(1),st(0)
         0xdc, 0xe9, // fsub st(1),st(0)
         0xc3, // ret
@@ -461,7 +477,7 @@ fn x87_ssa_arithmetic_retains_precise_exception_sites() {
 
 #[test]
 fn x87_copy_pop_pair_guards_the_net_state_fast_path() {
-    let output = compile(&[
+    let output = compile_precise(&[
         0xd9, 0xc0, // fld st(0)
         0xdd, 0xd8, // fstp st(0)
         0xc3, // ret
@@ -554,7 +570,7 @@ fn fstenv_reuses_status_computed_by_wait() {
 
 #[test]
 fn ftst_signals_invalid_and_uses_one_dynamic_exception_site() {
-    let output = compile(&[
+    let output = compile_precise(&[
         0xd9, 0xe4, // ftst
         0xc3, // ret
     ]);
@@ -3094,7 +3110,7 @@ impl MachineState for X87FaultMachineState {
 
 #[test]
 fn x87_fault_recovery_publishes_summary_and_busy_status() {
-    let mut output = compile(&[
+    let mut output = compile_precise(&[
         0xd9, 0xd0, // fnop
         0xc3, // ret
     ]);
@@ -3112,7 +3128,7 @@ fn x87_fault_recovery_publishes_summary_and_busy_status() {
         entry + u64::from(output.body_word_offset + fault.word_offset()).saturating_mul(4);
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
-        TranslationOptions::default(),
+        precise_options(),
         runtime::platform::native_platform(),
     );
     Backend::on_code_published(&backend, &mut output, entry);

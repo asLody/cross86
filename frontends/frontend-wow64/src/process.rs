@@ -136,7 +136,6 @@ fn translation_options() -> TranslationOptions {
             software_interrupt: SoftwareInterruptAbi::Windows,
             ..backend_aarch64::GuestAbiOptions::default()
         },
-        semantics: backend_aarch64::SemanticPolicy::precise(),
         ..TranslationOptions::default()
     };
     let hardware_tso = options.use_hardware_tso && ntdll::enable_hardware_tso();

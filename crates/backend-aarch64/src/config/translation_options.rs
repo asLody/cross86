@@ -236,11 +236,7 @@ impl SemanticPolicy {
     #[must_use]
     #[inline]
     pub const fn default() -> Self {
-        Self {
-            precise_faults: false,
-            reproduce_imul_parity: false,
-            x87_exceptions: X87ExceptionMode::Precise,
-        }
+        Self::performance()
     }
 
     #[must_use]
@@ -439,6 +435,15 @@ fn fixed_ratio(numerator: u32, denominator: u32) -> TscRatio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_semantics_are_the_performance_profile() {
+        assert_eq!(SemanticPolicy::default(), SemanticPolicy::performance());
+        assert_eq!(
+            TranslationOptions::default().semantics,
+            SemanticPolicy::performance()
+        );
+    }
 
     #[test]
     fn default_vector_memory_order_matches_scalar_tso() {

@@ -267,10 +267,6 @@ const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
 }
 
 fn translation_options() -> TranslationOptions {
-    let semantics = backend_aarch64::SemanticPolicy {
-        x87_exceptions: backend_aarch64::X87ExceptionMode::Ignore,
-        ..backend_aarch64::SemanticPolicy::precise()
-    };
     let options = TranslationOptions {
         tsc: configured_tsc_clock(),
         runtime_capabilities: backend_aarch64::RuntimeCapabilities {
@@ -282,7 +278,6 @@ fn translation_options() -> TranslationOptions {
             software_interrupt: SoftwareInterruptAbi::Windows,
             string_faults: StringFaultSemantics::Windows,
         },
-        semantics,
         ..TranslationOptions::default()
     };
     let hardware_tso = options.use_hardware_tso && ntdll::enable_hardware_tso();
