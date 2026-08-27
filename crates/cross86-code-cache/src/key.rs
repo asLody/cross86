@@ -76,7 +76,57 @@ impl ArtifactCodeValidation {
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum ArtifactExecutionExtent {
+    Block = 0,
+    Instruction = 1,
+}
+
+impl ArtifactExecutionExtent {
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Block),
+            1 => Some(Self::Instruction),
+            _ => None,
+        }
+    }
+}
+
+/// Frontend and runtime policy that can change generated code for an image.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ArtifactDomainKey {
+    pub environment: u32,
+    pub extent: ArtifactExecutionExtent,
+    pub backend_profile: u64,
+    pub guest_profile: u64,
+}
+
+impl ArtifactDomainKey {
+    pub const ENCODED_LEN: usize = 4 + 1 + 8 + 8;
+
+    fn encode_into(self, output: &mut [u8]) {
+        output[..4].copy_from_slice(&self.environment.to_le_bytes());
+        output[4] = self.extent as u8;
+        output[5..13].copy_from_slice(&self.backend_profile.to_le_bytes());
+        output[13..21].copy_from_slice(&self.guest_profile.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return None;
+        }
+        Some(Self {
+            environment: u32::from_le_bytes(bytes[..4].try_into().ok()?),
+            extent: ArtifactExecutionExtent::decode(bytes[4])?,
+            backend_profile: u64::from_le_bytes(bytes[5..13].try_into().ok()?),
+            guest_profile: u64::from_le_bytes(bytes[13..21].try_into().ok()?),
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ArtifactCompileKey {
+    pub domain: ArtifactDomainKey,
     pub context: u64,
     pub instruction_limit: u16,
     pub block_limit: u16,
@@ -85,30 +135,36 @@ pub struct ArtifactCompileKey {
 }
 
 impl ArtifactCompileKey {
-    pub const ENCODED_LEN: usize = 8 + 2 + 2 + 1 + 1;
+    pub const ENCODED_LEN: usize = ArtifactDomainKey::ENCODED_LEN + 8 + 2 + 2 + 1 + 1;
 
     fn encode_into(self, output: &mut [u8]) {
-        output[..8].copy_from_slice(&self.context.to_le_bytes());
-        output[8..10].copy_from_slice(&self.instruction_limit.to_le_bytes());
-        output[10..12].copy_from_slice(&self.block_limit.to_le_bytes());
-        output[12] = u8::from(self.single_instruction);
-        output[13] = self.code_validation as u8;
+        self.domain
+            .encode_into(&mut output[..ArtifactDomainKey::ENCODED_LEN]);
+        let offset = ArtifactDomainKey::ENCODED_LEN;
+        output[offset..offset + 8].copy_from_slice(&self.context.to_le_bytes());
+        output[offset + 8..offset + 10].copy_from_slice(&self.instruction_limit.to_le_bytes());
+        output[offset + 10..offset + 12].copy_from_slice(&self.block_limit.to_le_bytes());
+        output[offset + 12] = u8::from(self.single_instruction);
+        output[offset + 13] = self.code_validation as u8;
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != Self::ENCODED_LEN {
             return None;
         }
-        let context = u64::from_le_bytes(bytes[..8].try_into().ok()?);
-        let instruction_limit = u16::from_le_bytes(bytes[8..10].try_into().ok()?);
-        let block_limit = u16::from_le_bytes(bytes[10..12].try_into().ok()?);
-        let single_instruction = match bytes[12] {
+        let domain = ArtifactDomainKey::decode(&bytes[..ArtifactDomainKey::ENCODED_LEN])?;
+        let offset = ArtifactDomainKey::ENCODED_LEN;
+        let context = u64::from_le_bytes(bytes[offset..offset + 8].try_into().ok()?);
+        let instruction_limit = u16::from_le_bytes(bytes[offset + 8..offset + 10].try_into().ok()?);
+        let block_limit = u16::from_le_bytes(bytes[offset + 10..offset + 12].try_into().ok()?);
+        let single_instruction = match bytes[offset + 12] {
             0 => false,
             1 => true,
             _ => return None,
         };
-        let code_validation = ArtifactCodeValidation::decode(bytes[13])?;
+        let code_validation = ArtifactCodeValidation::decode(bytes[offset + 13])?;
         Some(Self {
+            domain,
             context,
             instruction_limit,
             block_limit,
@@ -290,6 +346,12 @@ mod tests {
             image: Digest::hash(b"image"),
             entry_rva: 0x5678,
             compile: ArtifactCompileKey {
+                domain: ArtifactDomainKey {
+                    environment: u32::from_le_bytes(*b"WINE"),
+                    extent: ArtifactExecutionExtent::Block,
+                    backend_profile: 7,
+                    guest_profile: 9,
+                },
                 context: 3,
                 instruction_limit: 5000,
                 block_limit: 256,
@@ -322,6 +384,9 @@ mod tests {
         changed = key;
         changed.compile.context += 1;
         assert_ne!(key.digest(), changed.digest());
+        changed = key;
+        changed.compile.domain.environment ^= 1;
+        assert_ne!(key.digest(), changed.digest());
     }
 
     #[test]
@@ -332,7 +397,10 @@ mod tests {
         assert_eq!(ArtifactKey::decode(&encoded), None);
         encoded = key.encode();
         let compile = ArtifactNamespace::ENCODED_LEN + Digest::LEN + 8;
-        encoded[compile + 12] = 2;
+        encoded[compile + ArtifactDomainKey::ENCODED_LEN + 12] = 2;
+        assert_eq!(ArtifactKey::decode(&encoded), None);
+        encoded = key.encode();
+        encoded[compile + 4] = 0xff;
         assert_eq!(ArtifactKey::decode(&encoded), None);
         assert_eq!(ArtifactKey::decode(&encoded[..encoded.len() - 1]), None);
     }

@@ -28,7 +28,8 @@ pub use client::{
     AcquireResult, CacheClient, CacheLease, ClientError, OwnedAcquireResult, OwnedCacheLease,
 };
 pub use key::{
-    ArtifactCodeValidation, ArtifactCompileKey, ArtifactKey, ArtifactNamespace, Digest, GuestMode,
+    ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
+    ArtifactKey, ArtifactNamespace, Digest, GuestMode,
 };
 #[cfg(feature = "std")]
 pub use protocol::{
