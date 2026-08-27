@@ -733,6 +733,7 @@ impl SuperBlock {
 
     /// Arithmetic flags visible when `id` raises a precise exception.
     #[must_use]
+    #[inline]
     pub fn recovery_flags(&self, id: InstId) -> Option<FlagRecovery> {
         let source = self.recovery_source(id)?;
         self.source_recovery(source)
@@ -740,12 +741,14 @@ impl SuperBlock {
 
     /// Guest state values visible when `id` raises a precise exception.
     #[must_use]
+    #[inline]
     pub fn recovery_values(&self, id: InstId) -> &[RecoveryValue] {
         self.recovery_source(id)
             .map_or(&[], |source| self.source_recovery_values(source))
     }
 
     #[must_use]
+    #[inline]
     pub(crate) fn recovery_source(&self, id: InstId) -> Option<SourceId> {
         let instruction = self.instructions.get(id)?;
         instruction
@@ -756,11 +759,13 @@ impl SuperBlock {
     }
 
     #[must_use]
+    #[inline]
     pub(crate) fn source_recovery(&self, source: SourceId) -> Option<FlagRecovery> {
         self.recoveries.get(source.index()).copied().flatten()
     }
 
     #[must_use]
+    #[inline]
     pub(crate) fn source_recovery_values(&self, source: SourceId) -> &[RecoveryValue] {
         let Some(range) = self.recovery_ranges.get(source.index()).copied() else {
             return &[];
