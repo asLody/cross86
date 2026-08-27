@@ -7,6 +7,7 @@ use super::allocation::{
     AllocatedOperand, AllocationMove, IndexRange, PackedLocation, SpillSlot, StaticAccess,
     StaticRegister,
 };
+use super::selection::MachineInput;
 
 /// Buffers recycled across compilations.
 ///
@@ -51,6 +52,7 @@ pools! {
     (insts, take_insts, give_insts, InstId),
     (block_ranges, take_block_ranges, give_block_ranges, (u32, u32)),
     (values, take_values, give_values, ValueId),
+    (machine_inputs, take_machine_inputs, give_machine_inputs, MachineInput),
     (locations, take_locations, give_locations, PackedLocation),
     (ranges, take_ranges, give_ranges, IndexRange),
     (
@@ -107,6 +109,7 @@ impl BufferPool {
         self.insts.borrow_mut().clear();
         self.block_ranges.borrow_mut().clear();
         self.values.borrow_mut().clear();
+        self.machine_inputs.borrow_mut().clear();
         self.locations.borrow_mut().clear();
         self.ranges.borrow_mut().clear();
         self.allocated_operands.borrow_mut().clear();

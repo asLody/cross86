@@ -10,7 +10,7 @@ use crate::{Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, Ve
 use super::layout::Layout;
 use super::scratch::BufferPool;
 use super::selection::{
-    is_scalar, read_view, uses_vector_register, value_representatives, visit_inputs,
+    MachineInputRole, is_scalar, uses_vector_register, value_representatives,
     visit_terminator_inputs,
 };
 use super::{CompileConfig, CompileError, RegisterBank, StateBindings};
@@ -736,9 +736,6 @@ impl OperandInfo {
                 }
                 let mut operands =
                     InstructionOperands::new(&mut info.allocations, &mut last_inputs);
-                visit_inputs(superblock, representatives, inst, |value, late| {
-                    operands.push(value, OperandRole::input(late));
-                })?;
                 let recovery_early_clobber = instruction
                     .properties()
                     .contains(OpProperties::FAULT_EARLY_CLOBBER);
@@ -769,23 +766,18 @@ impl OperandInfo {
                             }
                         }
                     }
-                    for value in flags.values().into_iter().flatten() {
-                        let value = read_view(superblock, value)?;
-                        let value = representatives[value.index()];
-                        // Recovery metadata can read a spill slot, so its extra
-                        // operand never needs to reserve a register. If the same
-                        // value is also consumed by the instruction, that normal
-                        // operand carries the operation's late-use constraint.
-                        operands.push(value, OperandRole::recovery(recovery_early_clobber));
-                    }
                 }
-                for recovery in superblock.recovery_values(inst) {
-                    let aarch64_ir::RecoverySource::Value(value) = recovery.source() else {
-                        continue;
+                for input in layout
+                    .machine_inputs(inst)
+                    .ok_or(CompileError::InvalidInstruction(inst))?
+                {
+                    let role = match input.role {
+                        MachineInputRole::Input { late } => OperandRole::input(late),
+                        // Recovery metadata can read a spill slot, so its extra
+                        // operand never needs to reserve a register.
+                        MachineInputRole::Recovery => OperandRole::recovery(recovery_early_clobber),
                     };
-                    let value = read_view(superblock, value)?;
-                    let value = representatives[value.index()];
-                    operands.push(value, OperandRole::recovery(recovery_early_clobber));
+                    operands.push(input.value, role);
                 }
                 let (input_start, input_end) = operands.finish();
                 info.next.resize(input_end, 0);

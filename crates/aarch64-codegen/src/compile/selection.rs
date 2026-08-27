@@ -2,11 +2,23 @@ use alloc::vec::Vec;
 
 use aarch64_ir::{
     ArenaId, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget, InstId, IntegerSize,
-    MemoryAccess, NzcvCondition, OpProperties, Opcode, RecoverySource, SuperBlock, TerminatorKind,
-    Type, ValueDef, ValueId, VectorLane,
+    MemoryAccess, NzcvCondition, Opcode, RecoverySource, SuperBlock, TerminatorKind, Type,
+    ValueDef, ValueId, VectorLane,
 };
 
 use super::CompileError;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum MachineInputRole {
+    Input { late: bool },
+    Recovery,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct MachineInput {
+    pub value: ValueId,
+    pub role: MachineInputRole,
+}
 
 pub(super) fn value_representatives(
     superblock: &SuperBlock,
@@ -143,42 +155,34 @@ pub(super) fn visit_terminator_inputs(
     Ok(())
 }
 
-pub(super) fn machine_uses(
+pub(super) fn visit_machine_inputs(
     superblock: &SuperBlock,
     representatives: &[ValueId],
-    root: Option<ValueId>,
-    uses: &mut [u32],
+    inst: InstId,
+    mut visit: impl FnMut(MachineInput),
 ) -> Result<(), CompileError> {
-    let mut count = |value: ValueId| {
-        let value = representatives[value.index()];
-        uses[value.index()] = uses[value.index()].saturating_add(1);
-    };
-    for (block, _) in superblock.blocks() {
-        visit_terminator_inputs(superblock, block, |value| {
-            count(value);
-            Ok(())
-        })?;
-    }
-    if let Some(root) = root {
-        count(root);
-    }
-    for (inst, instruction) in superblock.instructions() {
-        if is_tombstone(instruction.opcode())
-            || (instruction.properties().contains(OpProperties::PURE)
-                && superblock.result_ids(inst).is_none())
-        {
-            continue;
+    visit_inputs(superblock, representatives, inst, |value, late| {
+        visit(MachineInput {
+            value,
+            role: MachineInputRole::Input { late },
+        });
+    })?;
+    if let Some(flags) = superblock.recovery_flags(inst) {
+        for value in flags.values().into_iter().flatten() {
+            let value = read_view(superblock, value)?;
+            visit(MachineInput {
+                value: representatives[value.index()],
+                role: MachineInputRole::Recovery,
+            });
         }
-        visit_inputs(superblock, representatives, inst, |value, _| count(value))?;
-        if let Some(flags) = superblock.recovery_flags(inst) {
-            for value in flags.values().into_iter().flatten() {
-                count(read_view(superblock, value)?);
-            }
-        }
-        for recovery in superblock.recovery_values(inst) {
-            if let RecoverySource::Value(value) = recovery.source() {
-                count(read_view(superblock, value)?);
-            }
+    }
+    for recovery in superblock.recovery_values(inst) {
+        if let RecoverySource::Value(value) = recovery.source() {
+            let value = read_view(superblock, value)?;
+            visit(MachineInput {
+                value: representatives[value.index()],
+                role: MachineInputRole::Recovery,
+            });
         }
     }
     Ok(())

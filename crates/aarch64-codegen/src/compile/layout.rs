@@ -8,7 +8,10 @@ use aarch64_ir::{
 
 use super::CompileError;
 use super::scratch::BufferPool;
-use super::selection::{is_tombstone, machine_uses, value_representatives};
+use super::selection::{
+    MachineInput, is_tombstone, value_representatives, visit_machine_inputs,
+    visit_terminator_inputs,
+};
 
 /// Emission order and compact instruction ranges for one superblock.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,6 +20,8 @@ pub(super) struct Layout {
     instructions: Vec<InstId>,
     block_ranges: Vec<(u32, u32)>,
     machine_uses: Vec<u32>,
+    machine_input_ranges: Vec<(u32, u32)>,
+    machine_inputs: Vec<MachineInput>,
 }
 
 impl Layout {
@@ -26,6 +31,8 @@ impl Layout {
         pool.give_insts(self.instructions);
         pool.give_block_ranges(self.block_ranges);
         pool.give_positions(self.machine_uses);
+        pool.give_block_ranges(self.machine_input_ranges);
+        pool.give_machine_inputs(self.machine_inputs);
     }
 
     #[inline(never)]
@@ -38,7 +45,37 @@ impl Layout {
         let representatives = value_representatives(superblock, pool.take_values());
         let mut uses = pool.take_positions();
         uses.resize(superblock.value_count(), 0);
-        machine_uses(superblock, &representatives, root, &mut uses)?;
+        for (block, _) in superblock.blocks() {
+            visit_terminator_inputs(superblock, block, |value| {
+                let value = representatives[value.index()];
+                uses[value.index()] = uses[value.index()].saturating_add(1);
+                Ok(())
+            })?;
+        }
+        if let Some(root) = root {
+            let root = representatives[root.index()];
+            uses[root.index()] = uses[root.index()].saturating_add(1);
+        }
+        let mut machine_input_ranges = pool.take_block_ranges();
+        machine_input_ranges.resize(superblock.instruction_count(), (0, 0));
+        let mut machine_inputs = pool.take_machine_inputs();
+        for (inst, instruction) in superblock.instructions() {
+            if is_tombstone(instruction.opcode())
+                || (instruction.properties().contains(OpProperties::PURE)
+                    && superblock.result_ids(inst).is_none())
+            {
+                continue;
+            }
+            let start =
+                u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            visit_machine_inputs(superblock, &representatives, inst, |input| {
+                uses[input.value.index()] = uses[input.value.index()].saturating_add(1);
+                machine_inputs.push(input);
+            })?;
+            let end =
+                u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            machine_input_ranges[inst.index()] = (start, end);
+        }
         let mut blocks = pool.take_blocks();
         blocks.reserve(block_count);
         blocks.extend(superblock.blocks().map(|(block, _)| block));
@@ -84,6 +121,8 @@ impl Layout {
             instructions,
             block_ranges,
             machine_uses: uses,
+            machine_input_ranges,
+            machine_inputs,
         };
         pool.give_values(representatives);
         Ok(layout)
@@ -103,6 +142,11 @@ impl Layout {
 
     pub(super) fn use_count(&self, value: ValueId) -> u32 {
         self.machine_uses.get(value.index()).copied().unwrap_or(0)
+    }
+
+    pub(super) fn machine_inputs(&self, inst: InstId) -> Option<&[MachineInput]> {
+        let &(start, end) = self.machine_input_ranges.get(inst.index())?;
+        self.machine_inputs.get(start as usize..end as usize)
     }
 
     pub(super) fn instructions(
