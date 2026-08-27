@@ -3,9 +3,10 @@ extern crate std;
 use crate::backend::Compiler;
 
 use super::*;
+use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};
 use crate::backend::{
-    Backend, CodeSource, CompileOutput, EntrypointTemplate, EnvironmentId, ExecutableRange,
-    Frontend, FrontendMemoryError, FrontendThread, GuestMode, MemoryPerms,
+    Backend, CodeImage, CodeImageId, CodeSource, CompileOutput, EntrypointTemplate, EnvironmentId,
+    ExecutableRange, Frontend, FrontendMemoryError, FrontendThread, GuestMode, MemoryPerms,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::block::{ExitRecord, ExitTag, encode_host_exit};
@@ -19,7 +20,7 @@ use crate::fault::{SynchronousFault, TrapVector};
 use crate::memory::GuestRange;
 use crate::smc::SmcPlatform;
 use alloc::vec;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::vec::Vec;
@@ -364,6 +365,227 @@ impl Compiler for MockBackend {
 
     fn context(&self, guest_context: &GuestContext) -> TranslationContext {
         TranslationContext::new(guest_context.mxcsr as u64)
+    }
+}
+
+static ARTIFACT_CODE: [u8; 2] = [0x90, 0xc3];
+
+#[derive(Copy, Clone, Debug, Default)]
+struct ArtifactFrontend;
+
+impl CodeSource for ArtifactFrontend {
+    fn query_executable_range(
+        &self,
+        _guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        let base = ARTIFACT_CODE.as_ptr() as u64;
+        Ok(ExecutableRange {
+            start: base,
+            end: base + ARTIFACT_CODE.len() as u64,
+        })
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        TestFrontend.read_code(guest_rip, dst)
+    }
+
+    fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
+        let base = ARTIFACT_CODE.as_ptr() as u64;
+        let image = CodeImage::new(
+            CodeImageId::new([0x5a; CodeImageId::LEN]),
+            base,
+            base + ARTIFACT_CODE.len() as u64,
+        )?;
+        image.contains(guest_address).then_some(image)
+    }
+}
+
+impl Frontend for ArtifactFrontend {}
+
+#[derive(Debug, Default)]
+struct ArtifactState {
+    compact_compiles: AtomicU32,
+    cacheable_compiles: AtomicU32,
+    decoded_hits: AtomicU32,
+    local_publications: AtomicU32,
+    remote_publications: AtomicU32,
+    aborted_leases: AtomicU32,
+    remote_after_local: AtomicBool,
+    invalid_output: AtomicBool,
+    published_bytes: Mutex<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct ArtifactBackend {
+    state: Arc<ArtifactState>,
+}
+
+impl ArtifactBackend {
+    fn output(&self, guest_start: u64) -> MockOutput {
+        let guest_end = if self.state.invalid_output.load(Ordering::Relaxed) {
+            guest_start
+        } else {
+            guest_start + ARTIFACT_CODE.len() as u64
+        };
+        MockOutput {
+            code_words: vec![0xD503_201F, 0xD65F_03C0],
+            guest_start,
+            guest_end,
+            instruction_count: 1,
+            cut_at_budget: false,
+            entrypoints: vec![EntrypointTemplate::primary_direct(guest_start, 0, 0, 0)],
+            covered_ranges: vec![GuestRange {
+                start: guest_start,
+                end: guest_start + ARTIFACT_CODE.len() as u64,
+            }],
+        }
+    }
+}
+
+impl Compiler for ArtifactBackend {
+    type Error = MockError;
+    type Output = MockOutput;
+
+    fn compile(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+    ) -> Result<Self::Output, Self::Error> {
+        let mut code = [0_u8; ARTIFACT_CODE.len()];
+        source
+            .read_code(request.guest_rip, &mut code)
+            .map_err(|_| MockError::Empty)?;
+        self.state.compact_compiles.fetch_add(1, Ordering::Relaxed);
+        Ok(self.output(request.guest_rip))
+    }
+
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        _context: TranslationContext,
+    ) -> Result<Self::Output, Self::Error> {
+        let mut code = [0_u8; ARTIFACT_CODE.len()];
+        source
+            .read_code(request.guest_rip, &mut code)
+            .map_err(|_| MockError::Empty)?;
+        self.state
+            .cacheable_compiles
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(self.output(request.guest_rip))
+    }
+
+    fn cache_namespace(
+        &self,
+        _guest_mode: GuestMode,
+        _context: TranslationContext,
+    ) -> Option<cross86_code_cache::ArtifactNamespace> {
+        Some(cross86_code_cache::ArtifactNamespace {
+            engine_build: cross86_code_cache::Digest::hash(b"test-build"),
+            backend_abi: cross86_code_cache::Digest::hash(b"test-abi"),
+            translation_profile: cross86_code_cache::Digest::hash(b"test-profile"),
+            required_host_features: 0,
+            guest_mode: cross86_code_cache::GuestMode::X86_64,
+        })
+    }
+
+    fn encode_cache_artifact(&self, _output: &Self::Output, _image: CodeImage) -> Option<Vec<u8>> {
+        Some(b"portable-artifact".to_vec())
+    }
+
+    fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
+        if artifact != b"portable-artifact" {
+            return None;
+        }
+        self.state.decoded_hits.fetch_add(1, Ordering::Relaxed);
+        Some(self.output(image.base))
+    }
+}
+
+impl Backend for ArtifactBackend {
+    fn on_block_published(&self, _output: Self::Output, _entry_addr: u64) {
+        self.state
+            .local_publications
+            .fetch_add(1, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ArtifactCacheMode {
+    Hit(Vec<u8>),
+    Lease,
+    Unavailable,
+}
+
+#[derive(Debug)]
+struct TestArtifactCache {
+    mode: Mutex<Option<ArtifactCacheMode>>,
+    state: Arc<ArtifactState>,
+    key: Mutex<Option<cross86_code_cache::ArtifactKey>>,
+}
+
+impl TestArtifactCache {
+    fn new(mode: ArtifactCacheMode, state: Arc<ArtifactState>) -> Self {
+        Self {
+            mode: Mutex::new(Some(mode)),
+            state,
+            key: Mutex::new(None),
+        }
+    }
+}
+
+impl ArtifactCache for TestArtifactCache {
+    fn acquire(&self, key: cross86_code_cache::ArtifactKey) -> ArtifactAcquire {
+        *self
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key);
+        match self
+            .mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or(ArtifactCacheMode::Unavailable)
+        {
+            ArtifactCacheMode::Hit(bytes) => ArtifactAcquire::Hit(bytes),
+            ArtifactCacheMode::Lease => ArtifactAcquire::Lease(Box::new(TestArtifactLease {
+                state: Arc::clone(&self.state),
+                published: false,
+            })),
+            ArtifactCacheMode::Unavailable => ArtifactAcquire::Unavailable,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TestArtifactLease {
+    state: Arc<ArtifactState>,
+    published: bool,
+}
+
+impl ArtifactLease for TestArtifactLease {
+    fn publish(mut self: Box<Self>, artifact: Vec<u8>) {
+        self.state.remote_after_local.store(
+            self.state.local_publications.load(Ordering::Acquire) != 0,
+            Ordering::Relaxed,
+        );
+        *self
+            .state
+            .published_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = artifact;
+        self.state
+            .remote_publications
+            .fetch_add(1, Ordering::Relaxed);
+        self.published = true;
+    }
+}
+
+impl Drop for TestArtifactLease {
+    fn drop(&mut self) {
+        if !self.published {
+            self.state.aborted_leases.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -955,6 +1177,107 @@ fn resolve_uses_cache_after_first_compile() {
     };
     assert!(matches!(second, BlockOrigin::Cached(_)));
     assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 1);
+}
+
+fn artifact_engine(
+    mode: ArtifactCacheMode,
+) -> (
+    Engine<ArtifactBackend, ArtifactFrontend>,
+    Arc<ArtifactState>,
+    Arc<TestArtifactCache>,
+) {
+    let state = Arc::new(ArtifactState::default());
+    let cache = Arc::new(TestArtifactCache::new(mode, Arc::clone(&state)));
+    let engine = Engine::new(
+        ArtifactBackend {
+            state: Arc::clone(&state),
+        },
+        ArtifactFrontend,
+        EngineConfig::default().with_domain(CacheDomain::new(
+            EnvironmentId::from_tag(*b"TEST"),
+            GuestMode::X86_64,
+            11,
+            12,
+        )),
+        test_code_heap(),
+    )
+    .with_artifact_cache(Arc::clone(&cache) as Arc<dyn ArtifactCache>);
+    (engine, state, cache)
+}
+
+#[test]
+fn portable_artifact_hit_skips_compilation_and_publishes_locally() {
+    let (engine, state, cache) =
+        artifact_engine(ArtifactCacheMode::Hit(b"portable-artifact".to_vec()));
+    let result = engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact hit failed: {error:?}"));
+
+    assert!(matches!(result, BlockOrigin::Compiled(_)));
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+
+    let key = cache
+        .key
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("artifact key");
+    assert_eq!(key.entry_rva, 0);
+    assert_eq!(key.compile.domain.environment, u32::from_le_bytes(*b"TEST"));
+    assert_eq!(key.compile.domain.backend_profile, 11);
+    assert_eq!(key.compile.domain.guest_profile, 12);
+}
+
+#[test]
+fn portable_artifact_lease_publishes_only_after_local_registration() {
+    let (engine, state, _cache) = artifact_engine(ArtifactCacheMode::Lease);
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact lease compile failed: {error:?}"));
+
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 1);
+    assert!(state.remote_after_local.load(Ordering::Relaxed));
+    assert_eq!(
+        state
+            .published_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_slice(),
+        b"portable-artifact"
+    );
+}
+
+#[test]
+fn malformed_portable_artifact_falls_back_to_compact_compile() {
+    let (engine, state, _cache) = artifact_engine(ArtifactCacheMode::Hit(b"bad".to_vec()));
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("malformed artifact fallback failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn failed_local_publication_aborts_portable_artifact_lease() {
+    let (engine, state, _cache) = artifact_engine(ArtifactCacheMode::Lease);
+    state.invalid_output.store(true, Ordering::Relaxed);
+    let result = engine.resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64));
+
+    assert!(matches!(result, Err(EngineError::InvalidBlockRange)));
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 0);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+    assert_eq!(state.aborted_leases.load(Ordering::Relaxed), 1);
 }
 
 #[test]

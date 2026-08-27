@@ -1,9 +1,15 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::num::NonZeroU64;
 
+use cross86_code_cache::{
+    ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
+    ArtifactKey, Digest,
+};
+
+use crate::artifact_cache::{ArtifactAcquire, ArtifactLease};
 use crate::backend::{
-    Backend, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest, ExecutableRange,
-    ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
+    Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
+    ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
 use crate::cache::{CacheKey, CacheStamp};
@@ -11,6 +17,18 @@ use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
 use crate::sync::SpinMutex;
 use crate::telemetry::Cross86Telemetry;
+
+#[derive(Debug)]
+struct PendingArtifact {
+    lease: Box<dyn ArtifactLease>,
+    bytes: Vec<u8>,
+}
+
+impl PendingArtifact {
+    fn publish(self) {
+        self.lease.publish(self.bytes);
+    }
+}
 
 /// Frontend view handed to one compilation. Executable mappings are stable
 /// under the engine's compilation guard, so repeated block discovery can
@@ -101,6 +119,72 @@ where
     B: Backend,
     F: Frontend,
 {
+    fn compile_with_artifact_cache(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        domain: CacheDomain,
+    ) -> Result<(B::Output, Option<PendingArtifact>), B::Error> {
+        let cache_context = self.artifact_cache.as_ref().and_then(|cache| {
+            let image = source.code_image(request.guest_rip)?;
+            let namespace = self.backend.cache_namespace(request.guest_mode, context)?;
+            let entry_rva = image.rva(request.guest_rip)?;
+            let image_digest = Digest::new(*image.id.as_bytes());
+            let key = ArtifactKey {
+                namespace,
+                image: image_digest,
+                entry_rva,
+                compile: ArtifactCompileKey {
+                    domain: ArtifactDomainKey {
+                        environment: domain.environment.value(),
+                        extent: match domain.extent {
+                            ExecutionExtent::Block => ArtifactExecutionExtent::Block,
+                            ExecutionExtent::Instruction => ArtifactExecutionExtent::Instruction,
+                        },
+                        backend_profile: domain.backend_profile,
+                        guest_profile: domain.guest_profile,
+                    },
+                    context: context.value(),
+                    instruction_limit: request.instruction_limit,
+                    block_limit: request.block_limit,
+                    single_instruction: request.single_instruction,
+                    record_source_map: request.record_source_map,
+                    code_validation: match request.code_validation {
+                        CodeValidation::None => ArtifactCodeValidation::None,
+                        CodeValidation::Entry => ArtifactCodeValidation::Entry,
+                    },
+                },
+                guest_code: image_digest,
+                guest_len: 0,
+            };
+            Some((cache.acquire(key), image))
+        });
+
+        match cache_context {
+            Some((ArtifactAcquire::Hit(bytes), image)) => {
+                if let Some(output) = self.backend.decode_cache_artifact(&bytes, image) {
+                    return Ok((output, None));
+                }
+            }
+            Some((ArtifactAcquire::Lease(lease), image)) => {
+                let output = self
+                    .backend
+                    .compile_cacheable_in(request, source, context)?;
+                let pending = self
+                    .backend
+                    .encode_cache_artifact(&output, image)
+                    .map(|bytes| PendingArtifact { lease, bytes });
+                return Ok((output, pending));
+            }
+            Some((ArtifactAcquire::Unavailable, _)) | None => {}
+        }
+
+        self.backend
+            .compile_in(request, source, context)
+            .map(|output| (output, None))
+    }
+
     pub(super) fn publish_output<T: CompileOutput>(
         &self,
         request_rip: u64,
@@ -406,9 +490,8 @@ where
             protect_code_reads: should_protect_code_reads(code_validation),
         };
         Cross86Telemetry.increment(&Cross86Telemetry.compile_unit_attempts);
-        let mut compiled = self
-            .backend
-            .compile_in(compile_request, &source, context)
+        let (mut compiled, pending_artifact) = self
+            .compile_with_artifact_cache(compile_request, &source, context, domain)
             .map_err(EngineError::Backend)?;
 
         if self.cache.generation() != cache_generation {
@@ -453,6 +536,9 @@ where
 
         self.backend
             .on_block_published(compiled, primary_entry_addr);
+        if let Some(pending_artifact) = pending_artifact {
+            pending_artifact.publish();
+        }
         Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
         Ok(UnitPublishOutcome::Inserted {
             primary_block,
