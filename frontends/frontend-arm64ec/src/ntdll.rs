@@ -128,6 +128,19 @@ struct UnicodeString {
 }
 
 #[repr(C)]
+struct LdrDataTableEntry {
+    in_load_order_links: ListEntry,
+    in_memory_order_links: ListEntry,
+    in_initialization_order_links: ListEntry,
+    dll_base: *mut c_void,
+    entry_point: *mut c_void,
+    size_of_image: u32,
+    _padding: u32,
+    full_dll_name: UnicodeString,
+    base_dll_name: UnicodeString,
+}
+
+#[repr(C)]
 struct ObjectAttributes {
     length: u32,
     root_directory: *mut c_void,
@@ -458,6 +471,17 @@ pub fn module() -> *mut c_void {
         link = unsafe { (*link).next };
     }
     ptr::null_mut()
+}
+
+pub fn module_basename_eq(address: usize, expected: &[u8]) -> bool {
+    let mut entry: *const LdrDataTableEntry = ptr::null();
+    let status = unsafe {
+        LdrFindEntryForAddress(
+            address as *const c_void,
+            &mut entry as *mut *const LdrDataTableEntry,
+        )
+    };
+    status >= 0 && !entry.is_null() && unicode_name_eq(unsafe { &(*entry).base_dll_name }, expected)
 }
 
 pub fn export(name: &[u8]) -> Option<usize> {
@@ -958,6 +982,7 @@ fn c_name_eq(name: *const u8, expected: &[u8]) -> bool {
 }
 
 unsafe extern "system" {
+    fn LdrFindEntryForAddress(address: *const c_void, entry: *mut *const LdrDataTableEntry) -> i32;
     fn ProcessPendingCrossProcessEmulatorWork();
     fn RtlQueryEnvironmentVariable_U(
         environment: *mut c_void,

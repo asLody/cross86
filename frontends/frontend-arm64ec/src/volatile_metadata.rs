@@ -1,7 +1,9 @@
 //! PE volatile-metadata lookup for per-instruction x86 memory ordering.
 
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction};
 use runtime::compile::MemoryOrderOverride;
 use spin::RwLock;
 
@@ -14,6 +16,10 @@ const LOAD_CONFIG_VOLATILE_METADATA_OFFSET: usize = 0x100;
 const LOAD_CONFIG_MIN_SIZE: usize = 0x108;
 const VOLATILE_METADATA_HEADER_SIZE: usize = 0x18;
 const MAX_METADATA_TABLE_BYTES: usize = 64 * 1024 * 1024;
+const IMAGE_SECTION_HEADER_SIZE: usize = 40;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const MAX_PE_SECTIONS: usize = 96;
+const MAX_UNITY_EXECUTABLE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AddressRange {
@@ -31,20 +37,36 @@ impl AddressRange {
     }
 }
 
+struct PeImage {
+    section_table: u64,
+    section_count: usize,
+    image_size: u64,
+}
+
 struct ModuleMetadata {
     mapping: AddressRange,
     accesses: Box<[u64]>,
-    valid_ranges: Box<[AddressRange]>,
+    coverage: MetadataCoverage,
+}
+
+enum MetadataCoverage {
+    ValidRanges(Box<[AddressRange]>),
+    Sparse,
 }
 
 impl ModuleMetadata {
     fn order(&self, address: u64) -> MemoryOrderOverride {
-        let range_index = self
-            .valid_ranges
-            .partition_point(|range| range.start <= address);
+        let MetadataCoverage::ValidRanges(valid_ranges) = &self.coverage else {
+            return if self.accesses.binary_search(&address).is_ok() {
+                MemoryOrderOverride::Ordered
+            } else {
+                MemoryOrderOverride::Inherit
+            };
+        };
+        let range_index = valid_ranges.partition_point(|range| range.start <= address);
         let Some(range) = range_index
             .checked_sub(1)
-            .and_then(|index| self.valid_ranges.get(index))
+            .and_then(|index| valid_ranges.get(index))
         else {
             return MemoryOrderOverride::Inherit;
         };
@@ -223,10 +245,13 @@ fn load_module(address: u64) -> MemoryOrderOverride {
 }
 
 fn parse_module(mapping: AddressRange) -> ModuleMetadata {
+    if ntdll::module_basename_eq(mapping.start as usize, b"UnityPlayer.dll") {
+        return synthetic_unity_metadata(mapping);
+    }
     let empty = || ModuleMetadata {
         mapping,
         accesses: Box::default(),
-        valid_ranges: Box::default(),
+        coverage: MetadataCoverage::ValidRanges(Box::default()),
     };
     let Some((load_config, directory_size)) = load_config_directory(mapping) else {
         return empty();
@@ -326,8 +351,155 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
     ModuleMetadata {
         mapping,
         accesses: accesses.into_boxed_slice(),
-        valid_ranges: valid_ranges.into_boxed_slice(),
+        coverage: MetadataCoverage::ValidRanges(valid_ranges.into_boxed_slice()),
     }
+}
+
+fn synthetic_unity_metadata(mapping: AddressRange) -> ModuleMetadata {
+    let accesses = unity_ordered_accesses(mapping).unwrap_or_default();
+    sparse_ordered_metadata(mapping, accesses)
+}
+
+fn sparse_ordered_metadata(mapping: AddressRange, accesses: Vec<u64>) -> ModuleMetadata {
+    ModuleMetadata {
+        mapping,
+        accesses: accesses.into_boxed_slice(),
+        coverage: MetadataCoverage::Sparse,
+    }
+}
+
+fn unity_ordered_accesses(mapping: AddressRange) -> Option<Vec<u64>> {
+    let ranges = executable_ranges(mapping)?;
+    let total_bytes = ranges.iter().try_fold(0_usize, |total, range| {
+        let size = usize::try_from(range.end - range.start).ok()?;
+        total.checked_add(size)
+    })?;
+    if total_bytes > MAX_UNITY_EXECUTABLE_BYTES {
+        return None;
+    }
+
+    let mut accesses = Vec::new();
+    for range in ranges {
+        let mut code = vec![0; usize::try_from(range.end - range.start).ok()?];
+        if memory::read_process_memory(range.start, &mut code).is_err() {
+            continue;
+        }
+        collect_unity_ordered_accesses(range.start, &code, &mut accesses);
+    }
+    accesses.sort_unstable();
+    accesses.dedup();
+    Some(accesses)
+}
+
+fn collect_unity_ordered_accesses(start: u64, code: &[u8], accesses: &mut Vec<u64>) {
+    let mut decoder = Decoder::with_ip(64, code, start, DecoderOptions::AMD);
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if unity_threaded_stream_access(&instruction) {
+            accesses.push(instruction.ip());
+        }
+    }
+}
+
+fn unity_threaded_stream_access(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.code(),
+        Code::Mov_r16_rm16
+            | Code::Mov_rm16_r16
+            | Code::Mov_r32_rm32
+            | Code::Mov_rm32_r32
+            | Code::Mov_r64_rm64
+            | Code::Mov_rm64_r64
+    ) && matches!(
+        instruction.memory_displacement64(),
+        0x80 | 0x84 | 0xc0 | 0xc4
+    )
+}
+
+fn executable_ranges(mapping: AddressRange) -> Option<Vec<AddressRange>> {
+    let image = pe_image(mapping)?;
+    let mut ranges = Vec::new();
+    for index in 0..image.section_count {
+        let address = image
+            .section_table
+            .checked_add((index * IMAGE_SECTION_HEADER_SIZE) as u64)?;
+        let section = read_bytes::<IMAGE_SECTION_HEADER_SIZE>(address)?;
+        if u32_at(&section, 36) & IMAGE_SCN_MEM_EXECUTE == 0 {
+            continue;
+        }
+        let virtual_size = u32_at(&section, 8) as u64;
+        let raw_size = u32_at(&section, 16) as u64;
+        let size = if virtual_size == 0 {
+            raw_size
+        } else {
+            virtual_size
+        };
+        let start_rva = u32_at(&section, 12) as u64;
+        let end_rva = start_rva.checked_add(size)?;
+        if size == 0 || end_rva > image.image_size {
+            return None;
+        }
+        let range = AddressRange {
+            start: mapping.start.checked_add(start_rva)?,
+            end: mapping.start.checked_add(end_rva)?,
+        };
+        if ranges
+            .last()
+            .is_some_and(|previous: &AddressRange| previous.end > range.start)
+        {
+            return None;
+        }
+        ranges.push(range);
+    }
+    Some(ranges)
+}
+
+fn pe_image(mapping: AddressRange) -> Option<PeImage> {
+    if !contains_bytes(mapping, mapping.start, 64) {
+        return None;
+    }
+    let dos = read_bytes::<64>(mapping.start)?;
+    if dos[..2] != *b"MZ" {
+        return None;
+    }
+    let nt_address = mapping.start.checked_add(u32_at(&dos, 0x3c) as u64)?;
+    if !contains_bytes(mapping, nt_address, 24) {
+        return None;
+    }
+    let nt = read_bytes::<24>(nt_address)?;
+    if nt[..4] != *b"PE\0\0" {
+        return None;
+    }
+    let section_count = u16::from_le_bytes(nt[6..8].try_into().ok()?) as usize;
+    let optional_size = u16::from_le_bytes(nt[20..22].try_into().ok()?) as usize;
+    if section_count == 0 || section_count > MAX_PE_SECTIONS {
+        return None;
+    }
+    let optional_address = nt_address.checked_add(24)?;
+    if !contains_bytes(mapping, optional_address, optional_size) {
+        return None;
+    }
+    let mut optional = vec![0; optional_size];
+    memory::read_process_memory(optional_address, &mut optional).ok()?;
+    if optional_size < PE32_PLUS_DATA_DIRECTORY_OFFSET
+        || u16::from_le_bytes(optional[..2].try_into().ok()?) != PE32_PLUS_OPTIONAL_HEADER_MAGIC
+    {
+        return None;
+    }
+    let image_size = u32_at(&optional, 56) as u64;
+    if image_size == 0 || image_size > mapping.end - mapping.start {
+        return None;
+    }
+    let section_table = optional_address.checked_add(optional_size as u64)?;
+    let section_bytes = section_count.checked_mul(IMAGE_SECTION_HEADER_SIZE)?;
+    if !contains_bytes(mapping, section_table, section_bytes) {
+        return None;
+    }
+    Some(PeImage {
+        section_table,
+        section_count,
+        image_size,
+    })
 }
 
 fn table_address(mapping: AddressRange, rva: u64, size: usize) -> Option<u64> {
@@ -469,7 +641,14 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddressRange, MemoryOrderOverride, MetadataCache, ModuleMetadata};
+    use alloc::vec;
+
+    use iced_x86::{Decoder, DecoderOptions};
+
+    use super::{
+        AddressRange, MemoryOrderOverride, MetadataCache, MetadataCoverage, ModuleMetadata,
+        sparse_ordered_metadata, unity_threaded_stream_access,
+    };
 
     #[test]
     fn valid_ranges_relax_only_unlisted_instructions() {
@@ -479,11 +658,13 @@ mod tests {
                 end: 0x3000,
             },
             accesses: [0x1810, 0x1900].into(),
-            valid_ranges: [AddressRange {
-                start: 0x1800,
-                end: 0x1a00,
-            }]
-            .into(),
+            coverage: MetadataCoverage::ValidRanges(
+                [AddressRange {
+                    start: 0x1800,
+                    end: 0x1a00,
+                }]
+                .into(),
+            ),
         };
         assert_eq!(module.order(0x17ff), MemoryOrderOverride::Inherit);
         assert_eq!(module.order(0x1800), MemoryOrderOverride::Relaxed);
@@ -491,6 +672,42 @@ mod tests {
         assert_eq!(module.order(0x1900), MemoryOrderOverride::Ordered);
         assert_eq!(module.order(0x19ff), MemoryOrderOverride::Relaxed);
         assert_eq!(module.order(0x1a00), MemoryOrderOverride::Inherit);
+    }
+
+    #[test]
+    fn unity_synthetic_metadata_orders_only_selected_addresses() {
+        let mapping = AddressRange {
+            start: 0x1000,
+            end: 0x3000,
+        };
+        let module = sparse_ordered_metadata(mapping, vec![0x1810, 0x1900]);
+        assert_eq!(module.order(0x180f), MemoryOrderOverride::Inherit);
+        assert_eq!(module.order(0x1810), MemoryOrderOverride::Ordered);
+        assert_eq!(module.order(0x1811), MemoryOrderOverride::Inherit);
+        assert_eq!(module.order(0x1900), MemoryOrderOverride::Ordered);
+    }
+
+    #[test]
+    fn unity_pattern_matches_fex_scalar_mov_rule() {
+        for bytes in [
+            &[0x48, 0x8b, 0x81, 0xc0, 0x00, 0x00, 0x00][..],
+            &[0x89, 0x81, 0x80, 0x00, 0x00, 0x00][..],
+            &[0x66, 0x89, 0x81, 0x84, 0x00, 0x00, 0x00][..],
+        ] {
+            assert!(unity_threaded_stream_access(&decode_one(bytes)));
+        }
+        for bytes in [
+            &[0x8a, 0x81, 0x80, 0x00, 0x00, 0x00][..],
+            &[0x8b, 0x81, 0x88, 0x00, 0x00, 0x00][..],
+            &[0x48, 0x8b, 0xc1][..],
+        ] {
+            assert!(!unity_threaded_stream_access(&decode_one(bytes)));
+        }
+    }
+
+    fn decode_one(bytes: &[u8]) -> iced_x86::Instruction {
+        let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD);
+        decoder.decode()
     }
 
     #[test]
@@ -503,7 +720,7 @@ mod tests {
         cache.insert(ModuleMetadata {
             mapping,
             accesses: [].into(),
-            valid_ranges: [mapping].into(),
+            coverage: MetadataCoverage::ValidRanges([mapping].into()),
         });
         cache.poison(AddressRange {
             start: 0x1800,

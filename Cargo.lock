@@ -246,6 +246,7 @@ version = "0.1.0"
 dependencies = [
  "backend-aarch64",
  "crossbeam-queue",
+ "iced-x86",
  "runtime",
  "spin 0.10.0",
  "windows-aarch64",
