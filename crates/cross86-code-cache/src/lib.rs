@@ -24,7 +24,9 @@ pub use artifact::{
     RelocationTarget,
 };
 #[cfg(feature = "std")]
-pub use client::{AcquireResult, CacheClient, CacheLease, ClientError};
+pub use client::{
+    AcquireResult, CacheClient, CacheLease, ClientError, OwnedAcquireResult, OwnedCacheLease,
+};
 pub use key::{ArtifactKey, ArtifactNamespace, Digest, GuestMode};
 #[cfg(feature = "std")]
 pub use protocol::{

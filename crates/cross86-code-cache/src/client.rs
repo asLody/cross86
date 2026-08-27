@@ -75,6 +75,12 @@ pub enum AcquireResult<'a, S: Read + Write> {
     Pending { retry_after: Duration },
 }
 
+pub enum OwnedAcquireResult<S: Read + Write> {
+    Hit(StoredArtifact),
+    Lease(OwnedCacheLease<S>),
+    Pending { retry_after: Duration },
+}
+
 pub struct CacheClient<S: Read + Write> {
     stream: Option<S>,
     namespace: Digest,
@@ -143,6 +149,44 @@ impl<S: Read + Write> CacheClient<S> {
             MessageKind::Pending => {
                 let pending = PendingResponse::decode(&response.payload)?;
                 Ok(AcquireResult::Pending {
+                    retry_after: Duration::from_millis(u64::from(pending.retry_after_ms)),
+                })
+            }
+            MessageKind::Error => Err(decode_service_error(response)?),
+            kind => Err(ClientError::UnexpectedResponse(kind)),
+        }
+    }
+
+    pub fn acquire_owned(
+        mut self,
+        key: Digest,
+        wait: Duration,
+    ) -> Result<OwnedAcquireResult<S>, ClientError> {
+        let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+        let response = self.request(&AcquireRequest { key, wait_ms })?;
+        match response.header.kind {
+            MessageKind::Hit => {
+                let hit = HitResponse::decode(&response.payload)?;
+                if Digest::hash(&hit.artifact) != hit.artifact_digest {
+                    return Err(ClientError::ArtifactDigestMismatch);
+                }
+                Ok(OwnedAcquireResult::Hit(StoredArtifact {
+                    digest: hit.artifact_digest,
+                    bytes: hit.artifact,
+                }))
+            }
+            MessageKind::Lease => {
+                let lease = LeaseResponse::decode(&response.payload)?;
+                Ok(OwnedAcquireResult::Lease(OwnedCacheLease {
+                    client: self,
+                    key,
+                    token: lease.lease,
+                    ttl: Duration::from_millis(u64::from(lease.ttl_ms)),
+                }))
+            }
+            MessageKind::Pending => {
+                let pending = PendingResponse::decode(&response.payload)?;
+                Ok(OwnedAcquireResult::Pending {
                     retry_after: Duration::from_millis(u64::from(pending.retry_after_ms)),
                 })
             }
@@ -263,6 +307,49 @@ impl<S: Read + Write> Drop for CacheLease<'_, S> {
         if self.active {
             self.client.disconnect();
         }
+    }
+}
+
+pub struct OwnedCacheLease<S: Read + Write> {
+    client: CacheClient<S>,
+    key: Digest,
+    token: [u8; 16],
+    ttl: Duration,
+}
+
+impl<S: Read + Write> OwnedCacheLease<S> {
+    #[must_use]
+    pub const fn key(&self) -> Digest {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    pub fn publish(mut self, artifact: Vec<u8>) -> Result<StoredResponse, ClientError> {
+        let artifact_digest = Digest::hash(&artifact);
+        let artifact_len = artifact.len() as u64;
+        let response = self.client.request(&PublishRequest {
+            key: self.key,
+            lease: self.token,
+            artifact_digest,
+            artifact,
+        })?;
+        let stored = decode_response::<StoredResponse>(response)?;
+        if stored.artifact_digest != artifact_digest || stored.artifact_len != artifact_len {
+            return Err(ClientError::ArtifactDigestMismatch);
+        }
+        Ok(stored)
+    }
+
+    pub fn abort(mut self) -> Result<(), ClientError> {
+        let response = self.client.request(&AbortRequest {
+            key: self.key,
+            lease: self.token,
+        })?;
+        decode_response::<AbortResponse>(response).map(|_| ())
     }
 }
 
@@ -431,5 +518,35 @@ mod tests {
         ));
         assert!(!client.is_connected());
         assert!(join.join().is_ok(), "fake service thread panicked");
+    }
+
+    #[test]
+    fn owned_lease_survives_acquire_scope_and_publishes() {
+        let (service, root) = service("owned");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let artifact = b"owned artifact".to_vec();
+
+        let (producer, producer_join) = client(&service, namespace);
+        let lease = match must(
+            producer.acquire_owned(key, Duration::ZERO),
+            "owned acquire failed",
+        ) {
+            OwnedAcquireResult::Lease(lease) => lease,
+            _ => panic!("producer did not receive owned lease"),
+        };
+        must(lease.publish(artifact.clone()), "owned publish failed");
+        assert!(producer_join.join().is_ok(), "producer thread panicked");
+
+        let (consumer, consumer_join) = client(&service, namespace);
+        match must(
+            consumer.acquire_owned(key, Duration::ZERO),
+            "owned hit failed",
+        ) {
+            OwnedAcquireResult::Hit(hit) => assert_eq!(hit.bytes, artifact),
+            _ => panic!("consumer did not receive owned hit"),
+        }
+        assert!(consumer_join.join().is_ok(), "consumer thread panicked");
+        let _ = fs::remove_dir_all(root);
     }
 }
