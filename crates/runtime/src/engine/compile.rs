@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use crate::backend::{
-    Backend, CodeSource, CodeValidation, CompileOutput, CompileRequest, ExecutableRange,
+    Backend, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest, ExecutableRange,
     ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
@@ -50,6 +50,11 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
                 .prepare_code_read(guest_rip, guest_rip.saturating_add(dst.len() as u64));
         }
         self.inner.read_code(guest_rip, dst)
+    }
+
+    #[inline]
+    fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
+        self.inner.code_image(guest_address)
     }
 
     #[inline]

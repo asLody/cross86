@@ -376,6 +376,56 @@ pub struct ExecutableRange {
     pub end: u64,
 }
 
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(transparent)]
+pub struct CodeImageId([u8; Self::LEN]);
+
+impl CodeImageId {
+    pub const LEN: usize = 32;
+
+    #[must_use]
+    pub const fn new(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CodeImage {
+    pub id: CodeImageId,
+    pub base: u64,
+    pub end: u64,
+}
+
+impl CodeImage {
+    #[must_use]
+    pub const fn new(id: CodeImageId, base: u64, end: u64) -> Option<Self> {
+        if base < end {
+            Some(Self { id, base, end })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn contains(self, address: u64) -> bool {
+        address >= self.base && address < self.end
+    }
+
+    #[must_use]
+    pub const fn rva(self, address: u64) -> Option<u64> {
+        if self.contains(address) {
+            Some(address - self.base)
+        } else {
+            None
+        }
+    }
+}
+
 impl ExecutableRange {
     #[must_use]
     #[inline]
@@ -493,6 +543,13 @@ pub trait CodeSource: Sync {
     ) -> Result<ExecutableRange, FrontendMemoryError>;
 
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError>;
+
+    /// Stable content identity and mapping base for a cacheable executable image.
+    /// Returning `None` keeps compilation process-local.
+    #[inline]
+    fn code_image(&self, _guest_address: u64) -> Option<CodeImage> {
+        None
+    }
 
     /// Classify a statically known control-flow target.
     ///
@@ -964,7 +1021,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::SegmentDescriptor;
+    use super::{CodeImage, CodeImageId, SegmentDescriptor};
+
+    #[test]
+    fn code_image_rva_is_bounded_by_mapping() {
+        let image = CodeImage::new(CodeImageId::new([7; CodeImageId::LEN]), 0x1000, 0x3000)
+            .unwrap_or_else(|| unreachable!("test mapping is valid"));
+        assert_eq!(image.rva(0x1000), Some(0));
+        assert_eq!(image.rva(0x2fff), Some(0x1fff));
+        assert_eq!(image.rva(0x3000), None);
+        assert_eq!(CodeImage::new(image.id, 0x3000, 0x3000), None);
+    }
 
     #[test]
     fn segment_limit_expands_page_granularity() {
