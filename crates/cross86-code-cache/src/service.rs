@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
@@ -15,12 +15,14 @@ use crate::{
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
+const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
     pub store: StoreConfig,
     pub lease_ttl: Duration,
     pub retry_delay: Duration,
+    pub memory_capacity_bytes: usize,
 }
 
 impl ServiceConfig {
@@ -30,6 +32,7 @@ impl ServiceConfig {
             store: StoreConfig::new(root),
             lease_ttl: DEFAULT_LEASE_TTL,
             retry_delay: DEFAULT_RETRY_DELAY,
+            memory_capacity_bytes: DEFAULT_MEMORY_CAPACITY_BYTES,
         }
     }
 }
@@ -50,6 +53,89 @@ struct LeaseEntry {
 #[derive(Debug, Default)]
 struct ServiceState {
     leases: HashMap<LeaseKey, LeaseEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct MemoryEntry {
+    digest: Digest,
+    bytes: Arc<[u8]>,
+    age: u64,
+}
+
+#[derive(Debug)]
+struct MemoryCache {
+    capacity_bytes: usize,
+    used_bytes: usize,
+    next_age: u64,
+    entries: HashMap<LeaseKey, MemoryEntry>,
+    ages: BTreeMap<(u64, Digest, Digest), ()>,
+}
+
+impl MemoryCache {
+    fn new(capacity_bytes: usize) -> Self {
+        Self {
+            capacity_bytes,
+            used_bytes: 0,
+            next_age: 1,
+            entries: HashMap::new(),
+            ages: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: LeaseKey) -> Option<StoredArtifact> {
+        let mut entry = self.entries.remove(&key)?;
+        self.ages.remove(&(entry.age, key.namespace, key.artifact));
+        entry.age = self.allocate_age();
+        self.ages
+            .insert((entry.age, key.namespace, key.artifact), ());
+        let result = StoredArtifact {
+            digest: entry.digest,
+            bytes: entry.bytes.to_vec(),
+        };
+        self.entries.insert(key, entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, key: LeaseKey, digest: Digest, bytes: &[u8]) {
+        self.remove(key);
+        if bytes.len() > self.capacity_bytes {
+            return;
+        }
+        let age = self.allocate_age();
+        let entry = MemoryEntry {
+            digest,
+            bytes: Arc::from(bytes),
+            age,
+        };
+        self.used_bytes = self.used_bytes.saturating_add(bytes.len());
+        self.ages.insert((age, key.namespace, key.artifact), ());
+        self.entries.insert(key, entry);
+        while self.used_bytes > self.capacity_bytes {
+            let Some((&(age, namespace, artifact), _)) = self.ages.first_key_value() else {
+                break;
+            };
+            self.ages.remove(&(age, namespace, artifact));
+            if let Some(entry) = self.entries.remove(&LeaseKey {
+                namespace,
+                artifact,
+            }) {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes.len());
+            }
+        }
+    }
+
+    fn remove(&mut self, key: LeaseKey) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(entry.bytes.len());
+            self.ages.remove(&(entry.age, key.namespace, key.artifact));
+        }
+    }
+
+    fn allocate_age(&mut self) -> u64 {
+        let age = self.next_age;
+        self.next_age = self.next_age.wrapping_add(1).max(1);
+        age
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +159,7 @@ impl ServiceStats {
     }
 }
 
+#[derive(Debug)]
 enum AcquireOutcome {
     Hit(StoredArtifact),
     Lease([u8; 16]),
@@ -113,6 +200,7 @@ impl Drop for OwnedLeases<'_> {
 #[derive(Debug)]
 pub struct CacheService {
     store: ArtifactStore,
+    memory: Mutex<MemoryCache>,
     config: ServiceConfig,
     state: Mutex<ServiceState>,
     changed: Condvar,
@@ -122,8 +210,10 @@ pub struct CacheService {
 
 impl CacheService {
     pub fn new(config: ServiceConfig) -> Result<Self, StoreError> {
+        let memory_capacity_bytes = config.memory_capacity_bytes;
         Ok(Self {
             store: ArtifactStore::new(config.store.clone())?,
+            memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
             config,
             state: Mutex::new(ServiceState::default()),
             changed: Condvar::new(),
@@ -397,6 +487,10 @@ impl CacheService {
         drop(state);
         self.changed.notify_all();
         result.map_err(PublishError::Store)?;
+        self.memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, request.artifact_digest, &request.artifact);
         self.stats.stores.fetch_add(1, Ordering::Relaxed);
         self.stats
             .bytes
@@ -435,8 +529,27 @@ impl CacheService {
         namespace: Digest,
         artifact: Digest,
     ) -> Result<Option<StoredArtifact>, StoreError> {
+        let key = LeaseKey {
+            namespace,
+            artifact,
+        };
+        if let Some(hit) = self
+            .memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+        {
+            return Ok(Some(hit));
+        }
         match self.store.load(namespace, artifact) {
-            Ok(value) => Ok(value),
+            Ok(Some(value)) => {
+                self.memory
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key, value.digest, &value.bytes);
+                Ok(Some(value))
+            }
+            Ok(None) => Ok(None),
             Err(StoreError::Corrupt | StoreError::DigestMismatch) => {
                 self.store.remove(namespace, artifact)?;
                 Ok(None)
@@ -493,6 +606,7 @@ impl CacheService {
     }
 }
 
+#[derive(Debug)]
 enum PublishError {
     LeaseMismatch,
     Store(StoreError),
@@ -539,6 +653,64 @@ mod tests {
             Err(error) => panic!("service setup failed: {error}"),
         };
         (service, root)
+    }
+
+    #[test]
+    fn memory_cache_evicts_least_recently_used_entries() {
+        let namespace = Digest::hash(b"namespace");
+        let keys = [
+            LeaseKey {
+                namespace,
+                artifact: Digest::hash(b"first"),
+            },
+            LeaseKey {
+                namespace,
+                artifact: Digest::hash(b"second"),
+            },
+            LeaseKey {
+                namespace,
+                artifact: Digest::hash(b"third"),
+            },
+        ];
+        let mut cache = MemoryCache::new(8);
+        cache.insert(keys[0], Digest::hash(b"one!"), b"one!");
+        cache.insert(keys[1], Digest::hash(b"two!"), b"two!");
+        assert!(cache.get(keys[0]).is_some());
+        cache.insert(keys[2], Digest::hash(b"tri!"), b"tri!");
+
+        assert!(cache.get(keys[0]).is_some());
+        assert!(cache.get(keys[1]).is_none());
+        assert!(cache.get(keys[2]).is_some());
+    }
+
+    #[test]
+    fn published_artifact_remains_hot_after_disk_removal() {
+        let (service, root) = service("memory-hot");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let artifact = b"hot artifact".to_vec();
+        let lease = match service.acquire(namespace, key, 0) {
+            Ok(AcquireOutcome::Lease(lease)) => lease,
+            result => panic!("expected lease, got {result:?}"),
+        };
+        let request = PublishRequest {
+            key,
+            lease,
+            artifact_digest: Digest::hash(&artifact),
+            artifact: artifact.clone(),
+        };
+        if let Err(error) = service.publish(namespace, &request) {
+            panic!("publish failed: {error:?}");
+        }
+        if let Err(error) = service.store.remove(namespace, key) {
+            panic!("disk removal failed: {error}");
+        }
+
+        match service.acquire(namespace, key, 0) {
+            Ok(AcquireOutcome::Hit(hit)) => assert_eq!(hit.bytes, artifact),
+            result => panic!("expected memory hit, got {result:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
