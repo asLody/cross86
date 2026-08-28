@@ -109,13 +109,13 @@ dependencies = [
  "aarch64-codegen",
  "aarch64-ir",
  "bitflags",
- "cross86-code-cache",
  "hashbrown",
  "iced-x86",
  "libc",
  "postcard",
  "runtime",
  "serde",
+ "translation-cache",
  "translation-trace",
  "x86-lifter",
 ]
@@ -246,32 +246,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cross86-cache-provider"
-version = "0.1.0"
-dependencies = [
- "cross86-code-cache",
- "runtime",
-]
-
-[[package]]
-name = "cross86-code-cache"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "cross86-config"
-version = "0.1.0"
-dependencies = [
- "backend-aarch64",
- "runtime",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "crossbeam-queue"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -332,13 +306,13 @@ version = "0.1.0"
 dependencies = [
  "backend-aarch64",
  "blake3",
- "cross86-cache-provider",
- "cross86-code-cache",
- "cross86-config",
  "crossbeam-queue",
  "iced-x86",
  "runtime",
  "spin 0.10.0",
+ "translation-cache",
+ "translation-cache-client",
+ "translator-config",
  "windows-aarch64",
  "windows-sys 0.59.0",
 ]
@@ -350,7 +324,6 @@ dependencies = [
  "aarch64-asm",
  "backend-aarch64",
  "bitflags",
- "cross86-config",
  "iced-x86",
  "lock_api",
  "object",
@@ -358,6 +331,7 @@ dependencies = [
  "runtime",
  "talc",
  "translation-trace",
+ "translator-config",
 ]
 
 [[package]]
@@ -602,12 +576,12 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "cc",
- "cross86-code-cache",
  "hashbrown",
  "libc",
  "libm",
  "serde",
  "spin 0.10.0",
+ "translation-cache",
  "windows-sys 0.59.0",
 ]
 
@@ -736,6 +710,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "translation-cache"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "translation-cache-client"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+ "translation-cache",
+]
+
+[[package]]
 name = "translation-replay"
 version = "0.1.0"
 dependencies = [
@@ -754,6 +744,16 @@ name = "translation-trace"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+]
+
+[[package]]
+name = "translator-config"
+version = "0.1.0"
+dependencies = [
+ "backend-aarch64",
+ "runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

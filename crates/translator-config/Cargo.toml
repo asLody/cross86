@@ -1,5 +1,5 @@
 [package]
-name = "cross86-config"
+name = "translator-config"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

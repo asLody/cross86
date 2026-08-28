@@ -53,7 +53,7 @@ impl Compiler for Aarch64Backend {
         &self,
         guest_mode: GuestMode,
         context: TranslationContext,
-    ) -> Option<cross86_code_cache::ArtifactNamespace> {
+    ) -> Option<translation_cache::ArtifactNamespace> {
         Aarch64Backend::cache_namespace(self, guest_mode, context)
     }
 

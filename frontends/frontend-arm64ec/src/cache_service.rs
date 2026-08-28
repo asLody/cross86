@@ -3,8 +3,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, ptr};
 
-use cross86_cache_provider::{ArtifactConnector, ClientArtifactCache};
-use cross86_code_cache::{CacheClient, CacheRead, CacheWrite, ClientError, Digest, ProtocolError};
+use translation_cache_client::{ArtifactConnector, ClientArtifactCache};
+use translation_cache::{CacheClient, CacheRead, CacheWrite, ClientError, Digest, ProtocolError};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
@@ -89,7 +89,7 @@ pub(crate) fn connect() -> Option<ClientArtifactCache<NamedPipeConnector>> {
 }
 
 fn pipe_path() -> Vec<u16> {
-    let basename = cross86_code_cache::windows_pipe_basename();
+    let basename = translation_cache::windows_pipe_basename();
     NT_PIPE_PREFIX
         .bytes()
         .chain(basename.bytes())
@@ -98,7 +98,7 @@ fn pipe_path() -> Vec<u16> {
 }
 
 fn win32_pipe_path() -> Vec<u16> {
-    let basename = cross86_code_cache::windows_pipe_basename();
+    let basename = translation_cache::windows_pipe_basename();
     r"\\.\pipe\"
         .bytes()
         .chain(basename.bytes())

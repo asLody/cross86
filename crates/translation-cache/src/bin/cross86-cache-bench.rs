@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cross86_code_cache::{
+use translation_cache::{
     CacheClient, Digest, OwnedAcquireResult, PROTOCOL_VERSION, StatsResponse,
 };
 

@@ -19,7 +19,7 @@ aarch64-asm.workspace = true
 aarch64-ir.workspace = true
 aarch64-codegen = { path = "../aarch64-codegen" }
 bitflags.workspace = true
-cross86-code-cache = { path = "../cross86-code-cache", default-features = false }
+translation-cache = { path = "../translation-cache", default-features = false }
 hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "nasm", "no_std"] }
 runtime = { path = "../runtime" }

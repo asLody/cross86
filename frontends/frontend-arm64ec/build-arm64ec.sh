@@ -38,7 +38,7 @@ cargo_args=(
 cargo build "${cargo_args[@]}"
 cargo build \
   --manifest-path "$root/Cargo.toml" \
-  --package cross86-code-cache \
+  --package translation-cache \
   --bin cross86-cache-service \
   --target "$service_target" \
   --profile "$profile"

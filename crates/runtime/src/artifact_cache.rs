@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::fmt::Debug;
 
-use cross86_code_cache::{ArtifactKey, Digest};
+use translation_cache::{ArtifactKey, Digest};
 
 /// Fail-open source of portable compiled artifacts.
 pub trait ArtifactCache: Debug + Send + Sync {

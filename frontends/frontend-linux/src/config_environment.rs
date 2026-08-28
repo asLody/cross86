@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use backend_aarch64::{
     FpAccuracy, PauseMode, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision,
 };
-use cross86_config::{CacheLimit, ProcessConfigPatch};
+use translator_config::{CacheLimit, ProcessConfigPatch};
 
 use crate::LinuxHostEnvironment;
 

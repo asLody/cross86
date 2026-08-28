@@ -2,8 +2,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use backend_aarch64::{HostFeatures, TscClock, cpuid::CpuidFeatureOverrides};
-use cross86_config::{
-    ConfigDocument, ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramIdentity,
+use translator_config::{
+    ConfigDocument, ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramDescriptor,
     ResolvedProcessConfig,
 };
 
@@ -83,7 +83,7 @@ impl LinuxLaunchConfig {
 
     pub(crate) fn resolve_process_config(
         &self,
-        identity: &ProgramIdentity,
+        program: &ProgramDescriptor,
     ) -> Result<ResolvedProcessConfig, String> {
         let mut resolver = ConfigResolver::new(self.process_config.clone());
         for layer in &self.config_layers {
@@ -100,7 +100,7 @@ impl LinuxLaunchConfig {
             overrides.push(("debugger", &debugger_override));
         }
         let mut resolved = resolver
-            .resolve(identity, self.forced_profile.as_deref(), &overrides)
+            .resolve(program, self.forced_profile.as_deref(), &overrides)
             .map_err(|error| error.to_string())?;
         if resolved.config.diagnostics.perf_map
             || resolved.config.diagnostics.transfer_log
@@ -141,7 +141,7 @@ mod tests {
     use alloc::vec;
 
     use backend_aarch64::{SemanticPolicy, X87ExceptionMode};
-    use cross86_config::{ProgramIdentity, ProgramPlatform};
+    use translator_config::{ProgramDescriptor, ProgramPlatform};
 
     use super::*;
 
@@ -169,8 +169,8 @@ mod tests {
             Ok(config) => config,
             Err(error) => panic!("failed to apply environment: {error}"),
         };
-        let identity = ProgramIdentity::from_path("/bin/demo", ProgramPlatform::Linux);
-        let resolved = match config.resolve_process_config(&identity) {
+        let program = ProgramDescriptor::from_path("/bin/demo", ProgramPlatform::Linux);
+        let resolved = match config.resolve_process_config(&program) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve process config: {error}"),
         };
@@ -211,8 +211,8 @@ mod tests {
             Ok(config) => config,
             Err(error) => panic!("failed to load temporary config: {error}"),
         };
-        let identity = ProgramIdentity::from_path("/games/demo", ProgramPlatform::Linux);
-        let resolved = match config.resolve_process_config(&identity) {
+        let program = ProgramDescriptor::from_path("/games/demo", ProgramPlatform::Linux);
+        let resolved = match config.resolve_process_config(&program) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve temporary config: {error}"),
         };

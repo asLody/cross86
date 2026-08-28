@@ -20,9 +20,9 @@ impl ProgramPlatform {
     }
 }
 
-/// Stable identity used to select process configuration profiles.
+/// Stable program used to select process configuration profiles.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProgramIdentity {
+pub struct ProgramDescriptor {
     /// Basename of the actual guest executable.
     pub executable: String,
     /// Full guest-visible executable path.
@@ -33,8 +33,8 @@ pub struct ProgramIdentity {
     pub platform: ProgramPlatform,
 }
 
-impl ProgramIdentity {
-    /// Construct an identity and derive its executable basename from a path.
+impl ProgramDescriptor {
+    /// Construct an program and derive its executable basename from a path.
     #[must_use]
     pub fn from_path(path: impl Into<String>, platform: ProgramPlatform) -> Self {
         let path = path.into();
@@ -59,7 +59,7 @@ impl ProgramIdentity {
     }
 }
 
-/// All populated selector fields must match a process identity.
+/// All populated selector fields must match a process program.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProgramSelector {
@@ -83,22 +83,22 @@ impl ProgramSelector {
             && self.platform.is_none()
     }
 
-    /// Return whether all populated fields match an identity.
+    /// Return whether all populated fields match an program.
     #[must_use]
-    pub fn matches(&self, identity: &ProgramIdentity) -> bool {
-        let ignore_case = identity.platform.path_is_case_insensitive();
+    pub fn matches(&self, program: &ProgramDescriptor) -> bool {
+        let ignore_case = program.platform.path_is_case_insensitive();
         self.platform
-            .is_none_or(|platform| platform == identity.platform)
+            .is_none_or(|platform| platform == program.platform)
             && self
                 .executable
                 .as_ref()
-                .is_none_or(|pattern| wildcard_matches(pattern, &identity.executable, ignore_case))
+                .is_none_or(|pattern| wildcard_matches(pattern, &program.executable, ignore_case))
             && self
                 .path
                 .as_ref()
-                .is_none_or(|pattern| wildcard_matches(pattern, &identity.path, ignore_case))
+                .is_none_or(|pattern| wildcard_matches(pattern, &program.path, ignore_case))
             && self.steam_app_id.as_ref().is_none_or(|expected| {
-                identity
+                program
                     .steam_app_id
                     .as_ref()
                     .is_some_and(|actual| actual == expected)
@@ -174,24 +174,24 @@ mod tests {
 
     #[test]
     fn windows_matching_is_ascii_case_insensitive() {
-        let identity =
-            ProgramIdentity::from_path(r"C:\\Games\\B1-Win64-Shipping.exe", ProgramPlatform::Wine);
+        let program =
+            ProgramDescriptor::from_path(r"C:\\Games\\B1-Win64-Shipping.exe", ProgramPlatform::Wine);
         let selector = ProgramSelector {
             executable: Some("b1-*.EXE".to_string()),
             ..ProgramSelector::default()
         };
-        assert!(selector.matches(&identity));
+        assert!(selector.matches(&program));
     }
 
     #[test]
     fn every_populated_field_must_match() {
-        let identity = ProgramIdentity::from_path("/games/demo", ProgramPlatform::Linux)
+        let program = ProgramDescriptor::from_path("/games/demo", ProgramPlatform::Linux)
             .with_steam_app_id("123");
         let selector = ProgramSelector {
             executable: Some("demo".to_string()),
             steam_app_id: Some("456".to_string()),
             ..ProgramSelector::default()
         };
-        assert!(!selector.matches(&identity));
+        assert!(!selector.matches(&program));
     }
 }

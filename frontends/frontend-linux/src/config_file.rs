@@ -3,7 +3,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cross86_config::ConfigDocument;
+use translator_config::ConfigDocument;
 
 use crate::config_environment;
 use crate::{LinuxHostEnvironment, abi, hostcalls};

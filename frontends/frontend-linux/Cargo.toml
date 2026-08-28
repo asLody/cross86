@@ -19,7 +19,7 @@ bench = false
 
 [dependencies]
 backend-aarch64 = { path = "../../crates/backend-aarch64" }
-cross86-config = { path = "../../crates/cross86-config" }
+translator-config = { path = "../../crates/translator-config" }
 bitflags.workspace = true
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "nasm", "no_std"] }
 runtime = { path = "../../crates/runtime" }

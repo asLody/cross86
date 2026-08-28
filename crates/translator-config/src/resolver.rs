@@ -1,7 +1,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{ConfigDocument, ConfigError, ProcessConfig, ProcessConfigPatch, ProgramIdentity};
+use crate::{ConfigDocument, ConfigError, ProcessConfig, ProcessConfigPatch, ProgramDescriptor};
 
 struct ConfigLayer {
     name: String,
@@ -46,7 +46,7 @@ impl ConfigResolver {
     /// Resolve all automatic profiles, an optional named profile, and final overrides.
     pub fn resolve(
         &self,
-        identity: &ProgramIdentity,
+        program: &ProgramDescriptor,
         forced_profile: Option<&str>,
         overrides: &[(&str, &ProcessConfigPatch)],
     ) -> Result<ResolvedProcessConfig, ConfigError> {
@@ -66,7 +66,7 @@ impl ConfigResolver {
                 .iter()
                 .enumerate()
                 .filter(|(_, profile)| {
-                    !profile.selector.is_empty() && profile.selector.matches(identity)
+                    !profile.selector.is_empty() && profile.selector.matches(program)
                 })
                 .collect::<Vec<_>>();
             matching.sort_by_key(|(index, profile)| {
@@ -90,7 +90,7 @@ impl ConfigResolver {
                         continue;
                     }
                     found = true;
-                    if !profile.selector.is_empty() && profile.selector.matches(identity) {
+                    if !profile.selector.is_empty() && profile.selector.matches(program) {
                         continue;
                     }
                     profile.options.apply(&mut config);
@@ -190,11 +190,11 @@ mod tests {
             ),
         );
         assert!(pushed.is_ok());
-        let identity = ProgramIdentity::from_path(
+        let program = ProgramDescriptor::from_path(
             r"V:\\BlackMythWukong\\b1-Win64-Shipping.exe",
             ProgramPlatform::Wine,
         );
-        let resolved = match resolver.resolve(&identity, None, &[]) {
+        let resolved = match resolver.resolve(&program, None, &[]) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve test configuration: {error}"),
         };
@@ -223,8 +223,8 @@ mod tests {
             ),
         );
         assert!(pushed.is_ok());
-        let identity = ProgramIdentity::from_path("/bin/demo", ProgramPlatform::Linux);
-        let resolved = match resolver.resolve(&identity, Some("diagnostic"), &[]) {
+        let program = ProgramDescriptor::from_path("/bin/demo", ProgramPlatform::Linux);
+        let resolved = match resolver.resolve(&program, Some("diagnostic"), &[]) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve named profile: {error}"),
         };
@@ -255,9 +255,9 @@ mod tests {
             ),
         );
         assert!(pushed.is_ok());
-        let identity = ProgramIdentity::from_path("/bin/demo", ProgramPlatform::Linux);
+        let program = ProgramDescriptor::from_path("/bin/demo", ProgramPlatform::Linux);
         assert!(matches!(
-            resolver.resolve(&identity, None, &[]),
+            resolver.resolve(&program, None, &[]),
             Err(ConfigError::InvalidResolvedConfig(_))
         ));
     }
@@ -287,8 +287,8 @@ mod tests {
             ),
         );
         assert!(pushed.is_ok());
-        let identity = ProgramIdentity::from_path("demo.exe", ProgramPlatform::Wine);
-        let resolved = match resolver.resolve(&identity, None, &[]) {
+        let program = ProgramDescriptor::from_path("demo.exe", ProgramPlatform::Wine);
+        let resolved = match resolver.resolve(&program, None, &[]) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve specificity test: {error}"),
         };

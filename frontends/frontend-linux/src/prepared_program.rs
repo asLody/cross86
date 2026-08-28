@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use backend_aarch64::BackendError;
-use cross86_config::{AppliedConfig, ProgramIdentity, ProgramPlatform};
+use translator_config::{AppliedConfig, ProgramDescriptor, ProgramPlatform};
 
 use crate::launch::{
     LinuxPrepareError, LinuxRunnableProgram, LinuxSharedProgram, LinuxSharedRuntime,
@@ -53,9 +53,9 @@ impl LinuxPreparedProgram {
     ) -> Result<Self, LinuxPrepareError> {
         let (resolved_invocation, guest_mode) = resolve_initial_program(invocation)?;
         invocation = resolved_invocation;
-        let identity = config_identity(&invocation);
+        let program = program_descriptor(&invocation);
         let resolved_config = config
-            .resolve_process_config(&identity)
+            .resolve_process_config(&program)
             .map_err(LinuxPrepareError::Config)?;
         let process_config = resolved_config.config;
         let trace_shared = snap::install_env(&mut invocation);
@@ -222,16 +222,16 @@ fn resolve_initial_program(
     }
 }
 
-fn config_identity(invocation: &LinuxInvocation) -> ProgramIdentity {
+fn program_descriptor(invocation: &LinuxInvocation) -> ProgramDescriptor {
     let path = String::from_utf8_lossy(invocation.program_path()).into_owned();
-    let mut identity = ProgramIdentity::from_path(path, ProgramPlatform::Linux);
+    let mut program = ProgramDescriptor::from_path(path, ProgramPlatform::Linux);
     if let Some(steam_app_id) =
         crate::config_environment::value_in(invocation.envp(), b"SteamAppId")
             .and_then(|value| core::str::from_utf8(value).ok())
     {
-        identity = identity.with_steam_app_id(steam_app_id);
+        program = program.with_steam_app_id(steam_app_id);
     }
-    identity
+    program
 }
 
 fn can_probe_script(err: &LinuxProcessLoadError) -> bool {
@@ -490,7 +490,7 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap_or_else(|err| panic!("temp dir create failed: {err}"));
 
         let main_path = temp_dir.join("guest-prog");
-        // ET_EXEC images map at their literal vaddrs under the identity
+        // ET_EXEC images map at their literal vaddrs under the program
         // address model, so the base must be a mappable user address.
         fs::write(
             &main_path,

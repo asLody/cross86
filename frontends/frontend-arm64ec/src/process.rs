@@ -7,8 +7,8 @@ use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
     Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
 };
-use cross86_config::{
-    ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramIdentity, ProgramPlatform,
+use translator_config::{
+    ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramDescriptor, ProgramPlatform,
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
 use runtime::compile::TranslationContext;
@@ -239,11 +239,11 @@ const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
     }
 }
 
-fn resolve_process_config(is_wine: bool) -> Result<cross86_config::ResolvedProcessConfig, String> {
+fn resolve_process_config(is_wine: bool) -> Result<translator_config::ResolvedProcessConfig, String> {
     let base = platform_process_config(is_wine);
     let path = ntdll::main_module_path()
         .ok_or_else(|| String::from("failed to identify the process main module"))?;
-    let mut identity = ProgramIdentity::from_path(
+    let mut program = ProgramDescriptor::from_path(
         String::from_utf16_lossy(&path),
         if is_wine {
             ProgramPlatform::Wine
@@ -252,7 +252,7 @@ fn resolve_process_config(is_wine: bool) -> Result<cross86_config::ResolvedProce
         },
     );
     if let Some(steam_app_id) = ntdll::environment_variable_ascii(b"SteamAppId") {
-        identity = identity.with_steam_app_id(String::from_utf16_lossy(&steam_app_id));
+        program = program.with_steam_app_id(String::from_utf16_lossy(&steam_app_id));
     }
 
     let mut resolver = ConfigResolver::new(base);
@@ -270,7 +270,7 @@ fn resolve_process_config(is_wine: bool) -> Result<cross86_config::ResolvedProce
         ntdll::environment_variable_is_one_ascii(b"CROSS86_TELEMETRY").then_some(true);
     let mut resolved = resolver
         .resolve(
-            &identity,
+            &program,
             config_file::forced_profile()?.as_deref(),
             &[("environment", &environment)],
         )
