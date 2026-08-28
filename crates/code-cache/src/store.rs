@@ -68,6 +68,20 @@ pub struct ArtifactStore {
     index: Mutex<StoreIndex>,
 }
 
+#[derive(Debug)]
+pub(crate) struct BuiltImageArchive {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) entries: Vec<(Digest, Digest)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PublishedImageArchive {
+    pub(crate) path: PathBuf,
+    pub(crate) digest: Digest,
+    pub(crate) len: u64,
+    pub(crate) entries: Vec<(Digest, Digest)>,
+}
+
 impl ArtifactStore {
     pub fn new(config: StoreConfig) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.root)?;
@@ -198,11 +212,11 @@ impl ArtifactStore {
         write_result
     }
 
-    pub fn build_image_archive(
+    pub(crate) fn build_image_archive(
         &self,
         namespace: Digest,
         image: Digest,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Option<BuiltImageArchive>, StoreError> {
         let root = self.config.root.join(digest_text(namespace));
         let mut directories = vec![root];
         let mut artifacts = Vec::new();
@@ -247,19 +261,87 @@ impl ArtifactStore {
                 let Some(artifact) = self.load(namespace, header.key.digest())? else {
                     continue;
                 };
-                artifacts.push((header.key, artifact.bytes));
+                artifacts.push((header.key, artifact));
             }
         }
         if artifacts.is_empty() {
             return Ok(None);
         }
+        let mut archive_entries = artifacts
+            .iter()
+            .map(|(key, artifact)| (key.digest(), artifact.digest))
+            .collect::<Vec<_>>();
+        archive_entries.sort_unstable_by_key(|entry| entry.0);
         let mut builder = ImageArchiveBuilder::new(namespace, image);
         for (key, artifact) in artifacts {
             builder
-                .push(key, &artifact)
+                .push(key, &artifact.bytes)
                 .map_err(|_| StoreError::Corrupt)?;
         }
-        builder.finish().map(Some).map_err(|_| StoreError::Corrupt)
+        let bytes = builder.finish().map_err(|_| StoreError::Corrupt)?;
+        Ok(Some(BuiltImageArchive {
+            bytes,
+            entries: archive_entries,
+        }))
+    }
+
+    pub(crate) fn publish_image_archive(
+        &self,
+        namespace: Digest,
+        image: Digest,
+    ) -> Result<Option<PublishedImageArchive>, StoreError> {
+        let Some(archive) = self.build_image_archive(namespace, image)? else {
+            return Ok(None);
+        };
+        let digest = Digest::hash(&archive.bytes);
+        let directory = self.config.root.join(digest_text(namespace)).join("images");
+        fs::create_dir_all(&directory)?;
+        let image_text = digest_text(image);
+        let path = directory.join(format!("{image_text}-{}.c86i", digest_text(digest)));
+        if !path.exists() {
+            let temporary = temporary_path(&directory, digest);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary)?;
+            let write_result = (|| -> Result<(), StoreError> {
+                file.write_all(&archive.bytes)?;
+                file.sync_all()?;
+                drop(file);
+                match fs::hard_link(&temporary, &path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(error) => Err(StoreError::Io(error)),
+                }
+            })();
+            let _ = fs::remove_file(&temporary);
+            write_result?;
+        }
+        if let Ok(entries) = fs::read_dir(&directory) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if candidate != path
+                    && candidate
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with(&image_text) && name.ends_with(".c86i")
+                        })
+                {
+                    let _ = fs::remove_file(candidate);
+                }
+            }
+        }
+        Ok(Some(PublishedImageArchive {
+            path,
+            digest,
+            len: archive.bytes.len() as u64,
+            entries: archive.entries,
+        }))
     }
 
     pub fn remove(&self, namespace: Digest, key: Digest) -> Result<(), StoreError> {
@@ -591,15 +673,36 @@ mod tests {
                 .unwrap_or_else(|error| panic!("keyed store failed: {error}"));
         }
 
-        let bytes = store
+        let built = store
             .build_image_archive(first.namespace.digest(), first.image)
             .unwrap_or_else(|error| panic!("archive build failed: {error}"))
             .unwrap_or_else(|| panic!("archive was not built"));
-        let archive = ImageArchive::parse(&bytes)
+        let archive = ImageArchive::parse(&built.bytes)
             .unwrap_or_else(|error| panic!("archive parse failed: {error}"));
         assert_eq!(archive.len(), 2);
         assert!(archive.find(first.digest()).is_some());
         assert!(archive.find(second.digest()).is_some());
+        let mut expected_entries = vec![
+            (
+                first.digest(),
+                Digest::hash(&archive_artifact(first.entry_rva, 1)),
+            ),
+            (
+                second.digest(),
+                Digest::hash(&archive_artifact(second.entry_rva, 2)),
+            ),
+        ];
+        expected_entries.sort_unstable_by_key(|entry| entry.0);
+        assert_eq!(built.entries, expected_entries);
+        let published = store
+            .publish_image_archive(first.namespace.digest(), first.image)
+            .unwrap_or_else(|error| panic!("archive publish failed: {error}"))
+            .unwrap_or_else(|| panic!("archive was not published"));
+        let published_bytes = fs::read(&published.path)
+            .unwrap_or_else(|error| panic!("archive read failed: {error}"));
+        assert_eq!(Digest::hash(&published_bytes), published.digest);
+        assert_eq!(published_bytes.len() as u64, published.len);
+        assert_eq!(published.entries, built.entries);
         let _ = fs::remove_dir_all(root);
     }
 

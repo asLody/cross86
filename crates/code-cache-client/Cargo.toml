@@ -14,5 +14,9 @@ std = ["code-cache/std"]
 code-cache = { path = "../code-cache", default-features = false }
 runtime = { path = "../runtime" }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+memmap2.workspace = true
+
 [lints]
 workspace = true

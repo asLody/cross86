@@ -1,5 +1,6 @@
 use alloc::{vec, vec::Vec};
 use core::fmt;
+use core::ops::Range;
 
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -407,6 +408,25 @@ impl<'a> ImageArchive<'a> {
             })
     }
 
+    pub fn entry_layouts(self) -> Result<Vec<ImageArchiveEntryLayout>, ImageArchiveError> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                ImageArchiveEntry {
+                    bytes: self.bytes,
+                    entry,
+                }
+                .layout()
+            })
+            .collect()
+    }
+
+    pub fn code_range(self) -> Result<Range<usize>, ImageArchiveError> {
+        let start = to_usize(self.header.code_offset.get())?;
+        let end = checked_add(start, to_usize(self.header.code_len.get())?)?;
+        Ok(start..end)
+    }
+
     fn validate_entry(self, entry: &ArchiveEntry) -> Result<(usize, usize), ImageArchiveError> {
         let code_start = to_usize(entry.code_offset.get())?;
         let code_len = checked_mul(entry.code_words.get() as usize, size_of::<u32>())?;
@@ -565,6 +585,125 @@ impl<'a> ImageArchiveEntry<'a> {
         }
         Ok(())
     }
+
+    pub fn layout(self) -> Result<ImageArchiveEntryLayout, ImageArchiveError> {
+        let code_start = to_usize(self.entry.code_offset.get())?;
+        let code_len = checked_mul(self.entry.code_words.get() as usize, size_of::<u32>())?;
+        let metadata_start = to_usize(self.entry.metadata_offset.get())?;
+        let metadata_len = self.entry.metadata_len.get() as usize;
+        let relocations = self
+            .relocations()?
+            .iter()
+            .map(|relocation| relocation.relocation())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut guest_code = Vec::with_capacity(self.entry.guest_range_count.get() as usize);
+        for range in self.guest_code()? {
+            let range = range?;
+            let offset = range.bytes.as_ptr() as usize - self.bytes.as_ptr() as usize;
+            guest_code.push(ArchiveGuestCodeLocation {
+                rva: range.rva,
+                offset,
+                len: range.bytes.len(),
+            });
+        }
+        Ok(ImageArchiveEntryLayout {
+            key: self.key(),
+            artifact_digest: self.artifact_digest(),
+            code: code_start..checked_add(code_start, code_len)?,
+            metadata: metadata_start..checked_add(metadata_start, metadata_len)?,
+            relocations,
+            guest_code,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageArchiveEntryLayout {
+    key: Digest,
+    artifact_digest: Digest,
+    code: Range<usize>,
+    metadata: Range<usize>,
+    relocations: Vec<Relocation>,
+    guest_code: Vec<ArchiveGuestCodeLocation>,
+}
+
+impl ImageArchiveEntryLayout {
+    #[must_use]
+    pub const fn key(&self) -> Digest {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn artifact_digest(&self) -> Digest {
+        self.artifact_digest
+    }
+
+    #[must_use]
+    pub fn code_range(&self) -> Range<usize> {
+        self.code.clone()
+    }
+
+    pub fn code_words<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u32]> {
+        let code = bytes.get(self.code.clone())?;
+        let (prefix, words, suffix) = unsafe { code.align_to::<u32>() };
+        (prefix.is_empty() && suffix.is_empty() && !words.is_empty()).then_some(words)
+    }
+
+    pub fn metadata<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        bytes.get(self.metadata.clone())
+    }
+
+    pub fn visit_guest_code(
+        &self,
+        bytes: &[u8],
+        visitor: &mut dyn FnMut(u64, &[u8]) -> bool,
+    ) -> bool {
+        self.guest_code.iter().all(|range| {
+            bytes
+                .get(range.offset..range.offset.saturating_add(range.len))
+                .is_some_and(|code| visitor(range.rva, code))
+        })
+    }
+
+    pub fn apply_relocations(
+        &self,
+        bytes: &mut [u8],
+        resolver: &dyn RelocationResolver,
+    ) -> Result<(), ImageArchiveError> {
+        let code = bytes
+            .get_mut(self.code.clone())
+            .ok_or(ImageArchiveError::InvalidEntry)?;
+        let (prefix, words, suffix) = unsafe { code.align_to_mut::<u32>() };
+        if !prefix.is_empty() || !suffix.is_empty() || words.is_empty() {
+            return Err(ImageArchiveError::InvalidEntry);
+        }
+        for relocation in &self.relocations {
+            let address = match relocation.target {
+                RelocationTarget::PrimaryImageRva(rva) => resolver
+                    .primary_image_base()
+                    .checked_add(rva)
+                    .ok_or(ArtifactError::AddressOverflow)?,
+                RelocationTarget::ImageRva { image, rva } => resolver
+                    .image_base(image)
+                    .ok_or(ArtifactError::UnresolvedImage(image))?
+                    .checked_add(rva)
+                    .ok_or(ArtifactError::AddressOverflow)?,
+                RelocationTarget::SharedCodeOffset(offset) => resolver
+                    .shared_code_base()
+                    .checked_add(u64::from(offset))
+                    .ok_or(ArtifactError::AddressOverflow)?,
+            };
+            relocation.apply(words, address)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveGuestCodeLocation {
+    rva: u64,
+    offset: usize,
+    len: usize,
 }
 
 #[derive(Copy, Clone, Debug)]

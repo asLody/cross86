@@ -2,10 +2,10 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{fmt, time::Duration};
 
 use code_cache::{
-    ArtifactKey, CacheClient, CacheRead, CacheWrite, Digest, OwnedAcquireResult, OwnedCacheLease,
-    RelocationResolver,
+    ArchiveResponse, ArtifactKey, CacheClient, CacheRead, CacheWrite, Digest, OwnedAcquireResult,
+    OwnedCacheLease, RelocationResolver,
 };
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};
+use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
 use runtime::sync::SpinMutex;
 
 const DEFAULT_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
@@ -15,6 +15,23 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     type Stream: CacheRead + CacheWrite + Send + 'static;
 
     fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>>;
+
+    fn map_archive(
+        &self,
+        _archive: &ArchiveResponse,
+        _key: ArtifactKey,
+        _resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        None
+    }
+
+    fn find_mapped(
+        &self,
+        _key: ArtifactKey,
+        _resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        None
+    }
 }
 
 pub struct ClientArtifactCache<C: ArtifactConnector> {
@@ -91,14 +108,21 @@ impl<C: ArtifactConnector> ClientPool<C> {
 }
 
 impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
-    fn acquire(&self, key: ArtifactKey, _resolver: &dyn RelocationResolver) -> ArtifactAcquire {
+    fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
+        if let Some(artifact) = self.shared.connector.find_mapped(key, resolver) {
+            return ArtifactAcquire::Mapped(artifact);
+        }
         let Some(client) = self.shared.take(key.namespace.digest()) else {
             return ArtifactAcquire::Unavailable;
         };
         match client.acquire_owned(key, self.acquire_wait) {
-            Ok(OwnedAcquireResult::Hit { artifact, client }) => {
+            Ok(OwnedAcquireResult::Archive { archive, client }) => {
                 self.shared.put(client);
-                ArtifactAcquire::Hit(artifact.bytes)
+                self.shared
+                    .connector
+                    .map_archive(&archive, key, resolver)
+                    .map(ArtifactAcquire::Mapped)
+                    .unwrap_or(ArtifactAcquire::Unavailable)
             }
             Ok(OwnedAcquireResult::Lease(lease)) => {
                 ArtifactAcquire::Lease(Box::new(ClientArtifactLease {
@@ -118,7 +142,7 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
         let Some(mut client) = self.shared.take(key.namespace.digest()) else {
             return;
         };
-        if client.reject(key.digest(), artifact_digest).is_ok() {
+        if client.reject(key, artifact_digest).is_ok() {
             self.shared.put(client);
         }
     }

@@ -5,10 +5,10 @@ use core::{fmt, time::Duration};
 use std::io;
 
 use crate::{
-    AbortRequest, AbortResponse, AcquireRequest, ArtifactKey, CacheRead, CacheWrite, Digest,
-    ErrorResponse, Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind,
-    MessagePayload, PendingResponse, ProtocolError, PublishRequest, RejectRequest, RejectResponse,
-    StatsRequest, StatsResponse, StoredResponse,
+    AbortRequest, AbortResponse, AcquireRequest, ArchiveResponse, ArtifactKey, CacheRead,
+    CacheWrite, Digest, ErrorResponse, Frame, HelloRequest, HelloResponse, LeaseResponse,
+    MessageKind, MessagePayload, PendingResponse, ProtocolError, PublishRequest, RejectRequest,
+    RejectResponse, StatsRequest, StatsResponse, StoredResponse,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,14 +81,14 @@ impl From<io::Error> for ClientError {
 }
 
 pub enum AcquireResult<'a, S: CacheRead + CacheWrite> {
-    Hit(StoredArtifact),
+    Archive(ArchiveResponse),
     Lease(CacheLease<'a, S>),
     Pending { retry_after: Duration },
 }
 
 pub enum OwnedAcquireResult<S: CacheRead + CacheWrite> {
-    Hit {
-        artifact: StoredArtifact,
+    Archive {
+        archive: ArchiveResponse,
         client: CacheClient<S>,
     },
     Lease(OwnedCacheLease<S>),
@@ -142,17 +142,9 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
         let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
         let response = self.request(&AcquireRequest { key, wait_ms })?;
         match response.header.kind {
-            MessageKind::Hit => {
-                let hit = HitResponse::decode(&response.payload)?;
-                if Digest::hash(&hit.artifact) != hit.artifact_digest {
-                    self.disconnect();
-                    return Err(ClientError::ArtifactDigestMismatch);
-                }
-                Ok(AcquireResult::Hit(StoredArtifact {
-                    digest: hit.artifact_digest,
-                    bytes: hit.artifact,
-                }))
-            }
+            MessageKind::Archive => Ok(AcquireResult::Archive(ArchiveResponse::decode(
+                &response.payload,
+            )?)),
             MessageKind::Lease => {
                 let lease = LeaseResponse::decode(&response.payload)?;
                 Ok(AcquireResult::Lease(CacheLease {
@@ -182,19 +174,10 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
         let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
         let response = self.request(&AcquireRequest { key, wait_ms })?;
         match response.header.kind {
-            MessageKind::Hit => {
-                let hit = HitResponse::decode(&response.payload)?;
-                if Digest::hash(&hit.artifact) != hit.artifact_digest {
-                    return Err(ClientError::ArtifactDigestMismatch);
-                }
-                Ok(OwnedAcquireResult::Hit {
-                    artifact: StoredArtifact {
-                        digest: hit.artifact_digest,
-                        bytes: hit.artifact,
-                    },
-                    client: self,
-                })
-            }
+            MessageKind::Archive => Ok(OwnedAcquireResult::Archive {
+                archive: ArchiveResponse::decode(&response.payload)?,
+                client: self,
+            }),
             MessageKind::Lease => {
                 let lease = LeaseResponse::decode(&response.payload)?;
                 Ok(OwnedAcquireResult::Lease(OwnedCacheLease {
@@ -221,7 +204,11 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
         decode_response(response)
     }
 
-    pub fn reject(&mut self, key: Digest, artifact_digest: Digest) -> Result<bool, ClientError> {
+    pub fn reject(
+        &mut self,
+        key: ArtifactKey,
+        artifact_digest: Digest,
+    ) -> Result<bool, ClientError> {
         let response = self.request(&RejectRequest {
             key,
             artifact_digest,
@@ -430,8 +417,13 @@ fn decode_service_error(response: Frame) -> Result<ClientError, ClientError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{CacheService, ServiceConfig};
+    use crate::{
+        Aarch64Artifact, ArchiveAccess, CacheService, GuestCodeRange, ImageArchive, ServiceConfig,
+        VerifiedArtifact,
+    };
+    use std::ffi::OsString;
     use std::fs;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -444,6 +436,45 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("{context}: {error:?}"),
         }
+    }
+
+    fn artifact(key: ArtifactKey, byte: u8) -> Vec<u8> {
+        let backend = must(
+            Aarch64Artifact {
+                code_words: vec![0xd65f_03c0],
+                relocations: Vec::new(),
+                metadata: vec![byte],
+            }
+            .encode(),
+            "backend artifact failed",
+        );
+        must(
+            VerifiedArtifact {
+                guest_code: vec![GuestCodeRange {
+                    rva: key.entry_rva,
+                    bytes: vec![byte],
+                }],
+                backend,
+            }
+            .encode(),
+            "verified artifact failed",
+        )
+    }
+
+    fn archive_contains(response: &ArchiveResponse, key: ArtifactKey, artifact: &[u8]) -> bool {
+        if response.access != ArchiveAccess::File || response.image != key.image {
+            return false;
+        }
+        let path = std::path::PathBuf::from(OsString::from_vec(response.location.clone()));
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        bytes.len() as u64 == response.archive_len
+            && Digest::hash(&bytes) == response.archive_digest
+            && ImageArchive::parse(&bytes)
+                .ok()
+                .and_then(|archive| archive.find(key.digest()))
+                .is_some_and(|entry| entry.artifact_digest() == Digest::hash(artifact))
     }
 
     fn service(name: &str) -> (Arc<CacheService>, std::path::PathBuf) {
@@ -485,7 +516,7 @@ mod tests {
         let (service, root) = service("publish");
         let key = crate::key::test_artifact_key(b"namespace", b"key");
         let namespace = key.namespace.digest();
-        let artifact = b"portable artifact".to_vec();
+        let artifact = artifact(key, 1);
 
         let (mut producer, producer_join) = client(&service, namespace);
         let lease = match must(
@@ -505,7 +536,9 @@ mod tests {
             consumer.acquire(key, Duration::ZERO),
             "consumer acquire failed",
         ) {
-            AcquireResult::Hit(hit) => assert_eq!(hit.bytes, artifact),
+            AcquireResult::Archive(response) => {
+                assert!(archive_contains(&response, key, &artifact));
+            }
             _ => panic!("consumer did not receive hit"),
         }
         consumer.disconnect();
@@ -519,7 +552,7 @@ mod tests {
         let (service, root) = service("reject");
         let key = crate::key::test_artifact_key(b"namespace", b"key");
         let namespace = key.namespace.digest();
-        let artifact = b"stale artifact".to_vec();
+        let artifact = artifact(key, 2);
         let artifact_digest = Digest::hash(&artifact);
 
         let (mut client, join) = client(&service, namespace);
@@ -530,7 +563,7 @@ mod tests {
         must(lease.publish(artifact), "publish failed");
 
         assert!(!must(
-            client.reject(key.digest(), Digest::hash(b"different artifact")),
+            client.reject(key, Digest::hash(b"different artifact")),
             "wrong-digest reject failed"
         ));
         assert!(matches!(
@@ -538,10 +571,10 @@ mod tests {
                 client.acquire(key, Duration::ZERO),
                 "hit after wrong reject failed"
             ),
-            AcquireResult::Hit(_)
+            AcquireResult::Archive(_)
         ));
         assert!(must(
-            client.reject(key.digest(), artifact_digest),
+            client.reject(key, artifact_digest),
             "matching reject failed"
         ));
         let lease = match must(
@@ -584,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupt_hit_from_service() {
+    fn decodes_archive_response_from_service() {
         let key = crate::key::test_artifact_key(b"namespace", b"key");
         let namespace = key.namespace.digest();
         let (client_stream, mut service_stream) =
@@ -599,9 +632,12 @@ mod tests {
             );
             let acquire = must(Frame::read_from(&mut service_stream), "acquire read failed");
             must(
-                HitResponse {
-                    artifact_digest: Digest::hash(b"different artifact"),
-                    artifact: b"corrupt artifact".to_vec(),
+                ArchiveResponse {
+                    access: ArchiveAccess::File,
+                    image: key.image,
+                    archive_digest: Digest::hash(b"archive"),
+                    archive_len: 1,
+                    location: b"/tmp/archive.c86i".to_vec(),
                 }
                 .to_frame(acquire.header.request_id)
                 .and_then(|frame| frame.write_to(&mut service_stream)),
@@ -615,9 +651,8 @@ mod tests {
         );
         assert!(matches!(
             client.acquire(key, Duration::ZERO),
-            Err(ClientError::ArtifactDigestMismatch)
+            Ok(AcquireResult::Archive(_))
         ));
-        assert!(!client.is_connected());
         assert!(join.join().is_ok(), "fake service thread panicked");
     }
 
@@ -626,7 +661,7 @@ mod tests {
         let (service, root) = service("owned");
         let key = crate::key::test_artifact_key(b"namespace", b"key");
         let namespace = key.namespace.digest();
-        let artifact = b"owned artifact".to_vec();
+        let artifact = artifact(key, 3);
 
         let (producer, producer_join) = client(&service, namespace);
         let lease = match must(
@@ -650,7 +685,9 @@ mod tests {
             consumer.acquire_owned(key, Duration::ZERO),
             "owned hit failed",
         ) {
-            OwnedAcquireResult::Hit { artifact: hit, .. } => assert_eq!(hit.bytes, artifact),
+            OwnedAcquireResult::Archive {
+                archive: response, ..
+            } => assert!(archive_contains(&response, key, &artifact)),
             _ => panic!("consumer did not receive owned hit"),
         }
         assert!(consumer_join.join().is_ok(), "consumer thread panicked");

@@ -7,11 +7,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::store::PublishedImageArchive;
 use crate::{
-    AbortRequest, AbortResponse, AcquireRequest, ArtifactStore, Digest, ErrorCode, ErrorResponse,
-    Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
-    PendingResponse, ProtocolError, PublishRequest, RejectRequest, RejectResponse, StatsRequest,
-    StatsResponse, StoreConfig, StoreError, StoredArtifact, StoredResponse,
+    AbortRequest, AbortResponse, AcquireRequest, ArchiveAccess, ArchiveResponse, ArtifactKey,
+    ArtifactStore, Digest, ErrorCode, ErrorResponse, Frame, HelloRequest, HelloResponse,
+    LeaseResponse, MessageKind, MessagePayload, PendingResponse, ProtocolError, PublishRequest,
+    RejectRequest, RejectResponse, StatsRequest, StatsResponse, StoreConfig, StoreError,
+    StoredArtifact, StoredResponse,
 };
 
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -21,6 +23,7 @@ const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_LOAD_LOCK_COUNT: usize = 256;
+const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -46,6 +49,12 @@ impl ServiceConfig {
 struct LeaseKey {
     namespace: Digest,
     artifact: Digest,
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+struct ImageArchiveKey {
+    namespace: Digest,
+    image: Digest,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -548,6 +557,8 @@ pub struct CacheService {
     writer: StoreWriter,
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
+    image_archives: Mutex<HashMap<ImageArchiveKey, PublishedImageArchive>>,
+    image_archive_locks: Arc<[Mutex<()>]>,
     load_locks: Arc<[Mutex<()>]>,
     config: ServiceConfig,
     state: Mutex<ServiceState>,
@@ -568,6 +579,10 @@ impl CacheService {
             .map(|_| Mutex::new(()))
             .collect::<Vec<_>>()
             .into();
+        let image_archive_locks: Arc<[Mutex<()>]> = (0..IMAGE_ARCHIVE_LOCK_COUNT)
+            .map(|_| Mutex::new(()))
+            .collect::<Vec<_>>()
+            .into();
         Ok(Self {
             writer: StoreWriter::new(
                 Arc::clone(&store),
@@ -576,6 +591,8 @@ impl CacheService {
             ),
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
+            image_archives: Mutex::new(HashMap::new()),
+            image_archive_locks,
             load_locks,
             config,
             state: Mutex::new(ServiceState::default()),
@@ -656,12 +673,21 @@ impl CacheService {
                     }
                     let key = request.key.digest();
                     match self.acquire(namespace, key, request.wait_ms) {
-                        Ok(AcquireOutcome::Hit(artifact)) => HitResponse {
-                            artifact_digest: artifact.digest,
-                            artifact: artifact.bytes,
+                        Ok(AcquireOutcome::Hit(artifact)) => {
+                            match self.archive_response(request.key, &artifact) {
+                                Ok(Some(response)) => response
+                                    .to_frame(frame.header.request_id)?
+                                    .write_to(stream)?,
+                                Ok(None) => PendingResponse {
+                                    retry_after_ms: duration_ms(self.config.retry_delay),
+                                }
+                                .to_frame(frame.header.request_id)?
+                                .write_to(stream)?,
+                                Err(error) => {
+                                    self.write_store_error(stream, frame.header.request_id, error)?
+                                }
+                            }
                         }
-                        .to_frame(frame.header.request_id)?
-                        .write_to(stream)?,
                         Ok(AcquireOutcome::Lease(lease)) => {
                             owned.insert(key, lease);
                             LeaseResponse {
@@ -764,6 +790,15 @@ impl CacheService {
                             continue;
                         }
                     };
+                    if request.key.namespace.digest() != namespace {
+                        self.write_error(
+                            stream,
+                            frame.header.request_id,
+                            ErrorCode::UnsupportedNamespace,
+                            "artifact key namespace does not match connection",
+                        )?;
+                        continue;
+                    }
                     match self.reject(namespace, request.key, request.artifact_digest) {
                         Ok(removed) => RejectResponse { removed }
                             .to_frame(frame.header.request_id)?
@@ -865,6 +900,51 @@ impl CacheService {
         }
     }
 
+    fn archive_response(
+        &self,
+        key: ArtifactKey,
+        artifact: &StoredArtifact,
+    ) -> Result<Option<ArchiveResponse>, StoreError> {
+        let archive_key = ImageArchiveKey {
+            namespace: key.namespace.digest(),
+            image: key.image,
+        };
+        let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key_digest = key.digest();
+        if let Some(archive) = lock_unpoisoned(&self.image_archives)
+            .get(&archive_key)
+            .filter(|archive| archive_contains(archive, key_digest, artifact.digest))
+            .cloned()
+        {
+            return Ok(describe_archive(key.image, &archive));
+        }
+        let mut archive = self
+            .store
+            .publish_image_archive(archive_key.namespace, archive_key.image)?;
+        if archive
+            .as_ref()
+            .is_none_or(|archive| !archive_contains(archive, key_digest, artifact.digest))
+        {
+            self.store
+                .store_keyed(key, artifact.digest, &artifact.bytes)?;
+            archive = self
+                .store
+                .publish_image_archive(archive_key.namespace, archive_key.image)?;
+        }
+        let Some(archive) =
+            archive.filter(|archive| archive_contains(archive, key_digest, artifact.digest))
+        else {
+            return Ok(None);
+        };
+        let response = describe_archive(key.image, &archive);
+        if response.is_some() {
+            lock_unpoisoned(&self.image_archives).insert(archive_key, archive);
+        }
+        Ok(response)
+    }
+
     fn publish(&self, namespace: Digest, request: &PublishRequest) -> Result<(), PublishError> {
         if Digest::hash(&request.artifact) != request.artifact_digest {
             return Err(PublishError::Store(StoreError::DigestMismatch));
@@ -887,6 +967,15 @@ impl CacheService {
             lease.publishing = true;
             lease.expires = Instant::now() + self.config.lease_ttl;
         }
+        let archive_key = ImageArchiveKey {
+            namespace,
+            image: request.key.image,
+        };
+        let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lock_unpoisoned(&self.image_archives).remove(&archive_key);
+        drop(_archive_lock);
 
         let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
         {
@@ -951,10 +1040,11 @@ impl CacheService {
     fn reject(
         &self,
         namespace: Digest,
-        artifact: Digest,
+        artifact_key: ArtifactKey,
         artifact_digest: Digest,
     ) -> Result<bool, StoreError> {
         self.stats.reject_requests.fetch_add(1, Ordering::Relaxed);
+        let artifact = artifact_key.digest();
         let key = LeaseKey {
             namespace,
             artifact,
@@ -963,19 +1053,14 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let mut memory = self
+        let memory_digest = self
             .memory
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if memory
-            .digest(key)
-            .is_some_and(|digest| digest != artifact_digest)
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .digest(key);
+        if memory_digest.is_some_and(|digest| digest != artifact_digest) {
             return Ok(false);
         }
-        memory.remove_if_digest(key, artifact_digest);
-        drop(memory);
-
         let disk = self.store.load(namespace, artifact)?;
         if disk
             .as_ref()
@@ -983,6 +1068,18 @@ impl CacheService {
         {
             return Ok(false);
         }
+        self.memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove_if_digest(key, artifact_digest);
+        let archive_key = ImageArchiveKey {
+            namespace,
+            image: artifact_key.image,
+        };
+        let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lock_unpoisoned(&self.image_archives).remove(&archive_key);
         if disk.is_some() {
             self.store.remove(namespace, artifact)?;
         }
@@ -1108,10 +1205,51 @@ fn load_lock_index(key: LeaseKey) -> usize {
     (namespace ^ artifact) as usize & (STORE_LOAD_LOCK_COUNT - 1)
 }
 
+fn image_archive_lock_index(key: ImageArchiveKey) -> usize {
+    let namespace = u64::from_le_bytes(
+        key.namespace.as_bytes()[..8]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    let image = u64::from_le_bytes(
+        key.image.as_bytes()[..8]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    (namespace ^ image.rotate_left(17)) as usize & (IMAGE_ARCHIVE_LOCK_COUNT - 1)
+}
+
 #[derive(Debug)]
 enum PublishError {
     LeaseMismatch,
     Store(StoreError),
+}
+
+fn describe_archive(image: Digest, archive: &PublishedImageArchive) -> Option<ArchiveResponse> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        Some(ArchiveResponse {
+            access: ArchiveAccess::File,
+            image,
+            archive_digest: archive.digest,
+            archive_len: archive.len,
+            location: archive.path.as_os_str().as_bytes().to_vec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (image, archive);
+        None
+    }
+}
+
+fn archive_contains(archive: &PublishedImageArchive, key: Digest, artifact_digest: Digest) -> bool {
+    archive
+        .entries
+        .binary_search_by_key(&key, |entry| entry.0)
+        .is_ok_and(|index| archive.entries[index].1 == artifact_digest)
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1127,7 +1265,12 @@ fn duration_ms(duration: Duration) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Aarch64Artifact, GuestCodeRange, ImageArchive, VerifiedArtifact};
+    #[cfg(unix)]
+    use std::ffi::OsString;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicUsize;
@@ -1141,6 +1284,29 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("{context}: {error:?}"),
         }
+    }
+
+    fn cache_artifact(key: ArtifactKey, byte: u8) -> Vec<u8> {
+        let backend = must(
+            Aarch64Artifact {
+                code_words: vec![0xd65f_03c0],
+                relocations: Vec::new(),
+                metadata: vec![byte],
+            }
+            .encode(),
+            "backend artifact failed",
+        );
+        must(
+            VerifiedArtifact {
+                guest_code: vec![GuestCodeRange {
+                    rva: key.entry_rva,
+                    bytes: vec![byte],
+                }],
+                backend,
+            }
+            .encode(),
+            "verified artifact failed",
+        )
     }
 
     fn service(name: &str) -> (Arc<CacheService>, PathBuf) {
@@ -1498,7 +1664,7 @@ mod tests {
         let (service, root) = service("protocol");
         let key = crate::key::test_artifact_key(b"namespace", b"key");
         let namespace = key.namespace.digest();
-        let artifact = b"portable artifact".to_vec();
+        let artifact = cache_artifact(key, 1);
 
         let (mut producer, producer_join) = connection(&service);
         handshake(&mut producer, namespace);
@@ -1525,14 +1691,23 @@ mod tests {
 
         let (mut consumer, consumer_join) = connection(&service);
         handshake(&mut consumer, namespace);
-        let hit_frame = exchange(&mut consumer, 2, &AcquireRequest { key, wait_ms: 0 });
-        assert_eq!(hit_frame.header.kind, MessageKind::Hit);
-        let hit = must(
-            HitResponse::decode(&hit_frame.payload),
-            "hit response decode failed",
+        let archive_frame = exchange(&mut consumer, 2, &AcquireRequest { key, wait_ms: 0 });
+        assert_eq!(archive_frame.header.kind, MessageKind::Archive);
+        let response = must(
+            ArchiveResponse::decode(&archive_frame.payload),
+            "archive response decode failed",
         );
-        assert_eq!(hit.artifact, artifact);
-        assert_eq!(hit.artifact_digest, Digest::hash(&hit.artifact));
+        let path = PathBuf::from(OsString::from_vec(response.location));
+        let bytes = must(fs::read(path), "archive read failed");
+        assert_eq!(bytes.len() as u64, response.archive_len);
+        assert_eq!(Digest::hash(&bytes), response.archive_digest);
+        let archive = must(ImageArchive::parse(&bytes), "archive parse failed");
+        assert_eq!(
+            archive
+                .find(key.digest())
+                .map(|entry| entry.artifact_digest()),
+            Some(Digest::hash(&artifact))
+        );
         drop(consumer);
         assert!(consumer_join.join().is_ok(), "consumer thread panicked");
         service.writer.flush();

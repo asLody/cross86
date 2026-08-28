@@ -4,12 +4,16 @@ use core::fmt;
 #[cfg(feature = "std")]
 use std::io::{self, Read, Write};
 
+use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
 use crate::{ArtifactKey, Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
+const MAX_ARCHIVE_LOCATION_LEN: usize = 4096;
 
 /// Minimal framed transport used by both hosted and loader frontends.
 pub trait CacheRead {
@@ -52,7 +56,7 @@ pub enum MessageKind {
     Stats = 5,
     Reject = 6,
     HelloOk = 0x101,
-    Hit = 0x102,
+    Archive = 0x102,
     Lease = 0x103,
     Pending = 0x104,
     Stored = 0x105,
@@ -72,7 +76,7 @@ impl MessageKind {
             5 => Self::Stats,
             6 => Self::Reject,
             0x101 => Self::HelloOk,
-            0x102 => Self::Hit,
+            0x102 => Self::Archive,
             0x103 => Self::Lease,
             0x104 => Self::Pending,
             0x105 => Self::Stored,
@@ -280,7 +284,7 @@ pub struct AbortResponse;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RejectRequest {
-    pub key: Digest,
+    pub key: ArtifactKey,
     pub artifact_digest: Digest,
 }
 
@@ -292,10 +296,41 @@ pub struct RejectResponse {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct StatsRequest;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ArchiveAccess {
+    File = 1,
+    Section = 2,
+}
+
+impl ArchiveAccess {
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::File),
+            2 => Some(Self::Section),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HitResponse {
-    pub artifact_digest: Digest,
-    pub artifact: Vec<u8>,
+pub struct ArchiveResponse {
+    pub access: ArchiveAccess,
+    pub image: Digest,
+    pub archive_digest: Digest,
+    pub archive_len: u64,
+    pub location: Vec<u8>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct ArchiveResponseHeader {
+    access: u8,
+    reserved: [u8; 7],
+    image: [u8; Digest::LEN],
+    archive_digest: [u8; Digest::LEN],
+    archive_len: U64,
+    location_len: U32,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -478,14 +513,15 @@ impl MessagePayload for AbortRequest {
 impl MessagePayload for RejectRequest {
     const KIND: MessageKind = MessageKind::Reject;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(Digest::LEN * 2);
-        output.extend_from_slice(self.key.as_bytes());
+        let mut output = Vec::with_capacity(ArtifactKey::ENCODED_LEN + Digest::LEN);
+        output.extend_from_slice(&self.key.encode());
         output.extend_from_slice(self.artifact_digest.as_bytes());
         Ok(output)
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut cursor = Cursor::new(bytes);
-        let key = cursor.digest()?;
+        let key = ArtifactKey::decode(cursor.bytes(ArtifactKey::ENCODED_LEN)?)
+            .ok_or(ProtocolError::InvalidPayload)?;
         let artifact_digest = cursor.digest()?;
         cursor.finish()?;
         Ok(Self {
@@ -512,29 +548,46 @@ impl MessagePayload for RejectResponse {
     }
 }
 
-impl MessagePayload for HitResponse {
-    const KIND: MessageKind = MessageKind::Hit;
+impl MessagePayload for ArchiveResponse {
+    const KIND: MessageKind = MessageKind::Archive;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        if self.artifact.len() > MAX_PAYLOAD_LEN - 36 {
-            return Err(ProtocolError::PayloadTooLarge(u32::MAX));
+        if self.location.is_empty() || self.location.len() > MAX_ARCHIVE_LOCATION_LEN {
+            return Err(ProtocolError::InvalidPayload);
         }
-        let len = u32::try_from(self.artifact.len())
+        let location_len = u32::try_from(self.location.len())
             .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
-        let mut output = Vec::with_capacity(36 + self.artifact.len());
-        output.extend_from_slice(self.artifact_digest.as_bytes());
-        output.extend_from_slice(&len.to_le_bytes());
-        output.extend_from_slice(&self.artifact);
+        let header = ArchiveResponseHeader {
+            access: self.access as u8,
+            reserved: [0; 7],
+            image: *self.image.as_bytes(),
+            archive_digest: *self.archive_digest.as_bytes(),
+            archive_len: U64::new(self.archive_len),
+            location_len: U32::new(location_len),
+        };
+        let mut output =
+            Vec::with_capacity(size_of::<ArchiveResponseHeader>() + self.location.len());
+        output.extend_from_slice(header.as_bytes());
+        output.extend_from_slice(&self.location);
         Ok(output)
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let mut cursor = Cursor::new(bytes);
-        let artifact_digest = cursor.digest()?;
-        let len = cursor.u32()? as usize;
-        let artifact = cursor.bytes(len)?.to_vec();
-        cursor.finish()?;
+        let (header, location) = ArchiveResponseHeader::ref_from_prefix(bytes)
+            .map_err(|_| ProtocolError::InvalidPayload)?;
+        let location_len = header.location_len.get() as usize;
+        if header.reserved != [0; 7]
+            || header.archive_len.get() == 0
+            || location_len == 0
+            || location_len > MAX_ARCHIVE_LOCATION_LEN
+            || location.len() != location_len
+        {
+            return Err(ProtocolError::InvalidPayload);
+        }
         Ok(Self {
-            artifact_digest,
-            artifact,
+            access: ArchiveAccess::decode(header.access).ok_or(ProtocolError::InvalidPayload)?,
+            image: Digest::new(header.image),
+            archive_digest: Digest::new(header.archive_digest),
+            archive_len: header.archive_len.get(),
+            location: location.to_vec(),
         })
     }
 }
@@ -782,9 +835,12 @@ mod tests {
             artifact_digest: Digest::hash(b"artifact"),
             artifact: b"artifact".to_vec(),
         });
-        round_trip(&HitResponse {
-            artifact_digest: Digest::hash(b"artifact"),
-            artifact: b"artifact".to_vec(),
+        round_trip(&ArchiveResponse {
+            access: ArchiveAccess::File,
+            image: Digest::hash(b"image"),
+            archive_digest: Digest::hash(b"archive"),
+            archive_len: 4096,
+            location: b"/tmp/archive.c86i".to_vec(),
         });
         round_trip(&StatsResponse {
             hits: 1,
@@ -805,7 +861,7 @@ mod tests {
             rejected_store_jobs: 16,
         });
         round_trip(&RejectRequest {
-            key: Digest::hash(b"key"),
+            key: crate::key::test_artifact_key(b"namespace", b"key"),
             artifact_digest: Digest::hash(b"artifact"),
         });
         round_trip(&RejectResponse { removed: true });

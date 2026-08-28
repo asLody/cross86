@@ -1,9 +1,23 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs::File;
+use std::num::NonZeroU64;
+use std::ops::Range;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use code_cache::{ArtifactKey, CacheClient, Digest, RelocationResolver, default_unix_socket_path};
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache};
+use code_cache::{
+    ArchiveAccess, ArchiveResponse, ArtifactKey, CacheClient, Digest, ImageArchive,
+    ImageArchiveEntryLayout, RelocationResolver, default_unix_socket_path,
+};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use memmap2::Mmap;
+use memmap2::{MmapMut, MmapOptions};
+use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
+use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 
 use crate::{ArtifactConnector, ClientArtifactCache};
 
@@ -47,16 +61,114 @@ impl ArtifactCache for UnixArtifactCache {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct UnixConnector {
     socket: PathBuf,
+    archives: Mutex<HashMap<ArchiveMapKey, ArchiveMapEntry>>,
 }
 
 impl UnixConnector {
     fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            archives: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+struct ArchiveMapKey {
+    namespace: Digest,
+    image: Digest,
+    image_base: u64,
+    shared_code_base: u64,
+}
+
+#[derive(Debug)]
+struct ArchiveMapEntry {
+    digest: Digest,
+    owner: Weak<UnixArchiveOwner>,
+}
+
+#[derive(Debug)]
+struct UnixArchiveOwner {
+    mapping: UnixExecutableMapping,
+    code: Range<usize>,
+    entries: HashMap<Digest, ImageArchiveEntryLayout>,
+}
+
+#[derive(Debug)]
+enum UnixExecutableMapping {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    ReadOnly(Mmap),
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    Writable(MmapMut),
+}
+
+impl UnixExecutableMapping {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::ReadOnly(mapping) => mapping,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            Self::Writable(mapping) => mapping,
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.bytes().as_ptr()
+    }
+}
+
+unsafe impl MappedCodeOwner for UnixArchiveOwner {
+    fn base(&self) -> NonZeroU64 {
+        let address = self.mapping.as_ptr() as usize + self.code.start;
+        NonZeroU64::new(address as u64)
+            .unwrap_or_else(|| unreachable!("mapped code address is non-zero"))
+    }
+
+    fn len(&self) -> usize {
+        self.code.len()
+    }
+}
+
+#[derive(Debug)]
+struct UnixMappedArtifact {
+    owner: Arc<UnixArchiveOwner>,
+    ownership: MappedCodeOwnership,
+    entry: ImageArchiveEntryLayout,
+}
+
+impl MappedArtifact for UnixMappedArtifact {
+    fn artifact_digest(&self) -> Digest {
+        self.entry.artifact_digest()
+    }
+
+    fn code_start(&self) -> NonZeroU64 {
+        let address = self.owner.mapping.as_ptr() as usize + self.entry.code_range().start;
+        NonZeroU64::new(address as u64)
+            .unwrap_or_else(|| unreachable!("mapped entry address is non-zero"))
+    }
+
+    fn code_words(&self) -> &[u32] {
+        self.entry
+            .code_words(self.owner.mapping.bytes())
+            .unwrap_or_else(|| unreachable!("mapped code was validated"))
+    }
+
+    fn metadata(&self) -> &[u8] {
+        self.entry
+            .metadata(self.owner.mapping.bytes())
+            .unwrap_or_else(|| unreachable!("mapped metadata was validated"))
+    }
+
+    fn visit_guest_code(&self, visitor: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool {
+        self.entry
+            .visit_guest_code(self.owner.mapping.bytes(), visitor)
+    }
+
+    fn ownership(&self) -> MappedCodeOwnership {
+        self.ownership.clone()
     }
 }
 
@@ -66,14 +178,162 @@ impl ArtifactConnector for UnixConnector {
     fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>> {
         CacheClient::connect_if_available(&self.socket, namespace)
     }
+
+    fn map_archive(
+        &self,
+        archive: &ArchiveResponse,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        if archive.access != ArchiveAccess::File || archive.image != key.image {
+            return None;
+        }
+        let map_key = ArchiveMapKey {
+            namespace: key.namespace.digest(),
+            image: key.image,
+            image_base: resolver.primary_image_base(),
+            shared_code_base: resolver.shared_code_base(),
+        };
+        if let Some(owner) = self
+            .archives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&map_key)
+            .filter(|entry| entry.digest == archive.archive_digest)
+            .and_then(|entry| entry.owner.upgrade())
+        {
+            return mapped_entry(owner, key.digest());
+        }
+        let length = usize::try_from(archive.archive_len).ok()?;
+        let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
+        if length == 0 || !path.is_absolute() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        if file.metadata().ok()?.len() != archive.archive_len {
+            return None;
+        }
+        let mut mapping = unsafe { MmapOptions::new().len(length).map_copy(&file).ok()? };
+        if Digest::hash(&mapping) != archive.archive_digest {
+            return None;
+        }
+        let parsed = ImageArchive::parse(&mapping).ok()?;
+        if parsed.namespace() != key.namespace.digest() || parsed.image() != key.image {
+            return None;
+        }
+        let code = parsed.code_range().ok()?;
+        let layouts = parsed.entry_layouts().ok()?;
+        for layout in &layouts {
+            layout.apply_relocations(&mut mapping, resolver).ok()?;
+        }
+        let mapping = finish_mapping(mapping)?;
+        sync_instruction_visibility(mapping.as_ptr() as usize + code.start, code.len());
+        let entries = layouts
+            .into_iter()
+            .map(|layout| (layout.key(), layout))
+            .collect();
+        let owner = Arc::new(UnixArchiveOwner {
+            mapping,
+            code,
+            entries,
+        });
+        self.archives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                map_key,
+                ArchiveMapEntry {
+                    digest: archive.archive_digest,
+                    owner: Arc::downgrade(&owner),
+                },
+            );
+        mapped_entry(owner, key.digest())
+    }
+
+    fn find_mapped(
+        &self,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        let map_key = ArchiveMapKey {
+            namespace: key.namespace.digest(),
+            image: key.image,
+            image_base: resolver.primary_image_base(),
+            shared_code_base: resolver.shared_code_base(),
+        };
+        let owner = self
+            .archives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&map_key)?
+            .owner
+            .upgrade()?;
+        mapped_entry(owner, key.digest())
+    }
+}
+
+fn mapped_entry(owner: Arc<UnixArchiveOwner>, key: Digest) -> Option<Box<dyn MappedArtifact>> {
+    let entry = owner.entries.get(&key)?.clone();
+    let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
+    Some(Box::new(UnixMappedArtifact {
+        owner,
+        ownership,
+        entry,
+    }))
+}
+
+fn sync_instruction_visibility(address: usize, len: usize) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *const core::ffi::c_void, size: usize);
+        }
+        sys_icache_invalidate(address as *const core::ffi::c_void, len);
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(any(target_os = "macos", target_os = "ios"))
+    ))]
+    unsafe {
+        unsafe extern "C" {
+            fn __clear_cache(start: *mut core::ffi::c_void, end: *mut core::ffi::c_void);
+        }
+        __clear_cache(
+            address as *mut core::ffi::c_void,
+            (address + len) as *mut core::ffi::c_void,
+        );
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (address, len);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn finish_mapping(mapping: MmapMut) -> Option<UnixExecutableMapping> {
+    let enabled = unsafe {
+        libc::mprotect(
+            mapping.as_ptr().cast_mut().cast(),
+            mapping.len(),
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+        ) == 0
+    };
+    enabled.then_some(UnixExecutableMapping::Writable(mapping))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn finish_mapping(mapping: MmapMut) -> Option<UnixExecutableMapping> {
+    mapping
+        .make_exec()
+        .ok()
+        .map(UnixExecutableMapping::ReadOnly)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use code_cache::{
-        ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-        ArtifactKey, ArtifactNamespace, CacheService, Digest, GuestMode, ServiceConfig,
+        Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
+        ArtifactExecutionExtent, ArtifactKey, ArtifactNamespace, CacheService, Digest,
+        GuestCodeRange, GuestMode, ServiceConfig, VerifiedArtifact,
     };
     use std::fmt;
     use std::fs;
@@ -121,6 +381,46 @@ mod tests {
         }
     }
 
+    fn cache_artifact(key: ArtifactKey, byte: u8) -> Vec<u8> {
+        let backend = must(
+            Aarch64Artifact {
+                code_words: vec![0xd65f_03c0],
+                relocations: Vec::new(),
+                metadata: vec![byte],
+            }
+            .encode(),
+            "encode backend artifact",
+        );
+        must(
+            VerifiedArtifact {
+                guest_code: vec![GuestCodeRange {
+                    rva: key.entry_rva,
+                    bytes: vec![byte],
+                }],
+                backend,
+            }
+            .encode(),
+            "encode verified artifact",
+        )
+    }
+
+    fn assert_mapped(hit: &dyn MappedArtifact, key: ArtifactKey, artifact: &[u8], byte: u8) {
+        assert_eq!(hit.artifact_digest(), Digest::hash(artifact));
+        assert_eq!(hit.code_words(), &[0xd65f_03c0]);
+        assert_eq!(hit.metadata(), &[byte]);
+        let mut visited = false;
+        assert!(hit.visit_guest_code(&mut |rva, bytes| {
+            visited = rva == key.entry_rva && bytes == [byte];
+            visited
+        }));
+        assert!(visited);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        unsafe {
+            // SAFETY: the mapped entry is live and Unix targets retain write permission for linking.
+            core::ptr::write_volatile(hit.code_start().get() as *mut u32, hit.code_words()[0]);
+        }
+    }
+
     struct TestResolver;
 
     impl RelocationResolver for TestResolver {
@@ -160,25 +460,25 @@ mod tests {
         };
         let provider = UnixArtifactCache::new(&socket);
         let key = key();
-        let artifact = b"portable code".to_vec();
+        let artifact = cache_artifact(key, 1);
 
         match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Lease(lease) => lease.publish(artifact.clone()),
             result => panic!("expected lease, got {result:?}"),
         }
         match provider.acquire(key, &TestResolver) {
-            ArtifactAcquire::Hit(hit) => assert_eq!(hit, artifact),
+            ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &artifact, 1),
             result => panic!("expected hit, got {result:?}"),
         }
         provider.reject(key, Digest::hash(&artifact));
 
-        let replacement = b"replacement portable code".to_vec();
+        let replacement = cache_artifact(key, 2);
         match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Lease(lease) => lease.publish(replacement.clone()),
             result => panic!("expected replacement lease, got {result:?}"),
         }
         match provider.acquire(key, &TestResolver) {
-            ArtifactAcquire::Hit(hit) => assert_eq!(hit, replacement),
+            ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &replacement, 2),
             result => panic!("expected replacement hit, got {result:?}"),
         }
 

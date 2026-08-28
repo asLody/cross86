@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use code_cache::{
-    ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-    ArtifactKey, ArtifactNamespace, CacheClient, Digest, GuestMode, OwnedAcquireResult,
-    PROTOCOL_VERSION, StatsResponse,
+    Aarch64Artifact, ArchiveAccess, ArchiveResponse, ArtifactCodeValidation, ArtifactCompileKey,
+    ArtifactDomainKey, ArtifactExecutionExtent, ArtifactKey, ArtifactNamespace, CacheClient,
+    Digest, GuestCodeRange, GuestMode, ImageArchive, OwnedAcquireResult, PROTOCOL_VERSION,
+    StatsResponse, VerifiedArtifact,
 };
 
 #[cfg(unix)]
@@ -203,11 +204,11 @@ fn run_child(options: &Options) -> Result<(), String> {
                 .acquire_owned(key, ACQUIRE_WAIT)
                 .map_err(|error| error.to_string())?
             {
-                OwnedAcquireResult::Hit {
-                    artifact,
+                OwnedAcquireResult::Archive {
+                    archive,
                     client: returned,
                 } => {
-                    if artifact.bytes != expected {
+                    if !verify_archive_hit(&archive, key, &expected) {
                         return Err(format!("artifact mismatch for key {index}"));
                     }
                     client = returned;
@@ -270,7 +271,53 @@ fn benchmark_key(namespace_seed: Digest, index: usize) -> ArtifactKey {
 
 fn benchmark_artifact(namespace: Digest, index: usize, len: usize) -> Vec<u8> {
     let seed = benchmark_key(namespace, index).digest();
-    seed.as_bytes().iter().copied().cycle().take(len).collect()
+    let metadata = seed.as_bytes().iter().copied().cycle().take(len).collect();
+    let backend = Aarch64Artifact {
+        code_words: vec![0xd65f_03c0],
+        relocations: Vec::new(),
+        metadata,
+    }
+    .encode()
+    .unwrap_or_else(|error| panic!("benchmark backend artifact failed: {error}"));
+    VerifiedArtifact {
+        guest_code: vec![GuestCodeRange {
+            rva: index as u64,
+            bytes: vec![index as u8],
+        }],
+        backend,
+    }
+    .encode()
+    .unwrap_or_else(|error| panic!("benchmark artifact failed: {error}"))
+}
+
+fn verify_archive_hit(archive: &ArchiveResponse, key: ArtifactKey, artifact: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        if archive.access != ArchiveAccess::File || archive.image != key.image {
+            return false;
+        }
+        let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        if bytes.len() as u64 != archive.archive_len
+            || Digest::hash(&bytes) != archive.archive_digest
+        {
+            return false;
+        }
+        ImageArchive::parse(&bytes)
+            .ok()
+            .and_then(|image| image.find(key.digest()))
+            .is_some_and(|entry| entry.artifact_digest() == Digest::hash(artifact))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (archive, key, artifact);
+        false
+    }
 }
 
 fn read_stats(endpoint: &Path, namespace: Digest) -> Result<StatsResponse, String> {
