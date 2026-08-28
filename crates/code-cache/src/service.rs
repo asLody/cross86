@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::store::PublishedImageArchive;
 #[cfg(windows)]
@@ -19,6 +20,7 @@ use crate::{
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
+const STORE_IDLE_WRITE_DELAY: Duration = Duration::from_secs(2);
 const STORE_LOAD_LOCK_COUNT: usize = 256;
 const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
 
@@ -127,7 +129,19 @@ mod batch_service_tests {
         producer.disconnect();
         drop(producer);
         assert!(producer_worker.join().is_ok());
+        assert_eq!(
+            service.stats.published_artifacts.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            service.stats.persisted_artifacts.load(Ordering::Relaxed),
+            0
+        );
         service.writer.flush();
+        assert_eq!(
+            service.stats.persisted_artifacts.load(Ordering::Relaxed),
+            2
+        );
         thread::sleep(Duration::from_millis(10));
 
         let (mut consumer, consumer_worker) = connect(&service, namespace);
@@ -303,7 +317,7 @@ struct StoreOverflow {
 }
 
 impl StoreOverflow {
-    fn insert(&mut self, job: StoreJob) -> bool {
+    fn insert(&mut self, job: StoreJob) -> Result<(), StoreJob> {
         let (key, byte_len) = match &job {
             StoreJob::Artifact {
                 namespace,
@@ -318,7 +332,7 @@ impl StoreOverflow {
                 bytes.len(),
             ),
             #[cfg(test)]
-            StoreJob::Flush(_) => return false,
+            StoreJob::Flush(_) => return Err(job),
         };
         let replaced_bytes = self.jobs.get(&key).map_or(0, |existing| match existing {
             StoreJob::Artifact { bytes, .. } => bytes.len(),
@@ -330,14 +344,14 @@ impl StoreOverflow {
             .checked_sub(replaced_bytes)
             .and_then(|used| used.checked_add(byte_len))
         else {
-            return false;
+            return Err(job);
         };
         if projected > STORE_OVERFLOW_CAPACITY_BYTES {
-            return false;
+            return Err(job);
         }
         self.used_bytes = projected;
         self.jobs.insert(key, job);
-        true
+        Ok(())
     }
 
     fn pop(&mut self) -> Option<StoreJob> {
@@ -377,37 +391,28 @@ impl StoreWriter {
                     locks: &worker_locks,
                     versions: &worker_versions,
                 };
-                while let Ok(job) = receiver.recv() {
-                    match job {
-                        StoreJob::Artifact {
-                            namespace,
-                            key,
-                            artifact_key,
-                            digest,
-                            generation,
-                            bytes,
-                        } => {
-                            persistence.persist(
-                                LeaseKey {
-                                    namespace,
-                                    artifact: key,
-                                },
-                                artifact_key,
-                                digest,
-                                generation,
-                                &bytes,
-                            );
+                let mut pending = StoreOverflow::default();
+                loop {
+                    match receiver.recv_timeout(STORE_IDLE_WRITE_DELAY) {
+                        Ok(job @ StoreJob::Artifact { .. }) => {
+                            queue_store_job(&persistence, &mut pending, job);
+                            move_store_jobs(&persistence, &worker_overflow, &mut pending);
                         }
                         #[cfg(test)]
-                        StoreJob::Flush(done) => {
-                            drain_store_overflow(&persistence, &worker_overflow);
+                        Ok(StoreJob::Flush(done)) => {
+                            move_store_jobs(&persistence, &worker_overflow, &mut pending);
+                            persist_store_jobs(&persistence, &mut pending);
                             let _ = done.send(());
-                            continue;
                         }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            move_store_jobs(&persistence, &worker_overflow, &mut pending);
+                            persist_store_jobs(&persistence, &mut pending);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    drain_store_overflow(&persistence, &worker_overflow);
                 }
-                drain_store_overflow(&persistence, &worker_overflow);
+                move_store_jobs(&persistence, &worker_overflow, &mut pending);
+                persist_store_jobs(&persistence, &mut pending);
             })
             .ok();
         Self {
@@ -449,7 +454,8 @@ impl StoreWriter {
                 .overflow
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(job),
+                .insert(job)
+                .is_ok(),
             Err(mpsc::TrySendError::Disconnected(_)) => false,
         }
     }
@@ -511,23 +517,63 @@ impl StorePersistence<'_> {
     }
 }
 
-fn drain_store_overflow(persistence: &StorePersistence<'_>, overflow: &Mutex<StoreOverflow>) {
+fn queue_store_job(persistence: &StorePersistence<'_>, pending: &mut StoreOverflow, job: StoreJob) {
+    let Err(job) = pending.insert(job) else {
+        return;
+    };
+    persist_store_jobs(persistence, pending);
+    if let Err(StoreJob::Artifact {
+        namespace,
+        key,
+        generation,
+        ..
+    }) = pending.insert(job)
+    {
+        persistence
+            .versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish(
+                LeaseKey {
+                    namespace,
+                    artifact: key,
+                },
+                generation,
+            );
+        persistence
+            .stats
+            .queue_drops
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn move_store_jobs(
+    persistence: &StorePersistence<'_>,
+    overflow: &Mutex<StoreOverflow>,
+    pending: &mut StoreOverflow,
+) {
     loop {
         let job = overflow
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop();
-        let Some(StoreJob::Artifact {
-            namespace,
-            key,
-            artifact_key,
-            digest,
-            generation,
-            bytes,
-        }) = job
-        else {
+        let Some(job) = job else {
             return;
         };
+        queue_store_job(persistence, pending, job);
+    }
+}
+
+fn persist_store_jobs(persistence: &StorePersistence<'_>, pending: &mut StoreOverflow) {
+    while let Some(StoreJob::Artifact {
+        namespace,
+        key,
+        artifact_key,
+        digest,
+        generation,
+        bytes,
+    }) = pending.pop()
+    {
         persistence.persist(
             LeaseKey {
                 namespace,
