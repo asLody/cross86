@@ -93,6 +93,7 @@ install -m 0644 \
   -o "$out/unaligned-memory.exe"
 "$cc" "$guest/static-write-alias.c" "$guest/static-write-alias.S" -O2 \
   -o "$out/static-write-alias.exe"
+"$cc" "$guest/dynamic-alias.c" -O2 -fms-extensions -o "$out/dynamic-alias.exe"
 
 export WINEPREFIX="$prefix"
 export WINESERVER="$wineserver"
@@ -168,7 +169,8 @@ for item in \
   sparse-code:70 \
   imul-flags:75 \
   unaligned-memory:80 \
-  static-write-alias:44
+  static-write-alias:44 \
+  dynamic-alias:82
 do
   name="${item%:*}"
   expected="${item#*:}"

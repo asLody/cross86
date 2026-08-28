@@ -87,6 +87,15 @@ where
 impl<'a, B, F, T> EngineThread<'a, B, F, T> {
     #[must_use]
     #[inline]
+    pub fn resolve_frontend_entry(&mut self, guest_rip: u64) -> u64
+    where
+        T: FrontendThread,
+    {
+        self.frontend_thread.resolve_entry_target(guest_rip)
+    }
+
+    #[must_use]
+    #[inline]
     pub(super) fn guest_mode_for_context(&self, guest_context: &GuestContext) -> GuestMode
     where
         T: FrontendThread,

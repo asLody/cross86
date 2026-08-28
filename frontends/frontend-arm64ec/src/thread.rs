@@ -25,8 +25,18 @@ use crate::memory_events::ThreadEvents;
 use crate::ntdll;
 use crate::process::{self, Backend};
 
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Arm64EcThread;
+#[derive(Debug)]
+pub struct Arm64EcThread {
+    entry_targets: EntryTargetCache,
+}
+
+impl Arm64EcThread {
+    fn new() -> Self {
+        Self {
+            entry_targets: EntryTargetCache::new(),
+        }
+    }
+}
 
 impl FrontendThread for Arm64EcThread {
     fn enter_translated_code(&self) {
@@ -60,8 +70,12 @@ impl FrontendThread for Arm64EcThread {
         )
     }
 
-    fn canonicalize_transfer_target(&self, guest_rip: u64) -> u64 {
-        resolve_entry_target(guest_rip)
+    fn resolve_entry_target(&mut self, guest_rip: u64) -> u64 {
+        self.entry_targets.resolve(guest_rip)
+    }
+
+    fn canonicalize_transfer_target(&mut self, guest_rip: u64) -> u64 {
+        self.entry_targets.lookup(guest_rip).unwrap_or(guest_rip)
     }
 
     fn resolve_native_transfer(&self, guest_rip: u64, direct_call: bool) -> Option<NativeTransfer> {
@@ -79,7 +93,7 @@ type JitThread = EngineThread<'static, Backend, Arm64EcFrontend, Arm64EcThread>;
 const ENTRY_TARGET_CACHE_SIZE: usize = 256;
 const EMPTY_ENTRY_TARGET: u64 = u64::MAX;
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 struct EntryTarget {
     incoming: u64,
     resolved: u64,
@@ -92,6 +106,7 @@ impl EntryTarget {
     };
 }
 
+#[derive(Debug)]
 struct EntryTargetCache {
     sequence: u64,
     entries: [EntryTarget; ENTRY_TARGET_CACHE_SIZE],
@@ -106,21 +121,35 @@ impl EntryTargetCache {
     }
 
     #[inline]
-    fn resolve(&mut self, incoming: u64) -> u64 {
+    fn refresh(&mut self) {
         let sequence = crate::memory::mapping_sequence();
         if self.sequence != sequence {
             self.sequence = sequence;
             self.entries.fill(EntryTarget::EMPTY);
         }
+    }
 
+    #[inline]
+    fn lookup(&mut self, incoming: u64) -> Option<u64> {
+        self.refresh();
         let folded = incoming ^ (incoming >> 17);
         let index = (folded as usize) & (ENTRY_TARGET_CACHE_SIZE - 1);
         let entry = self.entries[index];
         if entry.incoming == incoming {
-            return entry.resolved;
+            return Some(entry.resolved);
+        }
+        None
+    }
+
+    #[inline]
+    fn resolve(&mut self, incoming: u64) -> u64 {
+        if let Some(resolved) = self.lookup(incoming) {
+            return resolved;
         }
 
         let resolved = resolve_entry_target(incoming);
+        let folded = incoming ^ (incoming >> 17);
+        let index = (folded as usize) & (ENTRY_TARGET_CACHE_SIZE - 1);
         self.entries[index] = EntryTarget { incoming, resolved };
         resolved
     }
@@ -130,7 +159,6 @@ pub struct ThreadState {
     runner: JitThread,
     pub context: GuestContext,
     prepared: Option<PreparedExecution>,
-    entry_targets: EntryTargetCache,
     exceptions: ExceptionStack,
     memory_events: UnsafeCell<ThreadEvents>,
 }
@@ -143,19 +171,19 @@ impl ThreadState {
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         Self {
-            runner: process
-                .engine
-                .new_thread_with_callret(Arm64EcThread, crate::callret::guarded_callret_stack()),
+            runner: process.engine.new_thread_with_callret(
+                Arm64EcThread::new(),
+                crate::callret::guarded_callret_stack(),
+            ),
             context,
             prepared: None,
-            entry_targets: EntryTargetCache::new(),
             exceptions: ExceptionStack::new(),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
         }
     }
 
     pub fn run_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        let target = self.entry_targets.resolve(target);
+        let target = self.runner.resolve_frontend_entry(target);
         context_bridge::import_entry_frame(&mut self.context, target, frame);
         let target = self.run_until_native();
         context_bridge::export_entry_frame(&self.context, frame);
@@ -163,7 +191,7 @@ impl ThreadState {
     }
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        let target = self.entry_targets.resolve(target);
+        let target = self.runner.resolve_frontend_entry(target);
         self.finish_native_transfer(Some(target));
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
@@ -181,8 +209,8 @@ impl ThreadState {
         frame: &mut EntryFrame,
     ) -> DispatchTarget {
         let resumed_guest_rip = self
-            .entry_targets
-            .resolve(unsafe { context.read_u64(CONTEXT_RIP) });
+            .runner
+            .resolve_frontend_entry(unsafe { context.read_u64(CONTEXT_RIP) });
         self.finish_native_transfer(Some(resumed_guest_rip));
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
@@ -192,7 +220,7 @@ impl ThreadState {
             context_bridge::import_context(&mut self.context, context);
             self.import_exception_resume();
         }
-        self.context.rip = self.entry_targets.resolve(self.context.rip);
+        self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
         self.prepare_dispatch(frame)
     }
 
@@ -287,7 +315,7 @@ impl ThreadState {
             context_bridge::import_context(&mut self.context, context);
             self.import_exception_resume();
         }
-        self.context.rip = self.entry_targets.resolve(self.context.rip);
+        self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
         let target = self.run_until_native();
         context_bridge::export_entry_frame(&self.context, frame);
         target

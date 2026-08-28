@@ -699,11 +699,16 @@ pub trait FrontendThread {
         true
     }
 
-    /// Canonicalize a dynamic control-flow target before cache lookup or
-    /// compilation. Mixed-architecture frontends can use this to map an ABI
-    /// alias back to the executable guest address it represents.
+    /// Resolve a frontend entry received from native code.
     #[inline]
-    fn canonicalize_transfer_target(&self, guest_rip: u64) -> u64 {
+    fn resolve_entry_target(&mut self, guest_rip: u64) -> u64 {
+        guest_rip
+    }
+
+    /// Resolve a dynamic control-flow target before cache lookup or compilation.
+    /// Frontends should only rewrite addresses confirmed by an earlier native entry.
+    #[inline]
+    fn canonicalize_transfer_target(&mut self, guest_rip: u64) -> u64 {
         guest_rip
     }
 
