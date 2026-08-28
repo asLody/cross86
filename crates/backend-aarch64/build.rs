@@ -97,34 +97,68 @@ fn emit_build_fingerprint() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
-    let clean = Command::new("git")
-        .args([
-            "-C",
-            root_text.as_ref(),
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=normal",
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
-    if !clean {
-        return;
-    }
     let Ok(output) = Command::new("git")
         .args(["-C", root_text.as_ref(), "rev-parse", "--verify", "HEAD"])
         .output()
     else {
         return;
     };
-    if output.status.success()
-        && let Ok(commit) = String::from_utf8(output.stdout)
-    {
-        let fingerprint = build_fingerprint(commit.trim());
-        println!("cargo:rustc-env=CROSS86_BUILD_FINGERPRINT={fingerprint}");
+    if !output.status.success() {
+        return;
     }
+    let Ok(commit) = String::from_utf8(output.stdout) else {
+        return;
+    };
+    let Some(source_digest) = workspace_digest(root, root_text.as_ref()) else {
+        return;
+    };
+    let fingerprint = build_fingerprint(commit.trim(), &source_digest);
+    println!("cargo:rustc-env=CROSS86_BUILD_FINGERPRINT={fingerprint}");
 }
 
-fn build_fingerprint(commit: &str) -> String {
+fn workspace_digest(root: &Path, root_text: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            root_text,
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut paths = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(Vec::from)
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cross86-workspace-v1\0");
+    for encoded in paths {
+        let path_text = String::from_utf8(encoded).ok()?;
+        let path = root.join(&path_text);
+        if !path.is_file() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path).ok()?;
+        hasher.update(&(path_text.len() as u64).to_le_bytes());
+        hasher.update(path_text.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+fn build_fingerprint(commit: &str, source_digest: &str) -> String {
     let target = env::var("TARGET").unwrap_or_default();
     let profile = env::var("PROFILE").unwrap_or_default();
     let debug_assertions = env::var("CARGO_CFG_DEBUG_ASSERTIONS").unwrap_or_default();
@@ -147,7 +181,7 @@ fn build_fingerprint(commit: &str) -> String {
         .unwrap_or_default()
         .replace(['\r', '\n'], "|");
     format!(
-        "commit={commit};target={target};profile={profile};debug={debug_assertions};features={};rustc={rustc}",
+        "commit={commit};source={source_digest};target={target};profile={profile};debug={debug_assertions};features={};rustc={rustc}",
         features.join(",")
     )
 }

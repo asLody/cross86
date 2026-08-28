@@ -29,6 +29,7 @@ translation-trace = { path = "../translation-trace" }
 x86-lifter.workspace = true
 
 [build-dependencies]
+blake3.workspace = true
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "no_std", "op_code_info"] }
 
 [dev-dependencies]
