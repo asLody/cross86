@@ -339,6 +339,38 @@ fn take_u32(input: &[u8], offset: &mut usize) -> Option<u32> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_artifact_key(namespace_seed: &[u8], key_seed: &[u8]) -> ArtifactKey {
+    let guest_code = Digest::hash(key_seed);
+    ArtifactKey {
+        namespace: ArtifactNamespace {
+            engine_build: Digest::hash(namespace_seed),
+            backend_abi: Digest::hash(b"test-backend"),
+            translation_profile: Digest::hash(b"test-profile"),
+            required_host_features: 0,
+            guest_mode: GuestMode::X86_64,
+        },
+        image: Digest::hash(b"test-image"),
+        entry_rva: u64::from_le_bytes(guest_code.as_bytes()[..8].try_into().unwrap_or([0; 8])),
+        compile: ArtifactCompileKey {
+            domain: ArtifactDomainKey {
+                environment: u32::from_le_bytes(*b"TEST"),
+                extent: ArtifactExecutionExtent::Block,
+                backend_profile: 0,
+                guest_profile: 0,
+            },
+            context: 0,
+            instruction_limit: 1,
+            block_limit: 1,
+            single_instruction: false,
+            record_source_map: false,
+            code_validation: ArtifactCodeValidation::None,
+        },
+        guest_code,
+        guest_len: 1,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

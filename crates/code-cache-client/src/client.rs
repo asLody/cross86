@@ -94,7 +94,7 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
         let Some(client) = self.shared.take(key.namespace.digest()) else {
             return ArtifactAcquire::Unavailable;
         };
-        match client.acquire_owned(key.digest(), self.acquire_wait) {
+        match client.acquire_owned(key, self.acquire_wait) {
             Ok(OwnedAcquireResult::Hit { artifact, client }) => {
                 self.shared.put(client);
                 ArtifactAcquire::Hit(artifact.bytes)

@@ -1,14 +1,14 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{fmt, time::Duration};
 
 #[cfg(feature = "std")]
 use std::io;
 
 use crate::{
-    AbortRequest, AbortResponse, AcquireRequest, CacheRead, CacheWrite, Digest, ErrorResponse,
-    Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
-    PendingResponse, ProtocolError, PublishRequest, RejectRequest, RejectResponse, StatsRequest,
-    StatsResponse, StoredResponse,
+    AbortRequest, AbortResponse, AcquireRequest, ArtifactKey, CacheRead, CacheWrite, Digest,
+    ErrorResponse, Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind,
+    MessagePayload, PendingResponse, ProtocolError, PublishRequest, RejectRequest, RejectResponse,
+    StatsRequest, StatsResponse, StoredResponse,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,7 +136,7 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
 
     pub fn acquire(
         &mut self,
-        key: Digest,
+        key: ArtifactKey,
         wait: Duration,
     ) -> Result<AcquireResult<'_, S>, ClientError> {
         let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
@@ -157,7 +157,7 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
                 let lease = LeaseResponse::decode(&response.payload)?;
                 Ok(AcquireResult::Lease(CacheLease {
                     client: self,
-                    key,
+                    key: Box::new(key),
                     token: lease.lease,
                     ttl: Duration::from_millis(u64::from(lease.ttl_ms)),
                     active: true,
@@ -176,7 +176,7 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
 
     pub fn acquire_owned(
         mut self,
-        key: Digest,
+        key: ArtifactKey,
         wait: Duration,
     ) -> Result<OwnedAcquireResult<S>, ClientError> {
         let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
@@ -199,7 +199,7 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
                 let lease = LeaseResponse::decode(&response.payload)?;
                 Ok(OwnedAcquireResult::Lease(OwnedCacheLease {
                     client: self,
-                    key,
+                    key: Box::new(key),
                     token: lease.lease,
                     ttl: Duration::from_millis(u64::from(lease.ttl_ms)),
                 }))
@@ -308,7 +308,7 @@ impl CacheClient<std::fs::File> {
 
 pub struct CacheLease<'a, S: CacheRead + CacheWrite> {
     client: &'a mut CacheClient<S>,
-    key: Digest,
+    key: Box<ArtifactKey>,
     token: [u8; 16],
     ttl: Duration,
     active: bool,
@@ -316,8 +316,8 @@ pub struct CacheLease<'a, S: CacheRead + CacheWrite> {
 
 impl<S: CacheRead + CacheWrite> CacheLease<'_, S> {
     #[must_use]
-    pub const fn key(&self) -> Digest {
-        self.key
+    pub fn key(&self) -> Digest {
+        self.key.digest()
     }
 
     #[must_use]
@@ -329,7 +329,7 @@ impl<S: CacheRead + CacheWrite> CacheLease<'_, S> {
         let artifact_digest = Digest::hash(&artifact);
         let artifact_len = artifact.len() as u64;
         let response = self.client.request(&PublishRequest {
-            key: self.key,
+            key: *self.key,
             lease: self.token,
             artifact_digest,
             artifact,
@@ -344,7 +344,7 @@ impl<S: CacheRead + CacheWrite> CacheLease<'_, S> {
 
     pub fn abort(mut self) -> Result<(), ClientError> {
         let response = self.client.request(&AbortRequest {
-            key: self.key,
+            key: self.key.digest(),
             lease: self.token,
         })?;
         decode_response::<AbortResponse>(response)?;
@@ -363,15 +363,15 @@ impl<S: CacheRead + CacheWrite> Drop for CacheLease<'_, S> {
 
 pub struct OwnedCacheLease<S: CacheRead + CacheWrite> {
     client: CacheClient<S>,
-    key: Digest,
+    key: Box<ArtifactKey>,
     token: [u8; 16],
     ttl: Duration,
 }
 
 impl<S: CacheRead + CacheWrite> OwnedCacheLease<S> {
     #[must_use]
-    pub const fn key(&self) -> Digest {
-        self.key
+    pub fn key(&self) -> Digest {
+        self.key.digest()
     }
 
     #[must_use]
@@ -390,7 +390,7 @@ impl<S: CacheRead + CacheWrite> OwnedCacheLease<S> {
         let artifact_digest = Digest::hash(&artifact);
         let artifact_len = artifact.len() as u64;
         let response = self.client.request(&PublishRequest {
-            key: self.key,
+            key: *self.key,
             lease: self.token,
             artifact_digest,
             artifact,
@@ -404,7 +404,7 @@ impl<S: CacheRead + CacheWrite> OwnedCacheLease<S> {
 
     pub fn abort(mut self) -> Result<(), ClientError> {
         let response = self.client.request(&AbortRequest {
-            key: self.key,
+            key: self.key.digest(),
             lease: self.token,
         })?;
         decode_response::<AbortResponse>(response).map(|_| ())
@@ -483,8 +483,8 @@ mod tests {
     #[test]
     fn publishes_then_hits_through_client_api() {
         let (service, root) = service("publish");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
         let artifact = b"portable artifact".to_vec();
 
         let (mut producer, producer_join) = client(&service, namespace);
@@ -517,8 +517,8 @@ mod tests {
     #[test]
     fn reject_removes_only_the_observed_artifact_digest() {
         let (service, root) = service("reject");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
         let artifact = b"stale artifact".to_vec();
         let artifact_digest = Digest::hash(&artifact);
 
@@ -530,7 +530,7 @@ mod tests {
         must(lease.publish(artifact), "publish failed");
 
         assert!(!must(
-            client.reject(key, Digest::hash(b"different artifact")),
+            client.reject(key.digest(), Digest::hash(b"different artifact")),
             "wrong-digest reject failed"
         ));
         assert!(matches!(
@@ -541,7 +541,7 @@ mod tests {
             AcquireResult::Hit(_)
         ));
         assert!(must(
-            client.reject(key, artifact_digest),
+            client.reject(key.digest(), artifact_digest),
             "matching reject failed"
         ));
         let lease = match must(
@@ -560,8 +560,8 @@ mod tests {
     #[test]
     fn dropping_lease_disconnects_and_releases_it() {
         let (service, root) = service("drop");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
 
         let (mut first, first_join) = client(&service, namespace);
         let first_lease = match must(first.acquire(key, Duration::ZERO), "first acquire failed") {
@@ -585,8 +585,8 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_hit_from_service() {
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
         let (client_stream, mut service_stream) =
             must(UnixStream::pair(), "UnixStream pair failed");
         let join = thread::spawn(move || {
@@ -624,8 +624,8 @@ mod tests {
     #[test]
     fn owned_lease_survives_acquire_scope_and_publishes() {
         let (service, root) = service("owned");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
         let artifact = b"owned artifact".to_vec();
 
         let (producer, producer_join) = client(&service, namespace);

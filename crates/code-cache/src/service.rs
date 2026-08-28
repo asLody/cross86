@@ -160,6 +160,7 @@ enum StoreJob {
     Artifact {
         namespace: Digest,
         key: Digest,
+        artifact_key: Option<Box<crate::ArtifactKey>>,
         digest: Digest,
         generation: u64,
         bytes: Arc<[u8]>,
@@ -282,6 +283,7 @@ impl StoreWriter {
                         StoreJob::Artifact {
                             namespace,
                             key,
+                            artifact_key,
                             digest,
                             generation,
                             bytes,
@@ -291,6 +293,7 @@ impl StoreWriter {
                                     namespace,
                                     artifact: key,
                                 },
+                                artifact_key,
                                 digest,
                                 generation,
                                 &bytes,
@@ -372,7 +375,14 @@ struct StorePersistence<'a> {
 }
 
 impl StorePersistence<'_> {
-    fn persist(&self, key: LeaseKey, digest: Digest, generation: u64, bytes: &[u8]) {
+    fn persist(
+        &self,
+        key: LeaseKey,
+        artifact_key: Option<Box<crate::ArtifactKey>>,
+        digest: Digest,
+        generation: u64,
+        bytes: &[u8],
+    ) {
         let _lock = self.locks[load_lock_index(key)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -388,11 +398,11 @@ impl StorePersistence<'_> {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let counter = if self
-            .store
-            .store(key.namespace, key.artifact, digest, bytes)
-            .is_ok()
-        {
+        let stored = match artifact_key {
+            Some(artifact_key) => self.store.store_keyed(*artifact_key, digest, bytes),
+            None => self.store.store(key.namespace, key.artifact, digest, bytes),
+        };
+        let counter = if stored.is_ok() {
             &self.stats.persisted_stores
         } else {
             &self.stats.persistence_failures
@@ -414,6 +424,7 @@ fn drain_store_overflow(persistence: &StorePersistence<'_>, overflow: &Mutex<Sto
         let Some(StoreJob::Artifact {
             namespace,
             key,
+            artifact_key,
             digest,
             generation,
             bytes,
@@ -426,6 +437,7 @@ fn drain_store_overflow(persistence: &StorePersistence<'_>, overflow: &Mutex<Sto
                 namespace,
                 artifact: key,
             },
+            artifact_key,
             digest,
             generation,
             &bytes,
@@ -636,7 +648,17 @@ impl CacheService {
                             continue;
                         }
                     };
-                    match self.acquire(namespace, request.key, request.wait_ms) {
+                    if request.key.namespace.digest() != namespace {
+                        self.write_error(
+                            stream,
+                            frame.header.request_id,
+                            ErrorCode::UnsupportedNamespace,
+                            "artifact key namespace does not match connection",
+                        )?;
+                        continue;
+                    }
+                    let key = request.key.digest();
+                    match self.acquire(namespace, key, request.wait_ms) {
                         Ok(AcquireOutcome::Hit(artifact)) => HitResponse {
                             artifact_digest: artifact.digest,
                             artifact: artifact.bytes,
@@ -644,7 +666,7 @@ impl CacheService {
                         .to_frame(frame.header.request_id)?
                         .write_to(stream)?,
                         Ok(AcquireOutcome::Lease(lease)) => {
-                            owned.insert(request.key, lease);
+                            owned.insert(key, lease);
                             LeaseResponse {
                                 lease,
                                 ttl_ms: duration_ms(self.config.lease_ttl),
@@ -675,9 +697,18 @@ impl CacheService {
                             continue;
                         }
                     };
+                    if request.key.namespace.digest() != namespace {
+                        self.write_error(
+                            stream,
+                            frame.header.request_id,
+                            ErrorCode::UnsupportedNamespace,
+                            "artifact key namespace does not match connection",
+                        )?;
+                        continue;
+                    }
                     match self.publish(namespace, &request) {
                         Ok(()) => {
-                            owned.remove(request.key, request.lease);
+                            owned.remove(request.key.digest(), request.lease);
                             StoredResponse {
                                 artifact_digest: request.artifact_digest,
                                 artifact_len: request.artifact.len() as u64,
@@ -841,9 +872,10 @@ impl CacheService {
         if Digest::hash(&request.artifact) != request.artifact_digest {
             return Err(PublishError::Store(StoreError::DigestMismatch));
         }
+        let key_digest = request.key.digest();
         let key = LeaseKey {
             namespace,
-            artifact: request.key,
+            artifact: key_digest,
         };
         {
             let mut state = lock_unpoisoned(&self.state);
@@ -872,7 +904,8 @@ impl CacheService {
             self.publish_sequence.fetch_add(1, Ordering::Release);
             if !self.writer.enqueue(StoreJob::Artifact {
                 namespace,
-                key: request.key,
+                key: key_digest,
+                artifact_key: Some(Box::new(request.key)),
                 digest: request.artifact_digest,
                 generation,
                 bytes: artifact,
@@ -1165,6 +1198,7 @@ mod tests {
             assert!(overflow.insert(StoreJob::Artifact {
                 namespace,
                 key,
+                artifact_key: None,
                 digest: Digest::hash(bytes),
                 generation: 0,
                 bytes: Arc::from(bytes),
@@ -1198,7 +1232,7 @@ mod tests {
             locks: &service.load_locks,
             versions: &service.writer.versions,
         };
-        persistence.persist(key, Digest::hash(stale), stale_generation, stale);
+        persistence.persist(key, None, Digest::hash(stale), stale_generation, stale);
         assert!(matches!(
             service.store.load(key.namespace, key.artifact),
             Ok(None)
@@ -1207,7 +1241,7 @@ mod tests {
 
         let fresh = b"fresh artifact";
         let fresh_generation = service.writer.begin(key);
-        persistence.persist(key, Digest::hash(fresh), fresh_generation, fresh);
+        persistence.persist(key, None, Digest::hash(fresh), fresh_generation, fresh);
         assert!(matches!(
             service.store.load(key.namespace, key.artifact),
             Ok(Some(StoredArtifact { bytes, .. })) if bytes == fresh
@@ -1227,15 +1261,16 @@ mod tests {
     #[test]
     fn published_artifact_remains_hot_after_disk_removal() {
         let (service, root) = service("memory-hot");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = artifact_key.namespace.digest();
+        let key = artifact_key.digest();
         let artifact = b"hot artifact".to_vec();
         let lease = match service.acquire(namespace, key, 0) {
             Ok(AcquireOutcome::Lease(lease)) => lease,
             result => panic!("expected lease, got {result:?}"),
         };
         let request = PublishRequest {
-            key,
+            key: artifact_key,
             lease,
             artifact_digest: Digest::hash(&artifact),
             artifact: artifact.clone(),
@@ -1293,8 +1328,9 @@ mod tests {
     #[test]
     fn one_producer_publishes_for_waiting_consumer() {
         let (service, root) = service("waiter");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = artifact_key.namespace.digest();
+        let key = artifact_key.digest();
         let lease = match service.acquire(namespace, key, 0) {
             Ok(AcquireOutcome::Lease(lease)) => lease,
             _ => panic!("first acquire must own the lease"),
@@ -1304,7 +1340,7 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
         let artifact = b"artifact".to_vec();
         let request = PublishRequest {
-            key,
+            key: artifact_key,
             lease,
             artifact_digest: Digest::hash(&artifact),
             artifact: artifact.clone(),
@@ -1330,7 +1366,9 @@ mod tests {
         const ROUNDS: usize = 128;
 
         let (service, root) = service("immediate-publish");
-        let namespace = Digest::hash(b"namespace");
+        let namespace = crate::key::test_artifact_key(b"namespace", b"key")
+            .namespace
+            .digest();
         let start = Arc::new(Barrier::new(THREADS + 1));
         let finish = Arc::new(Barrier::new(THREADS + 1));
         let lease_counts = Arc::new((0..ROUNDS).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
@@ -1346,7 +1384,8 @@ mod tests {
                 for (round, lease_count) in lease_counts.iter().enumerate() {
                     start.wait();
                     let artifact = (round as u64).to_le_bytes().to_vec();
-                    let key = Digest::hash(&artifact);
+                    let artifact_key = crate::key::test_artifact_key(b"namespace", &artifact);
+                    let key = artifact_key.digest();
                     match service.acquire(namespace, key, 1000) {
                         Ok(AcquireOutcome::Hit(hit)) => {
                             if hit.bytes != artifact {
@@ -1356,7 +1395,7 @@ mod tests {
                         Ok(AcquireOutcome::Lease(lease)) => {
                             lease_count.fetch_add(1, Ordering::Relaxed);
                             let request = PublishRequest {
-                                key,
+                                key: artifact_key,
                                 lease,
                                 artifact_digest: Digest::hash(&artifact),
                                 artifact,
@@ -1445,8 +1484,8 @@ mod tests {
     #[test]
     fn protocol_publishes_then_hits_from_another_connection() {
         let (service, root) = service("protocol");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
         let artifact = b"portable artifact".to_vec();
 
         let (mut producer, producer_join) = connection(&service);
@@ -1492,8 +1531,8 @@ mod tests {
     #[test]
     fn disconnect_releases_owned_lease_immediately() {
         let (service, root) = service("disconnect");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = key.namespace.digest();
 
         let (mut first, first_join) = connection(&service);
         handshake(&mut first, namespace);

@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use code_cache::{
-    CacheClient, Digest, OwnedAcquireResult, PROTOCOL_VERSION, StatsResponse,
+    ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
+    ArtifactKey, ArtifactNamespace, CacheClient, Digest, GuestMode, OwnedAcquireResult,
+    PROTOCOL_VERSION, StatsResponse,
 };
 
 #[cfg(unix)]
@@ -118,7 +120,8 @@ fn run_parent(options: &Options) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_nanos();
-    let namespace = Digest::hash(format!("cross86-cache-bench-{nonce}").as_bytes());
+    let namespace_seed = Digest::hash(format!("cross86-cache-bench-{nonce}").as_bytes());
+    let namespace = benchmark_namespace(namespace_seed).digest();
     let root = env::temp_dir().join(format!(
         "cross86-cache-bench-{}-{nonce}",
         std::process::id()
@@ -128,15 +131,15 @@ fn run_parent(options: &Options) -> Result<(), String> {
     let mut service = ServiceGuard::start(&root, &endpoint, namespace)?;
 
     let before = read_stats(&endpoint, namespace)?;
-    let cold_time = run_phase(options, &endpoint, namespace)?;
+    let cold_time = run_phase(options, &endpoint, namespace_seed)?;
     let after_cold = wait_for_persistence(&endpoint, namespace, before, options.keys as u64)?;
-    let hot_time = run_phase(options, &endpoint, namespace)?;
+    let hot_time = run_phase(options, &endpoint, namespace_seed)?;
     let after_hot = read_stats(&endpoint, namespace)?;
     let cold = StatsResponse::difference(after_cold, before);
     let hot = StatsResponse::difference(after_hot, after_cold);
     service.restart(namespace)?;
     let before_disk = read_stats(&endpoint, namespace)?;
-    let disk_time = run_phase(options, &endpoint, namespace)?;
+    let disk_time = run_phase(options, &endpoint, namespace_seed)?;
     let after_disk = read_stats(&endpoint, namespace)?;
     let disk = StatsResponse::difference(after_disk, before_disk);
 
@@ -187,15 +190,15 @@ fn run_child(options: &Options) -> Result<(), String> {
         .endpoint
         .as_deref()
         .ok_or_else(|| "child requires --endpoint".to_owned())?;
-    let namespace = options
+    let namespace_seed = options
         .namespace
         .ok_or_else(|| "child requires --namespace".to_owned())?;
-    let mut client = connect(endpoint, namespace)?;
+    let mut client = connect(endpoint, benchmark_namespace(namespace_seed).digest())?;
     for offset in 0..options.keys {
         let index = (offset + options.child_index) % options.keys;
-        let key = benchmark_key(namespace, index);
+        let key = benchmark_key(namespace_seed, index);
         loop {
-            let expected = benchmark_artifact(namespace, index, options.artifact_bytes);
+            let expected = benchmark_artifact(namespace_seed, index, options.artifact_bytes);
             match client
                 .acquire_owned(key, ACQUIRE_WAIT)
                 .map_err(|error| error.to_string())?
@@ -231,15 +234,42 @@ fn run_child(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-fn benchmark_key(namespace: Digest, index: usize) -> Digest {
-    let mut bytes = Vec::with_capacity(Digest::LEN + size_of::<usize>());
-    bytes.extend_from_slice(namespace.as_bytes());
-    bytes.extend_from_slice(&index.to_le_bytes());
-    Digest::hash(&bytes)
+fn benchmark_namespace(seed: Digest) -> ArtifactNamespace {
+    ArtifactNamespace {
+        engine_build: seed,
+        backend_abi: Digest::hash(b"benchmark-backend"),
+        translation_profile: Digest::hash(b"benchmark-profile"),
+        required_host_features: 0,
+        guest_mode: GuestMode::X86_64,
+    }
+}
+
+fn benchmark_key(namespace_seed: Digest, index: usize) -> ArtifactKey {
+    ArtifactKey {
+        namespace: benchmark_namespace(namespace_seed),
+        image: Digest::hash(b"benchmark-image"),
+        entry_rva: index as u64,
+        compile: ArtifactCompileKey {
+            domain: ArtifactDomainKey {
+                environment: u32::from_le_bytes(*b"BNCH"),
+                extent: ArtifactExecutionExtent::Block,
+                backend_profile: 0,
+                guest_profile: 0,
+            },
+            context: 0,
+            instruction_limit: 1,
+            block_limit: 1,
+            single_instruction: false,
+            record_source_map: false,
+            code_validation: ArtifactCodeValidation::None,
+        },
+        guest_code: Digest::hash(&index.to_le_bytes()),
+        guest_len: 1,
+    }
 }
 
 fn benchmark_artifact(namespace: Digest, index: usize, len: usize) -> Vec<u8> {
-    let seed = benchmark_key(namespace, index);
+    let seed = benchmark_key(namespace, index).digest();
     seed.as_bytes().iter().copied().cycle().take(len).collect()
 }
 

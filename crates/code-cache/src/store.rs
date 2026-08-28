@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Digest, StoredArtifact};
+use zerocopy::byteorder::little_endian::{U16, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+use crate::{ArtifactKey, Digest, ImageArchiveBuilder, StoredArtifact};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86A";
-const ARTIFACT_VERSION: u16 = 1;
-const HEADER_LEN: usize = 112;
+const ARTIFACT_VERSION: u16 = 2;
+const HEADER_LEN: usize = size_of::<ArtifactFileHeader>();
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -100,7 +103,9 @@ impl ArtifactStore {
 
         let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header)?;
-        let decoded = ArtifactHeader::decode(&header)?;
+        let file_header =
+            ArtifactFileHeader::ref_from_bytes(&header).map_err(|_| StoreError::Corrupt)?;
+        let decoded = ArtifactHeader::from_file(file_header)?;
         if decoded.namespace != namespace || decoded.key != key {
             return Err(StoreError::Corrupt);
         }
@@ -124,6 +129,32 @@ impl ArtifactStore {
         &self,
         namespace: Digest,
         key: Digest,
+        artifact_digest: Digest,
+        artifact: &[u8],
+    ) -> Result<(), StoreError> {
+        self.store_inner(namespace, key, None, artifact_digest, artifact)
+    }
+
+    pub fn store_keyed(
+        &self,
+        key: ArtifactKey,
+        artifact_digest: Digest,
+        artifact: &[u8],
+    ) -> Result<(), StoreError> {
+        self.store_inner(
+            key.namespace.digest(),
+            key.digest(),
+            Some(key),
+            artifact_digest,
+            artifact,
+        )
+    }
+
+    fn store_inner(
+        &self,
+        namespace: Digest,
+        key: Digest,
+        artifact_key: Option<ArtifactKey>,
         artifact_digest: Digest,
         artifact: &[u8],
     ) -> Result<(), StoreError> {
@@ -160,11 +191,13 @@ impl ArtifactStore {
         let header = ArtifactHeader {
             namespace,
             key,
+            artifact_key,
             artifact_digest,
             artifact_len: artifact.len() as u64,
         };
         let write_result = (|| -> Result<(), StoreError> {
-            file.write_all(&header.encode())?;
+            let file_header = header.to_file();
+            file.write_all(file_header.as_bytes())?;
             file.write_all(artifact)?;
             file.sync_all()?;
             drop(file);
@@ -190,6 +223,73 @@ impl ArtifactStore {
             let _ = fs::remove_file(&temporary);
         }
         write_result
+    }
+
+    pub fn build_image_archive(
+        &self,
+        namespace: Digest,
+        image: Digest,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let root = self.config.root.join(digest_text(namespace));
+        let mut directories = vec![root];
+        let mut artifacts = Vec::new();
+        while let Some(directory) = directories.pop() {
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StoreError::Io(error)),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    directories.push(entry.path());
+                    continue;
+                }
+                if !file_type.is_file()
+                    || entry
+                        .path()
+                        .extension()
+                        .is_none_or(|extension| extension != "c86a")
+                {
+                    continue;
+                }
+                let mut file = match File::open(entry.path()) {
+                    Ok(file) => file,
+                    Err(_) => continue,
+                };
+                let mut encoded = [0; HEADER_LEN];
+                if file.read_exact(&mut encoded).is_err() {
+                    continue;
+                }
+                let Ok(file_header) = ArtifactFileHeader::ref_from_bytes(&encoded) else {
+                    continue;
+                };
+                let Ok(header) = ArtifactHeader::from_file(file_header) else {
+                    continue;
+                };
+                let Some(key) = header.artifact_key else {
+                    continue;
+                };
+                if header.namespace != namespace || key.image != image {
+                    continue;
+                }
+                let Some(artifact) = self.load(namespace, header.key)? else {
+                    continue;
+                };
+                artifacts.push((key, artifact.bytes));
+            }
+        }
+        if artifacts.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = ImageArchiveBuilder::new(namespace, image);
+        for (key, artifact) in artifacts {
+            builder
+                .push(key, &artifact)
+                .map_err(|_| StoreError::Corrupt)?;
+        }
+        builder.finish().map(Some).map_err(|_| StoreError::Corrupt)
     }
 
     pub fn remove(&self, namespace: Digest, key: Digest) -> Result<(), StoreError> {
@@ -369,42 +469,71 @@ impl StoreIndex {
 struct ArtifactHeader {
     namespace: Digest,
     key: Digest,
+    artifact_key: Option<ArtifactKey>,
     artifact_digest: Digest,
     artifact_len: u64,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct ArtifactFileHeader {
+    magic: [u8; 4],
+    version: U16,
+    has_key: u8,
+    reserved: u8,
+    namespace: [u8; Digest::LEN],
+    key: [u8; Digest::LEN],
+    artifact_digest: [u8; Digest::LEN],
+    artifact_len: U64,
+    artifact_key: [u8; ArtifactKey::ENCODED_LEN],
+}
+
 impl ArtifactHeader {
-    fn encode(self) -> [u8; HEADER_LEN] {
-        let mut output = [0; HEADER_LEN];
-        output[..4].copy_from_slice(&ARTIFACT_MAGIC);
-        output[4..6].copy_from_slice(&ARTIFACT_VERSION.to_le_bytes());
-        output[8..40].copy_from_slice(self.namespace.as_bytes());
-        output[40..72].copy_from_slice(self.key.as_bytes());
-        output[72..104].copy_from_slice(self.artifact_digest.as_bytes());
-        output[104..112].copy_from_slice(&self.artifact_len.to_le_bytes());
-        output
+    fn to_file(self) -> ArtifactFileHeader {
+        let mut artifact_key = [0; ArtifactKey::ENCODED_LEN];
+        if let Some(key) = self.artifact_key {
+            artifact_key = key.encode();
+        }
+        ArtifactFileHeader {
+            magic: ARTIFACT_MAGIC,
+            version: U16::new(ARTIFACT_VERSION),
+            has_key: u8::from(self.artifact_key.is_some()),
+            reserved: 0,
+            namespace: *self.namespace.as_bytes(),
+            key: *self.key.as_bytes(),
+            artifact_digest: *self.artifact_digest.as_bytes(),
+            artifact_len: U64::new(self.artifact_len),
+            artifact_key,
+        }
     }
 
-    fn decode(bytes: &[u8; HEADER_LEN]) -> Result<Self, StoreError> {
-        if bytes[..4] != ARTIFACT_MAGIC {
+    fn from_file(header: &ArtifactFileHeader) -> Result<Self, StoreError> {
+        if header.magic != ARTIFACT_MAGIC {
             return Err(StoreError::Corrupt);
         }
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != ARTIFACT_VERSION || bytes[6] != 0 || bytes[7] != 0 {
+        if header.version.get() != ARTIFACT_VERSION || header.has_key > 1 || header.reserved != 0 {
             return Err(StoreError::Corrupt);
         }
-        let namespace = Digest::new(bytes[8..40].try_into().map_err(|_| StoreError::Corrupt)?);
-        let key = Digest::new(bytes[40..72].try_into().map_err(|_| StoreError::Corrupt)?);
-        let artifact_digest =
-            Digest::new(bytes[72..104].try_into().map_err(|_| StoreError::Corrupt)?);
-        let artifact_len = u64::from_le_bytes(
-            bytes[104..112]
-                .try_into()
-                .map_err(|_| StoreError::Corrupt)?,
-        );
+        let namespace = Digest::new(header.namespace);
+        let stored_key = Digest::new(header.key);
+        let artifact_digest = Digest::new(header.artifact_digest);
+        let artifact_len = header.artifact_len.get();
+        let artifact_key = if header.has_key == 0 {
+            if header.artifact_key.iter().any(|byte| *byte != 0) {
+                return Err(StoreError::Corrupt);
+            }
+            None
+        } else {
+            let key = ArtifactKey::decode(&header.artifact_key).ok_or(StoreError::Corrupt)?;
+            if key.namespace.digest() != namespace || key.digest() != stored_key {
+                return Err(StoreError::Corrupt);
+            }
+            Some(key)
+        };
         Ok(Self {
             namespace,
-            key,
+            key: stored_key,
+            artifact_key,
             artifact_digest,
             artifact_len,
         })
@@ -428,6 +557,7 @@ fn temporary_path(parent: &Path, key: Digest) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Aarch64Artifact, GuestCodeRange, ImageArchive, VerifiedArtifact};
 
     fn test_root(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -435,6 +565,25 @@ mod tests {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    fn archive_artifact(rva: u64, byte: u8) -> Vec<u8> {
+        let backend = Aarch64Artifact {
+            code_words: vec![0xd65f_03c0],
+            relocations: Vec::new(),
+            metadata: vec![byte],
+        }
+        .encode()
+        .unwrap_or_else(|error| panic!("backend artifact failed: {error}"));
+        VerifiedArtifact {
+            guest_code: vec![GuestCodeRange {
+                rva,
+                bytes: vec![byte],
+            }],
+            backend,
+        }
+        .encode()
+        .unwrap_or_else(|error| panic!("verified artifact failed: {error}"))
     }
 
     #[test]
@@ -477,6 +626,37 @@ mod tests {
             ),
             Err(StoreError::DigestMismatch)
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn keyed_entries_form_one_image_archive() {
+        let root = test_root("image-archive");
+        let store = ArtifactStore::new(StoreConfig::new(&root))
+            .unwrap_or_else(|error| panic!("store setup failed: {error}"));
+        let mut first = crate::key::test_artifact_key(b"namespace", b"first");
+        first.entry_rva = 0x1000;
+        first.guest_code = Digest::hash(b"first guest");
+        let mut second = crate::key::test_artifact_key(b"namespace", b"second");
+        second.image = first.image;
+        second.entry_rva = 0x2000;
+        second.guest_code = Digest::hash(b"second guest");
+        for (key, byte) in [(first, 1), (second, 2)] {
+            let artifact = archive_artifact(key.entry_rva, byte);
+            store
+                .store_keyed(key, Digest::hash(&artifact), &artifact)
+                .unwrap_or_else(|error| panic!("keyed store failed: {error}"));
+        }
+
+        let bytes = store
+            .build_image_archive(first.namespace.digest(), first.image)
+            .unwrap_or_else(|error| panic!("archive build failed: {error}"))
+            .unwrap_or_else(|| panic!("archive was not built"));
+        let archive = ImageArchive::parse(&bytes)
+            .unwrap_or_else(|error| panic!("archive parse failed: {error}"));
+        assert_eq!(archive.len(), 2);
+        assert!(archive.find(first.digest()).is_some());
+        assert!(archive.find(second.digest()).is_some());
         let _ = fs::remove_dir_all(root);
     }
 

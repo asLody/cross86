@@ -4,9 +4,9 @@ use core::fmt;
 #[cfg(feature = "std")]
 use std::io::{self, Read, Write};
 
-use crate::{Digest, MAX_PAYLOAD_LEN};
+use crate::{ArtifactKey, Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -257,13 +257,13 @@ pub struct HelloResponse {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AcquireRequest {
-    pub key: Digest,
+    pub key: ArtifactKey,
     pub wait_ms: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublishRequest {
-    pub key: Digest,
+    pub key: ArtifactKey,
     pub lease: [u8; 16],
     pub artifact_digest: Digest,
     pub artifact: Vec<u8>,
@@ -408,14 +408,15 @@ empty_message!(StatsRequest, MessageKind::Stats);
 impl MessagePayload for AcquireRequest {
     const KIND: MessageKind = MessageKind::Acquire;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(Digest::LEN + 4);
-        output.extend_from_slice(self.key.as_bytes());
+        let mut output = Vec::with_capacity(ArtifactKey::ENCODED_LEN + 4);
+        output.extend_from_slice(&self.key.encode());
         output.extend_from_slice(&self.wait_ms.to_le_bytes());
         Ok(output)
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut cursor = Cursor::new(bytes);
-        let key = cursor.digest()?;
+        let key = ArtifactKey::decode(cursor.bytes(ArtifactKey::ENCODED_LEN)?)
+            .ok_or(ProtocolError::InvalidPayload)?;
         let wait_ms = cursor.u32()?;
         cursor.finish()?;
         Ok(Self { key, wait_ms })
@@ -425,13 +426,14 @@ impl MessagePayload for AcquireRequest {
 impl MessagePayload for PublishRequest {
     const KIND: MessageKind = MessageKind::Publish;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        if self.artifact.len() > MAX_PAYLOAD_LEN - 84 {
+        let overhead = ArtifactKey::ENCODED_LEN + 16 + Digest::LEN + 4;
+        if self.artifact.len() > MAX_PAYLOAD_LEN - overhead {
             return Err(ProtocolError::PayloadTooLarge(u32::MAX));
         }
         let len = u32::try_from(self.artifact.len())
             .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
-        let mut output = Vec::with_capacity(84 + self.artifact.len());
-        output.extend_from_slice(self.key.as_bytes());
+        let mut output = Vec::with_capacity(overhead + self.artifact.len());
+        output.extend_from_slice(&self.key.encode());
         output.extend_from_slice(&self.lease);
         output.extend_from_slice(self.artifact_digest.as_bytes());
         output.extend_from_slice(&len.to_le_bytes());
@@ -440,7 +442,8 @@ impl MessagePayload for PublishRequest {
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut cursor = Cursor::new(bytes);
-        let key = cursor.digest()?;
+        let key = ArtifactKey::decode(cursor.bytes(ArtifactKey::ENCODED_LEN)?)
+            .ok_or(ProtocolError::InvalidPayload)?;
         let lease = cursor.array::<16>()?;
         let artifact_digest = cursor.digest()?;
         let len = cursor.u32()? as usize;
@@ -748,7 +751,7 @@ mod tests {
     #[test]
     fn frame_round_trips_over_stream() {
         let frame = match (AcquireRequest {
-            key: Digest::hash(b"key"),
+            key: crate::key::test_artifact_key(b"namespace", b"key"),
             wait_ms: 25,
         })
         .to_frame(9)
@@ -770,11 +773,11 @@ mod tests {
     #[test]
     fn payloads_round_trip() {
         round_trip(&AcquireRequest {
-            key: Digest::hash(b"key"),
+            key: crate::key::test_artifact_key(b"namespace", b"key"),
             wait_ms: 500,
         });
         round_trip(&PublishRequest {
-            key: Digest::hash(b"key"),
+            key: crate::key::test_artifact_key(b"namespace", b"key"),
             lease: [7; 16],
             artifact_digest: Digest::hash(b"artifact"),
             artifact: b"artifact".to_vec(),
@@ -811,7 +814,7 @@ mod tests {
     #[test]
     fn decoder_rejects_truncation_and_trailing_bytes() {
         let value = AcquireRequest {
-            key: Digest::hash(b"key"),
+            key: crate::key::test_artifact_key(b"namespace", b"key"),
             wait_ms: 10,
         };
         let mut encoded = match value.encode() {
