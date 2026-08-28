@@ -637,7 +637,11 @@ impl TestArtifactCache {
 }
 
 impl ArtifactCache for TestArtifactCache {
-    fn acquire(&self, key: code_cache::ArtifactKey) -> ArtifactAcquire {
+    fn acquire(
+        &self,
+        key: code_cache::ArtifactKey,
+        _resolver: &dyn code_cache::RelocationResolver,
+    ) -> ArtifactAcquire {
         *self
             .key
             .lock()

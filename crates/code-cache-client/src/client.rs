@@ -3,6 +3,7 @@ use core::{fmt, time::Duration};
 
 use code_cache::{
     ArtifactKey, CacheClient, CacheRead, CacheWrite, Digest, OwnedAcquireResult, OwnedCacheLease,
+    RelocationResolver,
 };
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};
 use runtime::sync::SpinMutex;
@@ -90,7 +91,7 @@ impl<C: ArtifactConnector> ClientPool<C> {
 }
 
 impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
-    fn acquire(&self, key: ArtifactKey) -> ArtifactAcquire {
+    fn acquire(&self, key: ArtifactKey, _resolver: &dyn RelocationResolver) -> ArtifactAcquire {
         let Some(client) = self.shared.take(key.namespace.digest()) else {
             return ArtifactAcquire::Unavailable;
         };

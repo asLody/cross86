@@ -2,7 +2,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use code_cache::{ArtifactKey, CacheClient, Digest, default_unix_socket_path};
+use code_cache::{ArtifactKey, CacheClient, Digest, RelocationResolver, default_unix_socket_path};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache};
 
 use crate::{ArtifactConnector, ClientArtifactCache};
@@ -38,8 +38,8 @@ impl UnixArtifactCache {
 }
 
 impl ArtifactCache for UnixArtifactCache {
-    fn acquire(&self, key: ArtifactKey) -> ArtifactAcquire {
-        self.inner.acquire(key)
+    fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
+        self.inner.acquire(key, resolver)
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
@@ -121,6 +121,22 @@ mod tests {
         }
     }
 
+    struct TestResolver;
+
+    impl RelocationResolver for TestResolver {
+        fn primary_image_base(&self) -> u64 {
+            0
+        }
+
+        fn image_base(&self, _image: Digest) -> Option<u64> {
+            None
+        }
+
+        fn shared_code_base(&self) -> u64 {
+            0
+        }
+    }
+
     #[test]
     fn lease_publish_is_visible_to_a_new_process_connection() {
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -146,22 +162,22 @@ mod tests {
         let key = key();
         let artifact = b"portable code".to_vec();
 
-        match provider.acquire(key) {
+        match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Lease(lease) => lease.publish(artifact.clone()),
             result => panic!("expected lease, got {result:?}"),
         }
-        match provider.acquire(key) {
+        match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Hit(hit) => assert_eq!(hit, artifact),
             result => panic!("expected hit, got {result:?}"),
         }
         provider.reject(key, Digest::hash(&artifact));
 
         let replacement = b"replacement portable code".to_vec();
-        match provider.acquire(key) {
+        match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Lease(lease) => lease.publish(replacement.clone()),
             result => panic!("expected replacement lease, got {result:?}"),
         }
-        match provider.acquire(key) {
+        match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Hit(hit) => assert_eq!(hit, replacement),
             result => panic!("expected replacement hit, got {result:?}"),
         }

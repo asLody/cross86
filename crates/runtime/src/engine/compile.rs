@@ -3,10 +3,10 @@ use core::{mem::size_of, num::NonZeroU64};
 
 use code_cache::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-    ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN, VerifiedArtifact,
+    ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN, RelocationResolver, VerifiedArtifact,
 };
 
-use crate::artifact_cache::{ArtifactAcquire, ArtifactLease, MappedArtifact};
+use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
 use crate::backend::{
     Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
     ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
@@ -171,6 +171,39 @@ enum CachedArtifact<T> {
     },
     LocalOnly,
     Reject(Digest),
+}
+
+struct ArtifactAddressResolver {
+    image: Digest,
+    image_base: u64,
+}
+
+impl RelocationResolver for ArtifactAddressResolver {
+    fn primary_image_base(&self) -> u64 {
+        self.image_base
+    }
+
+    fn image_base(&self, image: Digest) -> Option<u64> {
+        (image == self.image).then_some(self.image_base)
+    }
+
+    fn shared_code_base(&self) -> u64 {
+        0
+    }
+}
+
+fn acquire_artifact(
+    cache: &dyn ArtifactCache,
+    key: ArtifactKey,
+    image: CodeImage,
+) -> ArtifactAcquire {
+    cache.acquire(
+        key,
+        &ArtifactAddressResolver {
+            image: key.image,
+            image_base: image.base,
+        },
+    )
 }
 
 impl<B, F> Engine<B, F>
@@ -497,7 +530,7 @@ where
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
             Some((
                 cache.as_ref(),
-                cache.acquire(key),
+                acquire_artifact(cache.as_ref(), key, image),
                 image,
                 guest_profile,
                 key,
@@ -539,7 +572,7 @@ where
                             repair_attempted = true;
                             Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_attempts);
                             Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
-                            acquired = cache.acquire(key);
+                            acquired = acquire_artifact(cache, key, image);
                         }
                     }
                 }
@@ -573,7 +606,7 @@ where
                             repair_attempted = true;
                             Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_attempts);
                             Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
-                            acquired = cache.acquire(key);
+                            acquired = acquire_artifact(cache, key, image);
                         }
                     }
                 }
