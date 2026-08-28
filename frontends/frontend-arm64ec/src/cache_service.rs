@@ -12,7 +12,7 @@ use code_cache::{
     ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup, ProtocolError,
     RelocationResolver,
 };
-use code_cache_client::{ArtifactConnector, ClientArtifactCache};
+use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::MappedArtifact;
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 use runtime::sync::SpinMutex;
@@ -29,6 +29,7 @@ pub(crate) struct NamedPipeConnector {
     queue: SpinMutex<Vec<QueuedArtifact>>,
     event: ntdll::OwnedHandle,
     worker_started: AtomicBool,
+    execute_mapped_code: bool,
 }
 
 impl NamedPipeConnector {
@@ -40,6 +41,7 @@ impl NamedPipeConnector {
             queue: SpinMutex::new(Vec::new()),
             event: ntdll::create_event()?,
             worker_started: AtomicBool::new(false),
+            execute_mapped_code: !ntdll::uses_wine_synchronous_notifications(),
         })
     }
 }
@@ -150,7 +152,7 @@ impl NamedPipeConnector {
         archive: &ArchiveResponse,
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         if archive.access != ArchiveAccess::Section || archive.image != key.image {
             return None;
         }
@@ -162,7 +164,7 @@ impl NamedPipeConnector {
             .filter(|entry| entry.digest == archive.archive_digest)
             .and_then(|entry| entry.owner.upgrade())
         {
-            return mapped_entry(owner, key.digest(), resolver);
+            return cached_entry(owner, key.digest(), resolver, self.execute_mapped_code);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = core::str::from_utf8(&archive.location).ok()?;
@@ -209,21 +211,21 @@ impl NamedPipeConnector {
                 owner: Arc::downgrade(&owner),
             },
         );
-        mapped_entry(owner, key.digest(), resolver)
+        cached_entry(owner, key.digest(), resolver, self.execute_mapped_code)
     }
 
     fn find_mapped(
         &self,
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         let owner = self
             .archives
             .lock()
             .get(&archive_map_key(key, resolver))?
             .owner
             .upgrade()?;
-        mapped_entry(owner, key.digest(), resolver)
+        cached_entry(owner, key.digest(), resolver, self.execute_mapped_code)
     }
 
     fn run_worker(&self) {
@@ -282,19 +284,19 @@ impl ArtifactConnector for NamedPipeConnector {
         }
     }
 
-    fn find_mapped(
+    fn find_cached(
         &self,
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         NamedPipeConnector::find_mapped(self, key, resolver)
     }
 
-    fn query_archive(
+    fn query_cached(
         &self,
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         let map_key = archive_map_key(key, resolver);
         if self.queried.lock().insert(map_key, ()).is_some() {
             return None;
@@ -398,6 +400,23 @@ fn mapped_entry(
         ownership,
         entry,
     }))
+}
+
+fn cached_entry(
+    owner: Arc<WindowsArchiveOwner>,
+    key: Digest,
+    resolver: &dyn RelocationResolver,
+    execute_mapped_code: bool,
+) -> Option<ConnectorArtifact> {
+    if execute_mapped_code {
+        return mapped_entry(owner, key, resolver).map(ConnectorArtifact::Mapped);
+    }
+    let entry = owner.entries.get(&key)?;
+    entry
+        .layout
+        .encode_verified_artifact(owner.mapping.bytes())
+        .ok()
+        .map(ConnectorArtifact::Encoded)
 }
 
 fn permanent_client_error(error: &ClientError) -> bool {

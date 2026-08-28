@@ -20,7 +20,7 @@ use memmap2::{MmapMut, MmapOptions};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 
-use crate::{ArtifactConnector, ClientArtifactCache};
+use crate::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 
 #[derive(Clone, Debug)]
 pub struct UnixArtifactCache {
@@ -277,19 +277,19 @@ impl UnixConnector {
 }
 
 impl ArtifactConnector for UnixConnector {
-    fn find_mapped(
+    fn find_cached(
         &self,
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
-        UnixConnector::find_mapped(self, key, resolver)
+    ) -> Option<ConnectorArtifact> {
+        UnixConnector::find_mapped(self, key, resolver).map(ConnectorArtifact::Mapped)
     }
 
-    fn query_archive(
+    fn query_cached(
         &self,
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
@@ -309,6 +309,7 @@ impl ArtifactConnector for UnixConnector {
             return None;
         };
         self.map_archive(&archive, key, resolver)
+            .map(ConnectorArtifact::Mapped)
     }
 
     fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {

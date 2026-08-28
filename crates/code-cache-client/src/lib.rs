@@ -11,6 +11,6 @@ mod client;
 #[cfg(all(feature = "std", unix))]
 mod unix;
 
-pub use client::{ArtifactConnector, ClientArtifactCache};
+pub use client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 #[cfg(all(feature = "std", unix))]
 pub use unix::UnixArtifactCache;

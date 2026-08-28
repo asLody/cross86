@@ -697,6 +697,42 @@ impl ImageArchiveEntryLayout {
         }
         Ok(())
     }
+
+    pub fn encode_verified_artifact(&self, bytes: &[u8]) -> Result<Vec<u8>, ImageArchiveError> {
+        let code_words = self
+            .code_words(bytes)
+            .ok_or(ImageArchiveError::InvalidEntry)?
+            .to_vec();
+        let metadata = self
+            .metadata(bytes)
+            .ok_or(ImageArchiveError::InvalidEntry)?
+            .to_vec();
+        let backend = Aarch64Artifact {
+            code_words,
+            relocations: self.relocations.clone(),
+            metadata,
+        }
+        .encode()?;
+        let mut guest_code = Vec::with_capacity(self.guest_code.len());
+        for range in &self.guest_code {
+            let code = bytes
+                .get(range.offset..range.offset.saturating_add(range.len))
+                .ok_or(ImageArchiveError::InvalidEntry)?;
+            guest_code.push(GuestCodeRange {
+                rva: range.rva,
+                bytes: code.to_vec(),
+            });
+        }
+        let artifact = VerifiedArtifact {
+            guest_code,
+            backend,
+        }
+        .encode()?;
+        if Digest::hash(&artifact) != self.artifact_digest {
+            return Err(ImageArchiveError::DigestMismatch);
+        }
+        Ok(artifact)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -932,6 +968,11 @@ mod tests {
         assert_eq!(guest.rva, 0x200);
         assert_eq!(guest.bytes, &[7, 2, 3, 4]);
         assert_eq!(must(entry.code_bytes(), "code").len(), 20);
+        let layout = must(entry.layout(), "entry layout");
+        assert_eq!(
+            must(layout.encode_verified_artifact(&bytes), "rebuild artifact"),
+            first_artifact
+        );
 
         let mut words = vec![0; 5];
         must(

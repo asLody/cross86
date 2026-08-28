@@ -4,22 +4,27 @@ use core::fmt;
 use code_cache::{ArtifactKey, Digest, RelocationResolver};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
 
+pub enum ConnectorArtifact {
+    Encoded(Vec<u8>),
+    Mapped(Box<dyn MappedArtifact>),
+}
+
 pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     fn start_worker(self: &Arc<Self>) {}
 
-    fn find_mapped(
+    fn find_cached(
         &self,
         _key: ArtifactKey,
         _resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         None
     }
 
-    fn query_archive(
+    fn query_cached(
         &self,
         _key: ArtifactKey,
         _resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
+    ) -> Option<ConnectorArtifact> {
         None
     }
 
@@ -64,11 +69,11 @@ impl<C: ArtifactConnector> fmt::Debug for ClientArtifactCache<C> {
 
 impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
     fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
-        if let Some(artifact) = self.connector.find_mapped(key, resolver) {
-            return ArtifactAcquire::Mapped(artifact);
+        if let Some(artifact) = self.connector.find_cached(key, resolver) {
+            return artifact.acquire();
         }
-        if let Some(artifact) = self.connector.query_archive(key, resolver) {
-            return ArtifactAcquire::Mapped(artifact);
+        if let Some(artifact) = self.connector.query_cached(key, resolver) {
+            return artifact.acquire();
         }
         ArtifactAcquire::Lease(Box::new(LocalArtifactLease {
             connector: Arc::clone(&self.connector),
@@ -78,6 +83,15 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
         self.connector.reject(key, artifact_digest);
+    }
+}
+
+impl ConnectorArtifact {
+    fn acquire(self) -> ArtifactAcquire {
+        match self {
+            Self::Encoded(artifact) => ArtifactAcquire::Hit(artifact),
+            Self::Mapped(artifact) => ArtifactAcquire::Mapped(artifact),
+        }
     }
 }
 
@@ -157,11 +171,11 @@ mod tests {
     }
 
     impl ArtifactConnector for TestConnector {
-        fn query_archive(
+        fn query_cached(
             &self,
             _key: ArtifactKey,
             _resolver: &dyn RelocationResolver,
-        ) -> Option<Box<dyn MappedArtifact>> {
+        ) -> Option<ConnectorArtifact> {
             self.queries.fetch_add(1, Ordering::Relaxed);
             None
         }
