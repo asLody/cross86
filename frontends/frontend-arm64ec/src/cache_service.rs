@@ -68,7 +68,14 @@ struct ArchiveMapEntry {
 struct WindowsArchiveOwner {
     mapping: ntdll::MappedSection,
     code: Range<usize>,
-    entries: BTreeMap<Digest, ImageArchiveEntryLayout>,
+    entries: BTreeMap<Digest, WindowsArchiveEntry>,
+    relocation_lock: SpinMutex<()>,
+}
+
+#[derive(Debug)]
+struct WindowsArchiveEntry {
+    layout: ImageArchiveEntryLayout,
+    relocated: AtomicBool,
 }
 
 unsafe impl MappedCodeOwner for WindowsArchiveOwner {
@@ -155,7 +162,7 @@ impl NamedPipeConnector {
             .filter(|entry| entry.digest == archive.archive_digest)
             .and_then(|entry| entry.owner.upgrade())
         {
-            return mapped_entry(owner, key.digest());
+            return mapped_entry(owner, key.digest(), resolver);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = core::str::from_utf8(&archive.location).ok()?;
@@ -167,7 +174,7 @@ impl NamedPipeConnector {
             return None;
         }
         let name = nt_object_name(basename)?;
-        let mut mapping = ntdll::map_named_ec_section(&name, length)?;
+        let mapping = ntdll::map_named_ec_section(&name, length)?;
         if Digest::hash(mapping.bytes()) != archive.archive_digest {
             return None;
         }
@@ -177,20 +184,23 @@ impl NamedPipeConnector {
         }
         let code = parsed.code_range().ok()?;
         let layouts = parsed.entry_layouts().ok()?;
-        for layout in &layouts {
-            layout
-                .apply_relocations(mapping.bytes_mut(), resolver)
-                .ok()?;
-        }
-        ntdll::flush_instruction_cache(mapping.address() + code.start, code.len());
         let entries = layouts
             .into_iter()
-            .map(|layout| (layout.key(), layout))
+            .map(|layout| {
+                (
+                    layout.key(),
+                    WindowsArchiveEntry {
+                        layout,
+                        relocated: AtomicBool::new(false),
+                    },
+                )
+            })
             .collect();
         let owner = Arc::new(WindowsArchiveOwner {
             mapping,
             code,
             entries,
+            relocation_lock: SpinMutex::new(()),
         });
         self.archives.lock().insert(
             map_key,
@@ -199,7 +209,7 @@ impl NamedPipeConnector {
                 owner: Arc::downgrade(&owner),
             },
         );
-        mapped_entry(owner, key.digest())
+        mapped_entry(owner, key.digest(), resolver)
     }
 
     fn find_mapped(
@@ -213,7 +223,7 @@ impl NamedPipeConnector {
             .get(&archive_map_key(key, resolver))?
             .owner
             .upgrade()?;
-        mapped_entry(owner, key.digest())
+        mapped_entry(owner, key.digest(), resolver)
     }
 
     fn run_worker(&self) {
@@ -360,8 +370,28 @@ fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> Archi
     }
 }
 
-fn mapped_entry(owner: Arc<WindowsArchiveOwner>, key: Digest) -> Option<Box<dyn MappedArtifact>> {
-    let entry = owner.entries.get(&key)?.clone();
+fn mapped_entry(
+    owner: Arc<WindowsArchiveOwner>,
+    key: Digest,
+    resolver: &dyn RelocationResolver,
+) -> Option<Box<dyn MappedArtifact>> {
+    let archive_entry = owner.entries.get(&key)?;
+    if !archive_entry.relocated.load(Ordering::Acquire) {
+        let _lock = owner.relocation_lock.lock();
+        if !archive_entry.relocated.load(Ordering::Relaxed) {
+            // SAFETY: relocation_lock serializes archive writes, and this entry is not published
+            // until the release store below. Entry code ranges never overlap.
+            let bytes = unsafe { owner.mapping.bytes_mut_unchecked() };
+            archive_entry
+                .layout
+                .apply_relocations(bytes, resolver)
+                .ok()?;
+            let code = archive_entry.layout.code_range();
+            ntdll::flush_instruction_cache(owner.mapping.address() + code.start, code.len());
+            archive_entry.relocated.store(true, Ordering::Release);
+        }
+    }
+    let entry = archive_entry.layout.clone();
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
     Some(Box::new(WindowsMappedArtifact {
         owner,
