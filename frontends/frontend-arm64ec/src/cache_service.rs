@@ -1,6 +1,5 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, ptr};
 
 use cross86_cache_provider::{ArtifactConnector, ClientArtifactCache};
@@ -15,15 +14,11 @@ use crate::ntdll;
 const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
 
 #[derive(Debug)]
-pub(crate) struct NamedPipeConnector {
-    available: AtomicBool,
-}
+pub(crate) struct NamedPipeConnector;
 
 impl NamedPipeConnector {
     const fn new() -> Self {
-        Self {
-            available: AtomicBool::new(true),
-        }
+        Self
     }
 }
 
@@ -31,20 +26,12 @@ impl ArtifactConnector for NamedPipeConnector {
     type Stream = ntdll::NamedPipe;
 
     fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>> {
-        if !self.available.load(Ordering::Relaxed) {
+        let win32_pipe = win32_pipe_path();
+        if unsafe { WaitNamedPipeW(win32_pipe.as_ptr(), 10) } == 0 {
             return None;
         }
-        let Some(pipe) = ntdll::open_named_pipe(&pipe_path()) else {
-            self.available.store(false, Ordering::Relaxed);
-            return None;
-        };
-        match CacheClient::connect_transport(pipe, namespace) {
-            Ok(client) => Some(client),
-            Err(_) => {
-                self.available.store(false, Ordering::Relaxed);
-                None
-            }
-        }
+        let pipe = ntdll::open_named_pipe(&pipe_path())?;
+        CacheClient::connect_transport(pipe, namespace).ok()
     }
 }
 
