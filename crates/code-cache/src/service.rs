@@ -20,7 +20,7 @@ use crate::{
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
-const STORE_IDLE_WRITE_DELAY: Duration = Duration::from_secs(2);
+const STORE_IDLE_WRITE_DELAY: Duration = Duration::from_secs(30);
 const STORE_LOAD_LOCK_COUNT: usize = 256;
 const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
 
