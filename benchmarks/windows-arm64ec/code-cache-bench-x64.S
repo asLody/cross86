@@ -10,6 +10,37 @@ code_cache_bench_tiny:
     .fill 10, 1, 0x90
 .endr
 
+.p2align 6
+.globl code_cache_bench_small
+code_cache_bench_small:
+.rept 8192
+    xor eax, eax
+    .rept 4
+        add rax, rcx
+        xor rax, rdx
+    .endr
+    mov eax, 1
+    ret
+    .fill 32, 1, 0x90
+.endr
+
+.p2align 8
+.globl code_cache_bench_medium
+code_cache_bench_medium:
+.rept 4096
+    xor eax, eax
+    .rept 8
+        add rax, rcx
+        xor rax, rdx
+        add rax, r8
+        xor rax, r9
+        rol rax, 7
+    .endr
+    mov eax, 1
+    ret
+    .fill 120, 1, 0x90
+.endr
+
 .p2align 9
 .globl code_cache_bench_heavy
 code_cache_bench_heavy:
@@ -41,6 +72,43 @@ code_cache_bench_memory:
     .fill 38, 1, 0x90
 .endr
 
+.p2align 7
+.globl code_cache_bench_branch
+code_cache_bench_branch:
+.rept 4096
+    xor eax, eax
+    test rcx, rcx
+    jz 1f
+    add rax, rcx
+    xor rax, rdx
+1:
+    test rdx, rdx
+    jnz 2f
+    add rax, r8
+    xor rax, r9
+2:
+    test r8, r8
+    jz 3f
+    rol rax, 11
+3:
+    mov eax, 1
+    ret
+    .fill 89, 1, 0x90
+.endr
+
+.p2align 6
+.globl code_cache_bench_call
+code_cache_bench_call:
+.rept 4096
+    call 1f
+    mov eax, 1
+    ret
+1:
+    xor eax, eax
+    ret
+    .fill 50, 1, 0x90
+.endr
+
 .section .rdata,"dr"
 .p2align 3
 code_cache_bench_data:
@@ -48,5 +116,9 @@ code_cache_bench_data:
 
 .section .drectve
 .ascii " -export:code_cache_bench_tiny"
+.ascii " -export:code_cache_bench_small"
+.ascii " -export:code_cache_bench_medium"
 .ascii " -export:code_cache_bench_heavy"
 .ascii " -export:code_cache_bench_memory"
+.ascii " -export:code_cache_bench_branch"
+.ascii " -export:code_cache_bench_call"

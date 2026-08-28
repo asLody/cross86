@@ -8,15 +8,27 @@
 enum {
     TINY_BYTES = 16,
     TINY_COUNT = 32768,
+    SMALL_BYTES = 64,
+    SMALL_COUNT = 8192,
+    MEDIUM_BYTES = 256,
+    MEDIUM_COUNT = 4096,
     HEAVY_BYTES = 512,
     HEAVY_COUNT = 4096,
     MEMORY_BYTES = 64,
     MEMORY_COUNT = 8192,
+    BRANCH_BYTES = 128,
+    BRANCH_COUNT = 4096,
+    CALL_BYTES = 64,
+    CALL_COUNT = 4096,
 };
 
 extern const unsigned char code_cache_bench_tiny[];
+extern const unsigned char code_cache_bench_small[];
+extern const unsigned char code_cache_bench_medium[];
 extern const unsigned char code_cache_bench_heavy[];
 extern const unsigned char code_cache_bench_memory[];
+extern const unsigned char code_cache_bench_branch[];
+extern const unsigned char code_cache_bench_call[];
 
 typedef uint32_t (*target_fn)(void);
 
@@ -29,8 +41,12 @@ typedef struct {
 
 static const Scenario scenarios[] = {
     {"tiny", code_cache_bench_tiny, TINY_BYTES, TINY_COUNT},
+    {"small", code_cache_bench_small, SMALL_BYTES, SMALL_COUNT},
+    {"medium", code_cache_bench_medium, MEDIUM_BYTES, MEDIUM_COUNT},
     {"heavy", code_cache_bench_heavy, HEAVY_BYTES, HEAVY_COUNT},
     {"memory", code_cache_bench_memory, MEMORY_BYTES, MEMORY_COUNT},
+    {"branch", code_cache_bench_branch, BRANCH_BYTES, BRANCH_COUNT},
+    {"call", code_cache_bench_call, CALL_BYTES, CALL_COUNT},
 };
 
 static uint64_t counter_ticks(void) {
@@ -53,7 +69,7 @@ static uint64_t parse_count(int argc, char **argv, const Scenario *scenario) {
         return scenario->entry_count;
     }
     if (argc != 3) {
-        fprintf(stderr, "usage: %s {tiny|heavy|memory} [target-count]\n", argv[0]);
+        fprintf(stderr, "usage: %s SCENARIO [target-count]\n", argv[0]);
         ExitProcess(2);
     }
     char *end = NULL;
@@ -67,7 +83,7 @@ static uint64_t parse_count(int argc, char **argv, const Scenario *scenario) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s {tiny|heavy|memory} [target-count]\n", argv[0]);
+        fprintf(stderr, "usage: %s SCENARIO [target-count]\n", argv[0]);
         return 2;
     }
     const Scenario *scenario = find_scenario(argv[1]);
