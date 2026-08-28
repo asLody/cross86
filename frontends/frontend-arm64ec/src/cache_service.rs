@@ -1,9 +1,10 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, ptr};
 
 use cross86_cache_provider::{ArtifactConnector, ClientArtifactCache};
-use cross86_code_cache::{CacheClient, CacheRead, CacheWrite, Digest, ProtocolError};
+use cross86_code_cache::{CacheClient, CacheRead, CacheWrite, ClientError, Digest, ProtocolError};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
@@ -14,11 +15,15 @@ use crate::ntdll;
 const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
 
 #[derive(Debug)]
-pub(crate) struct NamedPipeConnector;
+pub(crate) struct NamedPipeConnector {
+    compatible: AtomicBool,
+}
 
 impl NamedPipeConnector {
     const fn new() -> Self {
-        Self
+        Self {
+            compatible: AtomicBool::new(true),
+        }
     }
 }
 
@@ -26,13 +31,41 @@ impl ArtifactConnector for NamedPipeConnector {
     type Stream = ntdll::NamedPipe;
 
     fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>> {
+        if !self.compatible.load(Ordering::Relaxed) {
+            return None;
+        }
         let win32_pipe = win32_pipe_path();
         if unsafe { WaitNamedPipeW(win32_pipe.as_ptr(), 10) } == 0 {
             return None;
         }
         let pipe = ntdll::open_named_pipe(&pipe_path())?;
-        CacheClient::connect_transport(pipe, namespace).ok()
+        match CacheClient::connect_transport(pipe, namespace) {
+            Ok(client) => Some(client),
+            Err(error) => {
+                if permanent_client_error(&error) {
+                    self.compatible.store(false, Ordering::Relaxed);
+                }
+                None
+            }
+        }
     }
+}
+
+fn permanent_client_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Protocol(
+            ProtocolError::InvalidMagic
+                | ProtocolError::UnsupportedVersion(_)
+                | ProtocolError::UnknownKind(_)
+                | ProtocolError::LengthMismatch
+                | ProtocolError::InvalidPayload
+                | ProtocolError::TrailingPayload
+        ) | ClientError::Service(_)
+            | ClientError::UnexpectedResponse(_)
+            | ClientError::RequestIdMismatch { .. }
+            | ClientError::NamespaceMismatch
+    )
 }
 
 impl CacheRead for ntdll::NamedPipe {
@@ -120,4 +153,21 @@ fn service_path() -> Option<Vec<u16>> {
     path.truncate(file_start);
     path.extend("cross86-cache-service.exe".bytes().map(u16::from));
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_deterministic_handshake_errors_disable_the_connector() {
+        assert!(permanent_client_error(&ClientError::Protocol(
+            ProtocolError::UnsupportedVersion(2)
+        )));
+        assert!(permanent_client_error(&ClientError::NamespaceMismatch));
+        assert!(!permanent_client_error(&ClientError::Protocol(
+            ProtocolError::Transport
+        )));
+        assert!(!permanent_client_error(&ClientError::Disconnected));
+    }
 }
