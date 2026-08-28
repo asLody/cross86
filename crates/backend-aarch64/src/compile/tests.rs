@@ -961,19 +961,19 @@ fn fast_vector_fp_avoids_exact_status_reconstruction() {
 fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
     let bytes = [
         0xf2, 0x48, 0x0f, 0x2c, 0xc0, // cvttsd2si rax,xmm0
-        0x48, 0x83, 0xc1, 0x01, // add rcx,1; keep incoming flags observable
+        0xc3, // ret
     ];
     let request = CompileRequest::new(0x1000);
     let fast = compile_with(
         &bytes,
         request,
-        HostFeatures::empty(),
+        HostFeatures::FRINTTS,
         TranslationOptions::default(),
     );
     let exact = compile_with(
         &bytes,
         request,
-        HostFeatures::empty(),
+        HostFeatures::FRINTTS,
         TranslationOptions {
             fp_accuracy: FpAccuracy::Exact,
             ..TranslationOptions::default()
@@ -989,6 +989,15 @@ fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
     };
     assert!(!fast.code_words().iter().any(fpsr_access));
     assert!(exact.code_words().iter().any(fpsr_access));
+    let nzcv_access = |word: &u32| {
+        matches!(
+            *word & !0x1f,
+            0xd53b_4200 // mrs Xn,NZCV
+                | 0xd51b_4200 // msr NZCV,Xn
+        )
+    };
+    assert!(!fast.code_words().iter().any(nzcv_access));
+    assert!(exact.code_words().iter().any(nzcv_access));
     assert!(fast.code_words().len() * 2 < exact.code_words().len());
 }
 

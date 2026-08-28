@@ -1106,11 +1106,14 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish(dst, spill);
         }
 
+        let saved_nzcv = self.scratch.take()?;
+        jit!(self.writer(); mrs X(saved_nzcv.index()), S3_3_C4_C2_0)?;
         self.emit_fp_to_int(operation, RoundForm::Scalar, width, input, |this| {
             this.emit_fp_to_signed_result(operation, width, input, dst)
         })?;
 
         self.check_fp_exception()?;
+        jit!(self.writer(); msr S3_3_C4_C2_0, X(saved_nzcv.index()))?;
         self.finish(dst, spill)
     }
 

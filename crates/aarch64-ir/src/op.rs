@@ -2084,7 +2084,6 @@ aarch64_ir_macros::define_ops! {
     #[faultable]
     #[fp]
     #[typevar(T: I32 | I64)]
-    #[implicit_nzcv_clobber]
     #[aux(operation: crate::FpToIntOp)]
     ScalarFpToSigned(input: V128) -> (value: T);
 
