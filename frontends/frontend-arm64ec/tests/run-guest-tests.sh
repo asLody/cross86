@@ -71,6 +71,7 @@ install -m 0644 \
 "$cc" "$guest/context-resume.c" "$guest/context-resume.S" -O2 -mavx2 \
   -o "$out/context-resume.exe" -lntdll
 "$cc" "$guest/suspend.c" -O2 -o "$out/suspend.exe"
+"$cc" "$guest/suspend-transition.c" -O2 -o "$out/suspend-transition.exe"
 "$cc" "$guest/terminate.c" -O2 -o "$out/terminate.exe"
 "$cc" "$guest/process-term.c" -O2 -o "$out/process-term.exe"
 "$cc" "$guest/rep-fault.c" "$guest/rep-fault.S" -O2 -o "$out/rep-fault.exe"
@@ -153,6 +154,7 @@ for item in \
   ymm-seh:53 \
   context-resume:78 \
   suspend:49 \
+  suspend-transition:93 \
   terminate:50 \
   process-term:64 \
   rep-fault:65 \

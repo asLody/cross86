@@ -83,12 +83,17 @@ pub unsafe fn reset(
             status
         }
         ResetAction::Continue => unsafe { NtContinueNative(native, 0) },
+        ResetAction::Suspend => {
+            clear_suspend(area);
+            unsafe { NtContinueNative(native, 0) }
+        }
     }
 }
 
 enum ResetAction {
     Return(i32),
     Continue,
+    Suspend,
 }
 
 unsafe fn reset_inner(
@@ -97,8 +102,8 @@ unsafe fn reset_inner(
     area: &mut CpuArea,
     state: &mut ThreadState,
 ) -> ResetAction {
-    if resume_suspended_thread(native, area) {
-        return ResetAction::Continue;
+    if skip_exit_suspend_trap(native) {
+        return ResetAction::Suspend;
     }
     if recover_callret_guard(exception, native, state) {
         return ResetAction::Continue;
@@ -167,12 +172,11 @@ unsafe fn reset_inner(
     recover_runtime_signal(exception, native, area, state, process)
 }
 
-fn resume_suspended_thread(native: &mut Arm64Context, area: &mut CpuArea) -> bool {
+fn skip_exit_suspend_trap(native: &mut Arm64Context) -> bool {
     if native.pc != ptr::addr_of!(ExitFunctionSuspendPoint) as u64 {
         return false;
     }
     native.pc = native.pc.wrapping_add(4);
-    clear_suspend(area);
     true
 }
 
@@ -324,9 +328,7 @@ fn recover_runtime_signal(
         && unsafe { (native.pc as *const u32).read() } == SUSPEND_TRAP
     {
         write_guest_context(native, &state.context, native.fpcr, native.fpsr);
-        area.in_simulation = 0;
-        clear_suspend(area);
-        return ResetAction::Continue;
+        return ResetAction::Suspend;
     }
     if !emulator_stack_contains(area, native.sp) {
         return ResetAction::Return(STATUS_SUCCESS);
@@ -356,6 +358,9 @@ fn deliver_exception(
 }
 
 fn clear_suspend(area: &mut CpuArea) {
+    // Wine submits the saved context only after both translator state flags are clear.
+    area.in_simulation = 0;
+    area.in_syscall_callback = 0;
     if let Some(doorbell) = unsafe { area.suspend_doorbell.as_mut() } {
         *doorbell = 0;
     }

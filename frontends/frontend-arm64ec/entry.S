@@ -368,11 +368,12 @@ cross86_arm64ec_native_exit:
   str x16, [x17, #0x50]
 2:
   strh wzr, [x17]
-  ldr x16, [x17, #0x20]
-  ldr w16, [x16]
-  cbnz w16, ExitFunctionSuspendPoint
-  mov sp, x23
+  ldr x17, [x17, #0x20]
+  ldr w17, [x17]
+  mov x16, x23
   mov x9, x13
+  cbnz w17, ExitFunctionSuspendPoint
+  mov sp, x16
   b cross86_exit_to_ec
 
 cross86_restore_context:

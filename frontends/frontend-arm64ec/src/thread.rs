@@ -221,6 +221,7 @@ impl ThreadState {
             self.import_exception_resume();
         }
         self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
+        context_bridge::export_entry_frame(&self.context, frame);
         self.prepare_dispatch(frame)
     }
 
