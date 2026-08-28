@@ -23,6 +23,11 @@ pub fn default_unix_socket_path() -> PathBuf {
 }
 
 #[must_use]
+pub fn default_windows_pipe_path() -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\{}", crate::WINDOWS_PIPE_BASENAME))
+}
+
+#[must_use]
 pub fn default_cache_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {

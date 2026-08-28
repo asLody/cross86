@@ -75,10 +75,7 @@ fn default_endpoint() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        PathBuf::from(format!(
-            r"\\.\pipe\{}",
-            cross86_code_cache::WINDOWS_PIPE_BASENAME
-        ))
+        cross86_code_cache::default_windows_pipe_path()
     }
 }
 

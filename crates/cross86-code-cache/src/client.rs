@@ -275,6 +275,28 @@ impl CacheClient<std::os::unix::net::UnixStream> {
     }
 }
 
+#[cfg(all(feature = "std", windows))]
+impl CacheClient<std::fs::File> {
+    pub fn connect_named_pipe(
+        path: impl AsRef<std::path::Path>,
+        namespace: Digest,
+    ) -> Result<Self, ClientError> {
+        let stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Self::connect_transport(stream, namespace)
+    }
+
+    #[must_use]
+    pub fn connect_named_pipe_if_available(
+        path: impl AsRef<std::path::Path>,
+        namespace: Digest,
+    ) -> Option<Self> {
+        Self::connect_named_pipe(path, namespace).ok()
+    }
+}
+
 pub struct CacheLease<'a, S: CacheRead + CacheWrite> {
     client: &'a mut CacheClient<S>,
     key: Digest,

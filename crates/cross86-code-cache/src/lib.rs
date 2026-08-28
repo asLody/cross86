@@ -33,7 +33,7 @@ pub use key::{
     ArtifactKey, ArtifactNamespace, Digest, GuestMode,
 };
 #[cfg(feature = "std")]
-pub use paths::{default_cache_dir, default_unix_socket_path};
+pub use paths::{default_cache_dir, default_unix_socket_path, default_windows_pipe_path};
 pub use protocol::{
     AbortRequest, AbortResponse, AcquireRequest, CacheRead, CacheWrite, ErrorCode, ErrorResponse,
     Frame, FrameHeader, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind,
