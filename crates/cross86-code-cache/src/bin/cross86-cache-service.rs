@@ -10,7 +10,7 @@ use std::thread;
 
 #[cfg(unix)]
 use cross86_code_cache::default_unix_socket_path;
-use cross86_code_cache::{CacheService, ServiceConfig, default_cache_dir};
+use cross86_code_cache::{CacheClient, CacheService, Digest, ServiceConfig, default_cache_dir};
 
 fn main() {
     if let Err(error) = run() {
@@ -21,6 +21,9 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let options = Options::parse(env::args().skip(1))?;
+    if options.stats {
+        return print_stats(&options.socket);
+    }
     #[cfg(unix)]
     return run_unix(options).map_err(|error| error.to_string());
     #[cfg(windows)]
@@ -36,12 +39,14 @@ fn run() -> Result<(), String> {
 struct Options {
     socket: PathBuf,
     cache_dir: PathBuf,
+    stats: bool,
 }
 
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut socket = default_endpoint();
         let mut cache_dir = default_cache_dir();
+        let mut stats = false;
         let mut args = args.peekable();
         while let Some(argument) = args.next() {
             match argument.as_str() {
@@ -57,15 +62,48 @@ impl Options {
                         .map(PathBuf::from)
                         .ok_or_else(|| "--cache-dir requires a path".to_owned())?;
                 }
+                "--stats" => stats = true,
                 "--help" | "-h" => {
-                    println!("usage: cross86-cache-service [--socket PATH] [--cache-dir PATH]");
+                    println!(
+                        "usage: cross86-cache-service [--socket PATH] [--cache-dir PATH] [--stats]"
+                    );
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument: {argument}")),
             }
         }
-        Ok(Self { socket, cache_dir })
+        Ok(Self {
+            socket,
+            cache_dir,
+            stats,
+        })
     }
+}
+
+fn print_stats(endpoint: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let mut client =
+        CacheClient::connect(endpoint, Digest::ZERO).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let mut client = CacheClient::connect_named_pipe(endpoint, Digest::ZERO)
+        .map_err(|error| error.to_string())?;
+    let stats = client.stats().map_err(|error| error.to_string())?;
+    println!(
+        "hits={} memory_hits={} disk_hits={} misses={} leases={} waited_acquires={} \
+         wait_cycles={} pending={} stores={} store_queue_drops={} bytes={}",
+        stats.hits,
+        stats.memory_hits,
+        stats.disk_hits,
+        stats.misses,
+        stats.leases,
+        stats.waited_acquires,
+        stats.wait_cycles,
+        stats.pending,
+        stats.stores,
+        stats.store_queue_drops,
+        stats.bytes
+    );
+    Ok(())
 }
 
 fn default_endpoint() -> PathBuf {
