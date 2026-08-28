@@ -355,9 +355,7 @@ fn x64_alias(address: u64, bitmap: *const u64) -> Option<u64> {
     const MEM_IMAGE: u32 = 0x0100_0000;
 
     if ntdll::query(address as usize).is_ok_and(|info| {
-        info.state == ntdll::MEM_COMMIT
-            && info.kind == MEM_IMAGE
-            && is_executable_protection(info.protection)
+        info.state == ntdll::MEM_COMMIT && is_executable_protection(info.protection)
     }) {
         return None;
     }
