@@ -1,14 +1,9 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::{mem, ptr};
 
-use code_cache_client::{ArtifactConnector, ClientArtifactCache};
 use code_cache::{CacheClient, CacheRead, CacheWrite, ClientError, Digest, ProtocolError};
-use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
-};
+use code_cache_client::{ArtifactConnector, ClientArtifactCache};
 
 use crate::ntdll;
 
@@ -34,11 +29,7 @@ impl ArtifactConnector for NamedPipeConnector {
         if !self.compatible.load(Ordering::Relaxed) {
             return None;
         }
-        let win32_pipe = win32_pipe_path();
-        if unsafe { WaitNamedPipeW(win32_pipe.as_ptr(), 10) } == 0 {
-            return None;
-        }
-        let pipe = ntdll::open_named_pipe(&pipe_path())?;
+        let pipe = open_pipe_until(&pipe_path(), 10)?;
         match CacheClient::connect_transport(pipe, namespace) {
             Ok(client) => Some(client),
             Err(error) => {
@@ -97,55 +88,27 @@ fn pipe_path() -> Vec<u16> {
         .collect()
 }
 
-fn win32_pipe_path() -> Vec<u16> {
-    let basename = code_cache::windows_pipe_basename();
-    r"\\.\pipe\"
-        .bytes()
-        .chain(basename.bytes())
-        .map(u16::from)
-        .chain(Some(0))
-        .collect()
-}
-
 fn ensure_service() -> bool {
-    let pipe = win32_pipe_path();
-    if unsafe { WaitNamedPipeW(pipe.as_ptr(), 1) } != 0 {
+    let pipe = pipe_path();
+    if open_pipe_until(&pipe, 1).is_some() {
         return true;
     }
-    let Some(mut application) = service_path() else {
+    let Some(application) = service_path() else {
         return false;
     };
-    application.push(0);
-    let mut startup = unsafe {
-        // SAFETY: all-zero is the documented baseline for STARTUPINFOW.
-        mem::zeroed::<STARTUPINFOW>()
-    };
-    startup.cb = size_of::<STARTUPINFOW>() as u32;
-    let mut process = unsafe {
-        // SAFETY: CreateProcessW initializes every field on success.
-        mem::zeroed::<PROCESS_INFORMATION>()
-    };
-    let created = unsafe {
-        CreateProcessW(
-            application.as_ptr(),
-            ptr::null_mut(),
-            ptr::null(),
-            ptr::null(),
-            0,
-            CREATE_NO_WINDOW | DETACHED_PROCESS,
-            ptr::null(),
-            ptr::null(),
-            &startup,
-            &mut process,
-        )
-    } != 0;
-    if !process.hThread.is_null() {
-        crate::ntdll::close_handle(process.hThread.cast());
+    ntdll::spawn_process(&application) && open_pipe_until(&pipe, 2_000).is_some()
+}
+
+fn open_pipe_until(path: &[u16], milliseconds: u32) -> Option<ntdll::NamedPipe> {
+    for elapsed in 0..=milliseconds {
+        if let Some(pipe) = ntdll::open_named_pipe(path) {
+            return Some(pipe);
+        }
+        if elapsed != milliseconds {
+            ntdll::delay_millis(1);
+        }
     }
-    if !process.hProcess.is_null() {
-        crate::ntdll::close_handle(process.hProcess.cast());
-    }
-    created && unsafe { WaitNamedPipeW(pipe.as_ptr(), 2_000) } != 0
+    None
 }
 
 fn service_path() -> Option<Vec<u16>> {

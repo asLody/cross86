@@ -25,12 +25,6 @@ spin = { version = "0.10.0", default-features = false, features = [
     "once",
     "spin_mutex",
 ] }
-windows-sys = { version = "0.59", features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_System_Pipes",
-  "Win32_System_Threading",
-] }
 
 [lints]
 workspace = true

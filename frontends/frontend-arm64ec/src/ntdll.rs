@@ -167,6 +167,16 @@ struct IoStatusBlock {
 }
 
 #[repr(C)]
+struct RtlUserProcessInformation {
+    length: u32,
+    _padding: u32,
+    process: *mut c_void,
+    thread: *mut c_void,
+    client_id: [*mut c_void; 2],
+    image_information: [u8; 64],
+}
+
+#[repr(C)]
 struct FileStandardInformation {
     allocation_size: i64,
     end_of_file: i64,
@@ -292,6 +302,88 @@ pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
         )
     };
     (result >= 0 && !handle.is_null()).then_some(NamedPipe(handle as usize))
+}
+
+pub(crate) fn delay_millis(milliseconds: u32) {
+    let interval = -i64::from(milliseconds) * 10_000;
+    unsafe {
+        NtDelayExecution(0, &interval);
+    }
+}
+
+pub(crate) fn spawn_process(path: &[u16]) -> bool {
+    const PROCESS_PARAMS_CURRENT_FORM: u32 = 1;
+
+    let Some(path) = nt_path(path) else {
+        return false;
+    };
+    let Some(length) = path
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|bytes| u16::try_from(bytes).ok())
+    else {
+        return false;
+    };
+    let image = UnicodeString {
+        length,
+        capacity: length,
+        buffer: path.as_ptr(),
+    };
+    let mut parameters = ptr::null_mut();
+    let status = unsafe {
+        RtlCreateProcessParametersEx(
+            &mut parameters,
+            &image,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            PROCESS_PARAMS_CURRENT_FORM,
+        )
+    };
+    if status < 0 || parameters.is_null() {
+        return false;
+    }
+
+    let mut information = RtlUserProcessInformation {
+        length: size_of::<RtlUserProcessInformation>() as u32,
+        _padding: 0,
+        process: ptr::null_mut(),
+        thread: ptr::null_mut(),
+        client_id: [ptr::null_mut(); 2],
+        image_information: [0; 64],
+    };
+    let status = unsafe {
+        RtlCreateUserProcess(
+            &image,
+            0,
+            parameters,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut information,
+        )
+    };
+    unsafe {
+        RtlDestroyProcessParameters(parameters);
+    }
+    if status < 0 || information.process.is_null() || information.thread.is_null() {
+        close_handle(information.thread);
+        close_handle(information.process);
+        return false;
+    }
+
+    let resumed = unsafe { NtResumeThread(information.thread, ptr::null_mut()) } >= 0;
+    close_handle(information.thread);
+    close_handle(information.process);
+    resumed
 }
 
 impl PerfMapFile {
@@ -1352,6 +1444,34 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
     fn RtlFreeHeap(heap: *mut c_void, flags: u32, memory: *mut c_void) -> u8;
+    fn RtlCreateProcessParametersEx(
+        parameters: *mut *mut c_void,
+        image_path: *const UnicodeString,
+        dll_path: *const UnicodeString,
+        current_directory: *const UnicodeString,
+        command_line: *const UnicodeString,
+        environment: *mut u16,
+        window_title: *const UnicodeString,
+        desktop: *const UnicodeString,
+        shell: *const UnicodeString,
+        runtime: *const UnicodeString,
+        flags: u32,
+    ) -> i32;
+    fn RtlDestroyProcessParameters(parameters: *mut c_void);
+    fn RtlCreateUserProcess(
+        path: *const UnicodeString,
+        attributes: u32,
+        parameters: *mut c_void,
+        process_security: *mut c_void,
+        thread_security: *mut c_void,
+        parent: *mut c_void,
+        inherit_handles: u8,
+        debug_port: *mut c_void,
+        token: *mut c_void,
+        information: *mut RtlUserProcessInformation,
+    ) -> i32;
+    fn NtDelayExecution(alertable: u8, interval: *const i64) -> i32;
+    fn NtResumeThread(thread: *mut c_void, previous_count: *mut u32) -> i32;
     fn NtFreeVirtualMemory(
         process: *mut c_void,
         address: *mut *mut c_void,
@@ -1509,8 +1629,13 @@ mod tests {
     use super::{
         MemoryNotificationModel, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
         PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-        memory_notification_model_for, nt_path, protection_allows_write,
+        RtlUserProcessInformation, memory_notification_model_for, nt_path, protection_allows_write,
     };
+
+    #[test]
+    fn process_information_matches_the_windows_abi() {
+        assert_eq!(core::mem::size_of::<RtlUserProcessInformation>(), 104);
+    }
 
     #[test]
     fn notification_model_distinguishes_windows_from_wine() {

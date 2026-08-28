@@ -330,7 +330,6 @@ dependencies = [
  "spin 0.10.0",
  "translator-config",
  "windows-aarch64",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
