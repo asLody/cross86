@@ -6,6 +6,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+#[cfg(windows)]
+use crate::SHARED_IMAGE_BYTES;
 use crate::store::PublishedImageArchive;
 #[cfg(windows)]
 use crate::windows_archive::WindowsArchiveSection;
@@ -105,7 +107,7 @@ mod batch_service_tests {
         let (mut producer, producer_worker) = connect(&service, namespace);
         assert_eq!(
             producer
-                .lookup_image(first_key.image)
+                .lookup_image(first_key.image, Digest::ZERO)
                 .unwrap_or_else(|error| panic!("lookup empty image: {error}")),
             ImageLookup::Missing
         );
@@ -135,7 +137,7 @@ mod batch_service_tests {
         let (mut consumer, consumer_worker) = connect(&service, namespace);
         assert!(matches!(
             consumer
-                .lookup_image(first_key.image)
+                .lookup_image(first_key.image, Digest::ZERO)
                 .unwrap_or_else(|error| panic!("lookup populated image: {error}")),
             ImageLookup::Archive(_)
         ));
@@ -166,6 +168,14 @@ struct LeaseKey {
 struct ImageArchiveKey {
     namespace: Digest,
     image: Digest,
+}
+
+#[cfg(windows)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+struct SharedImageKey {
+    namespace: Digest,
+    image: Digest,
+    binding: Digest,
 }
 
 #[derive(Clone, Debug)]
@@ -680,6 +690,8 @@ pub struct CacheService {
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
     image_archives: Mutex<HashMap<ImageArchiveKey, ServedImageArchive>>,
+    #[cfg(windows)]
+    shared_images: Mutex<HashMap<SharedImageKey, Arc<WindowsArchiveSection>>>,
     image_archive_locks: Arc<[Mutex<()>]>,
     load_locks: Arc<[Mutex<()>]>,
     stats: Arc<ServiceStats>,
@@ -709,6 +721,8 @@ impl CacheService {
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
             image_archives: Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            shared_images: Mutex::new(HashMap::new()),
             image_archive_locks,
             load_locks,
             stats,
@@ -773,7 +787,7 @@ impl CacheService {
                             continue;
                         }
                     };
-                    match self.archive_response(namespace, request.image) {
+                    match self.archive_response(namespace, request.image, request.binding) {
                         Ok(Some(response)) => response
                             .to_frame(frame.header.request_id)?
                             .write_to(stream)?,
@@ -883,7 +897,10 @@ impl CacheService {
         &self,
         namespace: Digest,
         image: Digest,
+        binding: Digest,
     ) -> Result<Option<ArchiveResponse>, StoreError> {
+        #[cfg(not(windows))]
+        let _ = binding;
         let archive_key = ImageArchiveKey { namespace, image };
         let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
             .lock()
@@ -904,6 +921,13 @@ impl CacheService {
             .publish_image_archive(archive_key.namespace, archive_key.image)?;
         let Some(archive) = archive else {
             self.stats.image_misses.fetch_add(1, Ordering::Relaxed);
+            #[cfg(windows)]
+            {
+                return self
+                    .shared_image_response(namespace, image, binding)
+                    .map(Some);
+            }
+            #[cfg(not(windows))]
             return Ok(None);
         };
         let archive = serve_image_archive(archive)?;
@@ -914,6 +938,40 @@ impl CacheService {
             self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
         }
         Ok(response)
+    }
+
+    #[cfg(windows)]
+    fn shared_image_response(
+        &self,
+        namespace: Digest,
+        image: Digest,
+        binding: Digest,
+    ) -> Result<ArchiveResponse, StoreError> {
+        let key = SharedImageKey {
+            namespace,
+            image,
+            binding,
+        };
+        let section = {
+            let mut images = lock_unpoisoned(&self.shared_images);
+            if let Some(section) = images.get(&key) {
+                Arc::clone(section)
+            } else {
+                let section = Arc::new(
+                    WindowsArchiveSection::create_shared(namespace, image, binding)
+                        .map_err(StoreError::Io)?,
+                );
+                images.insert(key, Arc::clone(&section));
+                section
+            }
+        };
+        Ok(ArchiveResponse {
+            access: ArchiveAccess::SharedSection,
+            image,
+            archive_digest: binding,
+            archive_len: SHARED_IMAGE_BYTES as u64,
+            location: section.name().to_vec(),
+        })
     }
 
     fn publish_batch(

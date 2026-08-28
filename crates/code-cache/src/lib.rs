@@ -15,6 +15,7 @@ mod paths;
 mod protocol;
 #[cfg(feature = "std")]
 mod service;
+mod shared_image;
 #[cfg(feature = "std")]
 mod store;
 mod verified;
@@ -40,7 +41,7 @@ pub fn windows_ready_event_basename() -> alloc::string::String {
 
 pub use artifact::{
     Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,
-    RelocationTarget,
+    RelocationTarget, address_binding,
 };
 pub use client::{CacheClient, ClientError, ImageLookup, StoredArtifact};
 pub use image_archive::{
@@ -61,6 +62,9 @@ pub use protocol::{
 };
 #[cfg(feature = "std")]
 pub use service::{CacheService, ServiceConfig};
+pub use shared_image::{
+    SHARED_IMAGE_BYTES, SharedEntry, SharedImage, SharedImageError, SharedLookup, SharedReservation,
+};
 #[cfg(feature = "std")]
 pub use store::{ArtifactStore, StoreConfig, StoreError};
 pub use verified::{GuestCodeRange, VerifiedArtifact, VerifiedArtifactError};

@@ -1095,6 +1095,19 @@ impl Drop for MappedSection {
 }
 
 pub(crate) fn map_named_ec_section(name: &[u16], len: usize) -> Option<MappedSection> {
+    map_named_section(name, len, PAGE_EXECUTE_WRITECOPY, true)
+}
+
+pub(crate) fn map_named_shared_section(name: &[u16], len: usize) -> Option<MappedSection> {
+    map_named_section(name, len, PAGE_READWRITE, false)
+}
+
+fn map_named_section(
+    name: &[u16],
+    len: usize,
+    protection: u32,
+    ec_code: bool,
+) -> Option<MappedSection> {
     if name.is_empty() || len == 0 {
         return None;
     }
@@ -1139,9 +1152,9 @@ pub(crate) fn map_named_ec_section(name: &[u16], len: usize) -> Option<MappedSec
             ptr::null_mut(),
             &mut view_size,
             0,
-            PAGE_EXECUTE_WRITECOPY,
-            &parameter,
-            1,
+            protection,
+            if ec_code { &parameter } else { ptr::null() },
+            u32::from(ec_code),
         )
     };
     if status < 0 || address.is_null() || view_size < len {

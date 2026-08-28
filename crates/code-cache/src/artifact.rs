@@ -308,6 +308,14 @@ pub trait RelocationResolver {
     fn shared_code_base(&self) -> u64;
 }
 
+#[must_use]
+pub fn address_binding(resolver: &dyn RelocationResolver) -> Digest {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&resolver.primary_image_base().to_le_bytes());
+    bytes[8..].copy_from_slice(&resolver.shared_code_base().to_le_bytes());
+    Digest::hash(&bytes)
+}
+
 #[derive(Debug)]
 pub enum ArtifactError {
     Truncated,

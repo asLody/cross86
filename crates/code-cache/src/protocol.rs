@@ -9,7 +9,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{ArtifactKey, Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -256,6 +256,7 @@ pub struct HelloResponse {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LookupImageRequest {
     pub image: Digest,
+    pub binding: Digest,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,6 +299,7 @@ pub struct StatsRequest;
 pub enum ArchiveAccess {
     File = 1,
     Section = 2,
+    SharedSection = 3,
 }
 
 impl ArchiveAccess {
@@ -305,6 +307,7 @@ impl ArchiveAccess {
         match raw {
             1 => Some(Self::File),
             2 => Some(Self::Section),
+            3 => Some(Self::SharedSection),
             _ => None,
         }
     }
@@ -418,11 +421,18 @@ empty_message!(StatsRequest, MessageKind::Stats);
 impl MessagePayload for LookupImageRequest {
     const KIND: MessageKind = MessageKind::LookupImage;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        Ok(self.image.as_bytes().to_vec())
+        let mut output = Vec::with_capacity(Digest::LEN * 2);
+        output.extend_from_slice(self.image.as_bytes());
+        output.extend_from_slice(self.binding.as_bytes());
+        Ok(output)
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() != Digest::LEN * 2 {
+            return Err(ProtocolError::InvalidPayload);
+        }
         Ok(Self {
-            image: digest_from_slice(bytes)?,
+            image: digest_from_slice(&bytes[..Digest::LEN])?,
+            binding: digest_from_slice(&bytes[Digest::LEN..])?,
         })
     }
 }
@@ -741,6 +751,7 @@ mod tests {
     fn frame_round_trips_over_stream() {
         let frame = match (LookupImageRequest {
             image: Digest::hash(b"image"),
+            binding: Digest::hash(b"binding"),
         })
         .to_frame(9)
         {
@@ -762,6 +773,7 @@ mod tests {
     fn payloads_round_trip() {
         round_trip(&LookupImageRequest {
             image: Digest::hash(b"image"),
+            binding: Digest::hash(b"binding"),
         });
         round_trip(&PublishBatchRequest {
             artifacts: vec![BatchArtifact {

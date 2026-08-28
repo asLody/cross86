@@ -120,8 +120,12 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
         self.stream.take();
     }
 
-    pub fn lookup_image(&mut self, image: Digest) -> Result<ImageLookup, ClientError> {
-        let response = self.request(&LookupImageRequest { image })?;
+    pub fn lookup_image(
+        &mut self,
+        image: Digest,
+        binding: Digest,
+    ) -> Result<ImageLookup, ClientError> {
+        let response = self.request(&LookupImageRequest { image, binding })?;
         match response.header.kind {
             MessageKind::Archive => Ok(ImageLookup::Archive(ArchiveResponse::decode(
                 &response.payload,

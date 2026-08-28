@@ -7,6 +7,8 @@ use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, Map
 pub enum ConnectorArtifact {
     Encoded(Vec<u8>),
     Mapped(Box<dyn MappedArtifact>),
+    Lease(Box<dyn ArtifactLease>),
+    Unavailable,
 }
 
 pub trait ArtifactConnector: fmt::Debug + Send + Sync {
@@ -91,6 +93,8 @@ impl ConnectorArtifact {
         match self {
             Self::Encoded(artifact) => ArtifactAcquire::Hit(artifact),
             Self::Mapped(artifact) => ArtifactAcquire::Mapped(artifact),
+            Self::Lease(lease) => ArtifactAcquire::Lease(lease),
+            Self::Unavailable => ArtifactAcquire::Unavailable,
         }
     }
 }

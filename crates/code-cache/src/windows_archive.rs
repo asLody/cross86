@@ -10,7 +10,7 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
 };
 
-use crate::{Digest, PROTOCOL_VERSION};
+use crate::{Digest, PROTOCOL_VERSION, SHARED_IMAGE_BYTES, SharedImage};
 
 static SECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -81,6 +81,85 @@ impl WindowsArchiveSection {
         std::sync::atomic::fence(Ordering::Release);
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+        }
+        Ok(Self { handle, name })
+    }
+
+    pub(crate) fn create_shared(
+        namespace: Digest,
+        image: Digest,
+        binding: Digest,
+    ) -> io::Result<Self> {
+        let mut seed = [0; Digest::LEN * 3];
+        seed[..Digest::LEN].copy_from_slice(namespace.as_bytes());
+        seed[Digest::LEN..Digest::LEN * 2].copy_from_slice(image.as_bytes());
+        seed[Digest::LEN * 2..].copy_from_slice(binding.as_bytes());
+        let digest = Digest::hash(&seed);
+        let sequence = SECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "cross86-cache-{}-{}-{sequence}-{}",
+            PROTOCOL_VERSION,
+            std::process::id(),
+            digest_text(digest),
+        )
+        .into_bytes();
+        let mut win32_name = "Local\\".encode_utf16().collect::<Vec<_>>();
+        win32_name.extend(name.iter().copied().map(u16::from));
+        win32_name.push(0);
+        let size = SHARED_IMAGE_BYTES as u64;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                ptr::null(),
+                PAGE_EXECUTE_READWRITE,
+                (size >> 32) as u32,
+                size as u32,
+                win32_name.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shared section name collision",
+            ));
+        }
+        let view = unsafe {
+            MapViewOfFile(
+                handle,
+                FILE_MAP_READ | FILE_MAP_WRITE,
+                0,
+                0,
+                SHARED_IMAGE_BYTES,
+            )
+            .Value
+        };
+        if view.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(error);
+        }
+        let bytes = unsafe { core::slice::from_raw_parts_mut(view.cast(), SHARED_IMAGE_BYTES) };
+        let initialized = SharedImage::initialize(bytes, namespace, image, binding);
+        std::sync::atomic::fence(Ordering::Release);
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+        }
+        if initialized.is_err() {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared section initialization failed",
+            ));
         }
         Ok(Self { handle, name })
     }
