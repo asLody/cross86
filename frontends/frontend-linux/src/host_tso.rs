@@ -9,6 +9,7 @@ pub(crate) fn configure_for_guest(guest_mode: GuestMode, options: &mut Translati
     }
 
     let Ok(host_mode) = hostcalls::prctl(host_abi::PR_GET_MEM_MODEL, 0, 0, 0, 0) else {
+        *options = options.with_hardware_tso_enabled(false);
         return false;
     };
 
@@ -32,19 +33,17 @@ pub(crate) fn configure_for_guest(guest_mode: GuestMode, options: &mut Translati
         return true;
     }
     if host_mode != host_abi::PR_SET_MEM_MODEL_DEFAULT {
+        *options = options.with_hardware_tso_enabled(false);
         return false;
     }
-    if hostcalls::prctl(
+    let enabled = hostcalls::prctl(
         host_abi::PR_SET_MEM_MODEL,
         host_abi::PR_SET_MEM_MODEL_TSO as usize,
         0,
         0,
         0,
     )
-    .is_ok()
-    {
-        *options = options.with_hardware_tso_enabled(true);
-        return true;
-    }
-    false
+    .is_ok();
+    *options = options.with_hardware_tso_enabled(enabled);
+    enabled
 }

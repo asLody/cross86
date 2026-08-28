@@ -392,7 +392,8 @@ impl TranslationOptions {
     #[must_use]
     #[inline]
     pub const fn with_hardware_tso_enabled(mut self, enabled: bool) -> Self {
-        if self.use_hardware_tso && enabled {
+        self.use_hardware_tso = self.use_hardware_tso && enabled;
+        if self.use_hardware_tso {
             self.tso_mode = TsoMode::Relaxed;
         }
         self
@@ -462,7 +463,20 @@ mod tests {
             }
             .with_hardware_tso_enabled(true);
             assert_eq!(options.tso_mode, TsoMode::Relaxed);
+            assert!(options.use_hardware_tso);
         }
+    }
+
+    #[test]
+    fn unavailable_hardware_tso_records_the_negotiated_state() {
+        let options = TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        }
+        .with_hardware_tso_enabled(false);
+
+        assert_eq!(options.tso_mode, TsoMode::Relaxed);
+        assert!(!options.use_hardware_tso);
     }
 
     #[test]
@@ -474,6 +488,7 @@ mod tests {
         }
         .with_hardware_tso_enabled(true);
         assert_eq!(options.tso_mode, TsoMode::Barriered);
+        assert!(!options.use_hardware_tso);
     }
 
     #[test]
