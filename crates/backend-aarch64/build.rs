@@ -28,7 +28,7 @@ struct OpDecl {
 
 fn main() {
     emit_rerun_hints();
-    emit_build_identity();
+    emit_build_fingerprint();
 
     let out_dir = out_dir();
     let code_names = collect_code_names();
@@ -58,7 +58,7 @@ fn main() {
     }
 }
 
-fn emit_build_identity() {
+fn emit_build_fingerprint() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let Some(root) = manifest.parent().and_then(Path::parent) else {
         return;
@@ -108,12 +108,12 @@ fn emit_build_identity() {
     if output.status.success()
         && let Ok(commit) = String::from_utf8(output.stdout)
     {
-        let identity = build_identity(commit.trim());
-        println!("cargo:rustc-env=CROSS86_BUILD_IDENTITY={identity}");
+        let fingerprint = build_fingerprint(commit.trim());
+        println!("cargo:rustc-env=CROSS86_BUILD_FINGERPRINT={fingerprint}");
     }
 }
 
-fn build_identity(commit: &str) -> String {
+fn build_fingerprint(commit: &str) -> String {
     let target = env::var("TARGET").unwrap_or_default();
     let profile = env::var("PROFILE").unwrap_or_default();
     let debug_assertions = env::var("CARGO_CFG_DEBUG_ASSERTIONS").unwrap_or_default();
