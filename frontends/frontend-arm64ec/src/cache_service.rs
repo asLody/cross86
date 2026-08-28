@@ -9,9 +9,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use code_cache::{
     Aarch64Artifact, ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient,
-    CacheRead, CacheWrite, ClientError, Digest, GuestCodeRange, ImageArchive,
-    ImageArchiveEntryLayout, ImageLookup, ProtocolError, RelocationResolver, SharedImage,
-    SharedLookup, SharedReservation, VerifiedArtifact,
+    CacheRead, CacheWrite, ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup,
+    ProtocolError, RelocationResolver, SharedEntry, SharedImage, SharedLookup, SharedReservation,
+    VerifiedArtifact,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactLease, MappedArtifact};
@@ -106,16 +106,14 @@ unsafe impl MappedCodeOwner for WindowsSharedOwner {
 struct WindowsSharedArtifact {
     owner: Arc<WindowsSharedOwner>,
     ownership: MappedCodeOwnership,
+    entry: SharedEntry,
     code: Range<usize>,
-    artifact_digest: Digest,
-    metadata: Vec<u8>,
-    guest_code: Vec<GuestCodeRange>,
     execute_in_place: bool,
 }
 
 impl MappedArtifact for WindowsSharedArtifact {
     fn artifact_digest(&self) -> Digest {
-        self.artifact_digest
+        self.entry.artifact_digest()
     }
 
     fn code_start(&self) -> NonZeroU64 {
@@ -133,13 +131,11 @@ impl MappedArtifact for WindowsSharedArtifact {
     }
 
     fn metadata(&self) -> &[u8] {
-        &self.metadata
+        self.entry.metadata().unwrap_or_default()
     }
 
     fn visit_guest_code(&self, visitor: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool {
-        self.guest_code
-            .iter()
-            .all(|range| visitor(range.rva, &range.bytes))
+        self.entry.visit_guest_code(visitor).unwrap_or(false)
     }
 
     fn ownership(&self) -> MappedCodeOwnership {
@@ -193,8 +189,8 @@ impl ArtifactLease for WindowsSharedLease {
         let Ok(code_words) = backend.relocate(&self.resolver) else {
             return;
         };
-        let digest = Digest::hash(&artifact);
-        let Ok(entry) = reservation.publish(digest, &code_words, &artifact) else {
+        let Ok(entry) = reservation.publish(&code_words, &backend.metadata, &verified.guest_code)
+        else {
             return;
         };
         let Ok(code) = entry.code_range() else {
@@ -465,22 +461,14 @@ fn shared_entry(
 ) -> Option<ConnectorArtifact> {
     match owner.image.acquire(key.digest()).ok()? {
         SharedLookup::Hit(entry) => {
-            let artifact = entry.artifact().ok()?;
-            if Digest::hash(artifact) != entry.artifact_digest() {
-                return Some(ConnectorArtifact::Unavailable);
-            }
-            let verified = VerifiedArtifact::decode(artifact).ok()?;
-            let backend = Aarch64Artifact::decode(&verified.backend).ok()?;
             let code = entry.code_range().ok()?;
             ntdll::flush_instruction_cache(owner.executable.address() + code.start, code.len());
             let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
             Some(ConnectorArtifact::Mapped(Box::new(WindowsSharedArtifact {
                 owner,
                 ownership,
+                entry,
                 code,
-                artifact_digest: entry.artifact_digest(),
-                metadata: backend.metadata,
-                guest_code: verified.guest_code,
                 execute_in_place,
             })))
         }
