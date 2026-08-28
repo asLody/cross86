@@ -20,6 +20,7 @@ const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
+const STORE_LOAD_GATE_COUNT: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -416,6 +417,7 @@ pub struct CacheService {
     writer: StoreWriter,
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
+    load_gates: Box<[Mutex<()>]>,
     config: ServiceConfig,
     state: Mutex<ServiceState>,
     changed: Condvar,
@@ -435,6 +437,7 @@ impl CacheService {
             writer: StoreWriter::new(Arc::clone(&store), Arc::clone(&stats)),
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
+            load_gates: (0..STORE_LOAD_GATE_COUNT).map(|_| Mutex::new(())).collect(),
             config,
             state: Mutex::new(ServiceState::default()),
             changed: Condvar::new(),
@@ -770,12 +773,14 @@ impl CacheService {
             namespace,
             artifact,
         };
-        if let Some(hit) = self
-            .memory
+        if let Some(hit) = self.load_memory(key) {
+            self.stats.memory_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+        let _load_guard = self.load_gates[load_gate_index(key)]
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(key)
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = self.load_memory(key) {
             self.stats.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(hit));
         }
@@ -795,6 +800,13 @@ impl CacheService {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn load_memory(&self, key: LeaseKey) -> Option<StoredArtifact> {
+        self.memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
     }
 
     fn next_token(&self, key: LeaseKey) -> [u8; 16] {
@@ -843,6 +855,20 @@ impl CacheService {
         };
         self.write_error(stream, request_id, code, &error.to_string())
     }
+}
+
+fn load_gate_index(key: LeaseKey) -> usize {
+    let namespace = u64::from_le_bytes(
+        key.namespace.as_bytes()[..8]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    let artifact = u64::from_le_bytes(
+        key.artifact.as_bytes()[..8]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    (namespace ^ artifact) as usize & (STORE_LOAD_GATE_COUNT - 1)
 }
 
 #[derive(Debug)]
@@ -1107,6 +1133,43 @@ mod tests {
         }
         assert_eq!(failures.load(Ordering::Relaxed), 0);
         service.writer.flush();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn persisted_hit_is_loaded_once_for_concurrent_waiters() {
+        const THREADS: usize = 16;
+
+        let (service, root) = service("disk-load-herd");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let artifact = b"persisted artifact".to_vec();
+        let digest = Digest::hash(&artifact);
+        must(
+            service.store.store(namespace, key, digest, &artifact),
+            "persist test artifact",
+        );
+        let start = Arc::new(Barrier::new(THREADS));
+        let mut workers = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let service = Arc::clone(&service);
+            let start = Arc::clone(&start);
+            let artifact = artifact.clone();
+            workers.push(thread::spawn(move || {
+                start.wait();
+                match service.acquire(namespace, key, 0) {
+                    Ok(AcquireOutcome::Hit(hit)) => hit.bytes == artifact,
+                    _ => false,
+                }
+            }));
+        }
+        for worker in workers {
+            assert!(matches!(worker.join(), Ok(true)));
+        }
+        let stats = service.stats.snapshot();
+        assert_eq!(stats.hits, THREADS as u64);
+        assert_eq!(stats.disk_hits, 1);
+        assert_eq!(stats.memory_hits, (THREADS - 1) as u64);
         let _ = fs::remove_dir_all(root);
     }
 
