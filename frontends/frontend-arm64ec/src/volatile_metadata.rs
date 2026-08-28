@@ -12,6 +12,7 @@ use crate::{memory, ntdll};
 const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
 const PE32_PLUS_OPTIONAL_HEADER_MAGIC: u16 = 0x20b;
 const PE32_PLUS_DATA_DIRECTORY_OFFSET: usize = 112;
+const IMAGE_EXPORT_DIRECTORY_SIZE: usize = 40;
 const LOAD_CONFIG_VOLATILE_METADATA_OFFSET: usize = 0x100;
 const LOAD_CONFIG_MIN_SIZE: usize = 0x108;
 const VOLATILE_METADATA_HEADER_SIZE: usize = 0x18;
@@ -20,6 +21,7 @@ const IMAGE_SECTION_HEADER_SIZE: usize = 40;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const MAX_PE_SECTIONS: usize = 96;
 const MAX_UNITY_EXECUTABLE_BYTES: usize = 256 * 1024 * 1024;
+const MEM_IMAGE: u32 = 0x0100_0000;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AddressRange {
@@ -41,6 +43,13 @@ struct PeImage {
     section_table: u64,
     section_count: usize,
     image_size: u64,
+    export_directory: Option<u64>,
+}
+
+enum PeMetadata {
+    Absent,
+    Present(ModuleMetadata),
+    Invalid,
 }
 
 struct ModuleMetadata {
@@ -78,6 +87,16 @@ impl ModuleMetadata {
         } else {
             MemoryOrderOverride::Relaxed
         }
+    }
+
+    fn retry_without_cache(&self, image_memory: bool, registered: bool) -> bool {
+        image_memory
+            && !registered
+            && self.accesses.is_empty()
+            && match &self.coverage {
+                MetadataCoverage::Sparse => true,
+                MetadataCoverage::ValidRanges(ranges) => ranges.is_empty(),
+            }
     }
 }
 
@@ -229,6 +248,12 @@ fn load_module(address: u64) -> MemoryOrderOverride {
         if memory::mapping_sequence() != sequence {
             continue;
         }
+        if module.retry_without_cache(
+            info.kind == MEM_IMAGE,
+            ntdll::module_registered(address as usize),
+        ) {
+            return MemoryOrderOverride::Inherit;
+        }
 
         let mut cache = CACHE.write();
         if cache.is_poisoned(address) {
@@ -245,34 +270,54 @@ fn load_module(address: u64) -> MemoryOrderOverride {
 }
 
 fn parse_module(mapping: AddressRange) -> ModuleMetadata {
-    if ntdll::module_basename_eq(mapping.start as usize, b"UnityPlayer.dll") {
+    match pe_volatile_metadata(mapping) {
+        PeMetadata::Present(metadata) => return metadata,
+        PeMetadata::Invalid => return empty_metadata(mapping),
+        PeMetadata::Absent => {}
+    }
+    if ntdll::module_basename_eq(mapping.start as usize, b"UnityPlayer.dll")
+        || image_export_name_eq(mapping, b"UnityPlayer.dll")
+    {
         return synthetic_unity_metadata(mapping);
     }
-    let empty = || ModuleMetadata {
+    empty_metadata(mapping)
+}
+
+fn empty_metadata(mapping: AddressRange) -> ModuleMetadata {
+    ModuleMetadata {
         mapping,
         accesses: Box::default(),
         coverage: MetadataCoverage::ValidRanges(Box::default()),
-    };
+    }
+}
+
+fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
     let Some((load_config, directory_size)) = load_config_directory(mapping) else {
-        return empty();
+        return PeMetadata::Absent;
     };
     let Some(reported_size) = read_u32(load_config).map(|size| size as usize) else {
-        return empty();
+        return PeMetadata::Invalid;
     };
-    if directory_size != reported_size || reported_size < LOAD_CONFIG_MIN_SIZE {
-        return empty();
+    if directory_size != reported_size {
+        return PeMetadata::Invalid;
+    }
+    if reported_size < LOAD_CONFIG_MIN_SIZE {
+        return PeMetadata::Absent;
     }
     let Some(metadata_address) = load_config
         .checked_add(LOAD_CONFIG_VOLATILE_METADATA_OFFSET as u64)
         .and_then(read_u64)
     else {
-        return empty();
+        return PeMetadata::Invalid;
     };
+    if metadata_address == 0 {
+        return PeMetadata::Absent;
+    }
     if !contains_bytes(mapping, metadata_address, VOLATILE_METADATA_HEADER_SIZE) {
-        return empty();
+        return PeMetadata::Invalid;
     }
     let Some(header) = read_bytes::<VOLATILE_METADATA_HEADER_SIZE>(metadata_address) else {
-        return empty();
+        return PeMetadata::Invalid;
     };
     let header_size = u32_at(&header, 0) as usize;
     let version = u32_at(&header, 4);
@@ -288,23 +333,23 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
         || ranges_size % 8 != 0
         || ranges_size > MAX_METADATA_TABLE_BYTES
     {
-        return empty();
+        return PeMetadata::Invalid;
     }
     let Some(access_address) = table_address(mapping, access_rva, access_size) else {
-        return empty();
+        return PeMetadata::Invalid;
     };
     let Some(ranges_address) = table_address(mapping, ranges_rva, ranges_size) else {
-        return empty();
+        return PeMetadata::Invalid;
     };
     let mut access_bytes = Vec::new();
     access_bytes.resize(access_size, 0);
     if memory::read_process_memory(access_address, &mut access_bytes).is_err() {
-        return empty();
+        return PeMetadata::Invalid;
     }
     let mut range_bytes = Vec::new();
     range_bytes.resize(ranges_size, 0);
     if memory::read_process_memory(ranges_address, &mut range_bytes).is_err() {
-        return empty();
+        return PeMetadata::Invalid;
     }
 
     let image_size = mapping.end - mapping.start;
@@ -316,7 +361,7 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
                 .last()
                 .is_some_and(|previous| *previous >= mapping.start + rva)
         {
-            return empty();
+            return PeMetadata::Invalid;
         }
         accesses.push(mapping.start + rva);
     }
@@ -328,7 +373,7 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
         let size =
             u32::from_le_bytes(chunk[4..].try_into().unwrap_or_else(|_| unreachable!())) as u64;
         let Some(end_rva) = start_rva.checked_add(size) else {
-            return empty();
+            return PeMetadata::Invalid;
         };
         if size == 0
             || end_rva > image_size
@@ -336,7 +381,7 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
                 .last()
                 .is_some_and(|previous: &AddressRange| previous.end > mapping.start + start_rva)
         {
-            return empty();
+            return PeMetadata::Invalid;
         }
         valid_ranges.push(AddressRange {
             start: mapping.start + start_rva,
@@ -344,15 +389,15 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
         });
     }
     if !accesses_are_covered(&accesses, &valid_ranges) {
-        return empty();
+        return PeMetadata::Invalid;
     }
     let valid_ranges = exclude_writable_ranges(&valid_ranges);
 
-    ModuleMetadata {
+    PeMetadata::Present(ModuleMetadata {
         mapping,
         accesses: accesses.into_boxed_slice(),
         coverage: MetadataCoverage::ValidRanges(valid_ranges.into_boxed_slice()),
-    }
+    })
 }
 
 fn synthetic_unity_metadata(mapping: AddressRange) -> ModuleMetadata {
@@ -495,11 +540,49 @@ fn pe_image(mapping: AddressRange) -> Option<PeImage> {
     if !contains_bytes(mapping, section_table, section_bytes) {
         return None;
     }
+    let directory_count = u32_at(&optional, 108) as usize;
+    let export_directory =
+        if directory_count != 0 && optional_size >= PE32_PLUS_DATA_DIRECTORY_OFFSET + 8 {
+            let rva = u32_at(&optional, PE32_PLUS_DATA_DIRECTORY_OFFSET) as u64;
+            let size = u32_at(&optional, PE32_PLUS_DATA_DIRECTORY_OFFSET + 4) as u64;
+            let end = rva.checked_add(size)?;
+            if rva != 0 && size >= IMAGE_EXPORT_DIRECTORY_SIZE as u64 && end <= image_size {
+                mapping.start.checked_add(rva)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     Some(PeImage {
         section_table,
         section_count,
         image_size,
+        export_directory,
     })
+}
+
+fn image_export_name_eq(mapping: AddressRange, expected: &[u8]) -> bool {
+    let Some(directory) = pe_image(mapping).and_then(|image| image.export_directory) else {
+        return false;
+    };
+    let Some(export) = read_bytes::<IMAGE_EXPORT_DIRECTORY_SIZE>(directory) else {
+        return false;
+    };
+    let Some(address) = mapping.start.checked_add(u32_at(&export, 12) as u64) else {
+        return false;
+    };
+    let Some(length) = expected.len().checked_add(1) else {
+        return false;
+    };
+    if !contains_bytes(mapping, address, length) {
+        return false;
+    }
+    let mut name = vec![0; length];
+    if memory::read_process_memory(address, &mut name).is_err() {
+        return false;
+    }
+    name.last() == Some(&0) && name[..expected.len()].eq_ignore_ascii_case(expected)
 }
 
 fn table_address(mapping: AddressRange, rva: u64, size: usize) -> Option<u64> {
@@ -685,6 +768,29 @@ mod tests {
         assert_eq!(module.order(0x1810), MemoryOrderOverride::Ordered);
         assert_eq!(module.order(0x1811), MemoryOrderOverride::Inherit);
         assert_eq!(module.order(0x1900), MemoryOrderOverride::Ordered);
+    }
+
+    #[test]
+    fn incomplete_image_metadata_is_retried_without_caching() {
+        let mapping = AddressRange {
+            start: 0x1000,
+            end: 0x3000,
+        };
+        let empty = ModuleMetadata {
+            mapping,
+            accesses: [].into(),
+            coverage: MetadataCoverage::ValidRanges([].into()),
+        };
+        assert!(empty.retry_without_cache(true, false));
+        assert!(!empty.retry_without_cache(true, true));
+        assert!(!empty.retry_without_cache(false, false));
+
+        let sparse = sparse_ordered_metadata(mapping, vec![]);
+        assert!(sparse.retry_without_cache(true, false));
+        assert!(!sparse.retry_without_cache(true, true));
+        assert!(!sparse.retry_without_cache(false, false));
+        let sparse = sparse_ordered_metadata(mapping, vec![0x1810]);
+        assert!(!sparse.retry_without_cache(true, false));
     }
 
     #[test]

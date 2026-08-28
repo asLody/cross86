@@ -1123,7 +1123,7 @@ pub fn module() -> *mut c_void {
     ptr::null_mut()
 }
 
-pub fn module_basename_eq(address: usize, expected: &[u8]) -> bool {
+fn module_entry(address: usize) -> Option<*const LdrDataTableEntry> {
     let mut entry: *const LdrDataTableEntry = ptr::null();
     let status = unsafe {
         LdrFindEntryForAddress(
@@ -1131,7 +1131,16 @@ pub fn module_basename_eq(address: usize, expected: &[u8]) -> bool {
             &mut entry as *mut *const LdrDataTableEntry,
         )
     };
-    status >= 0 && !entry.is_null() && unicode_name_eq(unsafe { &(*entry).base_dll_name }, expected)
+    (status >= 0 && !entry.is_null()).then_some(entry)
+}
+
+pub fn module_registered(address: usize) -> bool {
+    module_entry(address).is_some()
+}
+
+pub fn module_basename_eq(address: usize, expected: &[u8]) -> bool {
+    module_entry(address)
+        .is_some_and(|entry| unicode_name_eq(unsafe { &(*entry).base_dll_name }, expected))
 }
 
 pub fn export(name: &[u8]) -> Option<usize> {
