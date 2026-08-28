@@ -55,6 +55,19 @@ static uint64_t counter_ticks(void) {
     return (uint64_t)value.QuadPart;
 }
 
+static void warm_cpu(uint64_t frequency) {
+    volatile uint64_t value = 0x9e3779b97f4a7c15ull;
+    const uint64_t end = counter_ticks() + frequency / 10;
+    do {
+        for (unsigned round = 0; round < 256; ++round) {
+            value ^= value << 7;
+            value ^= value >> 9;
+            value *= 0xd6e8feb86659fd93ull;
+        }
+    } while (counter_ticks() < end);
+    (void)value;
+}
+
 static const Scenario *find_scenario(const char *name) {
     for (size_t index = 0; index < sizeof(scenarios) / sizeof(scenarios[0]); ++index) {
         if (strcmp(name, scenarios[index].name) == 0) {
@@ -94,6 +107,7 @@ int main(int argc, char **argv) {
     const uint64_t count = parse_count(argc, argv, scenario);
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
+    warm_cpu((uint64_t)frequency.QuadPart);
 
     uint64_t checksum = 0;
     const uint64_t begin = counter_ticks();

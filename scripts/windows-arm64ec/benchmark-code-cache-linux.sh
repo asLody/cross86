@@ -8,6 +8,8 @@ user="${CROSS86_CACHE_BENCH_USER:-GUF296}"
 scenario="${CROSS86_CACHE_BENCH_SCENARIO:-heavy}"
 targets="${CROSS86_CACHE_BENCH_TARGETS:-}"
 samples="${CROSS86_CACHE_BENCH_SAMPLES:-5}"
+guest_cpu="${CROSS86_CACHE_BENCH_GUEST_CPU:-7}"
+service_cpu="${CROSS86_CACHE_BENCH_SERVICE_CPU:-6}"
 output="$root/target/windows-arm64ec-bench/code-cache-bench.exe"
 remote_dir='C:\cross86-cache-bench'
 remote_exe="$remote_dir\code-cache-bench.exe"
@@ -43,7 +45,7 @@ stop_service() {
 }
 
 start_service() {
-    remote "if ! ps -eo comm=,args= | awk '\$1 == \"main\" && index(\$0, \"cross86-cache-service.exe\") { found=1 } END { exit !found }'; then nohup setsid '$wine' '$service_exe' >\"\$HOME/code-cache-bench-service.log\" 2>&1 </dev/null & sleep 2; fi"
+    remote "if ! ps -eo comm=,args= | awk '\$1 == \"main\" && index(\$0, \"cross86-cache-service.exe\") { found=1 } END { exit !found }'; then nohup setsid taskset -c '$service_cpu' '$wine' '$service_exe' >\"\$HOME/code-cache-bench-service.log\" 2>&1 </dev/null & sleep 2; fi"
 }
 
 clear_cache() {
@@ -54,7 +56,7 @@ clear_cache() {
 run_case() {
     local label="$1"
     local config="$2"
-    remote "label='$label' config='$config' exe='$remote_exe' scenario='$scenario' targets='$targets' wine='$wine' bash -s" <<'REMOTE'
+    remote "label='$label' config='$config' exe='$remote_exe' scenario='$scenario' targets='$targets' wine='$wine' guest_cpu='$guest_cpu' bash -s" <<'REMOTE'
 set -euo pipefail
 begin="$(date +%s%N)"
 result="$(mktemp)"
@@ -63,7 +65,7 @@ args=("$scenario")
 if [[ -n "$targets" ]]; then
     args+=("$targets")
 fi
-env CROSS86_CONFIG="$config" "$wine" "$exe" "${args[@]}" >"$result" 2>"$error" &
+env CROSS86_CONFIG="$config" taskset -c "$guest_cpu" "$wine" "$exe" "${args[@]}" >"$result" 2>"$error" &
 runner=$!
 row=""
 for ((tick = 0; tick < 12000; ++tick)); do
