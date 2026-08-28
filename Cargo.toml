@@ -51,6 +51,7 @@ serde_json = { version = "1.0", default-features = false }
 aarch64-ir = { path = "crates/aarch64-ir" }
 aarch64-ir-macros = { path = "crates/aarch64-ir-macros" }
 x86-lifter = { path = "crates/x86-lifter" }
+zerocopy = { version = "=0.8.40", default-features = false, features = ["derive"] }
 
 [profile.dev]
 panic = "abort"

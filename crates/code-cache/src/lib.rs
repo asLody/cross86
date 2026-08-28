@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod artifact;
 mod client;
+mod image_archive;
 mod key;
 #[cfg(feature = "std")]
 mod paths;
@@ -43,6 +44,7 @@ pub use client::{
     AcquireResult, CacheClient, CacheLease, ClientError, OwnedAcquireResult, OwnedCacheLease,
     StoredArtifact,
 };
+pub use image_archive::{ImageArchive, ImageArchiveBuilder, ImageArchiveEntry, ImageArchiveError};
 pub use key::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
     ArtifactKey, ArtifactNamespace, Digest, GuestMode,

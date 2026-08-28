@@ -12,6 +12,7 @@ std = ["blake3/std"]
 
 [dependencies]
 blake3 = { version = "1.8.2", default-features = false }
+zerocopy.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

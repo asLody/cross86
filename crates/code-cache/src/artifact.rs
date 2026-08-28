@@ -220,7 +220,7 @@ impl Relocation {
         })
     }
 
-    fn apply(self, words: &mut [u32], address: u64) -> Result<(), ArtifactError> {
+    pub(crate) fn apply(self, words: &mut [u32], address: u64) -> Result<(), ArtifactError> {
         let start = self.word_offset as usize;
         let end = start
             .checked_add(self.kind.word_count())
