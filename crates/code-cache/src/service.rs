@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use crate::store::PublishedImageArchive;
 #[cfg(windows)]
@@ -20,7 +19,6 @@ use crate::{
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
-const STORE_IDLE_WRITE_DELAY: Duration = Duration::from_secs(30);
 const STORE_LOAD_LOCK_COUNT: usize = 256;
 const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
 
@@ -129,19 +127,9 @@ mod batch_service_tests {
         producer.disconnect();
         drop(producer);
         assert!(producer_worker.join().is_ok());
-        assert_eq!(
-            service.stats.published_artifacts.load(Ordering::Relaxed),
-            2
-        );
-        assert_eq!(
-            service.stats.persisted_artifacts.load(Ordering::Relaxed),
-            0
-        );
+        assert_eq!(service.stats.published_artifacts.load(Ordering::Relaxed), 2);
         service.writer.flush();
-        assert_eq!(
-            service.stats.persisted_artifacts.load(Ordering::Relaxed),
-            2
-        );
+        assert_eq!(service.stats.persisted_artifacts.load(Ordering::Relaxed), 2);
         thread::sleep(Duration::from_millis(10));
 
         let (mut consumer, consumer_worker) = connect(&service, namespace);
@@ -278,8 +266,15 @@ enum StoreJob {
         generation: u64,
         bytes: Arc<[u8]>,
     },
-    #[cfg(test)]
     Flush(mpsc::Sender<()>),
+}
+
+struct StoreArtifact {
+    key: LeaseKey,
+    artifact_key: Box<crate::ArtifactKey>,
+    digest: Digest,
+    generation: u64,
+    bytes: Arc<[u8]>,
 }
 
 #[derive(Debug, Default)]
@@ -331,12 +326,10 @@ impl StoreOverflow {
                 },
                 bytes.len(),
             ),
-            #[cfg(test)]
             StoreJob::Flush(_) => return Err(job),
         };
         let replaced_bytes = self.jobs.get(&key).map_or(0, |existing| match existing {
             StoreJob::Artifact { bytes, .. } => bytes.len(),
-            #[cfg(test)]
             StoreJob::Flush(_) => 0,
         });
         let Some(projected) = self
@@ -359,7 +352,6 @@ impl StoreOverflow {
         let job = self.jobs.remove(&key)?;
         let byte_len = match &job {
             StoreJob::Artifact { bytes, .. } => bytes.len(),
-            #[cfg(test)]
             StoreJob::Flush(_) => 0,
         };
         self.used_bytes = self.used_bytes.saturating_sub(byte_len);
@@ -392,23 +384,26 @@ impl StoreWriter {
                     versions: &worker_versions,
                 };
                 let mut pending = StoreOverflow::default();
-                loop {
-                    match receiver.recv_timeout(STORE_IDLE_WRITE_DELAY) {
-                        Ok(job @ StoreJob::Artifact { .. }) => {
+                while let Ok(job) = receiver.recv() {
+                    let mut completed = Vec::new();
+                    match job {
+                        job @ StoreJob::Artifact { .. } => {
                             queue_store_job(&persistence, &mut pending, job);
-                            move_store_jobs(&persistence, &worker_overflow, &mut pending);
                         }
-                        #[cfg(test)]
-                        Ok(StoreJob::Flush(done)) => {
-                            move_store_jobs(&persistence, &worker_overflow, &mut pending);
-                            persist_store_jobs(&persistence, &mut pending);
-                            let _ = done.send(());
+                        StoreJob::Flush(done) => completed.push(done),
+                    }
+                    while let Ok(job) = receiver.try_recv() {
+                        match job {
+                            job @ StoreJob::Artifact { .. } => {
+                                queue_store_job(&persistence, &mut pending, job);
+                            }
+                            StoreJob::Flush(done) => completed.push(done),
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            move_store_jobs(&persistence, &worker_overflow, &mut pending);
-                            persist_store_jobs(&persistence, &mut pending);
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    move_store_jobs(&persistence, &worker_overflow, &mut pending);
+                    persist_store_jobs(&persistence, &mut pending);
+                    for done in completed {
+                        let _ = done.send(());
                     }
                 }
                 move_store_jobs(&persistence, &worker_overflow, &mut pending);
@@ -460,7 +455,6 @@ impl StoreWriter {
         }
     }
 
-    #[cfg(test)]
     fn flush(&self) {
         let Some(sender) = self.sender.as_ref() else {
             return;
@@ -480,40 +474,66 @@ struct StorePersistence<'a> {
 }
 
 impl StorePersistence<'_> {
-    fn persist(
-        &self,
-        key: LeaseKey,
-        artifact_key: Box<crate::ArtifactKey>,
-        digest: Digest,
-        generation: u64,
-        bytes: &[u8],
-    ) {
-        let _lock = self.locks[load_lock_index(key)]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self
-            .versions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .current(key)
-            != Some(generation)
-        {
-            self.stats
-                .rejected_store_jobs
-                .fetch_add(1, Ordering::Relaxed);
-            return;
+    fn persist_group(&self, jobs: Vec<StoreArtifact>) {
+        let mut lock_indices = jobs
+            .iter()
+            .map(|job| load_lock_index(job.key))
+            .collect::<Vec<_>>();
+        lock_indices.sort_unstable();
+        lock_indices.dedup();
+        let _guards = lock_indices
+            .iter()
+            .map(|index| {
+                self.locks[*index]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .collect::<Vec<_>>();
+        let mut accepted = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if self
+                .versions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .current(job.key)
+                == Some(job.generation)
+            {
+                accepted.push(job);
+            } else {
+                self.stats
+                    .rejected_store_jobs
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
-        let stored = self.store.store_keyed(*artifact_key, digest, bytes);
+        let Some(first) = accepted.first() else {
+            return;
+        };
+        let namespace = first.key.namespace;
+        let image = first.artifact_key.image;
+        let artifacts = accepted
+            .iter()
+            .map(|job| crate::store::ImageLogArtifact {
+                key: *job.artifact_key,
+                digest: job.digest,
+                bytes: &job.bytes,
+            })
+            .collect::<Vec<_>>();
+        let stored = self
+            .store
+            .append_image_artifacts(namespace, image, &artifacts);
         let counter = if stored.is_ok() {
             &self.stats.persisted_artifacts
         } else {
             &self.stats.persistence_failures
         };
-        counter.fetch_add(1, Ordering::Relaxed);
-        self.versions
+        counter.fetch_add(accepted.len() as u64, Ordering::Relaxed);
+        let mut versions = self
+            .versions
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finish(key, generation);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for job in accepted {
+            versions.finish(job.key, job.generation);
+        }
     }
 }
 
@@ -565,6 +585,7 @@ fn move_store_jobs(
 }
 
 fn persist_store_jobs(persistence: &StorePersistence<'_>, pending: &mut StoreOverflow) {
+    let mut images: HashMap<ImageArchiveKey, Vec<StoreArtifact>> = HashMap::new();
     while let Some(StoreJob::Artifact {
         namespace,
         key,
@@ -574,16 +595,25 @@ fn persist_store_jobs(persistence: &StorePersistence<'_>, pending: &mut StoreOve
         bytes,
     }) = pending.pop()
     {
-        persistence.persist(
-            LeaseKey {
+        images
+            .entry(ImageArchiveKey {
                 namespace,
-                artifact: key,
-            },
-            artifact_key,
-            digest,
-            generation,
-            &bytes,
-        );
+                image: artifact_key.image,
+            })
+            .or_default()
+            .push(StoreArtifact {
+                key: LeaseKey {
+                    namespace,
+                    artifact: key,
+                },
+                artifact_key,
+                digest,
+                generation,
+                bytes,
+            });
+    }
+    for jobs in images.into_values() {
+        persistence.persist_group(jobs);
     }
 }
 
@@ -868,6 +898,7 @@ impl CacheService {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(describe_archive(image, &archive));
         }
+        self.writer.flush();
         let archive = self
             .store
             .publish_image_archive(archive_key.namespace, archive_key.image)?;
@@ -1003,6 +1034,8 @@ impl CacheService {
             self.store.remove(namespace, artifact)?;
         }
         self.writer.invalidate(key);
+        self.store
+            .append_image_rejection(artifact_key, artifact_digest)?;
         self.stats
             .rejected_artifacts
             .fetch_add(1, Ordering::Relaxed);

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zerocopy::byteorder::little_endian::{U16, U64};
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{ArtifactKey, Digest, ImageArchiveBuilder, StoredArtifact};
@@ -13,6 +13,11 @@ use crate::{ArtifactKey, Digest, ImageArchiveBuilder, StoredArtifact};
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86A";
 const ARTIFACT_VERSION: u16 = 2;
 const HEADER_LEN: usize = size_of::<ArtifactFileHeader>();
+const IMAGE_LOG_MAGIC: [u8; 4] = *b"C86L";
+const IMAGE_LOG_VERSION: u16 = 1;
+const IMAGE_LOG_ARTIFACT: u8 = 1;
+const IMAGE_LOG_REJECTION: u8 = 2;
+const IMAGE_LOG_LOCK_COUNT: usize = 64;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -66,6 +71,25 @@ impl From<io::Error> for StoreError {
 pub struct ArtifactStore {
     config: StoreConfig,
     index: Mutex<StoreIndex>,
+    image_logs: Box<[Mutex<()>]>,
+}
+
+pub(crate) struct ImageLogArtifact<'a> {
+    pub(crate) key: ArtifactKey,
+    pub(crate) digest: Digest,
+    pub(crate) bytes: &'a [u8],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct ImageLogRecord {
+    magic: [u8; 4],
+    version: U16,
+    kind: u8,
+    reserved: u8,
+    key: [u8; ArtifactKey::ENCODED_LEN],
+    artifact_digest: [u8; Digest::LEN],
+    artifact_len: U32,
 }
 
 #[derive(Debug)]
@@ -83,11 +107,14 @@ pub(crate) struct PublishedImageArchive {
 impl ArtifactStore {
     pub fn new(config: StoreConfig) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.root)?;
-        clear_image_archives(&config.root);
         let index = StoreIndex::scan(&config.root)?;
         let store = Self {
             config,
             index: Mutex::new(index),
+            image_logs: (0..IMAGE_LOG_LOCK_COUNT)
+                .map(|_| Mutex::new(()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         };
         store.enforce_limit();
         Ok(store)
@@ -210,6 +237,82 @@ impl ArtifactStore {
         write_result
     }
 
+    pub(crate) fn append_image_artifacts(
+        &self,
+        namespace: Digest,
+        image: Digest,
+        artifacts: &[ImageLogArtifact<'_>],
+    ) -> Result<(), StoreError> {
+        if artifacts.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::new();
+        for artifact in artifacts {
+            if artifact.key.namespace.digest() != namespace
+                || artifact.key.image != image
+                || artifact.bytes.len() > self.config.max_artifact_bytes
+                || Digest::hash(artifact.bytes) != artifact.digest
+            {
+                return Err(StoreError::DigestMismatch);
+            }
+            let artifact_len = u32::try_from(artifact.bytes.len())
+                .map_err(|_| StoreError::TooLarge(artifact.bytes.len()))?;
+            let record = ImageLogRecord {
+                magic: IMAGE_LOG_MAGIC,
+                version: U16::new(IMAGE_LOG_VERSION),
+                kind: IMAGE_LOG_ARTIFACT,
+                reserved: 0,
+                key: artifact.key.encode(),
+                artifact_digest: *artifact.digest.as_bytes(),
+                artifact_len: U32::new(artifact_len),
+            };
+            encoded.extend_from_slice(record.as_bytes());
+            encoded.extend_from_slice(artifact.bytes);
+        }
+        self.append_image_log(namespace, image, &encoded)
+    }
+
+    pub(crate) fn append_image_rejection(
+        &self,
+        key: ArtifactKey,
+        artifact_digest: Digest,
+    ) -> Result<(), StoreError> {
+        let record = ImageLogRecord {
+            magic: IMAGE_LOG_MAGIC,
+            version: U16::new(IMAGE_LOG_VERSION),
+            kind: IMAGE_LOG_REJECTION,
+            reserved: 0,
+            key: key.encode(),
+            artifact_digest: *artifact_digest.as_bytes(),
+            artifact_len: U32::new(0),
+        };
+        self.append_image_log(key.namespace.digest(), key.image, record.as_bytes())
+    }
+
+    fn append_image_log(
+        &self,
+        namespace: Digest,
+        image: Digest,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        let _lock = self.image_logs[image_log_lock_index(namespace, image)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.image_log_path(namespace, image);
+        let parent = path.parent().ok_or(StoreError::Corrupt)?;
+        fs::create_dir_all(parent)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
     pub(crate) fn build_image_archive(
         &self,
         namespace: Digest,
@@ -217,7 +320,7 @@ impl ArtifactStore {
     ) -> Result<Option<BuiltImageArchive>, StoreError> {
         let root = self.config.root.join(digest_text(namespace));
         let mut directories = vec![root];
-        let mut artifacts = Vec::new();
+        let mut artifacts = HashMap::new();
         while let Some(directory) = directories.pop() {
             let entries = match fs::read_dir(directory) {
                 Ok(entries) => entries,
@@ -259,14 +362,72 @@ impl ArtifactStore {
                 let Some(artifact) = self.load(namespace, header.key.digest())? else {
                     continue;
                 };
-                artifacts.push((header.key, artifact));
+                artifacts.insert(header.key.digest(), (header.key, artifact));
             }
+        }
+        let _log_lock = self.image_logs[image_log_lock_index(namespace, image)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let log = match fs::read(self.image_log_path(namespace, image)) {
+            Ok(log) => log,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let mut offset = 0usize;
+        while log.len().saturating_sub(offset) >= size_of::<ImageLogRecord>() {
+            let end = offset + size_of::<ImageLogRecord>();
+            let record = ImageLogRecord::ref_from_bytes(&log[offset..end])
+                .map_err(|_| StoreError::Corrupt)?;
+            if record.magic != IMAGE_LOG_MAGIC
+                || record.version.get() != IMAGE_LOG_VERSION
+                || record.reserved != 0
+            {
+                return Err(StoreError::Corrupt);
+            }
+            let key = ArtifactKey::decode(&record.key).ok_or(StoreError::Corrupt)?;
+            if key.namespace.digest() != namespace || key.image != image {
+                return Err(StoreError::Corrupt);
+            }
+            let artifact_len = record.artifact_len.get() as usize;
+            let data_end = end.checked_add(artifact_len).ok_or(StoreError::Corrupt)?;
+            if data_end > log.len() {
+                break;
+            }
+            let artifact_digest = Digest::new(record.artifact_digest);
+            match record.kind {
+                IMAGE_LOG_ARTIFACT => {
+                    let bytes = &log[end..data_end];
+                    if bytes.is_empty() || Digest::hash(bytes) != artifact_digest {
+                        return Err(StoreError::DigestMismatch);
+                    }
+                    artifacts.insert(
+                        key.digest(),
+                        (
+                            key,
+                            StoredArtifact {
+                                digest: artifact_digest,
+                                bytes: bytes.to_vec(),
+                            },
+                        ),
+                    );
+                }
+                IMAGE_LOG_REJECTION if artifact_len == 0 => {
+                    if artifacts
+                        .get(&key.digest())
+                        .is_some_and(|(_, artifact)| artifact.digest == artifact_digest)
+                    {
+                        artifacts.remove(&key.digest());
+                    }
+                }
+                _ => return Err(StoreError::Corrupt),
+            }
+            offset = data_end;
         }
         if artifacts.is_empty() {
             return Ok(None);
         }
         let mut builder = ImageArchiveBuilder::new(namespace, image);
-        for (key, artifact) in artifacts {
+        for (key, artifact) in artifacts.into_values() {
             builder
                 .push(key, &artifact.bytes)
                 .map_err(|_| StoreError::Corrupt)?;
@@ -357,6 +518,14 @@ impl ArtifactStore {
             .join(namespace_hex)
             .join(&key_hex[..2])
             .join(format!("{key_hex}.c86a"))
+    }
+
+    fn image_log_path(&self, namespace: Digest, image: Digest) -> PathBuf {
+        self.config
+            .root
+            .join(digest_text(namespace))
+            .join("images")
+            .join(format!("{}.c86l", digest_text(image)))
     }
 
     fn touch(&self, path: &Path, bytes: u64) {
@@ -543,18 +712,6 @@ fn digest_text(digest: Digest) -> String {
     String::from_utf8(digest.to_hex().to_vec()).unwrap_or_else(|_| unreachable!("hex is ASCII"))
 }
 
-fn clear_image_archives(root: &Path) {
-    let Ok(namespaces) = fs::read_dir(root) else {
-        return;
-    };
-    for namespace in namespaces.flatten() {
-        let images = namespace.path().join("images");
-        if images.is_dir() {
-            let _ = fs::remove_dir_all(images);
-        }
-    }
-}
-
 fn temporary_path(parent: &Path, key: Digest) -> PathBuf {
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(
@@ -563,6 +720,20 @@ fn temporary_path(parent: &Path, key: Digest) -> PathBuf {
         std::process::id(),
         sequence
     ))
+}
+
+fn image_log_lock_index(namespace: Digest, image: Digest) -> usize {
+    let namespace = u64::from_le_bytes(
+        namespace.as_bytes()[..8]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    let image = u64::from_le_bytes(
+        image.as_bytes()[..8]
+            .try_into()
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    (namespace ^ image.rotate_left(17)) as usize & (IMAGE_LOG_LOCK_COUNT - 1)
 }
 
 #[cfg(test)]
@@ -676,6 +847,61 @@ mod tests {
             .unwrap_or_else(|error| panic!("archive read failed: {error}"));
         assert_eq!(Digest::hash(&published_bytes), published.digest);
         assert_eq!(published_bytes.len() as u64, published.len);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn image_log_batches_survive_restart_and_rejection() {
+        let root = test_root("image-log");
+        let store = ArtifactStore::new(StoreConfig::new(&root))
+            .unwrap_or_else(|error| panic!("store setup failed: {error}"));
+        let mut first = crate::key::test_artifact_key(b"namespace", b"first-log");
+        first.entry_rva = 0x1000;
+        let mut second = crate::key::test_artifact_key(b"namespace", b"second-log");
+        second.image = first.image;
+        second.entry_rva = 0x2000;
+        let first_artifact = archive_artifact(first.entry_rva, 1);
+        let second_artifact = archive_artifact(second.entry_rva, 2);
+        store
+            .append_image_artifacts(
+                first.namespace.digest(),
+                first.image,
+                &[
+                    ImageLogArtifact {
+                        key: first,
+                        digest: Digest::hash(&first_artifact),
+                        bytes: &first_artifact,
+                    },
+                    ImageLogArtifact {
+                        key: second,
+                        digest: Digest::hash(&second_artifact),
+                        bytes: &second_artifact,
+                    },
+                ],
+            )
+            .unwrap_or_else(|error| panic!("append image batch failed: {error}"));
+        drop(store);
+
+        let store = ArtifactStore::new(StoreConfig::new(&root))
+            .unwrap_or_else(|error| panic!("reopen store failed: {error}"));
+        let built = store
+            .build_image_archive(first.namespace.digest(), first.image)
+            .unwrap_or_else(|error| panic!("build image archive failed: {error}"))
+            .unwrap_or_else(|| panic!("image archive is missing"));
+        let archive = ImageArchive::parse(&built.bytes)
+            .unwrap_or_else(|error| panic!("parse image archive failed: {error}"));
+        assert_eq!(archive.len(), 2);
+        store
+            .append_image_rejection(first, Digest::hash(&first_artifact))
+            .unwrap_or_else(|error| panic!("append image rejection failed: {error}"));
+        let built = store
+            .build_image_archive(first.namespace.digest(), first.image)
+            .unwrap_or_else(|error| panic!("rebuild image archive failed: {error}"))
+            .unwrap_or_else(|| panic!("rebuilt image archive is missing"));
+        let archive = ImageArchive::parse(&built.bytes)
+            .unwrap_or_else(|error| panic!("parse rebuilt image archive failed: {error}"));
+        assert!(archive.find(first.digest()).is_none());
+        assert!(archive.find(second.digest()).is_some());
         let _ = fs::remove_dir_all(root);
     }
 
