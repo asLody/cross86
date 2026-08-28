@@ -42,10 +42,7 @@ pub use artifact::{
     Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,
     RelocationTarget,
 };
-pub use client::{
-    AcquireResult, CacheClient, CacheLease, ClientError, OwnedAcquireResult, OwnedCacheLease,
-    StoredArtifact,
-};
+pub use client::{CacheClient, ClientError, ImageLookup, StoredArtifact};
 pub use image_archive::{
     ImageArchive, ImageArchiveBuilder, ImageArchiveEntry, ImageArchiveEntryLayout,
     ImageArchiveError,
@@ -57,10 +54,10 @@ pub use key::{
 #[cfg(feature = "std")]
 pub use paths::{default_cache_dir, default_unix_socket_path, default_windows_pipe_path};
 pub use protocol::{
-    AbortRequest, AbortResponse, AcquireRequest, ArchiveAccess, ArchiveResponse, CacheRead,
-    CacheWrite, ErrorCode, ErrorResponse, Frame, FrameHeader, HelloRequest, HelloResponse,
-    LeaseResponse, MessageKind, MessagePayload, PROTOCOL_VERSION, PendingResponse, ProtocolError,
-    PublishRequest, RejectRequest, RejectResponse, StatsRequest, StatsResponse, StoredResponse,
+    ArchiveAccess, ArchiveResponse, BatchArtifact, CacheRead, CacheWrite, ErrorCode, ErrorResponse,
+    Frame, FrameHeader, HelloRequest, HelloResponse, ImageMissingResponse, LookupImageRequest,
+    MessageKind, MessagePayload, PROTOCOL_VERSION, ProtocolError, PublishBatchRequest,
+    PublishBatchResponse, RejectRequest, RejectResponse, StatsRequest, StatsResponse,
 };
 #[cfg(feature = "std")]
 pub use service::{CacheService, ServiceConfig};

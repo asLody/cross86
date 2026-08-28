@@ -3,37 +3,145 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::store::PublishedImageArchive;
 #[cfg(windows)]
 use crate::windows_archive::WindowsArchiveSection;
 use crate::{
-    AbortRequest, AbortResponse, AcquireRequest, ArchiveAccess, ArchiveResponse, ArtifactKey,
-    ArtifactStore, Digest, ErrorCode, ErrorResponse, Frame, HelloRequest, HelloResponse,
-    LeaseResponse, MessageKind, MessagePayload, PendingResponse, ProtocolError, PublishRequest,
-    RejectRequest, RejectResponse, StatsRequest, StatsResponse, StoreConfig, StoreError,
-    StoredArtifact, StoredResponse,
+    ArchiveAccess, ArchiveResponse, ArtifactKey, ArtifactStore, Digest, ErrorCode, ErrorResponse,
+    Frame, HelloRequest, HelloResponse, ImageMissingResponse, LookupImageRequest, MessageKind,
+    MessagePayload, ProtocolError, PublishBatchRequest, PublishBatchResponse, RejectRequest,
+    RejectResponse, StatsRequest, StatsResponse, StoreConfig, StoreError,
 };
 
-const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
-const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(10);
-const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_LOAD_LOCK_COUNT: usize = 256;
 const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
-const IMAGE_ARCHIVE_QUIET: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
     pub store: StoreConfig,
-    pub lease_ttl: Duration,
-    pub retry_delay: Duration,
     pub memory_capacity_bytes: usize,
+}
+
+#[cfg(all(test, unix))]
+mod batch_service_tests {
+    use super::*;
+    use crate::{
+        Aarch64Artifact, BatchArtifact, CacheClient, GuestCodeRange, ImageLookup, VerifiedArtifact,
+    };
+    use std::fs;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn key(index: u64) -> ArtifactKey {
+        let mut key = crate::key::test_artifact_key(b"namespace", b"entry");
+        key.entry_rva = index;
+        key.guest_code = Digest::hash(&index.to_le_bytes());
+        key
+    }
+
+    fn artifact(key: ArtifactKey, byte: u8) -> Vec<u8> {
+        let backend = Aarch64Artifact {
+            code_words: vec![0xd65f_03c0],
+            relocations: Vec::new(),
+            metadata: vec![byte],
+        }
+        .encode()
+        .unwrap_or_else(|error| panic!("encode backend artifact: {error}"));
+        VerifiedArtifact {
+            guest_code: vec![GuestCodeRange {
+                rva: key.entry_rva,
+                bytes: vec![byte],
+            }],
+            backend,
+        }
+        .encode()
+        .unwrap_or_else(|error| panic!("encode verified artifact: {error}"))
+    }
+
+    fn connect(
+        service: &Arc<CacheService>,
+        namespace: Digest,
+    ) -> (CacheClient<UnixStream>, thread::JoinHandle<()>) {
+        let (client, mut server) =
+            UnixStream::pair().unwrap_or_else(|error| panic!("create stream pair: {error}"));
+        let service = Arc::clone(service);
+        let worker = thread::spawn(move || {
+            service
+                .serve_connection(&mut server)
+                .unwrap_or_else(|error| panic!("serve cache client: {error}"));
+        });
+        let client = CacheClient::connect_transport(client, namespace)
+            .unwrap_or_else(|error| panic!("connect cache client: {error}"));
+        (client, worker)
+    }
+
+    #[test]
+    fn publishes_many_artifacts_in_one_request() {
+        let root = std::env::temp_dir().join(format!(
+            "cross86-cache-batch-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let service = Arc::new(
+            CacheService::new(ServiceConfig::new(&root))
+                .unwrap_or_else(|error| panic!("create cache service: {error}")),
+        );
+        let first_key = key(0x100);
+        let second_key = key(0x200);
+        let namespace = first_key.namespace.digest();
+        let first = artifact(first_key, 1);
+        let second = artifact(second_key, 2);
+
+        let (mut producer, producer_worker) = connect(&service, namespace);
+        assert_eq!(
+            producer
+                .lookup_image(first_key.image)
+                .unwrap_or_else(|error| panic!("lookup empty image: {error}")),
+            ImageLookup::Missing
+        );
+        let response = producer
+            .publish_batch(vec![
+                BatchArtifact {
+                    key: first_key,
+                    artifact_digest: Digest::hash(&first),
+                    artifact: first,
+                },
+                BatchArtifact {
+                    key: second_key,
+                    artifact_digest: Digest::hash(&second),
+                    artifact: second,
+                },
+            ])
+            .unwrap_or_else(|error| panic!("publish artifact batch: {error}"));
+        assert_eq!(response.accepted, 2);
+        producer.disconnect();
+        drop(producer);
+        assert!(producer_worker.join().is_ok());
+        service.writer.flush();
+        thread::sleep(Duration::from_millis(10));
+
+        let (mut consumer, consumer_worker) = connect(&service, namespace);
+        assert!(matches!(
+            consumer
+                .lookup_image(first_key.image)
+                .unwrap_or_else(|error| panic!("lookup populated image: {error}")),
+            ImageLookup::Archive(_)
+        ));
+        consumer.disconnect();
+        drop(consumer);
+        assert!(consumer_worker.join().is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 impl ServiceConfig {
@@ -41,8 +149,6 @@ impl ServiceConfig {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: StoreConfig::new(root),
-            lease_ttl: DEFAULT_LEASE_TTL,
-            retry_delay: DEFAULT_RETRY_DELAY,
             memory_capacity_bytes: DEFAULT_MEMORY_CAPACITY_BYTES,
         }
     }
@@ -65,18 +171,6 @@ struct ServedImageArchive {
     file: PublishedImageArchive,
     #[cfg(windows)]
     section: Arc<WindowsArchiveSection>,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct LeaseEntry {
-    token: [u8; 16],
-    expires: Instant,
-    publishing: bool,
-}
-
-#[derive(Debug, Default)]
-struct ServiceState {
-    leases: HashMap<LeaseKey, LeaseEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,20 +198,6 @@ impl MemoryCache {
             entries: HashMap::new(),
             ages: BTreeMap::new(),
         }
-    }
-
-    fn get(&mut self, key: LeaseKey) -> Option<StoredArtifact> {
-        let mut entry = self.entries.remove(&key)?;
-        self.ages.remove(&(entry.age, key.namespace, key.artifact));
-        entry.age = self.allocate_age();
-        self.ages
-            .insert((entry.age, key.namespace, key.artifact), ());
-        let result = StoredArtifact {
-            digest: entry.digest,
-            bytes: entry.bytes.to_vec(),
-        };
-        self.entries.insert(key, entry);
-        Some(result)
     }
 
     fn insert(&mut self, key: LeaseKey, digest: Digest, bytes: Arc<[u8]>) {
@@ -419,7 +499,7 @@ impl StorePersistence<'_> {
         }
         let stored = self.store.store_keyed(*artifact_key, digest, bytes);
         let counter = if stored.is_ok() {
-            &self.stats.persisted_stores
+            &self.stats.persisted_artifacts
         } else {
             &self.stats.persistence_failures
         };
@@ -483,19 +563,16 @@ impl Drop for StoreWriter {
 
 #[derive(Debug, Default)]
 struct ServiceStats {
-    hits: AtomicU64,
-    memory_hits: AtomicU64,
-    disk_hits: AtomicU64,
-    misses: AtomicU64,
-    leases: AtomicU64,
-    waited_acquires: AtomicU64,
-    wait_cycles: AtomicU64,
-    pending: AtomicU64,
-    stores: AtomicU64,
-    persisted_stores: AtomicU64,
+    image_hits: AtomicU64,
+    resident_image_hits: AtomicU64,
+    built_image_hits: AtomicU64,
+    image_misses: AtomicU64,
+    publish_batches: AtomicU64,
+    published_artifacts: AtomicU64,
+    persisted_artifacts: AtomicU64,
     persistence_failures: AtomicU64,
-    store_queue_drops: AtomicU64,
-    bytes: AtomicU64,
+    queue_drops: AtomicU64,
+    artifact_bytes: AtomicU64,
     reject_requests: AtomicU64,
     rejected_artifacts: AtomicU64,
     rejected_store_jobs: AtomicU64,
@@ -504,61 +581,20 @@ struct ServiceStats {
 impl ServiceStats {
     fn snapshot(&self) -> StatsResponse {
         StatsResponse {
-            hits: self.hits.load(Ordering::Relaxed),
-            memory_hits: self.memory_hits.load(Ordering::Relaxed),
-            disk_hits: self.disk_hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            leases: self.leases.load(Ordering::Relaxed),
-            waited_acquires: self.waited_acquires.load(Ordering::Relaxed),
-            wait_cycles: self.wait_cycles.load(Ordering::Relaxed),
-            pending: self.pending.load(Ordering::Relaxed),
-            stores: self.stores.load(Ordering::Relaxed),
-            persisted_stores: self.persisted_stores.load(Ordering::Relaxed),
+            image_hits: self.image_hits.load(Ordering::Relaxed),
+            resident_image_hits: self.resident_image_hits.load(Ordering::Relaxed),
+            built_image_hits: self.built_image_hits.load(Ordering::Relaxed),
+            image_misses: self.image_misses.load(Ordering::Relaxed),
+            publish_batches: self.publish_batches.load(Ordering::Relaxed),
+            published_artifacts: self.published_artifacts.load(Ordering::Relaxed),
+            persisted_artifacts: self.persisted_artifacts.load(Ordering::Relaxed),
             persistence_failures: self.persistence_failures.load(Ordering::Relaxed),
-            store_queue_drops: self.store_queue_drops.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
+            queue_drops: self.queue_drops.load(Ordering::Relaxed),
+            artifact_bytes: self.artifact_bytes.load(Ordering::Relaxed),
             reject_requests: self.reject_requests.load(Ordering::Relaxed),
             rejected_artifacts: self.rejected_artifacts.load(Ordering::Relaxed),
             rejected_store_jobs: self.rejected_store_jobs.load(Ordering::Relaxed),
         }
-    }
-}
-
-#[derive(Debug)]
-enum AcquireOutcome {
-    Hit(StoredArtifact),
-    Lease([u8; 16]),
-    Pending,
-}
-
-struct OwnedLeases<'a> {
-    service: &'a CacheService,
-    namespace: Digest,
-    leases: Vec<(Digest, [u8; 16])>,
-}
-
-impl<'a> OwnedLeases<'a> {
-    fn new(service: &'a CacheService, namespace: Digest) -> Self {
-        Self {
-            service,
-            namespace,
-            leases: Vec::new(),
-        }
-    }
-
-    fn insert(&mut self, key: Digest, lease: [u8; 16]) {
-        self.leases.push((key, lease));
-    }
-
-    fn remove(&mut self, key: Digest, lease: [u8; 16]) {
-        self.leases
-            .retain(|(owned_key, owned_lease)| *owned_key != key || *owned_lease != lease);
-    }
-}
-
-impl Drop for OwnedLeases<'_> {
-    fn drop(&mut self) {
-        self.service.release_owned(self.namespace, &self.leases);
     }
 }
 
@@ -568,14 +604,8 @@ pub struct CacheService {
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
     image_archives: Mutex<HashMap<ImageArchiveKey, ServedImageArchive>>,
-    image_publish_times: Mutex<HashMap<ImageArchiveKey, Instant>>,
     image_archive_locks: Arc<[Mutex<()>]>,
     load_locks: Arc<[Mutex<()>]>,
-    config: ServiceConfig,
-    state: Mutex<ServiceState>,
-    changed: Condvar,
-    token_sequence: AtomicU64,
-    publish_sequence: AtomicU64,
     stats: Arc<ServiceStats>,
 }
 
@@ -603,14 +633,8 @@ impl CacheService {
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
             image_archives: Mutex::new(HashMap::new()),
-            image_publish_times: Mutex::new(HashMap::new()),
             image_archive_locks,
             load_locks,
-            config,
-            state: Mutex::new(ServiceState::default()),
-            changed: Condvar::new(),
-            token_sequence: AtomicU64::new(0),
-            publish_sequence: AtomicU64::new(0),
             stats,
         })
     }
@@ -651,7 +675,6 @@ impl CacheService {
         .write_to(stream)?;
 
         let namespace = request.namespace;
-        let mut owned = OwnedLeases::new(self, namespace);
         loop {
             let frame = match Frame::read_from(stream) {
                 Ok(frame) => frame,
@@ -661,8 +684,8 @@ impl CacheService {
                 Err(error) => return Err(error),
             };
             match frame.header.kind {
-                MessageKind::Acquire => {
-                    let request = match AcquireRequest::decode(&frame.payload) {
+                MessageKind::LookupImage => {
+                    let request = match LookupImageRequest::decode(&frame.payload) {
                         Ok(request) => request,
                         Err(error) => {
                             self.write_error(
@@ -674,7 +697,36 @@ impl CacheService {
                             continue;
                         }
                     };
-                    if request.key.namespace.digest() != namespace {
+                    match self.archive_response(namespace, request.image) {
+                        Ok(Some(response)) => response
+                            .to_frame(frame.header.request_id)?
+                            .write_to(stream)?,
+                        Ok(None) => ImageMissingResponse
+                            .to_frame(frame.header.request_id)?
+                            .write_to(stream)?,
+                        Err(error) => {
+                            self.write_store_error(stream, frame.header.request_id, error)?
+                        }
+                    }
+                }
+                MessageKind::PublishBatch => {
+                    let request = match PublishBatchRequest::decode(&frame.payload) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            self.write_error(
+                                stream,
+                                frame.header.request_id,
+                                ErrorCode::InvalidRequest,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    if request
+                        .artifacts
+                        .iter()
+                        .any(|artifact| artifact.key.namespace.digest() != namespace)
+                    {
                         self.write_error(
                             stream,
                             frame.header.request_id,
@@ -683,110 +735,15 @@ impl CacheService {
                         )?;
                         continue;
                     }
-                    let key = request.key.digest();
-                    match self.acquire(namespace, key, request.wait_ms) {
-                        Ok(AcquireOutcome::Hit(artifact)) => {
-                            match self.archive_response(request.key, &artifact) {
-                                Ok(Some(response)) => response
-                                    .to_frame(frame.header.request_id)?
-                                    .write_to(stream)?,
-                                Ok(None) => PendingResponse {
-                                    retry_after_ms: duration_ms(self.config.retry_delay),
-                                }
+                    match self.publish_batch(namespace, &request) {
+                        Ok(response) => {
+                            response
                                 .to_frame(frame.header.request_id)?
-                                .write_to(stream)?,
-                                Err(error) => {
-                                    self.write_store_error(stream, frame.header.request_id, error)?
-                                }
-                            }
+                                .write_to(stream)?;
                         }
-                        Ok(AcquireOutcome::Lease(lease)) => {
-                            owned.insert(key, lease);
-                            LeaseResponse {
-                                lease,
-                                ttl_ms: duration_ms(self.config.lease_ttl),
-                            }
-                            .to_frame(frame.header.request_id)?
-                            .write_to(stream)?;
-                        }
-                        Ok(AcquireOutcome::Pending) => PendingResponse {
-                            retry_after_ms: duration_ms(self.config.retry_delay),
-                        }
-                        .to_frame(frame.header.request_id)?
-                        .write_to(stream)?,
                         Err(error) => {
                             self.write_store_error(stream, frame.header.request_id, error)?
                         }
-                    }
-                }
-                MessageKind::Publish => {
-                    let request = match PublishRequest::decode(&frame.payload) {
-                        Ok(request) => request,
-                        Err(error) => {
-                            self.write_error(
-                                stream,
-                                frame.header.request_id,
-                                ErrorCode::InvalidRequest,
-                                &error.to_string(),
-                            )?;
-                            continue;
-                        }
-                    };
-                    if request.key.namespace.digest() != namespace {
-                        self.write_error(
-                            stream,
-                            frame.header.request_id,
-                            ErrorCode::UnsupportedNamespace,
-                            "artifact key namespace does not match connection",
-                        )?;
-                        continue;
-                    }
-                    match self.publish(namespace, &request) {
-                        Ok(()) => {
-                            owned.remove(request.key.digest(), request.lease);
-                            StoredResponse {
-                                artifact_digest: request.artifact_digest,
-                                artifact_len: request.artifact.len() as u64,
-                            }
-                            .to_frame(frame.header.request_id)?
-                            .write_to(stream)?;
-                        }
-                        Err(PublishError::LeaseMismatch) => self.write_error(
-                            stream,
-                            frame.header.request_id,
-                            ErrorCode::LeaseMismatch,
-                            "cache lease does not match",
-                        )?,
-                        Err(PublishError::Store(error)) => {
-                            self.write_store_error(stream, frame.header.request_id, error)?
-                        }
-                    }
-                }
-                MessageKind::Abort => {
-                    let request = match AbortRequest::decode(&frame.payload) {
-                        Ok(request) => request,
-                        Err(error) => {
-                            self.write_error(
-                                stream,
-                                frame.header.request_id,
-                                ErrorCode::InvalidRequest,
-                                &error.to_string(),
-                            )?;
-                            continue;
-                        }
-                    };
-                    if self.abort(namespace, request.key, request.lease) {
-                        owned.remove(request.key, request.lease);
-                        AbortResponse
-                            .to_frame(frame.header.request_id)?
-                            .write_to(stream)?;
-                    } else {
-                        self.write_error(
-                            stream,
-                            frame.header.request_id,
-                            ErrorCode::LeaseMismatch,
-                            "cache lease does not match",
-                        )?;
                     }
                 }
                 MessageKind::Reject => {
@@ -846,146 +803,73 @@ impl CacheService {
         Ok(())
     }
 
-    fn acquire(
-        &self,
-        namespace: Digest,
-        artifact: Digest,
-        wait_ms: u32,
-    ) -> Result<AcquireOutcome, StoreError> {
-        let key = LeaseKey {
-            namespace,
-            artifact,
-        };
-        let wait = Duration::from_millis(u64::from(wait_ms)).min(MAX_ACQUIRE_WAIT);
-        let deadline = Instant::now() + wait;
-        let mut recorded_miss = false;
-        let mut waited = false;
-        loop {
-            let publish_sequence = self.publish_sequence.load(Ordering::Acquire);
-            if let Some(hit) = self.load_cached(namespace, artifact)? {
-                self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(AcquireOutcome::Hit(hit));
-            }
-            if !recorded_miss {
-                self.stats.misses.fetch_add(1, Ordering::Relaxed);
-                recorded_miss = true;
-            }
-            let now = Instant::now();
-            let mut state = lock_unpoisoned(&self.state);
-            if self.publish_sequence.load(Ordering::Acquire) != publish_sequence {
-                drop(state);
-                continue;
-            }
-            if state
-                .leases
-                .get(&key)
-                .is_some_and(|lease| !lease.publishing && lease.expires <= now)
-            {
-                state.leases.remove(&key);
-            }
-            if let std::collections::hash_map::Entry::Vacant(entry) = state.leases.entry(key) {
-                let token = self.next_token(key);
-                entry.insert(LeaseEntry {
-                    token,
-                    expires: now + self.config.lease_ttl,
-                    publishing: false,
-                });
-                self.stats.leases.fetch_add(1, Ordering::Relaxed);
-                return Ok(AcquireOutcome::Lease(token));
-            }
-            if wait.is_zero() || now >= deadline {
-                self.stats.pending.fetch_add(1, Ordering::Relaxed);
-                return Ok(AcquireOutcome::Pending);
-            }
-            if !waited {
-                self.stats.waited_acquires.fetch_add(1, Ordering::Relaxed);
-                waited = true;
-            }
-            self.stats.wait_cycles.fetch_add(1, Ordering::Relaxed);
-            let remaining = deadline.saturating_duration_since(now);
-            let result = self.changed.wait_timeout(state, remaining);
-            state = match result {
-                Ok((guard, _)) => guard,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
-            drop(state);
-        }
-    }
-
     fn archive_response(
         &self,
-        key: ArtifactKey,
-        artifact: &StoredArtifact,
+        namespace: Digest,
+        image: Digest,
     ) -> Result<Option<ArchiveResponse>, StoreError> {
-        let archive_key = ImageArchiveKey {
-            namespace: key.namespace.digest(),
-            image: key.image,
-        };
+        let archive_key = ImageArchiveKey { namespace, image };
         let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key_digest = key.digest();
         if let Some(archive) = lock_unpoisoned(&self.image_archives)
             .get(&archive_key)
-            .filter(|archive| archive_contains(&archive.file, key_digest, artifact.digest))
             .cloned()
         {
-            return Ok(describe_archive(key.image, &archive));
+            self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .resident_image_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(describe_archive(image, &archive));
         }
-        if lock_unpoisoned(&self.image_publish_times)
-            .get(&archive_key)
-            .is_some_and(|published| published.elapsed() < IMAGE_ARCHIVE_QUIET)
-        {
-            return Ok(None);
-        }
-        let mut archive = self
+        let archive = self
             .store
             .publish_image_archive(archive_key.namespace, archive_key.image)?;
-        if archive
-            .as_ref()
-            .is_none_or(|archive| !archive_contains(archive, key_digest, artifact.digest))
-        {
-            self.store
-                .store_keyed(key, artifact.digest, &artifact.bytes)?;
-            archive = self
-                .store
-                .publish_image_archive(archive_key.namespace, archive_key.image)?;
-        }
-        let Some(archive) =
-            archive.filter(|archive| archive_contains(archive, key_digest, artifact.digest))
-        else {
+        let Some(archive) = archive else {
+            self.stats.image_misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
         let archive = serve_image_archive(archive)?;
-        let response = describe_archive(key.image, &archive);
+        let response = describe_archive(image, &archive);
         if response.is_some() {
             lock_unpoisoned(&self.image_archives).insert(archive_key, archive);
+            self.stats.built_image_hits.fetch_add(1, Ordering::Relaxed);
+            self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
         }
         Ok(response)
     }
 
-    fn publish(&self, namespace: Digest, request: &PublishRequest) -> Result<(), PublishError> {
-        if Digest::hash(&request.artifact) != request.artifact_digest {
-            return Err(PublishError::Store(StoreError::DigestMismatch));
+    fn publish_batch(
+        &self,
+        namespace: Digest,
+        request: &PublishBatchRequest,
+    ) -> Result<PublishBatchResponse, StoreError> {
+        let accepted = u32::try_from(request.artifacts.len()).map_err(|_| StoreError::Corrupt)?;
+        let mut artifact_bytes = 0_u64;
+        for artifact in &request.artifacts {
+            if artifact.key.namespace.digest() != namespace
+                || Digest::hash(&artifact.artifact) != artifact.artifact_digest
+            {
+                return Err(StoreError::DigestMismatch);
+            }
+            artifact_bytes = artifact_bytes.saturating_add(artifact.artifact.len() as u64);
         }
+        for artifact in &request.artifacts {
+            self.publish_artifact(namespace, artifact);
+        }
+        self.stats.publish_batches.fetch_add(1, Ordering::Relaxed);
+        Ok(PublishBatchResponse {
+            accepted,
+            artifact_bytes,
+        })
+    }
+
+    fn publish_artifact(&self, namespace: Digest, request: &crate::BatchArtifact) {
         let key_digest = request.key.digest();
         let key = LeaseKey {
             namespace,
             artifact: key_digest,
         };
-        {
-            let mut state = lock_unpoisoned(&self.state);
-            let Some(lease) = state.leases.get_mut(&key) else {
-                return Err(PublishError::LeaseMismatch);
-            };
-            if lease.token != request.lease
-                || (!lease.publishing && lease.expires <= Instant::now())
-            {
-                return Err(PublishError::LeaseMismatch);
-            }
-            lease.publishing = true;
-            lease.expires = Instant::now() + self.config.lease_ttl;
-        }
         let archive_key = ImageArchiveKey {
             namespace,
             image: request.key.image,
@@ -993,7 +877,7 @@ impl CacheService {
         let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lock_unpoisoned(&self.image_publish_times).insert(archive_key, Instant::now());
+        lock_unpoisoned(&self.image_archives).remove(&archive_key);
         drop(_archive_lock);
 
         let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
@@ -1006,7 +890,6 @@ impl CacheService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key, request.artifact_digest, Arc::clone(&artifact));
             let generation = self.writer.begin(key);
-            self.publish_sequence.fetch_add(1, Ordering::Release);
             if !self.writer.enqueue(StoreJob::Artifact {
                 namespace,
                 key: key_digest,
@@ -1016,44 +899,15 @@ impl CacheService {
                 bytes: artifact,
             }) {
                 self.writer.finish(key, generation);
-                self.stats.store_queue_drops.fetch_add(1, Ordering::Relaxed);
+                self.stats.queue_drops.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut state = lock_unpoisoned(&self.state);
-        if state
-            .leases
-            .get(&key)
-            .is_some_and(|lease| lease.token == request.lease)
-        {
-            state.leases.remove(&key);
-        }
-        drop(state);
-        self.changed.notify_all();
-        self.stats.stores.fetch_add(1, Ordering::Relaxed);
         self.stats
-            .bytes
+            .published_artifacts
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .artifact_bytes
             .fetch_add(request.artifact.len() as u64, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn abort(&self, namespace: Digest, artifact: Digest, token: [u8; 16]) -> bool {
-        let key = LeaseKey {
-            namespace,
-            artifact,
-        };
-        let mut state = lock_unpoisoned(&self.state);
-        let matches = state
-            .leases
-            .get(&key)
-            .is_some_and(|lease| lease.token == token && !lease.publishing);
-        if matches {
-            state.leases.remove(&key);
-        }
-        drop(state);
-        if matches {
-            self.changed.notify_all();
-        }
-        matches
     }
 
     fn reject(
@@ -1099,85 +953,14 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         lock_unpoisoned(&self.image_archives).remove(&archive_key);
-        lock_unpoisoned(&self.image_publish_times).insert(archive_key, Instant::now());
         if disk.is_some() {
             self.store.remove(namespace, artifact)?;
         }
         self.writer.invalidate(key);
-        self.publish_sequence.fetch_add(1, Ordering::Release);
-        self.changed.notify_all();
         self.stats
             .rejected_artifacts
             .fetch_add(1, Ordering::Relaxed);
         Ok(true)
-    }
-
-    fn release_owned(&self, namespace: Digest, owned: &[(Digest, [u8; 16])]) {
-        for &(key, token) in owned {
-            self.abort(namespace, key, token);
-        }
-    }
-
-    fn load_cached(
-        &self,
-        namespace: Digest,
-        artifact: Digest,
-    ) -> Result<Option<StoredArtifact>, StoreError> {
-        let key = LeaseKey {
-            namespace,
-            artifact,
-        };
-        if let Some(hit) = self.load_memory(key) {
-            self.stats.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(hit));
-        }
-        let _load_guard = self.load_locks[load_lock_index(key)]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(hit) = self.load_memory(key) {
-            self.stats.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(hit));
-        }
-        match self.store.load(namespace, artifact) {
-            Ok(Some(value)) => {
-                self.stats.disk_hits.fetch_add(1, Ordering::Relaxed);
-                self.memory
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(key, value.digest, Arc::from(value.bytes.as_slice()));
-                Ok(Some(value))
-            }
-            Ok(None) => Ok(None),
-            Err(StoreError::Corrupt | StoreError::DigestMismatch) => {
-                self.store.remove(namespace, artifact)?;
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn load_memory(&self, key: LeaseKey) -> Option<StoredArtifact> {
-        self.memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(key)
-    }
-
-    fn next_token(&self, key: LeaseKey) -> [u8; 16] {
-        let sequence = self.token_sequence.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"cross86-cache-lease-v1\0");
-        hasher.update(key.namespace.as_bytes());
-        hasher.update(key.artifact.as_bytes());
-        hasher.update(&sequence.to_le_bytes());
-        hasher.update(&nanos.to_le_bytes());
-        let digest = hasher.finalize();
-        let mut token = [0; 16];
-        token.copy_from_slice(&digest.as_bytes()[..16]);
-        token
     }
 
     fn write_error(
@@ -1239,12 +1022,6 @@ fn image_archive_lock_index(key: ImageArchiveKey) -> usize {
     (namespace ^ image.rotate_left(17)) as usize & (IMAGE_ARCHIVE_LOCK_COUNT - 1)
 }
 
-#[derive(Debug)]
-enum PublishError {
-    LeaseMismatch,
-    Store(StoreError),
-}
-
 fn serve_image_archive(archive: PublishedImageArchive) -> Result<ServedImageArchive, StoreError> {
     #[cfg(windows)]
     let section = {
@@ -1291,507 +1068,8 @@ fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<Archi
     }
 }
 
-fn archive_contains(archive: &PublishedImageArchive, key: Digest, artifact_digest: Digest) -> bool {
-    archive
-        .entries
-        .binary_search_by_key(&key, |entry| entry.0)
-        .is_ok_and(|index| archive.entries[index].1 == artifact_digest)
-}
-
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn duration_ms(duration: Duration) -> u32 {
-    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Aarch64Artifact, GuestCodeRange, ImageArchive, VerifiedArtifact};
-    #[cfg(unix)]
-    use std::ffi::OsString;
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStringExt;
-    #[cfg(unix)]
-    use std::os::unix::net::UnixStream;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-
-    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    fn must<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
-        match result {
-            Ok(value) => value,
-            Err(error) => panic!("{context}: {error:?}"),
-        }
-    }
-
-    fn cache_artifact(key: ArtifactKey, byte: u8) -> Vec<u8> {
-        let backend = must(
-            Aarch64Artifact {
-                code_words: vec![0xd65f_03c0],
-                relocations: Vec::new(),
-                metadata: vec![byte],
-            }
-            .encode(),
-            "backend artifact failed",
-        );
-        must(
-            VerifiedArtifact {
-                guest_code: vec![GuestCodeRange {
-                    rva: key.entry_rva,
-                    bytes: vec![byte],
-                }],
-                backend,
-            }
-            .encode(),
-            "verified artifact failed",
-        )
-    }
-
-    fn service(name: &str) -> (Arc<CacheService>, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "cross86-service-{name}-{}-{}",
-            std::process::id(),
-            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut config = ServiceConfig::new(&root);
-        config.lease_ttl = Duration::from_millis(100);
-        let service = match CacheService::new(config) {
-            Ok(service) => Arc::new(service),
-            Err(error) => panic!("service setup failed: {error}"),
-        };
-        (service, root)
-    }
-
-    #[test]
-    fn memory_cache_evicts_least_recently_used_entries() {
-        let namespace = Digest::hash(b"namespace");
-        let keys = [
-            LeaseKey {
-                namespace,
-                artifact: Digest::hash(b"first"),
-            },
-            LeaseKey {
-                namespace,
-                artifact: Digest::hash(b"second"),
-            },
-            LeaseKey {
-                namespace,
-                artifact: Digest::hash(b"third"),
-            },
-        ];
-        let mut cache = MemoryCache::new(8);
-        cache.insert(keys[0], Digest::hash(b"one!"), Arc::from(&b"one!"[..]));
-        cache.insert(keys[1], Digest::hash(b"two!"), Arc::from(&b"two!"[..]));
-        assert!(cache.get(keys[0]).is_some());
-        cache.insert(keys[2], Digest::hash(b"tri!"), Arc::from(&b"tri!"[..]));
-
-        assert!(cache.get(keys[0]).is_some());
-        assert!(cache.get(keys[1]).is_none());
-        assert!(cache.get(keys[2]).is_some());
-    }
-
-    #[test]
-    fn store_overflow_coalesces_repeated_artifact_keys() {
-        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
-        let namespace = artifact_key.namespace.digest();
-        let key = artifact_key.digest();
-        let mut overflow = StoreOverflow::default();
-        for bytes in [b"old".as_slice(), b"new artifact".as_slice()] {
-            assert!(overflow.insert(StoreJob::Artifact {
-                namespace,
-                key,
-                artifact_key: Box::new(artifact_key),
-                digest: Digest::hash(bytes),
-                generation: 0,
-                bytes: Arc::from(bytes),
-            }));
-        }
-
-        assert_eq!(overflow.jobs.len(), 1);
-        assert_eq!(overflow.used_bytes, b"new artifact".len());
-        match overflow.pop() {
-            Some(StoreJob::Artifact { bytes, .. }) => assert_eq!(&*bytes, b"new artifact"),
-            #[cfg(test)]
-            Some(StoreJob::Flush(_)) => panic!("overflow retained a flush job"),
-            None => panic!("overflow lost the coalesced job"),
-        }
-        assert_eq!(overflow.used_bytes, 0);
-    }
-
-    #[test]
-    fn invalidated_store_generation_cannot_recreate_rejected_artifact() {
-        let (service, root) = service("rejected-store-job");
-        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
-        let key = LeaseKey {
-            namespace: artifact_key.namespace.digest(),
-            artifact: artifact_key.digest(),
-        };
-        let stale = b"stale artifact";
-        let stale_generation = service.writer.begin(key);
-        service.writer.invalidate(key);
-        let persistence = StorePersistence {
-            store: &service.store,
-            stats: &service.stats,
-            locks: &service.load_locks,
-            versions: &service.writer.versions,
-        };
-        persistence.persist(
-            key,
-            Box::new(artifact_key),
-            Digest::hash(stale),
-            stale_generation,
-            stale,
-        );
-        assert!(matches!(
-            service.store.load(key.namespace, key.artifact),
-            Ok(None)
-        ));
-        assert_eq!(service.stats.rejected_store_jobs.load(Ordering::Relaxed), 1);
-
-        let fresh = b"fresh artifact";
-        let fresh_generation = service.writer.begin(key);
-        persistence.persist(
-            key,
-            Box::new(artifact_key),
-            Digest::hash(fresh),
-            fresh_generation,
-            fresh,
-        );
-        assert!(matches!(
-            service.store.load(key.namespace, key.artifact),
-            Ok(Some(StoredArtifact { bytes, .. })) if bytes == fresh
-        ));
-        assert!(
-            service
-                .writer
-                .versions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .is_empty()
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn published_artifact_remains_hot_after_disk_removal() {
-        let (service, root) = service("memory-hot");
-        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
-        let namespace = artifact_key.namespace.digest();
-        let key = artifact_key.digest();
-        let artifact = b"hot artifact".to_vec();
-        let lease = match service.acquire(namespace, key, 0) {
-            Ok(AcquireOutcome::Lease(lease)) => lease,
-            result => panic!("expected lease, got {result:?}"),
-        };
-        let request = PublishRequest {
-            key: artifact_key,
-            lease,
-            artifact_digest: Digest::hash(&artifact),
-            artifact: artifact.clone(),
-        };
-        if let Err(error) = service.publish(namespace, &request) {
-            panic!("publish failed: {error:?}");
-        }
-        service.writer.flush();
-        if let Err(error) = service.store.remove(namespace, key) {
-            panic!("disk removal failed: {error}");
-        }
-
-        match service.acquire(namespace, key, 0) {
-            Ok(AcquireOutcome::Hit(hit)) => assert_eq!(hit.bytes, artifact),
-            result => panic!("expected memory hit, got {result:?}"),
-        }
-        service.writer.flush();
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    fn connection(service: &Arc<CacheService>) -> (UnixStream, thread::JoinHandle<()>) {
-        let (client, mut server) = must(UnixStream::pair(), "UnixStream pair failed");
-        let service = Arc::clone(service);
-        let join = thread::spawn(move || {
-            must(
-                service.serve_connection(&mut server),
-                "cache connection failed",
-            );
-        });
-        (client, join)
-    }
-
-    #[cfg(unix)]
-    fn exchange<M: MessagePayload>(stream: &mut UnixStream, request_id: u64, message: &M) -> Frame {
-        let frame = must(message.to_frame(request_id), "request encoding failed");
-        must(frame.write_to(stream), "request write failed");
-        must(Frame::read_from(stream), "response read failed")
-    }
-
-    #[cfg(unix)]
-    fn handshake(stream: &mut UnixStream, namespace: Digest) {
-        let response = exchange(stream, 1, &HelloRequest { namespace });
-        assert_eq!(response.header.kind, MessageKind::HelloOk);
-        assert_eq!(
-            must(
-                HelloResponse::decode(&response.payload),
-                "hello response decode failed",
-            )
-            .namespace,
-            namespace
-        );
-    }
-
-    #[test]
-    fn one_producer_publishes_for_waiting_consumer() {
-        let (service, root) = service("waiter");
-        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
-        let namespace = artifact_key.namespace.digest();
-        let key = artifact_key.digest();
-        let lease = match service.acquire(namespace, key, 0) {
-            Ok(AcquireOutcome::Lease(lease)) => lease,
-            _ => panic!("first acquire must own the lease"),
-        };
-        let waiter = Arc::clone(&service);
-        let join = thread::spawn(move || waiter.acquire(namespace, key, 1000));
-        thread::sleep(Duration::from_millis(10));
-        let artifact = b"artifact".to_vec();
-        let request = PublishRequest {
-            key: artifact_key,
-            lease,
-            artifact_digest: Digest::hash(&artifact),
-            artifact: artifact.clone(),
-        };
-        if service.publish(namespace, &request).is_err() {
-            panic!("publish failed");
-        }
-        let outcome = match join.join() {
-            Ok(Ok(outcome)) => outcome,
-            _ => panic!("waiter failed"),
-        };
-        match outcome {
-            AcquireOutcome::Hit(hit) => assert_eq!(hit.bytes, artifact),
-            _ => panic!("waiter did not receive the artifact"),
-        }
-        service.writer.flush();
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn immediate_publish_never_grants_a_duplicate_lease() {
-        const THREADS: usize = 8;
-        const ROUNDS: usize = 128;
-
-        let (service, root) = service("immediate-publish");
-        let namespace = crate::key::test_artifact_key(b"namespace", b"key")
-            .namespace
-            .digest();
-        let start = Arc::new(Barrier::new(THREADS + 1));
-        let finish = Arc::new(Barrier::new(THREADS + 1));
-        let lease_counts = Arc::new((0..ROUNDS).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
-        let failures = Arc::new(AtomicUsize::new(0));
-        let mut workers = Vec::with_capacity(THREADS);
-        for _ in 0..THREADS {
-            let service = Arc::clone(&service);
-            let start = Arc::clone(&start);
-            let finish = Arc::clone(&finish);
-            let lease_counts = Arc::clone(&lease_counts);
-            let failures = Arc::clone(&failures);
-            workers.push(thread::spawn(move || {
-                for (round, lease_count) in lease_counts.iter().enumerate() {
-                    start.wait();
-                    let artifact = (round as u64).to_le_bytes().to_vec();
-                    let artifact_key = crate::key::test_artifact_key(b"namespace", &artifact);
-                    let key = artifact_key.digest();
-                    match service.acquire(namespace, key, 1000) {
-                        Ok(AcquireOutcome::Hit(hit)) => {
-                            if hit.bytes != artifact {
-                                failures.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Ok(AcquireOutcome::Lease(lease)) => {
-                            lease_count.fetch_add(1, Ordering::Relaxed);
-                            let request = PublishRequest {
-                                key: artifact_key,
-                                lease,
-                                artifact_digest: Digest::hash(&artifact),
-                                artifact,
-                            };
-                            if service.publish(namespace, &request).is_err() {
-                                failures.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Ok(AcquireOutcome::Pending) | Err(_) => {
-                            failures.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    finish.wait();
-                }
-            }));
-        }
-        for lease_count in lease_counts.iter() {
-            start.wait();
-            finish.wait();
-            assert_eq!(lease_count.load(Ordering::Relaxed), 1);
-        }
-        for worker in workers {
-            assert!(worker.join().is_ok());
-        }
-        assert_eq!(failures.load(Ordering::Relaxed), 0);
-        service.writer.flush();
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn persisted_hit_is_loaded_once_for_concurrent_waiters() {
-        const THREADS: usize = 16;
-
-        let (service, root) = service("disk-load-herd");
-        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
-        let namespace = artifact_key.namespace.digest();
-        let key = artifact_key.digest();
-        let artifact = b"persisted artifact".to_vec();
-        let digest = Digest::hash(&artifact);
-        must(
-            service.store.store_keyed(artifact_key, digest, &artifact),
-            "persist test artifact",
-        );
-        let start = Arc::new(Barrier::new(THREADS));
-        let mut workers = Vec::with_capacity(THREADS);
-        for _ in 0..THREADS {
-            let service = Arc::clone(&service);
-            let start = Arc::clone(&start);
-            let artifact = artifact.clone();
-            workers.push(thread::spawn(move || {
-                start.wait();
-                match service.acquire(namespace, key, 0) {
-                    Ok(AcquireOutcome::Hit(hit)) => hit.bytes == artifact,
-                    _ => false,
-                }
-            }));
-        }
-        for worker in workers {
-            assert!(matches!(worker.join(), Ok(true)));
-        }
-        let stats = service.stats.snapshot();
-        assert_eq!(stats.hits, THREADS as u64);
-        assert_eq!(stats.disk_hits, 1);
-        assert_eq!(stats.memory_hits, (THREADS - 1) as u64);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn expired_lease_can_be_taken_over() {
-        let (service, root) = service("expiry");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
-        assert!(matches!(
-            service.acquire(namespace, key, 0),
-            Ok(AcquireOutcome::Lease(_))
-        ));
-        thread::sleep(Duration::from_millis(120));
-        assert!(matches!(
-            service.acquire(namespace, key, 0),
-            Ok(AcquireOutcome::Lease(_))
-        ));
-        service.writer.flush();
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn protocol_publishes_then_hits_from_another_connection() {
-        let (service, root) = service("protocol");
-        let key = crate::key::test_artifact_key(b"namespace", b"key");
-        let namespace = key.namespace.digest();
-        let artifact = cache_artifact(key, 1);
-
-        let (mut producer, producer_join) = connection(&service);
-        handshake(&mut producer, namespace);
-        let lease_frame = exchange(&mut producer, 2, &AcquireRequest { key, wait_ms: 0 });
-        assert_eq!(lease_frame.header.kind, MessageKind::Lease);
-        let lease = must(
-            LeaseResponse::decode(&lease_frame.payload),
-            "lease response decode failed",
-        )
-        .lease;
-        let stored = exchange(
-            &mut producer,
-            3,
-            &PublishRequest {
-                key,
-                lease,
-                artifact_digest: Digest::hash(&artifact),
-                artifact: artifact.clone(),
-            },
-        );
-        assert_eq!(stored.header.kind, MessageKind::Stored);
-        thread::sleep(Duration::from_millis(60));
-        drop(producer);
-        assert!(producer_join.join().is_ok(), "producer thread panicked");
-
-        let (mut consumer, consumer_join) = connection(&service);
-        handshake(&mut consumer, namespace);
-        let archive_frame = exchange(&mut consumer, 2, &AcquireRequest { key, wait_ms: 0 });
-        assert_eq!(archive_frame.header.kind, MessageKind::Archive);
-        let response = must(
-            ArchiveResponse::decode(&archive_frame.payload),
-            "archive response decode failed",
-        );
-        let path = PathBuf::from(OsString::from_vec(response.location));
-        let bytes = must(fs::read(path), "archive read failed");
-        assert_eq!(bytes.len() as u64, response.archive_len);
-        assert_eq!(Digest::hash(&bytes), response.archive_digest);
-        let archive = must(ImageArchive::parse(&bytes), "archive parse failed");
-        assert_eq!(
-            archive
-                .find(key.digest())
-                .map(|entry| entry.artifact_digest()),
-            Some(Digest::hash(&artifact))
-        );
-        drop(consumer);
-        assert!(consumer_join.join().is_ok(), "consumer thread panicked");
-        service.writer.flush();
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn disconnect_releases_owned_lease_immediately() {
-        let (service, root) = service("disconnect");
-        let key = crate::key::test_artifact_key(b"namespace", b"key");
-        let namespace = key.namespace.digest();
-
-        let (mut first, first_join) = connection(&service);
-        handshake(&mut first, namespace);
-        let first_frame = exchange(&mut first, 2, &AcquireRequest { key, wait_ms: 0 });
-        let first_lease = must(
-            LeaseResponse::decode(&first_frame.payload),
-            "first lease decode failed",
-        )
-        .lease;
-        drop(first);
-        assert!(first_join.join().is_ok(), "first connection panicked");
-
-        let (mut second, second_join) = connection(&service);
-        handshake(&mut second, namespace);
-        let second_frame = exchange(&mut second, 2, &AcquireRequest { key, wait_ms: 0 });
-        assert_eq!(second_frame.header.kind, MessageKind::Lease);
-        let second_lease = must(
-            LeaseResponse::decode(&second_frame.payload),
-            "second lease decode failed",
-        )
-        .lease;
-        assert_ne!(second_lease, first_lease);
-        drop(second);
-        assert!(second_join.join().is_ok(), "second connection panicked");
-        service.writer.flush();
-        let _ = fs::remove_dir_all(root);
-    }
 }

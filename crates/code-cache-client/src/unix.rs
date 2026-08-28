@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::num::NonZeroU64;
@@ -6,12 +6,13 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::thread;
 
 use code_cache::{
-    ArchiveAccess, ArchiveResponse, ArtifactKey, CacheClient, Digest, ImageArchive,
-    ImageArchiveEntryLayout, RelocationResolver, default_unix_socket_path,
+    ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, Digest, ImageArchive,
+    ImageArchiveEntryLayout, ImageLookup, RelocationResolver, default_unix_socket_path,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use memmap2::Mmap;
@@ -32,12 +33,6 @@ impl UnixArtifactCache {
         Self {
             inner: ClientArtifactCache::new(UnixConnector::new(socket)),
         }
-    }
-
-    #[must_use]
-    pub fn with_acquire_wait(mut self, wait: Duration) -> Self {
-        self.inner = self.inner.with_acquire_wait(wait);
-        self
     }
 
     #[must_use]
@@ -65,15 +60,30 @@ impl ArtifactCache for UnixArtifactCache {
 struct UnixConnector {
     socket: PathBuf,
     archives: Mutex<HashMap<ArchiveMapKey, ArchiveMapEntry>>,
+    queried: Mutex<HashSet<ArchiveMapKey>>,
+    sender: Sender<QueuedArtifact>,
 }
 
 impl UnixConnector {
     fn new(socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
+        let (sender, receiver) = mpsc::channel();
+        let worker_socket = socket.clone();
+        let _ = thread::Builder::new()
+            .name("cross86-cache-client".to_owned())
+            .spawn(move || publication_worker(worker_socket, receiver));
         Self {
-            socket: socket.into(),
+            socket,
             archives: Mutex::new(HashMap::new()),
+            queried: Mutex::new(HashSet::new()),
+            sender,
         }
     }
+}
+
+struct QueuedArtifact {
+    key: ArtifactKey,
+    bytes: Vec<u8>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -172,13 +182,7 @@ impl MappedArtifact for UnixMappedArtifact {
     }
 }
 
-impl ArtifactConnector for UnixConnector {
-    type Stream = UnixStream;
-
-    fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>> {
-        CacheClient::connect_if_available(&self.socket, namespace)
-    }
-
+impl UnixConnector {
     fn map_archive(
         &self,
         archive: &ArchiveResponse,
@@ -272,6 +276,125 @@ impl ArtifactConnector for UnixConnector {
     }
 }
 
+impl ArtifactConnector for UnixConnector {
+    fn find_mapped(
+        &self,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        UnixConnector::find_mapped(self, key, resolver)
+    }
+
+    fn query_archive(
+        &self,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        let map_key = ArchiveMapKey {
+            namespace: key.namespace.digest(),
+            image: key.image,
+            image_base: resolver.primary_image_base(),
+            shared_code_base: resolver.shared_code_base(),
+        };
+        if !self
+            .queried
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(map_key)
+        {
+            return None;
+        }
+        let mut client = CacheClient::connect_if_available(&self.socket, map_key.namespace)?;
+        let ImageLookup::Archive(archive) = client.lookup_image(key.image).ok()? else {
+            return None;
+        };
+        self.map_archive(&archive, key, resolver)
+    }
+
+    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+        let _ = self.sender.send(QueuedArtifact {
+            key,
+            bytes: artifact,
+        });
+    }
+
+    fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
+        self.archives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|map_key, _| {
+                map_key.namespace != key.namespace.digest() || map_key.image != key.image
+            });
+        if let Some(mut client) =
+            CacheClient::connect_if_available(&self.socket, key.namespace.digest())
+        {
+            let _ = client.reject(key, artifact_digest);
+        }
+    }
+}
+
+fn publication_worker(socket: PathBuf, receiver: Receiver<QueuedArtifact>) {
+    const MAX_BATCH_ARTIFACTS: usize = 256;
+    const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+    let mut clients = HashMap::new();
+    while let Ok(first) = receiver.recv() {
+        let namespace = first.key.namespace.digest();
+        let mut byte_len = first.bytes.len();
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH_ARTIFACTS && byte_len < MAX_BATCH_BYTES {
+            let Ok(next) = receiver.try_recv() else {
+                break;
+            };
+            if next.key.namespace.digest() != namespace
+                || byte_len.saturating_add(next.bytes.len()) > MAX_BATCH_BYTES
+            {
+                let _ = publish_queued(
+                    &socket,
+                    &mut clients,
+                    next.key.namespace.digest(),
+                    vec![next],
+                );
+                continue;
+            }
+            byte_len = byte_len.saturating_add(next.bytes.len());
+            batch.push(next);
+        }
+        let _ = publish_queued(&socket, &mut clients, namespace, batch);
+    }
+}
+
+fn publish_queued(
+    socket: &std::path::Path,
+    clients: &mut HashMap<Digest, CacheClient<UnixStream>>,
+    namespace: Digest,
+    batch: Vec<QueuedArtifact>,
+) -> bool {
+    let client = match clients.entry(namespace) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let Some(client) = CacheClient::connect_if_available(socket, namespace) else {
+                return false;
+            };
+            entry.insert(client)
+        }
+    };
+    let artifacts = batch
+        .into_iter()
+        .map(|queued| BatchArtifact {
+            key: queued.key,
+            artifact_digest: Digest::hash(&queued.bytes),
+            artifact: queued.bytes,
+        })
+        .collect();
+    if client.publish_batch(artifacts).is_ok() {
+        true
+    } else {
+        clients.remove(&namespace);
+        false
+    }
+}
+
 fn mapped_entry(owner: Arc<UnixArchiveOwner>, key: Digest) -> Option<Box<dyn MappedArtifact>> {
     let entry = owner.entries.get(&key)?.clone();
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
@@ -339,8 +462,9 @@ mod tests {
     use std::fs;
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
+    use std::time::Duration;
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -438,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn lease_publish_is_visible_to_a_new_process_connection() {
+    fn queued_publish_is_visible_to_a_new_client() {
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "cross86-provider-{}-{sequence}",
@@ -451,40 +575,62 @@ mod tests {
             CacheService::new(ServiceConfig::new(root.join("artifacts"))),
             "create cache service",
         ));
+        must(listener.set_nonblocking(true), "set nonblocking listener");
+        let stopping = Arc::new(AtomicBool::new(false));
         let server = {
             let service = Arc::clone(&service);
+            let stopping = Arc::clone(&stopping);
             thread::spawn(move || {
-                let (mut stream, _) = must(listener.accept(), "accept client");
-                must(service.serve_connection(&mut stream), "serve client");
+                while !stopping.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let service = Arc::clone(&service);
+                            thread::spawn(move || {
+                                let _ = service.serve_connection(&mut stream);
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("accept client: {error}"),
+                    }
+                }
             })
         };
         let provider = UnixArtifactCache::new(&socket);
         let key = key();
         let artifact = cache_artifact(key, 1);
 
-        match provider.acquire(key, &TestResolver) {
-            ArtifactAcquire::Lease(lease) => lease.publish(artifact.clone()),
+        let producer = match provider.acquire(key, &TestResolver) {
+            ArtifactAcquire::Lease(lease) => lease,
             result => panic!("expected lease, got {result:?}"),
-        }
-        thread::sleep(Duration::from_millis(60));
-        match provider.acquire(key, &TestResolver) {
+        };
+        assert!(matches!(
+            provider.acquire(key, &TestResolver),
+            ArtifactAcquire::Lease(_)
+        ));
+        producer.publish(artifact.clone());
+        thread::sleep(Duration::from_millis(800));
+        let mut diagnostics = must(
+            CacheClient::connect(&socket, key.namespace.digest()),
+            "connect diagnostics",
+        );
+        let stats = must(diagnostics.stats(), "read cache stats");
+        assert_eq!(
+            stats.published_artifacts, 1,
+            "queued artifact did not reach the service"
+        );
+        assert_eq!(stats.image_misses, 1, "image was queried more than once");
+        drop(diagnostics);
+        drop(provider);
+        let consumer = UnixArtifactCache::new(&socket);
+        match consumer.acquire(key, &TestResolver) {
             ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &artifact, 1),
             result => panic!("expected hit, got {result:?}"),
         }
-        provider.reject(key, Digest::hash(&artifact));
-
-        let replacement = cache_artifact(key, 2);
-        match provider.acquire(key, &TestResolver) {
-            ArtifactAcquire::Lease(lease) => lease.publish(replacement.clone()),
-            result => panic!("expected replacement lease, got {result:?}"),
-        }
-        thread::sleep(Duration::from_millis(60));
-        match provider.acquire(key, &TestResolver) {
-            ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &replacement, 2),
-            result => panic!("expected replacement hit, got {result:?}"),
-        }
-
-        drop(provider);
+        drop(consumer);
+        stopping.store(true, Ordering::Release);
         must(server.join(), "join service thread");
         let _ = fs::remove_dir_all(root);
     }

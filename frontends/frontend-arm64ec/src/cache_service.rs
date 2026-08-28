@@ -8,8 +8,9 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use code_cache::{
-    ArchiveAccess, ArchiveResponse, ArtifactKey, CacheClient, CacheRead, CacheWrite, ClientError,
-    Digest, ImageArchive, ImageArchiveEntryLayout, ProtocolError, RelocationResolver,
+    ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
+    ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup, ProtocolError,
+    RelocationResolver,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache};
 use runtime::artifact_cache::MappedArtifact;
@@ -24,15 +25,29 @@ const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
 pub(crate) struct NamedPipeConnector {
     compatible: AtomicBool,
     archives: SpinMutex<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
+    queried: SpinMutex<BTreeMap<ArchiveMapKey, ()>>,
+    queue: SpinMutex<Vec<QueuedArtifact>>,
+    event: ntdll::OwnedHandle,
+    worker_started: AtomicBool,
 }
 
 impl NamedPipeConnector {
-    const fn new() -> Self {
-        Self {
+    fn new() -> Option<Self> {
+        Some(Self {
             compatible: AtomicBool::new(true),
             archives: SpinMutex::new(BTreeMap::new()),
-        }
+            queried: SpinMutex::new(BTreeMap::new()),
+            queue: SpinMutex::new(Vec::new()),
+            event: ntdll::create_event()?,
+            worker_started: AtomicBool::new(false),
+        })
     }
+}
+
+#[derive(Debug)]
+struct QueuedArtifact {
+    key: ArtifactKey,
+    bytes: Vec<u8>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -106,10 +121,8 @@ impl MappedArtifact for WindowsMappedArtifact {
     }
 }
 
-impl ArtifactConnector for NamedPipeConnector {
-    type Stream = ntdll::NamedPipe;
-
-    fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>> {
+impl NamedPipeConnector {
+    fn connect_client(&self, namespace: Digest) -> Option<CacheClient<ntdll::NamedPipe>> {
         if !self.compatible.load(Ordering::Relaxed) {
             return None;
         }
@@ -202,6 +215,137 @@ impl ArtifactConnector for NamedPipeConnector {
             .upgrade()?;
         mapped_entry(owner, key.digest())
     }
+
+    fn run_worker(&self) {
+        const MAX_BATCH_ARTIFACTS: usize = 256;
+        const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+        let mut clients = BTreeMap::new();
+        loop {
+            if !ntdll::wait_for_event(&self.event) {
+                return;
+            }
+            ntdll::delay(2);
+            if !ntdll::reset_event(&self.event) {
+                return;
+            }
+            let mut queued = core::mem::take(&mut *self.queue.lock());
+            while !queued.is_empty() {
+                let namespace = queued[0].key.namespace.digest();
+                let mut byte_len = 0usize;
+                let mut count = 0usize;
+                while count < queued.len() && count < MAX_BATCH_ARTIFACTS {
+                    let candidate = &queued[count];
+                    if candidate.key.namespace.digest() != namespace
+                        || byte_len.saturating_add(candidate.bytes.len()) > MAX_BATCH_BYTES
+                    {
+                        break;
+                    }
+                    byte_len = byte_len.saturating_add(candidate.bytes.len());
+                    count += 1;
+                }
+                if count == 0 {
+                    count = 1;
+                }
+                let batch = queued.drain(..count).collect::<Vec<_>>();
+                publish_queued(self, &mut clients, namespace, batch);
+            }
+        }
+    }
+}
+
+impl ArtifactConnector for NamedPipeConnector {
+    fn start_worker(self: &Arc<Self>) {
+        if self
+            .worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let context = Arc::into_raw(Arc::clone(self)).cast_mut().cast::<c_void>();
+        if !ntdll::spawn_thread(cache_writer_thread, context) {
+            unsafe {
+                drop(Arc::from_raw(context.cast::<NamedPipeConnector>()));
+            }
+            self.compatible.store(false, Ordering::Release);
+        }
+    }
+
+    fn find_mapped(
+        &self,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        NamedPipeConnector::find_mapped(self, key, resolver)
+    }
+
+    fn query_archive(
+        &self,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        let map_key = archive_map_key(key, resolver);
+        if self.queried.lock().insert(map_key, ()).is_some() {
+            return None;
+        }
+        let mut client = self.connect_client(map_key.namespace)?;
+        let ImageLookup::Archive(archive) = client.lookup_image(key.image).ok()? else {
+            return None;
+        };
+        self.map_archive(&archive, key, resolver)
+    }
+
+    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+        self.queue.lock().push(QueuedArtifact {
+            key,
+            bytes: artifact,
+        });
+        let _ = ntdll::set_event(&self.event);
+    }
+
+    fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
+        self.archives.lock().retain(|map_key, _| {
+            map_key.namespace != key.namespace.digest() || map_key.image != key.image
+        });
+        if let Some(mut client) = self.connect_client(key.namespace.digest()) {
+            let _ = client.reject(key, artifact_digest);
+        }
+    }
+}
+
+unsafe extern "system" fn cache_writer_thread(context: *mut c_void) -> u32 {
+    let connector = unsafe { Arc::from_raw(context.cast::<NamedPipeConnector>()) };
+    connector.run_worker();
+    0
+}
+
+fn publish_queued(
+    connector: &NamedPipeConnector,
+    clients: &mut BTreeMap<Digest, CacheClient<ntdll::NamedPipe>>,
+    namespace: Digest,
+    batch: Vec<QueuedArtifact>,
+) {
+    if !clients.contains_key(&namespace) {
+        let Some(client) = connector.connect_client(namespace) else {
+            return;
+        };
+        clients.insert(namespace, client);
+    }
+    let artifacts = batch
+        .into_iter()
+        .map(|queued| BatchArtifact {
+            key: queued.key,
+            artifact_digest: Digest::hash(&queued.bytes),
+            artifact: queued.bytes,
+        })
+        .collect();
+    if clients
+        .get_mut(&namespace)
+        .is_some_and(|client| client.publish_batch(artifacts).is_err())
+    {
+        clients.remove(&namespace);
+    }
 }
 
 fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArchiveMapKey {
@@ -257,7 +401,10 @@ impl CacheWrite for ntdll::NamedPipe {
 }
 
 pub(crate) fn connect() -> Option<ClientArtifactCache<NamedPipeConnector>> {
-    ensure_service().then(|| ClientArtifactCache::new(NamedPipeConnector::new()))
+    ensure_service()
+        .then(NamedPipeConnector::new)
+        .flatten()
+        .map(ClientArtifactCache::new)
 }
 
 fn pipe_path() -> Vec<u16> {

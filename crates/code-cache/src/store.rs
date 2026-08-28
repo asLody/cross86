@@ -71,7 +71,6 @@ pub struct ArtifactStore {
 #[derive(Debug)]
 pub(crate) struct BuiltImageArchive {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) entries: Vec<(Digest, Digest)>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,7 +78,6 @@ pub(crate) struct PublishedImageArchive {
     pub(crate) path: PathBuf,
     pub(crate) digest: Digest,
     pub(crate) len: u64,
-    pub(crate) entries: Vec<(Digest, Digest)>,
 }
 
 impl ArtifactStore {
@@ -268,11 +266,6 @@ impl ArtifactStore {
         if artifacts.is_empty() {
             return Ok(None);
         }
-        let mut archive_entries = artifacts
-            .iter()
-            .map(|(key, artifact)| (key.digest(), artifact.digest))
-            .collect::<Vec<_>>();
-        archive_entries.sort_unstable_by_key(|entry| entry.0);
         let mut builder = ImageArchiveBuilder::new(namespace, image);
         for (key, artifact) in artifacts {
             builder
@@ -280,10 +273,7 @@ impl ArtifactStore {
                 .map_err(|_| StoreError::Corrupt)?;
         }
         let bytes = builder.finish().map_err(|_| StoreError::Corrupt)?;
-        Ok(Some(BuiltImageArchive {
-            bytes,
-            entries: archive_entries,
-        }))
+        Ok(Some(BuiltImageArchive { bytes }))
     }
 
     pub(crate) fn publish_image_archive(
@@ -326,7 +316,6 @@ impl ArtifactStore {
             path,
             digest,
             len: archive.bytes.len() as u64,
-            entries: archive.entries,
         }))
     }
 
@@ -680,18 +669,6 @@ mod tests {
         assert_eq!(archive.len(), 2);
         assert!(archive.find(first.digest()).is_some());
         assert!(archive.find(second.digest()).is_some());
-        let mut expected_entries = vec![
-            (
-                first.digest(),
-                Digest::hash(&archive_artifact(first.entry_rva, 1)),
-            ),
-            (
-                second.digest(),
-                Digest::hash(&archive_artifact(second.entry_rva, 2)),
-            ),
-        ];
-        expected_entries.sort_unstable_by_key(|entry| entry.0);
-        assert_eq!(built.entries, expected_entries);
         let published = store
             .publish_image_archive(first.namespace.digest(), first.image)
             .unwrap_or_else(|error| panic!("archive publish failed: {error}"))
@@ -700,7 +677,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("archive read failed: {error}"));
         assert_eq!(Digest::hash(&published_bytes), published.digest);
         assert_eq!(published_bytes.len() as u64, published.len);
-        assert_eq!(published.entries, built.entries);
         let _ = fs::remove_dir_all(root);
     }
 

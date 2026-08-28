@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use code_cache::{
     Aarch64Artifact, ArchiveAccess, ArchiveResponse, ArtifactCodeValidation, ArtifactCompileKey,
-    ArtifactDomainKey, ArtifactExecutionExtent, ArtifactKey, ArtifactNamespace, CacheClient,
-    Digest, GuestCodeRange, GuestMode, ImageArchive, OwnedAcquireResult, PROTOCOL_VERSION,
+    ArtifactDomainKey, ArtifactExecutionExtent, ArtifactKey, ArtifactNamespace, BatchArtifact,
+    CacheClient, Digest, GuestCodeRange, GuestMode, ImageArchive, ImageLookup, PROTOCOL_VERSION,
     StatsResponse, VerifiedArtifact,
 };
 
@@ -22,7 +22,6 @@ const DEFAULT_PROCESSES: usize = 8;
 const DEFAULT_KEYS: usize = 128;
 const DEFAULT_COMPILE_MS: u64 = 2;
 const DEFAULT_ARTIFACT_BYTES: usize = 4096;
-const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(5);
 const PERSISTENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -195,43 +194,35 @@ fn run_child(options: &Options) -> Result<(), String> {
         .namespace
         .ok_or_else(|| "child requires --namespace".to_owned())?;
     let mut client = connect(endpoint, benchmark_namespace(namespace_seed).digest())?;
+    if let ImageLookup::Archive(archive) = client
+        .lookup_image(Digest::hash(b"benchmark-image"))
+        .map_err(|error| error.to_string())?
+    {
+        for offset in 0..options.keys {
+            let index = (offset + options.child_index) % options.keys;
+            let key = benchmark_key(namespace_seed, index);
+            let expected = benchmark_artifact(namespace_seed, index, options.artifact_bytes);
+            if !verify_archive_hit(&archive, key, &expected) {
+                return Err(format!("artifact mismatch for key {index}"));
+            }
+        }
+        return Ok(());
+    }
+    let mut artifacts = Vec::with_capacity(options.keys);
     for offset in 0..options.keys {
         let index = (offset + options.child_index) % options.keys;
         let key = benchmark_key(namespace_seed, index);
-        loop {
-            let expected = benchmark_artifact(namespace_seed, index, options.artifact_bytes);
-            match client
-                .acquire_owned(key, ACQUIRE_WAIT)
-                .map_err(|error| error.to_string())?
-            {
-                OwnedAcquireResult::Archive {
-                    archive,
-                    client: returned,
-                } => {
-                    if !verify_archive_hit(&archive, key, &expected) {
-                        return Err(format!("artifact mismatch for key {index}"));
-                    }
-                    client = returned;
-                    break;
-                }
-                OwnedAcquireResult::Lease(lease) => {
-                    thread::sleep(Duration::from_millis(options.compile_ms));
-                    let (_, returned) = lease
-                        .publish_reusable(expected)
-                        .map_err(|error| error.to_string())?;
-                    client = returned;
-                    break;
-                }
-                OwnedAcquireResult::Pending {
-                    retry_after,
-                    client: returned,
-                } => {
-                    client = returned;
-                    thread::sleep(retry_after);
-                }
-            }
-        }
+        let artifact = benchmark_artifact(namespace_seed, index, options.artifact_bytes);
+        thread::sleep(Duration::from_millis(options.compile_ms));
+        artifacts.push(BatchArtifact {
+            key,
+            artifact_digest: Digest::hash(&artifact),
+            artifact,
+        });
     }
+    client
+        .publish_batch(artifacts)
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -386,8 +377,8 @@ fn wait_for_persistence(
             return Err("cache service failed to persist benchmark artifacts".to_owned());
         }
         if stats
-            .persisted_stores
-            .saturating_sub(before.persisted_stores)
+            .persisted_artifacts
+            .saturating_sub(before.persisted_artifacts)
             >= expected
         {
             return Ok(stats);
@@ -396,8 +387,8 @@ fn wait_for_persistence(
             return Err(format!(
                 "only {} of {expected} benchmark artifacts persisted before timeout",
                 stats
-                    .persisted_stores
-                    .saturating_sub(before.persisted_stores)
+                    .persisted_artifacts
+                    .saturating_sub(before.persisted_artifacts)
             ));
         }
         thread::sleep(Duration::from_millis(10));
@@ -410,46 +401,43 @@ fn validate_results(
     hot: StatsResponse,
     disk: StatsResponse,
 ) -> Result<(), String> {
-    let expected_hits = (options.processes * options.keys) as u64;
-    if cold.leases != options.keys as u64 || cold.stores != options.keys as u64 {
+    let expected_artifacts = (options.processes * options.keys) as u64;
+    if cold.image_misses != options.processes as u64
+        || cold.published_artifacts != expected_artifacts
+    {
         return Err(format!(
-            "cold phase produced {} leases and {} stores for {} keys",
-            cold.leases, cold.stores, options.keys
+            "cold phase produced {} image misses and {} artifacts",
+            cold.image_misses, cold.published_artifacts
         ));
     }
-    if cold.hits + cold.leases < expected_hits {
+    if hot.image_hits != options.processes as u64 || hot.image_misses != 0 {
         return Err(format!(
-            "cold phase completed only {} hits plus {} leases, expected at least {expected_hits}",
-            cold.hits, cold.leases
+            "hot phase produced {} image hits and {} misses",
+            hot.image_hits, hot.image_misses
         ));
     }
-    if hot.hits != expected_hits || hot.leases != 0 {
-        return Err(format!(
-            "hot phase produced {} hits and {} leases, expected {expected_hits} hits",
-            hot.hits, hot.leases
-        ));
-    }
-    if cold.store_queue_drops != 0 || hot.store_queue_drops != 0 {
+    if cold.queue_drops != 0 || hot.queue_drops != 0 {
         return Err("asynchronous store queue dropped benchmark artifacts".to_owned());
     }
-    if cold.persisted_stores != options.keys as u64
+    if !(options.keys as u64..=expected_artifacts).contains(&cold.persisted_artifacts)
         || cold.persistence_failures != 0
         || hot.persistence_failures != 0
         || cold.reject_requests != 0
         || hot.reject_requests != 0
         || disk.reject_requests != 0
     {
-        return Err("benchmark persistence counters are inconsistent".to_owned());
+        return Err(format!(
+            "benchmark persistence counters are inconsistent: persisted={} failures={} rejects={}",
+            cold.persisted_artifacts, cold.persistence_failures, cold.reject_requests
+        ));
     }
-    if disk.hits != expected_hits
-        || disk.disk_hits != options.keys as u64
-        || disk.memory_hits != expected_hits - options.keys as u64
-        || disk.leases != 0
-        || disk.stores != 0
+    if disk.image_hits != options.processes as u64
+        || disk.built_image_hits != 1
+        || disk.published_artifacts != 0
     {
         return Err(format!(
-            "restart phase produced {} hits ({} disk, {} memory), {} leases, and {} stores",
-            disk.hits, disk.disk_hits, disk.memory_hits, disk.leases, disk.stores
+            "restart phase produced {} image hits, {} built hits, and {} artifacts",
+            disk.image_hits, disk.built_image_hits, disk.published_artifacts
         ));
     }
     Ok(())
@@ -466,7 +454,7 @@ fn print_results(
 ) {
     let uncached_compile_ms =
         options.processes as u128 * options.keys as u128 * u128::from(options.compile_ms);
-    let cached_compile_ms = u128::from(cold.leases) * u128::from(options.compile_ms);
+    let cached_compile_ms = u128::from(cold.published_artifacts) * u128::from(options.compile_ms);
     println!("processes={} keys={}", options.processes, options.keys);
     println!(
         "cold_ms={:.3} hot_ms={:.3} restart_disk_ms={:.3}",
@@ -475,20 +463,20 @@ fn print_results(
         disk_time.as_secs_f64() * 1000.0
     );
     println!(
-        "cold_hits={} cold_leases={} cold_waited={} cold_wait_cycles={}",
-        cold.hits, cold.leases, cold.waited_acquires, cold.wait_cycles
+        "cold_image_hits={} cold_image_misses={} cold_batches={}",
+        cold.image_hits, cold.image_misses, cold.publish_batches
     );
     println!(
-        "cold_stores={} cold_persisted={} persistence_failures={}",
-        cold.stores, cold.persisted_stores, cold.persistence_failures
+        "cold_artifacts={} cold_persisted={} persistence_failures={}",
+        cold.published_artifacts, cold.persisted_artifacts, cold.persistence_failures
     );
     println!(
-        "hot_hits={} hot_memory_hits={} hot_disk_hits={}",
-        hot.hits, hot.memory_hits, hot.disk_hits
+        "hot_image_hits={} hot_resident_hits={} hot_built_hits={}",
+        hot.image_hits, hot.resident_image_hits, hot.built_image_hits
     );
     println!(
-        "restart_hits={} restart_memory_hits={} restart_disk_hits={}",
-        disk.hits, disk.memory_hits, disk.disk_hits
+        "restart_image_hits={} restart_resident_hits={} restart_built_hits={}",
+        disk.image_hits, disk.resident_image_hits, disk.built_image_hits
     );
     println!(
         "simulated_compile_ms_without_cache={} simulated_compile_ms_with_cache={} saved_ms={}",
@@ -629,25 +617,26 @@ trait StatsDifference {
 impl StatsDifference for StatsResponse {
     fn difference(after: Self, before: Self) -> Self {
         Self {
-            hits: after.hits.saturating_sub(before.hits),
-            memory_hits: after.memory_hits.saturating_sub(before.memory_hits),
-            disk_hits: after.disk_hits.saturating_sub(before.disk_hits),
-            misses: after.misses.saturating_sub(before.misses),
-            leases: after.leases.saturating_sub(before.leases),
-            waited_acquires: after.waited_acquires.saturating_sub(before.waited_acquires),
-            wait_cycles: after.wait_cycles.saturating_sub(before.wait_cycles),
-            pending: after.pending.saturating_sub(before.pending),
-            stores: after.stores.saturating_sub(before.stores),
-            persisted_stores: after
-                .persisted_stores
-                .saturating_sub(before.persisted_stores),
+            image_hits: after.image_hits.saturating_sub(before.image_hits),
+            resident_image_hits: after
+                .resident_image_hits
+                .saturating_sub(before.resident_image_hits),
+            built_image_hits: after
+                .built_image_hits
+                .saturating_sub(before.built_image_hits),
+            image_misses: after.image_misses.saturating_sub(before.image_misses),
+            publish_batches: after.publish_batches.saturating_sub(before.publish_batches),
+            published_artifacts: after
+                .published_artifacts
+                .saturating_sub(before.published_artifacts),
+            persisted_artifacts: after
+                .persisted_artifacts
+                .saturating_sub(before.persisted_artifacts),
             persistence_failures: after
                 .persistence_failures
                 .saturating_sub(before.persistence_failures),
-            store_queue_drops: after
-                .store_queue_drops
-                .saturating_sub(before.store_queue_drops),
-            bytes: after.bytes.saturating_sub(before.bytes),
+            queue_drops: after.queue_drops.saturating_sub(before.queue_drops),
+            artifact_bytes: after.artifact_bytes.saturating_sub(before.artifact_bytes),
             reject_requests: after.reject_requests.saturating_sub(before.reject_requests),
             rejected_artifacts: after
                 .rejected_artifacts

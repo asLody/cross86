@@ -1,29 +1,11 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{fmt, time::Duration};
+use core::fmt;
 
-use code_cache::{
-    ArchiveResponse, ArtifactKey, CacheClient, CacheRead, CacheWrite, Digest, OwnedAcquireResult,
-    OwnedCacheLease, RelocationResolver,
-};
+use code_cache::{ArtifactKey, Digest, RelocationResolver};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
-use runtime::sync::SpinMutex;
-
-const DEFAULT_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
-const MAX_IDLE_CONNECTIONS: usize = 8;
 
 pub trait ArtifactConnector: fmt::Debug + Send + Sync {
-    type Stream: CacheRead + CacheWrite + Send + 'static;
-
-    fn connect(&self, namespace: Digest) -> Option<CacheClient<Self::Stream>>;
-
-    fn map_archive(
-        &self,
-        _archive: &ArchiveResponse,
-        _key: ArtifactKey,
-        _resolver: &dyn RelocationResolver,
-    ) -> Option<Box<dyn MappedArtifact>> {
-        None
-    }
+    fn start_worker(self: &Arc<Self>) {}
 
     fn find_mapped(
         &self,
@@ -32,42 +14,42 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     ) -> Option<Box<dyn MappedArtifact>> {
         None
     }
+
+    fn query_archive(
+        &self,
+        _key: ArtifactKey,
+        _resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        None
+    }
+
+    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>);
+
+    fn reject(&self, _key: ArtifactKey, _artifact_digest: Digest) {}
 }
 
 pub struct ClientArtifactCache<C: ArtifactConnector> {
-    shared: Arc<ClientPool<C>>,
-    acquire_wait: Duration,
+    connector: Arc<C>,
 }
 
 impl<C: ArtifactConnector> ClientArtifactCache<C> {
     #[must_use]
     pub fn new(connector: C) -> Self {
-        Self {
-            shared: Arc::new(ClientPool {
-                connector,
-                clients: SpinMutex::new(Vec::new()),
-            }),
-            acquire_wait: DEFAULT_ACQUIRE_WAIT,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_acquire_wait(mut self, wait: Duration) -> Self {
-        self.acquire_wait = wait;
-        self
+        let connector = Arc::new(connector);
+        connector.start_worker();
+        Self { connector }
     }
 
     #[must_use]
     pub fn connector(&self) -> &C {
-        &self.shared.connector
+        &self.connector
     }
 }
 
 impl<C: ArtifactConnector> Clone for ClientArtifactCache<C> {
     fn clone(&self) -> Self {
         Self {
-            shared: Arc::clone(&self.shared),
-            acquire_wait: self.acquire_wait,
+            connector: Arc::clone(&self.connector),
         }
     }
 }
@@ -75,98 +57,149 @@ impl<C: ArtifactConnector> Clone for ClientArtifactCache<C> {
 impl<C: ArtifactConnector> fmt::Debug for ClientArtifactCache<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientArtifactCache")
-            .field("connector", &self.shared.connector)
-            .field("acquire_wait", &self.acquire_wait)
+            .field("connector", &self.connector)
             .finish()
-    }
-}
-
-struct ClientPool<C: ArtifactConnector> {
-    connector: C,
-    clients: SpinMutex<Vec<CacheClient<C::Stream>>>,
-}
-
-impl<C: ArtifactConnector> ClientPool<C> {
-    fn take(&self, namespace: Digest) -> Option<CacheClient<C::Stream>> {
-        let mut clients = self.clients.lock();
-        if let Some(index) = clients
-            .iter()
-            .position(|client| client.namespace() == namespace)
-        {
-            return Some(clients.swap_remove(index));
-        }
-        drop(clients);
-        self.connector.connect(namespace)
-    }
-
-    fn put(&self, client: CacheClient<C::Stream>) {
-        let mut clients = self.clients.lock();
-        if clients.len() < MAX_IDLE_CONNECTIONS {
-            clients.push(client);
-        }
     }
 }
 
 impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
     fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
-        if let Some(artifact) = self.shared.connector.find_mapped(key, resolver) {
+        if let Some(artifact) = self.connector.find_mapped(key, resolver) {
             return ArtifactAcquire::Mapped(artifact);
         }
-        let Some(client) = self.shared.take(key.namespace.digest()) else {
-            return ArtifactAcquire::Unavailable;
-        };
-        match client.acquire_owned(key, self.acquire_wait) {
-            Ok(OwnedAcquireResult::Archive { archive, client }) => {
-                self.shared.put(client);
-                self.shared
-                    .connector
-                    .map_archive(&archive, key, resolver)
-                    .map(ArtifactAcquire::Mapped)
-                    .unwrap_or(ArtifactAcquire::Unavailable)
-            }
-            Ok(OwnedAcquireResult::Lease(lease)) => {
-                ArtifactAcquire::Lease(Box::new(ClientArtifactLease {
-                    lease,
-                    shared: Arc::clone(&self.shared),
-                }))
-            }
-            Ok(OwnedAcquireResult::Pending { client, .. }) => {
-                self.shared.put(client);
-                ArtifactAcquire::Unavailable
-            }
-            Err(_) => ArtifactAcquire::Unavailable,
+        if let Some(artifact) = self.connector.query_archive(key, resolver) {
+            return ArtifactAcquire::Mapped(artifact);
         }
+        ArtifactAcquire::Lease(Box::new(LocalArtifactLease {
+            connector: Arc::clone(&self.connector),
+            key,
+        }))
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
-        let Some(mut client) = self.shared.take(key.namespace.digest()) else {
-            return;
-        };
-        if client.reject(key, artifact_digest).is_ok() {
-            self.shared.put(client);
-        }
+        self.connector.reject(key, artifact_digest);
     }
 }
 
-struct ClientArtifactLease<C: ArtifactConnector> {
-    lease: OwnedCacheLease<C::Stream>,
-    shared: Arc<ClientPool<C>>,
+struct LocalArtifactLease<C: ArtifactConnector> {
+    connector: Arc<C>,
+    key: ArtifactKey,
 }
 
-impl<C: ArtifactConnector> fmt::Debug for ClientArtifactLease<C> {
+impl<C: ArtifactConnector> fmt::Debug for LocalArtifactLease<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClientArtifactLease")
-            .field("key", &self.lease.key())
-            .field("ttl", &self.lease.ttl())
+        f.debug_struct("LocalArtifactLease")
+            .field("key", &self.key.digest())
             .finish()
     }
 }
 
-impl<C: ArtifactConnector + 'static> ArtifactLease for ClientArtifactLease<C> {
+impl<C: ArtifactConnector + 'static> ArtifactLease for LocalArtifactLease<C> {
     fn publish(self: Box<Self>, artifact: Vec<u8>) {
-        let Self { lease, shared } = *self;
-        if let Ok((_stored, client)) = lease.publish_reusable(artifact) {
-            shared.put(client);
+        self.connector.enqueue(self.key, artifact);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use code_cache::{
+        ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
+        ArtifactNamespace, GuestMode, RelocationResolver,
+    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use runtime::artifact_cache::ArtifactAcquire;
+    use runtime::sync::SpinMutex;
+
+    #[derive(Debug)]
+    struct TestConnector {
+        queries: AtomicUsize,
+        publications: SpinMutex<Vec<(ArtifactKey, Vec<u8>)>>,
+    }
+
+    impl Default for TestConnector {
+        fn default() -> Self {
+            Self {
+                queries: AtomicUsize::new(0),
+                publications: SpinMutex::new(Vec::new()),
+            }
         }
+    }
+
+    fn key() -> ArtifactKey {
+        ArtifactKey {
+            namespace: ArtifactNamespace {
+                engine_build: Digest::hash(b"build"),
+                backend_abi: Digest::hash(b"abi"),
+                translation_profile: Digest::hash(b"profile"),
+                required_host_features: 0,
+                guest_mode: GuestMode::X86_64,
+            },
+            image: Digest::hash(b"image"),
+            entry_rva: 0x100,
+            compile: ArtifactCompileKey {
+                domain: ArtifactDomainKey {
+                    environment: 1,
+                    extent: ArtifactExecutionExtent::Block,
+                    backend_profile: 2,
+                    guest_profile: 3,
+                },
+                context: 4,
+                instruction_limit: 5000,
+                block_limit: 256,
+                single_instruction: false,
+                record_source_map: false,
+                code_validation: ArtifactCodeValidation::None,
+            },
+            guest_code: Digest::hash(b"guest"),
+            guest_len: 8,
+        }
+    }
+
+    impl ArtifactConnector for TestConnector {
+        fn query_archive(
+            &self,
+            _key: ArtifactKey,
+            _resolver: &dyn RelocationResolver,
+        ) -> Option<Box<dyn MappedArtifact>> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
+        fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+            self.publications.lock().push((key, artifact));
+        }
+    }
+
+    struct TestResolver;
+
+    impl RelocationResolver for TestResolver {
+        fn primary_image_base(&self) -> u64 {
+            0
+        }
+
+        fn image_base(&self, _image: Digest) -> Option<u64> {
+            None
+        }
+
+        fn shared_code_base(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn missing_artifact_compiles_locally_and_queues_publication() {
+        let cache = ClientArtifactCache::new(TestConnector::default());
+        let key = key();
+        let lease = match cache.acquire(key, &TestResolver) {
+            ArtifactAcquire::Lease(lease) => lease,
+            other => panic!("expected local compile lease, got {other:?}"),
+        };
+        lease.publish(vec![1, 2, 3]);
+        assert_eq!(cache.connector.queries.load(Ordering::Relaxed), 1);
+        let publications = cache.connector.publications.lock();
+        assert_eq!(publications.len(), 1);
+        assert_eq!(publications[0].0, key);
+        assert_eq!(publications[0].1, [1, 2, 3]);
     }
 }

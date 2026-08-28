@@ -9,7 +9,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{ArtifactKey, Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -50,19 +50,16 @@ impl<T: Write> CacheWrite for T {
 #[repr(u16)]
 pub enum MessageKind {
     Hello = 1,
-    Acquire = 2,
-    Publish = 3,
-    Abort = 4,
-    Stats = 5,
-    Reject = 6,
+    LookupImage = 2,
+    PublishBatch = 3,
+    Stats = 4,
+    Reject = 5,
     HelloOk = 0x101,
     Archive = 0x102,
-    Lease = 0x103,
-    Pending = 0x104,
-    Stored = 0x105,
-    StatsResult = 0x106,
-    Aborted = 0x107,
-    Rejected = 0x108,
+    ImageMissing = 0x103,
+    BatchAccepted = 0x104,
+    StatsResult = 0x105,
+    Rejected = 0x106,
     Error = 0x1ff,
 }
 
@@ -70,19 +67,16 @@ impl MessageKind {
     fn decode(raw: u16) -> Option<Self> {
         Some(match raw {
             1 => Self::Hello,
-            2 => Self::Acquire,
-            3 => Self::Publish,
-            4 => Self::Abort,
-            5 => Self::Stats,
-            6 => Self::Reject,
+            2 => Self::LookupImage,
+            3 => Self::PublishBatch,
+            4 => Self::Stats,
+            5 => Self::Reject,
             0x101 => Self::HelloOk,
             0x102 => Self::Archive,
-            0x103 => Self::Lease,
-            0x104 => Self::Pending,
-            0x105 => Self::Stored,
-            0x106 => Self::StatsResult,
-            0x107 => Self::Aborted,
-            0x108 => Self::Rejected,
+            0x103 => Self::ImageMissing,
+            0x104 => Self::BatchAccepted,
+            0x105 => Self::StatsResult,
+            0x106 => Self::Rejected,
             0x1ff => Self::Error,
             _ => return None,
         })
@@ -260,27 +254,30 @@ pub struct HelloResponse {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct AcquireRequest {
-    pub key: ArtifactKey,
-    pub wait_ms: u32,
+pub struct LookupImageRequest {
+    pub image: Digest,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PublishRequest {
+pub struct BatchArtifact {
     pub key: ArtifactKey,
-    pub lease: [u8; 16],
     pub artifact_digest: Digest,
     pub artifact: Vec<u8>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct AbortRequest {
-    pub key: Digest,
-    pub lease: [u8; 16],
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishBatchRequest {
+    pub artifacts: Vec<BatchArtifact>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
-pub struct AbortResponse;
+pub struct ImageMissingResponse;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PublishBatchResponse {
+    pub accepted: u32,
+    pub artifact_bytes: u64,
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RejectRequest {
@@ -334,37 +331,17 @@ struct ArchiveResponseHeader {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct LeaseResponse {
-    pub lease: [u8; 16],
-    pub ttl_ms: u32,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct PendingResponse {
-    pub retry_after_ms: u32,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct StoredResponse {
-    pub artifact_digest: Digest,
-    pub artifact_len: u64,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct StatsResponse {
-    pub hits: u64,
-    pub memory_hits: u64,
-    pub disk_hits: u64,
-    pub misses: u64,
-    pub leases: u64,
-    pub waited_acquires: u64,
-    pub wait_cycles: u64,
-    pub pending: u64,
-    pub stores: u64,
-    pub persisted_stores: u64,
+    pub image_hits: u64,
+    pub resident_image_hits: u64,
+    pub built_image_hits: u64,
+    pub image_misses: u64,
+    pub publish_batches: u64,
+    pub published_artifacts: u64,
+    pub persisted_artifacts: u64,
     pub persistence_failures: u64,
-    pub store_queue_drops: u64,
-    pub bytes: u64,
+    pub queue_drops: u64,
+    pub artifact_bytes: u64,
     pub reject_requests: u64,
     pub rejected_artifacts: u64,
     pub rejected_store_jobs: u64,
@@ -375,10 +352,9 @@ pub struct StatsResponse {
 pub enum ErrorCode {
     InvalidRequest = 1,
     UnsupportedNamespace = 2,
-    LeaseMismatch = 3,
-    DigestMismatch = 4,
-    StoreFailure = 5,
-    Internal = 6,
+    DigestMismatch = 3,
+    StoreFailure = 4,
+    Internal = 5,
 }
 
 impl ErrorCode {
@@ -386,10 +362,9 @@ impl ErrorCode {
         Some(match raw {
             1 => Self::InvalidRequest,
             2 => Self::UnsupportedNamespace,
-            3 => Self::LeaseMismatch,
-            4 => Self::DigestMismatch,
-            5 => Self::StoreFailure,
-            6 => Self::Internal,
+            3 => Self::DigestMismatch,
+            4 => Self::StoreFailure,
+            5 => Self::Internal,
             _ => return None,
         })
     }
@@ -437,76 +412,93 @@ macro_rules! empty_message {
     };
 }
 
-empty_message!(AbortResponse, MessageKind::Aborted);
+empty_message!(ImageMissingResponse, MessageKind::ImageMissing);
 empty_message!(StatsRequest, MessageKind::Stats);
 
-impl MessagePayload for AcquireRequest {
-    const KIND: MessageKind = MessageKind::Acquire;
+impl MessagePayload for LookupImageRequest {
+    const KIND: MessageKind = MessageKind::LookupImage;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(ArtifactKey::ENCODED_LEN + 4);
-        output.extend_from_slice(&self.key.encode());
-        output.extend_from_slice(&self.wait_ms.to_le_bytes());
-        Ok(output)
+        Ok(self.image.as_bytes().to_vec())
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let mut cursor = Cursor::new(bytes);
-        let key = ArtifactKey::decode(cursor.bytes(ArtifactKey::ENCODED_LEN)?)
-            .ok_or(ProtocolError::InvalidPayload)?;
-        let wait_ms = cursor.u32()?;
-        cursor.finish()?;
-        Ok(Self { key, wait_ms })
-    }
-}
-
-impl MessagePayload for PublishRequest {
-    const KIND: MessageKind = MessageKind::Publish;
-    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let overhead = ArtifactKey::ENCODED_LEN + 16 + Digest::LEN + 4;
-        if self.artifact.len() > MAX_PAYLOAD_LEN - overhead {
-            return Err(ProtocolError::PayloadTooLarge(u32::MAX));
-        }
-        let len = u32::try_from(self.artifact.len())
-            .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
-        let mut output = Vec::with_capacity(overhead + self.artifact.len());
-        output.extend_from_slice(&self.key.encode());
-        output.extend_from_slice(&self.lease);
-        output.extend_from_slice(self.artifact_digest.as_bytes());
-        output.extend_from_slice(&len.to_le_bytes());
-        output.extend_from_slice(&self.artifact);
-        Ok(output)
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let mut cursor = Cursor::new(bytes);
-        let key = ArtifactKey::decode(cursor.bytes(ArtifactKey::ENCODED_LEN)?)
-            .ok_or(ProtocolError::InvalidPayload)?;
-        let lease = cursor.array::<16>()?;
-        let artifact_digest = cursor.digest()?;
-        let len = cursor.u32()? as usize;
-        let artifact = cursor.bytes(len)?.to_vec();
-        cursor.finish()?;
         Ok(Self {
-            key,
-            lease,
-            artifact_digest,
-            artifact,
+            image: digest_from_slice(bytes)?,
         })
     }
 }
 
-impl MessagePayload for AbortRequest {
-    const KIND: MessageKind = MessageKind::Abort;
+impl MessagePayload for PublishBatchRequest {
+    const KIND: MessageKind = MessageKind::PublishBatch;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(Digest::LEN + 16);
-        output.extend_from_slice(self.key.as_bytes());
-        output.extend_from_slice(&self.lease);
+        let count = u32::try_from(self.artifacts.len())
+            .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
+        let fixed = ArtifactKey::ENCODED_LEN + Digest::LEN + 4;
+        let mut total = 4usize;
+        for artifact in &self.artifacts {
+            total = total
+                .checked_add(fixed)
+                .and_then(|len| len.checked_add(artifact.artifact.len()))
+                .ok_or(ProtocolError::PayloadTooLarge(u32::MAX))?;
+        }
+        if total > MAX_PAYLOAD_LEN {
+            return Err(ProtocolError::PayloadTooLarge(u32::MAX));
+        }
+        let mut output = Vec::with_capacity(total);
+        output.extend_from_slice(&count.to_le_bytes());
+        for artifact in &self.artifacts {
+            let len = u32::try_from(artifact.artifact.len())
+                .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
+            output.extend_from_slice(&artifact.key.encode());
+            output.extend_from_slice(artifact.artifact_digest.as_bytes());
+            output.extend_from_slice(&len.to_le_bytes());
+            output.extend_from_slice(&artifact.artifact);
+        }
         Ok(output)
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut cursor = Cursor::new(bytes);
-        let key = cursor.digest()?;
-        let lease = cursor.array::<16>()?;
+        let count = cursor.u32()? as usize;
+        let minimum = count
+            .checked_mul(ArtifactKey::ENCODED_LEN + Digest::LEN + 4)
+            .ok_or(ProtocolError::InvalidPayload)?;
+        if minimum > bytes.len().saturating_sub(4) {
+            return Err(ProtocolError::InvalidPayload);
+        }
+        let mut artifacts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = ArtifactKey::decode(cursor.bytes(ArtifactKey::ENCODED_LEN)?)
+                .ok_or(ProtocolError::InvalidPayload)?;
+            let artifact_digest = cursor.digest()?;
+            let len = cursor.u32()? as usize;
+            let artifact = cursor.bytes(len)?.to_vec();
+            artifacts.push(BatchArtifact {
+                key,
+                artifact_digest,
+                artifact,
+            });
+        }
         cursor.finish()?;
-        Ok(Self { key, lease })
+        Ok(Self { artifacts })
+    }
+}
+
+impl MessagePayload for PublishBatchResponse {
+    const KIND: MessageKind = MessageKind::BatchAccepted;
+    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut output = Vec::with_capacity(12);
+        output.extend_from_slice(&self.accepted.to_le_bytes());
+        output.extend_from_slice(&self.artifact_bytes.to_le_bytes());
+        Ok(output)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut cursor = Cursor::new(bytes);
+        let accepted = cursor.u32()?;
+        let artifact_bytes = cursor.u64()?;
+        cursor.finish()?;
+        Ok(Self {
+            accepted,
+            artifact_bytes,
+        })
     }
 }
 
@@ -592,74 +584,21 @@ impl MessagePayload for ArchiveResponse {
     }
 }
 
-impl MessagePayload for LeaseResponse {
-    const KIND: MessageKind = MessageKind::Lease;
-    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(20);
-        output.extend_from_slice(&self.lease);
-        output.extend_from_slice(&self.ttl_ms.to_le_bytes());
-        Ok(output)
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let mut cursor = Cursor::new(bytes);
-        let lease = cursor.array::<16>()?;
-        let ttl_ms = cursor.u32()?;
-        cursor.finish()?;
-        Ok(Self { lease, ttl_ms })
-    }
-}
-
-impl MessagePayload for PendingResponse {
-    const KIND: MessageKind = MessageKind::Pending;
-    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        Ok(self.retry_after_ms.to_le_bytes().to_vec())
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let mut cursor = Cursor::new(bytes);
-        let retry_after_ms = cursor.u32()?;
-        cursor.finish()?;
-        Ok(Self { retry_after_ms })
-    }
-}
-
-impl MessagePayload for StoredResponse {
-    const KIND: MessageKind = MessageKind::Stored;
-    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(40);
-        output.extend_from_slice(self.artifact_digest.as_bytes());
-        output.extend_from_slice(&self.artifact_len.to_le_bytes());
-        Ok(output)
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let mut cursor = Cursor::new(bytes);
-        let artifact_digest = cursor.digest()?;
-        let artifact_len = cursor.u64()?;
-        cursor.finish()?;
-        Ok(Self {
-            artifact_digest,
-            artifact_len,
-        })
-    }
-}
-
 impl MessagePayload for StatsResponse {
     const KIND: MessageKind = MessageKind::StatsResult;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         let mut output = Vec::with_capacity(128);
         for value in [
-            self.hits,
-            self.memory_hits,
-            self.disk_hits,
-            self.misses,
-            self.leases,
-            self.waited_acquires,
-            self.wait_cycles,
-            self.pending,
-            self.stores,
-            self.persisted_stores,
+            self.image_hits,
+            self.resident_image_hits,
+            self.built_image_hits,
+            self.image_misses,
+            self.publish_batches,
+            self.published_artifacts,
+            self.persisted_artifacts,
             self.persistence_failures,
-            self.store_queue_drops,
-            self.bytes,
+            self.queue_drops,
+            self.artifact_bytes,
             self.reject_requests,
             self.rejected_artifacts,
             self.rejected_store_jobs,
@@ -671,19 +610,16 @@ impl MessagePayload for StatsResponse {
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut cursor = Cursor::new(bytes);
         let result = Self {
-            hits: cursor.u64()?,
-            memory_hits: cursor.u64()?,
-            disk_hits: cursor.u64()?,
-            misses: cursor.u64()?,
-            leases: cursor.u64()?,
-            waited_acquires: cursor.u64()?,
-            wait_cycles: cursor.u64()?,
-            pending: cursor.u64()?,
-            stores: cursor.u64()?,
-            persisted_stores: cursor.u64()?,
+            image_hits: cursor.u64()?,
+            resident_image_hits: cursor.u64()?,
+            built_image_hits: cursor.u64()?,
+            image_misses: cursor.u64()?,
+            publish_batches: cursor.u64()?,
+            published_artifacts: cursor.u64()?,
+            persisted_artifacts: cursor.u64()?,
             persistence_failures: cursor.u64()?,
-            store_queue_drops: cursor.u64()?,
-            bytes: cursor.u64()?,
+            queue_drops: cursor.u64()?,
+            artifact_bytes: cursor.u64()?,
             reject_requests: cursor.u64()?,
             rejected_artifacts: cursor.u64()?,
             rejected_store_jobs: cursor.u64()?,
@@ -803,9 +739,8 @@ mod tests {
 
     #[test]
     fn frame_round_trips_over_stream() {
-        let frame = match (AcquireRequest {
-            key: crate::key::test_artifact_key(b"namespace", b"key"),
-            wait_ms: 25,
+        let frame = match (LookupImageRequest {
+            image: Digest::hash(b"image"),
         })
         .to_frame(9)
         {
@@ -825,15 +760,19 @@ mod tests {
 
     #[test]
     fn payloads_round_trip() {
-        round_trip(&AcquireRequest {
-            key: crate::key::test_artifact_key(b"namespace", b"key"),
-            wait_ms: 500,
+        round_trip(&LookupImageRequest {
+            image: Digest::hash(b"image"),
         });
-        round_trip(&PublishRequest {
-            key: crate::key::test_artifact_key(b"namespace", b"key"),
-            lease: [7; 16],
-            artifact_digest: Digest::hash(b"artifact"),
-            artifact: b"artifact".to_vec(),
+        round_trip(&PublishBatchRequest {
+            artifacts: vec![BatchArtifact {
+                key: crate::key::test_artifact_key(b"namespace", b"key"),
+                artifact_digest: Digest::hash(b"artifact"),
+                artifact: b"artifact".to_vec(),
+            }],
+        });
+        round_trip(&PublishBatchResponse {
+            accepted: 3,
+            artifact_bytes: 4096,
         });
         round_trip(&ArchiveResponse {
             access: ArchiveAccess::File,
@@ -843,22 +782,19 @@ mod tests {
             location: b"/tmp/archive.c86i".to_vec(),
         });
         round_trip(&StatsResponse {
-            hits: 1,
-            memory_hits: 2,
-            disk_hits: 3,
-            misses: 4,
-            leases: 5,
-            waited_acquires: 6,
-            wait_cycles: 7,
-            pending: 8,
-            stores: 9,
-            persisted_stores: 10,
-            persistence_failures: 11,
-            store_queue_drops: 12,
-            bytes: 13,
-            reject_requests: 14,
-            rejected_artifacts: 15,
-            rejected_store_jobs: 16,
+            image_hits: 1,
+            resident_image_hits: 2,
+            built_image_hits: 3,
+            image_misses: 4,
+            publish_batches: 5,
+            published_artifacts: 6,
+            persisted_artifacts: 7,
+            persistence_failures: 8,
+            queue_drops: 9,
+            artifact_bytes: 10,
+            reject_requests: 11,
+            rejected_artifacts: 12,
+            rejected_store_jobs: 13,
         });
         round_trip(&RejectRequest {
             key: crate::key::test_artifact_key(b"namespace", b"key"),
@@ -869,21 +805,24 @@ mod tests {
 
     #[test]
     fn decoder_rejects_truncation_and_trailing_bytes() {
-        let value = AcquireRequest {
-            key: crate::key::test_artifact_key(b"namespace", b"key"),
-            wait_ms: 10,
+        let value = PublishBatchRequest {
+            artifacts: vec![BatchArtifact {
+                key: crate::key::test_artifact_key(b"namespace", b"key"),
+                artifact_digest: Digest::hash(b"artifact"),
+                artifact: b"artifact".to_vec(),
+            }],
         };
         let mut encoded = match value.encode() {
             Ok(encoded) => encoded,
             Err(error) => panic!("encode failed: {error}"),
         };
         assert!(matches!(
-            AcquireRequest::decode(&encoded[..encoded.len() - 1]),
+            PublishBatchRequest::decode(&encoded[..encoded.len() - 1]),
             Err(ProtocolError::InvalidPayload)
         ));
         encoded.push(0);
         assert!(matches!(
-            AcquireRequest::decode(&encoded),
+            PublishBatchRequest::decode(&encoded),
             Err(ProtocolError::TrailingPayload)
         ));
     }
@@ -891,7 +830,7 @@ mod tests {
     #[test]
     fn header_rejects_bad_magic_version_and_oversize() {
         let header = FrameHeader {
-            kind: MessageKind::Acquire,
+            kind: MessageKind::LookupImage,
             request_id: 1,
             payload_len: 0,
             flags: 0,

@@ -404,6 +404,64 @@ pub(crate) fn create_named_event(name: &[u16]) -> Option<OwnedHandle> {
     (status >= 0 && !handle.is_null()).then_some(OwnedHandle(handle))
 }
 
+pub(crate) fn create_event() -> Option<OwnedHandle> {
+    const EVENT_ALL_ACCESS: u32 = 0x001f_0003;
+    const NOTIFICATION_EVENT: u32 = 0;
+
+    let mut handle = ptr::null_mut();
+    let status = unsafe {
+        NtCreateEvent(
+            &mut handle,
+            EVENT_ALL_ACCESS,
+            ptr::null(),
+            NOTIFICATION_EVENT,
+            0,
+        )
+    };
+    (status >= 0 && !handle.is_null()).then_some(OwnedHandle(handle))
+}
+
+pub(crate) fn set_event(event: &OwnedHandle) -> bool {
+    unsafe { NtSetEvent(event.raw(), ptr::null_mut()) >= 0 }
+}
+
+pub(crate) fn wait_for_event(event: &OwnedHandle) -> bool {
+    unsafe { NtWaitForSingleObject(event.raw(), 0, ptr::null()) >= 0 }
+}
+
+pub(crate) fn delay(milliseconds: u32) {
+    let interval = -i64::from(milliseconds).saturating_mul(10_000);
+    unsafe {
+        NtDelayExecution(0, &interval);
+    }
+}
+
+pub(crate) fn spawn_thread(
+    start: unsafe extern "system" fn(*mut c_void) -> u32,
+    context: *mut c_void,
+) -> bool {
+    let mut thread = ptr::null_mut();
+    let status = unsafe {
+        RtlCreateUserThread(
+            CURRENT_PROCESS,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            start as *const c_void,
+            context,
+            &mut thread,
+            ptr::null_mut(),
+        )
+    };
+    if status < 0 || thread.is_null() {
+        return false;
+    }
+    close_handle(thread);
+    true
+}
+
 pub(crate) fn current_session_id() -> Option<u32> {
     const PROCESS_SESSION_INFORMATION: u32 = 24;
 
@@ -964,7 +1022,11 @@ pub struct ThreadInfo {
     pub id: usize,
 }
 
+#[derive(Debug)]
 pub struct OwnedHandle(*mut c_void);
+
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
     pub fn raw(&self) -> *mut c_void {
@@ -1752,6 +1814,7 @@ unsafe extern "system" {
         event_type: u32,
         initial_state: u8,
     ) -> i32;
+    fn NtSetEvent(event: *mut c_void, previous_state: *mut i32) -> i32;
     fn NtResetEvent(event: *mut c_void, previous_state: *mut i32) -> i32;
     fn NtCreateMutant(
         mutant: *mut *mut c_void,
@@ -1761,6 +1824,7 @@ unsafe extern "system" {
     ) -> i32;
     fn NtReleaseMutant(mutant: *mut c_void, previous_count: *mut i32) -> i32;
     fn NtWaitForSingleObject(handle: *mut c_void, alertable: u8, timeout: *const i64) -> i32;
+    fn NtDelayExecution(alertable: u8, delay_interval: *const i64) -> i32;
     fn NtWaitForMultipleObjects(
         count: u32,
         handles: *const *mut c_void,
@@ -1808,6 +1872,18 @@ unsafe extern "system" {
         debug_port: *mut c_void,
         token: *mut c_void,
         information: *mut RtlUserProcessInformation,
+    ) -> i32;
+    fn RtlCreateUserThread(
+        process: *mut c_void,
+        security: *mut c_void,
+        create_suspended: u8,
+        stack_zero_bits: usize,
+        stack_reserve: usize,
+        stack_commit: usize,
+        start_address: *const c_void,
+        start_parameter: *mut c_void,
+        thread: *mut *mut c_void,
+        client_id: *mut ClientId,
     ) -> i32;
     fn NtResumeThread(thread: *mut c_void, previous_count: *mut u32) -> i32;
     fn NtFreeVirtualMemory(

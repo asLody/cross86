@@ -102,23 +102,20 @@ fn print_stats(endpoint: &std::path::Path) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let stats = client.stats().map_err(|error| error.to_string())?;
     println!(
-        "hits={} memory_hits={} disk_hits={} misses={} leases={} waited_acquires={} \
-         wait_cycles={} pending={} stores={} persisted_stores={} persistence_failures={} \
-         store_queue_drops={} bytes={} reject_requests={} rejected_artifacts={} \
+        "image_hits={} resident_image_hits={} built_image_hits={} image_misses={} \
+         publish_batches={} published_artifacts={} persisted_artifacts={} \
+         persistence_failures={} queue_drops={} artifact_bytes={} reject_requests={} rejected_artifacts={} \
          rejected_store_jobs={}",
-        stats.hits,
-        stats.memory_hits,
-        stats.disk_hits,
-        stats.misses,
-        stats.leases,
-        stats.waited_acquires,
-        stats.wait_cycles,
-        stats.pending,
-        stats.stores,
-        stats.persisted_stores,
+        stats.image_hits,
+        stats.resident_image_hits,
+        stats.built_image_hits,
+        stats.image_misses,
+        stats.publish_batches,
+        stats.published_artifacts,
+        stats.persisted_artifacts,
         stats.persistence_failures,
-        stats.store_queue_drops,
-        stats.bytes,
+        stats.queue_drops,
+        stats.artifact_bytes,
         stats.reject_requests,
         stats.rejected_artifacts,
         stats.rejected_store_jobs
