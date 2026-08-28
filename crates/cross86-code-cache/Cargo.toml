@@ -27,5 +27,10 @@ name = "cross86-cache-service"
 path = "src/bin/cross86-cache-service.rs"
 required-features = ["std"]
 
+[[bin]]
+name = "cross86-cache-bench"
+path = "src/bin/cross86-cache-bench.rs"
+required-features = ["std"]
+
 [lints]
 workspace = true

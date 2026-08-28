@@ -1,0 +1,457 @@
+//! Multi-process benchmark for the cross86 artifact cache service.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use cross86_code_cache::{CacheClient, Digest, OwnedAcquireResult, StatsResponse};
+
+#[cfg(unix)]
+type BenchStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type BenchStream = std::fs::File;
+
+const DEFAULT_PROCESSES: usize = 8;
+const DEFAULT_KEYS: usize = 128;
+const DEFAULT_COMPILE_MS: u64 = 2;
+const DEFAULT_ARTIFACT_BYTES: usize = 4096;
+const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
+const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("cross86-cache-bench: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let options = Options::parse(env::args().skip(1))?;
+    if options.help {
+        print_help();
+        return Ok(());
+    }
+    if options.child {
+        return run_child(&options);
+    }
+    run_parent(&options)
+}
+
+#[derive(Clone, Debug)]
+struct Options {
+    child: bool,
+    help: bool,
+    endpoint: Option<PathBuf>,
+    namespace: Option<Digest>,
+    child_index: usize,
+    processes: usize,
+    keys: usize,
+    compile_ms: u64,
+    artifact_bytes: usize,
+}
+
+impl Options {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut options = Self {
+            child: false,
+            help: false,
+            endpoint: None,
+            namespace: None,
+            child_index: 0,
+            processes: DEFAULT_PROCESSES,
+            keys: DEFAULT_KEYS,
+            compile_ms: DEFAULT_COMPILE_MS,
+            artifact_bytes: DEFAULT_ARTIFACT_BYTES,
+        };
+        let mut args = args.peekable();
+        while let Some(argument) = args.next() {
+            match argument.as_str() {
+                "--child" => options.child = true,
+                "--help" | "-h" => options.help = true,
+                "--endpoint" => options.endpoint = Some(PathBuf::from(next(&mut args, &argument)?)),
+                "--namespace" => {
+                    options.namespace = Some(parse_digest(&next(&mut args, &argument)?)?)
+                }
+                "--child-index" => options.child_index = parse(&mut args, &argument)?,
+                "--processes" => options.processes = parse(&mut args, &argument)?,
+                "--keys" => options.keys = parse(&mut args, &argument)?,
+                "--compile-ms" => options.compile_ms = parse(&mut args, &argument)?,
+                "--artifact-bytes" => options.artifact_bytes = parse(&mut args, &argument)?,
+                _ => return Err(format!("unknown argument: {argument}")),
+            }
+        }
+        if options.processes == 0 || options.keys == 0 || options.artifact_bytes == 0 {
+            return Err("processes, keys, and artifact bytes must be non-zero".to_owned());
+        }
+        Ok(options)
+    }
+}
+
+fn next(args: &mut impl Iterator<Item = String>, option: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("{option} requires a value"))
+}
+
+fn parse<T: core::str::FromStr>(
+    args: &mut impl Iterator<Item = String>,
+    option: &str,
+) -> Result<T, String> {
+    next(args, option)?
+        .parse()
+        .map_err(|_| format!("invalid value for {option}"))
+}
+
+fn print_help() {
+    println!(
+        "usage: cross86-cache-bench [--processes N] [--keys N] \
+         [--compile-ms N] [--artifact-bytes N]"
+    );
+}
+
+fn run_parent(options: &Options) -> Result<(), String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let namespace = Digest::hash(format!("cross86-cache-bench-{nonce}").as_bytes());
+    let root = env::temp_dir().join(format!(
+        "cross86-cache-bench-{}-{nonce}",
+        std::process::id()
+    ));
+    let endpoint = benchmark_endpoint(nonce);
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let mut service = ServiceGuard::start(&root, &endpoint, namespace)?;
+
+    let before = read_stats(&endpoint, namespace)?;
+    let cold_time = run_phase(options, &endpoint, namespace)?;
+    let after_cold = read_stats(&endpoint, namespace)?;
+    let hot_time = run_phase(options, &endpoint, namespace)?;
+    let after_hot = read_stats(&endpoint, namespace)?;
+    let cold = StatsResponse::difference(after_cold, before);
+    let hot = StatsResponse::difference(after_hot, after_cold);
+
+    validate_results(options, cold, hot)?;
+    print_results(options, cold_time, hot_time, cold, hot);
+    service.stop();
+    Ok(())
+}
+
+fn run_phase(options: &Options, endpoint: &Path, namespace: Digest) -> Result<Duration, String> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let namespace = digest_text(namespace);
+    let start = Instant::now();
+    let mut children = Vec::with_capacity(options.processes);
+    for child_index in 0..options.processes {
+        let child = Command::new(&executable)
+            .arg("--child")
+            .arg("--endpoint")
+            .arg(endpoint)
+            .arg("--namespace")
+            .arg(&namespace)
+            .arg("--child-index")
+            .arg(child_index.to_string())
+            .arg("--keys")
+            .arg(options.keys.to_string())
+            .arg("--compile-ms")
+            .arg(options.compile_ms.to_string())
+            .arg("--artifact-bytes")
+            .arg(options.artifact_bytes.to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("failed to start benchmark child: {error}"))?;
+        children.push(child);
+    }
+    for mut child in children {
+        let status = child
+            .wait()
+            .map_err(|error| format!("failed to wait for benchmark child: {error}"))?;
+        if !status.success() {
+            return Err(format!("benchmark child exited with {status}"));
+        }
+    }
+    Ok(start.elapsed())
+}
+
+fn run_child(options: &Options) -> Result<(), String> {
+    let endpoint = options
+        .endpoint
+        .as_deref()
+        .ok_or_else(|| "child requires --endpoint".to_owned())?;
+    let namespace = options
+        .namespace
+        .ok_or_else(|| "child requires --namespace".to_owned())?;
+    let mut client = connect(endpoint, namespace)?;
+    for offset in 0..options.keys {
+        let index = (offset + options.child_index) % options.keys;
+        let key = benchmark_key(namespace, index);
+        loop {
+            let expected = benchmark_artifact(namespace, index, options.artifact_bytes);
+            match client
+                .acquire_owned(key, ACQUIRE_WAIT)
+                .map_err(|error| error.to_string())?
+            {
+                OwnedAcquireResult::Hit {
+                    artifact,
+                    client: returned,
+                } => {
+                    if artifact.bytes != expected {
+                        return Err(format!("artifact mismatch for key {index}"));
+                    }
+                    client = returned;
+                    break;
+                }
+                OwnedAcquireResult::Lease(lease) => {
+                    thread::sleep(Duration::from_millis(options.compile_ms));
+                    let (_, returned) = lease
+                        .publish_reusable(expected)
+                        .map_err(|error| error.to_string())?;
+                    client = returned;
+                    break;
+                }
+                OwnedAcquireResult::Pending {
+                    retry_after,
+                    client: returned,
+                } => {
+                    client = returned;
+                    thread::sleep(retry_after);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn benchmark_key(namespace: Digest, index: usize) -> Digest {
+    let mut bytes = Vec::with_capacity(Digest::LEN + size_of::<usize>());
+    bytes.extend_from_slice(namespace.as_bytes());
+    bytes.extend_from_slice(&index.to_le_bytes());
+    Digest::hash(&bytes)
+}
+
+fn benchmark_artifact(namespace: Digest, index: usize, len: usize) -> Vec<u8> {
+    let seed = benchmark_key(namespace, index);
+    seed.as_bytes().iter().copied().cycle().take(len).collect()
+}
+
+fn read_stats(endpoint: &Path, namespace: Digest) -> Result<StatsResponse, String> {
+    connect(endpoint, namespace)?
+        .stats()
+        .map_err(|error| error.to_string())
+}
+
+fn validate_results(
+    options: &Options,
+    cold: StatsResponse,
+    hot: StatsResponse,
+) -> Result<(), String> {
+    let expected_hits = (options.processes * options.keys) as u64;
+    if cold.leases != options.keys as u64 || cold.stores != options.keys as u64 {
+        return Err(format!(
+            "cold phase produced {} leases and {} stores for {} keys",
+            cold.leases, cold.stores, options.keys
+        ));
+    }
+    if cold.hits + cold.leases != expected_hits {
+        return Err(format!(
+            "cold phase completed {} hits plus {} leases, expected {expected_hits}",
+            cold.hits, cold.leases
+        ));
+    }
+    if hot.hits != expected_hits || hot.leases != 0 {
+        return Err(format!(
+            "hot phase produced {} hits and {} leases, expected {expected_hits} hits",
+            hot.hits, hot.leases
+        ));
+    }
+    if cold.store_queue_drops != 0 || hot.store_queue_drops != 0 {
+        return Err("asynchronous store queue dropped benchmark artifacts".to_owned());
+    }
+    Ok(())
+}
+
+fn print_results(
+    options: &Options,
+    cold_time: Duration,
+    hot_time: Duration,
+    cold: StatsResponse,
+    hot: StatsResponse,
+) {
+    let uncached_compile_ms =
+        options.processes as u128 * options.keys as u128 * u128::from(options.compile_ms);
+    let cached_compile_ms = u128::from(cold.leases) * u128::from(options.compile_ms);
+    println!("processes={} keys={}", options.processes, options.keys);
+    println!(
+        "cold_ms={:.3} hot_ms={:.3}",
+        cold_time.as_secs_f64() * 1000.0,
+        hot_time.as_secs_f64() * 1000.0
+    );
+    println!(
+        "cold_hits={} cold_leases={} cold_waited={} cold_wait_cycles={}",
+        cold.hits, cold.leases, cold.waited_acquires, cold.wait_cycles
+    );
+    println!(
+        "hot_hits={} hot_memory_hits={} hot_disk_hits={}",
+        hot.hits, hot.memory_hits, hot.disk_hits
+    );
+    println!(
+        "simulated_compile_ms_without_cache={} simulated_compile_ms_with_cache={} saved_ms={}",
+        uncached_compile_ms,
+        cached_compile_ms,
+        uncached_compile_ms.saturating_sub(cached_compile_ms)
+    );
+}
+
+fn connect(endpoint: &Path, namespace: Digest) -> Result<CacheClient<BenchStream>, String> {
+    #[cfg(unix)]
+    {
+        CacheClient::connect(endpoint, namespace).map_err(|error| error.to_string())
+    }
+    #[cfg(windows)]
+    {
+        CacheClient::connect_named_pipe(endpoint, namespace).map_err(|error| error.to_string())
+    }
+}
+
+fn benchmark_endpoint(_nonce: u128) -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(format!("/tmp/c86b-{}-{_nonce:x}.sock", std::process::id()))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(
+            r"\\.\pipe\cross86-cache-bench-{}-{nonce}",
+            std::process::id(),
+            nonce = _nonce
+        ))
+    }
+}
+
+struct ServiceGuard {
+    child: Option<Child>,
+    root: PathBuf,
+    endpoint: PathBuf,
+}
+
+impl ServiceGuard {
+    fn start(root: &Path, endpoint: &Path, namespace: Digest) -> Result<Self, String> {
+        let mut executable = env::current_exe().map_err(|error| error.to_string())?;
+        executable.set_file_name(if cfg!(windows) {
+            "cross86-cache-service.exe"
+        } else {
+            "cross86-cache-service"
+        });
+        let child = Command::new(&executable)
+            .arg("--socket")
+            .arg(endpoint)
+            .arg("--cache-dir")
+            .arg(root.join("artifacts"))
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("failed to start {}: {error}", executable.display()))?;
+        let mut guard = Self {
+            child: Some(child),
+            root: root.to_owned(),
+            endpoint: endpoint.to_owned(),
+        };
+        let deadline = Instant::now() + SERVICE_START_TIMEOUT;
+        loop {
+            if connect(endpoint, namespace).is_ok() {
+                return Ok(guard);
+            }
+            if guard
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+            {
+                return Err("cache service exited during startup".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err("cache service did not become ready".to_owned());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(&self.endpoint);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+trait StatsDifference {
+    fn difference(after: Self, before: Self) -> Self;
+}
+
+impl StatsDifference for StatsResponse {
+    fn difference(after: Self, before: Self) -> Self {
+        Self {
+            hits: after.hits.saturating_sub(before.hits),
+            memory_hits: after.memory_hits.saturating_sub(before.memory_hits),
+            disk_hits: after.disk_hits.saturating_sub(before.disk_hits),
+            misses: after.misses.saturating_sub(before.misses),
+            leases: after.leases.saturating_sub(before.leases),
+            waited_acquires: after.waited_acquires.saturating_sub(before.waited_acquires),
+            wait_cycles: after.wait_cycles.saturating_sub(before.wait_cycles),
+            pending: after.pending.saturating_sub(before.pending),
+            stores: after.stores.saturating_sub(before.stores),
+            store_queue_drops: after
+                .store_queue_drops
+                .saturating_sub(before.store_queue_drops),
+            bytes: after.bytes.saturating_sub(before.bytes),
+        }
+    }
+}
+
+fn digest_text(digest: Digest) -> String {
+    String::from_utf8(digest.to_hex().to_vec()).unwrap_or_else(|_| unreachable!())
+}
+
+fn parse_digest(text: &str) -> Result<Digest, String> {
+    if text.len() != Digest::LEN * 2 {
+        return Err("digest must contain 64 hexadecimal characters".to_owned());
+    }
+    let mut bytes = [0; Digest::LEN];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let offset = index * 2;
+        *byte = u8::from_str_radix(&text[offset..offset + 2], 16)
+            .map_err(|_| "digest contains non-hexadecimal characters".to_owned())?;
+    }
+    Ok(Digest::new(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_text_round_trips() {
+        let digest = Digest::hash(b"benchmark namespace");
+        assert_eq!(parse_digest(&digest_text(digest)), Ok(digest));
+    }
+
+    #[test]
+    fn artifact_generation_is_stable_and_key_specific() {
+        let namespace = Digest::hash(b"namespace");
+        assert_eq!(
+            benchmark_artifact(namespace, 3, 257),
+            benchmark_artifact(namespace, 3, 257)
+        );
+        assert_ne!(
+            benchmark_artifact(namespace, 3, 257),
+            benchmark_artifact(namespace, 4, 257)
+        );
+    }
+}
