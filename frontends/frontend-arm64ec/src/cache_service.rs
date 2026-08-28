@@ -29,7 +29,7 @@ impl ArtifactConnector for NamedPipeConnector {
         if !self.compatible.load(Ordering::Relaxed) {
             return None;
         }
-        let pipe = open_pipe_until(&pipe_path(), 10)?;
+        let pipe = open_service_pipe()?;
         match CacheClient::connect_transport(pipe, namespace) {
             Ok(client) => Some(client),
             Err(error) => {
@@ -89,31 +89,70 @@ fn pipe_path() -> Vec<u16> {
 }
 
 fn ensure_service() -> bool {
-    let pipe = pipe_path();
-    if open_pipe_until(&pipe, 1).is_some() {
+    if open_service_pipe().is_some() {
+        return true;
+    }
+    let Some(_launch_lock) = LaunchLock::acquire() else {
+        return false;
+    };
+    if open_service_pipe().is_some() {
         return true;
     }
     let Some(application) = service_path() else {
         return false;
     };
-    ntdll::spawn_process(&application) && open_pipe_until(&pipe, 2_000).is_some()
+    let event_name = wide_name(&code_cache::windows_ready_event_name());
+    let Some(ready_event) = ntdll::create_named_event(&event_name) else {
+        return false;
+    };
+    if !ntdll::reset_event(&ready_event) {
+        return false;
+    }
+    let Some(service) = ntdll::spawn_process(&application) else {
+        return false;
+    };
+    ntdll::wait_for_either(&ready_event, &service) == Some(0) && open_service_pipe().is_some()
 }
 
-fn open_pipe_until(path: &[u16], milliseconds: u32) -> Option<ntdll::NamedPipe> {
-    const RETRY_INTERVAL_MS: u32 = 10;
+struct LaunchLock(ntdll::OwnedHandle);
 
-    let mut remaining = milliseconds;
-    loop {
-        if let Some(pipe) = ntdll::open_named_pipe(path) {
-            return Some(pipe);
-        }
-        if remaining == 0 {
+impl LaunchLock {
+    fn acquire() -> Option<Self> {
+        let name = wide_name(&code_cache::windows_start_mutex_name());
+        let mutex = ntdll::create_named_mutex(&name)?;
+        if !ntdll::acquire_mutex(&mutex) {
             return None;
         }
-        let delay = remaining.min(RETRY_INTERVAL_MS);
-        ntdll::delay_millis(delay);
-        remaining -= delay;
+        Some(Self(mutex))
     }
+}
+
+impl Drop for LaunchLock {
+    fn drop(&mut self) {
+        ntdll::release_mutex(&self.0);
+    }
+}
+
+fn open_service_pipe() -> Option<ntdll::NamedPipe> {
+    let nt_path = pipe_path();
+    let win32_path = win32_pipe_path();
+    loop {
+        if let Some(pipe) = ntdll::open_named_pipe(&nt_path) {
+            return Some(pipe);
+        }
+        if !ntdll::wait_named_pipe(&win32_path) {
+            return None;
+        }
+    }
+}
+
+fn win32_pipe_path() -> Vec<u16> {
+    let basename = code_cache::windows_pipe_basename();
+    wide_name(&alloc::format!(r"\\.\pipe\{basename}"))
+}
+
+fn wide_name(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain(Some(0)).collect()
 }
 
 fn service_path() -> Option<Vec<u16>> {

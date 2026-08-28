@@ -10,6 +10,8 @@ use std::thread;
 
 #[cfg(unix)]
 use code_cache::default_unix_socket_path;
+#[cfg(windows)]
+use code_cache::windows_ready_event_name;
 use code_cache::{
     CacheClient, CacheService, Digest, PROTOCOL_VERSION, ServiceConfig, default_cache_dir,
 };
@@ -190,7 +192,7 @@ fn run_unix(options: Options) -> io::Result<()> {
 fn run_windows(options: Options) -> io::Result<()> {
     use std::fs::File;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
@@ -201,6 +203,7 @@ fn run_windows(options: Options) -> io::Result<()> {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
     let name = options
         .socket
@@ -208,6 +211,15 @@ fn run_windows(options: Options) -> io::Result<()> {
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<_>>();
+    let ready_name = windows_ready_event_name()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let ready_event = unsafe { CreateEventW(ptr::null(), 1, 0, ready_name.as_ptr()) };
+    if ready_event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ready_event = unsafe { OwnedHandle::from_raw_handle(ready_event as _) };
     let service = Arc::new(
         CacheService::new(ServiceConfig::new(&options.cache_dir))
             .map_err(|error| io::Error::other(error.to_string()))?,
@@ -240,7 +252,13 @@ fn run_windows(options: Options) -> io::Result<()> {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        first_instance = false;
+        if first_instance {
+            first_instance = false;
+            if unsafe { SetEvent(ready_event.as_raw_handle() as _) } == 0 {
+                drop(unsafe { File::from_raw_handle(handle as _) });
+                return Err(io::Error::last_os_error());
+            }
+        }
         let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) } != 0;
         if !connected
             && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)

@@ -304,25 +304,18 @@ pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
     (result >= 0 && !handle.is_null()).then_some(NamedPipe(handle as usize))
 }
 
-pub(crate) fn delay_millis(milliseconds: u32) {
-    let interval = -i64::from(milliseconds) * 10_000;
-    unsafe {
-        NtDelayExecution(0, &interval);
-    }
-}
-
-pub(crate) fn spawn_process(path: &[u16]) -> bool {
+pub(crate) fn spawn_process(path: &[u16]) -> Option<OwnedHandle> {
     const PROCESS_PARAMS_CURRENT_FORM: u32 = 1;
 
     let Some(path) = nt_path(path) else {
-        return false;
+        return None;
     };
     let Some(length) = path
         .len()
         .checked_mul(size_of::<u16>())
         .and_then(|bytes| u16::try_from(bytes).ok())
     else {
-        return false;
+        return None;
     };
     let image = UnicodeString {
         length,
@@ -346,7 +339,7 @@ pub(crate) fn spawn_process(path: &[u16]) -> bool {
         )
     };
     if status < 0 || parameters.is_null() {
-        return false;
+        return None;
     }
 
     let mut information = RtlUserProcessInformation {
@@ -377,13 +370,64 @@ pub(crate) fn spawn_process(path: &[u16]) -> bool {
     if status < 0 || information.process.is_null() || information.thread.is_null() {
         close_handle(information.thread);
         close_handle(information.process);
-        return false;
+        return None;
     }
 
     let resumed = unsafe { NtResumeThread(information.thread, ptr::null_mut()) } >= 0;
     close_handle(information.thread);
-    close_handle(information.process);
-    resumed
+    if !resumed {
+        close_handle(information.process);
+        return None;
+    }
+    Some(OwnedHandle(information.process))
+}
+
+pub(crate) fn create_named_event(name: &[u16]) -> Option<OwnedHandle> {
+    let handle = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+    (!handle.is_null()).then_some(OwnedHandle(handle))
+}
+
+pub(crate) fn reset_event(event: &OwnedHandle) -> bool {
+    unsafe { ResetEvent(event.raw()) != 0 }
+}
+
+pub(crate) fn create_named_mutex(name: &[u16]) -> Option<OwnedHandle> {
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+    (!handle.is_null()).then_some(OwnedHandle(handle))
+}
+
+pub(crate) fn acquire_mutex(mutex: &OwnedHandle) -> bool {
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+    const INFINITE: u32 = u32::MAX;
+
+    matches!(
+        unsafe { WaitForSingleObject(mutex.raw(), INFINITE) },
+        WAIT_OBJECT_0 | WAIT_ABANDONED
+    )
+}
+
+pub(crate) fn release_mutex(mutex: &OwnedHandle) {
+    unsafe {
+        ReleaseMutex(mutex.raw());
+    }
+}
+
+pub(crate) fn wait_for_either(first: &OwnedHandle, second: &OwnedHandle) -> Option<usize> {
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = u32::MAX;
+
+    let handles = [first.raw(), second.raw()];
+    let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    (WAIT_OBJECT_0..WAIT_OBJECT_0 + handles.len() as u32)
+        .contains(&result)
+        .then_some((result - WAIT_OBJECT_0) as usize)
+}
+
+pub(crate) fn wait_named_pipe(path: &[u16]) -> bool {
+    const NMPWAIT_WAIT_FOREVER: u32 = u32::MAX;
+
+    unsafe { WaitNamedPipeW(path.as_ptr(), NMPWAIT_WAIT_FOREVER) != 0 }
 }
 
 impl PerfMapFile {
@@ -1429,6 +1473,27 @@ fn c_name_eq(name: *const u8, expected: &[u8]) -> bool {
 }
 
 unsafe extern "system" {
+    fn CreateEventW(
+        event_attributes: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn ResetEvent(event: *mut c_void) -> i32;
+    fn CreateMutexW(
+        mutex_attributes: *const c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn ReleaseMutex(mutex: *mut c_void) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const *mut c_void,
+        wait_all: i32,
+        milliseconds: u32,
+    ) -> u32;
+    fn WaitNamedPipeW(name: *const u16, milliseconds: u32) -> i32;
     fn LdrFindEntryForAddress(address: *const c_void, entry: *mut *const LdrDataTableEntry) -> i32;
     fn ProcessPendingCrossProcessEmulatorWork();
     fn RtlQueryEnvironmentVariable_U(
@@ -1470,7 +1535,6 @@ unsafe extern "system" {
         token: *mut c_void,
         information: *mut RtlUserProcessInformation,
     ) -> i32;
-    fn NtDelayExecution(alertable: u8, interval: *const i64) -> i32;
     fn NtResumeThread(thread: *mut c_void, previous_count: *mut u32) -> i32;
     fn NtFreeVirtualMemory(
         process: *mut c_void,
