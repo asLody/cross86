@@ -8,9 +8,10 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use code_cache::{
-    ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
-    ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup, PortableArtifact,
-    ProtocolError, RelocationResolver, SharedEntry, SharedFind, SharedImage, SharedLookup,
+    ArchiveAccess, ArchiveResponse, ArtifactKey, ArtifactNamespace, BatchArtifact, CacheClient,
+    CacheRead, CacheWrite, ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup,
+    PortableArtifact, ProtocolError, RelocationResolver, SharedEntry, SharedFind, SharedImage,
+    SharedLookup,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactLease, ArtifactRequirements, MappedArtifact};
@@ -57,7 +58,7 @@ struct QueuedArtifact {
 
 #[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ArchiveMapKey {
-    namespace: Digest,
+    namespace: ArtifactNamespace,
     image: Digest,
     image_base: u64,
     shared_code_base: u64,
@@ -185,7 +186,8 @@ impl ArtifactLease for WindowsSharedLease {
         let Ok(code_words) = artifact.backend.relocate(&self.resolver) else {
             return;
         };
-        let Ok(SharedLookup::Vacant(reservation)) = self.owner.image.acquire(self.key.digest())
+        let Ok(SharedLookup::Vacant(reservation)) =
+            self.owner.image.acquire(self.key.shared_entry_digest())
         else {
             return;
         };
@@ -462,7 +464,7 @@ fn shared_entry(
     resolver: &dyn RelocationResolver,
     execute_in_place: bool,
 ) -> Option<ConnectorArtifact> {
-    match owner.image.find(key.digest()).ok()? {
+    match owner.image.find(key.shared_entry_digest()).ok()? {
         SharedFind::Hit(entry) => {
             let code = entry.code_range().ok()?;
             ntdll::flush_instruction_cache(owner.executable.address() + code.start, code.len());
@@ -534,7 +536,7 @@ impl ArtifactConnector for NamedPipeConnector {
         if self.queried.lock().insert(map_key, ()).is_some() {
             return None;
         }
-        let mut client = self.connect_client(map_key.namespace)?;
+        let mut client = self.connect_client(map_key.namespace.digest())?;
         let ImageLookup::Archive(archive) = client
             .lookup_image(key.image, code_cache::address_binding(resolver))
             .ok()?
@@ -556,9 +558,9 @@ impl ArtifactConnector for NamedPipeConnector {
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
-        self.archives.lock().retain(|map_key, _| {
-            map_key.namespace != key.namespace.digest() || map_key.image != key.image
-        });
+        self.archives
+            .lock()
+            .retain(|map_key, _| map_key.namespace != key.namespace || map_key.image != key.image);
         if let Some(mut client) = self.connect_client(key.namespace.digest()) {
             let _ = client.reject(key, artifact_digest);
         }
@@ -601,7 +603,7 @@ fn publish_queued(
 
 fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArchiveMapKey {
     ArchiveMapKey {
-        namespace: key.namespace.digest(),
+        namespace: key.namespace,
         image: key.image,
         image_base: resolver.primary_image_base(),
         shared_code_base: resolver.shared_code_base(),

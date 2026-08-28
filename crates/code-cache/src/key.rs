@@ -1,6 +1,7 @@
 use core::fmt;
 
 const KEY_DOMAIN: &[u8] = b"cross86-artifact-key-v1\0";
+const SHARED_ENTRY_DOMAIN: &[u8] = b"cross86-shared-entry-v1\0";
 const NAMESPACE_DOMAIN: &[u8] = b"cross86-artifact-namespace-v1\0";
 
 /// One 256-bit content digest used by the cache protocol.
@@ -51,7 +52,7 @@ impl fmt::Debug for Digest {
 }
 
 /// x86 execution mode encoded in an artifact key.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum GuestMode {
     X86 = 1,
@@ -193,7 +194,7 @@ impl GuestMode {
 }
 
 /// Compatibility namespace shared by every artifact produced by one backend profile.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ArtifactNamespace {
     pub engine_build: Digest,
     pub backend_abi: Digest,
@@ -266,6 +267,20 @@ impl ArtifactKey {
         let mut hasher = blake3::Hasher::new();
         hasher.update(KEY_DOMAIN);
         hasher.update(&self.encode());
+        Digest::new(*hasher.finalize().as_bytes())
+    }
+
+    /// Key for a table already partitioned by namespace and executable image.
+    #[must_use]
+    pub fn shared_entry_digest(self) -> Digest {
+        let mut compile = [0; ArtifactCompileKey::ENCODED_LEN];
+        self.compile.encode_into(&mut compile);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SHARED_ENTRY_DOMAIN);
+        hasher.update(&self.entry_rva.to_le_bytes());
+        hasher.update(&compile);
+        hasher.update(self.guest_code.as_bytes());
+        hasher.update(&self.guest_len.to_le_bytes());
         Digest::new(*hasher.finalize().as_bytes())
     }
 
@@ -431,6 +446,25 @@ mod tests {
         changed = key;
         changed.compile.domain.environment ^= 1;
         assert_ne!(key.digest(), changed.digest());
+    }
+
+    #[test]
+    fn shared_entry_key_uses_only_fields_inside_the_image_partition() {
+        let key = sample_key();
+        let mut changed = key;
+        changed.namespace.engine_build = Digest::hash(b"other build");
+        changed.image = Digest::hash(b"other image");
+        assert_eq!(key.shared_entry_digest(), changed.shared_entry_digest());
+
+        changed = key;
+        changed.entry_rva += 1;
+        assert_ne!(key.shared_entry_digest(), changed.shared_entry_digest());
+        changed = key;
+        changed.compile.context += 1;
+        assert_ne!(key.shared_entry_digest(), changed.shared_entry_digest());
+        changed = key;
+        changed.guest_code = Digest::hash(b"other code");
+        assert_ne!(key.shared_entry_digest(), changed.shared_entry_digest());
     }
 
     #[test]
