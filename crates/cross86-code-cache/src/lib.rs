@@ -16,6 +16,7 @@ mod protocol;
 mod service;
 #[cfg(feature = "std")]
 mod store;
+mod verified;
 
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 pub const WINDOWS_PIPE_BASENAME: &str = "cross86-code-cache-v1";
@@ -44,3 +45,4 @@ pub use protocol::{
 pub use service::{CacheService, ServiceConfig};
 #[cfg(feature = "std")]
 pub use store::{ArtifactStore, StoreConfig, StoreError};
+pub use verified::{GuestCodeRange, VerifiedArtifact, VerifiedArtifactError};
