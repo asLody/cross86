@@ -391,6 +391,7 @@ static ARTIFACT_CODE: [u8; 2] = [0x90, 0xc3];
 struct ArtifactFrontend {
     portable_artifacts: bool,
     guest_profile: Option<u64>,
+    image_covers_source: bool,
 }
 
 impl CodeSource for ArtifactFrontend {
@@ -423,6 +424,10 @@ impl CodeSource for ArtifactFrontend {
         self.guest_profile
     }
 
+    fn cache_image_covers_source(&self, _image: CodeImage) -> bool {
+        self.image_covers_source
+    }
+
     fn cache_artifact_ranges_are_portable(
         &self,
         _image: CodeImage,
@@ -440,6 +445,15 @@ fn verified_artifact(guest_code: &[u8]) -> Vec<u8> {
             rva: 0,
             bytes: guest_code.to_vec(),
         }],
+        backend: b"portable-artifact".to_vec(),
+    }
+    .encode()
+    .unwrap_or_else(|error| panic!("test artifact encode failed: {error}"))
+}
+
+fn verified_artifact_without_source() -> Vec<u8> {
+    code_cache::VerifiedArtifact {
+        guest_code: Vec::new(),
         backend: b"portable-artifact".to_vec(),
     }
     .encode()
@@ -573,6 +587,7 @@ enum ArtifactCacheMode {
     Hit(Vec<u8>),
     Mapped(Arc<TestMappedOwner>),
     MappedLocal(Arc<TestMappedOwner>),
+    MappedWithoutSource(Arc<TestMappedOwner>),
     Lease,
     Unavailable,
 }
@@ -582,10 +597,11 @@ struct TestMappedArtifact {
     owner: Arc<TestMappedOwner>,
     ownership: MappedCodeOwnership,
     execute_in_place: bool,
+    include_guest_code: bool,
 }
 
 impl TestMappedArtifact {
-    fn new(owner: Arc<TestMappedOwner>, execute_in_place: bool) -> Self {
+    fn new(owner: Arc<TestMappedOwner>, execute_in_place: bool, include_guest_code: bool) -> Self {
         let ownership = match MappedCodeOwnership::new(Arc::clone(&owner)) {
             Some(ownership) => ownership,
             None => panic!("valid mapped artifact rejected"),
@@ -594,6 +610,7 @@ impl TestMappedArtifact {
             owner,
             ownership,
             execute_in_place,
+            include_guest_code,
         }
     }
 }
@@ -616,7 +633,7 @@ impl MappedArtifact for TestMappedArtifact {
     }
 
     fn visit_guest_code(&self, visitor: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool {
-        visitor(0, &ARTIFACT_CODE)
+        !self.include_guest_code || visitor(0, &ARTIFACT_CODE)
     }
 
     fn ownership(&self) -> MappedCodeOwnership {
@@ -665,10 +682,13 @@ impl ArtifactCache for TestArtifactCache {
         {
             ArtifactCacheMode::Hit(bytes) => ArtifactAcquire::Hit(bytes),
             ArtifactCacheMode::Mapped(owner) => {
-                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, true)))
+                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, true, true)))
             }
             ArtifactCacheMode::MappedLocal(owner) => {
-                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, false)))
+                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, false, true)))
+            }
+            ArtifactCacheMode::MappedWithoutSource(owner) => {
+                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, false, false)))
             }
             ArtifactCacheMode::Lease => ArtifactAcquire::Lease(Box::new(TestArtifactLease {
                 state: Arc::clone(&self.state),
@@ -1392,6 +1412,19 @@ fn artifact_engine_with_guest_profile(
     Arc<ArtifactState>,
     Arc<TestArtifactCache>,
 ) {
+    artifact_engine_with_source_coverage(modes, portable_artifacts, guest_profile, false)
+}
+
+fn artifact_engine_with_source_coverage(
+    modes: Vec<ArtifactCacheMode>,
+    portable_artifacts: bool,
+    guest_profile: Option<u64>,
+    image_covers_source: bool,
+) -> (
+    Engine<ArtifactBackend, ArtifactFrontend>,
+    Arc<ArtifactState>,
+    Arc<TestArtifactCache>,
+) {
     let state = Arc::new(ArtifactState::default());
     let cache = Arc::new(TestArtifactCache::sequence(modes, Arc::clone(&state)));
     let engine = Engine::new(
@@ -1401,6 +1434,7 @@ fn artifact_engine_with_guest_profile(
         ArtifactFrontend {
             portable_artifacts,
             guest_profile,
+            image_covers_source,
         },
         EngineConfig::default().with_domain(CacheDomain::new(
             EnvironmentId::from_tag(*b"TEST"),
@@ -1547,6 +1581,81 @@ fn portable_artifact_lease_publishes_only_after_local_registration() {
     assert_eq!(artifact.guest_code.len(), 1);
     assert_eq!(artifact.guest_code[0].rva, 0);
     assert_eq!(artifact.guest_code[0].bytes, ARTIFACT_CODE);
+}
+
+#[test]
+fn complete_image_digest_omits_per_block_source_bytes() {
+    let (engine, state, _cache) =
+        artifact_engine_with_source_coverage(vec![ArtifactCacheMode::Lease], true, Some(0), true);
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact lease compile failed: {error:?}"));
+
+    let published = state
+        .published_bytes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let artifact = code_cache::VerifiedArtifact::decode(&published)
+        .unwrap_or_else(|error| panic!("published artifact decode failed: {error}"));
+    assert!(artifact.guest_code.is_empty());
+    assert_eq!(artifact.backend, b"portable-artifact");
+}
+
+#[test]
+fn complete_image_digest_accepts_artifact_without_source_bytes() {
+    let (engine, state, _cache) = artifact_engine_with_source_coverage(
+        vec![ArtifactCacheMode::Hit(verified_artifact_without_source())],
+        true,
+        Some(0),
+        true,
+    );
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact hit failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn incomplete_image_digest_rejects_artifact_without_source_bytes() {
+    let (engine, state, _cache) =
+        artifact_engine(ArtifactCacheMode::Hit(verified_artifact_without_source()));
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact fallback failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        state
+            .rejected_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn complete_image_digest_accepts_mapped_code_without_source_bytes() {
+    let owner = Arc::new(TestMappedOwner {
+        words: vec![0xD503_201F, 0xD65F_03C0].into_boxed_slice(),
+    });
+    let (engine, state, _cache) = artifact_engine_with_source_coverage(
+        vec![ArtifactCacheMode::MappedWithoutSource(owner)],
+        true,
+        Some(0),
+        true,
+    );
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("mapped artifact hit failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
 }
 
 #[test]

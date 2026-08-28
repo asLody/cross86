@@ -106,6 +106,11 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     }
 
     #[inline]
+    fn cache_image_covers_source(&self, image: CodeImage) -> bool {
+        self.inner.cache_image_covers_source(image)
+    }
+
+    #[inline]
     fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
         self.inner.cache_artifact_ranges_are_portable(image, ranges)
     }
@@ -219,13 +224,21 @@ where
         backend: Vec<u8>,
     ) -> Option<Vec<u8>> {
         let mut encoded_len = backend.len();
-        let mut guest_code = Vec::with_capacity(output.covered_ranges().len());
+        let image_covers_source = source.cache_image_covers_source(image);
+        let mut guest_code = if image_covers_source {
+            Vec::new()
+        } else {
+            Vec::with_capacity(output.covered_ranges().len())
+        };
         for range in output.covered_ranges() {
             let rva = image.rva(range.start)?;
             let end_rva = range.end.checked_sub(image.base)?;
             let image_len = image.end.checked_sub(image.base)?;
             if range.start >= range.end || end_rva > image_len {
                 return None;
+            }
+            if image_covers_source {
+                continue;
             }
             let len = usize::try_from(range.end - range.start).ok()?;
             encoded_len = encoded_len.checked_add(16)?.checked_add(len)?;
@@ -253,6 +266,10 @@ where
         let Ok(artifact) = VerifiedArtifact::decode(bytes) else {
             return VerifiedArtifactDecode::Invalid;
         };
+        let image_covers_source = artifact.guest_code.is_empty();
+        if image_covers_source && !source.cache_image_covers_source(image) {
+            return VerifiedArtifactDecode::Invalid;
+        }
         for range in &artifact.guest_code {
             let Some(start) = image.base.checked_add(range.rva) else {
                 return VerifiedArtifactDecode::Invalid;
@@ -271,20 +288,21 @@ where
         let Some(output) = self.backend.decode_cache_artifact(&artifact.backend, image) else {
             return VerifiedArtifactDecode::Invalid;
         };
-        if output.covered_ranges().len() != artifact.guest_code.len()
-            || output
-                .covered_ranges()
-                .iter()
-                .zip(&artifact.guest_code)
-                .any(|(range, cached)| {
-                    let Some(start) = image.base.checked_add(cached.rva) else {
-                        return true;
-                    };
-                    let Some(end) = start.checked_add(cached.bytes.len() as u64) else {
-                        return true;
-                    };
-                    range.start != start || range.end != end
-                })
+        if !image_covers_source
+            && (output.covered_ranges().len() != artifact.guest_code.len()
+                || output
+                    .covered_ranges()
+                    .iter()
+                    .zip(&artifact.guest_code)
+                    .any(|(range, cached)| {
+                        let Some(start) = image.base.checked_add(cached.rva) else {
+                            return true;
+                        };
+                        let Some(end) = start.checked_add(cached.bytes.len() as u64) else {
+                            return true;
+                        };
+                        range.start != start || range.end != end
+                    }))
         {
             return VerifiedArtifactDecode::Invalid;
         }
@@ -299,7 +317,9 @@ where
     ) -> VerifiedArtifactDecode<B::Output> {
         let mut source_mismatch = false;
         let mut invalid = false;
+        let mut source_range_count = 0_usize;
         let complete = artifact.visit_guest_code(&mut |rva, bytes| {
+            source_range_count += 1;
             let Some(start) = image.base.checked_add(rva) else {
                 invalid = true;
                 return false;
@@ -325,6 +345,10 @@ where
         if invalid || !complete {
             return VerifiedArtifactDecode::Invalid;
         }
+        let image_covers_source = source_range_count == 0;
+        if image_covers_source && !source.cache_image_covers_source(image) {
+            return VerifiedArtifactDecode::Invalid;
+        }
         let code_words = artifact.code_words();
         let Some(code_len_bytes) = code_words
             .len()
@@ -346,30 +370,32 @@ where
         else {
             return VerifiedArtifactDecode::Invalid;
         };
-        let mut range_index = 0_usize;
-        let mut ranges_match = true;
-        let complete = artifact.visit_guest_code(&mut |rva, bytes| {
-            let Some(range) = output.covered_ranges().get(range_index) else {
-                ranges_match = false;
-                return false;
-            };
-            range_index += 1;
-            let Some(start) = image.base.checked_add(rva) else {
-                ranges_match = false;
-                return false;
-            };
-            let Some(end) = start.checked_add(bytes.len() as u64) else {
-                ranges_match = false;
-                return false;
-            };
-            if range.start != start || range.end != end {
-                ranges_match = false;
-                return false;
+        if !image_covers_source {
+            let mut range_index = 0_usize;
+            let mut ranges_match = true;
+            let complete = artifact.visit_guest_code(&mut |rva, bytes| {
+                let Some(range) = output.covered_ranges().get(range_index) else {
+                    ranges_match = false;
+                    return false;
+                };
+                range_index += 1;
+                let Some(start) = image.base.checked_add(rva) else {
+                    ranges_match = false;
+                    return false;
+                };
+                let Some(end) = start.checked_add(bytes.len() as u64) else {
+                    ranges_match = false;
+                    return false;
+                };
+                if range.start != start || range.end != end {
+                    ranges_match = false;
+                    return false;
+                }
+                true
+            });
+            if !complete || !ranges_match || range_index != output.covered_ranges().len() {
+                return VerifiedArtifactDecode::Invalid;
             }
-            true
-        });
-        if !complete || !ranges_match || range_index != output.covered_ranges().len() {
-            return VerifiedArtifactDecode::Invalid;
         }
         VerifiedArtifactDecode::Hit(output)
     }

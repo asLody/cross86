@@ -230,6 +230,10 @@ impl CodeSource for Arm64EcFrontend {
         crate::volatile_metadata::cache_guest_profile(image)
     }
 
+    fn cache_image_covers_source(&self, _image: CodeImage) -> bool {
+        true
+    }
+
     fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
         crate::image_identity::ranges_are_portable(image, ranges)
     }

@@ -558,6 +558,12 @@ pub trait CodeSource: Sync {
         Some(0)
     }
 
+    /// Return whether the image digest covers every executable byte.
+    #[inline]
+    fn cache_image_covers_source(&self, _image: CodeImage) -> bool {
+        false
+    }
+
     /// Return whether every decoded guest-code range can be reused in another
     /// process that maps the same image at a different address.
     ///

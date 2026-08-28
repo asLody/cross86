@@ -89,7 +89,7 @@ impl VerifiedArtifact {
         }
         let range_count = read_u32(bytes, 8)? as usize;
         let backend_len = read_u32(bytes, 12)? as usize;
-        if range_count == 0 || range_count > MAX_SOURCE_RANGES || backend_len == 0 {
+        if range_count > MAX_SOURCE_RANGES || backend_len == 0 {
             return Err(VerifiedArtifactError::InvalidHeader);
         }
         let minimum_len = HEADER_LEN
@@ -151,10 +151,7 @@ impl VerifiedArtifact {
     }
 
     fn validate(&self) -> Result<(), VerifiedArtifactError> {
-        if self.guest_code.is_empty()
-            || self.guest_code.len() > MAX_SOURCE_RANGES
-            || self.backend.is_empty()
-        {
+        if self.guest_code.len() > MAX_SOURCE_RANGES || self.backend.is_empty() {
             return Err(VerifiedArtifactError::InvalidHeader);
         }
         let mut previous_end = 0_u64;
@@ -272,6 +269,18 @@ mod tests {
         let decoded = VerifiedArtifact::decode(&encoded)
             .unwrap_or_else(|error| panic!("decode failed: {error}"));
         assert_eq!(decoded, artifact);
+    }
+
+    #[test]
+    fn image_digest_can_replace_source_ranges() {
+        let artifact = VerifiedArtifact {
+            guest_code: Vec::new(),
+            backend: b"backend artifact".to_vec(),
+        };
+        let encoded = artifact
+            .encode()
+            .unwrap_or_else(|error| panic!("encode failed: {error}"));
+        assert_eq!(VerifiedArtifact::decode(&encoded), Ok(artifact));
     }
 
     #[test]
