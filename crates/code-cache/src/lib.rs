@@ -26,13 +26,13 @@ pub fn windows_pipe_basename() -> alloc::string::String {
 }
 
 #[must_use]
-pub fn windows_start_mutex_name() -> alloc::string::String {
-    alloc::format!("Local\\cross86-code-cache-start-v{PROTOCOL_VERSION}")
+pub fn windows_start_mutex_basename() -> alloc::string::String {
+    alloc::format!("cross86-code-cache-start-v{PROTOCOL_VERSION}")
 }
 
 #[must_use]
-pub fn windows_ready_event_name() -> alloc::string::String {
-    alloc::format!("Local\\cross86-code-cache-ready-v{PROTOCOL_VERSION}")
+pub fn windows_ready_event_basename() -> alloc::string::String {
+    alloc::format!("cross86-code-cache-ready-v{PROTOCOL_VERSION}")
 }
 
 pub use artifact::{

@@ -89,22 +89,27 @@ fn pipe_path() -> Vec<u16> {
 }
 
 fn ensure_service() -> bool {
-    if open_service_pipe().is_some() {
+    if try_open_service_pipe().is_some() {
         return true;
     }
     let Some(_launch_lock) = LaunchLock::acquire() else {
         return false;
     };
-    if open_service_pipe().is_some() {
+    if try_open_service_pipe().is_some() {
         return true;
     }
     let Some(application) = service_path() else {
         return false;
     };
-    let event_name = wide_name(&code_cache::windows_ready_event_name());
+    let Some(event_name) = nt_object_name(&code_cache::windows_ready_event_basename()) else {
+        return false;
+    };
     let Some(ready_event) = ntdll::create_named_event(&event_name) else {
         return false;
     };
+    if ntdll::event_is_set(&ready_event) {
+        return open_service_pipe().is_some();
+    }
     if !ntdll::reset_event(&ready_event) {
         return false;
     }
@@ -118,7 +123,7 @@ struct LaunchLock(ntdll::OwnedHandle);
 
 impl LaunchLock {
     fn acquire() -> Option<Self> {
-        let name = wide_name(&code_cache::windows_start_mutex_name());
+        let name = nt_object_name(&code_cache::windows_start_mutex_basename())?;
         let mutex = ntdll::create_named_mutex(&name)?;
         if !ntdll::acquire_mutex(&mutex) {
             return None;
@@ -134,25 +139,30 @@ impl Drop for LaunchLock {
 }
 
 fn open_service_pipe() -> Option<ntdll::NamedPipe> {
-    let nt_path = pipe_path();
-    let win32_path = win32_pipe_path();
+    let basename = code_cache::windows_pipe_basename()
+        .encode_utf16()
+        .collect::<Vec<_>>();
     loop {
-        if let Some(pipe) = ntdll::open_named_pipe(&nt_path) {
+        if let Some(pipe) = try_open_service_pipe() {
             return Some(pipe);
         }
-        if !ntdll::wait_named_pipe(&win32_path) {
+        if !ntdll::wait_named_pipe(&basename) {
             return None;
         }
     }
 }
 
-fn win32_pipe_path() -> Vec<u16> {
-    let basename = code_cache::windows_pipe_basename();
-    wide_name(&alloc::format!(r"\\.\pipe\{basename}"))
+fn try_open_service_pipe() -> Option<ntdll::NamedPipe> {
+    ntdll::open_named_pipe(&pipe_path())
 }
 
-fn wide_name(name: &str) -> Vec<u16> {
-    name.encode_utf16().chain(Some(0)).collect()
+fn nt_object_name(basename: &str) -> Option<Vec<u16>> {
+    let session_id = ntdll::current_session_id()?;
+    Some(
+        alloc::format!(r"\Sessions\{session_id}\BaseNamedObjects\{basename}")
+            .encode_utf16()
+            .collect(),
+    )
 }
 
 fn service_path() -> Option<Vec<u16>> {

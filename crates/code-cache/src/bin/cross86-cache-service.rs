@@ -11,7 +11,7 @@ use std::thread;
 #[cfg(unix)]
 use code_cache::default_unix_socket_path;
 #[cfg(windows)]
-use code_cache::windows_ready_event_name;
+use code_cache::windows_ready_event_basename;
 use code_cache::{
     CacheClient, CacheService, Digest, PROTOCOL_VERSION, ServiceConfig, default_cache_dir,
 };
@@ -211,7 +211,7 @@ fn run_windows(options: Options) -> io::Result<()> {
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<_>>();
-    let ready_name = windows_ready_event_name()
+    let ready_name = format!("Local\\{}", windows_ready_event_basename())
         .encode_utf16()
         .chain(Some(0))
         .collect::<Vec<_>>();

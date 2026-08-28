@@ -383,51 +383,181 @@ pub(crate) fn spawn_process(path: &[u16]) -> Option<OwnedHandle> {
 }
 
 pub(crate) fn create_named_event(name: &[u16]) -> Option<OwnedHandle> {
-    let handle = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
-    (!handle.is_null()).then_some(OwnedHandle(handle))
+    const EVENT_ALL_ACCESS: u32 = 0x001f_0003;
+    const NOTIFICATION_EVENT: u32 = 0;
+
+    let name = make_unicode_string(name)?;
+    let attributes = object_attributes(&name);
+    let mut handle = ptr::null_mut();
+    let status = unsafe {
+        NtCreateEvent(
+            &mut handle,
+            EVENT_ALL_ACCESS,
+            &attributes,
+            NOTIFICATION_EVENT,
+            0,
+        )
+    };
+    (status >= 0 && !handle.is_null()).then_some(OwnedHandle(handle))
+}
+
+pub(crate) fn current_session_id() -> Option<u32> {
+    const PROCESS_SESSION_INFORMATION: u32 = 24;
+
+    let mut session_id = 0_u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            CURRENT_PROCESS,
+            PROCESS_SESSION_INFORMATION,
+            (&mut session_id as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(session_id)
 }
 
 pub(crate) fn reset_event(event: &OwnedHandle) -> bool {
-    unsafe { ResetEvent(event.raw()) != 0 }
+    unsafe { NtResetEvent(event.raw(), ptr::null_mut()) >= 0 }
+}
+
+pub(crate) fn event_is_set(event: &OwnedHandle) -> bool {
+    let no_wait = 0_i64;
+    unsafe { NtWaitForSingleObject(event.raw(), 0, &no_wait) == 0 }
 }
 
 pub(crate) fn create_named_mutex(name: &[u16]) -> Option<OwnedHandle> {
-    let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
-    (!handle.is_null()).then_some(OwnedHandle(handle))
+    const MUTANT_ALL_ACCESS: u32 = 0x001f_0001;
+
+    let name = make_unicode_string(name)?;
+    let attributes = object_attributes(&name);
+    let mut handle = ptr::null_mut();
+    let status = unsafe { NtCreateMutant(&mut handle, MUTANT_ALL_ACCESS, &attributes, 0) };
+    (status >= 0 && !handle.is_null()).then_some(OwnedHandle(handle))
 }
 
 pub(crate) fn acquire_mutex(mutex: &OwnedHandle) -> bool {
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_ABANDONED: u32 = 0x80;
-    const INFINITE: u32 = u32::MAX;
-
-    matches!(
-        unsafe { WaitForSingleObject(mutex.raw(), INFINITE) },
-        WAIT_OBJECT_0 | WAIT_ABANDONED
-    )
+    unsafe { NtWaitForSingleObject(mutex.raw(), 0, ptr::null()) >= 0 }
 }
 
 pub(crate) fn release_mutex(mutex: &OwnedHandle) {
     unsafe {
-        ReleaseMutex(mutex.raw());
+        NtReleaseMutant(mutex.raw(), ptr::null_mut());
     }
 }
 
 pub(crate) fn wait_for_either(first: &OwnedHandle, second: &OwnedHandle) -> Option<usize> {
-    const WAIT_OBJECT_0: u32 = 0;
-    const INFINITE: u32 = u32::MAX;
+    const WAIT_ANY: u32 = 1;
 
     let handles = [first.raw(), second.raw()];
-    let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-    (WAIT_OBJECT_0..WAIT_OBJECT_0 + handles.len() as u32)
-        .contains(&result)
-        .then_some((result - WAIT_OBJECT_0) as usize)
+    let status = unsafe {
+        NtWaitForMultipleObjects(
+            handles.len() as u32,
+            handles.as_ptr(),
+            WAIT_ANY,
+            0,
+            ptr::null(),
+        )
+    };
+    (0..handles.len() as i32)
+        .contains(&status)
+        .then_some(status as usize)
 }
 
-pub(crate) fn wait_named_pipe(path: &[u16]) -> bool {
-    const NMPWAIT_WAIT_FOREVER: u32 = u32::MAX;
+pub(crate) fn wait_named_pipe(basename: &[u16]) -> bool {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+    // FILE_PIPE_WAIT_FOR_BUFFER starts its variable UTF-16 name at byte 14.
+    const PIPE_WAIT_NAME_OFFSET: usize = 14;
 
-    unsafe { WaitNamedPipeW(path.as_ptr(), NMPWAIT_WAIT_FOREVER) != 0 }
+    let device = "\\??\\PIPE\\".bytes().map(u16::from).collect::<Vec<_>>();
+    let Some(name) = make_unicode_string(&device) else {
+        return false;
+    };
+    let attributes = object_attributes(&name);
+    let mut handle = ptr::null_mut();
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if result < 0 || handle.is_null() {
+        return false;
+    }
+    let handle = OwnedHandle(handle);
+
+    let Some(name_bytes) = basename.len().checked_mul(size_of::<u16>()) else {
+        return false;
+    };
+    let Some(buffer_size) = name_bytes.checked_add(PIPE_WAIT_NAME_OFFSET) else {
+        return false;
+    };
+    let Ok(name_length) = u32::try_from(name_bytes) else {
+        return false;
+    };
+    let Ok(buffer_length) = u32::try_from(buffer_size) else {
+        return false;
+    };
+    let mut buffer = vec![0_u8; buffer_size];
+    buffer[..8].copy_from_slice(&i64::MAX.to_ne_bytes());
+    buffer[8..12].copy_from_slice(&name_length.to_ne_bytes());
+    buffer[12] = 1;
+    for (index, unit) in basename.iter().copied().enumerate() {
+        let offset = PIPE_WAIT_NAME_OFFSET + index * 2;
+        buffer[offset..offset + 2].copy_from_slice(&unit.to_ne_bytes());
+    }
+    status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    unsafe {
+        NtFsControlFile(
+            handle.raw(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut status,
+            FSCTL_PIPE_WAIT,
+            buffer.as_mut_ptr().cast(),
+            buffer_length,
+            ptr::null_mut(),
+            0,
+        ) >= 0
+    }
+}
+
+fn make_unicode_string(name: &[u16]) -> Option<UnicodeString> {
+    let length = u16::try_from(name.len().checked_mul(size_of::<u16>())?).ok()?;
+    Some(UnicodeString {
+        length,
+        capacity: length,
+        buffer: name.as_ptr(),
+    })
+}
+
+fn object_attributes(name: &UnicodeString) -> ObjectAttributes {
+    ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    }
 }
 
 impl PerfMapFile {
@@ -1473,27 +1603,29 @@ fn c_name_eq(name: *const u8, expected: &[u8]) -> bool {
 }
 
 unsafe extern "system" {
-    fn CreateEventW(
-        event_attributes: *const c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> *mut c_void;
-    fn ResetEvent(event: *mut c_void) -> i32;
-    fn CreateMutexW(
-        mutex_attributes: *const c_void,
-        initial_owner: i32,
-        name: *const u16,
-    ) -> *mut c_void;
-    fn ReleaseMutex(mutex: *mut c_void) -> i32;
-    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-    fn WaitForMultipleObjects(
+    fn NtCreateEvent(
+        event: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        event_type: u32,
+        initial_state: u8,
+    ) -> i32;
+    fn NtResetEvent(event: *mut c_void, previous_state: *mut i32) -> i32;
+    fn NtCreateMutant(
+        mutant: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        initial_owner: u8,
+    ) -> i32;
+    fn NtReleaseMutant(mutant: *mut c_void, previous_count: *mut i32) -> i32;
+    fn NtWaitForSingleObject(handle: *mut c_void, alertable: u8, timeout: *const i64) -> i32;
+    fn NtWaitForMultipleObjects(
         count: u32,
         handles: *const *mut c_void,
-        wait_all: i32,
-        milliseconds: u32,
-    ) -> u32;
-    fn WaitNamedPipeW(name: *const u16, milliseconds: u32) -> i32;
+        wait_type: u32,
+        alertable: u8,
+        timeout: *const i64,
+    ) -> i32;
     fn LdrFindEntryForAddress(address: *const c_void, entry: *mut *const LdrDataTableEntry) -> i32;
     fn ProcessPendingCrossProcessEmulatorWork();
     fn RtlQueryEnvironmentVariable_U(
@@ -1583,6 +1715,18 @@ unsafe extern "system" {
         byte_offset: *const i64,
         key: *const u32,
     ) -> i32;
+    fn NtFsControlFile(
+        file: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        io_status: *mut IoStatusBlock,
+        control_code: u32,
+        input_buffer: *mut c_void,
+        input_length: u32,
+        output_buffer: *mut c_void,
+        output_length: u32,
+    ) -> i32;
     fn NtReadFile(
         file: *mut c_void,
         event: *mut c_void,
@@ -1614,6 +1758,13 @@ unsafe extern "system" {
         source: *const c_void,
         size: usize,
         written: *mut usize,
+    ) -> i32;
+    fn NtQueryInformationProcess(
+        process: *mut c_void,
+        information_class: u32,
+        information: *mut c_void,
+        information_size: u32,
+        return_size: *mut u32,
     ) -> i32;
     fn NtSetInformationProcess(
         process: *mut c_void,
