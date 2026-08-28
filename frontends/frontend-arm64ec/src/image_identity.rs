@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use runtime::compile::{CodeImage, CodeImageId, GuestRange};
 use runtime::telemetry::Cross86Telemetry;
-use spin::RwLock;
+use spin::{Mutex, RwLock};
 
 use crate::memory::{mapping_sequence, read_process_memory};
 use crate::ntdll;
@@ -11,6 +11,7 @@ use crate::ntdll;
 const MEM_IMAGE: u32 = 0x0100_0000;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_CACHE_CAPACITY: usize = 128;
+const IMAGE_SCAN_GATE_COUNT: usize = 128;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PE_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SECTION_COUNT: usize = 128;
@@ -144,6 +145,8 @@ struct PeLayout {
 }
 
 static CACHE: RwLock<ImageCache> = RwLock::new(ImageCache::new());
+static SCAN_GATES: [Mutex<()>; IMAGE_SCAN_GATE_COUNT] =
+    [const { Mutex::new(()) }; IMAGE_SCAN_GATE_COUNT];
 
 pub fn query(address: u64) -> Option<CodeImage> {
     for _ in 0..2 {
@@ -156,8 +159,25 @@ pub fn query(address: u64) -> Option<CodeImage> {
             continue;
         }
 
+        let base = mapped_image_base(address)?;
+        if mapping_sequence() != sequence {
+            continue;
+        }
+        let Some(_scan_guard) = SCAN_GATES[image_scan_gate(base)].try_lock() else {
+            return None;
+        };
+        if mapping_sequence() != sequence {
+            continue;
+        }
+        if let Some(image) = CACHE.write().find(address) {
+            if mapping_sequence() == sequence {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
+                return Some(image);
+            }
+            continue;
+        }
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_scans);
-        let Some((scanned, hashed_bytes)) = scan_image(address) else {
+        let Some((scanned, hashed_bytes)) = scan_image(base) else {
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_unavailable);
             return None;
         };
@@ -170,11 +190,19 @@ pub fn query(address: u64) -> Option<CodeImage> {
             continue;
         }
         if let Some(cached) = cache.find(address) {
-            Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
-            return Some(cached);
+            if mapping_sequence() == sequence {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
+                return Some(cached);
+            }
+            continue;
         }
+        let image_range = (scanned.image.base, scanned.image.end);
         cache.insert(scanned);
-        return cache.find(address);
+        let image = cache.find(address);
+        if mapping_sequence() == sequence {
+            return image;
+        }
+        cache.invalidate(Some(image_range));
     }
     None
 }
@@ -189,12 +217,19 @@ pub fn ranges_are_portable(image: CodeImage, ranges: &[GuestRange]) -> bool {
     portable && mapping_sequence() == sequence
 }
 
-fn scan_image(address: u64) -> Option<(ScannedImage, usize)> {
+fn mapped_image_base(address: u64) -> Option<u64> {
     let mapping = ntdll::query(usize::try_from(address).ok()?).ok()?;
     if mapping.kind != MEM_IMAGE || mapping.allocation_base.is_null() {
         return None;
     }
-    let base = mapping.allocation_base as u64;
+    Some(mapping.allocation_base as u64)
+}
+
+fn image_scan_gate(base: u64) -> usize {
+    ((base >> 16) as usize) & (IMAGE_SCAN_GATE_COUNT - 1)
+}
+
+fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
     let layout = read_pe_layout(base)?;
     let end = base.checked_add(u64::from(layout.image_size))?;
     if !ntdll::allocation_range(usize::try_from(base).ok()?).is_some_and(
