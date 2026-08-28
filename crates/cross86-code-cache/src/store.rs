@@ -207,6 +207,22 @@ impl ArtifactStore {
         }
     }
 
+    pub fn remove_if_digest(
+        &self,
+        namespace: Digest,
+        key: Digest,
+        artifact_digest: Digest,
+    ) -> Result<bool, StoreError> {
+        let Some(artifact) = self.load(namespace, key)? else {
+            return Ok(false);
+        };
+        if artifact.digest != artifact_digest {
+            return Ok(false);
+        }
+        self.remove(namespace, key)?;
+        Ok(true)
+    }
+
     fn artifact_path(&self, namespace: Digest, key: Digest) -> PathBuf {
         let namespace_hex = digest_text(namespace);
         let key_hex = digest_text(key);
@@ -461,6 +477,32 @@ mod tests {
             ),
             Err(StoreError::DigestMismatch)
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn conditional_remove_preserves_a_different_artifact_digest() {
+        let root = test_root("conditional-remove");
+        let store = ArtifactStore::new(StoreConfig::new(&root))
+            .unwrap_or_else(|error| panic!("store setup failed: {error}"));
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let artifact = b"artifact";
+        let digest = Digest::hash(artifact);
+        store
+            .store(namespace, key, digest, artifact)
+            .unwrap_or_else(|error| panic!("store failed: {error}"));
+
+        assert!(matches!(
+            store.remove_if_digest(namespace, key, Digest::hash(b"different")),
+            Ok(false)
+        ));
+        assert!(matches!(store.load(namespace, key), Ok(Some(_))));
+        assert!(matches!(
+            store.remove_if_digest(namespace, key, digest),
+            Ok(true)
+        ));
+        assert!(matches!(store.load(namespace, key), Ok(None)));
         let _ = fs::remove_dir_all(root);
     }
 

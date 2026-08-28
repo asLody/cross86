@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -50,6 +50,7 @@ pub enum MessageKind {
     Publish = 3,
     Abort = 4,
     Stats = 5,
+    Reject = 6,
     HelloOk = 0x101,
     Hit = 0x102,
     Lease = 0x103,
@@ -57,6 +58,7 @@ pub enum MessageKind {
     Stored = 0x105,
     StatsResult = 0x106,
     Aborted = 0x107,
+    Rejected = 0x108,
     Error = 0x1ff,
 }
 
@@ -68,6 +70,7 @@ impl MessageKind {
             3 => Self::Publish,
             4 => Self::Abort,
             5 => Self::Stats,
+            6 => Self::Reject,
             0x101 => Self::HelloOk,
             0x102 => Self::Hit,
             0x103 => Self::Lease,
@@ -75,6 +78,7 @@ impl MessageKind {
             0x105 => Self::Stored,
             0x106 => Self::StatsResult,
             0x107 => Self::Aborted,
+            0x108 => Self::Rejected,
             0x1ff => Self::Error,
             _ => return None,
         })
@@ -274,6 +278,17 @@ pub struct AbortRequest {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct AbortResponse;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RejectRequest {
+    pub key: Digest,
+    pub artifact_digest: Digest,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RejectResponse {
+    pub removed: bool,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct StatsRequest;
 
@@ -315,6 +330,9 @@ pub struct StatsResponse {
     pub persistence_failures: u64,
     pub store_queue_drops: u64,
     pub bytes: u64,
+    pub reject_requests: u64,
+    pub rejected_artifacts: u64,
+    pub rejected_store_jobs: u64,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -454,6 +472,43 @@ impl MessagePayload for AbortRequest {
     }
 }
 
+impl MessagePayload for RejectRequest {
+    const KIND: MessageKind = MessageKind::Reject;
+    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut output = Vec::with_capacity(Digest::LEN * 2);
+        output.extend_from_slice(self.key.as_bytes());
+        output.extend_from_slice(self.artifact_digest.as_bytes());
+        Ok(output)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut cursor = Cursor::new(bytes);
+        let key = cursor.digest()?;
+        let artifact_digest = cursor.digest()?;
+        cursor.finish()?;
+        Ok(Self {
+            key,
+            artifact_digest,
+        })
+    }
+}
+
+impl MessagePayload for RejectResponse {
+    const KIND: MessageKind = MessageKind::Rejected;
+    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        Ok(vec![u8::from(self.removed)])
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut cursor = Cursor::new(bytes);
+        let removed = match cursor.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(ProtocolError::InvalidPayload),
+        };
+        cursor.finish()?;
+        Ok(Self { removed })
+    }
+}
+
 impl MessagePayload for HitResponse {
     const KIND: MessageKind = MessageKind::Hit;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
@@ -534,7 +589,7 @@ impl MessagePayload for StoredResponse {
 impl MessagePayload for StatsResponse {
     const KIND: MessageKind = MessageKind::StatsResult;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(104);
+        let mut output = Vec::with_capacity(128);
         for value in [
             self.hits,
             self.memory_hits,
@@ -549,6 +604,9 @@ impl MessagePayload for StatsResponse {
             self.persistence_failures,
             self.store_queue_drops,
             self.bytes,
+            self.reject_requests,
+            self.rejected_artifacts,
+            self.rejected_store_jobs,
         ] {
             output.extend_from_slice(&value.to_le_bytes());
         }
@@ -570,6 +628,9 @@ impl MessagePayload for StatsResponse {
             persistence_failures: cursor.u64()?,
             store_queue_drops: cursor.u64()?,
             bytes: cursor.u64()?,
+            reject_requests: cursor.u64()?,
+            rejected_artifacts: cursor.u64()?,
+            rejected_store_jobs: cursor.u64()?,
         };
         cursor.finish()?;
         Ok(result)
@@ -642,6 +703,10 @@ impl<'a> Cursor<'a> {
 
     fn digest(&mut self) -> Result<Digest, ProtocolError> {
         Ok(Digest::new(self.array()?))
+    }
+
+    fn u8(&mut self) -> Result<u8, ProtocolError> {
+        Ok(self.array::<1>()?[0])
     }
 
     fn u32(&mut self) -> Result<u32, ProtocolError> {
@@ -732,7 +797,15 @@ mod tests {
             persistence_failures: 11,
             store_queue_drops: 12,
             bytes: 13,
+            reject_requests: 14,
+            rejected_artifacts: 15,
+            rejected_store_jobs: 16,
         });
+        round_trip(&RejectRequest {
+            key: Digest::hash(b"key"),
+            artifact_digest: Digest::hash(b"artifact"),
+        });
+        round_trip(&RejectResponse { removed: true });
     }
 
     #[test]

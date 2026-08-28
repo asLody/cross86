@@ -309,6 +309,9 @@ fn validate_results(
     if cold.persisted_stores != options.keys as u64
         || cold.persistence_failures != 0
         || hot.persistence_failures != 0
+        || cold.reject_requests != 0
+        || hot.reject_requests != 0
+        || disk.reject_requests != 0
     {
         return Err("benchmark persistence counters are inconsistent".to_owned());
     }
@@ -502,6 +505,13 @@ impl StatsDifference for StatsResponse {
                 .store_queue_drops
                 .saturating_sub(before.store_queue_drops),
             bytes: after.bytes.saturating_sub(before.bytes),
+            reject_requests: after.reject_requests.saturating_sub(before.reject_requests),
+            rejected_artifacts: after
+                .rejected_artifacts
+                .saturating_sub(before.rejected_artifacts),
+            rejected_store_jobs: after
+                .rejected_store_jobs
+                .saturating_sub(before.rejected_store_jobs),
         }
     }
 }

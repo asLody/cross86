@@ -38,8 +38,8 @@ pub use paths::{default_cache_dir, default_unix_socket_path, default_windows_pip
 pub use protocol::{
     AbortRequest, AbortResponse, AcquireRequest, CacheRead, CacheWrite, ErrorCode, ErrorResponse,
     Frame, FrameHeader, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind,
-    MessagePayload, PROTOCOL_VERSION, PendingResponse, ProtocolError, PublishRequest, StatsRequest,
-    StatsResponse, StoredResponse,
+    MessagePayload, PROTOCOL_VERSION, PendingResponse, ProtocolError, PublishRequest,
+    RejectRequest, RejectResponse, StatsRequest, StatsResponse, StoredResponse,
 };
 #[cfg(feature = "std")]
 pub use service::{CacheService, ServiceConfig};

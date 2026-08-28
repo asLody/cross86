@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     AbortRequest, AbortResponse, AcquireRequest, ArtifactStore, Digest, ErrorCode, ErrorResponse,
     Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
-    PendingResponse, ProtocolError, PublishRequest, StatsRequest, StatsResponse, StoreConfig,
-    StoreError, StoredArtifact, StoredResponse,
+    PendingResponse, ProtocolError, PublishRequest, RejectRequest, RejectResponse, StatsRequest,
+    StatsResponse, StoreConfig, StoreError, StoredArtifact, StoredResponse,
 };
 
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -20,7 +20,7 @@ const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
-const STORE_LOAD_GATE_COUNT: usize = 256;
+const STORE_LOAD_LOCK_COUNT: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -133,6 +133,22 @@ impl MemoryCache {
         }
     }
 
+    fn remove_if_digest(&mut self, key: LeaseKey, digest: Digest) -> bool {
+        if self
+            .entries
+            .get(&key)
+            .is_none_or(|entry| entry.digest != digest)
+        {
+            return false;
+        }
+        self.remove(key);
+        true
+    }
+
+    fn digest(&self, key: LeaseKey) -> Option<Digest> {
+        self.entries.get(&key).map(|entry| entry.digest)
+    }
+
     fn allocate_age(&mut self) -> u64 {
         let age = self.next_age;
         self.next_age = self.next_age.wrapping_add(1).max(1);
@@ -145,10 +161,28 @@ enum StoreJob {
         namespace: Digest,
         key: Digest,
         digest: Digest,
+        generation: u64,
         bytes: Arc<[u8]>,
     },
     #[cfg(test)]
     Flush(mpsc::Sender<()>),
+}
+
+#[derive(Debug, Default)]
+struct StoreVersions {
+    next: u64,
+    entries: HashMap<LeaseKey, u64>,
+}
+
+impl StoreVersions {
+    fn current(&self, key: LeaseKey) -> u64 {
+        self.entries.get(&key).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, key: LeaseKey) {
+        self.next = self.next.wrapping_add(1).max(1);
+        self.entries.insert(key, self.next);
+    }
 }
 
 #[derive(Default)]
@@ -211,44 +245,78 @@ impl StoreOverflow {
 struct StoreWriter {
     sender: Option<SyncSender<StoreJob>>,
     overflow: Arc<Mutex<StoreOverflow>>,
+    versions: Arc<Mutex<StoreVersions>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StoreWriter {
-    fn new(store: Arc<ArtifactStore>, stats: Arc<ServiceStats>) -> Self {
+    fn new(store: Arc<ArtifactStore>, stats: Arc<ServiceStats>, locks: Arc<[Mutex<()>]>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(STORE_QUEUE_DEPTH);
         let overflow = Arc::new(Mutex::new(StoreOverflow::default()));
+        let versions = Arc::new(Mutex::new(StoreVersions::default()));
         let worker_overflow = Arc::clone(&overflow);
+        let worker_locks = Arc::clone(&locks);
+        let worker_versions = Arc::clone(&versions);
         let worker = thread::Builder::new()
             .name("cross86-cache-writer".to_owned())
             .spawn(move || {
+                let persistence = StorePersistence {
+                    store: &store,
+                    stats: &stats,
+                    locks: &worker_locks,
+                    versions: &worker_versions,
+                };
                 while let Ok(job) = receiver.recv() {
                     match job {
                         StoreJob::Artifact {
                             namespace,
                             key,
                             digest,
+                            generation,
                             bytes,
                         } => {
-                            persist_artifact(&store, &stats, namespace, key, digest, &bytes);
+                            persistence.persist(
+                                LeaseKey {
+                                    namespace,
+                                    artifact: key,
+                                },
+                                digest,
+                                generation,
+                                &bytes,
+                            );
                         }
                         #[cfg(test)]
                         StoreJob::Flush(done) => {
-                            drain_store_overflow(&store, &stats, &worker_overflow);
+                            drain_store_overflow(&persistence, &worker_overflow);
                             let _ = done.send(());
                             continue;
                         }
                     }
-                    drain_store_overflow(&store, &stats, &worker_overflow);
+                    drain_store_overflow(&persistence, &worker_overflow);
                 }
-                drain_store_overflow(&store, &stats, &worker_overflow);
+                drain_store_overflow(&persistence, &worker_overflow);
             })
             .ok();
         Self {
             sender: Some(sender),
             overflow,
+            versions,
             worker: Mutex::new(worker),
         }
+    }
+
+    fn generation(&self, key: LeaseKey) -> u64 {
+        self.versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current(key)
+    }
+
+    fn invalidate(&self, key: LeaseKey) {
+        self.versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate(key);
     }
 
     fn enqueue(&self, job: StoreJob) -> bool {
@@ -278,27 +346,44 @@ impl StoreWriter {
     }
 }
 
-fn persist_artifact(
-    store: &ArtifactStore,
-    stats: &ServiceStats,
-    namespace: Digest,
-    key: Digest,
-    digest: Digest,
-    bytes: &[u8],
-) {
-    let counter = if store.store(namespace, key, digest, bytes).is_ok() {
-        &stats.persisted_stores
-    } else {
-        &stats.persistence_failures
-    };
-    counter.fetch_add(1, Ordering::Relaxed);
+struct StorePersistence<'a> {
+    store: &'a ArtifactStore,
+    stats: &'a ServiceStats,
+    locks: &'a [Mutex<()>],
+    versions: &'a Mutex<StoreVersions>,
 }
 
-fn drain_store_overflow(
-    store: &ArtifactStore,
-    stats: &ServiceStats,
-    overflow: &Mutex<StoreOverflow>,
-) {
+impl StorePersistence<'_> {
+    fn persist(&self, key: LeaseKey, digest: Digest, generation: u64, bytes: &[u8]) {
+        let _lock = self.locks[load_lock_index(key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current(key)
+            != generation
+        {
+            self.stats
+                .rejected_store_jobs
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let counter = if self
+            .store
+            .store(key.namespace, key.artifact, digest, bytes)
+            .is_ok()
+        {
+            &self.stats.persisted_stores
+        } else {
+            &self.stats.persistence_failures
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn drain_store_overflow(persistence: &StorePersistence<'_>, overflow: &Mutex<StoreOverflow>) {
     loop {
         let job = overflow
             .lock()
@@ -308,12 +393,21 @@ fn drain_store_overflow(
             namespace,
             key,
             digest,
+            generation,
             bytes,
         }) = job
         else {
             return;
         };
-        persist_artifact(store, stats, namespace, key, digest, &bytes);
+        persistence.persist(
+            LeaseKey {
+                namespace,
+                artifact: key,
+            },
+            digest,
+            generation,
+            &bytes,
+        );
     }
 }
 
@@ -352,6 +446,9 @@ struct ServiceStats {
     persistence_failures: AtomicU64,
     store_queue_drops: AtomicU64,
     bytes: AtomicU64,
+    reject_requests: AtomicU64,
+    rejected_artifacts: AtomicU64,
+    rejected_store_jobs: AtomicU64,
 }
 
 impl ServiceStats {
@@ -370,6 +467,9 @@ impl ServiceStats {
             persistence_failures: self.persistence_failures.load(Ordering::Relaxed),
             store_queue_drops: self.store_queue_drops.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
+            reject_requests: self.reject_requests.load(Ordering::Relaxed),
+            rejected_artifacts: self.rejected_artifacts.load(Ordering::Relaxed),
+            rejected_store_jobs: self.rejected_store_jobs.load(Ordering::Relaxed),
         }
     }
 }
@@ -417,7 +517,7 @@ pub struct CacheService {
     writer: StoreWriter,
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
-    load_gates: Box<[Mutex<()>]>,
+    load_locks: Arc<[Mutex<()>]>,
     config: ServiceConfig,
     state: Mutex<ServiceState>,
     changed: Condvar,
@@ -433,11 +533,19 @@ impl CacheService {
             .max(config.store.max_artifact_bytes);
         let store = Arc::new(ArtifactStore::new(config.store.clone())?);
         let stats = Arc::new(ServiceStats::default());
+        let load_locks: Arc<[Mutex<()>]> = (0..STORE_LOAD_LOCK_COUNT)
+            .map(|_| Mutex::new(()))
+            .collect::<Vec<_>>()
+            .into();
         Ok(Self {
-            writer: StoreWriter::new(Arc::clone(&store), Arc::clone(&stats)),
+            writer: StoreWriter::new(
+                Arc::clone(&store),
+                Arc::clone(&stats),
+                Arc::clone(&load_locks),
+            ),
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
-            load_gates: (0..STORE_LOAD_GATE_COUNT).map(|_| Mutex::new(())).collect(),
+            load_locks,
             config,
             state: Mutex::new(ServiceState::default()),
             changed: Condvar::new(),
@@ -593,6 +701,28 @@ impl CacheService {
                         )?;
                     }
                 }
+                MessageKind::Reject => {
+                    let request = match RejectRequest::decode(&frame.payload) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            self.write_error(
+                                stream,
+                                frame.header.request_id,
+                                ErrorCode::InvalidRequest,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    match self.reject(namespace, request.key, request.artifact_digest) {
+                        Ok(removed) => RejectResponse { removed }
+                            .to_frame(frame.header.request_id)?
+                            .write_to(stream)?,
+                        Err(error) => {
+                            self.write_store_error(stream, frame.header.request_id, error)?
+                        }
+                    }
+                }
                 MessageKind::Stats => {
                     if StatsRequest::decode(&frame.payload).is_err() {
                         self.write_error(
@@ -708,18 +838,25 @@ impl CacheService {
         }
 
         let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
-        self.memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, request.artifact_digest, Arc::clone(&artifact));
-        self.publish_sequence.fetch_add(1, Ordering::Release);
-        if !self.writer.enqueue(StoreJob::Artifact {
-            namespace,
-            key: request.key,
-            digest: request.artifact_digest,
-            bytes: artifact,
-        }) {
-            self.stats.store_queue_drops.fetch_add(1, Ordering::Relaxed);
+        {
+            let _lock = self.load_locks[load_lock_index(key)]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, request.artifact_digest, Arc::clone(&artifact));
+            let generation = self.writer.generation(key);
+            self.publish_sequence.fetch_add(1, Ordering::Release);
+            if !self.writer.enqueue(StoreJob::Artifact {
+                namespace,
+                key: request.key,
+                digest: request.artifact_digest,
+                generation,
+                bytes: artifact,
+            }) {
+                self.stats.store_queue_drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let mut state = lock_unpoisoned(&self.state);
         if state
@@ -758,6 +895,53 @@ impl CacheService {
         matches
     }
 
+    fn reject(
+        &self,
+        namespace: Digest,
+        artifact: Digest,
+        artifact_digest: Digest,
+    ) -> Result<bool, StoreError> {
+        self.stats.reject_requests.fetch_add(1, Ordering::Relaxed);
+        let key = LeaseKey {
+            namespace,
+            artifact,
+        };
+        let _lock = self.load_locks[load_lock_index(key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut memory = self
+            .memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if memory
+            .digest(key)
+            .is_some_and(|digest| digest != artifact_digest)
+        {
+            return Ok(false);
+        }
+        memory.remove_if_digest(key, artifact_digest);
+        drop(memory);
+
+        let disk = self.store.load(namespace, artifact)?;
+        if disk
+            .as_ref()
+            .is_some_and(|stored| stored.digest != artifact_digest)
+        {
+            return Ok(false);
+        }
+        if disk.is_some() {
+            self.store.remove(namespace, artifact)?;
+        }
+        self.writer.invalidate(key);
+        self.publish_sequence.fetch_add(1, Ordering::Release);
+        self.changed.notify_all();
+        self.stats
+            .rejected_artifacts
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     fn release_owned(&self, namespace: Digest, owned: &[(Digest, [u8; 16])]) {
         for &(key, token) in owned {
             self.abort(namespace, key, token);
@@ -777,7 +961,7 @@ impl CacheService {
             self.stats.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(hit));
         }
-        let _load_guard = self.load_gates[load_gate_index(key)]
+        let _load_guard = self.load_locks[load_lock_index(key)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(hit) = self.load_memory(key) {
@@ -857,7 +1041,7 @@ impl CacheService {
     }
 }
 
-fn load_gate_index(key: LeaseKey) -> usize {
+fn load_lock_index(key: LeaseKey) -> usize {
     let namespace = u64::from_le_bytes(
         key.namespace.as_bytes()[..8]
             .try_into()
@@ -868,7 +1052,7 @@ fn load_gate_index(key: LeaseKey) -> usize {
             .try_into()
             .unwrap_or_else(|_| unreachable!()),
     );
-    (namespace ^ artifact) as usize & (STORE_LOAD_GATE_COUNT - 1)
+    (namespace ^ artifact) as usize & (STORE_LOAD_LOCK_COUNT - 1)
 }
 
 #[derive(Debug)]
@@ -959,6 +1143,7 @@ mod tests {
                 namespace,
                 key,
                 digest: Digest::hash(bytes),
+                generation: 0,
                 bytes: Arc::from(bytes),
             }));
         }
@@ -972,6 +1157,43 @@ mod tests {
             None => panic!("overflow lost the coalesced job"),
         }
         assert_eq!(overflow.used_bytes, 0);
+    }
+
+    #[test]
+    fn invalidated_store_generation_cannot_recreate_rejected_artifact() {
+        let (service, root) = service("rejected-store-job");
+        let key = LeaseKey {
+            namespace: Digest::hash(b"namespace"),
+            artifact: Digest::hash(b"key"),
+        };
+        let stale = b"stale artifact";
+        let stale_generation = service.writer.generation(key);
+        service.writer.invalidate(key);
+        let persistence = StorePersistence {
+            store: &service.store,
+            stats: &service.stats,
+            locks: &service.load_locks,
+            versions: &service.writer.versions,
+        };
+        persistence.persist(key, Digest::hash(stale), stale_generation, stale);
+        assert!(matches!(
+            service.store.load(key.namespace, key.artifact),
+            Ok(None)
+        ));
+        assert_eq!(service.stats.rejected_store_jobs.load(Ordering::Relaxed), 1);
+
+        let fresh = b"fresh artifact";
+        persistence.persist(
+            key,
+            Digest::hash(fresh),
+            service.writer.generation(key),
+            fresh,
+        );
+        assert!(matches!(
+            service.store.load(key.namespace, key.artifact),
+            Ok(Some(StoredArtifact { bytes, .. })) if bytes == fresh
+        ));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

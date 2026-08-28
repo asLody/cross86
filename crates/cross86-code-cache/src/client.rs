@@ -7,7 +7,8 @@ use std::io;
 use crate::{
     AbortRequest, AbortResponse, AcquireRequest, CacheRead, CacheWrite, Digest, ErrorResponse,
     Frame, HelloRequest, HelloResponse, HitResponse, LeaseResponse, MessageKind, MessagePayload,
-    PendingResponse, ProtocolError, PublishRequest, StatsRequest, StatsResponse, StoredResponse,
+    PendingResponse, ProtocolError, PublishRequest, RejectRequest, RejectResponse, StatsRequest,
+    StatsResponse, StoredResponse,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -218,6 +219,14 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
     pub fn stats(&mut self) -> Result<StatsResponse, ClientError> {
         let response = self.request(&StatsRequest)?;
         decode_response(response)
+    }
+
+    pub fn reject(&mut self, key: Digest, artifact_digest: Digest) -> Result<bool, ClientError> {
+        let response = self.request(&RejectRequest {
+            key,
+            artifact_digest,
+        })?;
+        decode_response::<RejectResponse>(response).map(|response| response.removed)
     }
 
     fn request<M: MessagePayload>(&mut self, message: &M) -> Result<Frame, ClientError> {
@@ -502,6 +511,49 @@ mod tests {
         consumer.disconnect();
         drop(consumer);
         assert!(consumer_join.join().is_ok(), "consumer thread panicked");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reject_removes_only_the_observed_artifact_digest() {
+        let (service, root) = service("reject");
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let artifact = b"stale artifact".to_vec();
+        let artifact_digest = Digest::hash(&artifact);
+
+        let (mut client, join) = client(&service, namespace);
+        let lease = match must(client.acquire(key, Duration::ZERO), "acquire failed") {
+            AcquireResult::Lease(lease) => lease,
+            _ => panic!("client did not receive lease"),
+        };
+        must(lease.publish(artifact), "publish failed");
+
+        assert!(!must(
+            client.reject(key, Digest::hash(b"different artifact")),
+            "wrong-digest reject failed"
+        ));
+        assert!(matches!(
+            must(
+                client.acquire(key, Duration::ZERO),
+                "hit after wrong reject failed"
+            ),
+            AcquireResult::Hit(_)
+        ));
+        assert!(must(
+            client.reject(key, artifact_digest),
+            "matching reject failed"
+        ));
+        let lease = match must(
+            client.acquire(key, Duration::ZERO),
+            "acquire after matching reject failed",
+        ) {
+            AcquireResult::Lease(lease) => lease,
+            _ => panic!("matching reject did not make the key leasable"),
+        };
+        drop(lease);
+        drop(client);
+        assert!(join.join().is_ok(), "reject connection panicked");
         let _ = fs::remove_dir_all(root);
     }
 

@@ -91,7 +91,8 @@ fn print_stats(endpoint: &std::path::Path) -> Result<(), String> {
     println!(
         "hits={} memory_hits={} disk_hits={} misses={} leases={} waited_acquires={} \
          wait_cycles={} pending={} stores={} persisted_stores={} persistence_failures={} \
-         store_queue_drops={} bytes={}",
+         store_queue_drops={} bytes={} reject_requests={} rejected_artifacts={} \
+         rejected_store_jobs={}",
         stats.hits,
         stats.memory_hits,
         stats.disk_hits,
@@ -104,7 +105,10 @@ fn print_stats(endpoint: &std::path::Path) -> Result<(), String> {
         stats.persisted_stores,
         stats.persistence_failures,
         stats.store_queue_drops,
-        stats.bytes
+        stats.bytes,
+        stats.reject_requests,
+        stats.rejected_artifacts,
+        stats.rejected_store_jobs
     );
     Ok(())
 }
