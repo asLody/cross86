@@ -1,9 +1,20 @@
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::num::NonZeroU64;
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use code_cache::{CacheClient, CacheRead, CacheWrite, ClientError, Digest, ProtocolError};
+use code_cache::{
+    ArchiveAccess, ArchiveResponse, ArtifactKey, CacheClient, CacheRead, CacheWrite, ClientError,
+    Digest, ImageArchive, ImageArchiveEntryLayout, ProtocolError, RelocationResolver,
+};
 use code_cache_client::{ArtifactConnector, ClientArtifactCache};
+use runtime::artifact_cache::MappedArtifact;
+use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
+use runtime::sync::SpinMutex;
 
 use crate::ntdll;
 
@@ -12,13 +23,86 @@ const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
 #[derive(Debug)]
 pub(crate) struct NamedPipeConnector {
     compatible: AtomicBool,
+    archives: SpinMutex<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
 }
 
 impl NamedPipeConnector {
     const fn new() -> Self {
         Self {
             compatible: AtomicBool::new(true),
+            archives: SpinMutex::new(BTreeMap::new()),
         }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ArchiveMapKey {
+    namespace: Digest,
+    image: Digest,
+    image_base: u64,
+    shared_code_base: u64,
+}
+
+#[derive(Debug)]
+struct ArchiveMapEntry {
+    digest: Digest,
+    owner: Weak<WindowsArchiveOwner>,
+}
+
+#[derive(Debug)]
+struct WindowsArchiveOwner {
+    mapping: ntdll::MappedSection,
+    code: Range<usize>,
+    entries: BTreeMap<Digest, ImageArchiveEntryLayout>,
+}
+
+unsafe impl MappedCodeOwner for WindowsArchiveOwner {
+    fn base(&self) -> NonZeroU64 {
+        NonZeroU64::new((self.mapping.address() + self.code.start) as u64)
+            .unwrap_or_else(|| unreachable!("mapped code address is non-zero"))
+    }
+
+    fn len(&self) -> usize {
+        self.code.len()
+    }
+}
+
+#[derive(Debug)]
+struct WindowsMappedArtifact {
+    owner: Arc<WindowsArchiveOwner>,
+    ownership: MappedCodeOwnership,
+    entry: ImageArchiveEntryLayout,
+}
+
+impl MappedArtifact for WindowsMappedArtifact {
+    fn artifact_digest(&self) -> Digest {
+        self.entry.artifact_digest()
+    }
+
+    fn code_start(&self) -> NonZeroU64 {
+        NonZeroU64::new((self.owner.mapping.address() + self.entry.code_range().start) as u64)
+            .unwrap_or_else(|| unreachable!("mapped entry address is non-zero"))
+    }
+
+    fn code_words(&self) -> &[u32] {
+        self.entry
+            .code_words(self.owner.mapping.bytes())
+            .unwrap_or_else(|| unreachable!("mapped code was validated"))
+    }
+
+    fn metadata(&self) -> &[u8] {
+        self.entry
+            .metadata(self.owner.mapping.bytes())
+            .unwrap_or_else(|| unreachable!("mapped metadata was validated"))
+    }
+
+    fn visit_guest_code(&self, visitor: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool {
+        self.entry
+            .visit_guest_code(self.owner.mapping.bytes(), visitor)
+    }
+
+    fn ownership(&self) -> MappedCodeOwnership {
+        self.ownership.clone()
     }
 }
 
@@ -40,6 +124,103 @@ impl ArtifactConnector for NamedPipeConnector {
             }
         }
     }
+
+    fn map_archive(
+        &self,
+        archive: &ArchiveResponse,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        if archive.access != ArchiveAccess::Section || archive.image != key.image {
+            return None;
+        }
+        let map_key = archive_map_key(key, resolver);
+        if let Some(owner) = self
+            .archives
+            .lock()
+            .get(&map_key)
+            .filter(|entry| entry.digest == archive.archive_digest)
+            .and_then(|entry| entry.owner.upgrade())
+        {
+            return mapped_entry(owner, key.digest());
+        }
+        let length = usize::try_from(archive.archive_len).ok()?;
+        let basename = core::str::from_utf8(&archive.location).ok()?;
+        if basename.is_empty()
+            || !basename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        let name = nt_object_name(basename)?;
+        let mut mapping = ntdll::map_named_ec_section(&name, length)?;
+        if Digest::hash(mapping.bytes()) != archive.archive_digest {
+            return None;
+        }
+        let parsed = ImageArchive::parse(mapping.bytes()).ok()?;
+        if parsed.namespace() != key.namespace.digest() || parsed.image() != key.image {
+            return None;
+        }
+        let code = parsed.code_range().ok()?;
+        let layouts = parsed.entry_layouts().ok()?;
+        for layout in &layouts {
+            layout
+                .apply_relocations(mapping.bytes_mut(), resolver)
+                .ok()?;
+        }
+        ntdll::flush_instruction_cache(mapping.address() + code.start, code.len());
+        let entries = layouts
+            .into_iter()
+            .map(|layout| (layout.key(), layout))
+            .collect();
+        let owner = Arc::new(WindowsArchiveOwner {
+            mapping,
+            code,
+            entries,
+        });
+        self.archives.lock().insert(
+            map_key,
+            ArchiveMapEntry {
+                digest: archive.archive_digest,
+                owner: Arc::downgrade(&owner),
+            },
+        );
+        mapped_entry(owner, key.digest())
+    }
+
+    fn find_mapped(
+        &self,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Box<dyn MappedArtifact>> {
+        let owner = self
+            .archives
+            .lock()
+            .get(&archive_map_key(key, resolver))?
+            .owner
+            .upgrade()?;
+        mapped_entry(owner, key.digest())
+    }
+}
+
+fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArchiveMapKey {
+    ArchiveMapKey {
+        namespace: key.namespace.digest(),
+        image: key.image,
+        image_base: resolver.primary_image_base(),
+        shared_code_base: resolver.shared_code_base(),
+    }
+}
+
+fn mapped_entry(owner: Arc<WindowsArchiveOwner>, key: Digest) -> Option<Box<dyn MappedArtifact>> {
+    let entry = owner.entries.get(&key)?.clone();
+    let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
+    Some(Box::new(WindowsMappedArtifact {
+        owner,
+        ownership,
+        entry,
+    }))
 }
 
 fn permanent_client_error(error: &ClientError) -> bool {

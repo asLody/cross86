@@ -527,6 +527,7 @@ mod tests {
             _ => panic!("producer did not receive lease"),
         };
         must(lease.publish(artifact.clone()), "publish failed");
+        thread::sleep(Duration::from_millis(60));
         producer.disconnect();
         drop(producer);
         assert!(producer_join.join().is_ok(), "producer thread panicked");
@@ -561,6 +562,7 @@ mod tests {
             _ => panic!("client did not receive lease"),
         };
         must(lease.publish(artifact), "publish failed");
+        thread::sleep(Duration::from_millis(60));
 
         assert!(!must(
             client.reject(key, Digest::hash(b"different artifact")),
@@ -677,6 +679,7 @@ mod tests {
         );
         let stats = must(producer.stats(), "reused producer stats failed");
         assert_eq!(stats.stores, 1);
+        thread::sleep(Duration::from_millis(60));
         drop(producer);
         assert!(producer_join.join().is_ok(), "producer thread panicked");
 

@@ -18,6 +18,8 @@ mod service;
 #[cfg(feature = "std")]
 mod store;
 mod verified;
+#[cfg(all(feature = "std", windows))]
+mod windows_archive;
 
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 

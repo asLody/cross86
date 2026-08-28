@@ -8,6 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::store::PublishedImageArchive;
+#[cfg(windows)]
+use crate::windows_archive::WindowsArchiveSection;
 use crate::{
     AbortRequest, AbortResponse, AcquireRequest, ArchiveAccess, ArchiveResponse, ArtifactKey,
     ArtifactStore, Digest, ErrorCode, ErrorResponse, Frame, HelloRequest, HelloResponse,
@@ -24,6 +26,7 @@ const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_LOAD_LOCK_COUNT: usize = 256;
 const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
+const IMAGE_ARCHIVE_QUIET: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -55,6 +58,13 @@ struct LeaseKey {
 struct ImageArchiveKey {
     namespace: Digest,
     image: Digest,
+}
+
+#[derive(Clone, Debug)]
+struct ServedImageArchive {
+    file: PublishedImageArchive,
+    #[cfg(windows)]
+    section: Arc<WindowsArchiveSection>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -557,7 +567,8 @@ pub struct CacheService {
     writer: StoreWriter,
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
-    image_archives: Mutex<HashMap<ImageArchiveKey, PublishedImageArchive>>,
+    image_archives: Mutex<HashMap<ImageArchiveKey, ServedImageArchive>>,
+    image_publish_times: Mutex<HashMap<ImageArchiveKey, Instant>>,
     image_archive_locks: Arc<[Mutex<()>]>,
     load_locks: Arc<[Mutex<()>]>,
     config: ServiceConfig,
@@ -592,6 +603,7 @@ impl CacheService {
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
             image_archives: Mutex::new(HashMap::new()),
+            image_publish_times: Mutex::new(HashMap::new()),
             image_archive_locks,
             load_locks,
             config,
@@ -915,10 +927,16 @@ impl CacheService {
         let key_digest = key.digest();
         if let Some(archive) = lock_unpoisoned(&self.image_archives)
             .get(&archive_key)
-            .filter(|archive| archive_contains(archive, key_digest, artifact.digest))
+            .filter(|archive| archive_contains(&archive.file, key_digest, artifact.digest))
             .cloned()
         {
             return Ok(describe_archive(key.image, &archive));
+        }
+        if lock_unpoisoned(&self.image_publish_times)
+            .get(&archive_key)
+            .is_some_and(|published| published.elapsed() < IMAGE_ARCHIVE_QUIET)
+        {
+            return Ok(None);
         }
         let mut archive = self
             .store
@@ -938,6 +956,7 @@ impl CacheService {
         else {
             return Ok(None);
         };
+        let archive = serve_image_archive(archive)?;
         let response = describe_archive(key.image, &archive);
         if response.is_some() {
             lock_unpoisoned(&self.image_archives).insert(archive_key, archive);
@@ -974,7 +993,7 @@ impl CacheService {
         let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lock_unpoisoned(&self.image_archives).remove(&archive_key);
+        lock_unpoisoned(&self.image_publish_times).insert(archive_key, Instant::now());
         drop(_archive_lock);
 
         let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
@@ -1080,6 +1099,7 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         lock_unpoisoned(&self.image_archives).remove(&archive_key);
+        lock_unpoisoned(&self.image_publish_times).insert(archive_key, Instant::now());
         if disk.is_some() {
             self.store.remove(namespace, artifact)?;
         }
@@ -1225,7 +1245,23 @@ enum PublishError {
     Store(StoreError),
 }
 
-fn describe_archive(image: Digest, archive: &PublishedImageArchive) -> Option<ArchiveResponse> {
+fn serve_image_archive(archive: PublishedImageArchive) -> Result<ServedImageArchive, StoreError> {
+    #[cfg(windows)]
+    let section = {
+        let bytes = std::fs::read(&archive.path)?;
+        if bytes.len() as u64 != archive.len || Digest::hash(&bytes) != archive.digest {
+            return Err(StoreError::Corrupt);
+        }
+        Arc::new(WindowsArchiveSection::create(archive.digest, &bytes)?)
+    };
+    Ok(ServedImageArchive {
+        file: archive,
+        #[cfg(windows)]
+        section,
+    })
+}
+
+fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<ArchiveResponse> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1233,12 +1269,22 @@ fn describe_archive(image: Digest, archive: &PublishedImageArchive) -> Option<Ar
         Some(ArchiveResponse {
             access: ArchiveAccess::File,
             image,
-            archive_digest: archive.digest,
-            archive_len: archive.len,
-            location: archive.path.as_os_str().as_bytes().to_vec(),
+            archive_digest: archive.file.digest,
+            archive_len: archive.file.len,
+            location: archive.file.path.as_os_str().as_bytes().to_vec(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        Some(ArchiveResponse {
+            access: ArchiveAccess::Section,
+            image,
+            archive_digest: archive.file.digest,
+            archive_len: archive.file.len,
+            location: archive.section.name().to_vec(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (image, archive);
         None
@@ -1686,6 +1732,7 @@ mod tests {
             },
         );
         assert_eq!(stored.header.kind, MessageKind::Stored);
+        thread::sleep(Duration::from_millis(60));
         drop(producer);
         assert!(producer_join.join().is_ok(), "producer thread panicked");
 

@@ -85,6 +85,7 @@ pub(crate) struct PublishedImageArchive {
 impl ArtifactStore {
     pub fn new(config: StoreConfig) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.root)?;
+        clear_image_archives(&config.root);
         let index = StoreIndex::scan(&config.root)?;
         let store = Self {
             config,
@@ -321,21 +322,6 @@ impl ArtifactStore {
             let _ = fs::remove_file(&temporary);
             write_result?;
         }
-        if let Ok(entries) = fs::read_dir(&directory) {
-            for entry in entries.flatten() {
-                let candidate = entry.path();
-                if candidate != path
-                    && candidate
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with(&image_text) && name.ends_with(".c86i")
-                        })
-                {
-                    let _ = fs::remove_file(candidate);
-                }
-            }
-        }
         Ok(Some(PublishedImageArchive {
             path,
             digest,
@@ -567,6 +553,18 @@ impl ArtifactHeader {
 
 fn digest_text(digest: Digest) -> String {
     String::from_utf8(digest.to_hex().to_vec()).unwrap_or_else(|_| unreachable!("hex is ASCII"))
+}
+
+fn clear_image_archives(root: &Path) {
+    let Ok(namespaces) = fs::read_dir(root) else {
+        return;
+    };
+    for namespace in namespaces.flatten() {
+        let images = namespace.path().join("images");
+        if images.is_dir() {
+            let _ = fs::remove_dir_all(images);
+        }
+    }
 }
 
 fn temporary_path(parent: &Path, key: Digest) -> PathBuf {

@@ -466,6 +466,7 @@ mod tests {
             ArtifactAcquire::Lease(lease) => lease.publish(artifact.clone()),
             result => panic!("expected lease, got {result:?}"),
         }
+        thread::sleep(Duration::from_millis(60));
         match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &artifact, 1),
             result => panic!("expected hit, got {result:?}"),
@@ -477,6 +478,7 @@ mod tests {
             ArtifactAcquire::Lease(lease) => lease.publish(replacement.clone()),
             result => panic!("expected replacement lease, got {result:?}"),
         }
+        thread::sleep(Duration::from_millis(60));
         match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &replacement, 2),
             result => panic!("expected replacement hit, got {result:?}"),

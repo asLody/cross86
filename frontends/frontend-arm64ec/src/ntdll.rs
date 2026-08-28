@@ -45,6 +45,9 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const SECTION_MAP_WRITE: u32 = 0x0002;
+const SECTION_MAP_READ: u32 = 0x0004;
+const SECTION_MAP_EXECUTE: u32 = 0x0008;
 const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
 const STATUS_END_OF_FILE: i32 = 0xc000_0011_u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xc000_000f_u32 as i32;
@@ -985,6 +988,107 @@ impl Drop for OwnedHandle {
     }
 }
 
+pub(crate) struct MappedSection {
+    _section: OwnedHandle,
+    address: *mut c_void,
+    len: usize,
+}
+
+unsafe impl Send for MappedSection {}
+unsafe impl Sync for MappedSection {}
+
+impl core::fmt::Debug for MappedSection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MappedSection")
+            .field("address", &self.address)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl MappedSection {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.address.cast(), self.len) }
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.address.cast(), self.len) }
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.address as usize
+    }
+}
+
+impl Drop for MappedSection {
+    fn drop(&mut self) {
+        let _notifications = memory_events::suppress();
+        unsafe {
+            NtUnmapViewOfSection(CURRENT_PROCESS, self.address);
+        }
+    }
+}
+
+pub(crate) fn map_named_ec_section(name: &[u16], len: usize) -> Option<MappedSection> {
+    if name.is_empty() || len == 0 {
+        return None;
+    }
+    let name_len = u16::try_from(name.len().checked_mul(size_of::<u16>())?).ok()?;
+    let name = UnicodeString {
+        length: name_len,
+        capacity: name_len,
+        buffer: name.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let status = unsafe {
+        NtOpenSection(
+            &mut handle,
+            SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+            &attributes,
+        )
+    };
+    if status < 0 || handle.is_null() {
+        return None;
+    }
+    let section = OwnedHandle(handle);
+    let parameter = MemoryExtendedParameter {
+        kind: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
+        value: MEM_EXTENDED_PARAMETER_EC_CODE,
+    };
+    let mut address = ptr::null_mut();
+    let mut view_size = len;
+    let _notifications = memory_events::suppress();
+    let status = unsafe {
+        NtMapViewOfSectionEx(
+            section.raw(),
+            CURRENT_PROCESS,
+            &mut address,
+            ptr::null_mut(),
+            &mut view_size,
+            0,
+            PAGE_EXECUTE_WRITECOPY,
+            &parameter,
+            1,
+        )
+    };
+    if status < 0 || address.is_null() || view_size < len {
+        return None;
+    }
+    Some(MappedSection {
+        _section: section,
+        address,
+        len,
+    })
+}
+
 pub fn initialize(module: *mut c_void) -> bool {
     let Some(exports) = export_directory(module) else {
         return false;
@@ -1490,7 +1594,7 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
     }
 }
 
-fn flush_instruction_cache(address: usize, size: usize) {
+pub(crate) fn flush_instruction_cache(address: usize, size: usize) {
     let _notifications = memory_events::suppress();
     if memory_notification_model() == MemoryNotificationModel::WineSynchronous {
         unsafe {
@@ -1721,6 +1825,23 @@ unsafe extern "system" {
         parameters: *const MemoryExtendedParameter,
         parameter_count: u32,
     ) -> i32;
+    fn NtOpenSection(
+        section: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+    ) -> i32;
+    fn NtMapViewOfSectionEx(
+        section: *mut c_void,
+        process: *mut c_void,
+        address: *mut *mut c_void,
+        section_offset: *mut i64,
+        view_size: *mut usize,
+        allocation_type: u32,
+        protection: u32,
+        parameters: *const MemoryExtendedParameter,
+        parameter_count: u32,
+    ) -> i32;
+    fn NtUnmapViewOfSection(process: *mut c_void, address: *mut c_void) -> i32;
     fn NtQueryVirtualMemory(
         process: *mut c_void,
         address: *const c_void,
