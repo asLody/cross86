@@ -76,12 +76,13 @@ $names = @(
     'artifact_decode_failures',
     'artifact_export_failures',
     'artifact_publish_attempts',
-    'artifact_aborted'
+    'artifact_aborted',
+    'artifact_range_rejections'
 )
 $counterFirst = 2
 $counterLast = 17
 $arm64ecCounterFirst = 20
-$telemetryVersion = 3
+$telemetryVersion = 4
 $processAccess = 0x1038
 
 function Read-Telemetry([IntPtr]$Handle, [IntPtr]$Address) {
