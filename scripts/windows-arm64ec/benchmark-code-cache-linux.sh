@@ -7,6 +7,7 @@ host="${CROSS86_CACHE_BENCH_HOST:-guf296.local}"
 user="${CROSS86_CACHE_BENCH_USER:-GUF296}"
 scenario="${CROSS86_CACHE_BENCH_SCENARIO:-heavy}"
 targets="${CROSS86_CACHE_BENCH_TARGETS:-}"
+samples="${CROSS86_CACHE_BENCH_SAMPLES:-5}"
 output="$root/target/windows-arm64ec-bench/code-cache-bench.exe"
 remote_dir='C:\cross86-cache-bench'
 remote_exe="$remote_dir\code-cache-bench.exe"
@@ -109,8 +110,16 @@ run_hot() {
     run_case hot "$config_on"
 }
 
+run_compare() {
+    run_cold
+    for ((sample = 1; sample <= samples; ++sample)); do
+        run_case "off-$sample" "$config_off"
+        run_case "hot-$sample" "$config_on"
+    done
+}
+
 usage() {
-    echo "usage: $0 {build|push|off|cold|hot|all|clear}"
+    echo "usage: $0 {build|push|off|cold|hot|compare|all|clear}"
 }
 
 case "${1:-}" in
@@ -119,6 +128,7 @@ case "${1:-}" in
     off) run_off ;;
     cold) run_cold ;;
     hot) run_hot ;;
+    compare) run_compare ;;
     all) run_off; run_cold; run_hot ;;
     clear) clear_cache ;;
     *) usage; exit 2 ;;
