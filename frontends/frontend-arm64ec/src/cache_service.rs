@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::num::NonZeroU64;
@@ -63,7 +63,7 @@ struct ArchiveMapKey {
 #[derive(Debug)]
 struct ArchiveMapEntry {
     digest: Digest,
-    owner: Weak<WindowsArchiveOwner>,
+    owner: Arc<WindowsArchiveOwner>,
 }
 
 #[derive(Debug)]
@@ -162,7 +162,7 @@ impl NamedPipeConnector {
             .lock()
             .get(&map_key)
             .filter(|entry| entry.digest == archive.archive_digest)
-            .and_then(|entry| entry.owner.upgrade())
+            .map(|entry| Arc::clone(&entry.owner))
         {
             return cached_entry(owner, key.digest(), resolver, self.execute_mapped_code);
         }
@@ -208,7 +208,7 @@ impl NamedPipeConnector {
             map_key,
             ArchiveMapEntry {
                 digest: archive.archive_digest,
-                owner: Arc::downgrade(&owner),
+                owner: Arc::clone(&owner),
             },
         );
         cached_entry(owner, key.digest(), resolver, self.execute_mapped_code)
@@ -224,7 +224,7 @@ impl NamedPipeConnector {
             .lock()
             .get(&archive_map_key(key, resolver))?
             .owner
-            .upgrade()?;
+            .clone();
         cached_entry(owner, key.digest(), resolver, self.execute_mapped_code)
     }
 
