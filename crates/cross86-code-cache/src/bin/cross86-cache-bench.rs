@@ -132,9 +132,14 @@ fn run_parent(options: &Options) -> Result<(), String> {
     let after_hot = read_stats(&endpoint, namespace)?;
     let cold = StatsResponse::difference(after_cold, before);
     let hot = StatsResponse::difference(after_hot, after_cold);
+    service.restart(namespace)?;
+    let before_disk = read_stats(&endpoint, namespace)?;
+    let disk_time = run_phase(options, &endpoint, namespace)?;
+    let after_disk = read_stats(&endpoint, namespace)?;
+    let disk = StatsResponse::difference(after_disk, before_disk);
 
-    validate_results(options, cold, hot)?;
-    print_results(options, cold_time, hot_time, cold, hot);
+    validate_results(options, cold, hot, disk)?;
+    print_results(options, cold_time, hot_time, disk_time, cold, hot, disk);
     service.stop();
     Ok(())
 }
@@ -277,6 +282,7 @@ fn validate_results(
     options: &Options,
     cold: StatsResponse,
     hot: StatsResponse,
+    disk: StatsResponse,
 ) -> Result<(), String> {
     let expected_hits = (options.processes * options.keys) as u64;
     if cold.leases != options.keys as u64 || cold.stores != options.keys as u64 {
@@ -306,6 +312,17 @@ fn validate_results(
     {
         return Err("benchmark persistence counters are inconsistent".to_owned());
     }
+    if disk.hits != expected_hits
+        || disk.disk_hits != options.keys as u64
+        || disk.memory_hits != expected_hits - options.keys as u64
+        || disk.leases != 0
+        || disk.stores != 0
+    {
+        return Err(format!(
+            "restart phase produced {} hits ({} disk, {} memory), {} leases, and {} stores",
+            disk.hits, disk.disk_hits, disk.memory_hits, disk.leases, disk.stores
+        ));
+    }
     Ok(())
 }
 
@@ -313,17 +330,20 @@ fn print_results(
     options: &Options,
     cold_time: Duration,
     hot_time: Duration,
+    disk_time: Duration,
     cold: StatsResponse,
     hot: StatsResponse,
+    disk: StatsResponse,
 ) {
     let uncached_compile_ms =
         options.processes as u128 * options.keys as u128 * u128::from(options.compile_ms);
     let cached_compile_ms = u128::from(cold.leases) * u128::from(options.compile_ms);
     println!("processes={} keys={}", options.processes, options.keys);
     println!(
-        "cold_ms={:.3} hot_ms={:.3}",
+        "cold_ms={:.3} hot_ms={:.3} restart_disk_ms={:.3}",
         cold_time.as_secs_f64() * 1000.0,
-        hot_time.as_secs_f64() * 1000.0
+        hot_time.as_secs_f64() * 1000.0,
+        disk_time.as_secs_f64() * 1000.0
     );
     println!(
         "cold_hits={} cold_leases={} cold_waited={} cold_wait_cycles={}",
@@ -336,6 +356,10 @@ fn print_results(
     println!(
         "hot_hits={} hot_memory_hits={} hot_disk_hits={}",
         hot.hits, hot.memory_hits, hot.disk_hits
+    );
+    println!(
+        "restart_hits={} restart_memory_hits={} restart_disk_hits={}",
+        disk.hits, disk.memory_hits, disk.disk_hits
     );
     println!(
         "simulated_compile_ms_without_cache={} simulated_compile_ms_with_cache={} saved_ms={}",
@@ -379,31 +403,40 @@ struct ServiceGuard {
 
 impl ServiceGuard {
     fn start(root: &Path, endpoint: &Path, namespace: Digest) -> Result<Self, String> {
+        let child = Self::spawn(root, endpoint)?;
+        let mut guard = Self {
+            child: Some(child),
+            root: root.to_owned(),
+            endpoint: endpoint.to_owned(),
+        };
+        guard.wait_ready(namespace)?;
+        Ok(guard)
+    }
+
+    fn spawn(root: &Path, endpoint: &Path) -> Result<Child, String> {
         let mut executable = env::current_exe().map_err(|error| error.to_string())?;
         executable.set_file_name(if cfg!(windows) {
             "cross86-cache-service.exe"
         } else {
             "cross86-cache-service"
         });
-        let child = Command::new(&executable)
+        Command::new(&executable)
             .arg("--socket")
             .arg(endpoint)
             .arg("--cache-dir")
             .arg(root.join("artifacts"))
             .stdout(Stdio::null())
             .spawn()
-            .map_err(|error| format!("failed to start {}: {error}", executable.display()))?;
-        let mut guard = Self {
-            child: Some(child),
-            root: root.to_owned(),
-            endpoint: endpoint.to_owned(),
-        };
+            .map_err(|error| format!("failed to start {}: {error}", executable.display()))
+    }
+
+    fn wait_ready(&mut self, namespace: Digest) -> Result<(), String> {
         let deadline = Instant::now() + SERVICE_START_TIMEOUT;
         loop {
-            if connect(endpoint, namespace).is_ok() {
-                return Ok(guard);
+            if connect(&self.endpoint, namespace).is_ok() {
+                return Ok(());
             }
-            if guard
+            if self
                 .child
                 .as_mut()
                 .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
@@ -417,12 +450,22 @@ impl ServiceGuard {
         }
     }
 
-    fn stop(&mut self) {
+    fn restart(&mut self, namespace: Digest) -> Result<(), String> {
+        self.stop_process();
+        self.child = Some(Self::spawn(&self.root, &self.endpoint)?);
+        self.wait_ready(namespace)
+    }
+
+    fn stop_process(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         let _ = std::fs::remove_file(&self.endpoint);
+    }
+
+    fn stop(&mut self) {
+        self.stop_process();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
