@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::thread;
 
 #[cfg(unix)]
-use translation_cache::default_unix_socket_path;
-use translation_cache::{
+use code_cache::default_unix_socket_path;
+use code_cache::{
     CacheClient, CacheService, Digest, PROTOCOL_VERSION, ServiceConfig, default_cache_dir,
 };
 
@@ -131,7 +131,7 @@ fn default_endpoint() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        translation_cache::default_windows_pipe_path()
+        code_cache::default_windows_pipe_path()
     }
 }
 

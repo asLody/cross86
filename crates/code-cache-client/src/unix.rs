@@ -2,7 +2,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use translation_cache::{ArtifactKey, CacheClient, Digest, default_unix_socket_path};
+use code_cache::{ArtifactKey, CacheClient, Digest, default_unix_socket_path};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache};
 
 use crate::{ArtifactConnector, ClientArtifactCache};
@@ -71,7 +71,7 @@ impl ArtifactConnector for UnixConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use translation_cache::{
+    use code_cache::{
         ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
         ArtifactKey, ArtifactNamespace, CacheService, Digest, GuestMode, ServiceConfig,
     };

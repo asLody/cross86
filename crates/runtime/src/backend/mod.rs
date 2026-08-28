@@ -834,7 +834,7 @@ pub trait Compiler: Sync {
         &self,
         _guest_mode: GuestMode,
         _context: TranslationContext,
-    ) -> Option<translation_cache::ArtifactNamespace> {
+    ) -> Option<code_cache::ArtifactNamespace> {
         None
     }
 
@@ -974,7 +974,7 @@ where
         &self,
         guest_mode: GuestMode,
         context: TranslationContext,
-    ) -> Option<translation_cache::ArtifactNamespace> {
+    ) -> Option<code_cache::ArtifactNamespace> {
         B::cache_namespace(self.as_ref(), guest_mode, context)
     }
 

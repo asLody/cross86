@@ -4,7 +4,7 @@ use aarch64_codegen::{
     CodeBufferState, CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledSourceMap,
     CompiledStatepoint, RecoveryImmediate,
 };
-use translation_cache::{
+use code_cache::{
     Aarch64Artifact, ArtifactError, Digest, Relocation, RelocationKind, RelocationResolver,
     RelocationTarget,
 };

@@ -1,5 +1,5 @@
 [package]
-name = "translation-cache-client"
+name = "code-cache-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,10 @@ publish.workspace = true
 
 [features]
 default = ["std"]
-std = ["translation-cache/std"]
+std = ["code-cache/std"]
 
 [dependencies]
-translation-cache = { path = "../translation-cache", default-features = false }
+code-cache = { path = "../code-cache", default-features = false }
 runtime = { path = "../runtime" }
 
 [lints]

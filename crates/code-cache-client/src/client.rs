@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{fmt, time::Duration};
 
-use translation_cache::{
+use code_cache::{
     ArtifactKey, CacheClient, CacheRead, CacheWrite, Digest, OwnedAcquireResult, OwnedCacheLease,
 };
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};

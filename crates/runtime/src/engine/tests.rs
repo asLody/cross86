@@ -413,8 +413,8 @@ impl CodeSource for ArtifactFrontend {
 impl Frontend for ArtifactFrontend {}
 
 fn verified_artifact(guest_code: &[u8]) -> Vec<u8> {
-    translation_cache::VerifiedArtifact {
-        guest_code: vec![translation_cache::GuestCodeRange {
+    code_cache::VerifiedArtifact {
+        guest_code: vec![code_cache::GuestCodeRange {
             rva: 0,
             bytes: guest_code.to_vec(),
         }],
@@ -435,7 +435,7 @@ struct ArtifactState {
     remote_after_local: AtomicBool,
     invalid_output: AtomicBool,
     published_bytes: Mutex<Vec<u8>>,
-    rejected_artifacts: Mutex<Vec<(translation_cache::ArtifactKey, translation_cache::Digest)>>,
+    rejected_artifacts: Mutex<Vec<(code_cache::ArtifactKey, code_cache::Digest)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -502,13 +502,13 @@ impl Compiler for ArtifactBackend {
         &self,
         _guest_mode: GuestMode,
         _context: TranslationContext,
-    ) -> Option<translation_cache::ArtifactNamespace> {
-        Some(translation_cache::ArtifactNamespace {
-            engine_build: translation_cache::Digest::hash(b"test-build"),
-            backend_abi: translation_cache::Digest::hash(b"test-abi"),
-            translation_profile: translation_cache::Digest::hash(b"test-profile"),
+    ) -> Option<code_cache::ArtifactNamespace> {
+        Some(code_cache::ArtifactNamespace {
+            engine_build: code_cache::Digest::hash(b"test-build"),
+            backend_abi: code_cache::Digest::hash(b"test-abi"),
+            translation_profile: code_cache::Digest::hash(b"test-profile"),
             required_host_features: 0,
-            guest_mode: translation_cache::GuestMode::X86_64,
+            guest_mode: code_cache::GuestMode::X86_64,
         })
     }
 
@@ -544,7 +544,7 @@ enum ArtifactCacheMode {
 struct TestArtifactCache {
     modes: Mutex<Vec<ArtifactCacheMode>>,
     state: Arc<ArtifactState>,
-    key: Mutex<Option<translation_cache::ArtifactKey>>,
+    key: Mutex<Option<code_cache::ArtifactKey>>,
 }
 
 impl TestArtifactCache {
@@ -559,7 +559,7 @@ impl TestArtifactCache {
 }
 
 impl ArtifactCache for TestArtifactCache {
-    fn acquire(&self, key: translation_cache::ArtifactKey) -> ArtifactAcquire {
+    fn acquire(&self, key: code_cache::ArtifactKey) -> ArtifactAcquire {
         *self
             .key
             .lock()
@@ -582,8 +582,8 @@ impl ArtifactCache for TestArtifactCache {
 
     fn reject(
         &self,
-        key: translation_cache::ArtifactKey,
-        artifact_digest: translation_cache::Digest,
+        key: code_cache::ArtifactKey,
+        artifact_digest: code_cache::Digest,
     ) {
         self.state
             .rejected_artifacts
@@ -1305,7 +1305,7 @@ fn portable_artifact_lease_publishes_only_after_local_registration() {
         .published_bytes
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let artifact = translation_cache::VerifiedArtifact::decode(&published)
+    let artifact = code_cache::VerifiedArtifact::decode(&published)
         .unwrap_or_else(|error| panic!("published artifact decode failed: {error}"));
     assert_eq!(artifact.backend, b"portable-artifact");
     assert_eq!(artifact.guest_code.len(), 1);
@@ -1355,7 +1355,7 @@ fn guest_source_mismatch_falls_back_before_backend_decode() {
 #[test]
 fn guest_source_mismatch_is_recompiled_and_republished_after_rejection() {
     let stale = verified_artifact(&[0xcc, 0xc3]);
-    let stale_digest = translation_cache::Digest::hash(&stale);
+    let stale_digest = code_cache::Digest::hash(&stale);
     let (engine, state, _cache) = artifact_engine_with_sequence(
         vec![ArtifactCacheMode::Hit(stale), ArtifactCacheMode::Lease],
         true,

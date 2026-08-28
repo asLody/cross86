@@ -20,7 +20,7 @@ use crate::exception::{FaultAction, HostFaultKind};
 use crate::recovery::{FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::error::BackendError;
 use alloc::{format, sync::Arc};
-use translation_cache::{ArtifactNamespace, Digest, GuestMode as CacheGuestMode};
+use code_cache::{ArtifactNamespace, Digest, GuestMode as CacheGuestMode};
 use runtime::code::{CodeHeapPlatform, CompiledBlock};
 use runtime::compile::{CompileRequest, TranslationContext};
 use runtime::context::GuestContext;

@@ -109,13 +109,13 @@ dependencies = [
  "aarch64-codegen",
  "aarch64-ir",
  "bitflags",
+ "code-cache",
  "hashbrown",
  "iced-x86",
  "libc",
  "postcard",
  "runtime",
  "serde",
- "translation-cache",
  "translation-trace",
  "x86-lifter",
 ]
@@ -225,6 +225,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "code-cache"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "code-cache-client"
+version = "0.1.0"
+dependencies = [
+ "code-cache",
+ "runtime",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -306,12 +322,12 @@ version = "0.1.0"
 dependencies = [
  "backend-aarch64",
  "blake3",
+ "code-cache",
+ "code-cache-client",
  "crossbeam-queue",
  "iced-x86",
  "runtime",
  "spin 0.10.0",
- "translation-cache",
- "translation-cache-client",
  "translator-config",
  "windows-aarch64",
  "windows-sys 0.59.0",
@@ -576,12 +592,12 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "code-cache",
  "hashbrown",
  "libc",
  "libm",
  "serde",
  "spin 0.10.0",
- "translation-cache",
  "windows-sys 0.59.0",
 ]
 
@@ -707,22 +723,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.4",
-]
-
-[[package]]
-name = "translation-cache"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "translation-cache-client"
-version = "0.1.0"
-dependencies = [
- "runtime",
- "translation-cache",
 ]
 
 [[package]]

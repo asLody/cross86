@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::num::NonZeroU64;
 
-use translation_cache::{
+use code_cache::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
     ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN, VerifiedArtifact,
 };

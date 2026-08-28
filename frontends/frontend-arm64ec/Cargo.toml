@@ -14,8 +14,8 @@ path = "src/lib.rs"
 backend-aarch64 = { path = "../../crates/backend-aarch64" }
 blake3 = { version = "1.8.2", default-features = false }
 translator-config = { path = "../../crates/translator-config" }
-translation-cache = { path = "../../crates/translation-cache", default-features = false }
-translation-cache-client = { path = "../../crates/translation-cache-client", default-features = false }
+code-cache = { path = "../../crates/code-cache", default-features = false }
+code-cache-client = { path = "../../crates/code-cache-client", default-features = false }
 runtime = { path = "../../crates/runtime" }
 windows-aarch64 = { path = "../../crates/windows-aarch64" }
 crossbeam-queue = { version = "0.3.13", default-features = false, features = ["alloc"] }
