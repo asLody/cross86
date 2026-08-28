@@ -1,3 +1,4 @@
+use crate::code_owner::MappedCodeOwnership;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
@@ -469,6 +470,7 @@ pub struct CompiledUnit {
     primary_entry_count: usize,
     covered_ranges: CoveredRanges,
     code_version: Option<CodeVersion>,
+    mapped_code: Option<MappedCodeOwnership>,
 }
 
 impl CompiledUnit {
@@ -481,6 +483,7 @@ impl CompiledUnit {
             primary_entry_count: 1,
             covered_ranges: CoveredRanges::primary(primary),
             code_version: None,
+            mapped_code: None,
         }
     }
 
@@ -497,6 +500,7 @@ impl CompiledUnit {
             primary_entry_count: 1,
             covered_ranges: CoveredRanges::from_box(primary, covered_ranges),
             code_version: None,
+            mapped_code: None,
         }
     }
 
@@ -518,7 +522,26 @@ impl CompiledUnit {
             primary_entry_count,
             covered_ranges: CoveredRanges::from_slice(primary, covered_ranges),
             code_version,
+            mapped_code: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_mapped_code(mut self, owner: MappedCodeOwnership) -> Option<Self> {
+        if self
+            .entry_blocks()
+            .iter()
+            .any(|block| !owner.contains(block.code_start.get().get(), block.code_len_bytes))
+        {
+            return None;
+        }
+        self.mapped_code = Some(owner);
+        Some(self)
+    }
+
+    #[must_use]
+    pub const fn mapped_code(&self) -> Option<&MappedCodeOwnership> {
+        self.mapped_code.as_ref()
     }
 
     #[must_use]
