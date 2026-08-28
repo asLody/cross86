@@ -185,7 +185,6 @@ impl ArtifactStore {
             let file_header = header.to_file();
             file.write_all(file_header.as_bytes())?;
             file.write_all(artifact)?;
-            file.sync_all()?;
             drop(file);
             match fs::hard_link(&temporary, &path) {
                 Ok(()) => {
