@@ -856,9 +856,13 @@ pub trait Compiler: Sync {
         None
     }
 
-    /// Serialize one cacheable output before process-local publication consumes it.
+    /// Export one cacheable output before process-local publication consumes it.
     #[inline]
-    fn encode_cache_artifact(&self, _output: &Self::Output, _image: CodeImage) -> Option<Vec<u8>> {
+    fn export_cache_artifact(
+        &self,
+        _output: &Self::Output,
+        _image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
         None
     }
 
@@ -1008,8 +1012,12 @@ where
     }
 
     #[inline]
-    fn encode_cache_artifact(&self, output: &Self::Output, image: CodeImage) -> Option<Vec<u8>> {
-        B::encode_cache_artifact(self.as_ref(), output, image)
+    fn export_cache_artifact(
+        &self,
+        output: &Self::Output,
+        image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
+        B::export_cache_artifact(self.as_ref(), output, image)
     }
 
     #[inline]

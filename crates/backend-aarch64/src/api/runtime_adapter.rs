@@ -1,6 +1,5 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
-use alloc::vec::Vec;
 use core::mem;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
@@ -57,8 +56,12 @@ impl Compiler for Aarch64Backend {
         Aarch64Backend::cache_namespace(self, guest_mode, context)
     }
 
-    fn encode_cache_artifact(&self, output: &Self::Output, image: CodeImage) -> Option<Vec<u8>> {
-        output.encode_cache_artifact(image).ok()
+    fn export_cache_artifact(
+        &self,
+        output: &Self::Output,
+        image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
+        output.cache_artifact(image).ok()
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {

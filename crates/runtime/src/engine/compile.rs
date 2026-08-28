@@ -2,8 +2,9 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::{mem::size_of, num::NonZeroU64};
 
 use code_cache::{
-    ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-    ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN, RelocationResolver, VerifiedArtifact,
+    Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
+    ArtifactExecutionExtent, ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN,
+    PortableArtifact, RelocationResolver, VerifiedArtifact,
 };
 
 use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
@@ -22,7 +23,7 @@ use crate::telemetry::Cross86Telemetry;
 #[derive(Debug)]
 struct PendingArtifact {
     lease: Option<Box<dyn ArtifactLease>>,
-    bytes: Vec<u8>,
+    artifact: Option<PortableArtifact>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,8 +42,8 @@ struct CompileProduct<T> {
 impl PendingArtifact {
     fn publish(mut self) {
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
-        if let Some(lease) = self.lease.take() {
-            lease.publish(core::mem::take(&mut self.bytes));
+        if let (Some(lease), Some(artifact)) = (self.lease.take(), self.artifact.take()) {
+            lease.publish(artifact);
         }
     }
 }
@@ -216,14 +217,22 @@ where
     B: Backend,
     F: Frontend,
 {
-    fn encode_verified_artifact(
+    fn build_portable_artifact(
         &self,
         source: &dyn CodeSource,
         image: CodeImage,
         output: &B::Output,
-        backend: Vec<u8>,
-    ) -> Option<Vec<u8>> {
-        let mut encoded_len = backend.len();
+        backend: Aarch64Artifact,
+    ) -> Option<PortableArtifact> {
+        let mut payload_len = backend
+            .code_words
+            .len()
+            .checked_mul(size_of::<u32>())?
+            .checked_add(backend.metadata.len())?
+            .checked_add(backend.relocations.len().checked_mul(32)?)?;
+        if payload_len > MAX_PAYLOAD_LEN {
+            return None;
+        }
         let image_covers_source = source.cache_image_covers_source(image);
         let mut guest_code = if image_covers_source {
             Vec::new()
@@ -241,20 +250,18 @@ where
                 continue;
             }
             let len = usize::try_from(range.end - range.start).ok()?;
-            encoded_len = encoded_len.checked_add(16)?.checked_add(len)?;
-            if encoded_len > MAX_PAYLOAD_LEN {
+            payload_len = payload_len.checked_add(16)?.checked_add(len)?;
+            if payload_len > MAX_PAYLOAD_LEN {
                 return None;
             }
             let mut bytes = vec![0; len];
             source.read_code(range.start, &mut bytes).ok()?;
             guest_code.push(GuestCodeRange { rva, bytes });
         }
-        VerifiedArtifact {
+        Some(PortableArtifact {
             guest_code,
             backend,
-        }
-        .encode()
-        .ok()
+        })
     }
 
     fn decode_verified_artifact(
@@ -500,12 +507,12 @@ where
         } else {
             match self
                 .backend
-                .encode_cache_artifact(&output, image)
-                .and_then(|backend| self.encode_verified_artifact(source, image, &output, backend))
+                .export_cache_artifact(&output, image)
+                .and_then(|backend| self.build_portable_artifact(source, image, &output, backend))
             {
-                Some(bytes) => Some(PendingArtifact {
+                Some(artifact) => Some(PendingArtifact {
                     lease: Some(lease),
-                    bytes,
+                    artifact: Some(artifact),
                 }),
                 None => {
                     Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);

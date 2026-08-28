@@ -172,6 +172,12 @@ impl Aarch64CompileOutput {
     }
 
     pub fn encode_cache_artifact(&self, image: CodeImage) -> Result<Vec<u8>, CacheArtifactError> {
+        self.cache_artifact(image)?
+            .encode()
+            .map_err(CacheArtifactError::Artifact)
+    }
+
+    pub fn cache_artifact(&self, image: CodeImage) -> Result<Aarch64Artifact, CacheMetadataError> {
         let metadata = self.encode_cache_metadata(image)?;
         let relocations = self
             .guest_address_relocations
@@ -189,13 +195,11 @@ impl Aarch64CompileOutput {
                 })
             })
             .collect::<Result<Vec<_>, CacheMetadataError>>()?;
-        Aarch64Artifact {
+        Ok(Aarch64Artifact {
             code_words: self.code_words().to_vec(),
             relocations,
             metadata,
-        }
-        .encode()
-        .map_err(CacheArtifactError::Artifact)
+        })
     }
 
     pub fn decode_cache_artifact(

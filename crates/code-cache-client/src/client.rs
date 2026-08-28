@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::fmt;
 
-use code_cache::{ArtifactKey, Digest, RelocationResolver};
+use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationResolver};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
 
 pub enum ConnectorArtifact {
@@ -113,8 +113,10 @@ impl<C: ArtifactConnector> fmt::Debug for LocalArtifactLease<C> {
 }
 
 impl<C: ArtifactConnector + 'static> ArtifactLease for LocalArtifactLease<C> {
-    fn publish(self: Box<Self>, artifact: Vec<u8>) {
-        self.connector.enqueue(self.key, artifact);
+    fn publish(self: Box<Self>, artifact: PortableArtifact) {
+        if let Some(bytes) = artifact.into_encoded() {
+            self.connector.enqueue(self.key, bytes);
+        }
     }
 }
 
@@ -213,11 +215,23 @@ mod tests {
             ArtifactAcquire::Lease(lease) => lease,
             other => panic!("expected local compile lease, got {other:?}"),
         };
-        lease.publish(vec![1, 2, 3]);
+        let artifact = PortableArtifact {
+            guest_code: Vec::new(),
+            backend: code_cache::Aarch64Artifact {
+                code_words: vec![0xd65f_03c0],
+                relocations: Vec::new(),
+                metadata: vec![1, 2, 3],
+            },
+        };
+        let expected = artifact
+            .clone()
+            .into_encoded()
+            .unwrap_or_else(|| panic!("test artifact encode failed"));
+        lease.publish(artifact);
         assert_eq!(cache.connector.queries.load(Ordering::Relaxed), 1);
         let publications = cache.connector.publications.lock();
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].0, key);
-        assert_eq!(publications[0].1, [1, 2, 3]);
+        assert_eq!(publications[0].1, expected);
     }
 }

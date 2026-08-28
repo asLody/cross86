@@ -8,10 +8,9 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use code_cache::{
-    Aarch64Artifact, ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient,
-    CacheRead, CacheWrite, ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup,
+    ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
+    ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup, PortableArtifact,
     ProtocolError, RelocationResolver, SharedEntry, SharedImage, SharedLookup, SharedReservation,
-    VerifiedArtifact,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactLease, MappedArtifact};
@@ -176,21 +175,18 @@ struct WindowsSharedLease {
 }
 
 impl ArtifactLease for WindowsSharedLease {
-    fn publish(mut self: Box<Self>, artifact: Vec<u8>) {
+    fn publish(mut self: Box<Self>, artifact: PortableArtifact) {
         let Some(reservation) = self.reservation.take() else {
             return;
         };
-        let Ok(verified) = VerifiedArtifact::decode(&artifact) else {
+        let Ok(code_words) = artifact.backend.relocate(&self.resolver) else {
             return;
         };
-        let Ok(backend) = Aarch64Artifact::decode(&verified.backend) else {
-            return;
-        };
-        let Ok(code_words) = backend.relocate(&self.resolver) else {
-            return;
-        };
-        let Ok(entry) = reservation.publish(&code_words, &backend.metadata, &verified.guest_code)
-        else {
+        let Ok(entry) = reservation.publish(
+            &code_words,
+            &artifact.backend.metadata,
+            &artifact.guest_code,
+        ) else {
             return;
         };
         let Ok(code) = entry.code_range() else {

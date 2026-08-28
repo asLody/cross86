@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{fmt::Debug, num::NonZeroU64};
 
-use code_cache::{ArtifactKey, Digest, RelocationResolver};
+use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationResolver};
 
 use crate::code_owner::MappedCodeOwnership;
 
@@ -39,5 +39,5 @@ pub trait MappedArtifact: Debug + Send {
 /// Dropping a lease aborts it. Publication errors are intentionally hidden
 /// from the runtime because the process-local translation remains valid.
 pub trait ArtifactLease: Debug + Send {
-    fn publish(self: Box<Self>, artifact: Vec<u8>);
+    fn publish(self: Box<Self>, artifact: PortableArtifact);
 }

@@ -548,8 +548,16 @@ impl Compiler for ArtifactBackend {
         })
     }
 
-    fn encode_cache_artifact(&self, _output: &Self::Output, _image: CodeImage) -> Option<Vec<u8>> {
-        Some(b"portable-artifact".to_vec())
+    fn export_cache_artifact(
+        &self,
+        output: &Self::Output,
+        _image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
+        Some(code_cache::Aarch64Artifact {
+            code_words: output.code_words.clone(),
+            relocations: Vec::new(),
+            metadata: b"portable-artifact".to_vec(),
+        })
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
@@ -714,16 +722,19 @@ struct TestArtifactLease {
 }
 
 impl ArtifactLease for TestArtifactLease {
-    fn publish(mut self: Box<Self>, artifact: Vec<u8>) {
+    fn publish(mut self: Box<Self>, artifact: code_cache::PortableArtifact) {
         self.state.remote_after_local.store(
             self.state.local_publications.load(Ordering::Acquire) != 0,
             Ordering::Relaxed,
         );
+        let bytes = artifact
+            .into_encoded()
+            .unwrap_or_else(|| panic!("test artifact encode failed"));
         *self
             .state
             .published_bytes
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = artifact;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = bytes;
         self.state
             .remote_publications
             .fetch_add(1, Ordering::Relaxed);
@@ -1577,7 +1588,10 @@ fn portable_artifact_lease_publishes_only_after_local_registration() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let artifact = code_cache::VerifiedArtifact::decode(&published)
         .unwrap_or_else(|error| panic!("published artifact decode failed: {error}"));
-    assert_eq!(artifact.backend, b"portable-artifact");
+    let backend = code_cache::Aarch64Artifact::decode(&artifact.backend)
+        .unwrap_or_else(|error| panic!("backend artifact decode failed: {error}"));
+    assert_eq!(backend.metadata, b"portable-artifact");
+    assert_eq!(backend.code_words, [0xD503_201F, 0xD65F_03C0]);
     assert_eq!(artifact.guest_code.len(), 1);
     assert_eq!(artifact.guest_code[0].rva, 0);
     assert_eq!(artifact.guest_code[0].bytes, ARTIFACT_CODE);
@@ -1598,7 +1612,9 @@ fn complete_image_digest_omits_per_block_source_bytes() {
     let artifact = code_cache::VerifiedArtifact::decode(&published)
         .unwrap_or_else(|error| panic!("published artifact decode failed: {error}"));
     assert!(artifact.guest_code.is_empty());
-    assert_eq!(artifact.backend, b"portable-artifact");
+    let backend = code_cache::Aarch64Artifact::decode(&artifact.backend)
+        .unwrap_or_else(|error| panic!("backend artifact decode failed: {error}"));
+    assert_eq!(backend.metadata, b"portable-artifact");
 }
 
 #[test]

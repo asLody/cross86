@@ -67,4 +67,4 @@ pub use shared_image::{
 };
 #[cfg(feature = "std")]
 pub use store::{ArtifactStore, StoreConfig, StoreError};
-pub use verified::{GuestCodeRange, VerifiedArtifact, VerifiedArtifactError};
+pub use verified::{GuestCodeRange, PortableArtifact, VerifiedArtifact, VerifiedArtifactError};

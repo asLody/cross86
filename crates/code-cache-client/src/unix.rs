@@ -460,7 +460,7 @@ mod tests {
     use code_cache::{
         Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
         ArtifactExecutionExtent, ArtifactKey, ArtifactNamespace, CacheService, Digest,
-        GuestCodeRange, GuestMode, ServiceConfig, VerifiedArtifact,
+        GuestCodeRange, GuestMode, PortableArtifact, ServiceConfig,
     };
     use std::fmt;
     use std::fs;
@@ -509,27 +509,18 @@ mod tests {
         }
     }
 
-    fn cache_artifact(key: ArtifactKey, byte: u8) -> Vec<u8> {
-        let backend = must(
-            Aarch64Artifact {
+    fn cache_artifact(key: ArtifactKey, byte: u8) -> PortableArtifact {
+        PortableArtifact {
+            backend: Aarch64Artifact {
                 code_words: vec![0xd65f_03c0],
                 relocations: Vec::new(),
                 metadata: vec![byte],
-            }
-            .encode(),
-            "encode backend artifact",
-        );
-        must(
-            VerifiedArtifact {
-                guest_code: vec![GuestCodeRange {
-                    rva: key.entry_rva,
-                    bytes: vec![byte],
-                }],
-                backend,
-            }
-            .encode(),
-            "encode verified artifact",
-        )
+            },
+            guest_code: vec![GuestCodeRange {
+                rva: key.entry_rva,
+                bytes: vec![byte],
+            }],
+        }
     }
 
     fn assert_mapped(hit: &dyn MappedArtifact, key: ArtifactKey, artifact: &[u8], byte: u8) {
@@ -605,6 +596,10 @@ mod tests {
         let provider = UnixArtifactCache::new(&socket);
         let key = key();
         let artifact = cache_artifact(key, 1);
+        let encoded = artifact
+            .clone()
+            .into_encoded()
+            .unwrap_or_else(|| panic!("encode test artifact"));
 
         let producer = match provider.acquire(key, &TestResolver) {
             ArtifactAcquire::Lease(lease) => lease,
@@ -630,7 +625,7 @@ mod tests {
         drop(provider);
         let consumer = UnixArtifactCache::new(&socket);
         match consumer.acquire(key, &TestResolver) {
-            ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &artifact, 1),
+            ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &encoded, 1),
             result => panic!("expected hit, got {result:?}"),
         }
         drop(consumer);

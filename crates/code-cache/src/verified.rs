@@ -3,7 +3,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::MAX_PAYLOAD_LEN;
+use crate::{Aarch64Artifact, MAX_PAYLOAD_LEN};
 
 const MAGIC: [u8; 4] = *b"C86V";
 const VERSION: u16 = 1;
@@ -23,6 +23,26 @@ pub struct GuestCodeRange {
 pub struct VerifiedArtifact {
     pub guest_code: Vec<GuestCodeRange>,
     pub backend: Vec<u8>,
+}
+
+/// Cache entry kept in structured form until its transport is known.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortableArtifact {
+    pub guest_code: Vec<GuestCodeRange>,
+    pub backend: Aarch64Artifact,
+}
+
+impl PortableArtifact {
+    #[must_use]
+    pub fn into_encoded(self) -> Option<Vec<u8>> {
+        let backend = self.backend.encode().ok()?;
+        VerifiedArtifact {
+            guest_code: self.guest_code,
+            backend,
+        }
+        .encode()
+        .ok()
+    }
 }
 
 impl VerifiedArtifact {
@@ -281,6 +301,32 @@ mod tests {
             .encode()
             .unwrap_or_else(|error| panic!("encode failed: {error}"));
         assert_eq!(VerifiedArtifact::decode(&encoded), Ok(artifact));
+    }
+
+    #[test]
+    fn structured_artifact_encodes_for_byte_transports() {
+        let artifact = PortableArtifact {
+            guest_code: vec![GuestCodeRange {
+                rva: 7,
+                bytes: vec![0x90, 0xc3],
+            }],
+            backend: Aarch64Artifact {
+                code_words: vec![0xd65f_03c0],
+                relocations: Vec::new(),
+                metadata: vec![1, 2, 3],
+            },
+        };
+        let encoded = artifact
+            .clone()
+            .into_encoded()
+            .unwrap_or_else(|| panic!("encode failed"));
+        let verified = VerifiedArtifact::decode(&encoded)
+            .unwrap_or_else(|error| panic!("verified decode failed: {error}"));
+        let backend = Aarch64Artifact::decode(&verified.backend)
+            .unwrap_or_else(|error| panic!("backend decode failed: {error}"));
+
+        assert_eq!(verified.guest_code, artifact.guest_code);
+        assert_eq!(backend, artifact.backend);
     }
 
     #[test]
