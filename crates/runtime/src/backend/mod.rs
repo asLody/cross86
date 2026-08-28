@@ -862,6 +862,17 @@ pub trait Compiler: Sync {
         None
     }
 
+    /// Reconstruct metadata for code already present in an executable mapping.
+    #[inline]
+    fn decode_mapped_cache_artifact(
+        &self,
+        _code_words: &[u32],
+        _metadata: &[u8],
+        _image: CodeImage,
+    ) -> Option<Self::Output> {
+        None
+    }
+
     /// Classify guest state that affects generated code but is not part of the
     /// frontend guest mode.
     #[inline]
@@ -998,6 +1009,16 @@ where
     #[inline]
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
         B::decode_cache_artifact(self.as_ref(), artifact, image)
+    }
+
+    #[inline]
+    fn decode_mapped_cache_artifact(
+        &self,
+        code_words: &[u32],
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Option<Self::Output> {
+        B::decode_mapped_cache_artifact(self.as_ref(), code_words, metadata, image)
     }
 
     #[inline]

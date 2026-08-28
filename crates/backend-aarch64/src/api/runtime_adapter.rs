@@ -65,6 +65,15 @@ impl Compiler for Aarch64Backend {
         Aarch64CompileOutput::decode_cache_artifact(artifact, image).ok()
     }
 
+    fn decode_mapped_cache_artifact(
+        &self,
+        code_words: &[u32],
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Option<Self::Output> {
+        Aarch64CompileOutput::decode_cache_metadata(code_words.to_vec(), metadata, image).ok()
+    }
+
     fn context(&self, _guest_context: &GuestContext) -> TranslationContext {
         TranslationContext::new(0)
     }

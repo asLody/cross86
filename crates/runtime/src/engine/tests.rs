@@ -3,7 +3,7 @@ extern crate std;
 use crate::backend::Compiler;
 
 use super::*;
-use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease};
+use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
 use crate::backend::{
     Backend, CodeImage, CodeImageId, CodeSource, CompileOutput, EntrypointTemplate, EnvironmentId,
     ExecutableRange, Frontend, FrontendMemoryError, FrontendThread, GuestMode, MemoryPerms,
@@ -12,6 +12,7 @@ use crate::backend::{
 use crate::block::{ExitRecord, ExitTag, encode_host_exit};
 use crate::callret::{CallRetEntry, CallRetStack, CallRetStackLayout, CallRetStackStorage};
 use crate::code_heap::{CodeHeap, CodeHeapConfig, CodeHeapPlatform};
+use crate::code_owner::{MappedCodeOwner, MappedCodeOwnership};
 use crate::context::GuestContext;
 #[cfg(target_arch = "x86_64")]
 use crate::context::{SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
@@ -100,6 +101,22 @@ impl CodeSource for TestFrontend {
 impl Frontend for TestFrontend {}
 
 impl FrontendThread for TestFrontend {}
+
+#[derive(Debug)]
+struct TestMappedOwner {
+    words: Box<[u32]>,
+}
+
+unsafe impl MappedCodeOwner for TestMappedOwner {
+    fn base(&self) -> core::num::NonZeroU64 {
+        core::num::NonZeroU64::new(self.words.as_ptr() as u64)
+            .unwrap_or_else(|| unreachable!("heap address is non-zero"))
+    }
+
+    fn len(&self) -> usize {
+        size_of_val(self.words.as_ref())
+    }
+}
 
 #[derive(Debug)]
 struct CountingCallRetStack {
@@ -528,6 +545,19 @@ impl Compiler for ArtifactBackend {
         self.state.decoded_hits.fetch_add(1, Ordering::Relaxed);
         Some(self.output(image.base))
     }
+
+    fn decode_mapped_cache_artifact(
+        &self,
+        code_words: &[u32],
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Option<Self::Output> {
+        if code_words != [0xD503_201F, 0xD65F_03C0] || metadata != b"portable-artifact" {
+            return None;
+        }
+        self.state.decoded_hits.fetch_add(1, Ordering::Relaxed);
+        Some(self.output(image.base))
+    }
 }
 
 impl Backend for ArtifactBackend {
@@ -541,8 +571,51 @@ impl Backend for ArtifactBackend {
 #[derive(Clone, Debug)]
 enum ArtifactCacheMode {
     Hit(Vec<u8>),
+    Mapped(Arc<TestMappedOwner>),
     Lease,
     Unavailable,
+}
+
+#[derive(Debug)]
+struct TestMappedArtifact {
+    owner: Arc<TestMappedOwner>,
+    ownership: MappedCodeOwnership,
+}
+
+impl TestMappedArtifact {
+    fn new(owner: Arc<TestMappedOwner>) -> Self {
+        let ownership = match MappedCodeOwnership::new(Arc::clone(&owner)) {
+            Some(ownership) => ownership,
+            None => panic!("valid mapped artifact rejected"),
+        };
+        Self { owner, ownership }
+    }
+}
+
+impl MappedArtifact for TestMappedArtifact {
+    fn artifact_digest(&self) -> code_cache::Digest {
+        code_cache::Digest::hash(b"mapped-artifact")
+    }
+
+    fn code_start(&self) -> core::num::NonZeroU64 {
+        self.owner.base()
+    }
+
+    fn code_words(&self) -> &[u32] {
+        &self.owner.words
+    }
+
+    fn metadata(&self) -> &[u8] {
+        b"portable-artifact"
+    }
+
+    fn visit_guest_code(&self, visitor: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool {
+        visitor(0, &ARTIFACT_CODE)
+    }
+
+    fn ownership(&self) -> MappedCodeOwnership {
+        self.ownership.clone()
+    }
 }
 
 #[derive(Debug)]
@@ -577,6 +650,9 @@ impl ArtifactCache for TestArtifactCache {
             .unwrap_or(ArtifactCacheMode::Unavailable)
         {
             ArtifactCacheMode::Hit(bytes) => ArtifactAcquire::Hit(bytes),
+            ArtifactCacheMode::Mapped(owner) => {
+                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner)))
+            }
             ArtifactCacheMode::Lease => ArtifactAcquire::Lease(Box::new(TestArtifactLease {
                 state: Arc::clone(&self.state),
                 published: false,
@@ -1185,6 +1261,48 @@ fn request_from_code(code: &[u8]) -> CompileRequest {
 }
 
 #[test]
+fn mapped_publication_uses_the_existing_code_address_and_retains_it() {
+    let owner = Arc::new(TestMappedOwner {
+        words: vec![0_u32; 4].into_boxed_slice(),
+    });
+    let code_start = owner.base();
+    let ownership = match MappedCodeOwnership::new(Arc::clone(&owner)) {
+        Some(ownership) => ownership,
+        None => panic!("valid mapped code rejected"),
+    };
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let output = MockOutput {
+        code_words: vec![0_u32; 4],
+        guest_start: 0x1000,
+        guest_end: 0x1002,
+        instruction_count: 1,
+        cut_at_budget: false,
+        entrypoints: vec![EntrypointTemplate::primary_direct(0x1000, 0, 4, 4)],
+        covered_ranges: vec![GuestRange {
+            start: 0x1000,
+            end: 0x1002,
+        }],
+    };
+    let published = match engine.publish_mapped_output(0x1000, &output, code_start, ownership) {
+        Ok(published) => published,
+        Err(error) => panic!("mapped publication failed: {error:?}"),
+    };
+
+    assert_eq!(published.unit.primary_block().code_start.get(), code_start);
+    assert_eq!(
+        published.unit.mapped_code().map(MappedCodeOwnership::base),
+        Some(code_start)
+    );
+    drop(owner);
+    assert_eq!(published.unit.primary_block().code_start.get(), code_start);
+}
+
+#[test]
 fn resolve_uses_cache_after_first_compile() {
     let config = EngineConfig::default().with_domain(CacheDomain::new(
         EnvironmentId::from_tag(*b"TEST"),
@@ -1344,6 +1462,30 @@ fn portable_artifact_hit_skips_compilation_and_publishes_locally() {
     assert_eq!(key.compile.domain.environment, u32::from_le_bytes(*b"TEST"));
     assert_eq!(key.compile.domain.backend_profile, 11);
     assert_eq!(key.compile.domain.guest_profile, 12);
+}
+
+#[test]
+fn mapped_artifact_hit_executes_at_the_shared_address() {
+    let owner = Arc::new(TestMappedOwner {
+        words: vec![0xD503_201F, 0xD65F_03C0].into_boxed_slice(),
+    });
+    let expected_entry = owner.base().get();
+    let (engine, state, _cache) = artifact_engine(ArtifactCacheMode::Mapped(Arc::clone(&owner)));
+    let result = engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("mapped artifact hit failed: {error:?}"));
+    let block = result.into_block();
+
+    assert_eq!(block.code_start.get().get(), expected_entry);
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    drop(owner);
+    let cached = engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("mapped cache lookup failed: {error:?}"));
+    assert_eq!(cached.into_block().code_start.get().get(), expected_entry);
 }
 
 #[test]

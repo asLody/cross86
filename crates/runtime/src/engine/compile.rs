@@ -1,18 +1,19 @@
 use alloc::{boxed::Box, vec, vec::Vec};
-use core::num::NonZeroU64;
+use core::{mem::size_of, num::NonZeroU64};
 
 use code_cache::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
     ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN, VerifiedArtifact,
 };
 
-use crate::artifact_cache::{ArtifactAcquire, ArtifactLease};
+use crate::artifact_cache::{ArtifactAcquire, ArtifactLease, MappedArtifact};
 use crate::backend::{
     Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
     ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId};
 use crate::cache::{CacheKey, CacheStamp};
+use crate::code_owner::MappedCodeOwnership;
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
 use crate::sync::SpinMutex;
@@ -22,6 +23,19 @@ use crate::telemetry::Cross86Telemetry;
 struct PendingArtifact {
     lease: Option<Box<dyn ArtifactLease>>,
     bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct MappedPublication {
+    code_start: NonZeroU64,
+    owner: MappedCodeOwnership,
+}
+
+#[derive(Debug)]
+struct CompileProduct<T> {
+    output: T,
+    pending: Option<PendingArtifact>,
+    mapped: Option<MappedPublication>,
 }
 
 impl PendingArtifact {
@@ -151,6 +165,10 @@ enum VerifiedArtifactDecode<T> {
 
 enum CachedArtifact<T> {
     Accepted(T),
+    AcceptedMapped {
+        output: T,
+        publication: MappedPublication,
+    },
     LocalOnly,
     Reject(Digest),
 }
@@ -240,6 +258,89 @@ where
         VerifiedArtifactDecode::Hit(output)
     }
 
+    fn decode_mapped_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        artifact: &dyn MappedArtifact,
+    ) -> VerifiedArtifactDecode<B::Output> {
+        let mut source_mismatch = false;
+        let mut invalid = false;
+        let complete = artifact.visit_guest_code(&mut |rva, bytes| {
+            let Some(start) = image.base.checked_add(rva) else {
+                invalid = true;
+                return false;
+            };
+            let Some(end) = start.checked_add(bytes.len() as u64) else {
+                invalid = true;
+                return false;
+            };
+            if bytes.is_empty() || start < image.base || end > image.end {
+                invalid = true;
+                return false;
+            }
+            let mut current = vec![0; bytes.len()];
+            if source.read_code(start, &mut current).is_err() || current != bytes {
+                source_mismatch = true;
+                return false;
+            }
+            true
+        });
+        if source_mismatch {
+            return VerifiedArtifactDecode::SourceMismatch;
+        }
+        if invalid || !complete {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        let code_words = artifact.code_words();
+        let Some(code_len_bytes) = code_words
+            .len()
+            .checked_mul(size_of::<u32>())
+            .and_then(|len| u32::try_from(len).ok())
+            .filter(|len| *len != 0)
+        else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        if !artifact
+            .ownership()
+            .contains(artifact.code_start().get(), code_len_bytes)
+        {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        let Some(output) =
+            self.backend
+                .decode_mapped_cache_artifact(code_words, artifact.metadata(), image)
+        else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        let mut range_index = 0_usize;
+        let mut ranges_match = true;
+        let complete = artifact.visit_guest_code(&mut |rva, bytes| {
+            let Some(range) = output.covered_ranges().get(range_index) else {
+                ranges_match = false;
+                return false;
+            };
+            range_index += 1;
+            let Some(start) = image.base.checked_add(rva) else {
+                ranges_match = false;
+                return false;
+            };
+            let Some(end) = start.checked_add(bytes.len() as u64) else {
+                ranges_match = false;
+                return false;
+            };
+            if range.start != start || range.end != end {
+                ranges_match = false;
+                return false;
+            }
+            true
+        });
+        if !complete || !ranges_match || range_index != output.covered_ranges().len() {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        VerifiedArtifactDecode::Hit(output)
+    }
+
     fn inspect_cached_artifact(
         &self,
         source: &dyn CodeSource,
@@ -270,6 +371,46 @@ where
             VerifiedArtifactDecode::Invalid => {
                 Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
                 CachedArtifact::Reject(Digest::hash(bytes))
+            }
+        }
+    }
+
+    fn inspect_mapped_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        guest_profile: u64,
+        artifact: &dyn MappedArtifact,
+    ) -> CachedArtifact<B::Output> {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
+        if source.cache_guest_profile(image) != Some(guest_profile) {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+            return CachedArtifact::LocalOnly;
+        }
+        match self.decode_mapped_artifact(source, image, artifact) {
+            VerifiedArtifactDecode::Hit(output) => {
+                if source.cache_guest_profile(image) == Some(guest_profile)
+                    && source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+                {
+                    CachedArtifact::AcceptedMapped {
+                        output,
+                        publication: MappedPublication {
+                            code_start: artifact.code_start(),
+                            owner: artifact.ownership(),
+                        },
+                    }
+                } else {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+                    CachedArtifact::LocalOnly
+                }
+            }
+            VerifiedArtifactDecode::SourceMismatch => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_source_mismatches);
+                CachedArtifact::Reject(artifact.artifact_digest())
+            }
+            VerifiedArtifactDecode::Invalid => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
+                CachedArtifact::Reject(artifact.artifact_digest())
             }
         }
     }
@@ -319,7 +460,7 @@ where
         source: &dyn CodeSource,
         context: TranslationContext,
         domain: CacheDomain,
-    ) -> Result<(B::Output, Option<PendingArtifact>), B::Error> {
+    ) -> Result<CompileProduct<B::Output>, B::Error> {
         let cache_context = self.artifact_cache.as_ref().and_then(|cache| {
             let image = source.code_image(request.guest_rip)?;
             let guest_profile = source.cache_guest_profile(image)?;
@@ -367,14 +508,61 @@ where
             return self
                 .backend
                 .compile_in(request, source, context)
-                .map(|output| (output, None));
+                .map(|output| CompileProduct {
+                    output,
+                    pending: None,
+                    mapped: None,
+                });
         };
         let mut repair_attempted = false;
         loop {
             match acquired {
                 ArtifactAcquire::Hit(bytes) => {
                     match self.inspect_cached_artifact(source, image, guest_profile, &bytes) {
-                        CachedArtifact::Accepted(output) => return Ok((output, None)),
+                        CachedArtifact::Accepted(output) => {
+                            return Ok(CompileProduct {
+                                output,
+                                pending: None,
+                                mapped: None,
+                            });
+                        }
+                        CachedArtifact::AcceptedMapped { .. } => {
+                            unreachable!("encoded cache hit returned mapped code")
+                        }
+                        CachedArtifact::LocalOnly => break,
+                        CachedArtifact::Reject(artifact_digest) => {
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_reject_attempts);
+                            cache.reject(key, artifact_digest);
+                            if repair_attempted {
+                                break;
+                            }
+                            repair_attempted = true;
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_attempts);
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
+                            acquired = cache.acquire(key);
+                        }
+                    }
+                }
+                ArtifactAcquire::Mapped(artifact) => {
+                    match self.inspect_mapped_artifact(
+                        source,
+                        image,
+                        guest_profile,
+                        artifact.as_ref(),
+                    ) {
+                        CachedArtifact::AcceptedMapped {
+                            output,
+                            publication,
+                        } => {
+                            return Ok(CompileProduct {
+                                output,
+                                pending: None,
+                                mapped: Some(publication),
+                            });
+                        }
+                        CachedArtifact::Accepted(_) => {
+                            unreachable!("mapped cache hit returned encoded code")
+                        }
                         CachedArtifact::LocalOnly => break,
                         CachedArtifact::Reject(artifact_digest) => {
                             Cross86Telemetry.increment(&Cross86Telemetry.artifact_reject_attempts);
@@ -393,14 +581,20 @@ where
                     if repair_attempted {
                         Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_leases);
                     }
-                    return self.compile_cacheable_artifact(
-                        request,
-                        source,
-                        context,
-                        image,
-                        guest_profile,
-                        lease,
-                    );
+                    return self
+                        .compile_cacheable_artifact(
+                            request,
+                            source,
+                            context,
+                            image,
+                            guest_profile,
+                            lease,
+                        )
+                        .map(|(output, pending)| CompileProduct {
+                            output,
+                            pending,
+                            mapped: None,
+                        });
                 }
                 ArtifactAcquire::Unavailable => {
                     Cross86Telemetry.increment(&Cross86Telemetry.artifact_unavailable);
@@ -411,7 +605,11 @@ where
 
         self.backend
             .compile_in(request, source, context)
-            .map(|output| (output, None))
+            .map(|output| CompileProduct {
+                output,
+                pending: None,
+                mapped: None,
+            })
     }
 
     pub(super) fn publish_output<T: CompileOutput>(
@@ -436,6 +634,43 @@ where
                 self.code_heap.retired_count(),
             );
         }
+        self.describe_published_output(output, published.entry, published.len_bytes, None)
+    }
+
+    pub(super) fn publish_mapped_output<T: CompileOutput>(
+        &self,
+        request_rip: u64,
+        output: &T,
+        code_start: NonZeroU64,
+        owner: MappedCodeOwnership,
+    ) -> Result<PublishedUnit, EngineError<B::Error>> {
+        let guest_start = output.guest_start();
+        let guest_end = output.guest_end();
+        if guest_start != request_rip || guest_end <= guest_start {
+            return Err(EngineError::InvalidBlockRange);
+        }
+        let code_len_bytes = output
+            .code_words()
+            .len()
+            .checked_mul(size_of::<u32>())
+            .and_then(|len| u32::try_from(len).ok())
+            .filter(|len| *len != 0)
+            .ok_or(EngineError::InvalidBlockRange)?;
+        if !owner.contains(code_start.get(), code_len_bytes) {
+            return Err(EngineError::InvalidBlockRange);
+        }
+        self.describe_published_output(output, code_start, code_len_bytes, Some(owner))
+    }
+
+    fn describe_published_output<T: CompileOutput>(
+        &self,
+        output: &T,
+        code_start_addr: NonZeroU64,
+        code_len_bytes: u32,
+        owner: Option<MappedCodeOwnership>,
+    ) -> Result<PublishedUnit, EngineError<B::Error>> {
+        let guest_start = output.guest_start();
+        let guest_end = output.guest_end();
         let templates = output.entrypoints();
         if templates.is_empty()
             || templates[0].guest_rip != guest_start
@@ -444,17 +679,15 @@ where
         {
             return Err(EngineError::InvalidBlockRange);
         }
-        let primary_linked_offset =
-            valid_entry_offset(templates[0].linked_offset, published.len_bytes);
-        let primary_cache_offset =
-            valid_entry_offset(templates[0].cache_offset, published.len_bytes);
-        let code_start = HostBlockId::new(published.entry);
+        let primary_linked_offset = valid_entry_offset(templates[0].linked_offset, code_len_bytes);
+        let primary_cache_offset = valid_entry_offset(templates[0].cache_offset, code_len_bytes);
+        let code_start = HostBlockId::new(code_start_addr);
         let block = CompiledBlock {
             guest_start,
             guest_end,
             code_start,
             entry: code_start,
-            code_len_bytes: published.len_bytes,
+            code_len_bytes,
             instruction_count: output.instruction_count(),
             chained_entry_offset: primary_linked_offset.unwrap_or(0),
             direct_link_valid: templates[0].allow_direct_link() && primary_linked_offset.is_some(),
@@ -463,7 +696,7 @@ where
             cut_at_budget: output.cut_at_budget(),
         };
 
-        let primary_entry_addr = published.entry.get();
+        let primary_entry_addr = code_start_addr.get();
         let mut entries = Vec::new();
         for template in templates
             .iter()
@@ -479,7 +712,7 @@ where
                 return Err(EngineError::InvalidBlockRange);
             }
             let Some(dispatcher_offset) =
-                valid_entry_offset(template.dispatcher_offset, published.len_bytes)
+                valid_entry_offset(template.dispatcher_offset, code_len_bytes)
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
@@ -488,8 +721,8 @@ where
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
-            let linked_offset = valid_entry_offset(template.linked_offset, published.len_bytes);
-            let cache_offset = valid_entry_offset(template.cache_offset, published.len_bytes);
+            let linked_offset = valid_entry_offset(template.linked_offset, code_len_bytes);
+            let cache_offset = valid_entry_offset(template.cache_offset, code_len_bytes);
             if entries.is_empty() {
                 entries.push(block);
             }
@@ -498,7 +731,7 @@ where
                 guest_end,
                 code_start,
                 entry: HostBlockId::new(entry_raw),
-                code_len_bytes: published.len_bytes,
+                code_len_bytes,
                 instruction_count: output.instruction_count(),
                 chained_entry_offset: linked_offset.unwrap_or(0),
                 direct_link_valid: template.allow_direct_link() && linked_offset.is_some(),
@@ -508,14 +741,20 @@ where
             });
         }
 
+        let mut unit = CompiledUnit::from_primary_entries(
+            block,
+            entries,
+            output.covered_ranges(),
+            output.code_version().cloned(),
+        );
+        if let Some(owner) = owner {
+            unit = unit
+                .with_mapped_code(owner)
+                .ok_or(EngineError::InvalidBlockRange)?;
+        }
         Ok(PublishedUnit {
-            unit: CompiledUnit::from_primary_entries(
-                block,
-                entries,
-                output.covered_ranges(),
-                output.code_version().cloned(),
-            ),
-            len_bytes: published.len_bytes,
+            unit,
+            len_bytes: code_len_bytes,
         })
     }
 
@@ -719,9 +958,11 @@ where
             protect_code_reads: should_protect_code_reads(code_validation),
         };
         Cross86Telemetry.increment(&Cross86Telemetry.compile_unit_attempts);
-        let (mut compiled, pending_artifact) = self
+        let product = self
             .compile_with_artifact_cache(compile_request, &source, context, domain)
             .map_err(EngineError::Backend)?;
+        let mut compiled = product.output;
+        let pending_artifact = product.pending;
 
         if self.cache.generation() != cache_generation {
             Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
@@ -733,7 +974,12 @@ where
                 existing_primary: existing.block,
             });
         }
-        let published = self.publish_output(compile_rip, &compiled)?;
+        let published = match product.mapped {
+            Some(mapped) => {
+                self.publish_mapped_output(compile_rip, &compiled, mapped.code_start, mapped.owner)?
+            }
+            None => self.publish_output(compile_rip, &compiled)?,
+        };
         let primary_block = published.unit.primary_block();
         let primary_entry_addr = primary_block.entry_addr();
         let Some((publish_result, _retired_units)) = self.cache.publish_unit_with_generation(
