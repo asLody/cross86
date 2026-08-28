@@ -106,7 +106,7 @@ impl ArtifactStore {
         let file_header =
             ArtifactFileHeader::ref_from_bytes(&header).map_err(|_| StoreError::Corrupt)?;
         let decoded = ArtifactHeader::from_file(file_header)?;
-        if decoded.namespace != namespace || decoded.key != key {
+        if decoded.key.namespace.digest() != namespace || decoded.key.digest() != key {
             return Err(StoreError::Corrupt);
         }
         let len = usize::try_from(decoded.artifact_len).map_err(|_| StoreError::Corrupt)?;
@@ -125,39 +125,14 @@ impl ArtifactStore {
         }))
     }
 
-    pub fn store(
-        &self,
-        namespace: Digest,
-        key: Digest,
-        artifact_digest: Digest,
-        artifact: &[u8],
-    ) -> Result<(), StoreError> {
-        self.store_inner(namespace, key, None, artifact_digest, artifact)
-    }
-
     pub fn store_keyed(
         &self,
         key: ArtifactKey,
         artifact_digest: Digest,
         artifact: &[u8],
     ) -> Result<(), StoreError> {
-        self.store_inner(
-            key.namespace.digest(),
-            key.digest(),
-            Some(key),
-            artifact_digest,
-            artifact,
-        )
-    }
-
-    fn store_inner(
-        &self,
-        namespace: Digest,
-        key: Digest,
-        artifact_key: Option<ArtifactKey>,
-        artifact_digest: Digest,
-        artifact: &[u8],
-    ) -> Result<(), StoreError> {
+        let namespace = key.namespace.digest();
+        let key_digest = key.digest();
         if artifact.len() > self.config.max_artifact_bytes {
             return Err(StoreError::TooLarge(artifact.len()));
         }
@@ -169,8 +144,8 @@ impl ArtifactStore {
             return Err(StoreError::DigestMismatch);
         }
 
-        let path = self.artifact_path(namespace, key);
-        if let Some(existing) = self.load(namespace, key)? {
+        let path = self.artifact_path(namespace, key_digest);
+        if let Some(existing) = self.load(namespace, key_digest)? {
             return if existing.digest == artifact_digest {
                 Ok(())
             } else {
@@ -179,7 +154,7 @@ impl ArtifactStore {
         }
         let parent = path.parent().ok_or(StoreError::Corrupt)?;
         fs::create_dir_all(parent)?;
-        let temporary = temporary_path(parent, key);
+        let temporary = temporary_path(parent, key_digest);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -189,9 +164,7 @@ impl ArtifactStore {
         }
         let mut file = options.open(&temporary)?;
         let header = ArtifactHeader {
-            namespace,
             key,
-            artifact_key,
             artifact_digest,
             artifact_len: artifact.len() as u64,
         };
@@ -210,7 +183,7 @@ impl ArtifactStore {
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&temporary);
-                    match self.load(namespace, key)? {
+                    match self.load(namespace, key_digest)? {
                         Some(existing) if existing.digest == artifact_digest => Ok(()),
                         Some(_) => Err(StoreError::DigestMismatch),
                         None => Err(StoreError::Io(error)),
@@ -268,16 +241,13 @@ impl ArtifactStore {
                 let Ok(header) = ArtifactHeader::from_file(file_header) else {
                     continue;
                 };
-                let Some(key) = header.artifact_key else {
-                    continue;
-                };
-                if header.namespace != namespace || key.image != image {
+                if header.key.namespace.digest() != namespace || header.key.image != image {
                     continue;
                 }
-                let Some(artifact) = self.load(namespace, header.key)? else {
+                let Some(artifact) = self.load(namespace, header.key.digest())? else {
                     continue;
                 };
-                artifacts.push((key, artifact.bytes));
+                artifacts.push((header.key, artifact.bytes));
             }
         }
         if artifacts.is_empty() {
@@ -467,9 +437,7 @@ impl StoreIndex {
 
 #[derive(Copy, Clone)]
 struct ArtifactHeader {
-    namespace: Digest,
-    key: Digest,
-    artifact_key: Option<ArtifactKey>,
+    key: ArtifactKey,
     artifact_digest: Digest,
     artifact_len: u64,
 }
@@ -479,31 +447,21 @@ struct ArtifactHeader {
 struct ArtifactFileHeader {
     magic: [u8; 4],
     version: U16,
-    has_key: u8,
-    reserved: u8,
-    namespace: [u8; Digest::LEN],
-    key: [u8; Digest::LEN],
+    reserved: [u8; 2],
     artifact_digest: [u8; Digest::LEN],
     artifact_len: U64,
-    artifact_key: [u8; ArtifactKey::ENCODED_LEN],
+    key: [u8; ArtifactKey::ENCODED_LEN],
 }
 
 impl ArtifactHeader {
     fn to_file(self) -> ArtifactFileHeader {
-        let mut artifact_key = [0; ArtifactKey::ENCODED_LEN];
-        if let Some(key) = self.artifact_key {
-            artifact_key = key.encode();
-        }
         ArtifactFileHeader {
             magic: ARTIFACT_MAGIC,
             version: U16::new(ARTIFACT_VERSION),
-            has_key: u8::from(self.artifact_key.is_some()),
-            reserved: 0,
-            namespace: *self.namespace.as_bytes(),
-            key: *self.key.as_bytes(),
+            reserved: [0; 2],
             artifact_digest: *self.artifact_digest.as_bytes(),
             artifact_len: U64::new(self.artifact_len),
-            artifact_key,
+            key: self.key.encode(),
         }
     }
 
@@ -511,29 +469,14 @@ impl ArtifactHeader {
         if header.magic != ARTIFACT_MAGIC {
             return Err(StoreError::Corrupt);
         }
-        if header.version.get() != ARTIFACT_VERSION || header.has_key > 1 || header.reserved != 0 {
+        if header.version.get() != ARTIFACT_VERSION || header.reserved != [0; 2] {
             return Err(StoreError::Corrupt);
         }
-        let namespace = Digest::new(header.namespace);
-        let stored_key = Digest::new(header.key);
         let artifact_digest = Digest::new(header.artifact_digest);
         let artifact_len = header.artifact_len.get();
-        let artifact_key = if header.has_key == 0 {
-            if header.artifact_key.iter().any(|byte| *byte != 0) {
-                return Err(StoreError::Corrupt);
-            }
-            None
-        } else {
-            let key = ArtifactKey::decode(&header.artifact_key).ok_or(StoreError::Corrupt)?;
-            if key.namespace.digest() != namespace || key.digest() != stored_key {
-                return Err(StoreError::Corrupt);
-            }
-            Some(key)
-        };
+        let key = ArtifactKey::decode(&header.key).ok_or(StoreError::Corrupt)?;
         Ok(Self {
-            namespace,
-            key: stored_key,
-            artifact_key,
+            key,
             artifact_digest,
             artifact_len,
         })
@@ -593,12 +536,13 @@ mod tests {
             Ok(store) => store,
             Err(error) => panic!("store setup failed: {error}"),
         };
-        let namespace = Digest::hash(b"namespace");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = artifact_key.namespace.digest();
         let other_namespace = Digest::hash(b"other namespace");
-        let key = Digest::hash(b"key");
+        let key = artifact_key.digest();
         let artifact = b"portable artifact";
         let digest = Digest::hash(artifact);
-        if let Err(error) = store.store(namespace, key, digest, artifact) {
+        if let Err(error) = store.store_keyed(artifact_key, digest, artifact) {
             panic!("store failed: {error}");
         }
         let loaded = match store.load(namespace, key) {
@@ -618,9 +562,8 @@ mod tests {
             Err(error) => panic!("store setup failed: {error}"),
         };
         assert!(matches!(
-            store.store(
-                Digest::hash(b"namespace"),
-                Digest::hash(b"key"),
+            store.store_keyed(
+                crate::key::test_artifact_key(b"namespace", b"key"),
                 Digest::hash(b"wrong"),
                 b"artifact"
             ),
@@ -665,12 +608,13 @@ mod tests {
         let root = test_root("conditional-remove");
         let store = ArtifactStore::new(StoreConfig::new(&root))
             .unwrap_or_else(|error| panic!("store setup failed: {error}"));
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = artifact_key.namespace.digest();
+        let key = artifact_key.digest();
         let artifact = b"artifact";
         let digest = Digest::hash(artifact);
         store
-            .store(namespace, key, digest, artifact)
+            .store_keyed(artifact_key, digest, artifact)
             .unwrap_or_else(|error| panic!("store failed: {error}"));
 
         assert!(matches!(
@@ -695,25 +639,36 @@ mod tests {
             Ok(store) => store,
             Err(error) => panic!("store setup failed: {error}"),
         };
-        let namespace = Digest::hash(b"namespace");
+        let namespace = crate::key::test_artifact_key(b"namespace", b"first")
+            .namespace
+            .digest();
         let keys = [
-            Digest::hash(b"first"),
-            Digest::hash(b"second"),
-            Digest::hash(b"third"),
+            crate::key::test_artifact_key(b"namespace", b"first"),
+            crate::key::test_artifact_key(b"namespace", b"second"),
+            crate::key::test_artifact_key(b"namespace", b"third"),
         ];
         for (key, artifact) in [(keys[0], b"one!"), (keys[1], b"two!")] {
-            if let Err(error) = store.store(namespace, key, Digest::hash(artifact), artifact) {
+            if let Err(error) = store.store_keyed(key, Digest::hash(artifact), artifact) {
                 panic!("initial store failed: {error}");
             }
         }
-        assert!(matches!(store.load(namespace, keys[0]), Ok(Some(_))));
-        if let Err(error) = store.store(namespace, keys[2], Digest::hash(b"tri!"), b"tri!") {
+        assert!(matches!(
+            store.load(namespace, keys[0].digest()),
+            Ok(Some(_))
+        ));
+        if let Err(error) = store.store_keyed(keys[2], Digest::hash(b"tri!"), b"tri!") {
             panic!("capacity store failed: {error}");
         }
 
-        assert!(matches!(store.load(namespace, keys[0]), Ok(Some(_))));
-        assert!(matches!(store.load(namespace, keys[1]), Ok(None)));
-        assert!(matches!(store.load(namespace, keys[2]), Ok(Some(_))));
+        assert!(matches!(
+            store.load(namespace, keys[0].digest()),
+            Ok(Some(_))
+        ));
+        assert!(matches!(store.load(namespace, keys[1].digest()), Ok(None)));
+        assert!(matches!(
+            store.load(namespace, keys[2].digest()),
+            Ok(Some(_))
+        ));
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -160,7 +160,7 @@ enum StoreJob {
     Artifact {
         namespace: Digest,
         key: Digest,
-        artifact_key: Option<Box<crate::ArtifactKey>>,
+        artifact_key: Box<crate::ArtifactKey>,
         digest: Digest,
         generation: u64,
         bytes: Arc<[u8]>,
@@ -378,7 +378,7 @@ impl StorePersistence<'_> {
     fn persist(
         &self,
         key: LeaseKey,
-        artifact_key: Option<Box<crate::ArtifactKey>>,
+        artifact_key: Box<crate::ArtifactKey>,
         digest: Digest,
         generation: u64,
         bytes: &[u8],
@@ -398,10 +398,7 @@ impl StorePersistence<'_> {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let stored = match artifact_key {
-            Some(artifact_key) => self.store.store_keyed(*artifact_key, digest, bytes),
-            None => self.store.store(key.namespace, key.artifact, digest, bytes),
-        };
+        let stored = self.store.store_keyed(*artifact_key, digest, bytes);
         let counter = if stored.is_ok() {
             &self.stats.persisted_stores
         } else {
@@ -905,7 +902,7 @@ impl CacheService {
             if !self.writer.enqueue(StoreJob::Artifact {
                 namespace,
                 key: key_digest,
-                artifact_key: Some(Box::new(request.key)),
+                artifact_key: Box::new(request.key),
                 digest: request.artifact_digest,
                 generation,
                 bytes: artifact,
@@ -1191,14 +1188,15 @@ mod tests {
 
     #[test]
     fn store_overflow_coalesces_repeated_artifact_keys() {
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = artifact_key.namespace.digest();
+        let key = artifact_key.digest();
         let mut overflow = StoreOverflow::default();
         for bytes in [b"old".as_slice(), b"new artifact".as_slice()] {
             assert!(overflow.insert(StoreJob::Artifact {
                 namespace,
                 key,
-                artifact_key: None,
+                artifact_key: Box::new(artifact_key),
                 digest: Digest::hash(bytes),
                 generation: 0,
                 bytes: Arc::from(bytes),
@@ -1219,9 +1217,10 @@ mod tests {
     #[test]
     fn invalidated_store_generation_cannot_recreate_rejected_artifact() {
         let (service, root) = service("rejected-store-job");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
         let key = LeaseKey {
-            namespace: Digest::hash(b"namespace"),
-            artifact: Digest::hash(b"key"),
+            namespace: artifact_key.namespace.digest(),
+            artifact: artifact_key.digest(),
         };
         let stale = b"stale artifact";
         let stale_generation = service.writer.begin(key);
@@ -1232,7 +1231,13 @@ mod tests {
             locks: &service.load_locks,
             versions: &service.writer.versions,
         };
-        persistence.persist(key, None, Digest::hash(stale), stale_generation, stale);
+        persistence.persist(
+            key,
+            Box::new(artifact_key),
+            Digest::hash(stale),
+            stale_generation,
+            stale,
+        );
         assert!(matches!(
             service.store.load(key.namespace, key.artifact),
             Ok(None)
@@ -1241,7 +1246,13 @@ mod tests {
 
         let fresh = b"fresh artifact";
         let fresh_generation = service.writer.begin(key);
-        persistence.persist(key, None, Digest::hash(fresh), fresh_generation, fresh);
+        persistence.persist(
+            key,
+            Box::new(artifact_key),
+            Digest::hash(fresh),
+            fresh_generation,
+            fresh,
+        );
         assert!(matches!(
             service.store.load(key.namespace, key.artifact),
             Ok(Some(StoredArtifact { bytes, .. })) if bytes == fresh
@@ -1430,12 +1441,13 @@ mod tests {
         const THREADS: usize = 16;
 
         let (service, root) = service("disk-load-herd");
-        let namespace = Digest::hash(b"namespace");
-        let key = Digest::hash(b"key");
+        let artifact_key = crate::key::test_artifact_key(b"namespace", b"key");
+        let namespace = artifact_key.namespace.digest();
+        let key = artifact_key.digest();
         let artifact = b"persisted artifact".to_vec();
         let digest = Digest::hash(&artifact);
         must(
-            service.store.store(namespace, key, digest, &artifact),
+            service.store.store_keyed(artifact_key, digest, &artifact),
             "persist test artifact",
         );
         let start = Arc::new(Barrier::new(THREADS));
