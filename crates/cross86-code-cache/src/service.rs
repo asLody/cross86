@@ -19,6 +19,7 @@ const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
+const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -149,14 +150,74 @@ enum StoreJob {
     Flush(mpsc::Sender<()>),
 }
 
+#[derive(Default)]
+struct StoreOverflow {
+    jobs: HashMap<LeaseKey, StoreJob>,
+    used_bytes: usize,
+}
+
+impl StoreOverflow {
+    fn insert(&mut self, job: StoreJob) -> bool {
+        let (key, byte_len) = match &job {
+            StoreJob::Artifact {
+                namespace,
+                key,
+                bytes,
+                ..
+            } => (
+                LeaseKey {
+                    namespace: *namespace,
+                    artifact: *key,
+                },
+                bytes.len(),
+            ),
+            #[cfg(test)]
+            StoreJob::Flush(_) => return false,
+        };
+        let replaced_bytes = self.jobs.get(&key).map_or(0, |existing| match existing {
+            StoreJob::Artifact { bytes, .. } => bytes.len(),
+            #[cfg(test)]
+            StoreJob::Flush(_) => 0,
+        });
+        let Some(projected) = self
+            .used_bytes
+            .checked_sub(replaced_bytes)
+            .and_then(|used| used.checked_add(byte_len))
+        else {
+            return false;
+        };
+        if projected > STORE_OVERFLOW_CAPACITY_BYTES {
+            return false;
+        }
+        self.used_bytes = projected;
+        self.jobs.insert(key, job);
+        true
+    }
+
+    fn pop(&mut self) -> Option<StoreJob> {
+        let key = *self.jobs.keys().next()?;
+        let job = self.jobs.remove(&key)?;
+        let byte_len = match &job {
+            StoreJob::Artifact { bytes, .. } => bytes.len(),
+            #[cfg(test)]
+            StoreJob::Flush(_) => 0,
+        };
+        self.used_bytes = self.used_bytes.saturating_sub(byte_len);
+        Some(job)
+    }
+}
+
 struct StoreWriter {
     sender: Option<SyncSender<StoreJob>>,
+    overflow: Arc<Mutex<StoreOverflow>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StoreWriter {
     fn new(store: Arc<ArtifactStore>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(STORE_QUEUE_DEPTH);
+        let overflow = Arc::new(Mutex::new(StoreOverflow::default()));
+        let worker_overflow = Arc::clone(&overflow);
         let worker = thread::Builder::new()
             .name("cross86-cache-writer".to_owned())
             .spawn(move || {
@@ -172,14 +233,19 @@ impl StoreWriter {
                         }
                         #[cfg(test)]
                         StoreJob::Flush(done) => {
+                            drain_store_overflow(&store, &worker_overflow);
                             let _ = done.send(());
+                            continue;
                         }
                     }
+                    drain_store_overflow(&store, &worker_overflow);
                 }
+                drain_store_overflow(&store, &worker_overflow);
             })
             .ok();
         Self {
             sender: Some(sender),
+            overflow,
             worker: Mutex::new(worker),
         }
     }
@@ -188,7 +254,15 @@ impl StoreWriter {
         let Some(sender) = self.sender.as_ref() else {
             return false;
         };
-        sender.try_send(job).is_ok()
+        match sender.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(job)) => self
+                .overflow
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(job),
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
     }
 
     #[cfg(test)]
@@ -200,6 +274,25 @@ impl StoreWriter {
         if sender.send(StoreJob::Flush(done)).is_ok() {
             let _ = completed.recv();
         }
+    }
+}
+
+fn drain_store_overflow(store: &ArtifactStore, overflow: &Mutex<StoreOverflow>) {
+    loop {
+        let job = overflow
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop();
+        let Some(StoreJob::Artifact {
+            namespace,
+            key,
+            digest,
+            bytes,
+        }) = job
+        else {
+            return;
+        };
+        let _ = store.store(namespace, key, digest, &bytes);
     }
 }
 
@@ -303,6 +396,7 @@ pub struct CacheService {
     state: Mutex<ServiceState>,
     changed: Condvar,
     token_sequence: AtomicU64,
+    publish_sequence: AtomicU64,
     stats: ServiceStats,
 }
 
@@ -320,6 +414,7 @@ impl CacheService {
             state: Mutex::new(ServiceState::default()),
             changed: Condvar::new(),
             token_sequence: AtomicU64::new(0),
+            publish_sequence: AtomicU64::new(0),
             stats: ServiceStats::default(),
         })
     }
@@ -508,19 +603,24 @@ impl CacheService {
         };
         let wait = Duration::from_millis(u64::from(wait_ms)).min(MAX_ACQUIRE_WAIT);
         let deadline = Instant::now() + wait;
-        if let Some(hit) = self.load_cached(namespace, artifact)? {
-            self.stats.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(AcquireOutcome::Hit(hit));
-        }
-        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        let mut recorded_miss = false;
         let mut waited = false;
         loop {
+            let publish_sequence = self.publish_sequence.load(Ordering::Acquire);
             if let Some(hit) = self.load_cached(namespace, artifact)? {
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(AcquireOutcome::Hit(hit));
             }
+            if !recorded_miss {
+                self.stats.misses.fetch_add(1, Ordering::Relaxed);
+                recorded_miss = true;
+            }
             let now = Instant::now();
             let mut state = lock_unpoisoned(&self.state);
+            if self.publish_sequence.load(Ordering::Acquire) != publish_sequence {
+                drop(state);
+                continue;
+            }
             if state
                 .leases
                 .get(&key)
@@ -584,6 +684,7 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key, request.artifact_digest, Arc::clone(&artifact));
+        self.publish_sequence.fetch_add(1, Ordering::Release);
         if !self.writer.enqueue(StoreJob::Artifact {
             namespace,
             key: request.key,
@@ -741,7 +842,8 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier};
     use std::thread;
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -794,6 +896,31 @@ mod tests {
         assert!(cache.get(keys[0]).is_some());
         assert!(cache.get(keys[1]).is_none());
         assert!(cache.get(keys[2]).is_some());
+    }
+
+    #[test]
+    fn store_overflow_coalesces_repeated_artifact_keys() {
+        let namespace = Digest::hash(b"namespace");
+        let key = Digest::hash(b"key");
+        let mut overflow = StoreOverflow::default();
+        for bytes in [b"old".as_slice(), b"new artifact".as_slice()] {
+            assert!(overflow.insert(StoreJob::Artifact {
+                namespace,
+                key,
+                digest: Digest::hash(bytes),
+                bytes: Arc::from(bytes),
+            }));
+        }
+
+        assert_eq!(overflow.jobs.len(), 1);
+        assert_eq!(overflow.used_bytes, b"new artifact".len());
+        match overflow.pop() {
+            Some(StoreJob::Artifact { bytes, .. }) => assert_eq!(&*bytes, b"new artifact"),
+            #[cfg(test)]
+            Some(StoreJob::Flush(_)) => panic!("overflow retained a flush job"),
+            None => panic!("overflow lost the coalesced job"),
+        }
+        assert_eq!(overflow.used_bytes, 0);
     }
 
     #[test]
@@ -892,6 +1019,68 @@ mod tests {
             AcquireOutcome::Hit(hit) => assert_eq!(hit.bytes, artifact),
             _ => panic!("waiter did not receive the artifact"),
         }
+        service.writer.flush();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn immediate_publish_never_grants_a_duplicate_lease() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 128;
+
+        let (service, root) = service("immediate-publish");
+        let namespace = Digest::hash(b"namespace");
+        let start = Arc::new(Barrier::new(THREADS + 1));
+        let finish = Arc::new(Barrier::new(THREADS + 1));
+        let lease_counts = Arc::new((0..ROUNDS).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let service = Arc::clone(&service);
+            let start = Arc::clone(&start);
+            let finish = Arc::clone(&finish);
+            let lease_counts = Arc::clone(&lease_counts);
+            let failures = Arc::clone(&failures);
+            workers.push(thread::spawn(move || {
+                for (round, lease_count) in lease_counts.iter().enumerate() {
+                    start.wait();
+                    let artifact = (round as u64).to_le_bytes().to_vec();
+                    let key = Digest::hash(&artifact);
+                    match service.acquire(namespace, key, 1000) {
+                        Ok(AcquireOutcome::Hit(hit)) => {
+                            if hit.bytes != artifact {
+                                failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(AcquireOutcome::Lease(lease)) => {
+                            lease_count.fetch_add(1, Ordering::Relaxed);
+                            let request = PublishRequest {
+                                key,
+                                lease,
+                                artifact_digest: Digest::hash(&artifact),
+                                artifact,
+                            };
+                            if service.publish(namespace, &request).is_err() {
+                                failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(AcquireOutcome::Pending) | Err(_) => {
+                            failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    finish.wait();
+                }
+            }));
+        }
+        for lease_count in lease_counts.iter() {
+            start.wait();
+            finish.wait();
+            assert_eq!(lease_count.load(Ordering::Relaxed), 1);
+        }
+        for worker in workers {
+            assert!(worker.join().is_ok());
+        }
+        assert_eq!(failures.load(Ordering::Relaxed), 0);
         service.writer.flush();
         let _ = fs::remove_dir_all(root);
     }
