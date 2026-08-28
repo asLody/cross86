@@ -10,7 +10,9 @@ use std::thread;
 
 #[cfg(unix)]
 use cross86_code_cache::default_unix_socket_path;
-use cross86_code_cache::{CacheClient, CacheService, Digest, ServiceConfig, default_cache_dir};
+use cross86_code_cache::{
+    CacheClient, CacheService, Digest, PROTOCOL_VERSION, ServiceConfig, default_cache_dir,
+};
 
 fn main() {
     if let Err(error) = run() {
@@ -21,6 +23,10 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let options = Options::parse(env::args().skip(1))?;
+    if options.protocol_version {
+        println!("{PROTOCOL_VERSION}");
+        return Ok(());
+    }
     if options.stats {
         return print_stats(&options.socket);
     }
@@ -40,6 +46,7 @@ struct Options {
     socket: PathBuf,
     cache_dir: PathBuf,
     stats: bool,
+    protocol_version: bool,
 }
 
 impl Options {
@@ -47,6 +54,7 @@ impl Options {
         let mut socket = default_endpoint();
         let mut cache_dir = default_cache_dir();
         let mut stats = false;
+        let mut protocol_version = false;
         let mut args = args.peekable();
         while let Some(argument) = args.next() {
             match argument.as_str() {
@@ -63,9 +71,11 @@ impl Options {
                         .ok_or_else(|| "--cache-dir requires a path".to_owned())?;
                 }
                 "--stats" => stats = true,
+                "--protocol-version" => protocol_version = true,
                 "--help" | "-h" => {
                     println!(
-                        "usage: cross86-cache-service [--socket PATH] [--cache-dir PATH] [--stats]"
+                        "usage: cross86-cache-service [--socket PATH] [--cache-dir PATH] \
+                         [--stats] [--protocol-version]"
                     );
                     std::process::exit(0);
                 }
@@ -76,6 +86,7 @@ impl Options {
             socket,
             cache_dir,
             stats,
+            protocol_version,
         })
     }
 }

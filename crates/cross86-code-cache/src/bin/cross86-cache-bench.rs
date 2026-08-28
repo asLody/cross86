@@ -6,7 +6,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cross86_code_cache::{CacheClient, Digest, OwnedAcquireResult, StatsResponse};
+use cross86_code_cache::{
+    CacheClient, Digest, OwnedAcquireResult, PROTOCOL_VERSION, StatsResponse,
+};
 
 #[cfg(unix)]
 type BenchStream = std::os::unix::net::UnixStream;
@@ -423,6 +425,23 @@ impl ServiceGuard {
         } else {
             "cross86-cache-service"
         });
+        let version = Command::new(&executable)
+            .arg("--protocol-version")
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("failed to query {}: {error}", executable.display()))?;
+        if !version.status.success()
+            || std::str::from_utf8(&version.stdout)
+                .ok()
+                .and_then(|value| value.trim().parse::<u16>().ok())
+                != Some(PROTOCOL_VERSION)
+        {
+            return Err(format!(
+                "{} is not built for cache protocol {PROTOCOL_VERSION}; \
+                 rebuild both release binaries together",
+                executable.display()
+            ));
+        }
         Command::new(&executable)
             .arg("--socket")
             .arg(endpoint)
