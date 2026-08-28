@@ -47,6 +47,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) pending_links: Vec<PendingLink>,
     pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
     pub(crate) code_version: Option<CodeVersion>,
+    pub(crate) cache_exportable: bool,
 }
 
 impl Aarch64CompileOutput {
@@ -178,6 +179,9 @@ impl Aarch64CompileOutput {
     }
 
     pub fn cache_artifact(&self, image: CodeImage) -> Result<Aarch64Artifact, CacheMetadataError> {
+        if !self.cache_exportable {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
         let metadata = self.encode_cache_metadata(image)?;
         let relocations = self
             .guest_address_relocations
@@ -429,6 +433,7 @@ impl CachedAarch64Output {
             pending_links: self.pending_links,
             guest_address_relocations: Vec::new(),
             code_version: self.code_version,
+            cache_exportable: true,
         }
     }
 }
@@ -582,6 +587,11 @@ impl CompileOutput for Aarch64CompileOutput {
     #[inline]
     fn entrypoints(&self) -> &[EntrypointTemplate] {
         &self.entrypoints
+    }
+
+    #[inline]
+    fn cache_exportable(&self) -> bool {
+        self.cache_exportable
     }
 
     #[inline]

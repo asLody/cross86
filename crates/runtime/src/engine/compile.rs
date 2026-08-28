@@ -7,7 +7,10 @@ use code_cache::{
     PortableArtifact, RelocationResolver, VerifiedArtifact,
 };
 
-use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
+use crate::artifact_cache::{
+    ArtifactAcquire, ArtifactCache, ArtifactLease, ArtifactMetrics, ArtifactRequirements,
+    MappedArtifact,
+};
 use crate::backend::{
     Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
     ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
@@ -495,10 +498,18 @@ where
         lease: Box<dyn ArtifactLease>,
     ) -> Result<(B::Output, Option<PendingArtifact>), B::Error> {
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_leases);
+        let requirements: ArtifactRequirements = lease.requirements();
         let output = self
             .backend
-            .compile_cacheable_in(request, source, context)?;
-        let pending = if source.cache_guest_profile(image) != Some(guest_profile)
+            .compile_cacheable_in(request, source, context, requirements)?;
+        let metrics = ArtifactMetrics {
+            code_words: output.code_words().len(),
+            guest_instructions: output.instruction_count(),
+            entrypoints: output.entrypoints().len(),
+        };
+        let pending = if !output.cache_exportable()
+            || !requirements.accepts(metrics)
+            || source.cache_guest_profile(image) != Some(guest_profile)
             || !source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
         {
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);

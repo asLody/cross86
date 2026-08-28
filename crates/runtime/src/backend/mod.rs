@@ -748,6 +748,11 @@ pub trait CompileOutput {
     fn entrypoints(&self) -> &[EntrypointTemplate];
 
     #[inline]
+    fn cache_exportable(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn code_version(&self) -> Option<&CodeVersion> {
         None
     }
@@ -842,6 +847,7 @@ pub trait Compiler: Sync {
         request: CompileRequest,
         code: &dyn CodeSource,
         context: TranslationContext,
+        _requirements: crate::artifact_cache::ArtifactRequirements,
     ) -> Result<Self::Output, Self::Error> {
         self.compile_in(request, code, context)
     }
@@ -998,8 +1004,9 @@ where
         request: CompileRequest,
         code: &dyn CodeSource,
         context: TranslationContext,
+        requirements: crate::artifact_cache::ArtifactRequirements,
     ) -> Result<Self::Output, Self::Error> {
-        B::compile_cacheable_in(self.as_ref(), request, code, context)
+        B::compile_cacheable_in(self.as_ref(), request, code, context, requirements)
     }
 
     #[inline]

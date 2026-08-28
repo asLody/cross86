@@ -85,6 +85,10 @@ impl DecodedSuperBlock {
         self.instruction_count
     }
 
+    pub(in crate::compile) fn entrypoint_count(&self) -> usize {
+        self.entrypoints.len()
+    }
+
     pub(in crate::compile) fn covered_ranges(&self) -> &[GuestRange] {
         &self.covered_ranges
     }

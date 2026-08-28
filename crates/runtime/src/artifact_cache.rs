@@ -21,6 +21,33 @@ pub enum ArtifactAcquire {
     Unavailable,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactMetrics {
+    pub code_words: usize,
+    pub guest_instructions: u16,
+    pub entrypoints: usize,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactRequirements {
+    pub minimum_code_words: usize,
+    pub retain_multiple_entries: bool,
+}
+
+impl ArtifactRequirements {
+    pub const ALL: Self = Self {
+        minimum_code_words: 0,
+        retain_multiple_entries: true,
+    };
+
+    #[must_use]
+    pub const fn accepts(self, metrics: ArtifactMetrics) -> bool {
+        metrics.code_words >= self.minimum_code_words
+            || metrics.guest_instructions as usize >= self.minimum_code_words
+            || (self.retain_multiple_entries && metrics.entrypoints > 1)
+    }
+}
+
 pub trait MappedArtifact: Debug + Send {
     fn artifact_digest(&self) -> Digest;
     fn code_start(&self) -> NonZeroU64;
@@ -39,5 +66,9 @@ pub trait MappedArtifact: Debug + Send {
 /// Dropping a lease aborts it. Publication errors are intentionally hidden
 /// from the runtime because the process-local translation remains valid.
 pub trait ArtifactLease: Debug + Send {
+    fn requirements(&self) -> ArtifactRequirements {
+        ArtifactRequirements::ALL
+    }
+
     fn publish(self: Box<Self>, artifact: PortableArtifact);
 }

@@ -523,6 +523,7 @@ impl Compiler for ArtifactBackend {
         request: CompileRequest,
         source: &dyn CodeSource,
         _context: TranslationContext,
+        _requirements: crate::artifact_cache::ArtifactRequirements,
     ) -> Result<Self::Output, Self::Error> {
         let mut code = [0_u8; ARTIFACT_CODE.len()];
         source
@@ -597,6 +598,7 @@ enum ArtifactCacheMode {
     MappedLocal(Arc<TestMappedOwner>),
     MappedWithoutSource(Arc<TestMappedOwner>),
     Lease,
+    LeaseWithMinimum(usize),
     Unavailable,
 }
 
@@ -701,7 +703,15 @@ impl ArtifactCache for TestArtifactCache {
             ArtifactCacheMode::Lease => ArtifactAcquire::Lease(Box::new(TestArtifactLease {
                 state: Arc::clone(&self.state),
                 published: false,
+                minimum_code_words: 0,
             })),
+            ArtifactCacheMode::LeaseWithMinimum(minimum_code_words) => {
+                ArtifactAcquire::Lease(Box::new(TestArtifactLease {
+                    state: Arc::clone(&self.state),
+                    published: false,
+                    minimum_code_words,
+                }))
+            }
             ArtifactCacheMode::Unavailable => ArtifactAcquire::Unavailable,
         }
     }
@@ -719,9 +729,17 @@ impl ArtifactCache for TestArtifactCache {
 struct TestArtifactLease {
     state: Arc<ArtifactState>,
     published: bool,
+    minimum_code_words: usize,
 }
 
 impl ArtifactLease for TestArtifactLease {
+    fn requirements(&self) -> crate::artifact_cache::ArtifactRequirements {
+        crate::artifact_cache::ArtifactRequirements {
+            minimum_code_words: self.minimum_code_words,
+            retain_multiple_entries: false,
+        }
+    }
+
     fn publish(mut self: Box<Self>, artifact: code_cache::PortableArtifact) {
         self.state.remote_after_local.store(
             self.state.local_publications.load(Ordering::Acquire) != 0,
@@ -1595,6 +1613,26 @@ fn portable_artifact_lease_publishes_only_after_local_registration() {
     assert_eq!(artifact.guest_code.len(), 1);
     assert_eq!(artifact.guest_code[0].rva, 0);
     assert_eq!(artifact.guest_code[0].bytes, ARTIFACT_CODE);
+}
+
+#[test]
+fn lease_can_skip_an_artifact_below_its_cost_boundary() {
+    let (engine, state, _cache) = artifact_engine(ArtifactCacheMode::LeaseWithMinimum(3));
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact compile failed: {error:?}"));
+
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+    assert_eq!(state.aborted_leases.load(Ordering::Relaxed), 1);
+    assert!(
+        state
+            .published_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    );
 }
 
 #[test]

@@ -10,16 +10,17 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
     ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup, PortableArtifact,
-    ProtocolError, RelocationResolver, SharedEntry, SharedImage, SharedLookup, SharedReservation,
+    ProtocolError, RelocationResolver, SharedEntry, SharedFind, SharedImage, SharedLookup,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
-use runtime::artifact_cache::{ArtifactLease, MappedArtifact};
+use runtime::artifact_cache::{ArtifactLease, ArtifactRequirements, MappedArtifact};
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 use runtime::sync::SpinMutex;
 
 use crate::ntdll;
 
 const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
+const LOCAL_CACHE_MIN_UNITS: usize = 64;
 
 #[derive(Debug)]
 pub(crate) struct NamedPipeConnector {
@@ -170,16 +171,22 @@ impl RelocationResolver for SharedAddressResolver {
 #[derive(Debug)]
 struct WindowsSharedLease {
     owner: Arc<WindowsSharedOwner>,
-    reservation: Option<SharedReservation>,
+    key: ArtifactKey,
     resolver: SharedAddressResolver,
+    requirements: ArtifactRequirements,
 }
 
 impl ArtifactLease for WindowsSharedLease {
-    fn publish(mut self: Box<Self>, artifact: PortableArtifact) {
-        let Some(reservation) = self.reservation.take() else {
+    fn requirements(&self) -> ArtifactRequirements {
+        self.requirements
+    }
+
+    fn publish(self: Box<Self>, artifact: PortableArtifact) {
+        let Ok(code_words) = artifact.backend.relocate(&self.resolver) else {
             return;
         };
-        let Ok(code_words) = artifact.backend.relocate(&self.resolver) else {
+        let Ok(SharedLookup::Vacant(reservation)) = self.owner.image.acquire(self.key.digest())
+        else {
             return;
         };
         let Ok(entry) = reservation.publish(
@@ -455,8 +462,8 @@ fn shared_entry(
     resolver: &dyn RelocationResolver,
     execute_in_place: bool,
 ) -> Option<ConnectorArtifact> {
-    match owner.image.acquire(key.digest()).ok()? {
-        SharedLookup::Hit(entry) => {
+    match owner.image.find(key.digest()).ok()? {
+        SharedFind::Hit(entry) => {
             let code = entry.code_range().ok()?;
             ntdll::flush_instruction_cache(owner.executable.address() + code.start, code.len());
             let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
@@ -468,7 +475,7 @@ fn shared_entry(
                 execute_in_place,
             })))
         }
-        SharedLookup::Vacant(reservation) => {
+        SharedFind::Missing | SharedFind::Busy => {
             let resolver = SharedAddressResolver {
                 image: key.image,
                 image_base: resolver.primary_image_base(),
@@ -476,11 +483,19 @@ fn shared_entry(
             };
             Some(ConnectorArtifact::Lease(Box::new(WindowsSharedLease {
                 owner,
-                reservation: Some(reservation),
+                key,
                 resolver,
+                requirements: if execute_in_place {
+                    ArtifactRequirements::ALL
+                } else {
+                    ArtifactRequirements {
+                        minimum_code_words: LOCAL_CACHE_MIN_UNITS,
+                        retain_multiple_entries: true,
+                    }
+                },
             })))
         }
-        SharedLookup::Busy | SharedLookup::Full => Some(ConnectorArtifact::Unavailable),
+        SharedFind::Full => Some(ConnectorArtifact::Unavailable),
     }
 }
 

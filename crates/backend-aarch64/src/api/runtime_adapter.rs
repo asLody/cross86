@@ -1,6 +1,7 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
 use core::mem;
+use runtime::artifact_cache::ArtifactRequirements;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
@@ -43,9 +44,10 @@ impl Compiler for Aarch64Backend {
         request: CompileRequest,
         source: &dyn CodeSource,
         context: TranslationContext,
+        requirements: ArtifactRequirements,
     ) -> Result<Self::Output, Self::Error> {
         self.compiler()
-            .compile_cacheable_in(request, source, context)
+            .compile_cacheable_in(request, source, context, requirements)
     }
 
     fn cache_namespace(

@@ -104,6 +104,21 @@ pub enum SharedLookup {
     Full,
 }
 
+#[derive(Copy, Clone, Debug)]
+pub enum SharedFind {
+    Hit(SharedEntry),
+    Missing,
+    Busy,
+    Full,
+}
+
+enum SlotSearch {
+    Hit(SharedEntry),
+    Vacant(usize),
+    Busy,
+    Full,
+}
+
 #[derive(Debug)]
 pub struct SharedReservation {
     image: SharedImage,
@@ -195,6 +210,27 @@ impl SharedImage {
     }
 
     pub fn acquire(&self, key: Digest) -> Result<SharedLookup, SharedImageError> {
+        match self.search(key)? {
+            SlotSearch::Hit(entry) => Ok(SharedLookup::Hit(entry)),
+            SlotSearch::Vacant(index) => match self.claim(index, key) {
+                Some(reservation) => Ok(SharedLookup::Vacant(reservation)),
+                None => Ok(SharedLookup::Busy),
+            },
+            SlotSearch::Busy => Ok(SharedLookup::Busy),
+            SlotSearch::Full => Ok(SharedLookup::Full),
+        }
+    }
+
+    pub fn find(&self, key: Digest) -> Result<SharedFind, SharedImageError> {
+        match self.search(key)? {
+            SlotSearch::Hit(entry) => Ok(SharedFind::Hit(entry)),
+            SlotSearch::Vacant(_) => Ok(SharedFind::Missing),
+            SlotSearch::Busy => Ok(SharedFind::Busy),
+            SlotSearch::Full => Ok(SharedFind::Full),
+        }
+    }
+
+    fn search(&self, key: Digest) -> Result<SlotSearch, SharedImageError> {
         let start = slot_start(key);
         let mut reusable = None;
         for distance in 0..MAX_SLOT_SEARCH {
@@ -208,34 +244,25 @@ impl SharedImage {
                             slot_index: index,
                         };
                         entry.validate()?;
-                        return Ok(SharedLookup::Hit(entry));
+                        return Ok(SlotSearch::Hit(entry));
                     }
                 }
                 SLOT_WRITING => {
                     if slot.key == *key.as_bytes() {
-                        return Ok(SharedLookup::Busy);
+                        return Ok(SlotSearch::Busy);
                     }
                 }
-                SLOT_CLAIMED => return Ok(SharedLookup::Busy),
+                SLOT_CLAIMED => {}
                 SLOT_UNUSED => {
                     reusable.get_or_insert(index);
                 }
                 SLOT_EMPTY => {
-                    let index = reusable.unwrap_or(index);
-                    if let Some(reservation) = self.claim(index, key) {
-                        return Ok(SharedLookup::Vacant(reservation));
-                    }
-                    return Ok(SharedLookup::Busy);
+                    return Ok(SlotSearch::Vacant(reusable.unwrap_or(index)));
                 }
                 _ => return Err(SharedImageError::InvalidEntry),
             }
         }
-        if let Some(index) = reusable
-            && let Some(reservation) = self.claim(index, key)
-        {
-            return Ok(SharedLookup::Vacant(reservation));
-        }
-        Ok(SharedLookup::Full)
+        Ok(reusable.map_or(SlotSearch::Full, SlotSearch::Vacant))
     }
 
     #[must_use]
@@ -760,5 +787,24 @@ mod tests {
         };
         drop(reservation);
         assert!(matches!(image.acquire(key), Ok(SharedLookup::Vacant(_))));
+    }
+
+    #[test]
+    fn read_only_find_does_not_claim_a_slot() {
+        let mut storage = Storage::new();
+        let image = image(&mut storage);
+        let key = Digest::hash(b"entry");
+
+        assert!(matches!(image.find(key), Ok(SharedFind::Missing)));
+        assert!(matches!(image.find(key), Ok(SharedFind::Missing)));
+        let SharedLookup::Vacant(reservation) = image
+            .acquire(key)
+            .unwrap_or_else(|error| panic!("acquire: {error:?}"))
+        else {
+            panic!("entry was not vacant");
+        };
+        assert!(matches!(image.find(key), Ok(SharedFind::Busy)));
+        drop(reservation);
+        assert!(matches!(image.find(key), Ok(SharedFind::Missing)));
     }
 }

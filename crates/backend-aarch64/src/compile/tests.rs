@@ -138,6 +138,13 @@ fn compile_with(
 }
 
 fn compile_cacheable(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    compile_cacheable_with_requirements(bytes, runtime::artifact_cache::ArtifactRequirements::ALL)
+}
+
+fn compile_cacheable_with_requirements(
+    bytes: &[u8],
+    requirements: runtime::artifact_cache::ArtifactRequirements,
+) -> super::output::Aarch64CompileOutput {
     let rip = 0x1000;
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
@@ -150,8 +157,47 @@ fn compile_cacheable(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
             CompileRequest::new(rip),
             &Code { rip, bytes },
             TranslationContext::BASELINE,
+            requirements,
         )
         .unwrap_or_else(|error| panic!("cacheable compilation failed: {error}"))
+}
+
+#[test]
+fn adaptive_cache_keeps_short_single_entry_code_compact() {
+    let requirements = runtime::artifact_cache::ArtifactRequirements {
+        minimum_code_words: 64,
+        retain_multiple_entries: true,
+    };
+    let output = compile_cacheable_with_requirements(&[0xb8, 1, 0, 0, 0, 0xc3], requirements);
+    let image = CodeImage::new(CodeImageId::new([0x33; CodeImageId::LEN]), 0x1000, 0x2000)
+        .unwrap_or_else(|| panic!("valid test image rejected"));
+
+    assert!(!output.cache_exportable());
+    assert!(output.cache_artifact(image).is_err());
+}
+
+#[test]
+fn adaptive_cache_exports_large_units() {
+    let requirements = runtime::artifact_cache::ArtifactRequirements {
+        minimum_code_words: 64,
+        retain_multiple_entries: true,
+    };
+    let mut bytes = vec![0x90; 65];
+    bytes.push(0xc3);
+    let output = compile_cacheable_with_requirements(&bytes, requirements);
+
+    assert!(output.cache_exportable());
+}
+
+#[test]
+fn adaptive_cache_exports_multiple_entries() {
+    let requirements = runtime::artifact_cache::ArtifactRequirements {
+        minimum_code_words: 64,
+        retain_multiple_entries: true,
+    };
+    let output = compile_cacheable_with_requirements(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3], requirements);
+
+    assert!(output.cache_exportable());
 }
 
 fn compile_with_constraints(

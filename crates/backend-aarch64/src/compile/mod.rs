@@ -11,6 +11,7 @@ use aarch64_ir::{
     BlockId, BranchCondition, BranchTarget, ExitTarget, SuperBlock, TerminatorKind, ValueId,
 };
 use alloc::{vec, vec::Vec};
+use runtime::artifact_cache::{ArtifactMetrics, ArtifactRequirements};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
 
 use crate::config::TsoMode;
@@ -61,8 +62,14 @@ impl<'ctx> BlockCompiler<'ctx> {
         request: CompileRequest,
         source: &dyn CodeSource,
         context: TranslationContext,
+        requirements: ArtifactRequirements,
     ) -> Result<Aarch64CompileOutput, BackendError> {
-        self.compile_with_address_mode(request, source, context, AddressMode::Relocatable)
+        self.compile_with_address_mode(
+            request,
+            source,
+            context,
+            AddressMode::Adaptive(requirements),
+        )
     }
 
     fn compile_with_address_mode(
@@ -112,6 +119,11 @@ impl<'ctx> BlockCompiler<'ctx> {
                 })?;
         let codegen_timing = code.timing().unwrap_or_default();
         let codegen_at = read_counter(timed);
+        let address_mode = address_mode.resolve(ArtifactMetrics {
+            code_words: code.words().len(),
+            guest_instructions: u16::try_from(decoded.instruction_count()).unwrap_or(u16::MAX),
+            entrypoints: decoded.entrypoint_count(),
+        });
         let output = RuntimeAbi::lower(
             code,
             request,
@@ -363,6 +375,17 @@ impl<'ctx> BlockCompiler<'ctx> {
 enum AddressMode {
     Compact,
     Relocatable,
+    Adaptive(ArtifactRequirements),
+}
+
+impl AddressMode {
+    fn resolve(self, metrics: ArtifactMetrics) -> Self {
+        match self {
+            Self::Adaptive(requirements) if requirements.accepts(metrics) => Self::Relocatable,
+            Self::Adaptive(_) => Self::Compact,
+            mode => mode,
+        }
+    }
 }
 
 fn remove_failed_lift_block(decoded: &mut DecodedSuperBlock, error: &BackendError) -> bool {
