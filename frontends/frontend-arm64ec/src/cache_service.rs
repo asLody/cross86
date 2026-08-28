@@ -89,17 +89,19 @@ pub(crate) fn connect() -> Option<ClientArtifactCache<NamedPipeConnector>> {
 }
 
 fn pipe_path() -> Vec<u16> {
+    let basename = cross86_code_cache::windows_pipe_basename();
     NT_PIPE_PREFIX
         .bytes()
-        .chain(cross86_code_cache::WINDOWS_PIPE_BASENAME.bytes())
+        .chain(basename.bytes())
         .map(u16::from)
         .collect()
 }
 
 fn win32_pipe_path() -> Vec<u16> {
+    let basename = cross86_code_cache::windows_pipe_basename();
     r"\\.\pipe\"
         .bytes()
-        .chain(cross86_code_cache::WINDOWS_PIPE_BASENAME.bytes())
+        .chain(basename.bytes())
         .map(u16::from)
         .chain(Some(0))
         .collect()

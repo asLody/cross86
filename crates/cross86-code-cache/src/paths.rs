@@ -23,7 +23,7 @@ pub fn default_unix_socket_path() -> PathBuf {
 
 #[must_use]
 pub fn default_windows_pipe_path() -> PathBuf {
-    PathBuf::from(format!(r"\\.\pipe\{}", crate::WINDOWS_PIPE_BASENAME))
+    PathBuf::from(format!(r"\\.\pipe\{}", crate::windows_pipe_basename()))
 }
 
 #[must_use]
@@ -45,10 +45,8 @@ pub fn default_cache_dir() -> PathBuf {
 mod tests {
     #[test]
     fn service_endpoints_follow_the_protocol_version() {
-        assert_eq!(
-            crate::WINDOWS_PIPE_BASENAME,
-            format!("cross86-code-cache-v{}", crate::PROTOCOL_VERSION)
-        );
+        let windows = crate::windows_pipe_basename();
+        assert!(windows.ends_with(&crate::PROTOCOL_VERSION.to_string()));
         assert!(
             super::default_unix_socket_path()
                 .ends_with(format!("code-cache-v{}.sock", crate::PROTOCOL_VERSION))
