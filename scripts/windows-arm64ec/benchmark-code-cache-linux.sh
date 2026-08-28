@@ -5,7 +5,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 toolchain="${LLVM_MINGW_ROOT:-/Users/me/Documents/llvm-mingw-20260728-ucrt-macos-universal}"
 host="${CROSS86_CACHE_BENCH_HOST:-guf296.local}"
 user="${CROSS86_CACHE_BENCH_USER:-GUF296}"
-targets="${CROSS86_CACHE_BENCH_TARGETS:-32768}"
+scenario="${CROSS86_CACHE_BENCH_SCENARIO:-heavy}"
+targets="${CROSS86_CACHE_BENCH_TARGETS:-}"
 output="$root/target/windows-arm64ec-bench/code-cache-bench.exe"
 remote_dir='C:\cross86-cache-bench'
 remote_exe="$remote_dir\code-cache-bench.exe"
@@ -37,11 +38,11 @@ push() {
 }
 
 stop_service() {
-    remote "pkill -f '[c]ross86-cache-service.exe' 2>/dev/null || true"
+    remote "pids=\$(ps -eo pid=,comm=,args= | awk '\$2 == \"main\" && index(\$0, \"cross86-cache-service.exe\") { print \$1 }'); [[ -z \"\$pids\" ]] || kill \$pids 2>/dev/null || true"
 }
 
 start_service() {
-    remote "pgrep -f '[c]ross86-cache-service.exe' >/dev/null || { nohup setsid '$wine' '$service_exe' >\"\$HOME/code-cache-bench-service.log\" 2>&1 </dev/null & sleep 2; }"
+    remote "if ! ps -eo comm=,args= | awk '\$1 == \"main\" && index(\$0, \"cross86-cache-service.exe\") { found=1 } END { exit !found }'; then nohup setsid '$wine' '$service_exe' >\"\$HOME/code-cache-bench-service.log\" 2>&1 </dev/null & sleep 2; fi"
 }
 
 clear_cache() {
@@ -52,14 +53,41 @@ clear_cache() {
 run_case() {
     local label="$1"
     local config="$2"
-    remote "label='$label' config='$config' exe='$remote_exe' targets='$targets' wine='$wine' bash -s" <<'REMOTE'
+    remote "label='$label' config='$config' exe='$remote_exe' scenario='$scenario' targets='$targets' wine='$wine' bash -s" <<'REMOTE'
 set -euo pipefail
 begin="$(date +%s%N)"
 result="$(mktemp)"
-env CROSS86_CONFIG="$config" "$wine" "$exe" "$targets" >"$result"
-row="$(tr -d '\r' <"$result" | tail -1)"
-rm -f "$result"
+error="$(mktemp)"
+args=("$scenario")
+if [[ -n "$targets" ]]; then
+    args+=("$targets")
+fi
+env CROSS86_CONFIG="$config" "$wine" "$exe" "${args[@]}" >"$result" 2>"$error" &
+runner=$!
+row=""
+for ((tick = 0; tick < 12000; ++tick)); do
+    row="$(tr -d '\r' <"$result" | sed -n '/^{/p' | tail -1)"
+    if [[ -n "$row" ]]; then
+        break
+    fi
+    if ! kill -0 "$runner" 2>/dev/null; then
+        wait "$runner" || true
+        echo "benchmark exited without a result" >&2
+        cat "$error" >&2
+        exit 1
+    fi
+    sleep 0.005
+done
+if [[ -z "$row" ]]; then
+    echo "benchmark timed out" >&2
+    kill "$runner" 2>/dev/null || true
+    cat "$error" >&2
+    exit 1
+fi
 end="$(date +%s%N)"
+kill "$runner" 2>/dev/null || true
+wait "$runner" 2>/dev/null || true
+rm -f "$result" "$error"
 process_ms="$(( (end - begin) / 1000000 ))"
 printf '{"case":"%s","process_ms":%s,"guest":%s}\n' "$label" "$process_ms" "$row"
 REMOTE

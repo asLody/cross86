@@ -60,15 +60,20 @@ warm cross86 run with a cold xtajit run, or change VM CPU count between engines.
 
 ## Code Cache Timing
 
-The command-line cache test executes 32,768 distinct static entries from one x64
-PE image. It reports process wall time and first execution time without graphics
-or game resource loading:
+The command-line cache test executes distinct static entries from one x64 PE
+image. `tiny` stresses per-entry overhead, `heavy` stresses translation cost,
+and `memory` covers RIP-relative memory code and recovery metadata. It reports
+process wall time and first execution time without graphics or game resource
+loading:
 
 ```sh
 scripts/windows-arm64ec/benchmark-code-cache-linux.sh build
 scripts/windows-arm64ec/benchmark-code-cache-linux.sh push
 scripts/windows-arm64ec/benchmark-code-cache-linux.sh all
 ```
+
+Select a workload through `CROSS86_CACHE_BENCH_SCENARIO`; the default is
+`heavy`. `CROSS86_CACHE_BENCH_TARGETS` limits the number of entries.
 
 Use `off`, `cold`, and `hot` separately when taking repeated samples. `clear`
 removes the persisted cache and stops its service.
