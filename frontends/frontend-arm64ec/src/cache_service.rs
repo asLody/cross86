@@ -225,7 +225,7 @@ impl NamedPipeConnector {
             if !ntdll::wait_for_event(&self.event) {
                 return;
             }
-            ntdll::delay(2);
+            ntdll::delay(25);
             if !ntdll::reset_event(&self.event) {
                 return;
             }
