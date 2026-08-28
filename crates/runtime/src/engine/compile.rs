@@ -1,9 +1,9 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use core::num::NonZeroU64;
 
 use cross86_code_cache::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-    ArtifactKey, Digest,
+    ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN, VerifiedArtifact,
 };
 
 use crate::artifact_cache::{ArtifactAcquire, ArtifactLease};
@@ -130,11 +130,97 @@ pub(super) enum UnitPublishOutcome {
     Invalidated,
 }
 
+enum VerifiedArtifactDecode<T> {
+    Hit(T),
+    SourceMismatch,
+    Invalid,
+}
+
 impl<B, F> Engine<B, F>
 where
     B: Backend,
     F: Frontend,
 {
+    fn encode_verified_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        output: &B::Output,
+        backend: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let mut encoded_len = backend.len();
+        let mut guest_code = Vec::with_capacity(output.covered_ranges().len());
+        for range in output.covered_ranges() {
+            let rva = image.rva(range.start)?;
+            let end_rva = range.end.checked_sub(image.base)?;
+            let image_len = image.end.checked_sub(image.base)?;
+            if range.start >= range.end || end_rva > image_len {
+                return None;
+            }
+            let len = usize::try_from(range.end - range.start).ok()?;
+            encoded_len = encoded_len.checked_add(16)?.checked_add(len)?;
+            if encoded_len > MAX_PAYLOAD_LEN {
+                return None;
+            }
+            let mut bytes = vec![0; len];
+            source.read_code(range.start, &mut bytes).ok()?;
+            guest_code.push(GuestCodeRange { rva, bytes });
+        }
+        VerifiedArtifact {
+            guest_code,
+            backend,
+        }
+        .encode()
+        .ok()
+    }
+
+    fn decode_verified_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        bytes: &[u8],
+    ) -> VerifiedArtifactDecode<B::Output> {
+        let Ok(artifact) = VerifiedArtifact::decode(bytes) else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        for range in &artifact.guest_code {
+            let Some(start) = image.base.checked_add(range.rva) else {
+                return VerifiedArtifactDecode::Invalid;
+            };
+            let Some(end) = start.checked_add(range.bytes.len() as u64) else {
+                return VerifiedArtifactDecode::Invalid;
+            };
+            if start < image.base || end > image.end {
+                return VerifiedArtifactDecode::Invalid;
+            }
+            let mut current = vec![0; range.bytes.len()];
+            if source.read_code(start, &mut current).is_err() || current != range.bytes {
+                return VerifiedArtifactDecode::SourceMismatch;
+            }
+        }
+        let Some(output) = self.backend.decode_cache_artifact(&artifact.backend, image) else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        if output.covered_ranges().len() != artifact.guest_code.len()
+            || output
+                .covered_ranges()
+                .iter()
+                .zip(&artifact.guest_code)
+                .any(|(range, cached)| {
+                    let Some(start) = image.base.checked_add(cached.rva) else {
+                        return true;
+                    };
+                    let Some(end) = start.checked_add(cached.bytes.len() as u64) else {
+                        return true;
+                    };
+                    range.start != start || range.end != end
+                })
+        {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        VerifiedArtifactDecode::Hit(output)
+    }
+
     fn compile_with_artifact_cache(
         &self,
         request: CompileRequest,
@@ -181,13 +267,20 @@ where
         match cache_context {
             Some((ArtifactAcquire::Hit(bytes), image)) => {
                 Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
-                if let Some(output) = self.backend.decode_cache_artifact(&bytes, image) {
-                    if source.cache_artifact_ranges_are_portable(image, output.covered_ranges()) {
-                        return Ok((output, None));
+                match self.decode_verified_artifact(source, image, &bytes) {
+                    VerifiedArtifactDecode::Hit(output) => {
+                        if source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+                        {
+                            return Ok((output, None));
+                        }
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
                     }
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
-                } else {
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
+                    VerifiedArtifactDecode::SourceMismatch => {
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_source_mismatches)
+                    }
+                    VerifiedArtifactDecode::Invalid => {
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
+                    }
                 }
             }
             Some((ArtifactAcquire::Lease(lease), image)) => {
@@ -195,25 +288,29 @@ where
                 let output = self
                     .backend
                     .compile_cacheable_in(request, source, context)?;
-                let pending = if !source
-                    .cache_artifact_ranges_are_portable(image, output.covered_ranges())
-                {
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
-                    None
-                } else {
-                    match self.backend.encode_cache_artifact(&output, image) {
-                        Some(bytes) => Some(PendingArtifact {
-                            lease: Some(lease),
-                            bytes,
-                        }),
-                        None => {
-                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
-                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
-                            None
+                let pending =
+                    if !source.cache_artifact_ranges_are_portable(image, output.covered_ranges()) {
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+                        None
+                    } else {
+                        match self.backend.encode_cache_artifact(&output, image).and_then(
+                            |backend| {
+                                self.encode_verified_artifact(source, image, &output, backend)
+                            },
+                        ) {
+                            Some(bytes) => Some(PendingArtifact {
+                                lease: Some(lease),
+                                bytes,
+                            }),
+                            None => {
+                                Cross86Telemetry
+                                    .increment(&Cross86Telemetry.artifact_export_failures);
+                                Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+                                None
+                            }
                         }
-                    }
-                };
+                    };
                 return Ok((output, pending));
             }
             Some((ArtifactAcquire::Unavailable, _)) => {

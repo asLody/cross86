@@ -412,6 +412,18 @@ impl CodeSource for ArtifactFrontend {
 
 impl Frontend for ArtifactFrontend {}
 
+fn verified_artifact(guest_code: &[u8]) -> Vec<u8> {
+    cross86_code_cache::VerifiedArtifact {
+        guest_code: vec![cross86_code_cache::GuestCodeRange {
+            rva: 0,
+            bytes: guest_code.to_vec(),
+        }],
+        backend: b"portable-artifact".to_vec(),
+    }
+    .encode()
+    .unwrap_or_else(|error| panic!("test artifact encode failed: {error}"))
+}
+
 #[derive(Debug, Default)]
 struct ArtifactState {
     compact_compiles: AtomicU32,
@@ -1229,7 +1241,7 @@ fn artifact_engine_with_portability(
 #[test]
 fn portable_artifact_hit_skips_compilation_and_publishes_locally() {
     let (engine, state, cache) =
-        artifact_engine(ArtifactCacheMode::Hit(b"portable-artifact".to_vec()));
+        artifact_engine(ArtifactCacheMode::Hit(verified_artifact(&ARTIFACT_CODE)));
     let result = engine
         .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
         .unwrap_or_else(|error| panic!("artifact hit failed: {error:?}"));
@@ -1264,20 +1276,22 @@ fn portable_artifact_lease_publishes_only_after_local_registration() {
     assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
     assert_eq!(state.remote_publications.load(Ordering::Relaxed), 1);
     assert!(state.remote_after_local.load(Ordering::Relaxed));
-    assert_eq!(
-        state
-            .published_bytes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_slice(),
-        b"portable-artifact"
-    );
+    let published = state
+        .published_bytes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let artifact = cross86_code_cache::VerifiedArtifact::decode(&published)
+        .unwrap_or_else(|error| panic!("published artifact decode failed: {error}"));
+    assert_eq!(artifact.backend, b"portable-artifact");
+    assert_eq!(artifact.guest_code.len(), 1);
+    assert_eq!(artifact.guest_code[0].rva, 0);
+    assert_eq!(artifact.guest_code[0].bytes, ARTIFACT_CODE);
 }
 
 #[test]
 fn nonportable_artifact_hit_falls_back_to_local_compilation() {
     let (engine, state, _cache) = artifact_engine_with_portability(
-        ArtifactCacheMode::Hit(b"portable-artifact".to_vec()),
+        ArtifactCacheMode::Hit(verified_artifact(&ARTIFACT_CODE)),
         false,
     );
     engine
@@ -1287,6 +1301,35 @@ fn nonportable_artifact_hit_falls_back_to_local_compilation() {
     assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
     assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
     assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn guest_source_mismatch_falls_back_before_backend_decode() {
+    let (engine, state, _cache) =
+        artifact_engine(ArtifactCacheMode::Hit(verified_artifact(&[0xcc, 0xc3])));
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("source mismatch fallback failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn incomplete_guest_source_envelope_falls_back_after_backend_decode() {
+    let (engine, state, _cache) = artifact_engine(ArtifactCacheMode::Hit(verified_artifact(
+        &ARTIFACT_CODE[..1],
+    )));
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("incomplete source envelope fallback failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
     assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
     assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
 }
