@@ -373,6 +373,7 @@ static ARTIFACT_CODE: [u8; 2] = [0x90, 0xc3];
 #[derive(Copy, Clone, Debug)]
 struct ArtifactFrontend {
     portable_artifacts: bool,
+    guest_profile: Option<u64>,
 }
 
 impl CodeSource for ArtifactFrontend {
@@ -399,6 +400,10 @@ impl CodeSource for ArtifactFrontend {
             base + ARTIFACT_CODE.len() as u64,
         )?;
         image.contains(guest_address).then_some(image)
+    }
+
+    fn cache_guest_profile(&self, _image: CodeImage) -> Option<u64> {
+        self.guest_profile
     }
 
     fn cache_artifact_ranges_are_portable(
@@ -580,11 +585,7 @@ impl ArtifactCache for TestArtifactCache {
         }
     }
 
-    fn reject(
-        &self,
-        key: code_cache::ArtifactKey,
-        artifact_digest: code_cache::Digest,
-    ) {
+    fn reject(&self, key: code_cache::ArtifactKey, artifact_digest: code_cache::Digest) {
         self.state
             .rejected_artifacts
             .lock()
@@ -1244,13 +1245,28 @@ fn artifact_engine_with_sequence(
     Arc<ArtifactState>,
     Arc<TestArtifactCache>,
 ) {
+    artifact_engine_with_guest_profile(modes, portable_artifacts, Some(0))
+}
+
+fn artifact_engine_with_guest_profile(
+    modes: Vec<ArtifactCacheMode>,
+    portable_artifacts: bool,
+    guest_profile: Option<u64>,
+) -> (
+    Engine<ArtifactBackend, ArtifactFrontend>,
+    Arc<ArtifactState>,
+    Arc<TestArtifactCache>,
+) {
     let state = Arc::new(ArtifactState::default());
     let cache = Arc::new(TestArtifactCache::sequence(modes, Arc::clone(&state)));
     let engine = Engine::new(
         ArtifactBackend {
             state: Arc::clone(&state),
         },
-        ArtifactFrontend { portable_artifacts },
+        ArtifactFrontend {
+            portable_artifacts,
+            guest_profile,
+        },
         EngineConfig::default().with_domain(CacheDomain::new(
             EnvironmentId::from_tag(*b"TEST"),
             GuestMode::X86_64,
@@ -1261,6 +1277,47 @@ fn artifact_engine_with_sequence(
     )
     .with_artifact_cache(Arc::clone(&cache) as Arc<dyn ArtifactCache>);
     (engine, state, cache)
+}
+
+#[test]
+fn frontend_guest_profile_partitions_artifact_keys() {
+    let (engine, _state, cache) = artifact_engine_with_guest_profile(
+        vec![ArtifactCacheMode::Hit(verified_artifact(&ARTIFACT_CODE))],
+        true,
+        Some(0x55),
+    );
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact hit failed: {error:?}"));
+
+    let key = cache
+        .key
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("artifact key");
+    assert_ne!(key.compile.domain.guest_profile, 12);
+}
+
+#[test]
+fn unavailable_frontend_guest_profile_keeps_compilation_local() {
+    let (engine, state, cache) = artifact_engine_with_guest_profile(
+        vec![ArtifactCacheMode::Hit(verified_artifact(&ARTIFACT_CODE))],
+        true,
+        None,
+    );
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("local compilation failed: {error:?}"));
+
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 0);
+    assert!(
+        cache
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+    );
 }
 
 #[test]

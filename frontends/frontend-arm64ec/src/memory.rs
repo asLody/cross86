@@ -226,6 +226,10 @@ impl CodeSource for Arm64EcFrontend {
         crate::image_identity::query(guest_address)
     }
 
+    fn cache_guest_profile(&self, image: CodeImage) -> Option<u64> {
+        crate::volatile_metadata::cache_guest_profile(image)
+    }
+
     fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
         crate::image_identity::ranges_are_portable(image, ranges)
     }

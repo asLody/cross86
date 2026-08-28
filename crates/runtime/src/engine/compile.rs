@@ -87,6 +87,11 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     }
 
     #[inline]
+    fn cache_guest_profile(&self, image: CodeImage) -> Option<u64> {
+        self.inner.cache_guest_profile(image)
+    }
+
+    #[inline]
     fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
         self.inner.cache_artifact_ranges_are_portable(image, ranges)
     }
@@ -109,6 +114,14 @@ fn valid_entry_offset(offset: u32, code_len_bytes: u32) -> Option<u32> {
 
 fn should_protect_code_reads(code_validation: CodeValidation) -> bool {
     code_validation == CodeValidation::None
+}
+
+#[inline]
+fn merge_guest_profile(base: u64, frontend: u64) -> u64 {
+    if frontend == 0 {
+        return base;
+    }
+    base ^ frontend.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -231,12 +244,19 @@ where
         &self,
         source: &dyn CodeSource,
         image: CodeImage,
+        guest_profile: u64,
         bytes: &[u8],
     ) -> CachedArtifact<B::Output> {
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
+        if source.cache_guest_profile(image) != Some(guest_profile) {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+            return CachedArtifact::LocalOnly;
+        }
         match self.decode_verified_artifact(source, image, bytes) {
             VerifiedArtifactDecode::Hit(output) => {
-                if source.cache_artifact_ranges_are_portable(image, output.covered_ranges()) {
+                if source.cache_guest_profile(image) == Some(guest_profile)
+                    && source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+                {
                     CachedArtifact::Accepted(output)
                 } else {
                     Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
@@ -260,13 +280,15 @@ where
         source: &dyn CodeSource,
         context: TranslationContext,
         image: CodeImage,
+        guest_profile: u64,
         lease: Box<dyn ArtifactLease>,
     ) -> Result<(B::Output, Option<PendingArtifact>), B::Error> {
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_leases);
         let output = self
             .backend
             .compile_cacheable_in(request, source, context)?;
-        let pending = if !source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+        let pending = if source.cache_guest_profile(image) != Some(guest_profile)
+            || !source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
         {
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
@@ -300,6 +322,7 @@ where
     ) -> Result<(B::Output, Option<PendingArtifact>), B::Error> {
         let cache_context = self.artifact_cache.as_ref().and_then(|cache| {
             let image = source.code_image(request.guest_rip)?;
+            let guest_profile = source.cache_guest_profile(image)?;
             let namespace = self.backend.cache_namespace(request.guest_mode, context)?;
             let entry_rva = image.rva(request.guest_rip)?;
             let image_digest = Digest::new(*image.id.as_bytes());
@@ -315,7 +338,7 @@ where
                             ExecutionExtent::Instruction => ArtifactExecutionExtent::Instruction,
                         },
                         backend_profile: domain.backend_profile,
-                        guest_profile: domain.guest_profile,
+                        guest_profile: merge_guest_profile(domain.guest_profile, guest_profile),
                     },
                     context: context.value(),
                     instruction_limit: request.instruction_limit,
@@ -331,10 +354,16 @@ where
                 guest_len: 0,
             };
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
-            Some((cache.as_ref(), cache.acquire(key), image, key))
+            Some((
+                cache.as_ref(),
+                cache.acquire(key),
+                image,
+                guest_profile,
+                key,
+            ))
         });
 
-        let Some((cache, mut acquired, image, key)) = cache_context else {
+        let Some((cache, mut acquired, image, guest_profile, key)) = cache_context else {
             return self
                 .backend
                 .compile_in(request, source, context)
@@ -344,7 +373,7 @@ where
         loop {
             match acquired {
                 ArtifactAcquire::Hit(bytes) => {
-                    match self.inspect_cached_artifact(source, image, &bytes) {
+                    match self.inspect_cached_artifact(source, image, guest_profile, &bytes) {
                         CachedArtifact::Accepted(output) => return Ok((output, None)),
                         CachedArtifact::LocalOnly => break,
                         CachedArtifact::Reject(artifact_digest) => {
@@ -364,7 +393,14 @@ where
                     if repair_attempted {
                         Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_leases);
                     }
-                    return self.compile_cacheable_artifact(request, source, context, image, lease);
+                    return self.compile_cacheable_artifact(
+                        request,
+                        source,
+                        context,
+                        image,
+                        guest_profile,
+                        lease,
+                    );
                 }
                 ArtifactAcquire::Unavailable => {
                     Cross86Telemetry.increment(&Cross86Telemetry.artifact_unavailable);

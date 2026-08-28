@@ -551,6 +551,13 @@ pub trait CodeSource: Sync {
         None
     }
 
+    /// Stable frontend policy affecting generated code for this image.
+    /// Returning `None` keeps compilation process-local until the policy is stable.
+    #[inline]
+    fn cache_guest_profile(&self, _image: CodeImage) -> Option<u64> {
+        Some(0)
+    }
+
     /// Return whether every decoded guest-code range can be reused in another
     /// process that maps the same image at a different address.
     ///
