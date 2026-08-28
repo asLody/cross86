@@ -28,6 +28,10 @@ pub trait MappedArtifact: Debug + Send {
     fn metadata(&self) -> &[u8];
     fn visit_guest_code(&self, visitor: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool;
     fn ownership(&self) -> MappedCodeOwnership;
+
+    fn execute_in_place(&self) -> bool {
+        true
+    }
 }
 
 /// Exclusive right to publish one portable artifact.

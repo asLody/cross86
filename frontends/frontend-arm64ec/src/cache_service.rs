@@ -96,6 +96,7 @@ struct WindowsMappedArtifact {
     owner: Arc<WindowsArchiveOwner>,
     ownership: MappedCodeOwnership,
     entry: ImageArchiveEntryLayout,
+    execute_in_place: bool,
 }
 
 impl MappedArtifact for WindowsMappedArtifact {
@@ -127,6 +128,10 @@ impl MappedArtifact for WindowsMappedArtifact {
 
     fn ownership(&self) -> MappedCodeOwnership {
         self.ownership.clone()
+    }
+
+    fn execute_in_place(&self) -> bool {
+        self.execute_in_place
     }
 }
 
@@ -376,6 +381,7 @@ fn mapped_entry(
     owner: Arc<WindowsArchiveOwner>,
     key: Digest,
     resolver: &dyn RelocationResolver,
+    execute_in_place: bool,
 ) -> Option<Box<dyn MappedArtifact>> {
     let archive_entry = owner.entries.get(&key)?;
     if !archive_entry.relocated.load(Ordering::Acquire) {
@@ -399,6 +405,7 @@ fn mapped_entry(
         owner,
         ownership,
         entry,
+        execute_in_place,
     }))
 }
 
@@ -408,15 +415,7 @@ fn cached_entry(
     resolver: &dyn RelocationResolver,
     execute_mapped_code: bool,
 ) -> Option<ConnectorArtifact> {
-    if execute_mapped_code {
-        return mapped_entry(owner, key, resolver).map(ConnectorArtifact::Mapped);
-    }
-    let entry = owner.entries.get(&key)?;
-    entry
-        .layout
-        .encode_verified_artifact(owner.mapping.bytes())
-        .ok()
-        .map(ConnectorArtifact::Encoded)
+    mapped_entry(owner, key, resolver, execute_mapped_code).map(ConnectorArtifact::Mapped)
 }
 
 fn permanent_client_error(error: &ClientError) -> bool {

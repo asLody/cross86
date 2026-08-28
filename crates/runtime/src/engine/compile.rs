@@ -425,12 +425,16 @@ where
                 if source.cache_guest_profile(image) == Some(guest_profile)
                     && source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
                 {
-                    CachedArtifact::AcceptedMapped {
-                        output,
-                        publication: MappedPublication {
-                            code_start: artifact.code_start(),
-                            owner: artifact.ownership(),
-                        },
+                    if artifact.execute_in_place() {
+                        CachedArtifact::AcceptedMapped {
+                            output,
+                            publication: MappedPublication {
+                                code_start: artifact.code_start(),
+                                owner: artifact.ownership(),
+                            },
+                        }
+                    } else {
+                        CachedArtifact::Accepted(output)
                     }
                 } else {
                     Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
@@ -593,8 +597,12 @@ where
                                 mapped: Some(publication),
                             });
                         }
-                        CachedArtifact::Accepted(_) => {
-                            unreachable!("mapped cache hit returned encoded code")
+                        CachedArtifact::Accepted(output) => {
+                            return Ok(CompileProduct {
+                                output,
+                                pending: None,
+                                mapped: None,
+                            });
                         }
                         CachedArtifact::LocalOnly => break,
                         CachedArtifact::Reject(artifact_digest) => {

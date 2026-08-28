@@ -572,6 +572,7 @@ impl Backend for ArtifactBackend {
 enum ArtifactCacheMode {
     Hit(Vec<u8>),
     Mapped(Arc<TestMappedOwner>),
+    MappedLocal(Arc<TestMappedOwner>),
     Lease,
     Unavailable,
 }
@@ -580,15 +581,20 @@ enum ArtifactCacheMode {
 struct TestMappedArtifact {
     owner: Arc<TestMappedOwner>,
     ownership: MappedCodeOwnership,
+    execute_in_place: bool,
 }
 
 impl TestMappedArtifact {
-    fn new(owner: Arc<TestMappedOwner>) -> Self {
+    fn new(owner: Arc<TestMappedOwner>, execute_in_place: bool) -> Self {
         let ownership = match MappedCodeOwnership::new(Arc::clone(&owner)) {
             Some(ownership) => ownership,
             None => panic!("valid mapped artifact rejected"),
         };
-        Self { owner, ownership }
+        Self {
+            owner,
+            ownership,
+            execute_in_place,
+        }
     }
 }
 
@@ -615,6 +621,10 @@ impl MappedArtifact for TestMappedArtifact {
 
     fn ownership(&self) -> MappedCodeOwnership {
         self.ownership.clone()
+    }
+
+    fn execute_in_place(&self) -> bool {
+        self.execute_in_place
     }
 }
 
@@ -655,7 +665,10 @@ impl ArtifactCache for TestArtifactCache {
         {
             ArtifactCacheMode::Hit(bytes) => ArtifactAcquire::Hit(bytes),
             ArtifactCacheMode::Mapped(owner) => {
-                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner)))
+                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, true)))
+            }
+            ArtifactCacheMode::MappedLocal(owner) => {
+                ArtifactAcquire::Mapped(Box::new(TestMappedArtifact::new(owner, false)))
             }
             ArtifactCacheMode::Lease => ArtifactAcquire::Lease(Box::new(TestArtifactLease {
                 state: Arc::clone(&self.state),
@@ -1490,6 +1503,26 @@ fn mapped_artifact_hit_executes_at_the_shared_address() {
         .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
         .unwrap_or_else(|error| panic!("mapped cache lookup failed: {error:?}"));
     assert_eq!(cached.into_block().code_start.get().get(), expected_entry);
+}
+
+#[test]
+fn mapped_artifact_can_publish_into_the_local_code_heap() {
+    let owner = Arc::new(TestMappedOwner {
+        words: vec![0xD503_201F, 0xD65F_03C0].into_boxed_slice(),
+    });
+    let shared_entry = owner.base().get();
+    let (engine, state, _cache) =
+        artifact_engine(ArtifactCacheMode::MappedLocal(Arc::clone(&owner)));
+    let result = engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("local mapped artifact hit failed: {error:?}"));
+    let block = result.into_block();
+
+    assert_ne!(block.code_start.get().get(), shared_entry);
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
 }
 
 #[test]
