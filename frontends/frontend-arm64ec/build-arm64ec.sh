@@ -36,7 +36,8 @@ cargo_args=(
   --profile "$profile"
 )
 cargo build "${cargo_args[@]}"
-cargo build \
+service_rustflags="${RUSTFLAGS:-}"
+RUSTFLAGS="${service_rustflags:+$service_rustflags }-C target-feature=+crt-static" cargo build \
   --manifest-path "$root/Cargo.toml" \
   --package code-cache \
   --bin cross86-cache-service \

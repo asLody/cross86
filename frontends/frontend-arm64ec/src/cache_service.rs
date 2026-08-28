@@ -100,15 +100,20 @@ fn ensure_service() -> bool {
 }
 
 fn open_pipe_until(path: &[u16], milliseconds: u32) -> Option<ntdll::NamedPipe> {
-    for elapsed in 0..=milliseconds {
+    const RETRY_INTERVAL_MS: u32 = 10;
+
+    let mut remaining = milliseconds;
+    loop {
         if let Some(pipe) = ntdll::open_named_pipe(path) {
             return Some(pipe);
         }
-        if elapsed != milliseconds {
-            ntdll::delay_millis(1);
+        if remaining == 0 {
+            return None;
         }
+        let delay = remaining.min(RETRY_INTERVAL_MS);
+        ntdll::delay_millis(delay);
+        remaining -= delay;
     }
-    None
 }
 
 fn service_path() -> Option<Vec<u16>> {
