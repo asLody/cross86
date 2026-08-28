@@ -435,6 +435,7 @@ struct ArtifactState {
     remote_after_local: AtomicBool,
     invalid_output: AtomicBool,
     published_bytes: Mutex<Vec<u8>>,
+    rejected_artifacts: Mutex<Vec<(cross86_code_cache::ArtifactKey, cross86_code_cache::Digest)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -541,15 +542,16 @@ enum ArtifactCacheMode {
 
 #[derive(Debug)]
 struct TestArtifactCache {
-    mode: Mutex<Option<ArtifactCacheMode>>,
+    modes: Mutex<Vec<ArtifactCacheMode>>,
     state: Arc<ArtifactState>,
     key: Mutex<Option<cross86_code_cache::ArtifactKey>>,
 }
 
 impl TestArtifactCache {
-    fn new(mode: ArtifactCacheMode, state: Arc<ArtifactState>) -> Self {
+    fn sequence(mut modes: Vec<ArtifactCacheMode>, state: Arc<ArtifactState>) -> Self {
+        modes.reverse();
         Self {
-            mode: Mutex::new(Some(mode)),
+            modes: Mutex::new(modes),
             state,
             key: Mutex::new(None),
         }
@@ -563,10 +565,10 @@ impl ArtifactCache for TestArtifactCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key);
         match self
-            .mode
+            .modes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+            .pop()
             .unwrap_or(ArtifactCacheMode::Unavailable)
         {
             ArtifactCacheMode::Hit(bytes) => ArtifactAcquire::Hit(bytes),
@@ -576,6 +578,18 @@ impl ArtifactCache for TestArtifactCache {
             })),
             ArtifactCacheMode::Unavailable => ArtifactAcquire::Unavailable,
         }
+    }
+
+    fn reject(
+        &self,
+        key: cross86_code_cache::ArtifactKey,
+        artifact_digest: cross86_code_cache::Digest,
+    ) {
+        self.state
+            .rejected_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((key, artifact_digest));
     }
 }
 
@@ -1219,8 +1233,19 @@ fn artifact_engine_with_portability(
     Arc<ArtifactState>,
     Arc<TestArtifactCache>,
 ) {
+    artifact_engine_with_sequence(vec![mode], portable_artifacts)
+}
+
+fn artifact_engine_with_sequence(
+    modes: Vec<ArtifactCacheMode>,
+    portable_artifacts: bool,
+) -> (
+    Engine<ArtifactBackend, ArtifactFrontend>,
+    Arc<ArtifactState>,
+    Arc<TestArtifactCache>,
+) {
     let state = Arc::new(ArtifactState::default());
-    let cache = Arc::new(TestArtifactCache::new(mode, Arc::clone(&state)));
+    let cache = Arc::new(TestArtifactCache::sequence(modes, Arc::clone(&state)));
     let engine = Engine::new(
         ArtifactBackend {
             state: Arc::clone(&state),
@@ -1317,6 +1342,40 @@ fn guest_source_mismatch_falls_back_before_backend_decode() {
     assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 1);
     assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
     assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        state
+            .rejected_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn guest_source_mismatch_is_recompiled_and_republished_after_rejection() {
+    let stale = verified_artifact(&[0xcc, 0xc3]);
+    let stale_digest = cross86_code_cache::Digest::hash(&stale);
+    let (engine, state, _cache) = artifact_engine_with_sequence(
+        vec![ArtifactCacheMode::Hit(stale), ArtifactCacheMode::Lease],
+        true,
+    );
+    engine
+        .resolve_block(CompileRequest::new(ARTIFACT_CODE.as_ptr() as u64))
+        .unwrap_or_else(|error| panic!("artifact repair failed: {error:?}"));
+
+    assert_eq!(state.decoded_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(state.compact_compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
+    assert_eq!(state.remote_publications.load(Ordering::Relaxed), 1);
+    assert!(state.remote_after_local.load(Ordering::Relaxed));
+    let rejected = state
+        .rejected_artifacts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].1, stale_digest);
 }
 
 #[test]
@@ -1360,6 +1419,14 @@ fn malformed_portable_artifact_falls_back_to_compact_compile() {
     assert_eq!(state.cacheable_compiles.load(Ordering::Relaxed), 0);
     assert_eq!(state.local_publications.load(Ordering::Relaxed), 1);
     assert_eq!(state.remote_publications.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        state
+            .rejected_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
 }
 
 #[test]

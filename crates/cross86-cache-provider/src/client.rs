@@ -112,6 +112,15 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
             Err(_) => ArtifactAcquire::Unavailable,
         }
     }
+
+    fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
+        let Some(mut client) = self.shared.take(key.namespace.digest()) else {
+            return;
+        };
+        if client.reject(key.digest(), artifact_digest).is_ok() {
+            self.shared.put(client);
+        }
+    }
 }
 
 struct ClientArtifactLease<C: ArtifactConnector> {

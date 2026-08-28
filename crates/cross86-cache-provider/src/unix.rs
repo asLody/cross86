@@ -2,7 +2,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cross86_code_cache::{CacheClient, Digest, default_unix_socket_path};
+use cross86_code_cache::{ArtifactKey, CacheClient, Digest, default_unix_socket_path};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache};
 
 use crate::{ArtifactConnector, ClientArtifactCache};
@@ -38,8 +38,12 @@ impl UnixArtifactCache {
 }
 
 impl ArtifactCache for UnixArtifactCache {
-    fn acquire(&self, key: cross86_code_cache::ArtifactKey) -> ArtifactAcquire {
+    fn acquire(&self, key: ArtifactKey) -> ArtifactAcquire {
         self.inner.acquire(key)
+    }
+
+    fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
+        self.inner.reject(key, artifact_digest);
     }
 }
 
@@ -139,15 +143,27 @@ mod tests {
             })
         };
         let provider = UnixArtifactCache::new(&socket);
+        let key = key();
         let artifact = b"portable code".to_vec();
 
-        match provider.acquire(key()) {
+        match provider.acquire(key) {
             ArtifactAcquire::Lease(lease) => lease.publish(artifact.clone()),
             result => panic!("expected lease, got {result:?}"),
         }
-        match provider.acquire(key()) {
+        match provider.acquire(key) {
             ArtifactAcquire::Hit(hit) => assert_eq!(hit, artifact),
             result => panic!("expected hit, got {result:?}"),
+        }
+        provider.reject(key, Digest::hash(&artifact));
+
+        let replacement = b"replacement portable code".to_vec();
+        match provider.acquire(key) {
+            ArtifactAcquire::Lease(lease) => lease.publish(replacement.clone()),
+            result => panic!("expected replacement lease, got {result:?}"),
+        }
+        match provider.acquire(key) {
+            ArtifactAcquire::Hit(hit) => assert_eq!(hit, replacement),
+            result => panic!("expected replacement hit, got {result:?}"),
         }
 
         drop(provider);
