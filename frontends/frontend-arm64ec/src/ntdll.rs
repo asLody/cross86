@@ -696,6 +696,35 @@ pub fn environment_variable_is_one_ascii(name: &[u8]) -> bool {
 }
 
 pub fn debug_print(message: &str) {
+    if let Some(output) = export(b"__wine_dbg_output") {
+        let output: unsafe extern "C" fn(*const u8) -> i32 =
+            unsafe { core::mem::transmute(output) };
+        const PREFIX: &[u8] = b"cross86: ";
+        const MAX_MESSAGE_BYTES: usize = 1007;
+        let mut line = [0_u8; 1024];
+        let mut write = |chunk: &[u8]| {
+            line[..PREFIX.len()].copy_from_slice(PREFIX);
+            let mut length = PREFIX.len();
+            line[length..length + chunk.len()].copy_from_slice(chunk);
+            length += chunk.len();
+            if chunk.last() != Some(&b'\n') {
+                line[length] = b'\n';
+                length += 1;
+            }
+            line[length] = 0;
+            unsafe {
+                output(line.as_ptr());
+            }
+        };
+        if message.is_empty() {
+            write(&[]);
+        } else {
+            for chunk in message.as_bytes().chunks(MAX_MESSAGE_BYTES) {
+                write(chunk);
+            }
+        }
+        return;
+    }
     let length = message.len().min(i32::MAX as usize) as i32;
     unsafe {
         DbgPrint(c"cross86: %.*s\n".as_ptr().cast(), length, message.as_ptr());
