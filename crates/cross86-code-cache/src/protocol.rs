@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -303,9 +303,15 @@ pub struct StoredResponse {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct StatsResponse {
     pub hits: u64,
+    pub memory_hits: u64,
+    pub disk_hits: u64,
     pub misses: u64,
     pub leases: u64,
+    pub waited_acquires: u64,
+    pub wait_cycles: u64,
+    pub pending: u64,
     pub stores: u64,
+    pub store_queue_drops: u64,
     pub bytes: u64,
 }
 
@@ -526,8 +532,20 @@ impl MessagePayload for StoredResponse {
 impl MessagePayload for StatsResponse {
     const KIND: MessageKind = MessageKind::StatsResult;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(40);
-        for value in [self.hits, self.misses, self.leases, self.stores, self.bytes] {
+        let mut output = Vec::with_capacity(88);
+        for value in [
+            self.hits,
+            self.memory_hits,
+            self.disk_hits,
+            self.misses,
+            self.leases,
+            self.waited_acquires,
+            self.wait_cycles,
+            self.pending,
+            self.stores,
+            self.store_queue_drops,
+            self.bytes,
+        ] {
             output.extend_from_slice(&value.to_le_bytes());
         }
         Ok(output)
@@ -536,9 +554,15 @@ impl MessagePayload for StatsResponse {
         let mut cursor = Cursor::new(bytes);
         let result = Self {
             hits: cursor.u64()?,
+            memory_hits: cursor.u64()?,
+            disk_hits: cursor.u64()?,
             misses: cursor.u64()?,
             leases: cursor.u64()?,
+            waited_acquires: cursor.u64()?,
+            wait_cycles: cursor.u64()?,
+            pending: cursor.u64()?,
             stores: cursor.u64()?,
+            store_queue_drops: cursor.u64()?,
             bytes: cursor.u64()?,
         };
         cursor.finish()?;
@@ -690,10 +714,16 @@ mod tests {
         });
         round_trip(&StatsResponse {
             hits: 1,
-            misses: 2,
-            leases: 3,
-            stores: 4,
-            bytes: 5,
+            memory_hits: 2,
+            disk_hits: 3,
+            misses: 4,
+            leases: 5,
+            waited_acquires: 6,
+            wait_cycles: 7,
+            pending: 8,
+            stores: 9,
+            store_queue_drops: 10,
+            bytes: 11,
         });
     }
 

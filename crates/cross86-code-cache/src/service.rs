@@ -184,11 +184,11 @@ impl StoreWriter {
         }
     }
 
-    fn enqueue(&self, job: StoreJob) {
+    fn enqueue(&self, job: StoreJob) -> bool {
         let Some(sender) = self.sender.as_ref() else {
-            return;
+            return false;
         };
-        let _ = sender.try_send(job);
+        sender.try_send(job).is_ok()
     }
 
     #[cfg(test)]
@@ -226,9 +226,15 @@ impl Drop for StoreWriter {
 #[derive(Debug, Default)]
 struct ServiceStats {
     hits: AtomicU64,
+    memory_hits: AtomicU64,
+    disk_hits: AtomicU64,
     misses: AtomicU64,
     leases: AtomicU64,
+    waited_acquires: AtomicU64,
+    wait_cycles: AtomicU64,
+    pending: AtomicU64,
     stores: AtomicU64,
+    store_queue_drops: AtomicU64,
     bytes: AtomicU64,
 }
 
@@ -236,9 +242,15 @@ impl ServiceStats {
     fn snapshot(&self) -> StatsResponse {
         StatsResponse {
             hits: self.hits.load(Ordering::Relaxed),
+            memory_hits: self.memory_hits.load(Ordering::Relaxed),
+            disk_hits: self.disk_hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             leases: self.leases.load(Ordering::Relaxed),
+            waited_acquires: self.waited_acquires.load(Ordering::Relaxed),
+            wait_cycles: self.wait_cycles.load(Ordering::Relaxed),
+            pending: self.pending.load(Ordering::Relaxed),
             stores: self.stores.load(Ordering::Relaxed),
+            store_queue_drops: self.store_queue_drops.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
         }
     }
@@ -501,6 +513,7 @@ impl CacheService {
             return Ok(AcquireOutcome::Hit(hit));
         }
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        let mut waited = false;
         loop {
             if let Some(hit) = self.load_cached(namespace, artifact)? {
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -526,8 +539,14 @@ impl CacheService {
                 return Ok(AcquireOutcome::Lease(token));
             }
             if wait.is_zero() || now >= deadline {
+                self.stats.pending.fetch_add(1, Ordering::Relaxed);
                 return Ok(AcquireOutcome::Pending);
             }
+            if !waited {
+                self.stats.waited_acquires.fetch_add(1, Ordering::Relaxed);
+                waited = true;
+            }
+            self.stats.wait_cycles.fetch_add(1, Ordering::Relaxed);
             let remaining = deadline.saturating_duration_since(now);
             let result = self.changed.wait_timeout(state, remaining);
             state = match result {
@@ -565,12 +584,14 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key, request.artifact_digest, Arc::clone(&artifact));
-        self.writer.enqueue(StoreJob::Artifact {
+        if !self.writer.enqueue(StoreJob::Artifact {
             namespace,
             key: request.key,
             digest: request.artifact_digest,
             bytes: artifact,
-        });
+        }) {
+            self.stats.store_queue_drops.fetch_add(1, Ordering::Relaxed);
+        }
         let mut state = lock_unpoisoned(&self.state);
         if state
             .leases
@@ -629,10 +650,12 @@ impl CacheService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(key)
         {
+            self.stats.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(hit));
         }
         match self.store.load(namespace, artifact) {
             Ok(Some(value)) => {
+                self.stats.disk_hits.fetch_add(1, Ordering::Relaxed);
                 self.memory
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
