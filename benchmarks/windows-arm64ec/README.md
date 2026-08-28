@@ -57,3 +57,18 @@ for every measured sample. Calibration rows are retained separately.
 
 Compare medians and tail latency from multiple process samples. Do not compare a
 warm cross86 run with a cold xtajit run, or change VM CPU count between engines.
+
+## Code Cache Timing
+
+The command-line cache test executes 32,768 distinct static entries from one x64
+PE image. It reports process wall time and first execution time without graphics
+or game resource loading:
+
+```sh
+scripts/windows-arm64ec/benchmark-code-cache-linux.sh build
+scripts/windows-arm64ec/benchmark-code-cache-linux.sh push
+scripts/windows-arm64ec/benchmark-code-cache-linux.sh all
+```
+
+Use `off`, `cold`, and `hot` separately when taking repeated samples. `clear`
+removes the persisted cache and stops its service.
