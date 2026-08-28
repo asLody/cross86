@@ -64,14 +64,25 @@ fn emit_build_fingerprint() {
         return;
     };
     let root_text = root.to_string_lossy();
-    for git_path in ["HEAD", "index"] {
+    let mut watched_git_paths = vec!["HEAD".to_owned(), "index".to_owned()];
+    if let Ok(output) = Command::new("git")
+        .args(["-C", root_text.as_ref(), "symbolic-ref", "-q", "HEAD"])
+        .output()
+        && output.status.success()
+        && let Ok(head_ref) = String::from_utf8(output.stdout)
+    {
+        watched_git_paths.push(head_ref.trim().to_owned());
+    }
+    watched_git_paths.push("packed-refs".to_owned());
+
+    for git_path in watched_git_paths {
         if let Ok(output) = Command::new("git")
             .args([
                 "-C",
                 root_text.as_ref(),
                 "rev-parse",
                 "--git-path",
-                git_path,
+                &git_path,
             ])
             .output()
             && output.status.success()
