@@ -2,6 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use runtime::compile::{CodeImage, CodeImageId, GuestRange};
+use runtime::telemetry::Cross86Telemetry;
 use spin::RwLock;
 
 use crate::memory::{mapping_sequence, read_process_memory};
@@ -149,12 +150,18 @@ pub fn query(address: u64) -> Option<CodeImage> {
         let sequence = mapping_sequence();
         if let Some(image) = CACHE.write().find(address) {
             if mapping_sequence() == sequence {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
                 return Some(image);
             }
             continue;
         }
 
-        let scanned = scan_image(address)?;
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_scans);
+        let Some((scanned, hashed_bytes)) = scan_image(address) else {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_unavailable);
+            return None;
+        };
+        Cross86Telemetry.add(&Cross86Telemetry.artifact_image_bytes_hashed, hashed_bytes);
         if mapping_sequence() != sequence {
             continue;
         }
@@ -163,6 +170,7 @@ pub fn query(address: u64) -> Option<CodeImage> {
             continue;
         }
         if let Some(cached) = cache.find(address) {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
             return Some(cached);
         }
         cache.insert(scanned);
@@ -181,7 +189,7 @@ pub fn ranges_are_portable(image: CodeImage, ranges: &[GuestRange]) -> bool {
     portable && mapping_sequence() == sequence
 }
 
-fn scan_image(address: u64) -> Option<ScannedImage> {
+fn scan_image(address: u64) -> Option<(ScannedImage, usize)> {
     let mapping = ntdll::query(usize::try_from(address).ok()?).ok()?;
     if mapping.kind != MEM_IMAGE || mapping.allocation_base.is_null() {
         return None;
@@ -207,6 +215,7 @@ fn scan_image(address: u64) -> Option<ScannedImage> {
     let mut buffer = vec![0; HASH_CHUNK_BYTES];
     let mut executable_sections = 0_u32;
     let mut executable_relocations = Vec::new();
+    let mut hashed_bytes = 0_usize;
     for section in layout
         .sections
         .iter()
@@ -226,7 +235,7 @@ fn scan_image(address: u64) -> Option<ScannedImage> {
         }));
         hasher.update(&section.virtual_address.to_le_bytes());
         hasher.update(&section.mapped_size.to_le_bytes());
-        hash_executable_section(
+        hashed_bytes = hashed_bytes.checked_add(hash_executable_section(
             &mut hasher,
             &mut buffer,
             base,
@@ -234,7 +243,7 @@ fn scan_image(address: u64) -> Option<ScannedImage> {
             section_end,
             &relocations,
             relocation_delta,
-        )?;
+        )?)?;
         executable_sections = executable_sections.checked_add(1)?;
     }
     if executable_sections == 0 {
@@ -242,10 +251,13 @@ fn scan_image(address: u64) -> Option<ScannedImage> {
     }
     let image = CodeImage::new(CodeImageId::new(*hasher.finalize().as_bytes()), base, end)?;
     executable_relocations.sort_unstable_by_key(|site| site.virtual_address);
-    Some(ScannedImage {
-        image,
-        executable_relocations,
-    })
+    Some((
+        ScannedImage {
+            image,
+            executable_relocations,
+        },
+        hashed_bytes,
+    ))
 }
 
 fn relocation_overlaps_range(site: RelocationSite, start: u64, end: u64) -> bool {
@@ -262,7 +274,7 @@ fn hash_executable_section(
     section_end: u64,
     relocations: &[RelocationSite],
     relocation_delta: u64,
-) -> Option<()> {
+) -> Option<usize> {
     let section_rva_start = u64::from(section.virtual_address);
     let section_rva_end = section_end.checked_sub(base)?;
     let first =
@@ -280,6 +292,7 @@ fn hash_executable_section(
     let sites = &relocations[first..last];
     let mut site_index = 0;
     let mut cursor = section_rva_start;
+    let mut hashed_bytes = 0_usize;
     while cursor < section_rva_end {
         let mut len = usize::try_from((section_rva_end - cursor).min(buffer.len() as u64)).ok()?;
         let mut chunk_end = cursor.checked_add(len as u64)?;
@@ -313,9 +326,10 @@ fn hash_executable_section(
             site_index += 1;
         }
         hasher.update(&buffer[..len]);
+        hashed_bytes = hashed_bytes.checked_add(len)?;
         cursor = chunk_end;
     }
-    (site_index == sites.len()).then_some(())
+    (site_index == sites.len()).then_some(hashed_bytes)
 }
 
 fn normalize_relocation(bytes: &mut [u8], delta: u64) -> Option<()> {

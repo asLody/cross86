@@ -78,12 +78,16 @@ $names = @(
     'artifact_publish_attempts',
     'artifact_aborted',
     'artifact_range_rejections',
-    'artifact_source_mismatches'
+    'artifact_source_mismatches',
+    'artifact_image_cache_hits',
+    'artifact_image_scans',
+    'artifact_image_unavailable',
+    'artifact_image_bytes_hashed'
 )
 $counterFirst = 2
 $counterLast = 17
 $arm64ecCounterFirst = 20
-$telemetryVersion = 5
+$telemetryVersion = 6
 $processAccess = 0x1038
 
 function Read-Telemetry([IntPtr]$Handle, [IntPtr]$Address) {
