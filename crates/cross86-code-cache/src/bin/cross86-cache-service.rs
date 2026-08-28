@@ -90,7 +90,8 @@ fn print_stats(endpoint: &std::path::Path) -> Result<(), String> {
     let stats = client.stats().map_err(|error| error.to_string())?;
     println!(
         "hits={} memory_hits={} disk_hits={} misses={} leases={} waited_acquires={} \
-         wait_cycles={} pending={} stores={} store_queue_drops={} bytes={}",
+         wait_cycles={} pending={} stores={} persisted_stores={} persistence_failures={} \
+         store_queue_drops={} bytes={}",
         stats.hits,
         stats.memory_hits,
         stats.disk_hits,
@@ -100,6 +101,8 @@ fn print_stats(endpoint: &std::path::Path) -> Result<(), String> {
         stats.wait_cycles,
         stats.pending,
         stats.stores,
+        stats.persisted_stores,
+        stats.persistence_failures,
         stats.store_queue_drops,
         stats.bytes
     );

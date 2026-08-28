@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -311,6 +311,8 @@ pub struct StatsResponse {
     pub wait_cycles: u64,
     pub pending: u64,
     pub stores: u64,
+    pub persisted_stores: u64,
+    pub persistence_failures: u64,
     pub store_queue_drops: u64,
     pub bytes: u64,
 }
@@ -532,7 +534,7 @@ impl MessagePayload for StoredResponse {
 impl MessagePayload for StatsResponse {
     const KIND: MessageKind = MessageKind::StatsResult;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(88);
+        let mut output = Vec::with_capacity(104);
         for value in [
             self.hits,
             self.memory_hits,
@@ -543,6 +545,8 @@ impl MessagePayload for StatsResponse {
             self.wait_cycles,
             self.pending,
             self.stores,
+            self.persisted_stores,
+            self.persistence_failures,
             self.store_queue_drops,
             self.bytes,
         ] {
@@ -562,6 +566,8 @@ impl MessagePayload for StatsResponse {
             wait_cycles: cursor.u64()?,
             pending: cursor.u64()?,
             stores: cursor.u64()?,
+            persisted_stores: cursor.u64()?,
+            persistence_failures: cursor.u64()?,
             store_queue_drops: cursor.u64()?,
             bytes: cursor.u64()?,
         };
@@ -722,8 +728,10 @@ mod tests {
             wait_cycles: 7,
             pending: 8,
             stores: 9,
-            store_queue_drops: 10,
-            bytes: 11,
+            persisted_stores: 10,
+            persistence_failures: 11,
+            store_queue_drops: 12,
+            bytes: 13,
         });
     }
 

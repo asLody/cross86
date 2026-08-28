@@ -19,6 +19,7 @@ const DEFAULT_COMPILE_MS: u64 = 2;
 const DEFAULT_ARTIFACT_BYTES: usize = 4096;
 const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(5);
+const PERSISTENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() {
     if let Err(error) = run() {
@@ -126,7 +127,7 @@ fn run_parent(options: &Options) -> Result<(), String> {
 
     let before = read_stats(&endpoint, namespace)?;
     let cold_time = run_phase(options, &endpoint, namespace)?;
-    let after_cold = read_stats(&endpoint, namespace)?;
+    let after_cold = wait_for_persistence(&endpoint, namespace, before, options.keys as u64)?;
     let hot_time = run_phase(options, &endpoint, namespace)?;
     let after_hot = read_stats(&endpoint, namespace)?;
     let cold = StatsResponse::difference(after_cold, before);
@@ -241,6 +242,37 @@ fn read_stats(endpoint: &Path, namespace: Digest) -> Result<StatsResponse, Strin
         .map_err(|error| error.to_string())
 }
 
+fn wait_for_persistence(
+    endpoint: &Path,
+    namespace: Digest,
+    before: StatsResponse,
+    expected: u64,
+) -> Result<StatsResponse, String> {
+    let deadline = Instant::now() + PERSISTENCE_TIMEOUT;
+    loop {
+        let stats = read_stats(endpoint, namespace)?;
+        if stats.persistence_failures != before.persistence_failures {
+            return Err("cache service failed to persist benchmark artifacts".to_owned());
+        }
+        if stats
+            .persisted_stores
+            .saturating_sub(before.persisted_stores)
+            >= expected
+        {
+            return Ok(stats);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "only {} of {expected} benchmark artifacts persisted before timeout",
+                stats
+                    .persisted_stores
+                    .saturating_sub(before.persisted_stores)
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn validate_results(
     options: &Options,
     cold: StatsResponse,
@@ -268,6 +300,12 @@ fn validate_results(
     if cold.store_queue_drops != 0 || hot.store_queue_drops != 0 {
         return Err("asynchronous store queue dropped benchmark artifacts".to_owned());
     }
+    if cold.persisted_stores != options.keys as u64
+        || cold.persistence_failures != 0
+        || hot.persistence_failures != 0
+    {
+        return Err("benchmark persistence counters are inconsistent".to_owned());
+    }
     Ok(())
 }
 
@@ -290,6 +328,10 @@ fn print_results(
     println!(
         "cold_hits={} cold_leases={} cold_waited={} cold_wait_cycles={}",
         cold.hits, cold.leases, cold.waited_acquires, cold.wait_cycles
+    );
+    println!(
+        "cold_stores={} cold_persisted={} persistence_failures={}",
+        cold.stores, cold.persisted_stores, cold.persistence_failures
     );
     println!(
         "hot_hits={} hot_memory_hits={} hot_disk_hits={}",
@@ -407,6 +449,12 @@ impl StatsDifference for StatsResponse {
             wait_cycles: after.wait_cycles.saturating_sub(before.wait_cycles),
             pending: after.pending.saturating_sub(before.pending),
             stores: after.stores.saturating_sub(before.stores),
+            persisted_stores: after
+                .persisted_stores
+                .saturating_sub(before.persisted_stores),
+            persistence_failures: after
+                .persistence_failures
+                .saturating_sub(before.persistence_failures),
             store_queue_drops: after
                 .store_queue_drops
                 .saturating_sub(before.store_queue_drops),

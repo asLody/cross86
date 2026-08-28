@@ -214,7 +214,7 @@ struct StoreWriter {
 }
 
 impl StoreWriter {
-    fn new(store: Arc<ArtifactStore>) -> Self {
+    fn new(store: Arc<ArtifactStore>, stats: Arc<ServiceStats>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(STORE_QUEUE_DEPTH);
         let overflow = Arc::new(Mutex::new(StoreOverflow::default()));
         let worker_overflow = Arc::clone(&overflow);
@@ -229,18 +229,18 @@ impl StoreWriter {
                             digest,
                             bytes,
                         } => {
-                            let _ = store.store(namespace, key, digest, &bytes);
+                            persist_artifact(&store, &stats, namespace, key, digest, &bytes);
                         }
                         #[cfg(test)]
                         StoreJob::Flush(done) => {
-                            drain_store_overflow(&store, &worker_overflow);
+                            drain_store_overflow(&store, &stats, &worker_overflow);
                             let _ = done.send(());
                             continue;
                         }
                     }
-                    drain_store_overflow(&store, &worker_overflow);
+                    drain_store_overflow(&store, &stats, &worker_overflow);
                 }
-                drain_store_overflow(&store, &worker_overflow);
+                drain_store_overflow(&store, &stats, &worker_overflow);
             })
             .ok();
         Self {
@@ -277,7 +277,27 @@ impl StoreWriter {
     }
 }
 
-fn drain_store_overflow(store: &ArtifactStore, overflow: &Mutex<StoreOverflow>) {
+fn persist_artifact(
+    store: &ArtifactStore,
+    stats: &ServiceStats,
+    namespace: Digest,
+    key: Digest,
+    digest: Digest,
+    bytes: &[u8],
+) {
+    let counter = if store.store(namespace, key, digest, bytes).is_ok() {
+        &stats.persisted_stores
+    } else {
+        &stats.persistence_failures
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+fn drain_store_overflow(
+    store: &ArtifactStore,
+    stats: &ServiceStats,
+    overflow: &Mutex<StoreOverflow>,
+) {
     loop {
         let job = overflow
             .lock()
@@ -292,7 +312,7 @@ fn drain_store_overflow(store: &ArtifactStore, overflow: &Mutex<StoreOverflow>) 
         else {
             return;
         };
-        let _ = store.store(namespace, key, digest, &bytes);
+        persist_artifact(store, stats, namespace, key, digest, &bytes);
     }
 }
 
@@ -327,6 +347,8 @@ struct ServiceStats {
     wait_cycles: AtomicU64,
     pending: AtomicU64,
     stores: AtomicU64,
+    persisted_stores: AtomicU64,
+    persistence_failures: AtomicU64,
     store_queue_drops: AtomicU64,
     bytes: AtomicU64,
 }
@@ -343,6 +365,8 @@ impl ServiceStats {
             wait_cycles: self.wait_cycles.load(Ordering::Relaxed),
             pending: self.pending.load(Ordering::Relaxed),
             stores: self.stores.load(Ordering::Relaxed),
+            persisted_stores: self.persisted_stores.load(Ordering::Relaxed),
+            persistence_failures: self.persistence_failures.load(Ordering::Relaxed),
             store_queue_drops: self.store_queue_drops.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
         }
@@ -397,7 +421,7 @@ pub struct CacheService {
     changed: Condvar,
     token_sequence: AtomicU64,
     publish_sequence: AtomicU64,
-    stats: ServiceStats,
+    stats: Arc<ServiceStats>,
 }
 
 impl CacheService {
@@ -406,8 +430,9 @@ impl CacheService {
             .memory_capacity_bytes
             .max(config.store.max_artifact_bytes);
         let store = Arc::new(ArtifactStore::new(config.store.clone())?);
+        let stats = Arc::new(ServiceStats::default());
         Ok(Self {
-            writer: StoreWriter::new(Arc::clone(&store)),
+            writer: StoreWriter::new(Arc::clone(&store), Arc::clone(&stats)),
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
             config,
@@ -415,7 +440,7 @@ impl CacheService {
             changed: Condvar::new(),
             token_sequence: AtomicU64::new(0),
             publish_sequence: AtomicU64::new(0),
-            stats: ServiceStats::default(),
+            stats,
         })
     }
 
