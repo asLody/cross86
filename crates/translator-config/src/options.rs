@@ -21,6 +21,8 @@ pub struct ProcessConfig {
     pub diagnostics: DiagnosticsConfig,
     /// Scale unusually slow host counters to the standard guest TSC floor.
     pub scale_small_tsc: bool,
+    /// Enable the cross-process code cache service.
+    pub shared_code_cache: bool,
 }
 
 impl Default for ProcessConfig {
@@ -31,6 +33,7 @@ impl Default for ProcessConfig {
             code_heap: CodeHeapConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
             scale_small_tsc: true,
+            shared_code_cache: false,
         }
     }
 }
@@ -96,6 +99,8 @@ pub struct ProcessConfigPatch {
     pub diagnostics: DiagnosticsConfigPatch,
     /// Optional TSC scaling override.
     pub scale_small_tsc: Option<bool>,
+    /// Optional cross-process code cache override.
+    pub shared_code_cache: Option<bool>,
 }
 
 impl ProcessConfigPatch {
@@ -106,6 +111,7 @@ impl ProcessConfigPatch {
         self.code_heap.apply(&mut config.code_heap);
         self.diagnostics.apply(&mut config.diagnostics);
         assign(&mut config.scale_small_tsc, self.scale_small_tsc);
+        assign(&mut config.shared_code_cache, self.shared_code_cache);
     }
 }
 

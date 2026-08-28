@@ -7,14 +7,14 @@ use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
     Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
 };
-use translator_config::{
-    ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramDescriptor, ProgramPlatform,
-};
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
 use runtime::compile::TranslationContext;
 use runtime::frontend::GuestMode;
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
+use translator_config::{
+    ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramDescriptor, ProgramPlatform,
+};
 
 use crate::cpu::{ProcessorInfo, host_features};
 use crate::deferred_invalidation::{
@@ -79,8 +79,10 @@ pub fn initialize() -> &'static Process {
             backend = backend.with_compile_observer(observer);
         }
         let backend = Arc::new(backend);
-        let artifact_cache = backend
-            .cache_namespace(GuestMode::X86_64, TranslationContext::BASELINE)
+        let artifact_cache = config
+            .shared_code_cache
+            .then(|| backend.cache_namespace(GuestMode::X86_64, TranslationContext::BASELINE))
+            .flatten()
             .and_then(|_| crate::cache_service::connect());
         let code_heap = CodeHeap::new(config.code_heap, platform);
         let mut engine = Engine::new(
@@ -239,7 +241,9 @@ const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
     }
 }
 
-fn resolve_process_config(is_wine: bool) -> Result<translator_config::ResolvedProcessConfig, String> {
+fn resolve_process_config(
+    is_wine: bool,
+) -> Result<translator_config::ResolvedProcessConfig, String> {
     let base = platform_process_config(is_wine);
     let path = ntdll::main_module_path()
         .ok_or_else(|| String::from("failed to identify the process main module"))?;
