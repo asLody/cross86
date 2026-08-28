@@ -195,7 +195,7 @@ fn run_child(options: &Options) -> Result<(), String> {
         .ok_or_else(|| "child requires --namespace".to_owned())?;
     let mut client = connect(endpoint, benchmark_namespace(namespace_seed).digest())?;
     if let ImageLookup::Archive(archive) = client
-        .lookup_image(Digest::hash(b"benchmark-image"))
+        .lookup_image(Digest::hash(b"benchmark-image"), Digest::ZERO)
         .map_err(|error| error.to_string())?
     {
         for offset in 0..options.keys {
