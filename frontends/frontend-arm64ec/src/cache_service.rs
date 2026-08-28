@@ -268,7 +268,7 @@ impl ArtifactConnector for NamedPipeConnector {
             unsafe {
                 drop(Arc::from_raw(context.cast::<NamedPipeConnector>()));
             }
-            self.compatible.store(false, Ordering::Release);
+            self.worker_started.store(false, Ordering::Release);
         }
     }
 
@@ -297,6 +297,9 @@ impl ArtifactConnector for NamedPipeConnector {
     }
 
     fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+        if !self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
         self.queue.lock().push(QueuedArtifact {
             key,
             bytes: artifact,

@@ -440,18 +440,21 @@ pub(crate) fn spawn_thread(
     start: unsafe extern "system" fn(*mut c_void) -> u32,
     context: *mut c_void,
 ) -> bool {
+    const THREAD_ALL_ACCESS: u32 = 0x001f_ffff;
+
     let mut thread = ptr::null_mut();
     let status = unsafe {
-        RtlCreateUserThread(
+        NtCreateThreadEx(
+            &mut thread,
+            THREAD_ALL_ACCESS,
+            ptr::null(),
             CURRENT_PROCESS,
-            ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
             start as *const c_void,
             context,
-            &mut thread,
+            0,
+            0,
+            0,
+            0,
             ptr::null_mut(),
         )
     };
@@ -1873,17 +1876,18 @@ unsafe extern "system" {
         token: *mut c_void,
         information: *mut RtlUserProcessInformation,
     ) -> i32;
-    fn RtlCreateUserThread(
+    fn NtCreateThreadEx(
+        thread: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
         process: *mut c_void,
-        security: *mut c_void,
-        create_suspended: u8,
-        stack_zero_bits: usize,
-        stack_reserve: usize,
-        stack_commit: usize,
         start_address: *const c_void,
         start_parameter: *mut c_void,
-        thread: *mut *mut c_void,
-        client_id: *mut ClientId,
+        create_flags: u32,
+        zero_bits: usize,
+        stack_size: usize,
+        maximum_stack_size: usize,
+        attribute_list: *mut c_void,
     ) -> i32;
     fn NtResumeThread(thread: *mut c_void, previous_count: *mut u32) -> i32;
     fn NtFreeVirtualMemory(
