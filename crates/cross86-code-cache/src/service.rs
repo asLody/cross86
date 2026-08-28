@@ -175,13 +175,24 @@ struct StoreVersions {
 }
 
 impl StoreVersions {
-    fn current(&self, key: LeaseKey) -> u64 {
-        self.entries.get(&key).copied().unwrap_or(0)
+    fn begin(&mut self, key: LeaseKey) -> u64 {
+        self.next = self.next.wrapping_add(1).max(1);
+        self.entries.insert(key, self.next);
+        self.next
+    }
+
+    fn current(&self, key: LeaseKey) -> Option<u64> {
+        self.entries.get(&key).copied()
+    }
+
+    fn finish(&mut self, key: LeaseKey, generation: u64) {
+        if self.current(key) == Some(generation) {
+            self.entries.remove(&key);
+        }
     }
 
     fn invalidate(&mut self, key: LeaseKey) {
-        self.next = self.next.wrapping_add(1).max(1);
-        self.entries.insert(key, self.next);
+        self.entries.remove(&key);
     }
 }
 
@@ -305,11 +316,18 @@ impl StoreWriter {
         }
     }
 
-    fn generation(&self, key: LeaseKey) -> u64 {
+    fn begin(&self, key: LeaseKey) -> u64 {
         self.versions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .current(key)
+            .begin(key)
+    }
+
+    fn finish(&self, key: LeaseKey, generation: u64) {
+        self.versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish(key, generation);
     }
 
     fn invalidate(&self, key: LeaseKey) {
@@ -363,7 +381,7 @@ impl StorePersistence<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .current(key)
-            != generation
+            != Some(generation)
         {
             self.stats
                 .rejected_store_jobs
@@ -380,6 +398,10 @@ impl StorePersistence<'_> {
             &self.stats.persistence_failures
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        self.versions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish(key, generation);
     }
 }
 
@@ -846,7 +868,7 @@ impl CacheService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key, request.artifact_digest, Arc::clone(&artifact));
-            let generation = self.writer.generation(key);
+            let generation = self.writer.begin(key);
             self.publish_sequence.fetch_add(1, Ordering::Release);
             if !self.writer.enqueue(StoreJob::Artifact {
                 namespace,
@@ -855,6 +877,7 @@ impl CacheService {
                 generation,
                 bytes: artifact,
             }) {
+                self.writer.finish(key, generation);
                 self.stats.store_queue_drops.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1167,7 +1190,7 @@ mod tests {
             artifact: Digest::hash(b"key"),
         };
         let stale = b"stale artifact";
-        let stale_generation = service.writer.generation(key);
+        let stale_generation = service.writer.begin(key);
         service.writer.invalidate(key);
         let persistence = StorePersistence {
             store: &service.store,
@@ -1183,16 +1206,21 @@ mod tests {
         assert_eq!(service.stats.rejected_store_jobs.load(Ordering::Relaxed), 1);
 
         let fresh = b"fresh artifact";
-        persistence.persist(
-            key,
-            Digest::hash(fresh),
-            service.writer.generation(key),
-            fresh,
-        );
+        let fresh_generation = service.writer.begin(key);
+        persistence.persist(key, Digest::hash(fresh), fresh_generation, fresh);
         assert!(matches!(
             service.store.load(key.namespace, key.artifact),
             Ok(Some(StoredArtifact { bytes, .. })) if bytes == fresh
         ));
+        assert!(
+            service
+                .writer
+                .versions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entries
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(root);
     }
 
