@@ -14,6 +14,7 @@ pub(crate) struct CompilationBuffers {
     pub(crate) ir: aarch64_ir::BufferPool,
     pub(crate) decode_window: Vec<u8>,
     pub(crate) decoded_instructions: Vec<iced_x86::Instruction>,
+    pub(crate) decoded_code: Vec<u8>,
     pub(crate) instruction_memory_orders: Vec<aarch64_ir::MemoryOrder>,
 }
 

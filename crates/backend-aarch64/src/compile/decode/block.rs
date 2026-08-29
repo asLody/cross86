@@ -1,4 +1,3 @@
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -33,7 +32,7 @@ pub(super) struct DecodedBlock {
     start: u64,
     end: u64,
     stop: DecodeStop,
-    code: Option<Box<[u8]>>,
+    code: Option<Range<usize>>,
 }
 
 impl DecodedBlock {
@@ -49,8 +48,8 @@ impl DecodedBlock {
         self.stop
     }
 
-    pub(super) fn code(&self) -> Option<&[u8]> {
-        self.code.as_deref()
+    pub(super) fn code<'a>(&self, arena: &'a [u8]) -> Option<&'a [u8]> {
+        arena.get(self.code.clone()?)
     }
 
     pub(super) fn instructions<'a>(&self, arena: &'a [Instruction]) -> &'a [Instruction] {
@@ -104,8 +103,9 @@ impl DecodedBlock {
         let code = self.code.as_mut().map(|code| {
             let offset = usize::try_from(guest_rip - self.start)
                 .unwrap_or_else(|_| unreachable!("decoded block offsets fit usize"));
-            let tail = code[offset..].to_vec().into_boxed_slice();
-            *code = code[..offset].to_vec().into_boxed_slice();
+            let split = code.start + offset;
+            let tail = split..code.end;
+            code.end = split;
             tail
         });
         Some(Self {
@@ -152,6 +152,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         next_boundary: u64,
         validate_code: bool,
         instructions: &mut Vec<Instruction>,
+        code: &mut Vec<u8>,
     ) -> Result<DecodedBlock, BackendError> {
         let range = self
             .source
@@ -178,7 +179,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         let mut decode_rip = guest_rip;
         let mut chunk_budget = INITIAL_DECODE_BYTES;
         let mut decoder_has_more = false;
-        let mut code = validate_code.then(Vec::new);
+        let code_start = validate_code.then_some(code.len());
 
         while stop.is_none() && instructions.len() - instruction_start < instruction_limit {
             let consumed =
@@ -254,7 +255,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
 
                 let control = instruction.flow_control() != FlowControl::Next;
                 let semantic = x86_lifter::ends_block(&instruction);
-                if let Some(code) = &mut code {
+                if code_start.is_some() {
                     code.extend_from_slice(&bytes[instruction_offset..decoder.position()]);
                 }
                 let writes_memory = validate_code && writes_memory(&instruction);
@@ -293,7 +294,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 .map(Instruction::next_ip)
                 .unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
             stop,
-            code: code.map(Vec::into_boxed_slice),
+            code: code_start.map(|start| start..code.len()),
         })
     }
 
@@ -567,5 +568,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn splitting_reuses_the_decoded_code_arena() {
+        let bytes = [0x90, 0x90, 0xc3];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            instructions.push(decoder.decode());
+        }
+        let mut head = DecodedBlock {
+            instructions: 0..instructions.len(),
+            start: 0x1000,
+            end: 0x1003,
+            stop: DecodeStop::Control,
+            code: Some(0..bytes.len()),
+        };
+
+        let tail = head
+            .split(&instructions, 0x1001)
+            .unwrap_or_else(|| panic!("instruction boundary must split"));
+
+        assert_eq!(head.code(&bytes), Some(&bytes[..1]));
+        assert_eq!(tail.code(&bytes), Some(&bytes[1..]));
     }
 }

@@ -196,6 +196,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             source,
             &mut buffers.decode_window,
             &mut buffers.decoded_instructions,
+            &mut buffers.decoded_code,
         )
     }
 
@@ -366,9 +367,11 @@ fn remove_failed_lift_block(decoded: &mut DecodedSuperBlock, error: &BackendErro
 }
 
 fn recycle_decoded(decoded: DecodedSuperBlock, buffers: &mut CompilationBuffers) {
-    let mut instructions = decoded.into_instructions();
+    let (mut instructions, mut code) = decoded.into_buffers();
     instructions.clear();
+    code.clear();
     buffers.decoded_instructions = instructions;
+    buffers.decoded_code = code;
 }
 
 #[inline]

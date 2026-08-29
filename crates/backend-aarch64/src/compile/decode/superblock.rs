@@ -22,6 +22,7 @@ const MAX_SPARSE_DIRECT_SOURCE_INSTRUCTIONS: usize = 4;
 pub(in crate::compile) struct DecodedSuperBlock {
     blocks: Vec<DecodedBlock>,
     instructions: Vec<Instruction>,
+    code: Vec<u8>,
     entrypoints: AddressSet,
     primary: u64,
     guest_start: u64,
@@ -99,7 +100,7 @@ impl DecodedSuperBlock {
             .iter()
             .map(|block| {
                 block
-                    .code()
+                    .code(&self.code)
                     .map(|bytes| CodeRange::new(block.start(), bytes.to_vec().into_boxed_slice()))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -114,8 +115,8 @@ impl DecodedSuperBlock {
         self.guest_mode
     }
 
-    pub(in crate::compile) fn into_instructions(self) -> Vec<Instruction> {
-        self.instructions
+    pub(in crate::compile) fn into_buffers(self) -> (Vec<Instruction>, Vec<u8>) {
+        (self.instructions, self.code)
     }
 
     pub(in crate::compile) fn instruction(&self, guest_rip: u64) -> Option<&Instruction> {
@@ -185,8 +186,9 @@ pub(in crate::compile) fn decode_into(
     source: &dyn CodeSource,
     window: &mut Vec<u8>,
     instructions: &mut Vec<Instruction>,
+    code: &mut Vec<u8>,
 ) -> Result<DecodedSuperBlock, BackendError> {
-    SuperBlockDecoder::new(request, source, window, instructions).decode()
+    SuperBlockDecoder::new(request, source, window, instructions, code).decode()
 }
 
 #[cfg(test)]
@@ -196,14 +198,15 @@ fn decode(
     window: &mut Vec<u8>,
     mut instructions: Vec<Instruction>,
 ) -> Result<DecodedSuperBlock, BackendError> {
-    decode_into(request, source, window, &mut instructions)
+    decode_into(request, source, window, &mut instructions, &mut Vec::new())
 }
 
-struct SuperBlockDecoder<'source, 'buffer, 'instructions> {
+struct SuperBlockDecoder<'source, 'buffer, 'instructions, 'code> {
     request: CompileRequest,
     block_decoder: BlockDecoder<'source, 'buffer>,
     blocks: Vec<DecodedBlock>,
     instructions: &'instructions mut Vec<Instruction>,
+    code: &'code mut Vec<u8>,
     pending: AddressSet,
     rejected: AddressSet,
     entrypoints: AddressSet,
@@ -214,14 +217,18 @@ struct SuperBlockDecoder<'source, 'buffer, 'instructions> {
     cut_at_budget: bool,
 }
 
-impl<'source, 'buffer, 'instructions> SuperBlockDecoder<'source, 'buffer, 'instructions> {
+impl<'source, 'buffer, 'instructions, 'code>
+    SuperBlockDecoder<'source, 'buffer, 'instructions, 'code>
+{
     fn new(
         request: CompileRequest,
         source: &'source dyn CodeSource,
         window: &'buffer mut Vec<u8>,
         instructions: &'instructions mut Vec<Instruction>,
+        code: &'code mut Vec<u8>,
     ) -> Self {
         instructions.clear();
+        code.clear();
         let instruction_limit = if request.single_instruction {
             1
         } else {
@@ -239,6 +246,7 @@ impl<'source, 'buffer, 'instructions> SuperBlockDecoder<'source, 'buffer, 'instr
             block_decoder: BlockDecoder::new(source, request.guest_mode, window),
             blocks: Vec::new(),
             instructions,
+            code,
             pending,
             rejected: AddressSet::new(),
             entrypoints,
@@ -268,17 +276,20 @@ impl<'source, 'buffer, 'instructions> SuperBlockDecoder<'source, 'buffer, 'instr
             let remaining = self.instruction_limit - self.instruction_count;
             let next_boundary = self.next_boundary(guest_rip);
             let instruction_start = self.instructions.len();
+            let code_start = self.code.len();
             let decoded = self.block_decoder.decode(
                 guest_rip,
                 remaining,
                 next_boundary,
                 self.request.code_validation == CodeValidation::Entry,
                 &mut self.instructions,
+                self.code,
             );
             let block = match decoded {
                 Ok(block) => block,
                 Err(error) if guest_rip != self.request.guest_rip => {
                     self.instructions.truncate(instruction_start);
+                    self.code.truncate(code_start);
                     self.reject(guest_rip);
                     continue;
                 }
@@ -290,6 +301,7 @@ impl<'source, 'buffer, 'instructions> SuperBlockDecoder<'source, 'buffer, 'instr
             ) && guest_rip != self.request.guest_rip
             {
                 self.instructions.truncate(instruction_start);
+                self.code.truncate(code_start);
                 self.reject(guest_rip);
                 continue;
             }
@@ -335,6 +347,7 @@ impl<'source, 'buffer, 'instructions> SuperBlockDecoder<'source, 'buffer, 'instr
         Ok(DecodedSuperBlock {
             blocks: self.blocks,
             instructions: core::mem::take(self.instructions),
+            code: core::mem::take(self.code),
             entrypoints: self.entrypoints,
             primary: self.request.guest_rip,
             guest_start,
