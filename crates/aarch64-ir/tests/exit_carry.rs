@@ -196,4 +196,10 @@ fn keeps_the_last_exit_state_write_for_each_slot() {
     assert_eq!(superblock.exit_state(entry).len(), 1);
     assert_eq!(superblock.exit_state(entry)[0].slot(), StateSlot::Gpr(0));
     assert_eq!(superblock.exit_state(entry)[0].value(), last);
+    assert!(
+        superblock
+            .display()
+            .to_string()
+            .contains("exit_state={Gpr(0):v")
+    );
 }

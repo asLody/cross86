@@ -99,10 +99,30 @@ impl fmt::Display for SuperBlockDisplay<'_> {
                     write_exit_target(f, target)?;
                 }
             }
+            write_exit_state(self.superblock, f, block_id)?;
             writeln!(f)?;
         }
         writeln!(f, "}}")
     }
+}
+
+fn write_exit_state(
+    superblock: &SuperBlock,
+    f: &mut fmt::Formatter<'_>,
+    block: crate::BlockId,
+) -> fmt::Result {
+    let writes = superblock.exit_state(block);
+    if writes.is_empty() {
+        return Ok(());
+    }
+    write!(f, ", exit_state={{")?;
+    for (index, write) in writes.iter().enumerate() {
+        if index != 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{:?}:v{}", write.slot(), write.value().index())?;
+    }
+    write!(f, "}}")
 }
 
 fn write_branch_flags(
