@@ -453,6 +453,11 @@ impl LinuxProcess {
     }
 
     #[must_use]
+    pub(crate) fn has_registered_threads(&self) -> bool {
+        !self.inner.lock().threads.is_empty()
+    }
+
+    #[must_use]
     pub(crate) fn thread_ids(&self) -> Vec<u64> {
         self.inner.lock().threads.keys().copied().collect()
     }

@@ -58,6 +58,10 @@ impl LinuxPreparedProgram {
             .resolve_process_config(&program)
             .map_err(LinuxPrepareError::Config)?;
         let process_config = resolved_config.config;
+        let requested_cache_endpoint =
+            crate::config_environment::value_in(&loader_env, b"CROSS86_CACHE_SOCKET")
+                .filter(|path| !path.is_empty())
+                .map(|path| path.to_vec());
         let trace_shared = snap::install_env(&mut invocation);
         let process = LinuxProcess::with_default_address_space(guest_mode)
             .map_err(LinuxPrepareError::AddressSpace)?;
@@ -92,6 +96,10 @@ impl LinuxPreparedProgram {
                 diagnostics.translation_trace.map(String::into_bytes),
             )
         });
+        let cache_endpoint = process_config
+            .shared_code_cache
+            .then(|| requested_cache_endpoint.or_else(|| cache_endpoint(invocation.envp())))
+            .flatten();
         let runtime = LinuxRuntime::new_with_observer(
             process,
             config.host_features.unwrap_or_else(linux_host_features),
@@ -100,6 +108,7 @@ impl LinuxPreparedProgram {
             process_config.engine,
             process_config.code_heap,
             observer,
+            cache_endpoint,
         );
 
         Ok(Self {
@@ -259,6 +268,35 @@ fn loader_env_from_host(envp: &[Vec<u8>]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn cache_endpoint(env: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if let Some(path) = crate::config_environment::value_in(env, b"CROSS86_CACHE_SOCKET") {
+        return (!path.is_empty()).then(|| path.to_vec());
+    }
+
+    let filename = alloc::format!("code-cache-v{}.sock", code_cache::PROTOCOL_VERSION);
+    if let Some(runtime) = crate::config_environment::value_in(env, b"XDG_RUNTIME_DIR")
+        && !runtime.is_empty()
+    {
+        let mut path = runtime.to_vec();
+        path.extend_from_slice(b"/cross86/");
+        path.extend_from_slice(filename.as_bytes());
+        return Some(path);
+    }
+
+    let user = crate::config_environment::value_in(env, b"USER").unwrap_or(b"unknown");
+    let mut path = b"/tmp/cross86-".to_vec();
+    path.extend(user.iter().map(|byte| {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            *byte
+        } else {
+            b'_'
+        }
+    }));
+    path.push(b'/');
+    path.extend_from_slice(filename.as_bytes());
+    Some(path)
+}
+
 fn is_loader_env(entry: &[u8]) -> bool {
     const PREFIXES: &[&[u8]] = &[
         b"CROSS86_HOST_FEATURES=",
@@ -267,6 +305,8 @@ fn is_loader_env(entry: &[u8]) -> bool {
         b"CROSS86_BLOCK_LINK=",
         b"CROSS86_BLOCK_INSTRUCTION_LIMIT=",
         b"CROSS86_BLOCK_LIMIT=",
+        b"CROSS86_SHARED_CODE_CACHE=",
+        b"CROSS86_CACHE_SOCKET=",
         b"CROSS86_GDB=",
         b"CROSS86_GDB_CHILD=",
         b"CROSS86_GDB_CHILD_MATCH=",
@@ -327,6 +367,8 @@ mod tests {
             b"CROSS86_BLOCK_LINK=0".to_vec(),
             b"CROSS86_BLOCK_INSTRUCTION_LIMIT=512".to_vec(),
             b"CROSS86_BLOCK_LIMIT=4".to_vec(),
+            b"CROSS86_SHARED_CODE_CACHE=1".to_vec(),
+            b"CROSS86_CACHE_SOCKET=/tmp/cross86-cache.sock".to_vec(),
             b"CROSS86_GDB=127.0.0.1:31337".to_vec(),
             b"CROSS86_GDB_CHILD=127.0.0.1:31338".to_vec(),
             b"CROSS86_GDB_CHILD_MATCH=vc_redist.x86.exe".to_vec(),
@@ -348,6 +390,8 @@ mod tests {
                 b"CROSS86_BLOCK_LINK=0".to_vec(),
                 b"CROSS86_BLOCK_INSTRUCTION_LIMIT=512".to_vec(),
                 b"CROSS86_BLOCK_LIMIT=4".to_vec(),
+                b"CROSS86_SHARED_CODE_CACHE=1".to_vec(),
+                b"CROSS86_CACHE_SOCKET=/tmp/cross86-cache.sock".to_vec(),
                 b"CROSS86_GDB=127.0.0.1:31337".to_vec(),
                 b"CROSS86_GDB_CHILD=127.0.0.1:31338".to_vec(),
                 b"CROSS86_GDB_CHILD_MATCH=vc_redist.x86.exe".to_vec(),

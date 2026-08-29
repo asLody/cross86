@@ -29,6 +29,7 @@ pub(crate) fn process_overrides(
                     CacheLimit::Units(parse_usize(value)?)
                 })
             }
+            b"CROSS86_SHARED_CODE_CACHE" => patch.shared_code_cache = Some(parse_bool(value)?),
             b"CROSS86_STRICT_SIMD_ALIGNMENT" => {
                 patch.translation.strict_simd_alignment = Some(parse_bool(value)?)
             }
@@ -160,6 +161,7 @@ mod tests {
                 b"CROSS86_TSO_MODE=relaxed".as_slice(),
                 b"CROSS86_BLOCK_LIMIT=12".as_slice(),
                 b"CROSS86_MAX_CACHED_UNITS=unlimited".as_slice(),
+                b"CROSS86_SHARED_CODE_CACHE=1".as_slice(),
             ],
         );
         let patch = match process_overrides(&environment) {
@@ -169,5 +171,6 @@ mod tests {
         assert_eq!(patch.translation.tso_mode, Some(TsoMode::Relaxed));
         assert_eq!(patch.engine.block_limit, Some(12));
         assert_eq!(patch.engine.max_cached_units, Some(CacheLimit::Unlimited));
+        assert_eq!(patch.shared_code_cache, Some(true));
     }
 }

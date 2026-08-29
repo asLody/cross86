@@ -83,7 +83,7 @@ fn begin_write_window() {}
 
 fn end_write_window() {}
 
-fn sync_instruction_visibility(addr: usize, len_bytes: usize) {
+pub(crate) fn sync_instruction_visibility(addr: usize, len_bytes: usize) {
     if len_bytes == 0 {
         return;
     }
