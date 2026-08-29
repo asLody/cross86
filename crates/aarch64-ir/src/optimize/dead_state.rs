@@ -83,6 +83,7 @@ fn sink_exit_writes(superblock: &mut SuperBlock, live_in: &[usize]) {
             continue;
         };
         let start = superblock.exit_state_writes.len();
+        let mut sunk = 0_usize;
         for index in range.rev() {
             let inst = InstId::from_index(index)
                 .unwrap_or_else(|| unreachable!("instruction indices are representable"));
@@ -98,6 +99,12 @@ fn sink_exit_writes(superblock: &mut SuperBlock, live_in: &[usize]) {
                     if internal_live & (1_usize << slot.index()) != 0 {
                         continue;
                     }
+                    let bit = 1_usize << slot.index();
+                    if sunk & bit != 0 {
+                        superblock.remove_instruction(inst);
+                        continue;
+                    }
+                    sunk |= bit;
                     let Some(&value) = superblock.operands(inst).and_then(|values| values.first())
                     else {
                         break;

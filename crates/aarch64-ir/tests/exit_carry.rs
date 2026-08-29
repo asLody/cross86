@@ -146,3 +146,54 @@ fn sinks_state_killed_by_the_internal_successor() {
                 .is_some_and(|instruction| instruction.opcode() == Opcode::WriteState))
     );
 }
+
+#[test]
+fn keeps_the_last_exit_state_write_for_each_slot() {
+    let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+        .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+    let entry = builder.entry();
+    let source = builder
+        .add_source(GuestSource::new(0x1000))
+        .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+    let mut block = builder
+        .block(entry)
+        .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+    let first = block
+        .immediate(source, Type::I64, 0x1111)
+        .unwrap_or_else(|error| panic!("first value must build: {error:?}"));
+    let last = block
+        .immediate(source, Type::I64, 0x2222)
+        .unwrap_or_else(|error| panic!("last value must build: {error:?}"));
+    block
+        .write_state(source, first, StateSlot::Gpr(0))
+        .unwrap_or_else(|error| panic!("first write must build: {error:?}"));
+    block
+        .write_state(source, last, StateSlot::Gpr(0))
+        .unwrap_or_else(|error| panic!("last write must build: {error:?}"));
+    let condition = block
+        .immediate(source, Type::I32, 1)
+        .unwrap_or_else(|error| panic!("condition must build: {error:?}"));
+    block
+        .branch_targets(
+            Some(source),
+            condition,
+            BranchTarget::Exit {
+                reason: ExitReason::Direct,
+                target: ExitTarget::Guest(0x2000),
+            },
+            BranchTarget::Exit {
+                reason: ExitReason::Direct,
+                target: ExitTarget::Guest(0x3000),
+            },
+        )
+        .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
+
+    let mut superblock = builder
+        .finish()
+        .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+    optimize(&mut superblock, true);
+
+    assert_eq!(superblock.exit_state(entry).len(), 1);
+    assert_eq!(superblock.exit_state(entry)[0].slot(), StateSlot::Gpr(0));
+    assert_eq!(superblock.exit_state(entry)[0].value(), last);
+}
