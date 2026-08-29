@@ -3,7 +3,9 @@ use core::hint::spin_loop;
 use core::mem::size_of;
 use core::ptr;
 
-use backend_aarch64::{FaultAction, FaultKind, HostFaultKind, MachineState};
+use backend_aarch64::{
+    FaultAction, FaultKind, HostFaultKind, MachineState, resolve_native_alignment,
+};
 use runtime::execution::ExitTag;
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 
@@ -164,6 +166,25 @@ unsafe fn reset_inner(
             }
             FaultAction::Busy => spin_loop(),
             FaultAction::Unhandled => {
+                if fault_kind == HostFaultKind::Alignment
+                    && let Some(instruction) = read_host_instruction(native.pc)
+                    && let FaultAction::Emulated {
+                        host_pc,
+                        register,
+                        value,
+                    } = resolve_native_alignment(
+                        instruction,
+                        native.pc,
+                        &NativeMachineState { context: native },
+                        state.native_exclusive(),
+                    )
+                {
+                    if let Some(target) = native.x.get_mut(usize::from(register)) {
+                        *target = value;
+                    }
+                    native.pc = host_pc;
+                    return ResetAction::Continue;
+                }
                 if recover_smc_fault(exception, process) {
                     return ResetAction::Continue;
                 }
@@ -176,6 +197,12 @@ unsafe fn reset_inner(
         return recover_compiled_fault(exception, native, state, process, state_pc);
     }
     recover_runtime_signal(exception, native, area, state, process)
+}
+
+fn read_host_instruction(address: u64) -> Option<u32> {
+    let mut bytes = [0; size_of::<u32>()];
+    ntdll::read_memory(address, &mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 fn skip_exit_suspend_trap(native: &mut Arm64Context) -> bool {

@@ -62,6 +62,7 @@ install -m 0644 \
 "$cc" "$guest/callback.c" -O2 -Wl,--image-base,0x700000000000 \
   -Wl,--disable-dynamicbase -o "$out/callback-alias.exe"
 "$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
+"$cc" "$guest/native-unaligned-critical.c" -O2 -o "$out/native-unaligned-critical.exe"
 "$cc" "$guest/xstate.c" "$guest/xstate.S" -O2 -o "$out/xstate.exe"
 "$cc" "$guest/xsave-fault.c" "$guest/xsave-fault.S" -O2 -mavx \
   -o "$out/xsave-fault.exe"
@@ -148,6 +149,7 @@ for item in \
   abi-callback:76 \
   callback-alias:55 \
   misaligned-call:56 \
+  native-unaligned-critical:83 \
   xstate:48 \
   xsave-fault:90 \
   xstate-only:92 \

@@ -206,7 +206,15 @@ fn machine_gpr(machine: &dyn MachineState, index: u8) -> Option<u64> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+fn machine_address(machine: &dyn MachineState, index: u8) -> Option<u64> {
+    if index == 31 {
+        machine.stack_pointer()
+    } else {
+        machine.gpr(index)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum AtomicSize {
     Byte,
     Word,
@@ -280,6 +288,133 @@ impl AtomicUpdate {
                 replacement,
             } => (old == expected).then_some(replacement),
         }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NativeExclusiveState {
+    address: u64,
+    value: u64,
+    size: Option<AtomicSize>,
+}
+
+/// Emulate an unaligned atomic instruction executed by native AArch64 code.
+///
+/// ARM64X system DLLs can operate on x64 structures whose fields are not
+/// naturally aligned. The host raises an alignment exception for their atomic
+/// instructions, so the ARM64EC frontend resumes them through this helper.
+#[must_use]
+pub fn resolve_native_alignment(
+    instruction: u32,
+    host_pc: u64,
+    machine: &dyn MachineState,
+    exclusive: &mut NativeExclusiveState,
+) -> FaultAction {
+    if let Some(instruction) = AtomicInstruction::decode(instruction) {
+        return instruction
+            .emulate(machine)
+            .map_or(FaultAction::Unhandled, |(register, value)| {
+                FaultAction::Emulated {
+                    host_pc: host_pc.wrapping_add(4),
+                    register,
+                    value,
+                }
+            });
+    }
+
+    const EXCLUSIVE_LOAD_MASK: u32 = 0x3fff_fc00;
+    const EXCLUSIVE_LOAD: u32 = 0x085f_fc00;
+    const ACQUIRE_LOAD: u32 = 0x08df_fc00;
+    const EXCLUSIVE_STORE_MASK: u32 = 0x3fe0_fc00;
+    const EXCLUSIVE_STORE: u32 = 0x0800_fc00;
+    const RELEASE_STORE: u32 = 0x089f_fc00;
+
+    let Some(size) = AtomicSize::decode(instruction >> 30) else {
+        return FaultAction::Unhandled;
+    };
+    let address_register = ((instruction >> 5) & 0x1f) as u8;
+    let Some(address) = machine_address(machine, address_register) else {
+        return FaultAction::Unhandled;
+    };
+
+    if instruction & EXCLUSIVE_LOAD_MASK == EXCLUSIVE_LOAD
+        || instruction & EXCLUSIVE_LOAD_MASK == ACQUIRE_LOAD
+    {
+        let Some(value) = emulate_memory(
+            address,
+            size,
+            AtomicUpdate::CompareExchange {
+                expected: 0,
+                replacement: 0,
+            },
+        ) else {
+            return FaultAction::Unhandled;
+        };
+        if instruction & EXCLUSIVE_LOAD_MASK == EXCLUSIVE_LOAD {
+            *exclusive = NativeExclusiveState {
+                address,
+                value,
+                size: Some(size),
+            };
+        }
+        return FaultAction::Emulated {
+            host_pc: host_pc.wrapping_add(4),
+            register: (instruction & 0x1f) as u8,
+            value,
+        };
+    }
+
+    if instruction & EXCLUSIVE_LOAD_MASK == RELEASE_STORE {
+        let source = (instruction & 0x1f) as u8;
+        let Some(value) = machine_gpr(machine, source) else {
+            return FaultAction::Unhandled;
+        };
+        if emulate_memory(
+            address,
+            size,
+            AtomicUpdate::Rmw {
+                operation: AtomicOperation::Swap,
+                source: value & size.mask(),
+            },
+        )
+        .is_none()
+        {
+            return FaultAction::Unhandled;
+        }
+        return FaultAction::Emulated {
+            host_pc: host_pc.wrapping_add(4),
+            register: 31,
+            value: 0,
+        };
+    }
+
+    if instruction & EXCLUSIVE_STORE_MASK != EXCLUSIVE_STORE {
+        return FaultAction::Unhandled;
+    }
+    let status_register = ((instruction >> 16) & 0x1f) as u8;
+    let source = (instruction & 0x1f) as u8;
+    let Some(replacement) = machine_gpr(machine, source) else {
+        return FaultAction::Unhandled;
+    };
+    let status = if exclusive.address == address && exclusive.size == Some(size) {
+        let expected = exclusive.value;
+        emulate_memory(
+            address,
+            size,
+            AtomicUpdate::CompareExchange {
+                expected,
+                replacement: replacement & size.mask(),
+            },
+        )
+        .map_or(1, |actual| u64::from(actual != expected))
+    } else {
+        1
+    };
+    exclusive.size = None;
+    FaultAction::Emulated {
+        host_pc: host_pc.wrapping_add(4),
+        register: status_register,
+        value: status,
     }
 }
 
@@ -535,6 +670,58 @@ mod tests {
             unsafe { ptr::read_unaligned(address as *const u32) },
             0xfeed_beef,
         );
+    }
+
+    #[test]
+    fn native_exclusive_pair_updates_an_unaligned_word() {
+        let mut memory = AlignedBytes([0; 32]);
+        let address = unsafe { memory.0.as_mut_ptr().add(5) } as u64;
+        unsafe { ptr::write_unaligned(address as *mut u32, u32::MAX) };
+        let mut registers = [0; 31];
+        registers[8] = address;
+        let machine = Registers(registers);
+        let mut exclusive = NativeExclusiveState::default();
+
+        assert_eq!(
+            resolve_native_alignment(0x885f_fd09, 0x1000, &machine, &mut exclusive),
+            FaultAction::Emulated {
+                host_pc: 0x1004,
+                register: 9,
+                value: u32::MAX.into(),
+            },
+        );
+        assert_eq!(
+            resolve_native_alignment(0x8809_fd1f, 0x1010, &machine, &mut exclusive),
+            FaultAction::Emulated {
+                host_pc: 0x1014,
+                register: 9,
+                value: 0,
+            },
+        );
+        assert_eq!(unsafe { ptr::read_unaligned(address as *const u32) }, 0);
+    }
+
+    #[test]
+    fn native_exclusive_store_reports_intervening_write() {
+        let mut memory = AlignedBytes([0; 32]);
+        let address = unsafe { memory.0.as_mut_ptr().add(5) } as u64;
+        unsafe { ptr::write_unaligned(address as *mut u32, u32::MAX) };
+        let mut registers = [0; 31];
+        registers[8] = address;
+        let machine = Registers(registers);
+        let mut exclusive = NativeExclusiveState::default();
+
+        let _ = resolve_native_alignment(0x885f_fd09, 0x1000, &machine, &mut exclusive);
+        unsafe { ptr::write_unaligned(address as *mut u32, 7) };
+        assert_eq!(
+            resolve_native_alignment(0x8809_fd1f, 0x1010, &machine, &mut exclusive),
+            FaultAction::Emulated {
+                host_pc: 0x1014,
+                register: 9,
+                value: 1,
+            },
+        );
+        assert_eq!(unsafe { ptr::read_unaligned(address as *const u32) }, 7);
     }
 
     #[test]

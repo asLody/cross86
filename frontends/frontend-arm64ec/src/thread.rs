@@ -3,6 +3,7 @@ use core::ffi::c_void;
 use core::ops::ControlFlow;
 
 use alloc::boxed::Box;
+use backend_aarch64::NativeExclusiveState;
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use runtime::context::GuestContext;
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
@@ -161,6 +162,7 @@ pub struct ThreadState {
     prepared: Option<PreparedExecution>,
     exceptions: ExceptionStack,
     memory_events: UnsafeCell<ThreadEvents>,
+    native_exclusive: NativeExclusiveState,
 }
 
 impl ThreadState {
@@ -179,7 +181,12 @@ impl ThreadState {
             prepared: None,
             exceptions: ExceptionStack::new(),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
+            native_exclusive: NativeExclusiveState::default(),
         }
+    }
+
+    pub(crate) fn native_exclusive(&mut self) -> &mut NativeExclusiveState {
+        &mut self.native_exclusive
     }
 
     pub fn run_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {

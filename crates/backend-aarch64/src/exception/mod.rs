@@ -6,6 +6,7 @@ mod tso;
 
 use core::sync::atomic::AtomicU64;
 
+pub use self::atomic::{NativeExclusiveState, resolve_native_alignment};
 pub(crate) use self::table::{ExceptionMetadata, ExceptionTable};
 
 pub(super) const UNALIGNED_ATOMIC_LOCK_COUNT: usize = 64;
