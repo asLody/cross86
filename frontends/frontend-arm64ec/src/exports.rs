@@ -450,7 +450,7 @@ pub unsafe extern "system" fn UpdateProcessorInformation(info: *mut SystemCpuInf
 fn range(address: *mut c_void, size: usize) -> Option<MemoryRange> {
     let start = address as u64;
     let end = start.checked_add(size as u64)?;
-    (size != 0 && end > start).then_some(MemoryRange { start, end })
+    (size != 0).then_some(MemoryRange { start, end })
 }
 
 const fn metadata_range(range: MemoryRange) -> crate::volatile_metadata::AddressRange {
