@@ -83,6 +83,50 @@ impl PartialEq for MappedCodeOwnership {
 
 impl Eq for MappedCodeOwnership {}
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MappedCode {
+    owner: MappedCodeOwnership,
+    start: NonZeroU64,
+    word_len: usize,
+}
+
+impl MappedCode {
+    #[must_use]
+    pub fn new(words: &[u32], owner: MappedCodeOwnership) -> Option<Self> {
+        let start = NonZeroU64::new(words.as_ptr() as u64)?;
+        let byte_len = words
+            .len()
+            .checked_mul(core::mem::size_of::<u32>())
+            .and_then(|len| u32::try_from(len).ok())
+            .filter(|len| *len != 0)?;
+        if !owner.contains(start.get(), byte_len) {
+            return None;
+        }
+        Some(Self {
+            owner,
+            start,
+            word_len: words.len(),
+        })
+    }
+
+    #[must_use]
+    pub fn words(&self) -> &[u32] {
+        // The owner keeps the validated executable range alive, and `start`
+        // came from an aligned `u32` slice inside that range.
+        unsafe { core::slice::from_raw_parts(self.start.get() as *const u32, self.word_len) }
+    }
+
+    #[must_use]
+    pub const fn start(&self) -> NonZeroU64 {
+        self.start
+    }
+
+    #[must_use]
+    pub const fn ownership(&self) -> &MappedCodeOwnership {
+        &self.owner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +162,22 @@ mod tests {
         assert!(!ownership.contains(base + 16, 32));
         drop(owner);
         assert!(ownership.contains(base, 32));
+    }
+
+    #[test]
+    fn mapped_code_keeps_the_original_words() {
+        let owner = Arc::new(TestOwner {
+            words: vec![1_u32, 2, 3, 4].into_boxed_slice(),
+        });
+        let words = owner.words.as_ref();
+        let start = words.as_ptr();
+        let ownership = MappedCodeOwnership::new(Arc::clone(&owner))
+            .unwrap_or_else(|| panic!("valid owner rejected"));
+        let code = MappedCode::new(words, ownership)
+            .unwrap_or_else(|| panic!("valid mapped code rejected"));
+
+        drop(owner);
+        assert_eq!(code.words(), [1, 2, 3, 4]);
+        assert_eq!(code.words().as_ptr(), start);
     }
 }

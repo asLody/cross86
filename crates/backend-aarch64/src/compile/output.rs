@@ -9,7 +9,7 @@ use code_cache::{
     RelocationTarget,
 };
 
-use runtime::code::{CodeVersion, EntrypointTemplate};
+use runtime::code::{CodeVersion, EntrypointTemplate, MappedCode};
 use runtime::compile::{CodeImage, CompileOutput};
 use runtime::memory::GuestRange;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use super::tso::TsoPatch;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Aarch64CompileOutput {
     pub(crate) code_words: Vec<u32>,
+    pub(crate) mapped_code: Option<MappedCode>,
     pub(crate) code_storage: CodeBufferState,
     pub(crate) code_word_offset: usize,
     pub guest_start: u64,
@@ -53,7 +54,10 @@ pub struct Aarch64CompileOutput {
 impl Aarch64CompileOutput {
     #[must_use]
     pub fn code_words(&self) -> &[u32] {
-        &self.code_words[self.code_word_offset..]
+        self.mapped_code.as_ref().map_or_else(
+            || &self.code_words[self.code_word_offset..],
+            MappedCode::words,
+        )
     }
 
     #[must_use]
@@ -167,6 +171,25 @@ impl Aarch64CompileOutput {
         cached.rebase(image)?;
         let code_storage = CodeBufferState::for_loaded_code(&code_words);
         let output = cached.into_output(code_words, code_storage);
+        output.validate_code_offsets()?;
+        output.validate_image_addresses(image)?;
+        Ok(output)
+    }
+
+    pub fn decode_mapped_cache_metadata(
+        code: MappedCode,
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Result<Self, CacheMetadataError> {
+        if code.words().is_empty() {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        let mut cached: CachedAarch64Output =
+            postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
+        cached.rebase(image)?;
+        let code_storage = CodeBufferState::for_loaded_code(code.words());
+        let mut output = cached.into_output(Vec::new(), code_storage);
+        output.mapped_code = Some(code);
         output.validate_code_offsets()?;
         output.validate_image_addresses(image)?;
         Ok(output)
@@ -408,6 +431,7 @@ impl CachedAarch64Output {
     ) -> Aarch64CompileOutput {
         Aarch64CompileOutput {
             code_words,
+            mapped_code: None,
             code_storage,
             code_word_offset: 0,
             guest_start: self.guest_start,

@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::block::{BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange};
+use crate::code_owner::MappedCode;
 use crate::context::GuestContext;
 use crate::fault::ExecutionFault;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
@@ -882,7 +883,7 @@ pub trait Compiler: Sync {
     #[inline]
     fn decode_mapped_cache_artifact(
         &self,
-        _code_words: &[u32],
+        _code: MappedCode,
         _metadata: &[u8],
         _image: CodeImage,
     ) -> Option<Self::Output> {
@@ -1035,11 +1036,11 @@ where
     #[inline]
     fn decode_mapped_cache_artifact(
         &self,
-        code_words: &[u32],
+        code: MappedCode,
         metadata: &[u8],
         image: CodeImage,
     ) -> Option<Self::Output> {
-        B::decode_mapped_cache_artifact(self.as_ref(), code_words, metadata, image)
+        B::decode_mapped_cache_artifact(self.as_ref(), code, metadata, image)
     }
 
     #[inline]

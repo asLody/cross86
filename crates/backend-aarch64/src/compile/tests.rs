@@ -1,9 +1,12 @@
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use core::num::NonZeroU64;
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
 use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
-use runtime::code::{BlockBudget, EntrypointAccess};
+use runtime::code::{
+    BlockBudget, EntrypointAccess, MappedCode, MappedCodeOwner, MappedCodeOwnership,
+};
 use runtime::compile::CodeSource;
 use runtime::compile::{
     CodeImage, CodeImageId, CodeValidation, CompileOutput, CompileRequest, TranslationContext,
@@ -26,6 +29,22 @@ use super::tso::TsoPatch;
 struct Code<'a> {
     rip: u64,
     bytes: &'a [u8],
+}
+
+#[derive(Debug)]
+struct TestMappedCode {
+    words: Box<[u32]>,
+}
+
+unsafe impl MappedCodeOwner for TestMappedCode {
+    fn base(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.words.as_ptr() as u64)
+            .unwrap_or_else(|| unreachable!("heap address is non-zero"))
+    }
+
+    fn len(&self) -> usize {
+        core::mem::size_of_val(self.words.as_ref())
+    }
 }
 
 impl CodeSource for Code<'_> {
@@ -372,6 +391,24 @@ fn cache_metadata_round_trips_at_a_different_image_base() {
     for (decoded, original) in decoded.statepoints().iter().zip(output.statepoints()) {
         assert_eq!(decoded.guest_ip(), original.guest_ip() + 0x4000);
     }
+
+    let owner = Arc::new(TestMappedCode {
+        words: output.code_words().to_vec().into_boxed_slice(),
+    });
+    let start = owner.words.as_ptr();
+    let ownership = MappedCodeOwnership::new(Arc::clone(&owner))
+        .unwrap_or_else(|| panic!("valid owner rejected"));
+    let code = MappedCode::new(owner.words.as_ref(), ownership)
+        .unwrap_or_else(|| panic!("valid mapped code rejected"));
+    let decoded = super::output::Aarch64CompileOutput::decode_mapped_cache_metadata(
+        code,
+        &metadata,
+        relocated_image,
+    )
+    .unwrap_or_else(|error| panic!("mapped metadata decode failed: {error}"));
+    drop(owner);
+    assert_eq!(decoded.code_words().as_ptr(), start);
+    assert_eq!(decoded.code_words(), output.code_words());
 }
 
 #[test]

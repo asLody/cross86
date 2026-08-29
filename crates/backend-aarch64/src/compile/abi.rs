@@ -1228,6 +1228,7 @@ impl RuntimeAbi {
             .transpose()?;
         Ok(Aarch64CompileOutput {
             code_words: words,
+            mapped_code: None,
             code_storage: storage,
             code_word_offset,
             guest_start: request.guest_rip,

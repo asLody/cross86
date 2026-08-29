@@ -12,7 +12,7 @@ use crate::backend::{
 use crate::block::{ExitRecord, ExitTag, encode_host_exit};
 use crate::callret::{CallRetEntry, CallRetStack, CallRetStackLayout, CallRetStackStorage};
 use crate::code_heap::{CodeHeap, CodeHeapConfig, CodeHeapPlatform};
-use crate::code_owner::{MappedCodeOwner, MappedCodeOwnership};
+use crate::code_owner::{MappedCode, MappedCodeOwner, MappedCodeOwnership};
 use crate::context::GuestContext;
 #[cfg(target_arch = "x86_64")]
 use crate::context::{SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
@@ -571,11 +571,11 @@ impl Compiler for ArtifactBackend {
 
     fn decode_mapped_cache_artifact(
         &self,
-        code_words: &[u32],
+        code: MappedCode,
         metadata: &[u8],
         image: CodeImage,
     ) -> Option<Self::Output> {
-        if code_words != [0xD503_201F, 0xD65F_03C0] || metadata != b"portable-artifact" {
+        if code.words() != [0xD503_201F, 0xD65F_03C0] || metadata != b"portable-artifact" {
             return None;
         }
         self.state.decoded_hits.fetch_add(1, Ordering::Relaxed);

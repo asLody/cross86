@@ -5,7 +5,7 @@ use runtime::artifact_cache::ArtifactRequirements;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
-use runtime::code::CompiledBlock;
+use runtime::code::{CompiledBlock, MappedCode};
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
 use runtime::execution::{Backend, ExitTag, LinkExit};
@@ -72,11 +72,11 @@ impl Compiler for Aarch64Backend {
 
     fn decode_mapped_cache_artifact(
         &self,
-        code_words: &[u32],
+        code: MappedCode,
         metadata: &[u8],
         image: CodeImage,
     ) -> Option<Self::Output> {
-        Aarch64CompileOutput::decode_cache_metadata(code_words.to_vec(), metadata, image).ok()
+        Aarch64CompileOutput::decode_mapped_cache_metadata(code, metadata, image).ok()
     }
 
     fn context(&self, _guest_context: &GuestContext) -> TranslationContext {

@@ -17,7 +17,7 @@ use crate::backend::{
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId};
 use crate::cache::{CacheKey, CacheStamp};
-use crate::code_owner::MappedCodeOwnership;
+use crate::code_owner::{MappedCode, MappedCodeOwnership};
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
 use crate::sync::SpinMutex;
@@ -145,6 +145,28 @@ fn merge_guest_profile(base: u64, frontend: u64) -> u64 {
         return base;
     }
     base ^ frontend.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
+}
+
+fn guest_bytes_match(
+    source: &dyn CodeSource,
+    start: u64,
+    expected: &[u8],
+    scratch: &mut [u8],
+) -> bool {
+    let mut offset = 0_usize;
+    while offset < expected.len() {
+        let len = scratch.len().min(expected.len() - offset);
+        let Some(address) = start.checked_add(offset as u64) else {
+            return false;
+        };
+        if source.read_code(address, &mut scratch[..len]).is_err()
+            || scratch[..len] != expected[offset..offset + len]
+        {
+            return false;
+        }
+        offset += len;
+    }
+    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -328,6 +350,7 @@ where
         let mut source_mismatch = false;
         let mut invalid = false;
         let mut source_range_count = 0_usize;
+        let mut scratch = [0_u8; 256];
         let complete = artifact.visit_guest_code(&mut |rva, bytes| {
             source_range_count += 1;
             let Some(start) = image.base.checked_add(rva) else {
@@ -342,8 +365,7 @@ where
                 invalid = true;
                 return false;
             }
-            let mut current = vec![0; bytes.len()];
-            if source.read_code(start, &mut current).is_err() || current != bytes {
+            if !guest_bytes_match(source, start, bytes, &mut scratch) {
                 source_mismatch = true;
                 return false;
             }
@@ -360,23 +382,14 @@ where
             return VerifiedArtifactDecode::Invalid;
         }
         let code_words = artifact.code_words();
-        let Some(code_len_bytes) = code_words
-            .len()
-            .checked_mul(size_of::<u32>())
-            .and_then(|len| u32::try_from(len).ok())
-            .filter(|len| *len != 0)
+        let Some(code) = MappedCode::new(code_words, artifact.ownership())
+            .filter(|code| code.start() == artifact.code_start())
         else {
             return VerifiedArtifactDecode::Invalid;
         };
-        if !artifact
-            .ownership()
-            .contains(artifact.code_start().get(), code_len_bytes)
-        {
-            return VerifiedArtifactDecode::Invalid;
-        }
         let Some(output) =
             self.backend
-                .decode_mapped_cache_artifact(code_words, artifact.metadata(), image)
+                .decode_mapped_cache_artifact(code, artifact.metadata(), image)
         else {
             return VerifiedArtifactDecode::Invalid;
         };
