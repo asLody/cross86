@@ -325,6 +325,21 @@ fn gather_keeps_scaled_index_in_the_memory_operand() {
 }
 
 #[test]
+fn performance_gather_clears_its_mask_once() {
+    let bytes = [
+        0xc4, 0xc2, 0x65, 0x92, 0x04, 0x88, // vgatherdps ymm0,[r8+ymm1*4],ymm3
+        0xc3, // ret
+    ];
+    let performance = compile(&bytes);
+    let precise = compile_precise(&bytes);
+
+    assert!(
+        performance.code_words().len() + 6 <= precise.code_words().len(),
+        "one final mask clear should replace the per-lane updates"
+    );
+}
+
+#[test]
 fn cacheable_compilation_records_fixed_guest_address_slots() {
     let bytes = [0x0f, 0x0b]; // ud2
     let compact = compile(&bytes);

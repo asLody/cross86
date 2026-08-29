@@ -94,13 +94,17 @@ impl LiftCtx<'_, '_> {
                 )?
                 .into_array();
             halves_set(&mut values, data_half, value);
-            halves_set(&mut masks, data_half, mask_value);
             self.write_gather_half(destination, data_half, value)?;
-            self.write_gather_half(mask, data_half, mask_value)?;
+            if self.precise_faults {
+                halves_set(&mut masks, data_half, mask_value);
+                self.write_gather_half(mask, data_half, mask_value)?;
+            }
             if lane == 0 && !destination.is_ymm() && !index.is_ymm() {
                 self.state
                     .zero_ymm_high(self.block, self.source, destination)?;
-                self.state.zero_ymm_high(self.block, self.source, mask)?;
+                if self.precise_faults {
+                    self.state.zero_ymm_high(self.block, self.source, mask)?;
+                }
             }
         }
 
@@ -121,23 +125,31 @@ impl LiftCtx<'_, '_> {
                 Type::V128,
                 vector_lane,
             )?;
-            let mask_value = self.block.vector_insert_element(
-                self.source,
-                halves_get(masks, half)
-                    .unwrap_or_else(|| unreachable!("inactive gather lane has a mask half")),
-                zero,
-                Type::V128,
-                vector_lane,
-            )?;
             halves_set(&mut values, half, value);
-            halves_set(&mut masks, half, mask_value);
             self.write_gather_half(destination, half, value)?;
-            self.write_gather_half(mask, half, mask_value)?;
+            if self.precise_faults {
+                let mask_value = self.block.vector_insert_element(
+                    self.source,
+                    halves_get(masks, half)
+                        .unwrap_or_else(|| unreachable!("inactive gather lane has a mask half")),
+                    zero,
+                    Type::V128,
+                    vector_lane,
+                )?;
+                halves_set(&mut masks, half, mask_value);
+                self.write_gather_half(mask, half, mask_value)?;
+            }
+        }
+        if !self.precise_faults {
+            let zero = self.zero_vector()?;
+            self.write_vector(mask, zero)?;
         }
         if !destination.is_ymm() && index.is_ymm() {
             self.state
                 .zero_ymm_high(self.block, self.source, destination)?;
-            self.state.zero_ymm_high(self.block, self.source, mask)?;
+            if self.precise_faults {
+                self.state.zero_ymm_high(self.block, self.source, mask)?;
+            }
         }
         Ok(())
     }
