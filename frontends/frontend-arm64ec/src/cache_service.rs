@@ -558,6 +558,12 @@ impl ArtifactConnector for NamedPipeConnector {
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
+        let shared_key = key.shared_entry_digest();
+        for (map_key, owner) in self.shared_images.lock().iter() {
+            if map_key.namespace == key.namespace && map_key.image == key.image {
+                owner.image.reject(shared_key, artifact_digest);
+            }
+        }
         self.archives
             .lock()
             .retain(|map_key, _| map_key.namespace != key.namespace || map_key.image != key.image);

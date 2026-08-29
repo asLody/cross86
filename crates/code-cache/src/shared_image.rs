@@ -230,6 +230,33 @@ impl SharedImage {
         }
     }
 
+    pub fn reject(&self, key: Digest, artifact_digest: Digest) -> bool {
+        let start = slot_start(key);
+        for distance in 0..MAX_SLOT_SEARCH {
+            let slot = self.slot((start + distance) & (SLOT_COUNT - 1));
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_READY if slot.key == *key.as_bytes() => {
+                    if slot.artifact_digest != *artifact_digest.as_bytes() {
+                        return false;
+                    }
+                    return slot
+                        .state
+                        .compare_exchange(
+                            SLOT_READY,
+                            SLOT_UNUSED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok();
+                }
+                SLOT_EMPTY => return false,
+                SLOT_READY | SLOT_CLAIMED | SLOT_WRITING | SLOT_UNUSED => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn search(&self, key: Digest) -> Result<SlotSearch, SharedImageError> {
         let start = slot_start(key);
         let mut reusable = None;
@@ -713,6 +740,28 @@ mod tests {
             image.acquire(key),
             Err(SharedImageError::InvalidEntry)
         ));
+    }
+
+    #[test]
+    fn conditional_rejection_preserves_replaced_content() {
+        let mut storage = Storage::new();
+        let image = image(&mut storage);
+        let key = Digest::hash(b"entry");
+        let SharedLookup::Vacant(reservation) = image
+            .acquire(key)
+            .unwrap_or_else(|error| panic!("acquire: {error:?}"))
+        else {
+            panic!("entry was not vacant");
+        };
+        let entry = reservation
+            .publish(&[0xd65f_03c0], b"metadata", &[])
+            .unwrap_or_else(|error| panic!("publish: {error:?}"));
+        let digest = entry.artifact_digest();
+
+        assert!(!image.reject(key, Digest::hash(b"older content")));
+        assert!(matches!(image.find(key), Ok(SharedFind::Hit(_))));
+        assert!(image.reject(key, digest));
+        assert!(matches!(image.find(key), Ok(SharedFind::Missing)));
     }
 
     #[test]
