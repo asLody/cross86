@@ -175,7 +175,7 @@ mod batch_service_tests {
             .publish_batch(vec![BatchArtifact {
                 key: first_key,
                 artifact_digest: Digest::hash(&first),
-                artifact: first,
+                artifact: first.clone(),
             }])
             .unwrap_or_else(|error| panic!("publish first artifact: {error}"));
         let before = match client
@@ -185,6 +185,23 @@ mod batch_service_tests {
             ImageLookup::Archive(archive) => archive,
             other => panic!("expected first archive, got {other:?}"),
         };
+
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: first_key,
+                artifact_digest: Digest::hash(&first),
+                artifact: first,
+            }])
+            .unwrap_or_else(|error| panic!("publish duplicate artifact: {error}"));
+        let unchanged = match client
+            .lookup_image(first_key.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup unchanged archive: {error}"))
+        {
+            ImageLookup::Archive(archive) => archive,
+            other => panic!("expected unchanged archive, got {other:?}"),
+        };
+        assert_eq!(unchanged.archive_digest, before.archive_digest);
+        assert_eq!(service.stats.published_artifacts.load(Ordering::Relaxed), 1);
 
         client
             .publish_batch(vec![BatchArtifact {
@@ -266,7 +283,6 @@ struct ImageArchiveState {
 
 #[derive(Clone, Debug)]
 struct MemoryEntry {
-    digest: Digest,
     bytes: Arc<[u8]>,
     age: u64,
 }
@@ -277,6 +293,7 @@ struct MemoryCache {
     used_bytes: usize,
     next_age: u64,
     entries: HashMap<LeaseKey, MemoryEntry>,
+    digests: HashMap<LeaseKey, Digest>,
     ages: BTreeMap<(u64, Digest, Digest), ()>,
 }
 
@@ -287,18 +304,20 @@ impl MemoryCache {
             used_bytes: 0,
             next_age: 1,
             entries: HashMap::new(),
+            digests: HashMap::new(),
             ages: BTreeMap::new(),
         }
     }
 
     fn insert(&mut self, key: LeaseKey, digest: Digest, bytes: Arc<[u8]>) {
         self.remove(key);
+        self.digests.insert(key, digest);
         if bytes.len() > self.capacity_bytes {
             return;
         }
         let byte_len = bytes.len();
         let age = self.allocate_age();
-        let entry = MemoryEntry { digest, bytes, age };
+        let entry = MemoryEntry { bytes, age };
         self.used_bytes = self.used_bytes.saturating_add(byte_len);
         self.ages.insert((age, key.namespace, key.artifact), ());
         self.entries.insert(key, entry);
@@ -317,6 +336,7 @@ impl MemoryCache {
     }
 
     fn remove(&mut self, key: LeaseKey) {
+        self.digests.remove(&key);
         if let Some(entry) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(entry.bytes.len());
             self.ages.remove(&(entry.age, key.namespace, key.artifact));
@@ -324,11 +344,7 @@ impl MemoryCache {
     }
 
     fn remove_if_digest(&mut self, key: LeaseKey, digest: Digest) -> bool {
-        if self
-            .entries
-            .get(&key)
-            .is_none_or(|entry| entry.digest != digest)
-        {
+        if self.digests.get(&key).copied() != Some(digest) {
             return false;
         }
         self.remove(key);
@@ -336,7 +352,7 @@ impl MemoryCache {
     }
 
     fn digest(&self, key: LeaseKey) -> Option<Digest> {
-        self.entries.get(&key).map(|entry| entry.digest)
+        self.digests.get(&key).copied()
     }
 
     fn allocate_age(&mut self) -> u64 {
@@ -1150,15 +1166,20 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
         {
             let _lock = self.load_locks[load_lock_index(key)]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.memory
+            let mut memory = self
+                .memory
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, request.artifact_digest, Arc::clone(&artifact));
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if memory.digest(key) == Some(request.artifact_digest) {
+                return;
+            }
+            let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
+            memory.insert(key, request.artifact_digest, Arc::clone(&artifact));
+            drop(memory);
             let generation = self.writer.begin(key);
             if !self.writer.enqueue(StoreJob::Artifact {
                 namespace,
@@ -1169,7 +1190,12 @@ impl CacheService {
                 bytes: artifact,
             }) {
                 self.writer.finish(key, generation);
+                self.memory
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove_if_digest(key, request.artifact_digest);
                 self.stats.queue_drops.fetch_add(1, Ordering::Relaxed);
+                return;
             }
         }
         lock_unpoisoned(&self.image_archives)

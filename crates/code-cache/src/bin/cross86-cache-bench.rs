@@ -457,7 +457,7 @@ fn validate_results(
     hot: StatsResponse,
     disk: StatsResponse,
 ) -> Result<(), String> {
-    let expected_artifacts = (options.processes * options.keys) as u64;
+    let expected_artifacts = options.keys as u64;
     if cold.image_misses != options.processes as u64
         || cold.published_artifacts != expected_artifacts
     {
@@ -475,7 +475,7 @@ fn validate_results(
     if cold.queue_drops != 0 || hot.queue_drops != 0 {
         return Err("asynchronous store queue dropped benchmark artifacts".to_owned());
     }
-    if !(options.keys as u64..=expected_artifacts).contains(&cold.persisted_artifacts)
+    if cold.persisted_artifacts != expected_artifacts
         || cold.persistence_failures != 0
         || hot.persistence_failures != 0
         || cold.reject_requests != 0
