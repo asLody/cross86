@@ -4,8 +4,8 @@ use core::num::NonZeroU32;
 use aarch64_ir::{
     AccessSize, Alignment, CacheLineAccess, CacheLineOp, CachePolicy, ElementSize, FaultMode,
     FenceKind, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset, MemoryOperand,
-    MemoryOrder, PrefetchKind, RestartMode, StateSlot, StringCompareAccess, StringRepeat,
-    StringScanAccess, ValueId, VectorElementMemory,
+    MemoryOrder, Opcode, PrefetchKind, RestartMode, StateSlot, StringCompareAccess, StringRepeat,
+    StringScanAccess, ValueId, VectorBinaryKind, VectorBinaryOp, VectorElementMemory,
 };
 
 use super::copies::ParallelCopy;
@@ -1253,7 +1253,6 @@ impl LowerCtx<'_, '_, '_> {
         let vector = vector_needed
             .then(|| self.input_vector(vector))
             .transpose()?;
-        let mask = self.input_vector(mask)?;
         let (dst, dst_spill) = if vector_needed {
             self.output_vector(result)?
         } else {
@@ -1263,9 +1262,20 @@ impl LowerCtx<'_, '_, '_> {
             .needed(mask_result)
             .then(|| self.output_vector(mask_result))
             .transpose()?;
+        let mask_is_all_ones = vector_is_all_ones(self.emitter.superblock, mask);
+        let mask = (!mask_is_all_ones || mask_output.is_some())
+            .then(|| self.input_vector(mask))
+            .transpose()?;
         let lane = element.lane().index();
         let value = self.scratch.take()?;
-        size.extract_lane(&mut self.emitter.writer, value, mask, lane)?;
+        if !mask_is_all_ones {
+            size.extract_lane(
+                &mut self.emitter.writer,
+                value,
+                mask.unwrap_or_else(|| unreachable!("dynamic gather mask must be available")),
+                lane,
+            )?;
+        }
 
         let mut copies = ParallelCopy::new();
         if let Some(vector) = vector {
@@ -1277,15 +1287,22 @@ impl LowerCtx<'_, '_, '_> {
         }
         if let Some((mask_dst, _)) = mask_output {
             copies.push_location(
-                Location::Vector(mask),
+                Location::Vector(
+                    mask.unwrap_or_else(|| unreachable!("live gather mask must be available")),
+                ),
                 Location::Vector(mask_dst),
                 aarch64_ir::Type::V128,
             );
         }
         copies.emit(self.emitter)?;
 
-        let skip_load = self.emitter.writer.pos();
-        self.emitter.writer.emit_word(size.masked_branch(value))?;
+        let skip_load = if mask_is_all_ones {
+            None
+        } else {
+            let position = self.emitter.writer.pos();
+            self.emitter.writer.emit_word(size.masked_branch(value))?;
+            Some(position)
+        };
 
         let address = HostAddress::resolve(self, selected.address())?;
         let address = if let Some(base) = address.base_register() {
@@ -1313,13 +1330,15 @@ impl LowerCtx<'_, '_, '_> {
         };
         self.record_memory(fault, MemoryAccessKind::Load, access)?;
 
-        let clear_mask = self.emitter.writer.pos();
-        patch_relocation(
-            &mut self.emitter.writer,
-            skip_load,
-            clear_mask,
-            BranchRelocKind::Tbz14,
-        )?;
+        if let Some(skip_load) = skip_load {
+            let clear_mask = self.emitter.writer.pos();
+            patch_relocation(
+                &mut self.emitter.writer,
+                skip_load,
+                clear_mask,
+                BranchRelocKind::Tbz14,
+            )?;
+        }
         if let Some((mask_dst, _)) = mask_output {
             size.clear_lane(&mut self.emitter.writer, mask_dst, lane)?;
         }
@@ -1971,4 +1990,29 @@ impl LowerCtx<'_, '_, '_> {
             .copied()
             .ok_or(CompileError::InvalidInstruction(self.inst))
     }
+}
+
+fn vector_is_all_ones(superblock: &aarch64_ir::SuperBlock, value: ValueId) -> bool {
+    let value = superblock.resolve_alias(value).unwrap_or(value);
+    let Some((inst, 0)) = superblock.defining_instruction(value) else {
+        return false;
+    };
+    let Some(instruction) = superblock.instruction(inst) else {
+        return false;
+    };
+    let Some(operation) = VectorBinaryOp::decode(instruction.aux()) else {
+        return false;
+    };
+    if instruction.opcode() != Opcode::VectorBinary
+        || operation.kind() != VectorBinaryKind::CmpEq
+    {
+        return false;
+    }
+    let Some([lhs, rhs]) = superblock
+        .operands(inst)
+        .and_then(|operands| <&[ValueId; 2]>::try_from(operands).ok())
+    else {
+        return false;
+    };
+    superblock.resolve_alias(*lhs) == superblock.resolve_alias(*rhs)
 }

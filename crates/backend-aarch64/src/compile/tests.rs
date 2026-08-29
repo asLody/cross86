@@ -340,6 +340,31 @@ fn performance_gather_clears_its_mask_once() {
 }
 
 #[test]
+fn gather_with_known_full_mask_omits_lane_tests() {
+    let full_mask = compile(&[
+        0xc5, 0xe5, 0x76, 0xdb, // vpcmpeqd ymm3,ymm3,ymm3
+        0xc5, 0xf8, 0x57, 0xc0, // vxorps xmm0,xmm0,xmm0
+        0xc4, 0xc2, 0x65, 0x92, 0x04, 0x88, // vgatherdps ymm0,[r8+ymm1*4],ymm3
+        0xc3, // ret
+    ]);
+    let dynamic_mask = compile(&[
+        0xc5, 0xf8, 0x57, 0xc0, // vxorps xmm0,xmm0,xmm0
+        0xc4, 0xc2, 0x65, 0x92, 0x04, 0x88, // vgatherdps ymm0,[r8+ymm1*4],ymm3
+        0xc3, // ret
+    ]);
+    let lane_tests = |output: &super::output::Aarch64CompileOutput| {
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & 0x7f00_0000 == 0x3600_0000)
+            .count()
+    };
+
+    assert_eq!(lane_tests(&full_mask), 0);
+    assert_eq!(lane_tests(&dynamic_mask), 8);
+}
+
+#[test]
 fn cacheable_compilation_records_fixed_guest_address_slots() {
     let bytes = [0x0f, 0x0b]; // ud2
     let compact = compile(&bytes);
