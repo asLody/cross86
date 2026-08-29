@@ -1168,6 +1168,11 @@ fn map_named_section(
         )
     };
     if status < 0 || address.is_null() || view_size < len {
+        if !address.is_null() {
+            unsafe {
+                NtUnmapViewOfSection(CURRENT_PROCESS, address);
+            }
+        }
         return None;
     }
     Some(MappedSection {
