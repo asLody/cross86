@@ -49,6 +49,12 @@ pub const CONTEXT_TAG_WORD: usize = 0x104;
 pub const CONTEXT_MXCSR_COPY: usize = 0x118;
 pub const CONTEXT_FLOAT_REGISTERS: usize = 0x120;
 pub const CONTEXT_XMM: usize = 0x1a0;
+pub const CONTEXT_AMD64_CONTROL: u32 = 0x0010_0001;
+pub const CONTEXT_AMD64_INTEGER: u32 = 0x0010_0002;
+pub const CONTEXT_AMD64_SEGMENTS: u32 = 0x0010_0004;
+pub const CONTEXT_AMD64_FLOATING_POINT: u32 = 0x0010_0008;
+pub const CONTEXT_AMD64_FULL: u32 = 0x0010_000f;
+pub const CONTEXT_AMD64_XSTATE: u32 = 0x0010_0040;
 
 #[repr(C)]
 pub struct CpuArea {

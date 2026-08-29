@@ -3,8 +3,9 @@ use core::ptr::NonNull;
 use alloc::vec::Vec;
 use runtime::context::{GuestContext, GuestState};
 
+use crate::abi::CONTEXT_AMD64_XSTATE;
 use crate::abi::{Arm64EcContext, CONTEXT_EFLAGS, CONTEXT_GPRS, CONTEXT_RIP};
-use crate::context_bridge::{self, CONTEXT_AMD64_XSTATE, TF, YmmUpper};
+use crate::context_bridge::{self, TF, YmmUpper};
 
 const PF: u32 = 1 << 2;
 const AF: u32 = 1 << 4;

@@ -4,10 +4,10 @@ use core::sync::atomic::AtomicU64;
 use runtime::telemetry::Cross86Telemetry;
 
 use crate::abi::{
-    CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES, CONTEXT_FLAGS,
-    CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_MXCSR_COPY, CONTEXT_SS, CONTEXT_STATUS_WORD,
-    CONTEXT_TAG_WORD, CpuArea, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, X64ReturnInstr,
-    cross86_arm64ec_enter, cross86_arm64ec_resume, current_cpu_area, current_teb,
+    CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
+    CONTEXT_FLAGS, CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_MXCSR_COPY, CONTEXT_SS,
+    CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    X64ReturnInstr, cross86_arm64ec_enter, cross86_arm64ec_resume, current_cpu_area, current_teb,
 };
 use crate::cpu::SystemCpuInformation;
 use crate::memory_events::{self, EventKind, MemoryRange};
@@ -93,7 +93,7 @@ pub extern "system" fn ThreadInit() -> i32 {
 
     if let Some(context) = unsafe { cpu_area.context_amd64.as_mut() } {
         unsafe {
-            context.write_u32(CONTEXT_FLAGS, 0x0010_000f);
+            context.write_u32(CONTEXT_FLAGS, CONTEXT_AMD64_FULL);
             context.write_u32(CONTEXT_MXCSR, 0x1f80);
             context.write_u16(CONTEXT_CS, 0x33);
             context.write_u16(CONTEXT_DS, 0x2b);

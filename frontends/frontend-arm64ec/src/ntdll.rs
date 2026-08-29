@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use runtime::code::CodeHeapPlatform;
 use runtime::memory::{MemoryPerms, SmcPlatform};
 
-use crate::abi::{Arm64EcContext, current_peb};
+use crate::abi::{Arm64EcContext, CONTEXT_AMD64_CONTROL, CONTEXT_FLAGS, current_peb};
 use crate::memory_events;
 use crate::thread::CallbackGuard;
 
@@ -1292,7 +1292,10 @@ pub fn suspend_thread(handle: *mut c_void) -> i32 {
 
 pub fn wait_for_suspended_context(handle: *mut c_void) -> i32 {
     let mut context = core::mem::MaybeUninit::<Arm64EcContext>::zeroed();
-    unsafe { NtGetContextThread(handle, context.as_mut_ptr()) }
+    unsafe {
+        (&mut *context.as_mut_ptr()).write_u32(CONTEXT_FLAGS, CONTEXT_AMD64_CONTROL);
+        NtGetContextThread(handle, context.as_mut_ptr())
+    }
 }
 
 pub fn module() -> *mut c_void {
