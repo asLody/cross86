@@ -123,6 +123,13 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     set -e
     ip link set lo up
     test -z "$(ip -4 route show default)"
+    cache_env=()
+    if [[ -n "${12}" ]]; then
+        cache_env+=(CROSS86_SHARED_CODE_CACHE="${12}")
+    fi
+    if [[ -n "${13}" ]]; then
+        cache_env+=(CROSS86_CACHE_SOCKET="${13}")
+    fi
     if [[ -n "${11}" ]]; then
         mount --bind "${11}/lib/x86_64-linux-gnu" /lib/x86_64-linux-gnu
     fi
@@ -133,6 +140,7 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
         PATH=/usr/local/bin:/usr/bin:/bin \
         DISPLAY="$3" \
         XDG_RUNTIME_DIR="$4" \
+        "${cache_env[@]}" \
         "$5" --launch-client "$6" "$7" "$3" "$8" "$9" "${10}"
 ' bash \
     "$USER" \
@@ -146,6 +154,8 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     "$guest_rootfs" \
     "$guest_libs" \
     "$guest_x64_root" \
+    "${CROSS86_SHARED_CODE_CACHE:-}" \
+    "${CROSS86_CACHE_SOCKET:-}" \
     >"$steam_log" 2>&1 &
 launcher_pid=$!
 
