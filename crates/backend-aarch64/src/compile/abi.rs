@@ -16,7 +16,9 @@ use runtime::code::{
     CodeRange, CodeVersion, EntrypointTemplate, JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN,
     JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
-use runtime::compile::{CodeSource, CompileRequest, StaticTarget};
+#[cfg(target_arch = "arm64ec")]
+use runtime::compile::StaticTarget;
+use runtime::compile::{CodeSource, CompileRequest};
 use runtime::context::{Gpr as GuestGpr, GuestContextLayout};
 use runtime::execution::{
     EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitTag, IntegerDivide, LegacyStateFormat,
@@ -78,14 +80,8 @@ const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);
 const _: () = assert!(GuestContextLayout::XMM_BASE / 16 + 14 < 64);
 const _: () = assert!(HOST_SAVE_SLOTS % 2 == 0);
 const _: () = assert!(HOST_FP_SAVE_SLOT + HOST_FP_SAVE_SLOTS <= HOST_SAVE_SLOTS);
-const _: () = assert!(
-    !cfg!(target_arch = "arm64ec")
-        || HOST_NATIVE_RESUME_SLOT + HOST_NATIVE_RESUME_SLOTS <= HOST_SAVE_SLOTS
-);
-const _: () = assert!(
-    !cfg!(target_arch = "arm64ec")
-        || HOST_NATIVE_FLAGS_SLOT + HOST_NATIVE_FLAGS_SLOTS <= HOST_SAVE_SLOTS
-);
+const _: () = assert!(HOST_NATIVE_RESUME_SLOT + HOST_NATIVE_RESUME_SLOTS <= HOST_SAVE_SLOTS);
+const _: () = assert!(HOST_NATIVE_FLAGS_SLOT + HOST_NATIVE_FLAGS_SLOTS <= HOST_SAVE_SLOTS);
 
 struct PatchWords {
     words: [u32; MAX_INLINE_PATCH_WORDS],
@@ -122,6 +118,7 @@ impl CallRetStackMode {
 struct ExitEmitter<'a> {
     words: &'a mut Vec<u32>,
     decoded: &'a DecodedSuperBlock,
+    #[cfg(target_arch = "arm64ec")]
     source: &'a dyn CodeSource,
     block_entries: &'a [BlockEntryLayout],
     frame: u32,
@@ -208,6 +205,7 @@ impl<'a> ExitEmitter<'a> {
             self.redirect(branch)?;
             return emit_runtime_exit(self.words, exit, self.decoded, self.frame);
         }
+        #[cfg(target_arch = "arm64ec")]
         if let Some(target) = native_target(exit, self.source) {
             self.redirect(branch)?;
             if exit.reason() == ExitReason::Call {
@@ -669,77 +667,85 @@ impl RuntimeStubs {
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let native_exit_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        if cfg!(target_arch = "arm64ec") {
+        #[cfg(target_arch = "arm64ec")]
+        {
             append_jit(&mut words, |writer| {
                 jit!(writer;
                     stp X(FLAG_PF), X(FLAG_AF), [sp, #HOST_NATIVE_FLAGS_SLOT * 8]
                 )
             })
             .unwrap_or_else(|_| unreachable!("native flag frame offset is encodable"));
+            emit_guest_fp_leave(&mut words)
+                .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+            emit_native_state_store(&mut words)
+                .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+            let no_continuation = words.len();
+            words.push(enc::cbz(1, 30, 0));
+            let resume_address = words.len();
+            words.push(enc::adr(ABI_SCRATCH.into(), 0));
+            words.push(enc::str_uoff(
+                1,
+                ABI_SCRATCH.into(),
+                31,
+                HOST_NATIVE_RESUME_SLOT as u32,
+            ));
+            let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
+            words.push(enc::add_imm(1, ABI_SCRATCH.into(), guest_rsp.into(), 8, 0));
+            words.push(enc::str_uoff(
+                1,
+                ABI_SCRATCH.into(),
+                31,
+                (HOST_NATIVE_RESUME_SLOT + 1) as u32,
+            ));
+            let to_native = words.len();
+            words.push(enc::b(0));
+            let clear_continuation = words.len();
+            words.push(enc::str_uoff(1, 31, 31, HOST_NATIVE_RESUME_SLOT as u32));
+            let native_tail = words.len();
+            words[no_continuation] = enc::tbz(
+                0,
+                0,
+                30,
+                branch19_delta(no_continuation, clear_continuation)
+                    .unwrap_or_else(|_| unreachable!("shared code is small")),
+            );
+            words[to_native] = enc::b(
+                branch_delta(to_native, native_tail)
+                    .unwrap_or_else(|_| unreachable!("shared code is small")),
+            );
+            emit_shared_tail(&mut words, GuestContextLayout::NATIVE_EXIT)
+                .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+            let native_resume = words.len();
+            words[resume_address] = enc::adr(
+                ABI_SCRATCH.into(),
+                adr_delta(resume_address, native_resume)
+                    .unwrap_or_else(|_| unreachable!("shared code is small")),
+            );
+            emit_guest_pf_af_load(&mut words)
+                .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+            emit_guest_fp_enter(&mut words, afp)
+                .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+            words.push(enc::br(TRANSFER_VALUE.into()));
         }
-        emit_guest_fp_leave(&mut words)
-            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
-        emit_native_state_store(&mut words)
-            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
-        let no_continuation = words.len();
-        words.push(enc::cbz(1, 30, 0));
-        let resume_address = words.len();
-        words.push(enc::adr(ABI_SCRATCH.into(), 0));
-        words.push(enc::str_uoff(
-            1,
-            ABI_SCRATCH.into(),
-            31,
-            HOST_NATIVE_RESUME_SLOT as u32,
-        ));
-        let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
-        words.push(enc::add_imm(1, ABI_SCRATCH.into(), guest_rsp.into(), 8, 0));
-        words.push(enc::str_uoff(
-            1,
-            ABI_SCRATCH.into(),
-            31,
-            (HOST_NATIVE_RESUME_SLOT + 1) as u32,
-        ));
-        let to_native = words.len();
-        words.push(enc::b(0));
-        let clear_continuation = words.len();
-        words.push(enc::str_uoff(1, 31, 31, HOST_NATIVE_RESUME_SLOT as u32));
-        let native_tail = words.len();
-        words[no_continuation] = enc::tbz(
-            0,
-            0,
-            30,
-            branch19_delta(no_continuation, clear_continuation)
-                .unwrap_or_else(|_| unreachable!("shared code is small")),
-        );
-        words[to_native] = enc::b(
-            branch_delta(to_native, native_tail)
-                .unwrap_or_else(|_| unreachable!("shared code is small")),
-        );
-        emit_shared_tail(&mut words, GuestContextLayout::NATIVE_EXIT)
-            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
-        let native_resume = words.len();
-        words[resume_address] = enc::adr(
-            ABI_SCRATCH.into(),
-            adr_delta(resume_address, native_resume)
-                .unwrap_or_else(|_| unreachable!("shared code is small")),
-        );
-        emit_guest_pf_af_load(&mut words)
-            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
-        emit_guest_fp_enter(&mut words, afp)
-            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
-        words.push(enc::br(TRANSFER_VALUE.into()));
+        #[cfg(not(target_arch = "arm64ec"))]
+        words.push(enc::brk(0));
         let native_leaf_return_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        words.push(enc::ldp_post(
-            1,
-            ABI_SCRATCH.into(),
-            TRANSFER_VALUE.into(),
-            CALLRET_SP.into(),
-            CALLRET_STEP,
-        ));
-        let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
-        words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
-        words.push(enc::br(TRANSFER_VALUE.into()));
+        #[cfg(target_arch = "arm64ec")]
+        {
+            words.push(enc::ldp_post(
+                1,
+                ABI_SCRATCH.into(),
+                TRANSFER_VALUE.into(),
+                CALLRET_SP.into(),
+                CALLRET_STEP,
+            ));
+            let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
+            words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
+            words.push(enc::br(TRANSFER_VALUE.into()));
+        }
+        #[cfg(not(target_arch = "arm64ec"))]
+        words.push(enc::brk(0));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
@@ -1003,6 +1009,8 @@ impl RuntimeAbi {
         callret_guard_pages: bool,
         source: &dyn CodeSource,
     ) -> Result<Aarch64CompileOutput, BackendError> {
+        #[cfg(not(target_arch = "arm64ec"))]
+        let _ = source;
         let CompiledCodeParts {
             mut words,
             mut storage,
@@ -1050,6 +1058,7 @@ impl RuntimeAbi {
         let pending_links = ExitEmitter {
             words: &mut words,
             decoded,
+            #[cfg(target_arch = "arm64ec")]
             source,
             block_entries: &block_entries,
             frame,
@@ -1337,6 +1346,7 @@ fn link_target(exit: CompiledExit) -> Option<u64> {
     }
 }
 
+#[cfg(target_arch = "arm64ec")]
 fn native_target(exit: CompiledExit, source: &dyn CodeSource) -> Option<u64> {
     let target = link_target(exit)?;
     (source.classify_static_target(target) == StaticTarget::Native).then_some(target)
@@ -1741,6 +1751,7 @@ fn emit_runtime_exit(
     emit_shared_tail(words, GuestContextLayout::JIT_RETURN_ENTRY)
 }
 
+#[cfg(target_arch = "arm64ec")]
 fn emit_native_exit(words: &mut Vec<u32>, target: u64, frame: u32) -> Result<(), BackendError> {
     emit_exit_prefix(words, frame);
     emit_u64(words, TRANSFER_VALUE, target);
@@ -2292,6 +2303,7 @@ fn emit_guest_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     Ok(())
 }
 
+#[cfg(target_arch = "arm64ec")]
 fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         0,
@@ -2343,6 +2355,7 @@ fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     emit_guest_flags_store(words)
 }
 
+#[cfg(target_arch = "arm64ec")]
 fn emit_native_state_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
     words.push(enc::str_uoff(
@@ -2606,4 +2619,18 @@ fn gpr(index: u8) -> Gpr {
 fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> {
     RegisterSet::from_bits(bits)
         .unwrap_or_else(|| unreachable!("runtime ABI register mask matches its class"))
+}
+
+#[cfg(all(test, not(target_arch = "arm64ec")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ec_native_entries_trap_without_touching_the_host_frame() {
+        let stubs = RuntimeStubs::new(HostFeatures::empty());
+        let exit = stubs.native_exit_offset as usize / 4;
+        let leaf_return = stubs.native_leaf_return_offset as usize / 4;
+        assert_eq!(stubs.words[exit], enc::brk(0));
+        assert_eq!(stubs.words[leaf_return], enc::brk(0));
+    }
 }
