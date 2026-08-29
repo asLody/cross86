@@ -6,8 +6,10 @@ use runtime::telemetry::Cross86Telemetry;
 use crate::abi::{
     CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
     CONTEXT_FLAGS, CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_MXCSR_COPY, CONTEXT_SS,
-    CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    X64ReturnInstr, cross86_arm64ec_enter, cross86_arm64ec_resume, current_cpu_area, current_teb,
+    CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea, EMULATOR_DATA_ENTER,
+    EMULATOR_DATA_GUEST_CONTEXT, EMULATOR_DATA_RESUME, EMULATOR_DATA_THREAD_STATE, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, X64ReturnInstr, cross86_arm64ec_enter, cross86_arm64ec_resume,
+    current_cpu_area, current_teb,
 };
 use crate::cpu::SystemCpuInformation;
 use crate::memory_events::{self, EventKind, MemoryRange};
@@ -84,10 +86,13 @@ pub extern "system" fn ThreadInit() -> i32 {
     cpu_area.emulator_stack_limit = stack as u64;
     cpu_area.emulator_stack_base = stack as u64 + EMULATOR_STACK_SIZE as u64;
     let state = unsafe { &mut *state.cast::<thread::ThreadState>() };
-    cpu_area.emulator_data[0] = (&mut state.context as *mut runtime::context::GuestContext).cast();
-    cpu_area.emulator_data[1] = state as *mut thread::ThreadState as *mut c_void;
-    cpu_area.emulator_data[2] = cross86_arm64ec_enter as *const () as *mut c_void;
-    cpu_area.emulator_data[3] = cross86_arm64ec_resume as *const () as *mut c_void;
+    cpu_area.emulator_data[EMULATOR_DATA_GUEST_CONTEXT] =
+        (&mut state.context as *mut runtime::context::GuestContext).cast();
+    cpu_area.emulator_data[EMULATOR_DATA_THREAD_STATE] =
+        state as *mut thread::ThreadState as *mut c_void;
+    cpu_area.emulator_data[EMULATOR_DATA_ENTER] = cross86_arm64ec_enter as *const () as *mut c_void;
+    cpu_area.emulator_data[EMULATOR_DATA_RESUME] =
+        cross86_arm64ec_resume as *const () as *mut c_void;
     cpu_area.emulator_data_inline = 0;
     cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
 

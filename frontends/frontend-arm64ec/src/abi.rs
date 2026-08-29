@@ -9,6 +9,13 @@ use crate::ntdll;
 
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
+const TEB_PEB_OFFSET: usize = 0x60;
+const TEB_CPU_AREA_OFFSET: usize = 0x1788;
+const PEB_EC_BITMAP_OFFSET: usize = 0x368;
+pub const EMULATOR_DATA_GUEST_CONTEXT: usize = 0;
+pub const EMULATOR_DATA_THREAD_STATE: usize = 1;
+pub const EMULATOR_DATA_ENTER: usize = 2;
+pub const EMULATOR_DATA_RESUME: usize = 3;
 
 const _: () = {
     assert!(GuestContextLayout::GPR_BASE == 0x180);
@@ -313,7 +320,7 @@ fn ec_bitmap() -> Option<*const u64> {
     if peb.is_null() {
         return None;
     }
-    let bitmap = unsafe { peb.add(0x368).cast::<*const u64>().read() };
+    let bitmap = unsafe { peb.add(PEB_EC_BITMAP_OFFSET).cast::<*const u64>().read() };
     (!bitmap.is_null()).then_some(bitmap)
 }
 
@@ -335,7 +342,7 @@ pub fn current_peb() -> *mut c_void {
     unsafe {
         current_teb()
             .cast::<u8>()
-            .add(0x60)
+            .add(TEB_PEB_OFFSET)
             .cast::<*mut c_void>()
             .read()
     }
@@ -346,7 +353,7 @@ pub fn current_cpu_area() -> *mut CpuArea {
     unsafe {
         current_teb()
             .cast::<u8>()
-            .add(0x1788)
+            .add(TEB_CPU_AREA_OFFSET)
             .cast::<*mut CpuArea>()
             .read()
     }

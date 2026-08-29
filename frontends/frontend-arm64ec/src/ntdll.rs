@@ -54,6 +54,8 @@ const STATUS_BUFFER_TOO_SMALL: i32 = 0xc000_0023_u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xc000_000f_u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xc000_0034_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xc000_003a_u32 as i32;
+const PEB_LDR_OFFSET: usize = 0x18;
+const LDR_LOAD_ORDER_LIST_OFFSET: usize = 0x10;
 
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
@@ -1240,20 +1242,20 @@ pub fn module() -> *mut c_void {
     if peb.is_null() {
         return ptr::null_mut();
     }
-    let loader = unsafe { peb.add(0x18).cast::<*const u8>().read() };
+    let loader = unsafe { peb.add(PEB_LDR_OFFSET).cast::<*const u8>().read() };
     if loader.is_null() {
         return ptr::null_mut();
     }
-    let head = unsafe { loader.add(0x10).cast::<ListEntry>() };
+    let head = unsafe { loader.add(LDR_LOAD_ORDER_LIST_OFFSET).cast::<ListEntry>() };
     let mut link = unsafe { (*head).next };
     for _ in 0..64 {
         if link.is_null() || core::ptr::eq(link, head) {
             break;
         }
-        let entry = link.cast::<u8>();
-        let name = unsafe { &*entry.add(0x58).cast::<UnicodeString>() };
+        let entry = link.cast::<LdrDataTableEntry>();
+        let name = unsafe { &(*entry).base_dll_name };
         if unicode_name_eq(name, b"ntdll.dll") {
-            return unsafe { entry.add(0x30).cast::<*mut c_void>().read() };
+            return unsafe { (*entry).dll_base };
         }
         link = unsafe { (*link).next };
     }

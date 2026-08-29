@@ -13,8 +13,8 @@ use runtime::ret_cache::RET_CACHE_NATIVE_TARGET_TAG;
 use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
-    Arm64EcContext, CONTEXT_RIP, CodeTarget, CpuArea, DispatchTarget, EntryFrame,
-    classify_code_target, current_cpu_area, resolve_entry_target,
+    Arm64EcContext, CONTEXT_RIP, CodeTarget, CpuArea, DispatchTarget, EMULATOR_DATA_THREAD_STATE,
+    EntryFrame, classify_code_target, current_cpu_area, resolve_entry_target,
 };
 use crate::context_bridge::{self, TF};
 use crate::exception;
@@ -556,14 +556,18 @@ impl Drop for CallbackGuard {
 
 pub unsafe fn from_cpu_area<'a>(cpu_area: *mut CpuArea) -> Option<&'a mut ThreadState> {
     let cpu_area = unsafe { cpu_area.as_mut()? };
-    unsafe { cpu_area.emulator_data[1].cast::<ThreadState>().as_mut() }
+    unsafe {
+        cpu_area.emulator_data[EMULATOR_DATA_THREAD_STATE]
+            .cast::<ThreadState>()
+            .as_mut()
+    }
 }
 
 pub(crate) unsafe fn events_from_cpu_area<'a>(
     cpu_area: *mut CpuArea,
 ) -> Option<&'a mut ThreadEvents> {
     let cpu_area = unsafe { cpu_area.as_ref()? };
-    let state = cpu_area.emulator_data[1].cast::<ThreadState>();
+    let state = cpu_area.emulator_data[EMULATOR_DATA_THREAD_STATE].cast::<ThreadState>();
     if state.is_null() {
         return None;
     }
