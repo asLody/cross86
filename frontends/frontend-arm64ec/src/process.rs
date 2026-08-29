@@ -8,8 +8,6 @@ use backend_aarch64::{
     Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
-use runtime::compile::TranslationContext;
-use runtime::frontend::GuestMode;
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 use translator_config::{
@@ -79,11 +77,6 @@ pub fn initialize() -> &'static Process {
             backend = backend.with_compile_observer(observer);
         }
         let backend = Arc::new(backend);
-        let artifact_cache = config
-            .shared_code_cache
-            .then(|| backend.cache_namespace(GuestMode::X86_64, TranslationContext::BASELINE))
-            .flatten()
-            .and_then(|_| crate::cache_service::connect());
         let code_heap = CodeHeap::new(config.code_heap, platform);
         let mut engine = Engine::new(
             Arc::clone(&backend),
@@ -91,9 +84,6 @@ pub fn initialize() -> &'static Process {
             config.engine,
             code_heap,
         );
-        if let Some(cache) = artifact_cache {
-            engine = engine.with_artifact_cache(Arc::new(cache));
-        }
         engine.set_cpuid_helper(cross86_cpuid_helper);
         let cpuid = CpuidTable::new(features, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);

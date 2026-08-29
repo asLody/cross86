@@ -9,7 +9,7 @@ use runtime::code::{
 use runtime::execution::{ExitTag, LinkExit};
 use runtime::sync::SpinMutex;
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingLink {
     pub(crate) site_offset: u32,
     pub(crate) patch_offset: u32,

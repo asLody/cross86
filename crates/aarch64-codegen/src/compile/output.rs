@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use serde::{Deserialize, Serialize};
 
 use aarch64_ir::{ExitReason, FlagArithmetic, FlagMask, MemoryAccess, ShiftType, StateSlot, Type};
 
@@ -24,7 +23,6 @@ pub struct CompiledCode {
     pub(super) recovery_values: Vec<CompiledRecoveryValue>,
     pub(super) flag_recipes: Vec<CompiledFlags>,
     pub(super) recovery_immediates: Vec<RecoveryImmediate>,
-    pub(super) guest_address_slots: Vec<GuestAddressSlot>,
     pub(super) source_map: CompiledSourceMap,
     pub(super) timing: Option<CodegenTiming>,
 }
@@ -116,7 +114,6 @@ impl CompiledCode {
             recovery_values: self.recovery_values,
             flag_recipes: self.flag_recipes,
             recovery_immediates: self.recovery_immediates,
-            guest_address_slots: self.guest_address_slots,
             source_map: self.source_map,
         }
     }
@@ -139,16 +136,7 @@ pub struct CompiledCodeParts {
     pub recovery_values: Vec<CompiledRecoveryValue>,
     pub flag_recipes: Vec<CompiledFlags>,
     pub recovery_immediates: Vec<RecoveryImmediate>,
-    pub guest_address_slots: Vec<GuestAddressSlot>,
     pub source_map: CompiledSourceMap,
-}
-
-/// Fixed move-wide sequence that carries an address from the guest image.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct GuestAddressSlot {
-    pub word_offset: u32,
-    pub register: u8,
-    pub guest_address: u64,
 }
 
 /// Initialized storage retained behind a truncated machine-code vector.
@@ -170,11 +158,6 @@ impl CodeBufferState {
             initialized_words: words.len(),
             allocation: words.as_ptr() as usize,
         }
-    }
-
-    #[must_use]
-    pub fn for_loaded_code(words: &[u32]) -> Self {
-        Self::new(words)
     }
 
     pub fn update(&mut self, words: &[u32]) {
@@ -236,7 +219,7 @@ impl CompiledBlockEntry {
 }
 
 /// Precise guest instruction boundary in generated code.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CompiledStatepoint {
     pub(super) guest_ip: u64,
     pub(super) word_offset: u32,
@@ -302,17 +285,6 @@ impl CompiledStatepoint {
         self.guest_ip
     }
 
-    pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
-        let Some(offset) = self.guest_ip.checked_sub(old_base) else {
-            return false;
-        };
-        let Some(guest_ip) = new_base.checked_add(offset) else {
-            return false;
-        };
-        self.guest_ip = guest_ip;
-        true
-    }
-
     #[must_use]
     pub fn flags(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
         self.flags.resolve(recipes)
@@ -325,7 +297,7 @@ impl CompiledStatepoint {
 }
 
 /// Allocated guest state value associated with one precise statepoint.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CompiledRecoveryValue {
     word_offset: u32,
     slot: StateSlot,
@@ -358,7 +330,7 @@ impl CompiledRecoveryValue {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct CompiledFlagRef(u32);
 
@@ -413,11 +385,11 @@ impl CompiledFlagRef {
 }
 
 /// Scalar source read from a signal frame or the compiled spill area.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct RecoveryScalar(u64);
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryImmediate {
     value: u64,
     ty: Type,
@@ -538,7 +510,7 @@ impl RecoveryScalar {
 }
 
 /// Cold-path arithmetic flag computation for one precise statepoint.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompiledFlags {
     Native {
         carry_inverted: bool,
@@ -592,7 +564,7 @@ pub enum CompiledFlags {
 }
 
 /// Native arithmetic flags saved before a multi-step faultable instruction.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct CompiledFlagSnapshot(u8);
 
@@ -661,7 +633,7 @@ pub enum CompiledExitTarget {
     Register(Gpr),
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CompiledFault {
     pub(super) word_offset: u32,
     pub(super) guest_ip: u64,
@@ -677,17 +649,6 @@ impl CompiledFault {
     #[must_use]
     pub const fn guest_ip(self) -> u64 {
         self.guest_ip
-    }
-
-    pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
-        let Some(offset) = self.guest_ip.checked_sub(old_base) else {
-            return false;
-        };
-        let Some(guest_ip) = new_base.checked_add(offset) else {
-            return false;
-        };
-        self.guest_ip = guest_ip;
-        true
     }
 
     #[must_use]
@@ -706,7 +667,7 @@ impl CompiledFault {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompiledFaultKind {
     Memory(CompiledMemoryFault),
     FloatingPoint { active: Gpr },
@@ -714,7 +675,7 @@ pub enum CompiledFaultKind {
     Trap(aarch64_ir::TrapKind),
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CompiledMemoryFault {
     access: MemoryAccess,
     attributes: u8,
@@ -763,7 +724,7 @@ impl CompiledMemoryFault {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MemoryAccessKind {
     Load,
     Store,
@@ -848,7 +809,6 @@ pub(super) struct Emission {
     pub(super) recovery_values: Vec<CompiledRecoveryValue>,
     pub(super) flag_recipes: Vec<CompiledFlags>,
     pub(super) recovery_immediates: Vec<RecoveryImmediate>,
-    pub(super) guest_address_slots: Vec<GuestAddressSlot>,
     pub(super) source_map: CompiledSourceMap,
 }
 
@@ -883,7 +843,6 @@ impl Emission {
             recovery_values: self.recovery_values,
             flag_recipes: self.flag_recipes,
             recovery_immediates: self.recovery_immediates,
-            guest_address_slots: self.guest_address_slots,
             source_map: self.source_map,
             timing,
         }

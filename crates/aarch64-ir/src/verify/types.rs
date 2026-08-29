@@ -52,7 +52,6 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
             Opcode::Immediate => {
                 result_types(0).is_some_and(|ty| ty.is_integer() || ty.is_address())
             }
-            Opcode::GuestAddress => result_types(0) == Some(Type::I64),
             Opcode::Copy | Opcode::Not | Opcode::Neg => operand_types(0) == result_types(0),
             Opcode::ByteSwap
             | Opcode::BitScanForward

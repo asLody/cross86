@@ -4,7 +4,6 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use code_cache::SharedWriter;
 use runtime::code::CodeHeapPlatform;
 use runtime::memory::{MemoryPerms, SmcPlatform};
 
@@ -33,9 +32,6 @@ const PROCESS_HARDWARE_TSO_INFORMATION_CLASS: u32 = 2000;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
 const MEM_EXTENDED_PARAMETER_EC_CODE: u64 = 0x40;
 const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
-const STATUS_INVALID_CID: i32 = 0xc000_000b_u32 as i32;
-const STATUS_PROCESS_IS_TERMINATING: i32 = 0xc000_010a_u32 as i32;
-const STATUS_TIMEOUT: i32 = 0x0000_0102;
 const STATUS_UNSUCCESSFUL: i32 = 0xc000_0001_u32 as i32;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_SHARE_READ: u32 = 0x01;
@@ -471,87 +467,6 @@ pub(crate) fn spawn_thread(
     }
     close_handle(thread);
     true
-}
-
-pub(crate) fn current_cache_writer() -> SharedWriter {
-    query_process_writer(CURRENT_PROCESS).unwrap_or_default()
-}
-
-pub(crate) fn cache_writer_is_alive(writer: SharedWriter) -> bool {
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    if writer == SharedWriter::default() {
-        return true;
-    }
-    let attributes = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: ptr::null_mut(),
-        object_name: ptr::null(),
-        attributes: 0,
-        security_descriptor: ptr::null_mut(),
-        security_quality_of_service: ptr::null_mut(),
-    };
-    let client = ClientId {
-        process: writer.process as usize as *mut c_void,
-        thread: ptr::null_mut(),
-    };
-    let mut process = ptr::null_mut();
-    let status = unsafe {
-        NtOpenProcess(
-            &mut process,
-            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            &attributes,
-            &client,
-        )
-    };
-    if status < 0 || process.is_null() {
-        return !matches!(status, STATUS_INVALID_CID | STATUS_PROCESS_IS_TERMINATING);
-    }
-    let process = OwnedHandle(process);
-    if query_process_writer(process.raw()).is_some_and(|current| current != writer) {
-        return false;
-    }
-    let no_wait = 0_i64;
-    let status = unsafe { NtWaitForSingleObject(process.raw(), 0, &no_wait) };
-    status == STATUS_TIMEOUT || status < 0
-}
-
-fn query_process_writer(process: *mut c_void) -> Option<SharedWriter> {
-    const PROCESS_BASIC_INFORMATION: u32 = 0;
-    const PROCESS_TIMES: u32 = 4;
-
-    let mut basic = core::mem::MaybeUninit::<ProcessBasicInformation>::uninit();
-    let status = unsafe {
-        NtQueryInformationProcess(
-            process,
-            PROCESS_BASIC_INFORMATION,
-            basic.as_mut_ptr().cast(),
-            size_of::<ProcessBasicInformation>() as u32,
-            ptr::null_mut(),
-        )
-    };
-    if status < 0 {
-        return None;
-    }
-    let mut times = core::mem::MaybeUninit::<ProcessTimes>::uninit();
-    let status = unsafe {
-        NtQueryInformationProcess(
-            process,
-            PROCESS_TIMES,
-            times.as_mut_ptr().cast(),
-            size_of::<ProcessTimes>() as u32,
-            ptr::null_mut(),
-        )
-    };
-    if status < 0 {
-        return None;
-    }
-    let basic = unsafe { basic.assume_init() };
-    let times = unsafe { times.assume_init() };
-    Some(SharedWriter {
-        process: basic.process_id as u64,
-        started: times.created as u64,
-    })
 }
 
 pub(crate) fn current_session_id() -> Option<u32> {
@@ -1097,26 +1012,6 @@ struct ObjectBasicInformation {
 struct ClientId {
     process: *mut c_void,
     thread: *mut c_void,
-}
-
-#[repr(C)]
-struct ProcessBasicInformation {
-    _exit_status: i32,
-    _padding0: u32,
-    _peb: *mut c_void,
-    _affinity_mask: usize,
-    _base_priority: i32,
-    _padding1: u32,
-    process_id: usize,
-    _parent_process_id: usize,
-}
-
-#[repr(C)]
-struct ProcessTimes {
-    created: i64,
-    _exited: i64,
-    _kernel: i64,
-    _user: i64,
 }
 
 #[repr(C)]
@@ -2120,12 +2015,6 @@ unsafe extern "system" {
         source: *const c_void,
         size: usize,
         written: *mut usize,
-    ) -> i32;
-    fn NtOpenProcess(
-        process: *mut *mut c_void,
-        desired_access: u32,
-        object_attributes: *const ObjectAttributes,
-        client_id: *const ClientId,
     ) -> i32;
     fn NtQueryInformationProcess(
         process: *mut c_void,

@@ -331,7 +331,7 @@ impl StringCompareAccess {
 }
 
 /// Width of a semantic memory access.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum AccessSize {
     Byte,
@@ -370,7 +370,7 @@ impl AccessSize {
 }
 
 /// Alignment known while translating an access.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Alignment {
     Unknown,
     Known(u8),
@@ -396,7 +396,7 @@ impl Alignment {
 }
 
 /// Fault delivery required by a memory access.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum FaultMode {
     Infallible,
@@ -404,7 +404,7 @@ pub enum FaultMode {
 }
 
 /// Restart point used if a memory access faults.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum RestartMode {
     None,
@@ -412,7 +412,7 @@ pub enum RestartMode {
 }
 
 /// Cache allocation policy requested by a memory operation.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum CachePolicy {
     Temporal,
@@ -420,7 +420,7 @@ pub enum CachePolicy {
 }
 
 /// Complete semantic contract for one load or store.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub struct MemoryAccess {
     size: AccessSize,
     alignment: Alignment,

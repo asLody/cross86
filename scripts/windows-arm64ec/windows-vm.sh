@@ -7,11 +7,8 @@ toolchain="${LLVM_MINGW_ROOT:-}"
 profile="${CROSS86_WINDOWS_PROFILE:-release-dev}"
 remote_root="${CROSS86_WINDOWS_ROOT:-C:\\cross86}"
 remote_dll="$remote_root\\xtajit64se.dll"
-remote_service="$remote_root\\cross86-cache-service.exe"
 system_dll='C:\Windows\System32\cross86jit64se.dll'
-system_service='C:\Windows\System32\cross86-cache-service.exe'
 local_dll="$root/target/arm64ec-pc-windows-msvc/$profile/xtajit64se.dll"
-local_service="$root/target/arm64ec-pc-windows-msvc/$profile/cross86-cache-service.exe"
 
 require_vm() {
   [[ -n "$vm" ]] || {
@@ -62,28 +59,16 @@ push() {
     echo "missing $local_dll; run '$0 build' first" >&2
     exit 1
   }
-  [[ -f "$local_service" ]] || {
-    echo "missing $local_service; run '$0 build' first" >&2
-    exit 1
-  }
   push_file "$local_dll"
-  push_file "$local_service"
 }
 
 install() {
   ps "\
-    Get-Process -Name 'cross86-cache-service' -ErrorAction SilentlyContinue | Stop-Process -Force; \
     Copy-Item -Force '$remote_dll' '$system_dll'; \
-    Copy-Item -Force '$remote_service' '$system_service'; \
     \$source = (Get-FileHash '$remote_dll').Hash; \
     \$installed = (Get-FileHash '$system_dll').Hash; \
     if (\$source -ne \$installed) { throw 'installed DLL hash mismatch' }; \
-    \$serviceSource = (Get-FileHash '$remote_service').Hash; \
-    \$serviceInstalled = (Get-FileHash '$system_service').Hash; \
-    if (\$serviceSource -ne \$serviceInstalled) { throw 'installed service hash mismatch' }; \
-    Start-Process -WindowStyle Hidden '$system_service'; \
-    Write-Output ('DLL=' + \$installed); \
-    Write-Output ('SERVICE=' + \$serviceInstalled)"
+    Write-Output ('DLL=' + \$installed)"
 }
 
 map_image() {
@@ -194,7 +179,7 @@ case "$command" in
     ps "\
       Remove-Item -Force -ErrorAction SilentlyContinue '$remote_root\\setup.log'; \
       \$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru \
-        -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"$remote_root\\windows-setup.ps1\" -Root \"$remote_root\" -Translator \"$remote_dll\" -CacheService \"$remote_service\"'; \
+        -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"$remote_root\\windows-setup.ps1\" -Root \"$remote_root\" -Translator \"$remote_dll\"'; \
       Get-Content -ErrorAction SilentlyContinue '$remote_root\\setup.log'; \
       if (\$p.ExitCode -ne 0) { throw ('VM setup exited ' + \$p.ExitCode) }"
     ps "if (!(Test-Path '$remote_root\\.cross86-ready')) { throw 'VM setup did not complete' }; Get-Content '$remote_root\\.cross86-ready'"

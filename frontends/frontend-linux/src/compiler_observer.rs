@@ -10,7 +10,6 @@ use backend_aarch64::{CompileObserver, CompileRecord};
 use runtime::compile::CompileOutput;
 use runtime::frontend::GuestMode;
 use runtime::sync::SpinMutex;
-use runtime::telemetry::Cross86Telemetry;
 use translation_trace::{
     BackendConfig, CodeMapping, CompileRequest as TraceRequest, FrameEncoder, SourceLocationRef,
     TraceHeader, UnitMetrics, UnitRef,
@@ -71,9 +70,6 @@ pub(crate) fn new(
     map: bool,
     trace_path: Option<Vec<u8>>,
 ) -> Arc<dyn CompileObserver> {
-    if stats {
-        Cross86Telemetry.set_enabled(true);
-    }
     let map_fd = if map {
         let path = perf_map_path();
         let _ = hostcalls::unlinkat(crate::abi::AT_FDCWD, &path, 0);
@@ -494,39 +490,6 @@ impl CompilerObserver {
             self.allocation.load(Ordering::Relaxed),
             self.emission.load(Ordering::Relaxed),
             self.abi.load(Ordering::Relaxed),
-        );
-        let _ = writeln!(
-            text,
-            "cross86 cache stats: lookups={} hits={} leases={} unavailable={} range_rejections={} source_mismatches={} decode_failures={} image_hits={} image_scans={} image_unavailable={} image_bytes_hashed={}",
-            Cross86Telemetry
-                .artifact_lookup_attempts
-                .load(Ordering::Relaxed),
-            Cross86Telemetry.artifact_hits.load(Ordering::Relaxed),
-            Cross86Telemetry.artifact_leases.load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_unavailable
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_range_rejections
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_source_mismatches
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_decode_failures
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_image_cache_hits
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_image_scans
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_image_unavailable
-                .load(Ordering::Relaxed),
-            Cross86Telemetry
-                .artifact_image_bytes_hashed
-                .load(Ordering::Relaxed),
         );
         let _ = hostcalls::write_all(2, text.as_bytes());
     }

@@ -1,7 +1,6 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use alloc::{boxed::Box, sync::Arc};
 
-use crate::artifact_cache::ArtifactCache;
 use crate::backend::{
     Backend, CacheDomain, CompileRequest, Frontend, GuestMode, TranslationContext,
 };
@@ -231,7 +230,6 @@ pub struct Engine<B, F> {
     ret_caches: SpinMutex<Vec<usize>>,
     callret_stacks: SpinMutex<Vec<CallRetStackHandle>>,
     helpers: HelperTable,
-    artifact_cache: Option<Arc<dyn ArtifactCache>>,
 }
 
 #[derive(Debug)]
@@ -276,14 +274,7 @@ impl<B, F> Engine<B, F> {
             ret_caches: SpinMutex::new(Vec::new()),
             callret_stacks: SpinMutex::new(Vec::new()),
             helpers: HelperTable::default(),
-            artifact_cache: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_artifact_cache(mut self, cache: Arc<dyn ArtifactCache>) -> Self {
-        self.artifact_cache = Some(cache);
-        self
     }
 
     pub fn publish_auxiliary_code(&self, words: &[u32]) -> Result<u64, CodeHeapError> {

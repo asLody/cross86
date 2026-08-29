@@ -26,8 +26,7 @@ use super::allocation::Allocation;
 use super::layout::Layout;
 use super::output::{
     CompiledAtomicSlowPath, CompiledBlockEntry, CompiledFault, CompiledFlags,
-    CompiledRecoveryValue, CompiledStatepoint, CompiledTsoPatch, Emission, GuestAddressSlot,
-    RecoveryImmediate,
+    CompiledRecoveryValue, CompiledStatepoint, CompiledTsoPatch, Emission, RecoveryImmediate,
 };
 use super::source_map::SourceMapBuilder;
 use super::{
@@ -88,7 +87,6 @@ struct EmissionMetadata {
     recovery_values: Vec<CompiledRecoveryValue>,
     flag_recipes: Vec<CompiledFlags>,
     recovery_immediates: Vec<RecoveryImmediate>,
-    guest_address_slots: Vec<GuestAddressSlot>,
     source_map: SourceMapBuilder,
 }
 
@@ -102,7 +100,6 @@ impl EmissionMetadata {
             recovery_values: Vec::new(),
             flag_recipes: Vec::new(),
             recovery_immediates: Vec::new(),
-            guest_address_slots: Vec::new(),
             source_map: SourceMapBuilder::with_capacity(
                 superblock.mode(),
                 superblock.source_count().min(16),
@@ -129,7 +126,6 @@ impl EmissionMetadata {
             recovery_values: self.recovery_values,
             flag_recipes: self.flag_recipes,
             recovery_immediates: self.recovery_immediates,
-            guest_address_slots: self.guest_address_slots,
             source_map: self.source_map.finish(),
         }
     }

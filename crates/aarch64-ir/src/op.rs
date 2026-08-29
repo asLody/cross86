@@ -1391,7 +1391,7 @@ impl AuxValue for IntegerSize {
 }
 
 /// AArch64 shifted-register modifier.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum ShiftType {
     Lsl,
@@ -1567,7 +1567,7 @@ impl AuxValue for CarryDomain {
 }
 
 /// Compact set of x86 arithmetic flags used by partial flag updates.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub struct FlagMask(u8);
 
@@ -1743,12 +1743,6 @@ aarch64_ir_macros::define_ops! {
     #[typevar(T: I8 | I16 | I32 | I64 | Address32 | Address64)]
     #[aux(value: u64)]
     Immediate() -> (value: T);
-
-    // Address derived from a guest executable image. Shared-code artifacts
-    // retain this distinction so another process can adjust for its load base.
-    #[pure]
-    #[aux(address: u64)]
-    GuestAddress() -> (value: I64);
 
     #[pure]
     Copy(input) -> (value);

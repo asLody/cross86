@@ -29,7 +29,7 @@ impl Edge {
 }
 
 /// Reason translated execution leaves a superblock.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TrapKind {
     DivideError,
     Breakpoint,
@@ -42,7 +42,7 @@ pub enum TrapKind {
     GeneralProtection { error_code: u16 },
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum X87Exception {
     Invalid,

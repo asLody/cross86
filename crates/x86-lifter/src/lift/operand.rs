@@ -258,19 +258,6 @@ impl Destination {
 }
 
 impl LiftCtx<'_, '_> {
-    pub(super) fn guest_address_as(
-        &mut self,
-        address: u64,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        let address = self.block.guest_address(self.source, address)?;
-        match ty {
-            Type::I64 => Ok(address),
-            Type::I16 | Type::I32 => Ok(self.block.truncate(self.source, address, ty)?),
-            _ => Err(LiftError::UnsupportedType(ty)),
-        }
-    }
-
     pub(super) fn check_simd_alignment(&mut self) -> Result<(), LiftError> {
         if !self.strict_simd_alignment {
             return Ok(());
@@ -420,8 +407,8 @@ impl LiftCtx<'_, '_> {
             _ => address_ty,
         };
         if self.inst.is_ip_rel_memory_operand() {
-            let value = self.guest_address_as(self.inst.ip_rel_memory_address(), ty)?;
-            return Ok((value, ty));
+            let value = address_constant(self.inst.ip_rel_memory_address(), ty);
+            return Ok((self.block.immediate(self.source, ty, value)?, ty));
         }
 
         let mut value = None;

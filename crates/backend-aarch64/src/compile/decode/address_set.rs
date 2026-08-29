@@ -47,10 +47,6 @@ impl AddressSet {
         self.values.is_empty()
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.values.len()
-    }
-
     fn search(&self, value: u64) -> Result<usize, usize> {
         self.values
             .binary_search_by(|candidate| value.cmp(candidate))

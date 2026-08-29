@@ -4,14 +4,12 @@
 
 extern crate alloc;
 
-pub mod artifact_cache;
 mod backend;
 mod block;
 mod cache;
 pub mod callret;
 pub mod code;
 mod code_heap;
-mod code_owner;
 mod code_pos;
 pub mod compile;
 pub mod context;

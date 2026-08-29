@@ -1,4 +1,5 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -22,11 +23,10 @@ const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const BUCKET_COUNT: usize = 4096;
 const BUCKET_MASK: usize = BUCKET_COUNT - 1;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExceptionMetadata {
-    pub recovery: Arc<RecoveryMetadata>,
-    pub atomic_slow_paths: Arc<Vec<AtomicSlowPath>>,
-    pub tso_patches: Arc<Vec<TsoPatch>>,
+    pub recovery: RecoveryMetadata,
+    pub atomic_slow_paths: Vec<AtomicSlowPath>,
+    pub tso_patches: Vec<TsoPatch>,
 }
 
 #[derive(Debug)]
@@ -48,11 +48,11 @@ impl ExceptionTable {
     }
 
     pub(crate) fn publish(&self, host_entry: u64, metadata: ExceptionMetadata) {
-        let Some(recovery) = RecoveryBlock::new(host_entry, Arc::clone(&metadata.recovery)) else {
+        let Some(recovery) = RecoveryBlock::new(host_entry, metadata.recovery) else {
             return;
         };
         let mut sites = Vec::with_capacity(metadata.tso_patches.len());
-        for patch in metadata.tso_patches.iter().cloned() {
+        for patch in metadata.tso_patches {
             let Some(site) = TsoSite::new(host_entry, patch) else {
                 continue;
             };
@@ -66,7 +66,7 @@ impl ExceptionTable {
             }
         }
         let mut atomic_sites = Vec::with_capacity(metadata.atomic_slow_paths.len());
-        for slow_path in metadata.atomic_slow_paths.iter().cloned() {
+        for slow_path in metadata.atomic_slow_paths {
             let Some(site) = AtomicSite::new(host_entry, slow_path) else {
                 continue;
             };
