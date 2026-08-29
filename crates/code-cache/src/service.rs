@@ -146,6 +146,62 @@ mod batch_service_tests {
         assert!(consumer_worker.join().is_ok());
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn resident_archive_survives_later_publications() {
+        let root = std::env::temp_dir().join(format!(
+            "cross86-cache-resident-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let service = Arc::new(
+            CacheService::new(ServiceConfig::new(&root))
+                .unwrap_or_else(|error| panic!("create cache service: {error}")),
+        );
+        let first_key = key(0x100);
+        let second_key = key(0x200);
+        let namespace = first_key.namespace.digest();
+        let first = artifact(first_key, 1);
+        let second = artifact(second_key, 2);
+        let (mut client, worker) = connect(&service, namespace);
+
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: first_key,
+                artifact_digest: Digest::hash(&first),
+                artifact: first,
+            }])
+            .unwrap_or_else(|error| panic!("publish first artifact: {error}"));
+        let before = match client
+            .lookup_image(first_key.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup first archive: {error}"))
+        {
+            ImageLookup::Archive(archive) => archive,
+            other => panic!("expected first archive, got {other:?}"),
+        };
+
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: second_key,
+                artifact_digest: Digest::hash(&second),
+                artifact: second,
+            }])
+            .unwrap_or_else(|error| panic!("publish second artifact: {error}"));
+        let after = match client
+            .lookup_image(first_key.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup resident archive: {error}"))
+        {
+            ImageLookup::Archive(archive) => archive,
+            other => panic!("expected resident archive, got {other:?}"),
+        };
+
+        assert_eq!(after.archive_digest, before.archive_digest);
+        assert_eq!(after.location, before.location);
+        client.disconnect();
+        drop(client);
+        assert!(worker.join().is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 impl ServiceConfig {
@@ -1030,15 +1086,6 @@ impl CacheService {
             namespace,
             artifact: key_digest,
         };
-        let archive_key = ImageArchiveKey {
-            namespace,
-            image: request.key.image,
-        };
-        let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lock_unpoisoned(&self.image_archives).remove(&archive_key);
-        drop(_archive_lock);
 
         let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
         {
