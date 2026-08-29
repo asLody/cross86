@@ -375,6 +375,24 @@ fn gather_with_known_full_mask_omits_lane_tests() {
 }
 
 #[test]
+fn rounded_word_multiply_uses_native_vector_instruction() {
+    let output = compile(&[
+        0xc4, 0xe2, 0x75, 0x0b, 0xc2, // vpmulhrsw ymm0,ymm1,ymm2
+        0xc3, // ret
+    ]);
+    const VECTOR_REGISTERS: u32 = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let rounded_multiply = enc::sqrdmulh_vec(1, 1, 0, 0, 0) & !VECTOR_REGISTERS;
+    assert_eq!(
+        output
+            .code_words()
+            .iter()
+            .filter(|word| **word & !VECTOR_REGISTERS == rounded_multiply)
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn cacheable_compilation_records_fixed_guest_address_slots() {
     let bytes = [0x0f, 0x0b]; // ud2
     let compact = compile(&bytes);
