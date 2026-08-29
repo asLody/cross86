@@ -469,7 +469,6 @@ fn record_invalidation(requests: &AtomicU64, removed: &AtomicU64, result: Option
     let Some(count) = result else {
         return;
     };
-    crate::syscall_fastpath::invalidate();
     Cross86Telemetry.increment(requests);
     Cross86Telemetry.add(removed, count);
 }
