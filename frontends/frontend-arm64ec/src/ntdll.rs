@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use runtime::code::CodeHeapPlatform;
 use runtime::memory::{MemoryPerms, SmcPlatform};
@@ -58,7 +58,7 @@ static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut WineSyscallDispatcher: *const c_void = ptr::null();
+pub static WineSyscallDispatcher: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum MemoryNotificationModel {
@@ -75,7 +75,7 @@ const fn memory_notification_model_for(wine_dispatcher: *const c_void) -> Memory
 }
 
 fn memory_notification_model() -> MemoryNotificationModel {
-    memory_notification_model_for(unsafe { WineSyscallDispatcher })
+    memory_notification_model_for(WineSyscallDispatcher.load(Ordering::Acquire))
 }
 
 pub(crate) fn uses_wine_synchronous_notifications() -> bool {
@@ -99,22 +99,22 @@ pub(crate) fn enable_hardware_tso() -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub static mut WineNtContinueSyscallId: u64 = 0;
+pub static WineNtContinueSyscallId: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut WineNtAllocateVirtualMemorySyscallId: u64 = 0;
+pub static WineNtAllocateVirtualMemorySyscallId: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut WineNtAllocateVirtualMemoryExSyscallId: u64 = 0;
+pub static WineNtAllocateVirtualMemoryExSyscallId: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut WineNtFreeVirtualMemorySyscallId: u64 = 0;
+pub static WineNtFreeVirtualMemorySyscallId: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut WineNtProtectVirtualMemorySyscallId: u64 = 0;
+pub static WineNtProtectVirtualMemorySyscallId: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut WineNtQueryVirtualMemorySyscallId: u64 = 0;
+pub static WineNtQueryVirtualMemorySyscallId: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 struct ExportDirectory {
@@ -1112,11 +1112,10 @@ pub fn initialize(module: *mut c_void) -> bool {
     let Some(exports) = export_directory(module) else {
         return false;
     };
-    if let Some(dispatcher) = export_address(module, exports, b"__wine_syscall_dispatcher") {
-        unsafe {
-            WineSyscallDispatcher = dispatcher.cast::<*const c_void>().read();
-        }
-    }
+    let dispatcher = export_address(module, exports, b"__wine_syscall_dispatcher")
+        .map_or(ptr::null_mut(), |address| unsafe {
+            address.cast::<*mut c_void>().read()
+        });
 
     let Some(continue_id) = syscall_id(module, exports, b"NtContinue") else {
         return false;
@@ -1139,15 +1138,14 @@ pub fn initialize(module: *mut c_void) -> bool {
     let Some(flush) = export_address(module, exports, b"NtFlushInstructionCache") else {
         return false;
     };
-    unsafe {
-        WineNtContinueSyscallId = continue_id as u64;
-        WineNtAllocateVirtualMemorySyscallId = allocate_id as u64;
-        WineNtAllocateVirtualMemoryExSyscallId = allocate_ex_id as u64;
-        WineNtFreeVirtualMemorySyscallId = free_id as u64;
-        WineNtProtectVirtualMemorySyscallId = protect_id as u64;
-        WineNtQueryVirtualMemorySyscallId = query_id as u64;
-    }
+    WineNtContinueSyscallId.store(continue_id as u64, Ordering::Relaxed);
+    WineNtAllocateVirtualMemorySyscallId.store(allocate_id as u64, Ordering::Relaxed);
+    WineNtAllocateVirtualMemoryExSyscallId.store(allocate_ex_id as u64, Ordering::Relaxed);
+    WineNtFreeVirtualMemorySyscallId.store(free_id as u64, Ordering::Relaxed);
+    WineNtProtectVirtualMemorySyscallId.store(protect_id as u64, Ordering::Relaxed);
+    WineNtQueryVirtualMemorySyscallId.store(query_id as u64, Ordering::Relaxed);
     NT_FLUSH_INSTRUCTION_CACHE.store(flush as usize, Ordering::Release);
+    WineSyscallDispatcher.store(dispatcher, Ordering::Release);
     true
 }
 
@@ -1334,7 +1332,7 @@ pub fn allocate_ec_code(size: usize) -> Result<*mut c_void, i32> {
         kind: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
         value: MEM_EXTENDED_PARAMETER_EC_CODE,
     };
-    let status = if unsafe { WineSyscallDispatcher.is_null() } {
+    let status = if WineSyscallDispatcher.load(Ordering::Acquire).is_null() {
         unsafe {
             NtAllocateVirtualMemoryEx(
                 CURRENT_PROCESS,
@@ -1370,7 +1368,7 @@ pub fn commit_ec_code(address: *mut c_void, size: usize) -> Result<(), i32> {
         kind: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
         value: MEM_EXTENDED_PARAMETER_EC_CODE,
     };
-    let status = if unsafe { WineSyscallDispatcher.is_null() } {
+    let status = if WineSyscallDispatcher.load(Ordering::Acquire).is_null() {
         unsafe {
             NtAllocateVirtualMemoryEx(
                 CURRENT_PROCESS,
@@ -1430,7 +1428,7 @@ pub fn free(address: *mut c_void) -> bool {
     let _notifications = memory_events::suppress();
     let mut address = address;
     let mut size = 0;
-    let status = if unsafe { WineSyscallDispatcher.is_null() } {
+    let status = if WineSyscallDispatcher.load(Ordering::Acquire).is_null() {
         unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) }
     } else {
         unsafe { NtFreeVirtualMemoryWine(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE) }
@@ -1444,7 +1442,7 @@ pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
 
 #[inline]
 pub(crate) fn query_virtual_memory_syscall_id() -> u64 {
-    unsafe { WineNtQueryVirtualMemorySyscallId }
+    WineNtQueryVirtualMemorySyscallId.load(Ordering::Acquire)
 }
 
 #[inline]

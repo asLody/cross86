@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use runtime::telemetry::Cross86Telemetry;
 
@@ -38,8 +38,8 @@ pub extern "system" fn ProcessInit() -> i32 {
     };
     unsafe {
         page.cast::<u8>().write(0xc3);
-        X64ReturnInstr = page as usize;
     }
+    X64ReturnInstr.store(page as usize, Ordering::Release);
     STATUS_SUCCESS
 }
 

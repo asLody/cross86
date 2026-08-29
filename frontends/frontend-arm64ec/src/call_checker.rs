@@ -1,6 +1,7 @@
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::ntdll;
 
@@ -41,13 +42,13 @@ struct Redirection {
 }
 
 #[unsafe(no_mangle)]
-pub static mut NtDllBase: usize = 0;
+pub static NtDllBase: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
-pub static mut NtDllRedirectionLUT: *const u32 = ptr::null();
+pub static NtDllRedirectionLUT: AtomicPtr<u32> = AtomicPtr::new(ptr::null_mut());
 
 #[unsafe(no_mangle)]
-pub static mut NtDllRedirectionLUTSize: u32 = 0;
+pub static NtDllRedirectionLUTSize: AtomicU32 = AtomicU32::new(0);
 
 pub fn install() -> Result<(), i32> {
     let ntdll = ntdll::module();
@@ -76,13 +77,13 @@ pub fn install() -> Result<(), i32> {
 
 pub fn native_ntdll_export(name: &[u8]) -> Option<usize> {
     let source = ntdll::export(name)?;
-    let base = unsafe { NtDllBase };
+    let size = NtDllRedirectionLUTSize.load(Ordering::Acquire) as usize;
+    let base = NtDllBase.load(Ordering::Relaxed);
     let offset = source.checked_sub(base)?;
-    let size = unsafe { NtDllRedirectionLUTSize as usize };
     if offset >= size {
         return None;
     }
-    let table = unsafe { NtDllRedirectionLUT };
+    let table = NtDllRedirectionLUT.load(Ordering::Relaxed);
     if table.is_null() {
         return None;
     }
@@ -138,11 +139,9 @@ fn build_redirections(module: *mut c_void, metadata: &Arm64EcMetadata) -> Result
             table.add(entry.source as usize).write(entry.destination);
         }
     }
-    unsafe {
-        NtDllBase = module as usize;
-        NtDllRedirectionLUT = table;
-        NtDllRedirectionLUTSize = size;
-    }
+    NtDllBase.store(module as usize, Ordering::Relaxed);
+    NtDllRedirectionLUT.store(table, Ordering::Relaxed);
+    NtDllRedirectionLUTSize.store(size, Ordering::Release);
     Ok(())
 }
 

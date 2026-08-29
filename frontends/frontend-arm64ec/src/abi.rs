@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
+use core::sync::atomic::AtomicUsize;
 
 use runtime::context::GuestContextLayout;
 
@@ -421,7 +422,7 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-pub static mut X64ReturnInstr: usize = 0;
+pub static X64ReturnInstr: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 mod tests {

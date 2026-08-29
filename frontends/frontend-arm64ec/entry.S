@@ -462,7 +462,8 @@ cross86_native_return:
 
 cross86_misaligned_return:
   adrp lr, X64ReturnInstr
-  ldr lr, [lr, :lo12:X64ReturnInstr]
+  add lr, lr, :lo12:X64ReturnInstr
+  ldar lr, [lr]
   br x17
 
 cross86_native_target:
@@ -639,7 +640,8 @@ native_func strncmp
 .macro direct_syscall name, wine_id, windows_id
 native_func \name
   adrp x16, WineSyscallDispatcher
-  ldr x16, [x16, :lo12:WineSyscallDispatcher]
+  add x16, x16, :lo12:WineSyscallDispatcher
+  ldar x16, [x16]
   cbz x16, 1f
   mov x9, x30
   adrp x8, \wine_id
@@ -658,7 +660,8 @@ direct_syscall NtProtectVirtualMemoryNative, WineNtProtectVirtualMemorySyscallId
 .macro wine_syscall name, wine_id
 native_func \name
   adrp x16, WineSyscallDispatcher
-  ldr x16, [x16, :lo12:WineSyscallDispatcher]
+  add x16, x16, :lo12:WineSyscallDispatcher
+  ldar x16, [x16]
   mov x9, x30
   adrp x8, \wine_id
   ldr x8, [x8, :lo12:\wine_id]
@@ -671,12 +674,14 @@ wine_syscall NtFreeVirtualMemoryWine, WineNtFreeVirtualMemorySyscallId
 
 .global CheckCall
 CheckCall:
+  adrp x17, NtDllRedirectionLUTSize
+  add x17, x17, :lo12:NtDllRedirectionLUTSize
+  ldar w17, [x17]
+  cbz w17, cross86_check_call_end
   adrp x9, NtDllBase
   ldr x9, [x9, :lo12:NtDllBase]
   subs x16, x11, x9
   b.lo cross86_check_call_end
-  adrp x17, NtDllRedirectionLUTSize
-  ldr w17, [x17, :lo12:NtDllRedirectionLUTSize]
   cmp x16, x17
   b.hs cross86_check_call_end
   adrp x17, NtDllRedirectionLUT
