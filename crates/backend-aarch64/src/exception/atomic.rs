@@ -294,6 +294,8 @@ fn emulate_memory(address: u64, size: AtomicSize, update: AtomicUpdate) -> Optio
 
 #[cfg(target_arch = "aarch64")]
 fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    let end = address.checked_add(size.bytes() as u64 - 1)?;
+    let _locks = SplitLockGuard::acquire(address, end);
     let base = usize::try_from(address & !15).ok()?;
     let shift = u32::try_from((address & 15) * 8).ok()?;
     let value_mask = u128::from(size.mask());
@@ -533,5 +535,11 @@ mod tests {
             unsafe { ptr::read_unaligned(address as *const u32) },
             0xfeed_beef,
         );
+    }
+
+    #[test]
+    fn overlapping_covering_and_split_accesses_share_a_lock() {
+        let line = 0x1000_u64;
+        assert_eq!(lock_index(line + 15), lock_index(line + 16));
     }
 }
