@@ -71,10 +71,10 @@ const AAPCS64_JIT_ABI: JitCallingConvention = JitCallingConvention {
     },
 };
 
-// Windows reserves x18 as the platform register carrying the current TEB.
-// Dynamic scratch registers supplement these fixed temporaries when lowering
-// needs more than the four volatile argument registers.
-const WINDOWS_ARM64_JIT_ABI: JitCallingConvention = JitCallingConvention {
+// Windows and Apple reserve x18 for platform use. Dynamic scratch registers
+// supplement these fixed temporaries when lowering needs more than the four
+// volatile argument registers.
+const X18_RESERVED_JIT_ABI: JitCallingConvention = JitCallingConvention {
     codegen: CodegenRegisters {
         scratch_gprs: register_mask(&[0, 1, 2, 3]),
         ..AAPCS64_JIT_ABI.codegen
@@ -139,23 +139,23 @@ pub(crate) const JIT_ABI: JitCallingConvention = ARM64EC_JIT_ABI;
 #[cfg(all(
     not(target_arch = "arm64ec"),
     not(feature = "arm64ec-abi-test"),
-    target_os = "windows"
+    any(target_os = "windows", target_vendor = "apple")
 ))]
-pub(crate) const JIT_ABI: JitCallingConvention = WINDOWS_ARM64_JIT_ABI;
+pub(crate) const JIT_ABI: JitCallingConvention = X18_RESERVED_JIT_ABI;
 
 #[cfg(all(
     not(target_arch = "arm64ec"),
     not(feature = "arm64ec-abi-test"),
-    not(target_os = "windows")
+    not(any(target_os = "windows", target_vendor = "apple"))
 ))]
 pub(crate) const JIT_ABI: JitCallingConvention = AAPCS64_JIT_ABI;
 
 const _: () = {
     validate(AAPCS64_JIT_ABI);
-    validate(WINDOWS_ARM64_JIT_ABI);
+    validate(X18_RESERVED_JIT_ABI);
     validate(ARM64EC_JIT_ABI);
-    assert!(WINDOWS_ARM64_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
-    assert!(WINDOWS_ARM64_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
+    assert!(X18_RESERVED_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
+    assert!(X18_RESERVED_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
     assert!(ARM64EC_JIT_ABI.codegen.allocatable_gprs & (1 << 18) == 0);
     assert!(ARM64EC_JIT_ABI.codegen.scratch_gprs & (1 << 18) == 0);
     assert!(register_mask(&ARM64EC_JIT_ABI.guest.gprs) & (1 << 18) == 0);
