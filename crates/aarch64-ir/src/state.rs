@@ -178,9 +178,9 @@ impl StateSlot {
     #[must_use]
     pub const fn decode(encoded: u64) -> Option<Self> {
         match encoded {
-            0x000..=0x0ff => Some(Self::Gpr(encoded as u8)),
-            0x100..=0x1ff => Some(Self::Vector(encoded as u8)),
-            0x200..=0x2ff => Some(Self::YmmHigh(encoded as u8)),
+            0x000..=0x00f => Some(Self::Gpr(encoded as u8)),
+            0x100..=0x10f => Some(Self::Vector(encoded as u8)),
+            0x200..=0x20f => Some(Self::YmmHigh(encoded as u8)),
             0x300 => Some(Self::Flags),
             0x301 => Some(Self::Mxcsr),
             0x302 => Some(Self::X87Control),
@@ -199,5 +199,20 @@ impl StateSlot {
             0x30f => Some(Self::InstructionPointer),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StateSlot;
+
+    #[test]
+    fn decode_rejects_register_indices_outside_the_guest_state() {
+        assert_eq!(StateSlot::decode(0x00f), Some(StateSlot::Gpr(15)));
+        assert_eq!(StateSlot::decode(0x010), None);
+        assert_eq!(StateSlot::decode(0x10f), Some(StateSlot::Vector(15)));
+        assert_eq!(StateSlot::decode(0x110), None);
+        assert_eq!(StateSlot::decode(0x20f), Some(StateSlot::YmmHigh(15)));
+        assert_eq!(StateSlot::decode(0x210), None);
     }
 }
