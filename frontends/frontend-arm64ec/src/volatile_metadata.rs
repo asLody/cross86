@@ -21,6 +21,8 @@ const IMAGE_SECTION_HEADER_SIZE: usize = 40;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const MAX_PE_SECTIONS: usize = 96;
 const MAX_UNITY_EXECUTABLE_BYTES: usize = 256 * 1024 * 1024;
+const UNITY_SCAN_CHUNK_BYTES: usize = 1024 * 1024;
+const X86_MAX_INSTRUCTION_BYTES: usize = 15;
 const MEM_IMAGE: u32 = 0x0100_0000;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -424,26 +426,53 @@ fn unity_ordered_accesses(mapping: AddressRange) -> Option<Vec<u64>> {
     }
 
     let mut accesses = Vec::new();
+    let mut code = vec![0; UNITY_SCAN_CHUNK_BYTES + X86_MAX_INSTRUCTION_BYTES];
     for range in ranges {
-        let mut code = vec![0; usize::try_from(range.end - range.start).ok()?];
-        if memory::read_process_memory(range.start, &mut code).is_err() {
-            continue;
-        }
-        collect_unity_ordered_accesses(range.start, &code, &mut accesses);
+        collect_unity_ordered_range(range, &mut code, &mut accesses);
     }
     accesses.sort_unstable();
     accesses.dedup();
     Some(accesses)
 }
 
+fn collect_unity_ordered_range(range: AddressRange, code: &mut [u8], accesses: &mut Vec<u64>) {
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let remaining = usize::try_from(range.end - cursor).unwrap_or(usize::MAX);
+        let read_len = remaining.min(code.len());
+        if memory::read_process_memory(cursor, &mut code[..read_len]).is_err() {
+            return;
+        }
+        let core_len = remaining.min(UNITY_SCAN_CHUNK_BYTES);
+        let consumed = collect_unity_ordered_chunk(cursor, &code[..read_len], core_len, accesses);
+        if consumed == 0 {
+            return;
+        }
+        let Some(next) = cursor.checked_add(consumed as u64) else {
+            return;
+        };
+        cursor = next.min(range.end);
+    }
+}
+
 fn collect_unity_ordered_accesses(start: u64, code: &[u8], accesses: &mut Vec<u64>) {
+    let _ = collect_unity_ordered_chunk(start, code, code.len(), accesses);
+}
+
+fn collect_unity_ordered_chunk(
+    start: u64,
+    code: &[u8],
+    core_len: usize,
+    accesses: &mut Vec<u64>,
+) -> usize {
     let mut decoder = Decoder::with_ip(64, code, start, DecoderOptions::AMD);
-    while decoder.can_decode() {
+    while decoder.can_decode() && decoder.position() < core_len {
         let instruction = decoder.decode();
         if unity_threaded_stream_access(&instruction) {
             accesses.push(instruction.ip());
         }
     }
+    decoder.position()
 }
 
 fn unity_threaded_stream_access(instruction: &Instruction) -> bool {
@@ -730,7 +759,7 @@ mod tests {
 
     use super::{
         AddressRange, MemoryOrderOverride, MetadataCache, MetadataCoverage, ModuleMetadata,
-        sparse_ordered_metadata, unity_threaded_stream_access,
+        collect_unity_ordered_chunk, sparse_ordered_metadata, unity_threaded_stream_access,
     };
 
     #[test]
@@ -809,6 +838,16 @@ mod tests {
         ] {
             assert!(!unity_threaded_stream_access(&decode_one(bytes)));
         }
+    }
+
+    #[test]
+    fn unity_scan_keeps_an_instruction_crossing_a_chunk() {
+        let mut code = vec![0x90; 5];
+        code.extend_from_slice(&[0x48, 0x8b, 0x81, 0xc0, 0x00, 0x00, 0x00]);
+        let mut accesses = Vec::new();
+        let consumed = collect_unity_ordered_chunk(0x1000, &code, 8, &mut accesses);
+        assert_eq!(consumed, code.len());
+        assert_eq!(accesses, [0x1005]);
     }
 
     fn decode_one(bytes: &[u8]) -> iced_x86::Instruction {
