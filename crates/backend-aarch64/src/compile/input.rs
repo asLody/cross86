@@ -55,6 +55,10 @@ impl CodeSource for InputRecorder<'_> {
         self.source.classify_static_target(guest_rip)
     }
 
+    fn has_memory_order_overrides(&self) -> bool {
+        self.source.has_memory_order_overrides()
+    }
+
     fn memory_order_override(&self, guest_rip: u64) -> runtime::compile::MemoryOrderOverride {
         let order = self.source.memory_order_override(guest_rip);
         let recorded = match order {

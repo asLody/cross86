@@ -229,6 +229,10 @@ impl CodeSource for Arm64EcFrontend {
         }
     }
 
+    fn has_memory_order_overrides(&self) -> bool {
+        true
+    }
+
     fn memory_order_override(&self, guest_rip: u64) -> MemoryOrderOverride {
         crate::volatile_metadata::memory_order_override(guest_rip)
     }

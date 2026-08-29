@@ -503,6 +503,12 @@ pub trait CodeSource: Sync {
         StaticTarget::Translated
     }
 
+    /// Whether per-instruction memory-order queries can differ from `Inherit`.
+    #[inline]
+    fn has_memory_order_overrides(&self) -> bool {
+        false
+    }
+
     /// Override memory ordering for one decoded guest instruction.
     ///
     /// Image metadata may relax instructions inside a complete valid range while

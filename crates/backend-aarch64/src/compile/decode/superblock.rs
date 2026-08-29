@@ -64,6 +64,10 @@ impl DecodedSuperBlock {
         orders: &mut Vec<aarch64_ir::MemoryOrder>,
     ) {
         orders.clear();
+        if !source.has_memory_order_overrides() {
+            orders.resize(self.instructions.len(), inherited);
+            return;
+        }
         orders.extend(self.instructions.iter().map(|instruction| {
             resolve_memory_order(
                 source.memory_order_override(instruction.ip()),
@@ -569,6 +573,30 @@ mod tests {
             dst.copy_from_slice(source);
             Ok(())
         }
+
+        fn memory_order_override(&self, _guest_rip: u64) -> MemoryOrderOverride {
+            panic!("default code sources must not query per-instruction ordering")
+        }
+    }
+
+    #[test]
+    fn inherited_memory_order_fills_without_per_instruction_queries() {
+        let bytes = [0x90, 0xc3];
+        let decoded = decode_bytes(&bytes);
+        let mut orders = Vec::new();
+        decoded.fill_memory_orders(
+            &Code {
+                start: 0x1000,
+                bytes: &bytes,
+            },
+            aarch64_ir::MemoryOrder::Barriered,
+            aarch64_ir::MemoryOrder::AcqRel,
+            &mut orders,
+        );
+        assert_eq!(
+            orders,
+            vec![aarch64_ir::MemoryOrder::Barriered; decoded.instruction_count()]
+        );
     }
 
     fn try_decode_bytes(bytes: &[u8]) -> Result<DecodedSuperBlock, BackendError> {

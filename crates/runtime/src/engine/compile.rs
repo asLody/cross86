@@ -58,6 +58,11 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     }
 
     #[inline]
+    fn has_memory_order_overrides(&self) -> bool {
+        self.inner.has_memory_order_overrides()
+    }
+
+    #[inline]
     fn memory_order_override(&self, guest_rip: u64) -> crate::backend::MemoryOrderOverride {
         self.inner.memory_order_override(guest_rip)
     }

@@ -304,6 +304,15 @@ impl CodeSource for ReplayFrontend {
         }
     }
 
+    fn has_memory_order_overrides(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            matches!(
+                state.events.get(state.cursor),
+                Some(FrontendEvent::MemoryOrder { .. })
+            )
+        })
+    }
+
     fn memory_order_override(&self, guest_rip: u64) -> runtime::compile::MemoryOrderOverride {
         let Ok(mut state) = self.state.lock() else {
             return runtime::compile::MemoryOrderOverride::Inherit;
