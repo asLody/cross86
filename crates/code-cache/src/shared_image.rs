@@ -11,7 +11,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use crate::{Digest, GuestCodeRange};
 
 const MAGIC: [u8; 4] = *b"C86S";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const HEADER_BYTES: usize = 4096;
 const SLOT_COUNT: usize = 32_768;
 const MAX_SLOT_SEARCH: usize = 32;
@@ -20,6 +20,7 @@ const SLOT_CLAIMED: u32 = 1;
 const SLOT_WRITING: u32 = 2;
 const SLOT_READY: u32 = 3;
 const SLOT_UNUSED: u32 = 4;
+const SLOT_RETIRED: u32 = 5;
 const PAYLOAD_MAGIC: [u8; 4] = *b"C86E";
 const PAYLOAD_VERSION: u16 = 2;
 
@@ -267,14 +268,14 @@ impl SharedImage {
                         .state
                         .compare_exchange(
                             SLOT_READY,
-                            SLOT_UNUSED,
+                            SLOT_RETIRED,
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         )
                         .is_ok();
                 }
                 SLOT_EMPTY => return false,
-                SLOT_READY | SLOT_CLAIMED | SLOT_WRITING | SLOT_UNUSED => {}
+                SLOT_READY | SLOT_CLAIMED | SLOT_WRITING | SLOT_UNUSED | SLOT_RETIRED => {}
                 _ => return false,
             }
         }
@@ -307,7 +308,7 @@ impl SharedImage {
                         .is_ok();
                 }
                 SLOT_EMPTY => return false,
-                SLOT_READY | SLOT_CLAIMED | SLOT_WRITING | SLOT_UNUSED => {}
+                SLOT_READY | SLOT_CLAIMED | SLOT_WRITING | SLOT_UNUSED | SLOT_RETIRED => {}
                 _ => return false,
             }
         }
@@ -338,6 +339,7 @@ impl SharedImage {
                     }
                 }
                 SLOT_CLAIMED => return Ok(SlotSearch::Busy(SharedWriter::default())),
+                SLOT_RETIRED => {}
                 SLOT_UNUSED => {
                     reusable.get_or_insert(index);
                 }
@@ -640,7 +642,10 @@ impl SharedEntry {
 
     fn layout(&self) -> Result<(&[u8], PayloadLayout), SharedImageError> {
         let slot = self.image.slot(self.slot_index);
-        if slot.state.load(Ordering::Acquire) != SLOT_READY {
+        if !matches!(
+            slot.state.load(Ordering::Acquire),
+            SLOT_READY | SLOT_RETIRED
+        ) {
             return Err(SharedImageError::InvalidEntry);
         }
         let offset =
@@ -870,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_rejection_preserves_replaced_content() {
+    fn conditional_rejection_keeps_existing_handles_stable() {
         let mut storage = Storage::new();
         let image = image(&mut storage);
         let key = Digest::hash(b"entry");
@@ -889,6 +894,16 @@ mod tests {
         assert!(matches!(image.find(key), Ok(SharedFind::Hit(_))));
         assert!(image.reject(key, digest));
         assert!(matches!(image.find(key), Ok(SharedFind::Missing)));
+        let SharedLookup::Vacant(replacement) = image.acquire(key).unwrap() else {
+            panic!("replacement was not vacant");
+        };
+        let replacement = replacement
+            .publish(&[0xd503_201f, 0xd65f_03c0], b"replacement", &[])
+            .unwrap();
+
+        assert_ne!(entry.slot_index, replacement.slot_index);
+        assert_eq!(entry.metadata().unwrap(), b"metadata");
+        assert_eq!(replacement.metadata().unwrap(), b"replacement");
     }
 
     #[test]
