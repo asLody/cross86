@@ -36,10 +36,6 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
 
     fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact);
 
-    fn accepts_miss(&self) -> bool {
-        true
-    }
-
     fn reject(&self, _key: ArtifactKey, _artifact_digest: Digest) {}
 }
 
@@ -88,9 +84,6 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
         }
         if let Some(artifact) = self.connector.query_cached(key, bases) {
             return artifact.acquire();
-        }
-        if !self.connector.accepts_miss() {
-            return ArtifactAcquire::Unavailable;
         }
         ArtifactAcquire::Lease(Box::new(LocalArtifactLease {
             connector: Arc::clone(&self.connector),
@@ -147,7 +140,7 @@ mod tests {
 
     #[derive(Debug)]
     struct TestConnector {
-        accepts_misses: AtomicBool,
+        service_usable: AtomicBool,
         queries: AtomicUsize,
         publications: SpinMutex<Vec<(ArtifactKey, PortableArtifact)>>,
     }
@@ -155,7 +148,7 @@ mod tests {
     impl Default for TestConnector {
         fn default() -> Self {
             Self {
-                accepts_misses: AtomicBool::new(true),
+                service_usable: AtomicBool::new(true),
                 queries: AtomicUsize::new(0),
                 publications: SpinMutex::new(Vec::new()),
             }
@@ -193,16 +186,15 @@ mod tests {
     }
 
     impl ArtifactConnector for TestConnector {
-        fn accepts_miss(&self) -> bool {
-            self.accepts_misses.load(Ordering::Acquire)
-        }
-
         fn query_cached(
             &self,
             _key: ArtifactKey,
             _bases: &RelocationBases,
         ) -> Option<ConnectorArtifact> {
             self.queries.fetch_add(1, Ordering::Relaxed);
+            if !self.service_usable.load(Ordering::Acquire) {
+                return Some(ConnectorArtifact::Unavailable);
+            }
             None
         }
 
@@ -236,9 +228,9 @@ mod tests {
     }
 
     #[test]
-    fn publication_limit_falls_back_without_a_lease() {
+    fn unavailable_service_falls_back_without_a_lease() {
         let connector = TestConnector::default();
-        connector.accepts_misses.store(false, Ordering::Release);
+        connector.service_usable.store(false, Ordering::Release);
         let cache = ClientArtifactCache::new(connector);
 
         assert!(matches!(

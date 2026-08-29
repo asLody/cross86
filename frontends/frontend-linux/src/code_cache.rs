@@ -222,10 +222,6 @@ impl ArtifactConnector for LinuxConnector {
         self.service_usable.load(Ordering::Acquire)
     }
 
-    fn accepts_miss(&self) -> bool {
-        self.service_usable.load(Ordering::Acquire)
-    }
-
     fn find_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
         self.find_log(key, bases)
             .map(ConnectorArtifact::Encoded)
