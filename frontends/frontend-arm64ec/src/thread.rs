@@ -536,6 +536,10 @@ pub(crate) struct CallbackGuard {
 }
 
 impl CallbackGuard {
+    /// # Safety
+    ///
+    /// The current thread's CPU area must remain valid until this guard is
+    /// dropped. The caller must be running on the thread that owns that area.
     pub(crate) unsafe fn enter() -> Self {
         let cpu_area = current_cpu_area();
         let previous = unsafe { cpu_area.as_ref().map_or(0, |area| area.in_syscall_callback) };
@@ -554,6 +558,11 @@ impl Drop for CallbackGuard {
     }
 }
 
+/// # Safety
+///
+/// `cpu_area` must refer to the current thread's live CPU area. `ThreadInit`
+/// must have installed its thread-state slot, and the caller must hold the
+/// only mutable access to that state for the returned lifetime.
 pub unsafe fn from_cpu_area<'a>(cpu_area: *mut CpuArea) -> Option<&'a mut ThreadState> {
     let cpu_area = unsafe { cpu_area.as_mut()? };
     unsafe {
@@ -563,6 +572,11 @@ pub unsafe fn from_cpu_area<'a>(cpu_area: *mut CpuArea) -> Option<&'a mut Thread
     }
 }
 
+/// # Safety
+///
+/// `cpu_area` must satisfy the same lifetime and initialization rules as
+/// [`from_cpu_area`]. The caller must serialize mutable access to its event
+/// storage with all other users of the owning thread state.
 pub(crate) unsafe fn events_from_cpu_area<'a>(
     cpu_area: *mut CpuArea,
 ) -> Option<&'a mut ThreadEvents> {
@@ -574,6 +588,10 @@ pub(crate) unsafe fn events_from_cpu_area<'a>(
     unsafe { (*state).memory_events.get().as_mut() }
 }
 
+/// # Safety
+///
+/// `frame` and `cpu_area` must be live structures owned by the current ARM64EC
+/// thread. Their mutable contents must not be accessed concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_arm64ec_dispatch_live(
     target: u64,

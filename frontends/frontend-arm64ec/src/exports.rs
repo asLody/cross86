@@ -85,6 +85,8 @@ pub extern "system" fn ThreadInit() -> i32 {
     }
     cpu_area.emulator_stack_limit = stack as u64;
     cpu_area.emulator_stack_base = stack as u64 + EMULATOR_STACK_SIZE as u64;
+    // SAFETY: register_thread accepted this newly allocated pointer and no
+    // other code can reach it until the CPU-area slots below are published.
     let state = unsafe { &mut *state.cast::<thread::ThreadState>() };
     cpu_area.emulator_data[EMULATOR_DATA_GUEST_CONTEXT] =
         (&mut state.context as *mut runtime::context::GuestContext).cast();
@@ -96,6 +98,8 @@ pub extern "system" fn ThreadInit() -> i32 {
     cpu_area.emulator_data_inline = 0;
     cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
 
+    // SAFETY: the CPU area owns context_amd64 for this thread, and ThreadInit
+    // runs before translated execution can access it.
     if let Some(context) = unsafe { cpu_area.context_amd64.as_mut() } {
         unsafe {
             context.write_u32(CONTEXT_FLAGS, CONTEXT_AMD64_FULL);
