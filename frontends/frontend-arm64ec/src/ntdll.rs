@@ -1486,7 +1486,18 @@ pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32
             &mut old,
         )
     };
-    if status < 0 { Err(status) } else { Ok(old) }
+    if status < 0 {
+        Err(status)
+    } else {
+        let start = address as u64;
+        let range = start
+            .checked_add(region_size as u64)
+            .filter(|&end| end > start)
+            .map(|end| (start, end));
+        crate::syscall_fastpath::invalidate();
+        crate::memory::invalidate_permission_cache(range);
+        Ok(old)
+    }
 }
 
 pub fn free(address: *mut c_void) -> bool {

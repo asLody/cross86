@@ -455,6 +455,12 @@ pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
     }
 }
 
+pub(crate) fn invalidate_permission_cache(range: Option<(u64, u64)>) {
+    let mut permissions = PERMISSION_CACHE.write();
+    CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
+    permissions.invalidate(range);
+}
+
 #[inline]
 pub(crate) fn mapping_sequence() -> u64 {
     CODE_RANGE_SEQUENCE.load(Ordering::Acquire)
