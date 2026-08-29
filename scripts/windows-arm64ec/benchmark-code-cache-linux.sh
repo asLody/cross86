@@ -122,6 +122,14 @@ run_compare() {
     done
 }
 
+run_restart() {
+    clear_cache
+    start_service
+    run_case cold "$config_on"
+    remote "'/opt/wine-arm64ec/bin/wineserver' -k >/dev/null 2>&1 || true"
+    run_case restart "$config_on"
+}
+
 run_race() {
     clear_cache
     start_service
@@ -148,7 +156,7 @@ run_race() {
 }
 
 usage() {
-    echo "usage: $0 {build|push|off|cold|hot|compare|race|all|clear}"
+    echo "usage: $0 {build|push|off|cold|hot|compare|race|restart|all|clear}"
 }
 
 case "${1:-}" in
@@ -159,6 +167,7 @@ case "${1:-}" in
     hot) run_hot ;;
     compare) run_compare ;;
     race) run_race ;;
+    restart) run_restart ;;
     all) run_off; run_cold; run_hot ;;
     clear) clear_cache ;;
     *) usage; exit 2 ;;
