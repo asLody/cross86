@@ -57,6 +57,7 @@ const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xc000_003a_u32 as i32;
 const PEB_LDR_OFFSET: usize = 0x18;
 const LDR_LOAD_ORDER_LIST_OFFSET: usize = 0x10;
 
+#[cfg(not(test))]
 static PROCESS_HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1593,11 +1594,13 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
     (cursor > allocation).then_some((allocation as u64, cursor as u64))
 }
 
+#[cfg(not(test))]
 pub unsafe fn heap_alloc(size: usize) -> *mut c_void {
     let _callback = translator_memory_guard();
     unsafe { RtlAllocateHeap(process_heap(), 0, size) }
 }
 
+#[cfg(not(test))]
 pub unsafe fn heap_free(memory: *mut c_void) {
     let _callback = translator_memory_guard();
     unsafe {
@@ -1680,6 +1683,7 @@ pub fn smc_platform() -> SmcPlatform {
     }
 }
 
+#[cfg(not(test))]
 fn process_heap() -> *mut c_void {
     let cached = PROCESS_HEAP.load(Ordering::Acquire);
     if !cached.is_null() {
@@ -1829,7 +1833,9 @@ unsafe extern "system" {
         directory: u16,
         size: *mut u32,
     ) -> *mut c_void;
+    #[cfg(not(test))]
     fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
+    #[cfg(not(test))]
     fn RtlFreeHeap(heap: *mut c_void, flags: u32, memory: *mut c_void) -> u8;
     fn RtlCreateProcessParametersEx(
         parameters: *mut *mut c_void,

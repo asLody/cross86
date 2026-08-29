@@ -1,4 +1,5 @@
 use core::ffi::c_void;
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 use backend_aarch64::BackendError;
@@ -26,6 +27,7 @@ struct ExceptionRecord {
 
 #[repr(usize)]
 enum FailureKind {
+    #[cfg(not(test))]
     Panic = 1,
     Configuration = 2,
     BackendFrontend = 0x100,
@@ -103,6 +105,7 @@ pub fn engine(context: &GuestContext, error: &EngineError<BackendError>) -> ! {
     report.raise()
 }
 
+#[cfg(not(test))]
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     let mut report = Report::new(0);
     report.kind(FailureKind::Panic);
