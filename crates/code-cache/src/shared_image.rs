@@ -1,4 +1,5 @@
 use core::fmt;
+use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
 use core::ops::Range;
 use core::ptr;
@@ -15,6 +16,7 @@ const VERSION: u32 = 5;
 const HEADER_BYTES: usize = 4096;
 const SLOT_COUNT: usize = 32_768;
 const MAX_SLOT_SEARCH: usize = 32;
+const CLAIM_SPINS: usize = 128;
 const SLOT_EMPTY: u32 = 0;
 const SLOT_CLAIMED: u32 = 1;
 const SLOT_WRITING: u32 = 2;
@@ -322,7 +324,17 @@ impl SharedImage {
         for distance in 0..MAX_SLOT_SEARCH {
             let index = (start + distance) & (SLOT_COUNT - 1);
             let slot = self.slot(index);
-            match slot.state.load(Ordering::Acquire) {
+            let mut state = slot.state.load(Ordering::Acquire);
+            if state == SLOT_CLAIMED {
+                for _ in 0..CLAIM_SPINS {
+                    spin_loop();
+                    state = slot.state.load(Ordering::Acquire);
+                    if state != SLOT_CLAIMED {
+                        break;
+                    }
+                }
+            }
+            match state {
                 SLOT_READY => {
                     if slot.key == *key.as_bytes() {
                         let entry = SharedEntry {

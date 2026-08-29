@@ -543,6 +543,9 @@ fn shared_entry(
                     break;
                 }
                 SharedFind::Busy(owner_writer) => {
+                    if owner_writer == SharedWriter::default() {
+                        break;
+                    }
                     if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer) {
                         // SAFETY: the process handle proved that this exact PID instance exited.
                         if unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
