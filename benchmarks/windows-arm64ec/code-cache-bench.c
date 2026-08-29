@@ -22,7 +22,11 @@ enum {
     BRANCH_COUNT = 4096,
     CALL_BYTES = 64,
     CALL_COUNT = 4096,
+    MIXED_COUNT = TINY_COUNT + SMALL_COUNT + MEDIUM_COUNT + HEAVY_COUNT +
+                  MEMORY_COUNT + BRANCH_COUNT + CALL_COUNT,
 };
+
+_Static_assert((MIXED_COUNT & (MIXED_COUNT - 1)) == 0, "mixed entry count must be a power of two");
 
 extern const unsigned char code_cache_bench_tiny[];
 extern const unsigned char code_cache_bench_small[];
@@ -51,6 +55,7 @@ static const Scenario scenarios[] = {
     {"memory", code_cache_bench_memory, MEMORY_BYTES, MEMORY_COUNT},
     {"branch", code_cache_bench_branch, BRANCH_BYTES, BRANCH_COUNT},
     {"call", code_cache_bench_call, CALL_BYTES, CALL_COUNT},
+    {"mixed", NULL, 0, MIXED_COUNT},
 };
 
 static uint64_t counter_ticks(void) {
@@ -77,6 +82,18 @@ static const Scenario *find_scenario(const char *name) {
         if (strcmp(name, scenarios[index].name) == 0) {
             return &scenarios[index];
         }
+    }
+    return NULL;
+}
+
+__attribute__((noinline, optnone)) static target_fn mixed_target(uint64_t index) {
+    uint32_t selected = (uint32_t)(index * 40503u + 17u) & (MIXED_COUNT - 1);
+    for (size_t group = 0; scenarios[group].entries; ++group) {
+        const Scenario *scenario = &scenarios[group];
+        if (selected < scenario->entry_count) {
+            return (target_fn)(uintptr_t)(scenario->entries + selected * scenario->entry_bytes);
+        }
+        selected -= scenario->entry_count;
     }
     return NULL;
 }
@@ -116,8 +133,14 @@ int main(int argc, char **argv) {
     uint64_t checksum = 0;
     const uint64_t begin = counter_ticks();
     for (uint64_t index = 0; index < count; ++index) {
-        const unsigned char *entry = scenario->entries + index * scenario->entry_bytes;
-        checksum += ((target_fn)(uintptr_t)entry)();
+        target_fn target = scenario->entries
+                               ? (target_fn)(uintptr_t)(scenario->entries +
+                                                       index * scenario->entry_bytes)
+                               : mixed_target(index);
+        if (!target) {
+            return 2;
+        }
+        checksum += target();
     }
     const uint64_t end = counter_ticks();
     const double elapsed_ms =
