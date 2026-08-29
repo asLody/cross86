@@ -986,6 +986,7 @@ struct ThreadBasicInformation {
 
 pub struct ThreadInfo {
     pub teb: *mut c_void,
+    pub process_id: usize,
     pub id: usize,
 }
 
@@ -1218,6 +1219,7 @@ pub fn thread_info(handle: *mut c_void) -> Result<ThreadInfo, i32> {
     let info = unsafe { info.assume_init() };
     Ok(ThreadInfo {
         teb: info.teb,
+        process_id: info.client_id.process as usize,
         id: info.client_id.thread as usize,
     })
 }

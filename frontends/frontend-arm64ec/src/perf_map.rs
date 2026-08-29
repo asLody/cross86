@@ -9,62 +9,10 @@ use runtime::execution::ExitTag;
 use spin::{Mutex, Once};
 
 use crate::abi::{CodeTarget, classify_code_target};
-use crate::ntdll::PerfMapFile;
+use crate::ntdll::{self, PerfMapFile};
 
-const PERF_MAP_PATH: [u16; 23] = [
-    b'\\' as u16,
-    b'?' as u16,
-    b'?' as u16,
-    b'\\' as u16,
-    b'C' as u16,
-    b':' as u16,
-    b'\\' as u16,
-    b'c' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b's' as u16,
-    b's' as u16,
-    b'8' as u16,
-    b'6' as u16,
-    b'-' as u16,
-    b'p' as u16,
-    b'e' as u16,
-    b'r' as u16,
-    b'f' as u16,
-    b'.' as u16,
-    b'm' as u16,
-    b'a' as u16,
-    b'p' as u16,
-];
-const TRANSFER_LOG_PATH: [u16; 27] = [
-    b'\\' as u16,
-    b'?' as u16,
-    b'?' as u16,
-    b'\\' as u16,
-    b'C' as u16,
-    b':' as u16,
-    b'\\' as u16,
-    b'c' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b's' as u16,
-    b's' as u16,
-    b'8' as u16,
-    b'6' as u16,
-    b'-' as u16,
-    b't' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'n' as u16,
-    b's' as u16,
-    b'f' as u16,
-    b'e' as u16,
-    b'r' as u16,
-    b'.' as u16,
-    b'l' as u16,
-    b'o' as u16,
-    b'g' as u16,
-];
+const PERF_MAP_PREFIX: &str = r"\??\C:\cross86-perf-";
+const TRANSFER_LOG_PREFIX: &str = r"\??\C:\cross86-transfer-";
 const FLUSH_BYTES: usize = 4096;
 const TRANSFER_RING_CAPACITY: usize = 4096;
 static PERF_MAP: Once<Option<Arc<PerfMapObserver>>> = Once::new();
@@ -230,11 +178,12 @@ pub(crate) fn log_execution_break(native_target: u64, context: &GuestContext) {
 
 impl PerfMapObserver {
     pub(crate) fn new(perf_map: bool, transfer_log: bool) -> Option<Self> {
-        let file = perf_map
-            .then(|| PerfMapFile::create(&PERF_MAP_PATH))
-            .flatten();
+        let process_id = ntdll::current_thread_info().ok()?.process_id;
+        let perf_path = process_file_path(PERF_MAP_PREFIX, process_id, ".map");
+        let transfer_path = process_file_path(TRANSFER_LOG_PREFIX, process_id, ".log");
+        let file = perf_map.then(|| PerfMapFile::create(&perf_path)).flatten();
         let transfer_file = transfer_log
-            .then(|| PerfMapFile::create(&TRANSFER_LOG_PATH))
+            .then(|| PerfMapFile::create(&transfer_path))
             .flatten();
         if file.is_none() && transfer_file.is_none() {
             return None;
@@ -317,6 +266,15 @@ impl PerfMapObserver {
     }
 }
 
+fn process_file_path(prefix: &str, process_id: usize, suffix: &str) -> Vec<u16> {
+    let mut path = prefix.encode_utf16().collect::<Vec<_>>();
+    let mut digits = Vec::new();
+    push_hex(&mut digits, process_id as u64);
+    path.extend(digits.iter().map(|&byte| u16::from(byte)));
+    path.extend(suffix.encode_utf16());
+    path
+}
+
 impl fmt::Debug for PerfMapObserver {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PerfMapObserver")
@@ -395,6 +353,8 @@ fn push_hex_width(output: &mut Vec<u8>, value: u64, width: usize) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use super::*;
 
     #[test]
@@ -404,5 +364,13 @@ mod tests {
         output.push(b' ');
         push_hex_padded(&mut output, 0x34cd);
         assert_eq!(output, b"12ab 00000000000034cd");
+    }
+
+    #[test]
+    fn process_file_names_include_the_process_id() {
+        assert_eq!(
+            String::from_utf16_lossy(&process_file_path(PERF_MAP_PREFIX, 0x12ab, ".map")),
+            r"\??\C:\cross86-perf-12ab.map"
+        );
     }
 }
