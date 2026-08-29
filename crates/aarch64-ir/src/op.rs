@@ -1319,6 +1319,9 @@ impl RmifControl {
 
     #[must_use]
     pub const fn decode(encoded: u64) -> Option<Self> {
+        if encoded & !0xf3f != 0 {
+            return None;
+        }
         Self::new((encoded & 0x3f) as u8, ((encoded >> 8) & 0xf) as u8)
     }
 
@@ -3014,6 +3017,16 @@ mod tests {
 
         assert_eq!(Shift::new(ShiftType::Lsl, 64), None);
         assert_eq!(Shift::decode(256), None);
+    }
+
+    #[test]
+    fn rmif_payload_rejects_reserved_bits() {
+        let control =
+            RmifControl::new(63, 15).unwrap_or_else(|| panic!("maximum RMIF fields must fit"));
+        assert_eq!(RmifControl::decode(control.encode()), Some(control));
+        assert_eq!(RmifControl::decode(control.encode() | 0x40), None);
+        assert_eq!(RmifControl::decode(control.encode() | 0x1000), None);
+        assert_eq!(RmifControl::decode(u64::MAX), None);
     }
 
     #[test]
