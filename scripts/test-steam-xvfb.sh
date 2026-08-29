@@ -130,6 +130,9 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     if [[ -n "${13}" ]]; then
         cache_env+=(CROSS86_CACHE_SOCKET="${13}")
     fi
+    if [[ -n "${14}" ]]; then
+        cache_env+=(CROSS86_COMPILE_STATS="${14}")
+    fi
     if [[ -n "${11}" ]]; then
         mount --bind "${11}/lib/x86_64-linux-gnu" /lib/x86_64-linux-gnu
     fi
@@ -156,6 +159,7 @@ setsid sudo -n unshare -n --pid --fork --mount-proc bash -c '
     "$guest_x64_root" \
     "${CROSS86_SHARED_CODE_CACHE:-}" \
     "${CROSS86_CACHE_SOCKET:-}" \
+    "${CROSS86_COMPILE_STATS:-}" \
     >"$steam_log" 2>&1 &
 launcher_pid=$!
 
