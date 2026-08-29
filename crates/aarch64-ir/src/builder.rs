@@ -62,11 +62,11 @@ impl SuperBlockBuilder {
         let entry = blocks.push(Block::new())?;
         let (
             instructions,
-            mut recoveries,
-            mut recovery_ranges,
-            mut recovery_values,
+            recoveries,
+            recovery_ranges,
+            recovery_values,
             mut exit_state_ranges,
-            mut exit_state_writes,
+            exit_state_writes,
             values,
             sources,
             memory,
@@ -97,12 +97,7 @@ impl SuperBlockBuilder {
                 Vec::with_capacity(guest_instructions * 12),
             ),
         };
-        recoveries.clear();
-        recovery_ranges.clear();
-        recovery_values.clear();
-        exit_state_ranges.clear();
         exit_state_ranges.push(Default::default());
-        exit_state_writes.clear();
         Ok(Self {
             superblock: SuperBlock {
                 mode,
