@@ -327,9 +327,6 @@ impl CompileObserver for PerfMapObserver {
     fn compiled(&self, _record: CompileRecord<'_>) {}
 
     fn published(&self, output: &Aarch64CompileOutput, entry_addr: u64) {
-        if self.state.lock().file.is_none() {
-            return;
-        }
         let Some(code_bytes) = output
             .code_words()
             .len()
@@ -339,6 +336,9 @@ impl CompileObserver for PerfMapObserver {
             return;
         };
         let mut state = self.state.lock();
+        if state.file.is_none() {
+            return;
+        }
         push_hex(&mut state.buffer, entry_addr);
         state.buffer.push(b' ');
         push_hex(&mut state.buffer, code_bytes);
