@@ -77,10 +77,7 @@ pub struct LiftTiming {
     pub cfg: u64,
     pub setup: u64,
     pub body: u64,
-    pub dataflow: u64,
-    pub recovery: u64,
     pub finish: u64,
-    pub finish_detail: [u64; 6],
 }
 
 pub fn lift_pooled_timed(
@@ -311,10 +308,6 @@ pub fn lift_pooled_timed(
     }
     let body_at = read_counter(timer);
 
-    let dataflow_at = read_counter(timer);
-
-    let recovery_at = read_counter(timer);
-
     let ir = builder.finish()?;
     let finished_at = read_counter(timer);
     Ok((
@@ -324,10 +317,7 @@ pub fn lift_pooled_timed(
             cfg: cfg_at.wrapping_sub(input_at),
             setup: setup_at.wrapping_sub(cfg_at),
             body: body_at.wrapping_sub(setup_at),
-            dataflow: dataflow_at.wrapping_sub(body_at),
-            recovery: recovery_at.wrapping_sub(dataflow_at),
-            finish: finished_at.wrapping_sub(recovery_at),
-            finish_detail: [0; 6],
+            finish: finished_at.wrapping_sub(body_at),
         },
     ))
 }

@@ -53,8 +53,7 @@ struct CompilerObserver {
     cross_block_uses: AtomicU64,
     decode: AtomicU64,
     lift: AtomicU64,
-    lift_detail: [AtomicU64; 7],
-    lift_finish_detail: [AtomicU64; 6],
+    lift_detail: [AtomicU64; 5],
     optimize: AtomicU64,
     codegen: AtomicU64,
     schedule: AtomicU64,
@@ -113,7 +112,6 @@ pub(crate) fn new(
         decode: AtomicU64::new(0),
         lift: AtomicU64::new(0),
         lift_detail: core::array::from_fn(|_| AtomicU64::new(0)),
-        lift_finish_detail: core::array::from_fn(|_| AtomicU64::new(0)),
         optimize: AtomicU64::new(0),
         codegen: AtomicU64::new(0),
         schedule: AtomicU64::new(0),
@@ -218,13 +216,6 @@ impl CompileObserver for CompilerObserver {
             self.decode.fetch_add(timing.decode, Ordering::Relaxed);
             self.lift.fetch_add(timing.lift, Ordering::Relaxed);
             for (total, ticks) in self.lift_detail.iter().zip(timing.lift_detail) {
-                total.fetch_add(ticks, Ordering::Relaxed);
-            }
-            for (total, ticks) in self
-                .lift_finish_detail
-                .iter()
-                .zip(timing.lift_finish_detail)
-            {
                 total.fetch_add(ticks, Ordering::Relaxed);
             }
             self.optimize.fetch_add(timing.optimize, Ordering::Relaxed);
@@ -446,7 +437,7 @@ impl CompilerObserver {
         let program = self.process.program_path().unwrap_or_default();
         let _ = writeln!(
             text,
-            "cross86 compile stats: pid={} program={program} units={} guest_instructions={} ir_instructions={} ir_blocks={} runtime_entries={} retained_ir={} host_words={} prologue_words={} body_words={} glue_words={} exits={} recoveries={} recovery_bytes={} fault_bytes={} tso_patch_bytes={} statepoint_bytes={} recovery_value_bytes={} flag_recipe_bytes={} recovery_immediate_bytes={} source_map_bytes={} cross_block_uses={} decode={} lift={} lift_input={} lift_cfg={} lift_setup={} lift_body={} lift_dataflow={} lift_recovery={} lift_finish={} finish_checks={} edge_resolution={} edge_arguments={} finish_homes={} finish_recycle={} finish_pack={} optimize={} codegen={} layout={} allocation={} emission={} abi={}",
+            "cross86 compile stats: pid={} program={program} units={} guest_instructions={} ir_instructions={} ir_blocks={} runtime_entries={} retained_ir={} host_words={} prologue_words={} body_words={} glue_words={} exits={} recoveries={} recovery_bytes={} fault_bytes={} tso_patch_bytes={} statepoint_bytes={} recovery_value_bytes={} flag_recipe_bytes={} recovery_immediate_bytes={} source_map_bytes={} cross_block_uses={} decode={} lift={} lift_input={} lift_cfg={} lift_setup={} lift_body={} lift_finish={} optimize={} codegen={} layout={} allocation={} emission={} abi={}",
             hostcalls::getpid(),
             self.units.load(Ordering::Relaxed),
             self.guest_instructions.load(Ordering::Relaxed),
@@ -476,14 +467,6 @@ impl CompilerObserver {
             self.lift_detail[2].load(Ordering::Relaxed),
             self.lift_detail[3].load(Ordering::Relaxed),
             self.lift_detail[4].load(Ordering::Relaxed),
-            self.lift_detail[5].load(Ordering::Relaxed),
-            self.lift_detail[6].load(Ordering::Relaxed),
-            self.lift_finish_detail[0].load(Ordering::Relaxed),
-            self.lift_finish_detail[1].load(Ordering::Relaxed),
-            self.lift_finish_detail[2].load(Ordering::Relaxed),
-            self.lift_finish_detail[3].load(Ordering::Relaxed),
-            self.lift_finish_detail[4].load(Ordering::Relaxed),
-            self.lift_finish_detail[5].load(Ordering::Relaxed),
             self.optimize.load(Ordering::Relaxed),
             self.codegen.load(Ordering::Relaxed),
             self.schedule.load(Ordering::Relaxed),

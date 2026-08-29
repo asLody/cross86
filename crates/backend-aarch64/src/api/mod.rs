@@ -43,8 +43,7 @@ pub struct CompileRecord<'a> {
 pub struct CompileTiming {
     pub decode: u64,
     pub lift: u64,
-    pub lift_detail: [u64; 7],
-    pub lift_finish_detail: [u64; 6],
+    pub lift_detail: [u64; 5],
     pub optimize: u64,
     pub codegen: u64,
     pub schedule: u64,
