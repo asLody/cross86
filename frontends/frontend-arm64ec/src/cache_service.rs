@@ -32,7 +32,6 @@ pub(crate) struct NamedPipeConnector {
     queue: SpinMutex<Vec<QueuedArtifact>>,
     event: ntdll::OwnedHandle,
     worker_started: AtomicBool,
-    execute_mapped_code: bool,
     writer: SharedWriter,
 }
 
@@ -46,7 +45,6 @@ impl NamedPipeConnector {
             queue: SpinMutex::new(Vec::new()),
             event: ntdll::create_event()?,
             worker_started: AtomicBool::new(false),
-            execute_mapped_code: ntdll::shared_cache_fault_recovery(),
             writer: ntdll::current_cache_writer(),
         })
     }
@@ -84,6 +82,7 @@ struct WindowsArchiveOwner {
     code: Range<usize>,
     entries: BTreeMap<Digest, WindowsArchiveEntry>,
     relocation_lock: SpinMutex<()>,
+    execute_in_place: bool,
 }
 
 #[derive(Debug)]
@@ -98,6 +97,7 @@ struct WindowsSharedOwner {
     executable: ntdll::MappedSection,
     image: SharedImage,
     code: Range<usize>,
+    execute_in_place: bool,
 }
 
 unsafe impl MappedCodeOwner for WindowsSharedOwner {
@@ -317,7 +317,7 @@ impl NamedPipeConnector {
             .filter(|entry| entry.digest == archive.archive_digest)
             .map(|entry| Arc::clone(&entry.owner))
         {
-            return cached_entry(owner, key.digest(), resolver, self.execute_mapped_code);
+            return cached_entry(owner, key.digest(), resolver);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = core::str::from_utf8(&archive.location).ok()?;
@@ -352,6 +352,7 @@ impl NamedPipeConnector {
             })
             .collect();
         let owner = Arc::new(WindowsArchiveOwner {
+            execute_in_place: ntdll::is_ec_code(mapping.address() + code.start),
             mapping,
             code,
             entries,
@@ -364,7 +365,7 @@ impl NamedPipeConnector {
                 owner: Arc::clone(&owner),
             },
         );
-        cached_entry(owner, key.digest(), resolver, self.execute_mapped_code)
+        cached_entry(owner, key.digest(), resolver)
     }
 
     fn map_shared_image(
@@ -387,13 +388,7 @@ impl NamedPipeConnector {
             .filter(|owners| generation < owners.len())
             .cloned()
         {
-            return shared_entry(
-                &owners,
-                key,
-                resolver,
-                self.execute_mapped_code,
-                self.writer,
-            );
+            return shared_entry(&owners, key, resolver, self.writer);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = valid_section_basename(&archive.location)?;
@@ -413,6 +408,7 @@ impl NamedPipeConnector {
         let code = image.data_range();
         let owner = Arc::new(WindowsSharedOwner {
             _writable: writable,
+            execute_in_place: ntdll::is_ec_code(executable.address() + code.start),
             executable,
             image,
             code,
@@ -428,13 +424,7 @@ impl NamedPipeConnector {
             }
             owners.clone()
         };
-        shared_entry(
-            &owners,
-            key,
-            resolver,
-            self.execute_mapped_code,
-            self.writer,
-        )
+        shared_entry(&owners, key, resolver, self.writer)
     }
 
     fn find_mapped(
@@ -448,13 +438,7 @@ impl NamedPipeConnector {
             .get(&archive_map_key(key, resolver))
             .cloned()
         {
-            return shared_entry(
-                &owners,
-                key,
-                resolver,
-                self.execute_mapped_code,
-                self.writer,
-            );
+            return shared_entry(&owners, key, resolver, self.writer);
         }
         let owner = self
             .archives
@@ -462,7 +446,7 @@ impl NamedPipeConnector {
             .get(&archive_map_key(key, resolver))?
             .owner
             .clone();
-        cached_entry(owner, key.digest(), resolver, self.execute_mapped_code)
+        cached_entry(owner, key.digest(), resolver)
     }
 
     fn run_worker(&self) {
@@ -516,7 +500,6 @@ fn shared_entry(
     owners: &[Arc<WindowsSharedOwner>],
     key: ArtifactKey,
     resolver: &dyn RelocationResolver,
-    execute_in_place: bool,
     writer: SharedWriter,
 ) -> Option<ConnectorArtifact> {
     let shared_key = key.shared_entry_digest();
@@ -530,12 +513,13 @@ fn shared_entry(
             match found {
                 SharedFind::Hit(entry) => {
                     let code = entry.code_range().ok()?;
-                    if execute_in_place {
+                    if owner.execute_in_place {
                         ntdll::flush_instruction_cache(
                             owner.executable.address() + code.start,
                             code.len(),
                         );
                     }
+                    let execute_in_place = owner.execute_in_place;
                     let owner = Arc::clone(owner);
                     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
                     return Some(ConnectorArtifact::Mapped(Box::new(WindowsSharedArtifact {
@@ -571,6 +555,7 @@ fn shared_entry(
         return Some(ConnectorArtifact::Unavailable);
     }
     let owner = vacant?;
+    let execute_in_place = owner.execute_in_place;
     let resolver = SharedAddressResolver {
         image: key.image,
         image_base: resolver.primary_image_base(),
@@ -736,7 +721,6 @@ fn mapped_entry(
     owner: Arc<WindowsArchiveOwner>,
     key: Digest,
     resolver: &dyn RelocationResolver,
-    execute_in_place: bool,
 ) -> Option<Box<dyn MappedArtifact>> {
     let archive_entry = owner.entries.get(&key)?;
     if !archive_entry.relocated.load(Ordering::Acquire) {
@@ -755,6 +739,7 @@ fn mapped_entry(
         }
     }
     let entry = archive_entry.layout.clone();
+    let execute_in_place = owner.execute_in_place;
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
     Some(Box::new(WindowsMappedArtifact {
         owner,
@@ -768,9 +753,8 @@ fn cached_entry(
     owner: Arc<WindowsArchiveOwner>,
     key: Digest,
     resolver: &dyn RelocationResolver,
-    execute_mapped_code: bool,
 ) -> Option<ConnectorArtifact> {
-    mapped_entry(owner, key, resolver, execute_mapped_code).map(ConnectorArtifact::Mapped)
+    mapped_entry(owner, key, resolver).map(ConnectorArtifact::Mapped)
 }
 
 fn permanent_client_error(error: &ClientError) -> bool {
