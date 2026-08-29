@@ -331,7 +331,7 @@ fn reused_memory_index(superblock: &SuperBlock, block: BlockId, value: ValueId) 
     }
     loads != 0
         && stores != 0
-        && loads.saturating_add(stores) == superblock.use_count(value).unwrap_or(0)
+        && u32::from(loads.saturating_add(stores)) == superblock.use_count(value).unwrap_or(0)
 }
 
 fn reused_multiply_input(superblock: &SuperBlock, block: BlockId, value: ValueId) -> bool {
