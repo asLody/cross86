@@ -706,7 +706,7 @@ impl RuntimeStubs {
                 0,
                 0,
                 30,
-                branch19_delta(no_continuation, clear_continuation)
+                branch14_delta(no_continuation, clear_continuation)
                     .unwrap_or_else(|_| unreachable!("shared code is small")),
             );
             words[to_native] = enc::b(
@@ -2568,6 +2568,10 @@ fn branch_delta(source: usize, target: usize) -> Result<i32, BackendError> {
     relative_word_delta(source, target, 26)
 }
 
+fn branch14_delta(source: usize, target: usize) -> Result<i32, BackendError> {
+    relative_word_delta(source, target, 14)
+}
+
 fn branch19_delta(source: usize, target: usize) -> Result<i32, BackendError> {
     relative_word_delta(source, target, 19)
 }
@@ -2632,5 +2636,13 @@ mod tests {
         let leaf_return = stubs.native_leaf_return_offset as usize / 4;
         assert_eq!(stubs.words[exit], enc::brk(0));
         assert_eq!(stubs.words[leaf_return], enc::brk(0));
+    }
+
+    #[test]
+    fn test_branch_delta_uses_the_architectural_14_bit_range() {
+        assert_eq!(branch14_delta(0, 8191).ok(), Some(8191));
+        assert_eq!(branch14_delta(8192, 0).ok(), Some(-8192));
+        assert!(branch14_delta(0, 8192).is_err());
+        assert!(branch14_delta(8193, 0).is_err());
     }
 }
