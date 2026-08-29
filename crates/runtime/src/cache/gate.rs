@@ -15,7 +15,19 @@ impl CacheInvalidationLock {
     #[must_use]
     #[inline]
     pub(super) fn read(&self) -> CacheReadGuard<'_> {
-        self.read_until(|| true)
+        loop {
+            while self.invalidating.load(Ordering::Acquire) != 0 {
+                spin_loop();
+            }
+            self.readers.fetch_add(1, Ordering::Acquire);
+            if self.invalidating.load(Ordering::Acquire) == 0 {
+                return CacheReadGuard {
+                    invalidation_lock: self,
+                };
+            }
+            self.readers.fetch_sub(1, Ordering::Release);
+            spin_loop();
+        }
     }
 
     #[must_use]
@@ -27,23 +39,6 @@ impl CacheInvalidationLock {
     #[inline]
     pub(super) fn advance_generation(&self) {
         self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    #[must_use]
-    fn read_until(&self, ready: impl Fn() -> bool) -> CacheReadGuard<'_> {
-        loop {
-            while self.invalidating.load(Ordering::Acquire) != 0 || !ready() {
-                spin_loop();
-            }
-            self.readers.fetch_add(1, Ordering::Acquire);
-            if self.invalidating.load(Ordering::Acquire) == 0 && ready() {
-                return CacheReadGuard {
-                    invalidation_lock: self,
-                };
-            }
-            self.readers.fetch_sub(1, Ordering::Release);
-            spin_loop();
-        }
     }
 
     #[must_use]
