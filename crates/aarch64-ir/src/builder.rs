@@ -1046,14 +1046,22 @@ impl<'a> BlockBuilder<'a, Open> {
         aux: u64,
     ) -> Result<AppendedValues, BuildError> {
         let result_count = result_types.len() as u8;
-        let operand_start = list_start(self.owner.superblock.operands.len())?;
-        let result_start = list_start(self.owner.superblock.values.len())?;
         let inst = self
             .owner
             .superblock
             .instructions
             .next_id()
             .ok_or(BuildError::Arena(ArenaError::CapacityExceeded))?;
+        if opcode.properties().intersects(OpProperties::MAY_FAULT) {
+            let Some(statepoint_source) = self.statepoint else {
+                return Err(BuildError::MissingStatepoint(inst));
+            };
+            if source != Some(statepoint_source) {
+                return Err(BuildError::InvalidInstruction(inst));
+            }
+        }
+        let operand_start = list_start(self.owner.superblock.operands.len())?;
+        let result_start = list_start(self.owner.superblock.values.len())?;
         if self
             .owner
             .superblock
@@ -1078,14 +1086,6 @@ impl<'a> BlockBuilder<'a, Open> {
             aux,
         ))?;
         debug_assert_eq!(inserted, inst);
-        if opcode.properties().intersects(OpProperties::MAY_FAULT) {
-            let Some(statepoint_source) = self.statepoint else {
-                return Err(BuildError::MissingStatepoint(inst));
-            };
-            if source != Some(statepoint_source) {
-                return Err(BuildError::InvalidInstruction(inst));
-            }
-        }
         for (index, &ty) in result_types.iter().enumerate() {
             self.owner
                 .superblock
@@ -1472,7 +1472,9 @@ fn all_ones(ty: Type) -> Option<u64> {
 #[cfg(test)]
 mod memory_selection_tests {
     use super::*;
-    use crate::{AccessSize, Alignment, FaultMode, MemoryOrder, RestartMode, StateSlot};
+    use crate::{
+        AccessSize, Alignment, FaultMode, MemoryOperand, MemoryOrder, RestartMode, StateSlot,
+    };
 
     #[test]
     fn large_constant_displacement_uses_register_offset() {
@@ -1507,6 +1509,52 @@ mod memory_selection_tests {
             block.select_memory(address, access),
             (base, displacement, MemoryOffset::Register { scaled: false })
         );
+    }
+
+    #[test]
+    fn missing_statepoint_does_not_leave_an_instruction() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let access = builder
+            .add_memory(
+                MemoryAccess::temporal(
+                    AccessSize::Qword,
+                    Alignment::Unknown,
+                    MemoryOrder::Relaxed,
+                    FaultMode::Guest,
+                    RestartMode::Source,
+                )
+                .unwrap_or_else(|error| panic!("access must build: {error:?}")),
+            )
+            .unwrap_or_else(|error| panic!("access must fit: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let address = block
+            .immediate(source, Type::I64, 0x2000)
+            .unwrap_or_else(|error| panic!("address must build: {error:?}"));
+
+        assert!(matches!(
+            block.load_mem(
+                source,
+                address,
+                address,
+                Type::I64,
+                MemoryOperand::new(access, MemoryOffset::Base),
+            ),
+            Err(BuildError::MissingStatepoint(_))
+        ));
+
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Value(address))
+            .unwrap_or_else(|error| panic!("entry must seal: {error:?}"));
+        builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
     }
 }
 
