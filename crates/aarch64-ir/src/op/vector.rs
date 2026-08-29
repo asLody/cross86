@@ -1261,6 +1261,7 @@ macro_rules! define_vector_op {
         impl $operation {
             #[must_use]
             pub const fn new(kind: $kind, element: ElementSize) -> Self {
+                assert!(kind.supports(element), "unsupported vector element width");
                 Self(((kind as u8) << 2) | element as u8)
             }
 
@@ -1811,9 +1812,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                VectorWideningMultiplyOp::decode(
-                    VectorWideningMultiplyOp::new(kind, ElementSize::I64).encode()
-                ),
+                VectorWideningMultiplyOp::decode(((kind as u64) << 2) | ElementSize::I64 as u64),
                 None
             );
         }
@@ -1829,13 +1828,17 @@ mod tests {
             );
             for element in [ElementSize::I8, ElementSize::I16, ElementSize::I32] {
                 assert_eq!(
-                    VectorWideningMultiplyOp::decode(
-                        VectorWideningMultiplyOp::new(kind, element).encode()
-                    ),
+                    VectorWideningMultiplyOp::decode(((kind as u64) << 2) | element as u64),
                     None
                 );
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported vector element width")]
+    fn vector_operation_construction_rejects_unsupported_lanes() {
+        let _ = VectorBinaryOp::new(VectorBinaryKind::Mul, ElementSize::I64);
     }
 
     #[test]
@@ -1869,7 +1872,7 @@ mod tests {
         }
         assert_eq!(
             VectorNarrowOp::decode(
-                VectorNarrowOp::new(VectorNarrowKind::Signed, ElementSize::I8).encode()
+                ((VectorNarrowKind::Signed as u64) << 2) | ElementSize::I8 as u64
             ),
             None
         );
@@ -1936,11 +1939,7 @@ mod tests {
 
         assert_eq!(
             VectorHorizontalOp::decode(
-                VectorHorizontalOp::new(
-                    VectorHorizontalKind::SignedSaturatingAdd,
-                    ElementSize::I32
-                )
-                .encode()
+                ((VectorHorizontalKind::SignedSaturatingAdd as u64) << 2) | ElementSize::I32 as u64
             ),
             None
         );
