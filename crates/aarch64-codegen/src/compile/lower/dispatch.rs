@@ -107,6 +107,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
                 Ok(())
             }
             Immediate() -> (value) { ctx.define_immediate(value) }
+            GuestAddress() -> (value) { ctx.define_guest_address(value) }
             Copy(_input) -> (_value) { Ok(()) }
             Add(lhs, rhs) -> (value) { ctx.binary(integer::AluOp::Add, value, lhs, rhs) }
             AddShift(lhs, rhs) -> (value) { ctx.shifted(value, lhs, rhs) }

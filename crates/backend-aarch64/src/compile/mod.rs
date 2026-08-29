@@ -110,7 +110,9 @@ impl<'ctx> BlockCompiler<'ctx> {
         let optimized_at = read_counter(timed);
         let guard = self.entry_guard(request, &decoded)?;
         let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
-        let compile_config = self.codegen_config(guard_words, timed);
+        let compile_config = self
+            .codegen_config(guard_words, timed)
+            .with_guest_address_slots(address_mode != AddressMode::Compact);
         let code =
             aarch64_codegen::compile_with(&ir, &ContextBindings, compile_config, &buffers.codegen)
                 .map_err(|error| BackendError::Codegen {

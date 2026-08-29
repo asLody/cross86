@@ -1057,6 +1057,10 @@ impl GuestMemoryMap {
         file_offset: i64,
         name: Option<String>,
     ) -> Result<u64, MemoryOpError> {
+        let stat = hostcalls::fstat(fd)
+            .map_err(|errno| MemoryOpError::Host(host_error("fstat", errno)))?;
+        let size = u64::try_from(stat.st_size)
+            .map_err(|_| MemoryOpError::Host(host_error("file size is negative", abi::EINVAL)))?;
         self.map_file_backed_fd_with_sharing(
             guest_start,
             guest_len,
@@ -1066,11 +1070,11 @@ impl GuestMemoryMap {
                 shared: false,
                 fd,
                 file_identity: FileIdentity {
-                    dev: 0,
-                    ino: 0,
-                    size: file_backed_len,
-                    modified_sec: 0,
-                    modified_nsec: 0,
+                    dev: stat.st_dev,
+                    ino: stat.st_ino,
+                    size,
+                    modified_sec: stat.st_mtime,
+                    modified_nsec: stat.st_mtime_nsec,
                 },
                 file_offset,
                 name,
@@ -1934,23 +1938,26 @@ impl GuestMemoryMap {
             return None;
         }
         let file = region.file_identity?;
-        let end = region
-            .guest_start
-            .checked_add(region.file_backed_len.min(region.guest_len))?;
-        if guest_rip >= end {
+        let base = region.guest_start.checked_sub(region.file_offset)?;
+        let mut end = region.guest_end();
+        for candidate in self.regions.values() {
+            if candidate.file_identity == Some(file)
+                && candidate.guest_start.checked_sub(candidate.file_offset) == Some(base)
+            {
+                end = end.max(candidate.guest_end());
+            }
+        }
+        if guest_rip < base || guest_rip >= end {
             return None;
         }
 
-        let mut key = [0_u8; 64];
+        let mut key = [0_u8; 40];
         for (index, value) in [
             file.dev,
             file.ino,
             file.size,
             file.modified_sec as u64,
             file.modified_nsec as u64,
-            region.file_offset,
-            region.file_backed_len,
-            region.guest_len,
         ]
         .into_iter()
         .enumerate()
@@ -1958,11 +1965,7 @@ impl GuestMemoryMap {
             key[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
         }
         let digest = Digest::hash(&key);
-        CodeImage::new(
-            CodeImageId::new(*digest.as_bytes()),
-            region.guest_start,
-            end,
-        )
+        CodeImage::new(CodeImageId::new(*digest.as_bytes()), base, end)
     }
 
     fn map_fixed_anonymous_range(
@@ -3935,7 +3938,7 @@ mod tests {
             .unwrap_or_else(|errno| panic!("memfd_create failed: {errno}"));
         hostcalls::ftruncate(
             fd,
-            i64::try_from(page_size).unwrap_or_else(|_| panic!("page size overflow")),
+            i64::try_from(page_size * 3).unwrap_or_else(|_| panic!("file size overflow")),
         )
         .unwrap_or_else(|errno| panic!("ftruncate failed: {errno}"));
 
@@ -3951,6 +3954,16 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("map_file_backed_fd failed: {err}"));
         }
+        map.map_file_backed_fd(
+            Some(0x4100_0000 + page_size),
+            page_size,
+            page_size,
+            MappingPerms::READ,
+            fd,
+            i64::try_from(page_size).unwrap_or_else(|_| panic!("page size overflow")),
+            Some("data".to_owned()),
+        )
+        .unwrap_or_else(|err| panic!("map data failed: {err}"));
 
         let first = map
             .code_image(0x4100_0010)
@@ -3961,7 +3974,7 @@ mod tests {
         assert_eq!(first.id, second.id);
         assert_eq!(
             (first.base, first.end),
-            (0x4100_0000, 0x4100_0000 + page_size)
+            (0x4100_0000, 0x4100_0000 + page_size * 2)
         );
         assert_eq!(
             (second.base, second.end),

@@ -3,8 +3,8 @@ use alloc::{vec, vec::Vec};
 use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
     Aarch64Features, CallClobbers, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
-    CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, RegisterBank, RegisterSet, VectorClass,
-    emit_preserving_call_stub,
+    CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, GuestAddressSlot, RegisterBank,
+    RegisterSet, VectorClass, emit_preserving_call_stub,
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
@@ -172,6 +172,28 @@ impl AddressRelocations {
         });
         Ok(())
     }
+}
+
+fn append_body_address_slots(
+    relocations: &mut AddressRelocations,
+    body_start: usize,
+    code_start: usize,
+    slots: Vec<GuestAddressSlot>,
+) -> Result<(), BackendError> {
+    relocations.entries.reserve(slots.len());
+    for slot in slots {
+        let word_offset = body_start
+            .checked_add(slot.word_offset as usize)
+            .and_then(|offset| offset.checked_sub(code_start))
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or(BackendError::CodeTooLarge)?;
+        relocations.entries.push(GuestAddressRelocation {
+            word_offset,
+            register: slot.register,
+            guest_address: slot.guest_address,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -1087,6 +1109,7 @@ impl RuntimeAbi {
             recovery_values,
             flag_recipes,
             recovery_immediates,
+            guest_address_slots,
             mut source_map,
         } = code.into_parts();
         let spill_frame = align_frame(spill_bytes)?;
@@ -1116,6 +1139,14 @@ impl RuntimeAbi {
         }
 
         let mut address_relocations = AddressRelocations::new(address_mode, code_word_offset);
+        if address_mode != AddressMode::Compact {
+            append_body_address_slots(
+                &mut address_relocations,
+                body_start,
+                code_word_offset,
+                guest_address_slots,
+            )?;
+        }
         let pending_links = ExitEmitter {
             words: &mut words,
             decoded,

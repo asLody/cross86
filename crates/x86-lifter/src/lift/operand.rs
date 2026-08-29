@@ -407,8 +407,15 @@ impl LiftCtx<'_, '_> {
             _ => address_ty,
         };
         if self.inst.is_ip_rel_memory_operand() {
-            let value = address_constant(self.inst.ip_rel_memory_address(), ty);
-            return Ok((self.block.immediate(self.source, ty, value)?, ty));
+            let address = self
+                .block
+                .guest_address(self.source, self.inst.ip_rel_memory_address())?;
+            let value = match ty {
+                Type::I64 => address,
+                Type::I32 => self.block.truncate(self.source, address, Type::I32)?,
+                _ => return Err(LiftError::UnsupportedType(ty)),
+            };
+            return Ok((value, ty));
         }
 
         let mut value = None;

@@ -1,4 +1,4 @@
-use aarch64_asm::{AssembleError, CodeWriter, jit};
+use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_ir::{Opcode, SuperBlock, Type, ValueId};
 
 use crate::{Gpr, GprClass};
@@ -6,6 +6,7 @@ use crate::{Gpr, GprClass};
 use super::super::CompileError;
 use super::super::allocation::{Location, SpillSlot};
 use super::super::condition::{Cond, SelectCondition};
+use super::super::output::GuestAddressSlot;
 use super::super::selection::{BitSlice, has_zero_upper, immediate_value, low_input, word_input};
 use super::{Emitter, LowerCtx};
 
@@ -125,6 +126,40 @@ impl LowerCtx<'_, '_, '_> {
             }
             None => Ok(()),
         }
+    }
+
+    pub(super) fn define_guest_address(&mut self, result: ValueId) -> Result<(), CompileError> {
+        let address = self.aux();
+        let (register, spill) = self.output(result)?;
+        if self.emitter.config.guest_address_slots {
+            let word_offset =
+                u32::try_from(self.emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+            for shift in 0..4 {
+                let half = ((address >> (shift * 16)) & 0xffff) as u32;
+                let word = if shift == 0 {
+                    enc::movz(1, register.index().into(), half, shift)
+                } else {
+                    enc::movk(1, register.index().into(), half, shift)
+                };
+                self.emitter.writer.emit_word(word)?;
+            }
+            self.emitter
+                .metadata
+                .guest_address_slots
+                .push(GuestAddressSlot {
+                    word_offset,
+                    register: register.index(),
+                    guest_address: address,
+                });
+        } else {
+            emit_constant(
+                &mut self.emitter.writer,
+                Width::X64,
+                register,
+                address as i64,
+            )?;
+        }
+        self.finish(register, spill)
     }
 
     pub(super) fn shift(

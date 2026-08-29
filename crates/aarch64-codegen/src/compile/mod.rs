@@ -23,7 +23,8 @@ pub use self::output::{
     CodeBufferState, CodegenTiming, CompiledBlockEntry, CompiledCode, CompiledCodeParts,
     CompiledExit, CompiledExitTarget, CompiledFault, CompiledFaultKind, CompiledFlagRef,
     CompiledFlagSnapshot, CompiledFlags, CompiledMemoryFault, CompiledRecoveryValue,
-    CompiledStatepoint, CompiledTsoPatch, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
+    CompiledStatepoint, CompiledTsoPatch, GuestAddressSlot, MemoryAccessKind, RecoveryImmediate,
+    RecoveryScalar,
 };
 pub use self::source_map::{CompiledSourceMap, CompiledSourceMapEntry};
 
@@ -460,6 +461,7 @@ pub struct CompileConfig {
     fuse_memory_across_instructions: bool,
     dynamic_unaligned_tso_patches: bool,
     precise_fault_flags: bool,
+    guest_address_slots: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -624,6 +626,7 @@ impl CompileConfig {
                 fuse_memory_across_instructions: false,
                 dynamic_unaligned_tso_patches: true,
                 precise_fault_flags: true,
+                guest_address_slots: false,
             })
         }
     }
@@ -671,6 +674,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_precise_fault_flags(mut self, enabled: bool) -> Self {
         self.precise_fault_flags = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_guest_address_slots(mut self, enabled: bool) -> Self {
+        self.guest_address_slots = enabled;
         self
     }
 

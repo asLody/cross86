@@ -1744,6 +1744,12 @@ aarch64_ir_macros::define_ops! {
     #[aux(value: u64)]
     Immediate() -> (value: T);
 
+    // Address derived from a guest executable image. Shared-code artifacts
+    // retain this distinction so another process can adjust for its load base.
+    #[pure]
+    #[aux(address: u64)]
+    GuestAddress() -> (value: I64);
+
     #[pure]
     Copy(input) -> (value);
 

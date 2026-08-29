@@ -24,6 +24,7 @@ pub struct CompiledCode {
     pub(super) recovery_values: Vec<CompiledRecoveryValue>,
     pub(super) flag_recipes: Vec<CompiledFlags>,
     pub(super) recovery_immediates: Vec<RecoveryImmediate>,
+    pub(super) guest_address_slots: Vec<GuestAddressSlot>,
     pub(super) source_map: CompiledSourceMap,
     pub(super) timing: Option<CodegenTiming>,
 }
@@ -115,6 +116,7 @@ impl CompiledCode {
             recovery_values: self.recovery_values,
             flag_recipes: self.flag_recipes,
             recovery_immediates: self.recovery_immediates,
+            guest_address_slots: self.guest_address_slots,
             source_map: self.source_map,
         }
     }
@@ -137,7 +139,16 @@ pub struct CompiledCodeParts {
     pub recovery_values: Vec<CompiledRecoveryValue>,
     pub flag_recipes: Vec<CompiledFlags>,
     pub recovery_immediates: Vec<RecoveryImmediate>,
+    pub guest_address_slots: Vec<GuestAddressSlot>,
     pub source_map: CompiledSourceMap,
+}
+
+/// Fixed move-wide sequence that carries an address from the guest image.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GuestAddressSlot {
+    pub word_offset: u32,
+    pub register: u8,
+    pub guest_address: u64,
 }
 
 /// Initialized storage retained behind a truncated machine-code vector.
@@ -837,6 +848,7 @@ pub(super) struct Emission {
     pub(super) recovery_values: Vec<CompiledRecoveryValue>,
     pub(super) flag_recipes: Vec<CompiledFlags>,
     pub(super) recovery_immediates: Vec<RecoveryImmediate>,
+    pub(super) guest_address_slots: Vec<GuestAddressSlot>,
     pub(super) source_map: CompiledSourceMap,
 }
 
@@ -871,6 +883,7 @@ impl Emission {
             recovery_values: self.recovery_values,
             flag_recipes: self.flag_recipes,
             recovery_immediates: self.recovery_immediates,
+            guest_address_slots: self.guest_address_slots,
             source_map: self.source_map,
             timing,
         }

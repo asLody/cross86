@@ -266,6 +266,51 @@ fn cacheable_compilation_records_fixed_guest_address_slots() {
 }
 
 #[test]
+fn rip_relative_addresses_follow_image_base() {
+    let bytes = [
+        0x48, 0x8d, 0x3d, 0x19, 0x01, 0x00, 0x00, // lea rdi,[rip+0x119] => 0x1120
+        0xff, 0x15, 0xcb, 0x0f, 0x00, 0x00, // call [rip+0xfcb] => 0x1fd8
+    ];
+    let compact = compile(&bytes);
+    assert!(compact.guest_address_relocations().is_empty());
+
+    let output = compile_cacheable(&bytes);
+    for target in [0x1120_u64, 0x1fd8] {
+        assert!(
+            output
+                .guest_address_relocations()
+                .iter()
+                .any(|entry| entry.guest_address == target),
+            "missing relocation for {target:#x}"
+        );
+    }
+
+    let image_id = CodeImageId::new([0x71; CodeImageId::LEN]);
+    let original_image = CodeImage::new(image_id, 0x1000, 0x3000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let moved_image = CodeImage::new(image_id, 0x9000, 0xb000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let encoded = output
+        .encode_cache_artifact(original_image)
+        .unwrap_or_else(|error| panic!("artifact encode failed: {error}"));
+    let decoded = super::output::Aarch64CompileOutput::decode_cache_artifact(&encoded, moved_image)
+        .unwrap_or_else(|error| panic!("artifact decode failed: {error}"));
+
+    for relocation in output
+        .guest_address_relocations()
+        .iter()
+        .filter(|entry| matches!(entry.guest_address, 0x1120 | 0x1fd8))
+    {
+        let start = relocation.word_offset as usize;
+        let words = &decoded.code_words()[start..start + 4];
+        let address = words.iter().enumerate().fold(0_u64, |value, (lane, word)| {
+            value | (u64::from((word >> 5) & 0xffff) << (lane * 16))
+        });
+        assert_eq!(address, relocation.guest_address + 0x8000);
+    }
+}
+
+#[test]
 fn cache_metadata_round_trips_at_a_different_image_base() {
     let bytes = [
         0x48, 0x8b, 0x00, // mov rax,[rax]
