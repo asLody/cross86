@@ -212,15 +212,15 @@ impl Aarch64CompileOutput {
             .guest_address_relocations
             .iter()
             .map(|relocation| {
-                let rva = image.rva(relocation.guest_address).ok_or(
-                    CacheMetadataError::AddressOutsideImage(relocation.guest_address),
+                let offset = image_offset(image.base, relocation.guest_address).ok_or(
+                    CacheMetadataError::AddressOffsetOverflow(relocation.guest_address),
                 )?;
                 Ok(Relocation {
                     word_offset: relocation.word_offset,
                     kind: RelocationKind::Aarch64MovWide64 {
                         register: relocation.register,
                     },
-                    target: RelocationTarget::PrimaryImageRva(rva),
+                    target: RelocationTarget::PrimaryImageOffset(offset),
                 })
             })
             .collect::<Result<Vec<_>, CacheMetadataError>>()?;
@@ -263,9 +263,6 @@ impl Aarch64CompileOutput {
         for link in &self.pending_links {
             validate_address(image, link.target_rip)?;
             validate_address(image, link.exit_rip)?;
-        }
-        for relocation in &self.guest_address_relocations {
-            validate_address(image, relocation.guest_address)?;
         }
         if let Some(version) = &self.code_version {
             for range in version.ranges() {
@@ -494,6 +491,7 @@ impl CachedAarch64Output {
 pub enum CacheMetadataError {
     Codec(postcard::Error),
     AddressOutsideImage(u64),
+    AddressOffsetOverflow(u64),
     ImageSizeMismatch,
     InvalidMetadata,
 }
@@ -506,6 +504,12 @@ impl core::fmt::Display for CacheMetadataError {
                 write!(
                     f,
                     "cache metadata address {address:#x} is outside its image"
+                )
+            }
+            Self::AddressOffsetOverflow(address) => {
+                write!(
+                    f,
+                    "cache address {address:#x} is too far from its image base"
                 )
             }
             Self::ImageSizeMismatch => f.write_str("cache metadata image size changed"),
@@ -567,6 +571,10 @@ fn validate_address(image: CodeImage, address: u64) -> Result<(), CacheMetadataE
     } else {
         Err(CacheMetadataError::AddressOutsideImage(address))
     }
+}
+
+fn image_offset(base: u64, address: u64) -> Option<i64> {
+    i64::try_from(i128::from(address) - i128::from(base)).ok()
 }
 
 fn validate_range(image: CodeImage, start: u64, end: u64) -> Result<(), CacheMetadataError> {

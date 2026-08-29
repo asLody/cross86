@@ -4,7 +4,7 @@ use core::fmt;
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86P";
-const ARTIFACT_VERSION: u16 = 1;
+const ARTIFACT_VERSION: u16 = 2;
 const ARCH_AARCH64: u8 = 1;
 const HEADER_LEN: usize = 24;
 const RELOCATION_LEN: usize = 48;
@@ -123,9 +123,9 @@ impl Aarch64Artifact {
         let mut words = self.code_words.clone();
         for &relocation in &self.relocations {
             let address = match relocation.target {
-                RelocationTarget::PrimaryImageRva(rva) => resolver
+                RelocationTarget::PrimaryImageOffset(offset) => resolver
                     .primary_image_base()
-                    .checked_add(rva)
+                    .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
                 RelocationTarget::ImageRva { image, rva } => resolver
                     .image_base(image)
@@ -177,7 +177,7 @@ impl Relocation {
             RelocationTarget::ImageRva { image, .. } => {
                 output.extend_from_slice(image.as_bytes());
             }
-            RelocationTarget::PrimaryImageRva(_) | RelocationTarget::SharedCodeOffset(_) => {
+            RelocationTarget::PrimaryImageOffset(_) | RelocationTarget::SharedCodeOffset(_) => {
                 output.extend_from_slice(&[0; Digest::LEN]);
             }
         }
@@ -199,7 +199,7 @@ impl Relocation {
         let value = read_u64(bytes, 40)?;
         let zero = Digest::new([0; Digest::LEN]);
         let target = match target_kind {
-            1 if image == zero => RelocationTarget::PrimaryImageRva(value),
+            1 if image == zero => RelocationTarget::PrimaryImageOffset(value as i64),
             2 => RelocationTarget::ImageRva { image, rva: value },
             3 if image == zero && value <= u64::from(u32::MAX) => {
                 RelocationTarget::SharedCodeOffset(value as u32)
@@ -273,7 +273,7 @@ impl RelocationKind {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RelocationTarget {
-    PrimaryImageRva(u64),
+    PrimaryImageOffset(i64),
     ImageRva { image: Digest, rva: u64 },
     SharedCodeOffset(u32),
 }
@@ -281,7 +281,7 @@ pub enum RelocationTarget {
 impl RelocationTarget {
     const fn code(self) -> u8 {
         match self {
-            Self::PrimaryImageRva(_) => 1,
+            Self::PrimaryImageOffset(_) => 1,
             Self::ImageRva { .. } => 2,
             Self::SharedCodeOffset(_) => 3,
         }
@@ -289,7 +289,8 @@ impl RelocationTarget {
 
     const fn value(self) -> u64 {
         match self {
-            Self::PrimaryImageRva(rva) | Self::ImageRva { rva, .. } => rva,
+            Self::PrimaryImageOffset(offset) => offset as u64,
+            Self::ImageRva { rva, .. } => rva,
             Self::SharedCodeOffset(offset) => offset as u64,
         }
     }
@@ -421,7 +422,7 @@ mod tests {
             Relocation {
                 word_offset: 0,
                 kind: RelocationKind::Aarch64MovWide64 { register: 9 },
-                target: RelocationTarget::PrimaryImageRva(0x1234),
+                target: RelocationTarget::PrimaryImageOffset(-0x1234),
             },
             Relocation {
                 word_offset: 4,
@@ -470,7 +471,7 @@ mod tests {
         let words = artifact
             .relocate(&resolver)
             .unwrap_or_else(|error| panic!("relocation failed: {error}"));
-        assert_eq!(decoded_mov_wide(&words[0..4]), PRIMARY_BASE + 0x1234);
+        assert_eq!(decoded_mov_wide(&words[0..4]), PRIMARY_BASE - 0x1234);
         assert_eq!(decoded_mov_wide(&words[4..8]), resolver.image_base + 0x5678);
         assert_eq!(decoded_mov_wide(&words[8..12]), SHARED_BASE + 0x90);
         assert_eq!(words[0] & 31, 9);
@@ -501,10 +502,10 @@ mod tests {
     fn rejects_unknown_version_and_unresolved_image() {
         let (artifact, resolver) = artifact();
         let mut encoded = artifact.encode().unwrap_or_default();
-        encoded[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        encoded[4..6].copy_from_slice(&3_u16.to_le_bytes());
         assert!(matches!(
             Aarch64Artifact::decode(&encoded),
-            Err(ArtifactError::UnsupportedVersion(2))
+            Err(ArtifactError::UnsupportedVersion(3))
         ));
 
         let missing = Resolver {

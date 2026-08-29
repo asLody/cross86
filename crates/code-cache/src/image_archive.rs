@@ -11,7 +11,7 @@ use crate::{
 };
 
 const MAGIC: [u8; 4] = *b"C86I";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const ARCH_AARCH64: u8 = 1;
 const HEADER_LEN: usize = size_of::<ArchiveHeader>();
 const ENTRY_LEN: usize = size_of::<ArchiveEntry>();
@@ -119,7 +119,7 @@ impl ArchiveRelocation {
             RelocationKind::Aarch64MovWide64 { register } => (1, register),
         };
         let (target, image, value) = match relocation.target {
-            RelocationTarget::PrimaryImageRva(rva) => (1, [0; Digest::LEN], rva),
+            RelocationTarget::PrimaryImageOffset(offset) => (1, [0; Digest::LEN], offset as u64),
             RelocationTarget::ImageRva { image, rva } => (2, *image.as_bytes(), rva),
             RelocationTarget::SharedCodeOffset(offset) => (3, [0; Digest::LEN], u64::from(offset)),
         };
@@ -140,7 +140,7 @@ impl ArchiveRelocation {
         }
         let target = match self.target {
             1 if self.image == [0; Digest::LEN] => {
-                RelocationTarget::PrimaryImageRva(self.value.get())
+                RelocationTarget::PrimaryImageOffset(self.value.get() as i64)
             }
             2 => RelocationTarget::ImageRva {
                 image: Digest::new(self.image),
@@ -592,9 +592,9 @@ impl<'a> ImageArchiveEntry<'a> {
         for encoded in self.relocations()? {
             let relocation = encoded.relocation()?;
             let address = match relocation.target {
-                RelocationTarget::PrimaryImageRva(rva) => resolver
+                RelocationTarget::PrimaryImageOffset(offset) => resolver
                     .primary_image_base()
-                    .checked_add(rva)
+                    .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
                 RelocationTarget::ImageRva { image, rva } => resolver
                     .image_base(image)
@@ -712,9 +712,9 @@ impl ImageArchiveEntryLayout {
         }
         for relocation in &self.relocations {
             let address = match relocation.target {
-                RelocationTarget::PrimaryImageRva(rva) => resolver
+                RelocationTarget::PrimaryImageOffset(offset) => resolver
                     .primary_image_base()
-                    .checked_add(rva)
+                    .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
                 RelocationTarget::ImageRva { image, rva } => resolver
                     .image_base(image)
@@ -930,7 +930,9 @@ mod tests {
                 relocations: vec![Relocation {
                     word_offset: 0,
                     kind: RelocationKind::Aarch64MovWide64 { register: 9 },
-                    target: RelocationTarget::PrimaryImageRva(rva),
+                    target: RelocationTarget::PrimaryImageOffset(
+                        i64::try_from(rva).unwrap_or_else(|_| panic!("rva is too large")),
+                    ),
                 }],
                 metadata: vec![value, value.wrapping_add(1)],
             }

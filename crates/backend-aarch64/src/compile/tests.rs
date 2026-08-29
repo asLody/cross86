@@ -449,17 +449,28 @@ fn cache_metadata_round_trips_at_a_different_image_base() {
 }
 
 #[test]
-fn cache_metadata_rejects_cross_image_guest_addresses() {
+fn cache_artifact_relocates_guest_address_before_image() {
     let mut output = compile_cacheable(&[0x0f, 0x0b]);
-    let image = CodeImage::new(CodeImageId::new([1; CodeImageId::LEN]), 0x1000, 0x2000)
+    let image_id = CodeImageId::new([1; CodeImageId::LEN]);
+    let image = CodeImage::new(image_id, 0x1000, 0x2000)
         .unwrap_or_else(|| unreachable!("test image is valid"));
-    output.guest_address_relocations[0].guest_address = 0x3000;
-    assert!(matches!(
-        output.encode_cache_metadata(image),
-        Err(super::output::CacheMetadataError::AddressOutsideImage(
-            0x3000
-        ))
-    ));
+    output.guest_address_relocations[0].guest_address = 0x800;
+    let moved = CodeImage::new(image_id, 0x9000, 0xa000)
+        .unwrap_or_else(|| unreachable!("test image is valid"));
+    let encoded = output
+        .encode_cache_artifact(image)
+        .unwrap_or_else(|error| panic!("artifact encode failed: {error}"));
+    let decoded = super::output::Aarch64CompileOutput::decode_cache_artifact(&encoded, moved)
+        .unwrap_or_else(|error| panic!("artifact decode failed: {error}"));
+    let relocation = output.guest_address_relocations[0];
+    let start = relocation.word_offset as usize;
+    let address = decoded.code_words()[start..start + 4]
+        .iter()
+        .enumerate()
+        .fold(0_u64, |value, (lane, word)| {
+            value | (u64::from((word >> 5) & 0xffff) << (lane * 16))
+        });
+    assert_eq!(address, 0x8800);
 }
 
 #[test]
