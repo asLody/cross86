@@ -1,7 +1,9 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use code_cache::{GuestCodeRange, PortableArtifact};
 use core::mem;
-use runtime::artifact_cache::ArtifactRequirements;
+use runtime::artifact_cache::{ArtifactExport, ArtifactRequirements};
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
@@ -15,8 +17,45 @@ use runtime::memory::FrontendMemoryError;
 
 use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
+use crate::context::BackendContext;
 use crate::exception::ExceptionMetadata;
 use crate::recovery::RecoveryMetadata;
+
+#[derive(Debug)]
+struct Aarch64ArtifactExport {
+    ctx: Arc<BackendContext>,
+    output: Aarch64CompileOutput,
+    image: CodeImage,
+    guest_code: Vec<GuestCodeRange>,
+}
+
+impl ArtifactExport for Aarch64ArtifactExport {
+    fn estimated_len(&self) -> usize {
+        self.output
+            .code_words()
+            .len()
+            .saturating_mul(core::mem::size_of::<u32>())
+            .saturating_add(
+                self.guest_code
+                    .iter()
+                    .map(|range| range.bytes.len())
+                    .sum::<usize>(),
+            )
+    }
+
+    fn finish(self: Box<Self>) -> Option<PortableArtifact> {
+        let mut export = *self;
+        let backend = export.output.cache_artifact(export.image).ok();
+        export.ctx.recycle_code(
+            mem::take(&mut export.output.code_words),
+            export.output.code_storage,
+        );
+        backend.map(|backend| PortableArtifact {
+            guest_code: export.guest_code,
+            backend,
+        })
+    }
+}
 
 impl Compiler for Aarch64Backend {
     type Error = BackendError;
@@ -64,6 +103,20 @@ impl Compiler for Aarch64Backend {
         image: CodeImage,
     ) -> Option<code_cache::Aarch64Artifact> {
         output.cache_artifact(image).ok()
+    }
+
+    fn defer_cache_export(
+        &self,
+        output: Self::Output,
+        image: CodeImage,
+        guest_code: Vec<GuestCodeRange>,
+    ) -> Result<Box<dyn ArtifactExport>, (Self::Output, Vec<GuestCodeRange>)> {
+        Ok(Box::new(Aarch64ArtifactExport {
+            ctx: Arc::clone(&self.ctx),
+            output,
+            image,
+            guest_code,
+        }))
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
@@ -129,11 +182,14 @@ impl Backend for Aarch64Backend {
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
         self.ctx
             .links()
-            .publish(entry_addr, mem::take(&mut output.pending_links));
+            .publish(entry_addr, output.pending_links.clone());
         if let Some(observer) = &self.observer {
             observer.published(output, entry_addr);
         }
         publish_exceptions(self, output, entry_addr);
+    }
+
+    fn on_block_published(&self, mut output: Self::Output, _entry_addr: u64) {
         self.ctx
             .recycle_code(mem::take(&mut output.code_words), output.code_storage);
     }

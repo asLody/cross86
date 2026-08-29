@@ -3,8 +3,8 @@ use core::{mem::size_of, num::NonZeroU64};
 
 use code_cache::{
     Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
-    ArtifactExecutionExtent, ArtifactKey, Digest, GuestCodeRange, MAX_PAYLOAD_LEN,
-    PortableArtifact, RelocationResolver, VerifiedArtifact,
+    ArtifactExecutionExtent, ArtifactKey, Digest, GuestCodeRange, PortableArtifact,
+    RelocationResolver, VerifiedArtifact,
 };
 
 use crate::artifact_cache::{
@@ -26,7 +26,7 @@ use crate::telemetry::Cross86Telemetry;
 #[derive(Debug)]
 struct PendingArtifact {
     lease: Option<Box<dyn ArtifactLease>>,
-    artifact: Option<PortableArtifact>,
+    image: CodeImage,
 }
 
 #[derive(Clone, Debug)]
@@ -43,10 +43,17 @@ struct CompileProduct<T> {
 }
 
 impl PendingArtifact {
-    fn publish(mut self) {
+    fn publish(mut self, artifact: PortableArtifact) {
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
-        if let (Some(lease), Some(artifact)) = (self.lease.take(), self.artifact.take()) {
+        if let Some(lease) = self.lease.take() {
             lease.publish(artifact);
+        }
+    }
+
+    fn publish_export(mut self, export: Box<dyn crate::artifact_cache::ArtifactExport>) {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
+        if let Some(lease) = self.lease.take() {
+            lease.publish_export(export);
         }
     }
 }
@@ -242,22 +249,12 @@ where
     B: Backend,
     F: Frontend,
 {
-    fn build_portable_artifact(
+    fn collect_guest_code(
         &self,
         source: &dyn CodeSource,
         image: CodeImage,
         output: &B::Output,
-        backend: Aarch64Artifact,
-    ) -> Option<PortableArtifact> {
-        let mut payload_len = backend
-            .code_words
-            .len()
-            .checked_mul(size_of::<u32>())?
-            .checked_add(backend.metadata.len())?
-            .checked_add(backend.relocations.len().checked_mul(32)?)?;
-        if payload_len > MAX_PAYLOAD_LEN {
-            return None;
-        }
+    ) -> Option<Vec<GuestCodeRange>> {
         let image_covers_source = source.cache_image_covers_source(image);
         let mut guest_code = if image_covers_source {
             Vec::new()
@@ -275,18 +272,24 @@ where
                 continue;
             }
             let len = usize::try_from(range.end - range.start).ok()?;
-            payload_len = payload_len.checked_add(16)?.checked_add(len)?;
-            if payload_len > MAX_PAYLOAD_LEN {
-                return None;
-            }
             let mut bytes = vec![0; len];
             source.read_code(range.start, &mut bytes).ok()?;
             guest_code.push(GuestCodeRange { rva, bytes });
         }
-        Some(PortableArtifact {
+        Some(guest_code)
+    }
+
+    fn build_portable_artifact(
+        &self,
+        guest_code: Vec<GuestCodeRange>,
+        backend: Aarch64Artifact,
+    ) -> Option<PortableArtifact> {
+        let artifact = PortableArtifact {
             guest_code,
             backend,
-        })
+        };
+        artifact.transport_len()?;
+        Some(artifact)
     }
 
     fn decode_verified_artifact(
@@ -529,21 +532,10 @@ where
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
             None
         } else {
-            match self
-                .backend
-                .export_cache_artifact(&output, image)
-                .and_then(|backend| self.build_portable_artifact(source, image, &output, backend))
-            {
-                Some(artifact) => Some(PendingArtifact {
-                    lease: Some(lease),
-                    artifact: Some(artifact),
-                }),
-                None => {
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
-                    None
-                }
-            }
+            Some(PendingArtifact {
+                lease: Some(lease),
+                image,
+            })
         };
         Ok((output, pending))
     }
@@ -1032,6 +1024,42 @@ where
         Ok(BlockOrigin::Compiled(block))
     }
 
+    fn finish_published_output(
+        &self,
+        source: &dyn CodeSource,
+        output: B::Output,
+        pending: Option<PendingArtifact>,
+        entry_addr: u64,
+    ) {
+        let Some(pending) = pending else {
+            self.backend.on_block_published(output, entry_addr);
+            return;
+        };
+        let Some(guest_code) = self.collect_guest_code(source, pending.image, &output) else {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
+            self.backend.on_block_published(output, entry_addr);
+            return;
+        };
+        match self
+            .backend
+            .defer_cache_export(output, pending.image, guest_code)
+        {
+            Ok(export) => pending.publish_export(export),
+            Err((output, guest_code)) => {
+                let artifact = self
+                    .backend
+                    .export_cache_artifact(&output, pending.image)
+                    .and_then(|backend| self.build_portable_artifact(guest_code, backend));
+                self.backend.on_block_published(output, entry_addr);
+                if let Some(artifact) = artifact {
+                    pending.publish(artifact);
+                } else {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
+                }
+            }
+        }
+    }
+
     /// Compiles `compile_rip` under `budget` and publishes the result: code
     /// heap, block cache, retirement of displaced units, observers, backend
     /// link tables, and SMC tracking. The cache may refuse the unit in favor
@@ -1111,11 +1139,7 @@ where
             });
         }
 
-        self.backend
-            .on_block_published(compiled, primary_entry_addr);
-        if let Some(pending_artifact) = pending_artifact {
-            pending_artifact.publish();
-        }
+        self.finish_published_output(&source, compiled, pending_artifact, primary_entry_addr);
         Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
         Ok(UnitPublishOutcome::Inserted {
             primary_block,

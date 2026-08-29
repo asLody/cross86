@@ -2,7 +2,9 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::fmt;
 
 use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationResolver};
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
+use runtime::artifact_cache::{
+    ArtifactAcquire, ArtifactCache, ArtifactExport, ArtifactLease, MappedArtifact,
+};
 
 pub enum ConnectorArtifact {
     Encoded(Vec<u8>),
@@ -35,6 +37,12 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     }
 
     fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact);
+
+    fn enqueue_export(&self, key: ArtifactKey, export: Box<dyn ArtifactExport>) {
+        if let Some(artifact) = export.finish() {
+            self.enqueue(key, artifact);
+        }
+    }
 
     fn accepts_miss(&self) -> bool {
         true
@@ -131,6 +139,11 @@ impl<C: ArtifactConnector + 'static> ArtifactLease for LocalArtifactLease<C> {
     fn publish(self: Box<Self>, artifact: PortableArtifact) {
         self.connector.start_worker();
         self.connector.enqueue(self.key, artifact);
+    }
+
+    fn publish_export(self: Box<Self>, export: Box<dyn ArtifactExport>) {
+        self.connector.start_worker();
+        self.connector.enqueue_export(self.key, export);
     }
 }
 

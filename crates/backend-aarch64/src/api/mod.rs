@@ -147,7 +147,7 @@ fn cache_profile(config: Digest, context: TranslationContext) -> Digest {
 
 #[derive(Debug)]
 pub struct Aarch64Backend {
-    ctx: BackendContext,
+    ctx: Arc<BackendContext>,
     stubs: RuntimeStubs,
     observer: Option<Arc<dyn CompileObserver>>,
     cache_namespaces: Option<CacheNamespaces>,
@@ -162,7 +162,11 @@ impl Aarch64Backend {
         code_heap_platform: CodeHeapPlatform,
     ) -> Self {
         let host_features = host_features | HostFeatures::REQUIRED;
-        let ctx = BackendContext::new(host_features, translation_options, code_heap_platform);
+        let ctx = Arc::new(BackendContext::new(
+            host_features,
+            translation_options,
+            code_heap_platform,
+        ));
         Self {
             cache_namespaces: option_env!("CROSS86_BUILD_FINGERPRINT")
                 .map(|build| CacheNamespaces::new(&ctx, build)),
@@ -181,7 +185,9 @@ impl Aarch64Backend {
     /// Narrows the physical register set available to register allocation.
     #[must_use]
     pub fn with_register_constraints(mut self, constraints: RegisterConstraints) -> Self {
-        self.ctx.set_register_constraints(constraints);
+        Arc::get_mut(&mut self.ctx)
+            .unwrap_or_else(|| unreachable!("backend context is not shared during construction"))
+            .set_register_constraints(constraints);
         self.cache_namespaces = option_env!("CROSS86_BUILD_FINGERPRINT")
             .map(|build| CacheNamespaces::new(&self.ctx, build));
         self
@@ -189,7 +195,7 @@ impl Aarch64Backend {
 
     #[must_use]
     #[inline]
-    pub const fn host_features(&self) -> HostFeatures {
+    pub fn host_features(&self) -> HostFeatures {
         self.ctx.host_features()
     }
 
