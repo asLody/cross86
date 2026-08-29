@@ -118,10 +118,10 @@ pub fn lift_pooled_timed(
                 interrupt_blocks[index] = true;
             }
         }
-        cfg.mark_backedge_targets(&mut interrupt_blocks)?;
+        cfg.mark_backedge_targets(&mut interrupt_blocks);
     }
     let cfg_at = read_counter(timer);
-    let predecessor_counts = predecessor_counts(&cfg, blocks.len())?;
+    let predecessor_counts = predecessor_counts(cfg.flows(), blocks.len());
     let mut entry_flags = vec![None; blocks.len()];
     let mut entry_ymm_zero = vec![0_u16; blocks.len()];
 
@@ -351,10 +351,10 @@ fn prepare_instruction(
     Ok(())
 }
 
-fn predecessor_counts(cfg: &Cfg<'_>, block_count: usize) -> Result<Vec<u16>, LiftError> {
+fn predecessor_counts(flows: &[Flow], block_count: usize) -> Vec<u16> {
     let mut counts = vec![0_u16; block_count];
-    for source in 0..block_count {
-        match cfg.flow(source)? {
+    for flow in flows {
+        match *flow {
             Flow::Jump { target, .. } => count_predecessor(target, &mut counts),
             Flow::Branch { taken, skipped } => {
                 count_predecessor(taken, &mut counts);
@@ -364,7 +364,7 @@ fn predecessor_counts(cfg: &Cfg<'_>, block_count: usize) -> Result<Vec<u16>, Lif
             }
         }
     }
-    Ok(counts)
+    counts
 }
 
 fn count_predecessor(target: Target, counts: &mut [u16]) {

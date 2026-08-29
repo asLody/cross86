@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use aarch64_ir::{ExitReason, GuestMode, SyscallAbi};
 use iced_x86::{FlowControl, Mnemonic};
 
@@ -11,6 +13,7 @@ pub(super) struct Cfg<'a> {
     blocks: &'a [DecodedBlock<'a>],
     mode: GuestMode,
     software_interrupt_abi: SoftwareInterruptAbi,
+    flows: Vec<Flow>,
 }
 
 impl<'a> Cfg<'a> {
@@ -33,21 +36,31 @@ impl<'a> Cfg<'a> {
                 return Err(LiftError::UnsortedBlocks);
             }
         }
-        Ok(Self {
+        let mut cfg = Self {
             blocks,
             mode,
             software_interrupt_abi,
-        })
+            flows: Vec::with_capacity(blocks.len()),
+        };
+        for block_index in 0..blocks.len() {
+            let block = blocks[block_index];
+            let block_flow = flow(block, block_index, &cfg)?;
+            cfg.flows.push(block_flow);
+        }
+        Ok(cfg)
     }
 
     pub(super) fn flow(&self, block: usize) -> Result<Flow, LiftError> {
-        let input = *self.blocks.get(block).ok_or(LiftError::EmptyBlock)?;
-        flow(input, block, self)
+        self.flows.get(block).copied().ok_or(LiftError::EmptyBlock)
     }
 
-    pub(super) fn mark_backedge_targets(&self, targets: &mut [bool]) -> Result<(), LiftError> {
-        for source in 0..self.blocks.len() {
-            match self.flow(source)? {
+    pub(super) fn flows(&self) -> &[Flow] {
+        &self.flows
+    }
+
+    pub(super) fn mark_backedge_targets(&self, targets: &mut [bool]) {
+        for (source, flow) in self.flows.iter().copied().enumerate() {
+            match flow {
                 Flow::Jump { target, .. } => mark_backedge(source, target, targets),
                 Flow::Branch { taken, skipped } => {
                     mark_backedge(source, taken, targets);
@@ -55,7 +68,6 @@ impl<'a> Cfg<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     fn find(&self, ip: u64) -> Option<usize> {
