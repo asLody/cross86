@@ -711,7 +711,10 @@ mod tests {
         must(fs::create_dir_all(&root), "create test root");
         let listener = must(UnixListener::bind(&socket), "bind test service");
         let service = Arc::new(must(
-            CacheService::new(ServiceConfig::new(root.join("artifacts"))),
+            CacheService::new(
+                ServiceConfig::new(root.join("artifacts"))
+                    .with_image_archive_quiet_time(Duration::ZERO),
+            ),
             "create cache service",
         ));
         must(listener.set_nonblocking(true), "set nonblocking listener");
@@ -769,8 +772,12 @@ mod tests {
         drop(provider);
         let consumer = UnixArtifactCache::new(&socket);
         match consumer.acquire(key, &TestResolver) {
-            ArtifactAcquire::Hit(hit) => assert_eq!(hit, encoded),
-            result => panic!("expected hit, got {result:?}"),
+            ArtifactAcquire::Mapped(hit) => {
+                assert_eq!(hit.artifact_digest(), Digest::hash(&encoded));
+                assert_eq!(hit.code_words(), &[0xd65f_03c0]);
+                assert_eq!(hit.metadata(), &[1]);
+            }
+            result => panic!("expected mapped hit, got {result:?}"),
         }
         drop(consumer);
         stopping.store(true, Ordering::Release);

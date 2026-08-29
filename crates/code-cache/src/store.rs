@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-#[cfg(any(test, windows))]
 use crate::ImageArchiveBuilder;
 use crate::image_log::{
     IMAGE_LOG_ARTIFACT, IMAGE_LOG_MAGIC, IMAGE_LOG_REJECTION, IMAGE_LOG_VERSION, ImageLogRecord,
@@ -81,13 +80,11 @@ pub(crate) struct ImageLogArtifact<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-#[cfg(any(test, windows))]
 #[derive(Debug)]
 pub(crate) struct BuiltImageArchive {
     pub(crate) bytes: Vec<u8>,
 }
 
-#[cfg(any(test, windows))]
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedImageArchive {
     pub(crate) path: PathBuf,
@@ -95,7 +92,6 @@ pub(crate) struct PublishedImageArchive {
     pub(crate) len: u64,
 }
 
-#[cfg(not(windows))]
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedImageLog {
     pub(crate) path: PathBuf,
@@ -316,7 +312,6 @@ impl ArtifactStore {
         Ok(())
     }
 
-    #[cfg(not(windows))]
     pub(crate) fn publish_image_log(
         &self,
         namespace: Digest,
@@ -347,7 +342,6 @@ impl ArtifactStore {
         }))
     }
 
-    #[cfg(any(test, windows))]
     pub(crate) fn build_image_archive(
         &self,
         namespace: Digest,
@@ -471,7 +465,6 @@ impl ArtifactStore {
         Ok(Some(BuiltImageArchive { bytes }))
     }
 
-    #[cfg(any(test, windows))]
     pub(crate) fn publish_image_archive(
         &self,
         namespace: Digest,
@@ -512,6 +505,14 @@ impl ArtifactStore {
         self.touch(&path, len);
         self.enforce_limit();
         Ok(Some(PublishedImageArchive { path, digest, len }))
+    }
+
+    pub(crate) fn retire_image_archive(&self, archive: &PublishedImageArchive) {
+        match fs::remove_file(&archive.path) {
+            Ok(()) => self.forget(&archive.path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.forget(&archive.path),
+            Err(_) => {}
+        }
     }
 
     pub fn remove(&self, namespace: Digest, key: Digest) -> Result<(), StoreError> {
