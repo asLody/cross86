@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -48,15 +49,25 @@ impl CacheTable {
 }
 
 impl ReturnTargetCache {
-    #[must_use]
-    pub fn new_boxed() -> Box<Self> {
+    fn new() -> Self {
         let active = Box::into_raw(CacheTable::new(RET_CACHE_SIZE));
-        let cache = Box::new(Self {
+        Self {
             active: AtomicPtr::new(active),
             retired: SpinMutex::new(Vec::new()),
             sampled_misses: AtomicU32::new(0),
             sampled_conflicts: AtomicU32::new(0),
-        });
+        }
+    }
+
+    #[must_use]
+    pub fn new_boxed() -> Box<Self> {
+        let cache = Box::new(Self::new());
+        cache.mark_zero_miss();
+        cache
+    }
+
+    pub(crate) fn new_shared() -> Arc<Self> {
+        let cache = Arc::new(Self::new());
         cache.mark_zero_miss();
         cache
     }

@@ -1,4 +1,6 @@
+#[cfg(test)]
 use alloc::boxed::Box;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use crate::backend::{
@@ -227,7 +229,7 @@ pub struct Engine<B, F> {
     config: EngineConfig,
     smc_tracker: Option<SpinMutex<SmcTracker>>,
     reusable_code: SpinMutex<invalidation::ReusableCode>,
-    ret_caches: SpinMutex<Vec<usize>>,
+    ret_caches: SpinMutex<Vec<Weak<ReturnTargetCache>>>,
     callret_stacks: SpinMutex<Vec<CallRetStackHandle>>,
     helpers: HelperTable,
 }
@@ -236,7 +238,7 @@ pub struct Engine<B, F> {
 pub struct EngineThread<'a, B, F, T> {
     engine: &'a Engine<B, F>,
     frontend_thread: T,
-    ret_cache: Box<ReturnTargetCache>,
+    ret_cache: Arc<ReturnTargetCache>,
     callret_stack: CallRetStack,
     callret_stack_ptr: u64,
     translation_context: TranslationContext,
@@ -332,7 +334,7 @@ impl<B, F> Engine<B, F> {
     ) -> EngineThread<'_, B, F, T> {
         let callret_stack_ptr = callret_stack.initial_pointer();
         self.register_callret_stack(&callret_stack);
-        let ret_cache = ReturnTargetCache::new_boxed();
+        let ret_cache = ReturnTargetCache::new_shared();
         self.register_ret_cache(&ret_cache);
         EngineThread {
             engine: self,
@@ -346,30 +348,33 @@ impl<B, F> Engine<B, F> {
     }
 
     #[inline]
-    fn register_ret_cache(&self, cache: &ReturnTargetCache) {
-        self.ret_caches
-            .lock()
-            .push(core::ptr::from_ref(cache) as usize);
+    fn register_ret_cache(&self, cache: &Arc<ReturnTargetCache>) {
+        self.ret_caches.lock().push(Arc::downgrade(cache));
     }
 
-    #[inline]
-    fn unregister_ret_cache(&self, cache: &ReturnTargetCache) {
-        let address = core::ptr::from_ref(cache) as usize;
-        self.ret_caches.lock().retain(|&entry| entry != address);
+    fn live_ret_caches(&self) -> Vec<Arc<ReturnTargetCache>> {
+        let mut live = Vec::new();
+        self.ret_caches.lock().retain(|cache| {
+            if let Some(cache) = cache.upgrade() {
+                live.push(cache);
+                true
+            } else {
+                false
+            }
+        });
+        live
     }
 
     #[inline]
     fn invalidate_ret_cache_entry(&self, guest_rip: u64) {
-        for &address in self.ret_caches.lock().iter() {
-            let cache = unsafe { &*(address as *const ReturnTargetCache) };
+        for cache in self.live_ret_caches() {
             cache.invalidate(guest_rip);
         }
     }
 
     #[inline]
     fn clear_ret_caches(&self) {
-        for &address in self.ret_caches.lock().iter() {
-            let cache = unsafe { &*(address as *const ReturnTargetCache) };
+        for cache in self.live_ret_caches() {
             cache.clear();
         }
     }
@@ -384,12 +389,6 @@ impl<B, F> Engine<B, F> {
         self.callret_stacks
             .lock()
             .retain(|stack| stack.invalidate());
-    }
-}
-
-impl<B, F, T> Drop for EngineThread<'_, B, F, T> {
-    fn drop(&mut self) {
-        self.engine.unregister_ret_cache(&self.ret_cache);
     }
 }
 
