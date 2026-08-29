@@ -219,6 +219,7 @@ pub struct GuestMemoryMap {
     mmap_cursor: u64,
     brk: Option<BrkState>,
     regions: BTreeMap<u64, MemoryRegion>,
+    code_images: BTreeMap<u64, Option<CodeImage>>,
     /// File-space ranges of shared, executable, file-backed regions, keyed by
     /// file identity. Answers "does an exec alias share these file bytes"
     /// without scanning every region. Maintained by the region insert/remove
@@ -441,6 +442,7 @@ impl GuestMemoryMap {
             mmap_cursor: default_mmap_base(guest_mode, page_size),
             brk: None,
             regions: BTreeMap::new(),
+            code_images: BTreeMap::new(),
             shared_exec_ranges: BTreeMap::new(),
             shared_write_regions: BTreeMap::new(),
             #[cfg(test)]
@@ -722,6 +724,7 @@ impl GuestMemoryMap {
     }
 
     fn insert_indexed(&mut self, guest_start: u64, region: MemoryRegion) {
+        self.code_images.clear();
         self.track_shared_exec(&region);
         if let Some(old) = self.regions.insert(guest_start, region) {
             self.untrack_shared_exec(&old);
@@ -729,6 +732,7 @@ impl GuestMemoryMap {
     }
 
     fn remove_indexed(&mut self, guest_start: u64) {
+        self.code_images.clear();
         if let Some(old) = self.regions.remove(&guest_start) {
             self.untrack_shared_exec(&old);
         }
@@ -1936,7 +1940,17 @@ impl GuestMemoryMap {
         Ok(ExecutableRange { start, end })
     }
 
-    pub(crate) fn code_image(&self, guest_rip: u64) -> Option<CodeImage> {
+    pub(crate) fn code_image(&mut self, guest_rip: u64) -> Option<CodeImage> {
+        let region_start = self.find_region(guest_rip)?.guest_start;
+        if let Some(image) = self.code_images.get(&region_start) {
+            return *image;
+        }
+        let image = self.compute_code_image(guest_rip);
+        self.code_images.insert(region_start, image);
+        image
+    }
+
+    fn compute_code_image(&self, guest_rip: u64) -> Option<CodeImage> {
         let region = self.find_region(guest_rip)?;
         if region.shared
             || !region.perms.contains(MappingPerms::EXEC)
@@ -1962,8 +1976,27 @@ impl GuestMemoryMap {
             else {
                 continue;
             };
-            if closest_code_anchor(&anchors, candidate_base).unwrap_or(candidate_base) == base {
-                end = end.max(candidate.guest_end());
+            if closest_code_anchor(&anchors, candidate_base).unwrap_or(candidate_base) != base {
+                continue;
+            }
+            end = end.max(candidate.guest_end());
+            let Some(name) = candidate.name.as_deref() else {
+                continue;
+            };
+            let mut next_start = candidate.guest_end();
+            while let Some(next) = self.regions.get(&next_start) {
+                if next.file_identity.is_some()
+                    || next.shared
+                    || next
+                        .name
+                        .as_deref()
+                        .and_then(|value| value.strip_suffix(":bss"))
+                        != Some(name)
+                {
+                    break;
+                }
+                next_start = next.guest_end();
+                end = end.max(next_start);
             }
         }
         if guest_rip < base || guest_rip >= end {
@@ -3982,6 +4015,10 @@ mod tests {
                 Some("code".to_owned()),
             )
             .unwrap_or_else(|err| panic!("map code failed: {err}"));
+            let early = map
+                .code_image(base + page_size * 3 + 0x10)
+                .unwrap_or_else(|| panic!("early code image is missing"));
+            assert_eq!((early.base, early.end), (base, base + page_size * 4));
             map.map_file_backed_fd(
                 Some(base + page_size * 6),
                 page_size,
@@ -3992,6 +4029,13 @@ mod tests {
                 Some("data".to_owned()),
             )
             .unwrap_or_else(|err| panic!("map data failed: {err}"));
+            map.map_anonymous(
+                Some(base + page_size * 7),
+                page_size,
+                MappingPerms::READ | MappingPerms::WRITE,
+                Some("data:bss".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map bss failed: {err}"));
         }
 
         let first = map
@@ -4003,11 +4047,11 @@ mod tests {
         assert_eq!(first.id, second.id);
         assert_eq!(
             (first.base, first.end),
-            (0x4100_0000, 0x4100_0000 + page_size * 7)
+            (0x4100_0000, 0x4100_0000 + page_size * 8)
         );
         assert_eq!(
             (second.base, second.end),
-            (0x5100_0000, 0x5100_0000 + page_size * 7)
+            (0x5100_0000, 0x5100_0000 + page_size * 8)
         );
 
         hostcalls::close(fd).unwrap_or_else(|errno| panic!("close failed: {errno}"));
