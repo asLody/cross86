@@ -1,9 +1,9 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cmp;
-use core::panic::PanicInfo;
+use core::mem::size_of;
 use core::ptr;
 
-use crate::{failure, ntdll};
+use crate::ntdll;
 
 struct ProcessHeap;
 
@@ -67,13 +67,4 @@ unsafe impl GlobalAlloc for ProcessHeap {
         }
         next
     }
-}
-
-#[panic_handler]
-fn panic(info: &PanicInfo<'_>) -> ! {
-    failure::panic(info)
-}
-
-const fn size_of<T>() -> usize {
-    core::mem::size_of::<T>()
 }

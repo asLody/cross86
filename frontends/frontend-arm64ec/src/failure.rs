@@ -114,6 +114,12 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
     report.raise()
 }
 
+#[cfg(not(test))]
+#[panic_handler]
+fn panic_handler(info: &PanicInfo<'_>) -> ! {
+    panic(info)
+}
+
 struct Report {
     parameters: [usize; MAXIMUM_PARAMETERS],
 }
