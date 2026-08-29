@@ -679,26 +679,32 @@ impl PerfMapFile {
     }
 
     pub(crate) fn write(&self, bytes: &[u8]) -> bool {
-        let Ok(length) = u32::try_from(bytes.len()) else {
-            return false;
-        };
-        let mut status = IoStatusBlock {
-            status: 0,
-            information: 0,
-        };
-        unsafe {
-            NtWriteFile(
-                self.0 as *mut c_void,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut status,
-                bytes.as_ptr().cast(),
-                length,
-                ptr::null(),
-                ptr::null(),
-            ) >= 0
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length = u32::try_from(bytes.len() - offset).unwrap_or(u32::MAX);
+            let mut status = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            let result = unsafe {
+                NtWriteFile(
+                    self.0 as *mut c_void,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut status,
+                    bytes[offset..].as_ptr().cast(),
+                    length,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            };
+            if result < 0 || status.information == 0 || status.information > bytes.len() - offset {
+                return false;
+            }
+            offset += status.information;
         }
+        true
     }
 }
 
