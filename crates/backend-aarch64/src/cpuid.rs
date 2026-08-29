@@ -332,7 +332,7 @@ impl CpuidTable {
 
         CpuidResult {
             eax: FAMILY_IDENTIFIER,
-            ebx: (8 << 8) | (self.cores << 16),
+            ebx: (8 << 8) | (self.cores.min(0xff) << 16),
             ecx: (1 << 0)  // SSE3
                 | (self.has(HostFeatures::PCLMULQDQ) << 1)
                 | (1 << 2)  // DTES64
@@ -387,27 +387,29 @@ impl CpuidTable {
 
     fn function_04h(&self, leaf: u32) -> CpuidResult {
         let cores_minus1 = self.cores.saturating_sub(1);
+        let package_cores = cores_minus1.min(0x3f);
+        let shared_cores = cores_minus1.min(0xfff);
         match leaf {
             0 => CpuidResult {
-                eax: 1 | (1 << 5) | (1 << 8) | (cores_minus1 << 26),
+                eax: 1 | (1 << 5) | (1 << 8) | (package_cores << 26),
                 ebx: 63 | (7 << 22),
                 ecx: 63,
                 edx: 0,
             },
             1 => CpuidResult {
-                eax: 2 | (1 << 5) | (1 << 8) | (cores_minus1 << 26),
+                eax: 2 | (1 << 5) | (1 << 8) | (package_cores << 26),
                 ebx: 63 | (7 << 22),
                 ecx: 63,
                 edx: 0,
             },
             2 => CpuidResult {
-                eax: 3 | (2 << 5) | (1 << 8) | (cores_minus1 << 26),
+                eax: 3 | (2 << 5) | (1 << 8) | (package_cores << 26),
                 ebx: 63 | (7 << 22),
                 ecx: 0x3FF,
                 edx: 0,
             },
             3 => CpuidResult {
-                eax: 3 | (3 << 5) | (1 << 8) | (cores_minus1 << 14) | (cores_minus1 << 26),
+                eax: 3 | (3 << 5) | (1 << 8) | (shared_cores << 14) | (package_cores << 26),
                 ebx: 63 | (7 << 22),
                 ecx: 0x4000,
                 edx: 1 << 2,
@@ -605,7 +607,7 @@ impl CpuidTable {
         CpuidResult {
             eax: 48 | (48 << 8),
             ebx: self.has(HostFeatures::CLZERO),
-            ecx: cores_minus1,
+            ecx: cores_minus1.min(0xff),
             edx: 0,
         }
     }
@@ -732,6 +734,22 @@ mod tests {
         assert_eq!(r.ebx, 0);
         assert_eq!(r.ecx, 0);
         assert_eq!(r.edx, 0);
+    }
+
+    #[test]
+    fn topology_counts_saturate_at_their_cpuid_field_widths() {
+        let table = CpuidTable::new(HostFeatures::empty(), u32::MAX, TscClock::raw());
+        let leaf1 = table.run(0x01, 0);
+        assert_eq!((leaf1.ebx >> 16) & 0xff, 0xff);
+        assert_eq!(leaf1.ebx >> 24, 0);
+
+        let cache = table.run(0x04, 0);
+        assert_eq!(cache.eax >> 26, 0x3f);
+        let shared_cache = table.run(0x04, 3);
+        assert_eq!((shared_cache.eax >> 14) & 0xfff, 0xfff);
+        assert_eq!(shared_cache.eax >> 26, 0x3f);
+
+        assert_eq!(table.run(0x8000_0008, 0).ecx, 0xff);
     }
 
     #[test]
