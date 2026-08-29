@@ -268,9 +268,7 @@ impl<'a> LinuxThreadExecutor<'a> {
         let thread = self.runner.thread().clone();
         crate::robust::cleanup_exiting_thread(&process, &thread);
         process.unregister_thread(thread.identity().tid);
-        if !process.has_registered_threads() {
-            self.runtime.runtime().shutdown_code_cache();
-        }
+        self.runtime.runtime().shutdown_code_cache();
         if thread.identity().pid == thread.identity().tid {
             snap::unregister_process(&process, thread.identity().pid);
         }
