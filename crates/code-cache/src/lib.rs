@@ -43,7 +43,7 @@ pub fn windows_ready_event_basename() -> alloc::string::String {
 pub use artifact::{
     Aarch64Artifact, ArtifactError, Relocation, RelocationBases, RelocationTarget, address_binding,
 };
-pub use client::{CacheClient, ClientError, ImageLookup, StoredArtifact};
+pub use client::{CacheClient, ClientError, ImageLookup};
 pub use image_archive::{
     ImageArchive, ImageArchiveBuilder, ImageArchiveEntry, ImageArchiveEntryLayout,
     ImageArchiveError,
@@ -68,5 +68,5 @@ pub use shared_image::{
     SharedReservation, SharedWriter,
 };
 #[cfg(feature = "std")]
-pub use store::{ArtifactStore, StoreConfig, StoreError};
+pub use store::{ArtifactStore, StoreConfig, StoreError, StoredArtifact};
 pub use verified::{GuestCodeRange, PortableArtifact, VerifiedArtifact, VerifiedArtifactError};

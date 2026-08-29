@@ -12,7 +12,7 @@ use crate::ImageArchiveBuilder;
 use crate::image_log::{
     IMAGE_LOG_ARTIFACT, IMAGE_LOG_MAGIC, IMAGE_LOG_REJECTION, IMAGE_LOG_VERSION, ImageLogRecord,
 };
-use crate::{ArtifactKey, Digest, StoredArtifact};
+use crate::{ArtifactKey, Digest};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86A";
 const ARTIFACT_VERSION: u16 = 2;
@@ -72,6 +72,12 @@ pub struct ArtifactStore {
     config: StoreConfig,
     index: Mutex<StoreIndex>,
     image_logs: Box<[Mutex<()>]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredArtifact {
+    pub digest: Digest,
+    pub bytes: Vec<u8>,
 }
 
 pub(crate) struct ImageLogArtifact<'a> {

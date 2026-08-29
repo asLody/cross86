@@ -11,12 +11,6 @@ use crate::{
     RejectResponse, StatsRequest, StatsResponse,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoredArtifact {
-    pub digest: Digest,
-    pub bytes: Vec<u8>,
-}
-
 #[derive(Debug)]
 pub enum ClientError {
     Protocol(ProtocolError),
