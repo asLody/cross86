@@ -159,7 +159,6 @@ impl MappedArtifact for WindowsSharedArtifact {
 
 #[derive(Copy, Clone, Debug)]
 struct SharedAddressResolver {
-    image: Digest,
     image_base: u64,
     shared_code_base: u64,
 }
@@ -167,10 +166,6 @@ struct SharedAddressResolver {
 impl RelocationResolver for SharedAddressResolver {
     fn primary_image_base(&self) -> u64 {
         self.image_base
-    }
-
-    fn image_base(&self, image: Digest) -> Option<u64> {
-        (image == self.image).then_some(self.image_base)
     }
 
     fn shared_code_base(&self) -> u64 {
@@ -558,7 +553,6 @@ fn shared_entry(
     let owner = vacant?;
     let execute_in_place = owner.execute_in_place;
     let resolver = SharedAddressResolver {
-        image: key.image,
         image_base: resolver.primary_image_base(),
         shared_code_base: resolver.shared_code_base(),
     };

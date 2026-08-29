@@ -217,17 +217,12 @@ enum CachedArtifact<T> {
 }
 
 struct ArtifactAddressResolver {
-    image: Digest,
     image_base: u64,
 }
 
 impl RelocationResolver for ArtifactAddressResolver {
     fn primary_image_base(&self) -> u64 {
         self.image_base
-    }
-
-    fn image_base(&self, image: Digest) -> Option<u64> {
-        (image == self.image).then_some(self.image_base)
     }
 
     fn shared_code_base(&self) -> u64 {
@@ -243,7 +238,6 @@ fn acquire_artifact(
     cache.acquire(
         key,
         &ArtifactAddressResolver {
-            image: key.image,
             image_base: image.base,
         },
     )

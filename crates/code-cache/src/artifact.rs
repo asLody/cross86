@@ -4,10 +4,10 @@ use core::fmt;
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86P";
-const ARTIFACT_VERSION: u16 = 2;
+const ARTIFACT_VERSION: u16 = 3;
 const ARCH_AARCH64: u8 = 1;
 const HEADER_LEN: usize = 24;
-const RELOCATION_LEN: usize = 48;
+const RELOCATION_LEN: usize = 16;
 const MOV_WIDE_WORDS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,11 +127,6 @@ impl Aarch64Artifact {
                     .primary_image_base()
                     .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
-                RelocationTarget::ImageRva { image, rva } => resolver
-                    .image_base(image)
-                    .ok_or(ArtifactError::UnresolvedImage(image))?
-                    .checked_add(rva)
-                    .ok_or(ArtifactError::AddressOverflow)?,
                 RelocationTarget::SharedCodeOffset(offset) => resolver
                     .shared_code_base()
                     .checked_add(u64::from(offset))
@@ -173,14 +168,6 @@ impl Relocation {
         output.push(self.target.code());
         output.push(self.kind.register());
         output.push(0);
-        match self.target {
-            RelocationTarget::ImageRva { image, .. } => {
-                output.extend_from_slice(image.as_bytes());
-            }
-            RelocationTarget::PrimaryImageOffset(_) | RelocationTarget::SharedCodeOffset(_) => {
-                output.extend_from_slice(&[0; Digest::LEN]);
-            }
-        }
         output.extend_from_slice(&self.target.value().to_le_bytes());
     }
 
@@ -191,19 +178,10 @@ impl Relocation {
         let word_offset = read_u32(bytes, 0)?;
         let kind = RelocationKind::decode(bytes[4], bytes[6])?;
         let target_kind = bytes[5];
-        let image = Digest::new(
-            bytes[8..40]
-                .try_into()
-                .map_err(|_| ArtifactError::InvalidRelocation)?,
-        );
-        let value = read_u64(bytes, 40)?;
-        let zero = Digest::new([0; Digest::LEN]);
+        let value = read_u64(bytes, 8)?;
         let target = match target_kind {
-            1 if image == zero => RelocationTarget::PrimaryImageOffset(value as i64),
-            2 => RelocationTarget::ImageRva { image, rva: value },
-            3 if image == zero && value <= u64::from(u32::MAX) => {
-                RelocationTarget::SharedCodeOffset(value as u32)
-            }
+            1 => RelocationTarget::PrimaryImageOffset(value as i64),
+            3 if value <= u64::from(u32::MAX) => RelocationTarget::SharedCodeOffset(value as u32),
             _ => return Err(ArtifactError::InvalidRelocation),
         };
         Ok(Self {
@@ -274,7 +252,6 @@ impl RelocationKind {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RelocationTarget {
     PrimaryImageOffset(i64),
-    ImageRva { image: Digest, rva: u64 },
     SharedCodeOffset(u32),
 }
 
@@ -282,7 +259,6 @@ impl RelocationTarget {
     const fn code(self) -> u8 {
         match self {
             Self::PrimaryImageOffset(_) => 1,
-            Self::ImageRva { .. } => 2,
             Self::SharedCodeOffset(_) => 3,
         }
     }
@@ -290,7 +266,6 @@ impl RelocationTarget {
     const fn value(self) -> u64 {
         match self {
             Self::PrimaryImageOffset(offset) => offset as u64,
-            Self::ImageRva { rva, .. } => rva,
             Self::SharedCodeOffset(offset) => offset as u64,
         }
     }
@@ -298,7 +273,6 @@ impl RelocationTarget {
 
 pub trait RelocationResolver {
     fn primary_image_base(&self) -> u64;
-    fn image_base(&self, image: Digest) -> Option<u64>;
     fn shared_code_base(&self) -> u64;
 }
 
@@ -320,7 +294,6 @@ pub enum ArtifactError {
     UnsupportedArchitecture(u8),
     TooLarge,
     InvalidRelocation,
-    UnresolvedImage(Digest),
     AddressOverflow,
 }
 
@@ -342,12 +315,6 @@ impl fmt::Display for ArtifactError {
             }
             Self::TooLarge => f.write_str("compiled artifact is too large"),
             Self::InvalidRelocation => f.write_str("compiled artifact relocation is invalid"),
-            Self::UnresolvedImage(image) => {
-                write!(
-                    f,
-                    "compiled artifact references unavailable image {image:?}"
-                )
-            }
             Self::AddressOverflow => f.write_str("compiled artifact relocation address overflow"),
         }
     }
@@ -397,18 +364,11 @@ mod tests {
     const PRIMARY_BASE: u64 = 0x0000_7ff6_0000_0000;
     const SHARED_BASE: u64 = 0x0000_7000_1000_0000;
 
-    struct Resolver {
-        image: Digest,
-        image_base: u64,
-    }
+    struct Resolver;
 
     impl RelocationResolver for Resolver {
         fn primary_image_base(&self) -> u64 {
             PRIMARY_BASE
-        }
-
-        fn image_base(&self, image: Digest) -> Option<u64> {
-            (image == self.image).then_some(self.image_base)
         }
 
         fn shared_code_base(&self) -> u64 {
@@ -417,7 +377,6 @@ mod tests {
     }
 
     fn artifact() -> (Aarch64Artifact, Resolver) {
-        let image = Digest::hash(b"dependency image");
         let relocations = vec![
             Relocation {
                 word_offset: 0,
@@ -426,25 +385,17 @@ mod tests {
             },
             Relocation {
                 word_offset: 4,
-                kind: RelocationKind::Aarch64MovWide64 { register: 10 },
-                target: RelocationTarget::ImageRva { image, rva: 0x5678 },
-            },
-            Relocation {
-                word_offset: 8,
                 kind: RelocationKind::Aarch64MovWide64 { register: 11 },
                 target: RelocationTarget::SharedCodeOffset(0x90),
             },
         ];
         (
             Aarch64Artifact {
-                code_words: vec![0; 12],
+                code_words: vec![0; 8],
                 relocations,
                 metadata: b"backend metadata".to_vec(),
             },
-            Resolver {
-                image,
-                image_base: 0x0000_7ff7_0000_0000,
-            },
+            Resolver,
         )
     }
 
@@ -466,17 +417,15 @@ mod tests {
     }
 
     #[test]
-    fn relocates_primary_dependency_and_shared_addresses() {
+    fn relocates_primary_and_shared_addresses() {
         let (artifact, resolver) = artifact();
         let words = artifact
             .relocate(&resolver)
             .unwrap_or_else(|error| panic!("relocation failed: {error}"));
         assert_eq!(decoded_mov_wide(&words[0..4]), PRIMARY_BASE - 0x1234);
-        assert_eq!(decoded_mov_wide(&words[4..8]), resolver.image_base + 0x5678);
-        assert_eq!(decoded_mov_wide(&words[8..12]), SHARED_BASE + 0x90);
+        assert_eq!(decoded_mov_wide(&words[4..8]), SHARED_BASE + 0x90);
         assert_eq!(words[0] & 31, 9);
-        assert_eq!(words[4] & 31, 10);
-        assert_eq!(words[8] & 31, 11);
+        assert_eq!(words[4] & 31, 11);
     }
 
     #[test]
@@ -499,22 +448,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_version_and_unresolved_image() {
-        let (artifact, resolver) = artifact();
+    fn rejects_unknown_version() {
+        let (artifact, _) = artifact();
         let mut encoded = artifact.encode().unwrap_or_default();
-        encoded[4..6].copy_from_slice(&3_u16.to_le_bytes());
+        encoded[4..6].copy_from_slice(&4_u16.to_le_bytes());
         assert!(matches!(
             Aarch64Artifact::decode(&encoded),
-            Err(ArtifactError::UnsupportedVersion(3))
-        ));
-
-        let missing = Resolver {
-            image: Digest::hash(b"other image"),
-            image_base: resolver.image_base,
-        };
-        assert!(matches!(
-            artifact.relocate(&missing),
-            Err(ArtifactError::UnresolvedImage(_))
+            Err(ArtifactError::UnsupportedVersion(4))
         ));
     }
 }

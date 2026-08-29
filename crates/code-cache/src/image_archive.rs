@@ -11,7 +11,7 @@ use crate::{
 };
 
 const MAGIC: [u8; 4] = *b"C86I";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const ARCH_AARCH64: u8 = 1;
 const HEADER_LEN: usize = size_of::<ArchiveHeader>();
 const ENTRY_LEN: usize = size_of::<ArchiveEntry>();
@@ -109,7 +109,6 @@ struct ArchiveRelocation {
     target: u8,
     register: u8,
     reserved: u8,
-    image: [u8; Digest::LEN],
     value: U64,
 }
 
@@ -118,10 +117,9 @@ impl ArchiveRelocation {
         let (kind, register) = match relocation.kind {
             RelocationKind::Aarch64MovWide64 { register } => (1, register),
         };
-        let (target, image, value) = match relocation.target {
-            RelocationTarget::PrimaryImageOffset(offset) => (1, [0; Digest::LEN], offset as u64),
-            RelocationTarget::ImageRva { image, rva } => (2, *image.as_bytes(), rva),
-            RelocationTarget::SharedCodeOffset(offset) => (3, [0; Digest::LEN], u64::from(offset)),
+        let (target, value) = match relocation.target {
+            RelocationTarget::PrimaryImageOffset(offset) => (1, offset as u64),
+            RelocationTarget::SharedCodeOffset(offset) => (3, u64::from(offset)),
         };
         Self {
             word_offset: U32::new(relocation.word_offset),
@@ -129,7 +127,6 @@ impl ArchiveRelocation {
             target,
             register,
             reserved: 0,
-            image,
             value: U64::new(value),
         }
     }
@@ -139,14 +136,8 @@ impl ArchiveRelocation {
             return Err(ImageArchiveError::InvalidEntry);
         }
         let target = match self.target {
-            1 if self.image == [0; Digest::LEN] => {
-                RelocationTarget::PrimaryImageOffset(self.value.get() as i64)
-            }
-            2 => RelocationTarget::ImageRva {
-                image: Digest::new(self.image),
-                rva: self.value.get(),
-            },
-            3 if self.image == [0; Digest::LEN] => RelocationTarget::SharedCodeOffset(
+            1 => RelocationTarget::PrimaryImageOffset(self.value.get() as i64),
+            3 => RelocationTarget::SharedCodeOffset(
                 u32::try_from(self.value.get()).map_err(|_| ImageArchiveError::InvalidEntry)?,
             ),
             _ => return Err(ImageArchiveError::InvalidEntry),
@@ -596,11 +587,6 @@ impl<'a> ImageArchiveEntry<'a> {
                     .primary_image_base()
                     .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
-                RelocationTarget::ImageRva { image, rva } => resolver
-                    .image_base(image)
-                    .ok_or(ArtifactError::UnresolvedImage(image))?
-                    .checked_add(rva)
-                    .ok_or(ArtifactError::AddressOverflow)?,
                 RelocationTarget::SharedCodeOffset(offset) => resolver
                     .shared_code_base()
                     .checked_add(u64::from(offset))
@@ -715,11 +701,6 @@ impl ImageArchiveEntryLayout {
                 RelocationTarget::PrimaryImageOffset(offset) => resolver
                     .primary_image_base()
                     .checked_add_signed(offset)
-                    .ok_or(ArtifactError::AddressOverflow)?,
-                RelocationTarget::ImageRva { image, rva } => resolver
-                    .image_base(image)
-                    .ok_or(ArtifactError::UnresolvedImage(image))?
-                    .checked_add(rva)
                     .ok_or(ArtifactError::AddressOverflow)?,
                 RelocationTarget::SharedCodeOffset(offset) => resolver
                     .shared_code_base()
@@ -959,10 +940,6 @@ mod tests {
             self.0
         }
 
-        fn image_base(&self, _image: Digest) -> Option<u64> {
-            None
-        }
-
         fn shared_code_base(&self) -> u64 {
             0
         }
@@ -972,7 +949,7 @@ mod tests {
     fn fixed_layout_has_no_padding() {
         assert_eq!(HEADER_LEN, 160);
         assert_eq!(ENTRY_LEN, 120);
-        assert_eq!(size_of::<ArchiveRelocation>(), 48);
+        assert_eq!(size_of::<ArchiveRelocation>(), 16);
         assert_eq!(size_of::<ArchiveGuestRange>(), 16);
     }
 

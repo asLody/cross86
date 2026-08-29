@@ -5,7 +5,7 @@ use aarch64_codegen::{
     CompiledStatepoint, RecoveryImmediate,
 };
 use code_cache::{
-    Aarch64Artifact, ArtifactError, Digest, Relocation, RelocationKind, RelocationResolver,
+    Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,
     RelocationTarget,
 };
 
@@ -554,10 +554,6 @@ struct PrimaryImageResolver(u64);
 impl RelocationResolver for PrimaryImageResolver {
     fn primary_image_base(&self) -> u64 {
         self.0
-    }
-
-    fn image_base(&self, _image: Digest) -> Option<u64> {
-        None
     }
 
     fn shared_code_base(&self) -> u64 {

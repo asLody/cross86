@@ -231,10 +231,6 @@ mod tests {
             0
         }
 
-        fn image_base(&self, _image: Digest) -> Option<u64> {
-            None
-        }
-
         fn shared_code_base(&self) -> u64 {
             0
         }
