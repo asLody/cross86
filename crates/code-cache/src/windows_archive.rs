@@ -1,5 +1,8 @@
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::size_of;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,8 +10,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, FlushViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile, PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
 };
 
 use crate::{Digest, PROTOCOL_VERSION, SHARED_IMAGE_BYTES, SharedImage};
@@ -19,6 +22,7 @@ static SECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct WindowsArchiveSection {
     handle: HANDLE,
     name: Vec<u8>,
+    _backing: Option<File>,
 }
 
 unsafe impl Send for WindowsArchiveSection {}
@@ -83,15 +87,32 @@ impl WindowsArchiveSection {
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
         }
-        Ok(Self { handle, name })
+        Ok(Self {
+            handle,
+            name,
+            _backing: None,
+        })
     }
 
     pub(crate) fn create_shared(
+        path: &Path,
         namespace: Digest,
         image: Digest,
         binding: Digest,
         generation: u32,
     ) -> io::Result<Self> {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory")
+        })?;
+        fs::create_dir_all(parent)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if file.metadata()?.len() != SHARED_IMAGE_BYTES as u64 {
+            file.set_len(SHARED_IMAGE_BYTES as u64)?;
+        }
         let mut seed = [0; Digest::LEN * 3 + size_of::<u32>()];
         seed[..Digest::LEN].copy_from_slice(namespace.as_bytes());
         seed[Digest::LEN..Digest::LEN * 2].copy_from_slice(image.as_bytes());
@@ -112,7 +133,7 @@ impl WindowsArchiveSection {
         let size = SHARED_IMAGE_BYTES as u64;
         let handle = unsafe {
             CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
+                file.as_raw_handle() as HANDLE,
                 ptr::null(),
                 PAGE_EXECUTE_READWRITE,
                 (size >> 32) as u32,
@@ -150,21 +171,39 @@ impl WindowsArchiveSection {
             return Err(error);
         }
         let bytes = unsafe { core::slice::from_raw_parts_mut(view.cast(), SHARED_IMAGE_BYTES) };
-        let initialized = SharedImage::initialize(bytes, namespace, image, binding, generation);
+        let created = match SharedImage::open(bytes, namespace, image, binding, generation) {
+            Ok(_) => false,
+            Err(_) => {
+                if SharedImage::initialize(bytes, namespace, image, binding, generation).is_err() {
+                    unsafe {
+                        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+                        CloseHandle(handle);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "shared section initialization failed",
+                    ));
+                }
+                true
+            }
+        };
+        if created && unsafe { FlushViewOfFile(view, SHARED_IMAGE_BYTES) } == 0 {
+            let error = io::Error::last_os_error();
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+                CloseHandle(handle);
+            }
+            return Err(error);
+        }
         std::sync::atomic::fence(Ordering::Release);
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
         }
-        if initialized.is_err() {
-            unsafe {
-                CloseHandle(handle);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "shared section initialization failed",
-            ));
-        }
-        Ok(Self { handle, name })
+        Ok(Self {
+            handle,
+            name,
+            _backing: Some(file),
+        })
     }
 
     pub(crate) fn name(&self) -> &[u8] {

@@ -510,6 +510,28 @@ impl ArtifactStore {
         Ok(true)
     }
 
+    pub(crate) fn shared_image_path(
+        &self,
+        namespace: Digest,
+        image: Digest,
+        binding: Digest,
+        generation: u32,
+    ) -> PathBuf {
+        self.config
+            .root
+            .join(digest_text(namespace))
+            .join("shared")
+            .join(digest_text(image))
+            .join(format!("{}-{generation:08x}.c86s", digest_text(binding)))
+    }
+
+    pub(crate) fn track_shared_image(&self, path: &Path) -> Result<(), StoreError> {
+        let bytes = fs::metadata(path)?.len();
+        self.touch(path, bytes);
+        self.enforce_limit();
+        Ok(())
+    }
+
     fn artifact_path(&self, namespace: Digest, key: Digest) -> PathBuf {
         let namespace_hex = digest_text(namespace);
         let key_hex = digest_text(key);
@@ -593,9 +615,10 @@ impl StoreIndex {
                     continue;
                 }
                 let path = entry.path();
-                if !file_type.is_file()
-                    || path.extension().is_none_or(|extension| extension != "c86a")
-                {
+                let stored = path
+                    .extension()
+                    .is_some_and(|extension| matches!(extension.to_str(), Some("c86a" | "c86s")));
+                if !file_type.is_file() || !stored {
                     continue;
                 }
                 let metadata = entry.metadata()?;
@@ -971,6 +994,38 @@ mod tests {
             store.load(namespace, keys[2].digest()),
             Ok(Some(_))
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_images_use_stable_paths_and_store_capacity() {
+        let root = test_root("shared-images");
+        let mut config = StoreConfig::new(&root);
+        config.max_total_bytes = 100;
+        let store = ArtifactStore::new(config.clone()).unwrap();
+        let namespace = Digest::hash(b"namespace");
+        let image = Digest::hash(b"image");
+        let binding = Digest::hash(b"binding");
+        let first = store.shared_image_path(namespace, image, binding, 0);
+        let second = store.shared_image_path(namespace, image, binding, 1);
+        assert_ne!(first, second);
+        assert_eq!(
+            first.extension().and_then(|value| value.to_str()),
+            Some("c86s")
+        );
+
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, [1; 60]).unwrap();
+        store.track_shared_image(&first).unwrap();
+        fs::write(&second, [2; 60]).unwrap();
+        store.track_shared_image(&second).unwrap();
+        assert!(!first.exists());
+        assert!(second.exists());
+
+        drop(store);
+        config.max_total_bytes = 50;
+        ArtifactStore::new(config).unwrap();
+        assert!(!second.exists());
         let _ = fs::remove_dir_all(root);
     }
 }
