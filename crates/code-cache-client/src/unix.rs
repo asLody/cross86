@@ -306,7 +306,7 @@ impl ArtifactConnector for UnixConnector {
         }
         let mut client = CacheClient::connect_if_available(&self.socket, map_key.namespace)?;
         let ImageLookup::Archive(archive) = client
-            .lookup_image(key.image, code_cache::address_binding(resolver))
+            .lookup_image(key.image, code_cache::address_binding(resolver), 0)
             .ok()?
         else {
             return None;

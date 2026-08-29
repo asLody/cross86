@@ -9,7 +9,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{ArtifactKey, Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -257,6 +257,7 @@ pub struct HelloResponse {
 pub struct LookupImageRequest {
     pub image: Digest,
     pub binding: Digest,
+    pub generation: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -316,6 +317,7 @@ impl ArchiveAccess {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArchiveResponse {
     pub access: ArchiveAccess,
+    pub generation: u32,
     pub image: Digest,
     pub archive_digest: Digest,
     pub archive_len: u64,
@@ -326,7 +328,8 @@ pub struct ArchiveResponse {
 #[derive(Copy, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 struct ArchiveResponseHeader {
     access: u8,
-    reserved: [u8; 7],
+    reserved: [u8; 3],
+    generation: U32,
     image: [u8; Digest::LEN],
     archive_digest: [u8; Digest::LEN],
     archive_len: U64,
@@ -421,18 +424,24 @@ empty_message!(StatsRequest, MessageKind::Stats);
 impl MessagePayload for LookupImageRequest {
     const KIND: MessageKind = MessageKind::LookupImage;
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut output = Vec::with_capacity(Digest::LEN * 2);
+        let mut output = Vec::with_capacity(Digest::LEN * 2 + size_of::<u32>());
         output.extend_from_slice(self.image.as_bytes());
         output.extend_from_slice(self.binding.as_bytes());
+        output.extend_from_slice(&self.generation.to_le_bytes());
         Ok(output)
     }
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        if bytes.len() != Digest::LEN * 2 {
+        if bytes.len() != Digest::LEN * 2 + size_of::<u32>() {
             return Err(ProtocolError::InvalidPayload);
         }
         Ok(Self {
             image: digest_from_slice(&bytes[..Digest::LEN])?,
-            binding: digest_from_slice(&bytes[Digest::LEN..])?,
+            binding: digest_from_slice(&bytes[Digest::LEN..Digest::LEN * 2])?,
+            generation: u32::from_le_bytes(
+                bytes[Digest::LEN * 2..]
+                    .try_into()
+                    .map_err(|_| ProtocolError::InvalidPayload)?,
+            ),
         })
     }
 }
@@ -560,7 +569,8 @@ impl MessagePayload for ArchiveResponse {
             .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
         let header = ArchiveResponseHeader {
             access: self.access as u8,
-            reserved: [0; 7],
+            reserved: [0; 3],
+            generation: U32::new(self.generation),
             image: *self.image.as_bytes(),
             archive_digest: *self.archive_digest.as_bytes(),
             archive_len: U64::new(self.archive_len),
@@ -576,7 +586,7 @@ impl MessagePayload for ArchiveResponse {
         let (header, location) = ArchiveResponseHeader::ref_from_prefix(bytes)
             .map_err(|_| ProtocolError::InvalidPayload)?;
         let location_len = header.location_len.get() as usize;
-        if header.reserved != [0; 7]
+        if header.reserved != [0; 3]
             || header.archive_len.get() == 0
             || location_len == 0
             || location_len > MAX_ARCHIVE_LOCATION_LEN
@@ -586,6 +596,7 @@ impl MessagePayload for ArchiveResponse {
         }
         Ok(Self {
             access: ArchiveAccess::decode(header.access).ok_or(ProtocolError::InvalidPayload)?,
+            generation: header.generation.get(),
             image: Digest::new(header.image),
             archive_digest: Digest::new(header.archive_digest),
             archive_len: header.archive_len.get(),
@@ -752,6 +763,7 @@ mod tests {
         let frame = match (LookupImageRequest {
             image: Digest::hash(b"image"),
             binding: Digest::hash(b"binding"),
+            generation: 3,
         })
         .to_frame(9)
         {
@@ -774,6 +786,7 @@ mod tests {
         round_trip(&LookupImageRequest {
             image: Digest::hash(b"image"),
             binding: Digest::hash(b"binding"),
+            generation: 3,
         });
         round_trip(&PublishBatchRequest {
             artifacts: vec![BatchArtifact {
@@ -788,6 +801,7 @@ mod tests {
         });
         round_trip(&ArchiveResponse {
             access: ArchiveAccess::File,
+            generation: 0,
             image: Digest::hash(b"image"),
             archive_digest: Digest::hash(b"archive"),
             archive_len: 4096,

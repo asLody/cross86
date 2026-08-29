@@ -11,7 +11,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use crate::{Digest, GuestCodeRange};
 
 const MAGIC: [u8; 4] = *b"C86S";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER_BYTES: usize = 4096;
 const SLOT_COUNT: usize = 32_768;
 const MAX_SLOT_SEARCH: usize = 32;
@@ -32,6 +32,8 @@ struct SharedHeader {
     total_len: u64,
     data_offset: u64,
     slot_count: u32,
+    generation: u32,
+    full: AtomicU32,
     reserved: u32,
     namespace: [u8; Digest::LEN],
     image: [u8; Digest::LEN],
@@ -155,6 +157,7 @@ impl SharedImage {
         namespace: Digest,
         image: Digest,
         binding: Digest,
+        generation: u32,
     ) -> Result<Self, SharedImageError> {
         let shared = unsafe { Self::from_raw(bytes.as_mut_ptr(), bytes.len())? };
         if bytes.len() < minimum_len() {
@@ -171,6 +174,8 @@ impl SharedImage {
                     total_len: bytes.len() as u64,
                     data_offset: data_offset as u64,
                     slot_count: SLOT_COUNT as u32,
+                    generation,
+                    full: AtomicU32::new(0),
                     reserved: 0,
                     namespace: *namespace.as_bytes(),
                     image: *image.as_bytes(),
@@ -199,6 +204,7 @@ impl SharedImage {
         namespace: Digest,
         image: Digest,
         binding: Digest,
+        generation: u32,
     ) -> Result<Self, SharedImageError> {
         let shared = unsafe { Self::from_raw(bytes.as_mut_ptr(), bytes.len())? };
         let header = shared.header();
@@ -207,6 +213,8 @@ impl SharedImage {
             || header.total_len != bytes.len() as u64
             || header.data_offset != data_offset() as u64
             || header.slot_count != SLOT_COUNT as u32
+            || header.generation != generation
+            || header.full.load(Ordering::Relaxed) > 1
             || header.reserved != 0
             || header.namespace != *namespace.as_bytes()
             || header.image != *image.as_bytes()
@@ -308,6 +316,7 @@ impl SharedImage {
 
     fn search(&self, key: Digest) -> Result<SlotSearch, SharedImageError> {
         let start = slot_start(key);
+        let full = self.header().full.load(Ordering::Acquire) != 0;
         let mut reusable = None;
         for distance in 0..MAX_SLOT_SEARCH {
             let index = (start + distance) & (SLOT_COUNT - 1);
@@ -333,12 +342,20 @@ impl SharedImage {
                     reusable.get_or_insert(index);
                 }
                 SLOT_EMPTY => {
-                    return Ok(SlotSearch::Vacant(reusable.unwrap_or(index)));
+                    return Ok(if full {
+                        SlotSearch::Full
+                    } else {
+                        SlotSearch::Vacant(reusable.unwrap_or(index))
+                    });
                 }
                 _ => return Err(SharedImageError::InvalidEntry),
             }
         }
-        Ok(reusable.map_or(SlotSearch::Full, SlotSearch::Vacant))
+        Ok(if full {
+            SlotSearch::Full
+        } else {
+            reusable.map_or(SlotSearch::Full, SlotSearch::Vacant)
+        })
     }
 
     #[must_use]
@@ -507,6 +524,7 @@ impl SharedReservation {
             .ok_or(SharedImageError::NoSpace)?;
             let end = start.checked_add(len).ok_or(SharedImageError::NoSpace)?;
             if end > self.image.len {
+                header.full.store(1, Ordering::Release);
                 return Err(SharedImageError::NoSpace);
             }
             match header.data_cursor.compare_exchange_weak(
@@ -743,8 +761,53 @@ mod tests {
             Digest::hash(b"namespace"),
             Digest::hash(b"image"),
             Digest::hash(b"binding"),
+            0,
         )
         .unwrap_or_else(|error| panic!("initialize shared image: {error:?}"))
+    }
+
+    #[test]
+    fn opening_checks_the_generation() {
+        let mut storage = Storage::new();
+        let namespace = Digest::hash(b"namespace");
+        let image = Digest::hash(b"image");
+        let binding = Digest::hash(b"binding");
+        SharedImage::initialize(storage.bytes(), namespace, image, binding, 7).unwrap();
+        assert!(SharedImage::open(storage.bytes(), namespace, image, binding, 7).is_ok());
+        assert!(matches!(
+            SharedImage::open(storage.bytes(), namespace, image, binding, 8),
+            Err(SharedImageError::InvalidHeader)
+        ));
+    }
+
+    #[test]
+    fn payload_exhaustion_keeps_hits_and_refuses_new_entries() {
+        let mut storage = Storage::new();
+        let image = image(&mut storage);
+        let ready_key = Digest::hash(b"ready");
+        let SharedLookup::Vacant(ready) = image.acquire(ready_key).unwrap() else {
+            panic!("entry was not vacant");
+        };
+        ready.publish(&[0xd65f_03c0], &[1], &[]).unwrap();
+
+        image
+            .header()
+            .data_cursor
+            .store((SHARED_IMAGE_BYTES - 8) as u64, Ordering::Relaxed);
+        let full_key = Digest::hash(b"full");
+        let SharedLookup::Vacant(full) = image.acquire(full_key).unwrap() else {
+            panic!("entry was not vacant");
+        };
+        assert!(matches!(
+            full.publish(&[0xd65f_03c0], &[1], &[]),
+            Err(SharedImageError::NoSpace)
+        ));
+
+        assert!(matches!(image.find(ready_key), Ok(SharedFind::Hit(_))));
+        assert!(matches!(
+            image.find(Digest::hash(b"new")),
+            Ok(SharedFind::Full)
+        ));
     }
 
     #[test]

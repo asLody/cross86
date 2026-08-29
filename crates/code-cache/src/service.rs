@@ -107,7 +107,7 @@ mod batch_service_tests {
         let (mut producer, producer_worker) = connect(&service, namespace);
         assert_eq!(
             producer
-                .lookup_image(first_key.image, Digest::ZERO)
+                .lookup_image(first_key.image, Digest::ZERO, 0)
                 .unwrap_or_else(|error| panic!("lookup empty image: {error}")),
             ImageLookup::Missing
         );
@@ -137,7 +137,7 @@ mod batch_service_tests {
         let (mut consumer, consumer_worker) = connect(&service, namespace);
         assert!(matches!(
             consumer
-                .lookup_image(first_key.image, Digest::ZERO)
+                .lookup_image(first_key.image, Digest::ZERO, 0)
                 .unwrap_or_else(|error| panic!("lookup populated image: {error}")),
             ImageLookup::Archive(_)
         ));
@@ -176,6 +176,7 @@ struct SharedImageKey {
     namespace: Digest,
     image: Digest,
     binding: Digest,
+    generation: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -787,7 +788,12 @@ impl CacheService {
                             continue;
                         }
                     };
-                    match self.archive_response(namespace, request.image, request.binding) {
+                    match self.archive_response(
+                        namespace,
+                        request.image,
+                        request.binding,
+                        request.generation,
+                    ) {
                         Ok(Some(response)) => response
                             .to_frame(frame.header.request_id)?
                             .write_to(stream)?,
@@ -898,9 +904,19 @@ impl CacheService {
         namespace: Digest,
         image: Digest,
         binding: Digest,
+        generation: u32,
     ) -> Result<Option<ArchiveResponse>, StoreError> {
+        #[cfg(windows)]
+        if binding != Digest::ZERO {
+            return self
+                .shared_image_response(namespace, image, binding, generation)
+                .map(Some);
+        }
         #[cfg(not(windows))]
         let _ = binding;
+        if generation != 0 {
+            return Ok(None);
+        }
         let archive_key = ImageArchiveKey { namespace, image };
         let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
             .lock()
@@ -924,7 +940,7 @@ impl CacheService {
             #[cfg(windows)]
             {
                 return self
-                    .shared_image_response(namespace, image, binding)
+                    .shared_image_response(namespace, image, binding, generation)
                     .map(Some);
             }
             #[cfg(not(windows))]
@@ -946,11 +962,13 @@ impl CacheService {
         namespace: Digest,
         image: Digest,
         binding: Digest,
+        generation: u32,
     ) -> Result<ArchiveResponse, StoreError> {
         let key = SharedImageKey {
             namespace,
             image,
             binding,
+            generation,
         };
         let section = {
             let mut images = lock_unpoisoned(&self.shared_images);
@@ -958,7 +976,7 @@ impl CacheService {
                 Arc::clone(section)
             } else {
                 let section = Arc::new(
-                    WindowsArchiveSection::create_shared(namespace, image, binding)
+                    WindowsArchiveSection::create_shared(namespace, image, binding, generation)
                         .map_err(StoreError::Io)?,
                 );
                 images.insert(key, Arc::clone(&section));
@@ -967,6 +985,7 @@ impl CacheService {
         };
         Ok(ArchiveResponse {
             access: ArchiveAccess::SharedSection,
+            generation,
             image,
             archive_digest: binding,
             archive_len: SHARED_IMAGE_BYTES as u64,
@@ -1182,6 +1201,7 @@ fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<Archi
 
         Some(ArchiveResponse {
             access: ArchiveAccess::File,
+            generation: 0,
             image,
             archive_digest: archive.file.digest,
             archive_len: archive.file.len,
@@ -1192,6 +1212,7 @@ fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<Archi
     {
         Some(ArchiveResponse {
             access: ArchiveAccess::Section,
+            generation: 0,
             image,
             archive_digest: archive.file.digest,
             archive_len: archive.file.len,

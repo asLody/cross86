@@ -1,4 +1,5 @@
 use std::io;
+use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -89,11 +90,13 @@ impl WindowsArchiveSection {
         namespace: Digest,
         image: Digest,
         binding: Digest,
+        generation: u32,
     ) -> io::Result<Self> {
-        let mut seed = [0; Digest::LEN * 3];
+        let mut seed = [0; Digest::LEN * 3 + size_of::<u32>()];
         seed[..Digest::LEN].copy_from_slice(namespace.as_bytes());
         seed[Digest::LEN..Digest::LEN * 2].copy_from_slice(image.as_bytes());
-        seed[Digest::LEN * 2..].copy_from_slice(binding.as_bytes());
+        seed[Digest::LEN * 2..Digest::LEN * 3].copy_from_slice(binding.as_bytes());
+        seed[Digest::LEN * 3..].copy_from_slice(&generation.to_le_bytes());
         let digest = Digest::hash(&seed);
         let sequence = SECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let name = format!(
@@ -147,7 +150,7 @@ impl WindowsArchiveSection {
             return Err(error);
         }
         let bytes = unsafe { core::slice::from_raw_parts_mut(view.cast(), SHARED_IMAGE_BYTES) };
-        let initialized = SharedImage::initialize(bytes, namespace, image, binding);
+        let initialized = SharedImage::initialize(bytes, namespace, image, binding, generation);
         std::sync::atomic::fence(Ordering::Release);
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });

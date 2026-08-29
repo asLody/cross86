@@ -124,8 +124,13 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
         &mut self,
         image: Digest,
         binding: Digest,
+        generation: u32,
     ) -> Result<ImageLookup, ClientError> {
-        let response = self.request(&LookupImageRequest { image, binding })?;
+        let response = self.request(&LookupImageRequest {
+            image,
+            binding,
+            generation,
+        })?;
         match response.header.kind {
             MessageKind::Archive => Ok(ImageLookup::Archive(ArchiveResponse::decode(
                 &response.payload,

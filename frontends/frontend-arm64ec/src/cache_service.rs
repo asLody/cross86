@@ -27,8 +27,8 @@ const LOCAL_CACHE_MIN_UNITS: usize = 64;
 pub(crate) struct NamedPipeConnector {
     compatible: AtomicBool,
     archives: SpinMutex<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
-    shared_images: SpinMutex<BTreeMap<ArchiveMapKey, Arc<WindowsSharedOwner>>>,
-    queried: SpinMutex<BTreeMap<ArchiveMapKey, ()>>,
+    shared_images: SpinMutex<BTreeMap<ArchiveMapKey, Vec<Arc<WindowsSharedOwner>>>>,
+    queried: SpinMutex<BTreeMap<SharedQueryKey, ()>>,
     queue: SpinMutex<Vec<QueuedArtifact>>,
     event: ntdll::OwnedHandle,
     worker_started: AtomicBool,
@@ -64,6 +64,12 @@ struct ArchiveMapKey {
     image: Digest,
     image_base: u64,
     shared_code_base: u64,
+}
+
+#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SharedQueryKey {
+    image: ArchiveMapKey,
+    generation: u32,
 }
 
 #[derive(Debug)]
@@ -291,7 +297,10 @@ impl NamedPipeConnector {
         if archive.access == ArchiveAccess::SharedSection {
             return self.map_shared_image(archive, key, resolver);
         }
-        if archive.access != ArchiveAccess::Section || archive.image != key.image {
+        if archive.access != ArchiveAccess::Section
+            || archive.generation != 0
+            || archive.image != key.image
+        {
             return None;
         }
         let map_key = archive_map_key(key, resolver);
@@ -364,8 +373,21 @@ impl NamedPipeConnector {
             return None;
         }
         let map_key = archive_map_key(key, resolver);
-        if let Some(owner) = self.shared_images.lock().get(&map_key).cloned() {
-            return shared_entry(owner, key, resolver, self.execute_mapped_code, self.writer);
+        let generation = usize::try_from(archive.generation).ok()?;
+        if let Some(owners) = self
+            .shared_images
+            .lock()
+            .get(&map_key)
+            .filter(|owners| generation < owners.len())
+            .cloned()
+        {
+            return shared_entry(
+                &owners,
+                key,
+                resolver,
+                self.execute_mapped_code,
+                self.writer,
+            );
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = valid_section_basename(&archive.location)?;
@@ -378,6 +400,7 @@ impl NamedPipeConnector {
                 key.namespace.digest(),
                 key.image,
                 archive.archive_digest,
+                archive.generation,
             )
             .ok()?
         };
@@ -388,10 +411,24 @@ impl NamedPipeConnector {
             image,
             code,
         });
-        self.shared_images
-            .lock()
-            .insert(map_key, Arc::clone(&owner));
-        shared_entry(owner, key, resolver, self.execute_mapped_code, self.writer)
+        let owners = {
+            let mut images = self.shared_images.lock();
+            let owners = images.entry(map_key).or_default();
+            if generation > owners.len() {
+                return None;
+            }
+            if generation == owners.len() {
+                owners.push(owner);
+            }
+            owners.clone()
+        };
+        shared_entry(
+            &owners,
+            key,
+            resolver,
+            self.execute_mapped_code,
+            self.writer,
+        )
     }
 
     fn find_mapped(
@@ -399,13 +436,19 @@ impl NamedPipeConnector {
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
     ) -> Option<ConnectorArtifact> {
-        if let Some(owner) = self
+        if let Some(owners) = self
             .shared_images
             .lock()
             .get(&archive_map_key(key, resolver))
             .cloned()
         {
-            return shared_entry(owner, key, resolver, self.execute_mapped_code, self.writer);
+            return shared_entry(
+                &owners,
+                key,
+                resolver,
+                self.execute_mapped_code,
+                self.writer,
+            );
         }
         let owner = self
             .archives
@@ -464,61 +507,78 @@ fn valid_section_basename(location: &[u8]) -> Option<&str> {
 }
 
 fn shared_entry(
-    owner: Arc<WindowsSharedOwner>,
+    owners: &[Arc<WindowsSharedOwner>],
     key: ArtifactKey,
     resolver: &dyn RelocationResolver,
     execute_in_place: bool,
     writer: SharedWriter,
 ) -> Option<ConnectorArtifact> {
     let shared_key = key.shared_entry_digest();
-    for attempt in 0..2 {
-        match owner.image.find(shared_key).ok()? {
-            SharedFind::Hit(entry) => {
-                let code = entry.code_range().ok()?;
-                ntdll::flush_instruction_cache(owner.executable.address() + code.start, code.len());
-                let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
-                return Some(ConnectorArtifact::Mapped(Box::new(WindowsSharedArtifact {
-                    owner,
-                    ownership,
-                    entry,
-                    code,
-                    execute_in_place,
-                })));
-            }
-            SharedFind::Missing => {
-                let resolver = SharedAddressResolver {
-                    image: key.image,
-                    image_base: resolver.primary_image_base(),
-                    shared_code_base: resolver.shared_code_base(),
-                };
-                return Some(ConnectorArtifact::Lease(Box::new(WindowsSharedLease {
-                    owner,
-                    key,
-                    resolver,
-                    requirements: if execute_in_place {
-                        ArtifactRequirements::ALL
-                    } else {
-                        ArtifactRequirements {
-                            minimum_code_words: LOCAL_CACHE_MIN_UNITS,
-                            retain_multiple_entries: true,
-                        }
-                    },
-                    writer,
-                })));
-            }
-            SharedFind::Busy(owner_writer) => {
-                if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer) {
-                    // SAFETY: the process handle proved that this exact PID instance exited.
-                    if unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
-                        continue;
-                    }
-                }
+    let mut vacant = None;
+    let mut busy = false;
+    for owner in owners {
+        for attempt in 0..2 {
+            let Ok(found) = owner.image.find(shared_key) else {
                 return Some(ConnectorArtifact::Unavailable);
+            };
+            match found {
+                SharedFind::Hit(entry) => {
+                    let code = entry.code_range().ok()?;
+                    ntdll::flush_instruction_cache(
+                        owner.executable.address() + code.start,
+                        code.len(),
+                    );
+                    let owner = Arc::clone(owner);
+                    let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
+                    return Some(ConnectorArtifact::Mapped(Box::new(WindowsSharedArtifact {
+                        owner,
+                        ownership,
+                        entry,
+                        code,
+                        execute_in_place,
+                    })));
+                }
+                SharedFind::Missing => {
+                    vacant.get_or_insert_with(|| Arc::clone(owner));
+                    break;
+                }
+                SharedFind::Busy(owner_writer) => {
+                    if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer) {
+                        // SAFETY: the process handle proved that this exact PID instance exited.
+                        if unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
+                            continue;
+                        }
+                    }
+                    busy = true;
+                    break;
+                }
+                SharedFind::Full => break,
             }
-            SharedFind::Full => return Some(ConnectorArtifact::Unavailable),
         }
     }
-    Some(ConnectorArtifact::Unavailable)
+    if busy {
+        return Some(ConnectorArtifact::Unavailable);
+    }
+    let owner = vacant?;
+    let resolver = SharedAddressResolver {
+        image: key.image,
+        image_base: resolver.primary_image_base(),
+        shared_code_base: resolver.shared_code_base(),
+    };
+    Some(ConnectorArtifact::Lease(Box::new(WindowsSharedLease {
+        owner,
+        key,
+        resolver,
+        requirements: if execute_in_place {
+            ArtifactRequirements::ALL
+        } else {
+            ArtifactRequirements {
+                minimum_code_words: LOCAL_CACHE_MIN_UNITS,
+                retain_multiple_entries: true,
+            }
+        },
+        writer,
+    })))
 }
 
 impl ArtifactConnector for NamedPipeConnector {
@@ -553,17 +613,39 @@ impl ArtifactConnector for NamedPipeConnector {
         resolver: &dyn RelocationResolver,
     ) -> Option<ConnectorArtifact> {
         let map_key = archive_map_key(key, resolver);
-        if self.queried.lock().insert(map_key, ()).is_some() {
+        let generation = self
+            .shared_images
+            .lock()
+            .get(&map_key)
+            .and_then(|owners| u32::try_from(owners.len()).ok())
+            .unwrap_or(0);
+        let query_key = SharedQueryKey {
+            image: map_key,
+            generation,
+        };
+        if self.queried.lock().insert(query_key, ()).is_some() {
             return None;
         }
-        let mut client = self.connect_client(map_key.namespace.digest())?;
-        let ImageLookup::Archive(archive) = client
-            .lookup_image(key.image, code_cache::address_binding(resolver))
-            .ok()?
-        else {
+        let Some(mut client) = self.connect_client(map_key.namespace.digest()) else {
+            self.queried.lock().remove(&query_key);
             return None;
         };
-        self.map_archive(&archive, key, resolver)
+        let lookup =
+            client.lookup_image(key.image, code_cache::address_binding(resolver), generation);
+        let Ok(ImageLookup::Archive(archive)) = lookup else {
+            self.queried.lock().remove(&query_key);
+            return None;
+        };
+        if archive.generation != generation {
+            self.queried.lock().remove(&query_key);
+            return None;
+        }
+        let access = archive.access;
+        let entry = self.map_archive(&archive, key, resolver);
+        if entry.is_none() && access == ArchiveAccess::SharedSection {
+            self.queried.lock().remove(&query_key);
+        }
+        entry
     }
 
     fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
@@ -579,9 +661,11 @@ impl ArtifactConnector for NamedPipeConnector {
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
         let shared_key = key.shared_entry_digest();
-        for (map_key, owner) in self.shared_images.lock().iter() {
+        for (map_key, owners) in self.shared_images.lock().iter() {
             if map_key.namespace == key.namespace && map_key.image == key.image {
-                owner.image.reject(shared_key, artifact_digest);
+                for owner in owners {
+                    owner.image.reject(shared_key, artifact_digest);
+                }
             }
         }
         self.archives
