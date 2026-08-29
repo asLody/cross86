@@ -1607,7 +1607,10 @@ impl LowerCtx<'_, '_, '_> {
         dst: VectorRegister,
         input: VectorRegister,
     ) -> Result<(), CompileError> {
-        if !operation.suppresses_precision() && operation.mode() != FpRoundMode::Current {
+        if self.emitter.config.fp_exception_mask.is_some()
+            && !operation.suppresses_precision()
+            && operation.mode() != FpRoundMode::Current
+        {
             let saved = self.scratch.take()?;
             let configured = self.scratch.take()?;
             emit_fpcr_rounding(self.writer(), saved, configured, operation.mode())?;
