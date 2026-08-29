@@ -337,7 +337,7 @@ impl SharedImage {
                         return Ok(SlotSearch::Busy(shared_writer(slot)));
                     }
                 }
-                SLOT_CLAIMED => {}
+                SLOT_CLAIMED => return Ok(SlotSearch::Busy(SharedWriter::default())),
                 SLOT_UNUSED => {
                     reusable.get_or_insert(index);
                 }
@@ -917,6 +917,34 @@ mod tests {
             Err(SharedImageError::InvalidEntry)
         ));
         assert!(matches!(image.acquire(key), Ok(SharedLookup::Vacant(_))));
+    }
+
+    #[test]
+    fn unfinished_claim_blocks_later_slots() {
+        let mut storage = Storage::new();
+        let image = image(&mut storage);
+        let key = Digest::hash(b"shared entry");
+        let first = slot_start(key);
+        image
+            .slot(first)
+            .state
+            .store(SLOT_CLAIMED, Ordering::Release);
+
+        assert!(matches!(image.acquire(key), Ok(SharedLookup::Busy)));
+        assert!(matches!(
+            image.find(key),
+            Ok(SharedFind::Busy(SharedWriter {
+                process: 0,
+                started: 0
+            }))
+        ));
+        assert_eq!(
+            image
+                .slot((first + 1) & (SLOT_COUNT - 1))
+                .state
+                .load(Ordering::Acquire),
+            SLOT_EMPTY
+        );
     }
 
     #[test]
