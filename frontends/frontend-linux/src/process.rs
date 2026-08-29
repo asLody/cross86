@@ -10,8 +10,8 @@ use core::cmp;
 use core::sync::atomic::{AtomicU64, Ordering};
 use runtime::sync::SpinMutex;
 
-use runtime::compile::CodeSource;
-use runtime::memory::{ExecutableRange, MemoryPerms};
+use runtime::compile::{CodeImage, CodeSource};
+use runtime::memory::{ExecutableRange, GuestRange, MemoryPerms};
 
 use runtime::frontend::{Frontend, GuestMode};
 use runtime::memory::FrontendMemoryError;
@@ -1694,6 +1694,16 @@ impl CodeSource for LinuxFrontend {
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
         self.read_memory(guest_rip, dst)
     }
+
+    fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
+        self.process.inner.lock().memory.code_image(guest_address)
+    }
+
+    fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
+        ranges.iter().all(|range| {
+            range.start >= image.base && range.start < range.end && range.end <= image.end
+        })
+    }
 }
 
 impl Frontend for LinuxFrontend {
@@ -1838,9 +1848,18 @@ pub(crate) fn file_identity_for_fd(fd: i32) -> Result<FileIdentity, MemoryOpErro
             context: "fstat",
         })
     })?;
+    let size = u64::try_from(stat.st_size).map_err(|_| {
+        MemoryOpError::Host(HostError {
+            errno: abi::EINVAL,
+            context: "file size is negative",
+        })
+    })?;
     Ok(FileIdentity {
         dev: stat.st_dev,
         ino: stat.st_ino,
+        size,
+        modified_sec: stat.st_mtime,
+        modified_nsec: stat.st_mtime_nsec,
     })
 }
 

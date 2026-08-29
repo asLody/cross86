@@ -384,6 +384,9 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             file_identity: crate::memory::FileIdentity {
                 dev: stat.st_dev,
                 ino: stat.st_ino,
+                size: file_size,
+                modified_sec: stat.st_mtime,
+                modified_nsec: stat.st_mtime_nsec,
             },
             file_offset: offset,
             name: Some(mapping_name),

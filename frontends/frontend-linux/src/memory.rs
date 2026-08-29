@@ -13,6 +13,8 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bitflags::bitflags;
+use code_cache::Digest;
+use runtime::compile::{CodeImage, CodeImageId};
 use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
 use runtime::memory::{ExecutableRange, MemoryPerms, SmcWriteAlias};
@@ -306,6 +308,9 @@ pub(crate) struct FileImage {
 pub struct FileIdentity {
     pub dev: u64,
     pub ino: u64,
+    pub size: u64,
+    pub modified_sec: i64,
+    pub modified_nsec: i64,
 }
 
 #[derive(Clone)]
@@ -1060,7 +1065,13 @@ impl GuestMemoryMap {
                 perms,
                 shared: false,
                 fd,
-                file_identity: FileIdentity { dev: 0, ino: 0 },
+                file_identity: FileIdentity {
+                    dev: 0,
+                    ino: 0,
+                    size: file_backed_len,
+                    modified_sec: 0,
+                    modified_nsec: 0,
+                },
                 file_offset,
                 name,
             },
@@ -1912,6 +1923,46 @@ impl GuestMemoryMap {
         }
 
         Ok(ExecutableRange { start, end })
+    }
+
+    pub(crate) fn code_image(&self, guest_rip: u64) -> Option<CodeImage> {
+        let region = self.find_region(guest_rip)?;
+        if region.shared
+            || !region.perms.contains(MappingPerms::EXEC)
+            || region.perms.contains(MappingPerms::WRITE)
+        {
+            return None;
+        }
+        let file = region.file_identity?;
+        let end = region
+            .guest_start
+            .checked_add(region.file_backed_len.min(region.guest_len))?;
+        if guest_rip >= end {
+            return None;
+        }
+
+        let mut key = [0_u8; 64];
+        for (index, value) in [
+            file.dev,
+            file.ino,
+            file.size,
+            file.modified_sec as u64,
+            file.modified_nsec as u64,
+            region.file_offset,
+            region.file_backed_len,
+            region.guest_len,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            key[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let digest = Digest::hash(&key);
+        CodeImage::new(
+            CodeImageId::new(*digest.as_bytes()),
+            region.guest_start,
+            end,
+        )
     }
 
     fn map_fixed_anonymous_range(
@@ -3870,6 +3921,52 @@ mod tests {
             .unwrap_or_else(|err| panic!("read_memory failed: {err:?}"));
         assert_eq!(&read_back[..source.len()], source.as_slice());
         assert!(read_back[source.len()..].iter().all(|&byte| byte == 0));
+
+        hostcalls::close(fd).unwrap_or_else(|errno| panic!("close failed: {errno}"));
+    }
+
+    #[test]
+    fn file_backed_code_image_reuses_key_after_rebase() {
+        let mut map = GuestMemoryMap::new(GuestMode::X86_64);
+        let page_size = map.page_size();
+        let name = CString::new("cross86-code-image")
+            .unwrap_or_else(|err| panic!("cstring failed: {err}"));
+        let fd = hostcalls::memfd_create(&name, 0)
+            .unwrap_or_else(|errno| panic!("memfd_create failed: {errno}"));
+        hostcalls::ftruncate(
+            fd,
+            i64::try_from(page_size).unwrap_or_else(|_| panic!("page size overflow")),
+        )
+        .unwrap_or_else(|errno| panic!("ftruncate failed: {errno}"));
+
+        for base in [0x4100_0000, 0x5100_0000] {
+            map.map_file_backed_fd(
+                Some(base),
+                page_size,
+                page_size,
+                MappingPerms::READ | MappingPerms::EXEC,
+                fd,
+                0,
+                Some("code".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map_file_backed_fd failed: {err}"));
+        }
+
+        let first = map
+            .code_image(0x4100_0010)
+            .unwrap_or_else(|| panic!("first code image is missing"));
+        let second = map
+            .code_image(0x5100_0010)
+            .unwrap_or_else(|| panic!("second code image is missing"));
+        assert_eq!(first.id, second.id);
+        assert_eq!(
+            (first.base, first.end),
+            (0x4100_0000, 0x4100_0000 + page_size)
+        );
+        assert_eq!(
+            (second.base, second.end),
+            (0x5100_0000, 0x5100_0000 + page_size)
+        );
 
         hostcalls::close(fd).unwrap_or_else(|errno| panic!("close failed: {errno}"));
     }

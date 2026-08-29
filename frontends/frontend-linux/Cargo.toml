@@ -19,6 +19,8 @@ bench = false
 
 [dependencies]
 backend-aarch64 = { path = "../../crates/backend-aarch64" }
+code-cache = { path = "../../crates/code-cache", default-features = false }
+code-cache-client = { path = "../../crates/code-cache-client", default-features = false }
 translator-config = { path = "../../crates/translator-config" }
 bitflags.workspace = true
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "nasm", "no_std"] }

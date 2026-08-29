@@ -1622,6 +1622,9 @@ mod tests {
         FileIdentity {
             dev: stat.st_dev,
             ino: stat.st_ino,
+            size: u64::try_from(stat.st_size).unwrap_or_else(|_| panic!("file size is negative")),
+            modified_sec: stat.st_mtime,
+            modified_nsec: stat.st_mtime_nsec,
         }
     }
 

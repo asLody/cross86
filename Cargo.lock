@@ -343,6 +343,8 @@ dependencies = [
  "aarch64-asm",
  "backend-aarch64",
  "bitflags",
+ "code-cache",
+ "code-cache-client",
  "iced-x86",
  "lock_api",
  "object",
