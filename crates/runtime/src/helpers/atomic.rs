@@ -175,6 +175,8 @@ fn compare_exchange_128(address: usize, expected: u128, desired: u128) -> u128 {
     let desired_low = desired as u64;
     let desired_high = (desired >> 64) as u64;
     unsafe {
+        // SAFETY: cross86 requires ARMv8.1-A LSE and the workspace enables
+        // `+lse` for every supported AArch64 build.
         core::arch::asm!(
             ".arch armv8.1-a+lse",
             "caspal x0, x1, x2, x3, [x4]",
