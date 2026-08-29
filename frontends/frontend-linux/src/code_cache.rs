@@ -16,7 +16,7 @@ use code_cache::{
     ProtocolError, RelocationBases,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactExport, MappedArtifact};
+use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 use runtime::sync::SpinMutex;
 
@@ -208,10 +208,10 @@ impl LinuxConnector {
         publish_queued(&self.endpoint, &mut BTreeMap::new(), queued);
     }
 
-    fn enqueue_content(&self, key: ArtifactKey, content: QueuedContent, byte_len: usize) {
+    fn enqueue_artifact(&self, key: ArtifactKey, artifact: PortableArtifact, byte_len: usize) {
         self.queue.lock().push(QueuedArtifact {
             key,
-            content,
+            artifact,
             byte_len,
         });
     }
@@ -266,12 +266,7 @@ impl ArtifactConnector for LinuxConnector {
         let Some(len) = artifact.transport_len() else {
             return;
         };
-        self.enqueue_content(key, QueuedContent::Artifact(artifact), len);
-    }
-
-    fn enqueue_export(&self, key: ArtifactKey, export: Box<dyn ArtifactExport>) {
-        let len = export.estimated_len();
-        self.enqueue_content(key, QueuedContent::Export(export), len);
+        self.enqueue_artifact(key, artifact, len);
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
@@ -474,14 +469,8 @@ impl Drop for ExecutableFileMap {
 #[derive(Debug)]
 struct QueuedArtifact {
     key: ArtifactKey,
-    content: QueuedContent,
+    artifact: PortableArtifact,
     byte_len: usize,
-}
-
-#[derive(Debug)]
-enum QueuedContent {
-    Artifact(PortableArtifact),
-    Export(Box<dyn ArtifactExport>),
 }
 
 #[derive(Debug, Default)]
@@ -633,11 +622,7 @@ fn publish_queued(
         let artifacts = queued
             .drain(..count)
             .filter_map(|queued| {
-                let artifact = match queued.content {
-                    QueuedContent::Artifact(artifact) => artifact,
-                    QueuedContent::Export(export) => export.finish()?,
-                }
-                .into_encoded()?;
+                let artifact = queued.artifact.into_encoded()?;
                 Some(BatchArtifact {
                     key: queued.key,
                     artifact_digest: Digest::hash(&artifact),

@@ -1,9 +1,9 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use code_cache::{GuestCodeRange, PortableArtifact};
 use core::mem;
-use runtime::artifact_cache::{ArtifactExport, ArtifactRequirements};
+use runtime::artifact_cache::ArtifactRequirements;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
@@ -65,11 +65,11 @@ impl Compiler for Aarch64Backend {
         output: &Self::Output,
         image: CodeImage,
         guest_code: &[GuestCodeRange],
-    ) -> Option<Box<dyn ArtifactExport>> {
-        Some(Box::new(PortableArtifact {
+    ) -> Option<PortableArtifact> {
+        Some(PortableArtifact {
             guest_code: guest_code.to_vec(),
             backend: output.cache_artifact(image).ok()?,
-        }))
+        })
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {

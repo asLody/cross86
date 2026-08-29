@@ -18,7 +18,7 @@ use code_cache::{
 };
 use memmap2::Mmap;
 use memmap2::{MmapMut, MmapOptions};
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactExport, MappedArtifact};
+use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 
 use crate::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
@@ -92,13 +92,8 @@ impl UnixConnector {
 
 struct QueuedArtifact {
     key: ArtifactKey,
-    content: QueuedContent,
+    artifact: PortableArtifact,
     byte_len: usize,
-}
-
-enum QueuedContent {
-    Artifact(PortableArtifact),
-    Export(Box<dyn ArtifactExport>),
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -469,16 +464,7 @@ impl ArtifactConnector for UnixConnector {
         };
         let _ = self.sender.send(QueuedArtifact {
             key,
-            content: QueuedContent::Artifact(artifact),
-            byte_len,
-        });
-    }
-
-    fn enqueue_export(&self, key: ArtifactKey, export: Box<dyn ArtifactExport>) {
-        let byte_len = export.estimated_len();
-        let _ = self.sender.send(QueuedArtifact {
-            key,
-            content: QueuedContent::Export(export),
+            artifact,
             byte_len,
         });
     }
@@ -553,11 +539,7 @@ fn publish_queued(
     let artifacts = batch
         .into_iter()
         .filter_map(|queued| {
-            let artifact = match queued.content {
-                QueuedContent::Artifact(artifact) => artifact,
-                QueuedContent::Export(export) => export.finish()?,
-            }
-            .into_encoded()?;
+            let artifact = queued.artifact.into_encoded()?;
             Some(BatchArtifact {
                 key: queued.key,
                 artifact_digest: Digest::hash(&artifact),

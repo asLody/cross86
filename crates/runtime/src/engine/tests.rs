@@ -3,9 +3,7 @@ extern crate std;
 use crate::backend::Compiler;
 
 use super::*;
-use crate::artifact_cache::{
-    ArtifactAcquire, ArtifactCache, ArtifactExport, ArtifactLease, MappedArtifact,
-};
+use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
 use crate::backend::{
     Backend, CodeImage, CodeImageId, CodeSource, CompileOutput, EntrypointTemplate, EnvironmentId,
     ExecutableRange, Frontend, FrontendMemoryError, FrontendThread, GuestMode, MemoryPerms,
@@ -556,7 +554,7 @@ impl Compiler for ArtifactBackend {
         output: &Self::Output,
         _image: CodeImage,
         guest_code: &[code_cache::GuestCodeRange],
-    ) -> Option<Box<dyn ArtifactExport>> {
+    ) -> Option<code_cache::PortableArtifact> {
         let artifact = code_cache::PortableArtifact {
             backend: code_cache::Aarch64Artifact {
                 code_words: output.code_words.clone(),
@@ -566,7 +564,7 @@ impl Compiler for ArtifactBackend {
             guest_code: guest_code.to_vec(),
         };
         artifact.transport_len()?;
-        Some(Box::new(artifact))
+        Some(artifact)
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {

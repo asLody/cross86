@@ -38,21 +38,6 @@ pub struct ArtifactRequirements {
     pub retain_multiple_entries: bool,
 }
 
-pub trait ArtifactExport: Debug + Send {
-    fn estimated_len(&self) -> usize;
-    fn finish(self: Box<Self>) -> Option<PortableArtifact>;
-}
-
-impl ArtifactExport for PortableArtifact {
-    fn estimated_len(&self) -> usize {
-        self.transport_len().unwrap_or(usize::MAX)
-    }
-
-    fn finish(self: Box<Self>) -> Option<PortableArtifact> {
-        Some(*self)
-    }
-}
-
 impl ArtifactRequirements {
     pub const ALL: Self = Self {
         minimum_code_words: 0,
@@ -90,10 +75,4 @@ pub trait ArtifactLease: Debug + Send {
     }
 
     fn publish(self: Box<Self>, artifact: PortableArtifact);
-
-    fn publish_export(self: Box<Self>, export: Box<dyn ArtifactExport>) {
-        if let Some(artifact) = export.finish() {
-            self.publish(artifact);
-        }
-    }
 }

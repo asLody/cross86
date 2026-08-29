@@ -48,13 +48,6 @@ impl PendingArtifact {
             lease.publish(artifact);
         }
     }
-
-    fn publish_export(mut self, export: Box<dyn crate::artifact_cache::ArtifactExport>) {
-        Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
-        if let Some(lease) = self.lease.take() {
-            lease.publish_export(export);
-        }
-    }
 }
 
 impl Drop for PendingArtifact {
@@ -1001,13 +994,13 @@ where
             self.backend.on_block_published(output, entry_addr);
             return;
         };
-        let export = guest_code.as_deref().and_then(|guest_code| {
+        let artifact = guest_code.as_deref().and_then(|guest_code| {
             self.backend
                 .export_cache_artifact(&output, pending.image, guest_code)
         });
         self.backend.on_block_published(output, entry_addr);
-        if let Some(export) = export {
-            pending.publish_export(export);
+        if let Some(artifact) = artifact {
+            pending.publish(artifact);
         } else {
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
         }

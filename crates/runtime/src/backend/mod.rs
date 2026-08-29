@@ -875,7 +875,7 @@ pub trait Compiler: Sync {
         _output: &Self::Output,
         _image: CodeImage,
         _guest_code: &[code_cache::GuestCodeRange],
-    ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
+    ) -> Option<code_cache::PortableArtifact> {
         None
     }
 
@@ -1031,7 +1031,7 @@ where
         output: &Self::Output,
         image: CodeImage,
         guest_code: &[code_cache::GuestCodeRange],
-    ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
+    ) -> Option<code_cache::PortableArtifact> {
         B::export_cache_artifact(self.as_ref(), output, image, guest_code)
     }
 
