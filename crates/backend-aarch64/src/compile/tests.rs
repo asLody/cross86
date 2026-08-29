@@ -262,6 +262,35 @@ fn encodes_vector_pairs_with_direct_offsets() {
 }
 
 #[test]
+fn vector_pair_loads_keep_distinct_destinations_under_arm64ec_pressure() {
+    let bytes = [
+        0xc4, 0x81, 0x7e, 0x6f, 0x04, 0x82, // vmovdqu ymm0,[r10+r8*4]
+        0xc4, 0x81, 0x7e, 0x6f, 0x4c, 0x82, 0x20, // vmovdqu ymm1,[r10+r8*4+0x20]
+        0xc4, 0xe3, 0x7d, 0x46, 0xe1, 0x20, // vperm2i128 ymm4,ymm0,ymm1,0x20
+        0xc4, 0xe3, 0x7d, 0x46, 0xc1, 0x31, // vperm2i128 ymm0,ymm0,ymm1,0x31
+        0xc3, // ret
+    ];
+    let output = compile_with_constraints(
+        &bytes,
+        precise_options(),
+        RegisterConstraints::ARM64EC_SCRATCH_BUDGET,
+    );
+    let variable = (0x7f << 15) | (0x1f << 10) | (0x1f << 5) | 0x1f;
+    let opcode = enc::ldp_simd_off(2, 0, 0, 0, 0) & !variable;
+    let pairs = output
+        .code_words()
+        .iter()
+        .copied()
+        .filter(|word| word & !variable == opcode)
+        .collect::<Vec<_>>();
+
+    assert!(!pairs.is_empty());
+    for word in pairs {
+        assert_ne!(word & 0x1f, (word >> 10) & 0x1f, "{word:#010x}");
+    }
+}
+
+#[test]
 fn compiles_x87_copy_push() {
     compile(&[
         0xd9, 0xc1, // fld st(1)

@@ -270,6 +270,12 @@ impl<C: AllocClass> RegisterFile<C> {
         if resident.value == active.value {
             return Ok(true);
         }
+        // Every result of one machine instruction must exist at the same time.
+        // Relocating an earlier result here would emit its move before the
+        // instruction has produced it.
+        if state.is_current_result(resident.value) {
+            return Ok(false);
+        }
         if state.is_late_input(resident.value) {
             return Ok(false);
         }

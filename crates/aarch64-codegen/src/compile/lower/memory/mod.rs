@@ -1015,8 +1015,19 @@ impl LowerCtx<'_, '_, '_> {
         let (address, offset) =
             HostAddress::resolve(self, selected.address())?.pair_address(self)?;
         let offset = i64::from(offset);
-        let (low_reg, low_spill) = self.pair_output(low)?;
-        let (high_reg, high_spill) = self.pair_output(high)?;
+        let low_needed = self.needed(low);
+        let high_needed = self.needed(high);
+        let (mut low_reg, low_spill) = self.pair_output(low)?;
+        let (mut high_reg, high_spill) = self.pair_output(high)?;
+        if low_reg == high_reg {
+            if low_spill.is_some() || !low_needed {
+                low_reg = self.vector_scratch.take()?;
+            } else if high_spill.is_some() || !high_needed {
+                high_reg = self.vector_scratch.take()?;
+            } else {
+                return Err(CompileError::InvalidInstruction(self.inst));
+            }
+        }
         let fault = self.position()?;
         let writer = &mut self.emitter.writer;
         match access.cache() {
