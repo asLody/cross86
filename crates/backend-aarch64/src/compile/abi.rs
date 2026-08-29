@@ -1550,35 +1550,38 @@ fn emit_cache_miss(
         STATE_BASE.into(),
         scaled_offset(entry, 8)?,
     ));
-    words.push(enc::ldr_uoff(
-        1,
-        ABI_SCRATCH.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::JIT_DYNAMIC_TRANSFER, 8)?,
-    ));
-    let no_dynamic = words.len();
-    words.push(enc::cbz(1, ABI_SCRATCH.into(), 0));
-    words.push(enc::ldr_uoff(
-        1,
-        14,
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
-    ));
-    words.push(enc::movz(
-        0,
-        CACHE_ADDR.into(),
-        u32::from(exit.reason() == ExitReason::Return),
-        0,
-    ));
-    words.push(enc::movz(
-        1,
-        30,
-        u32::from(exit.reason() == ExitReason::Call),
-        0,
-    ));
-    words.push(enc::br(ABI_SCRATCH.into()));
-    let fallback = words.len();
-    words[no_dynamic] = enc::cbz(1, ABI_SCRATCH.into(), branch19_delta(no_dynamic, fallback)?);
+    #[cfg(target_arch = "arm64ec")]
+    {
+        words.push(enc::ldr_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::JIT_DYNAMIC_TRANSFER, 8)?,
+        ));
+        let no_dynamic = words.len();
+        words.push(enc::cbz(1, ABI_SCRATCH.into(), 0));
+        words.push(enc::ldr_uoff(
+            1,
+            14,
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
+        ));
+        words.push(enc::movz(
+            0,
+            CACHE_ADDR.into(),
+            u32::from(exit.reason() == ExitReason::Return),
+            0,
+        ));
+        words.push(enc::movz(
+            1,
+            30,
+            u32::from(exit.reason() == ExitReason::Call),
+            0,
+        ));
+        words.push(enc::br(ABI_SCRATCH.into()));
+        let fallback = words.len();
+        words[no_dynamic] = enc::cbz(1, ABI_SCRATCH.into(), branch19_delta(no_dynamic, fallback)?);
+    }
     words.push(enc::br(CODEGEN_RESULT.into()));
     Ok(())
 }

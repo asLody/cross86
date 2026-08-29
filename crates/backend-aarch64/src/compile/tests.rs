@@ -2813,6 +2813,19 @@ fn dynamic_transfers_have_no_static_links() {
     }
 }
 
+#[cfg(not(target_arch = "arm64ec"))]
+#[test]
+fn aapcs_dynamic_transfers_skip_the_ec_hook() {
+    let output = compile(&[0xff, 0xe0]); // jmp rax
+    let hook_load = enc::ldr_uoff(
+        1,
+        JIT_ABI.runtime.resolver_scratch.into(),
+        JIT_ABI.context.into(),
+        (GuestContextLayout::JIT_DYNAMIC_TRANSFER / 8) as u32,
+    );
+    assert!(!output.code_words().contains(&hook_load));
+}
+
 #[test]
 fn production_entry_compiles_canonical_flags() {
     let output = compile(&[0x48, 0x11, 0xd8]); // adc rax, rbx
