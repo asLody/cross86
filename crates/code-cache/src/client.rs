@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use core::fmt;
 
 #[cfg(feature = "std")]
@@ -106,17 +106,7 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
         Ok(client)
     }
 
-    #[must_use]
-    pub const fn namespace(&self) -> Digest {
-        self.namespace
-    }
-
-    #[must_use]
-    pub const fn is_connected(&self) -> bool {
-        self.stream.is_some()
-    }
-
-    pub fn disconnect(&mut self) {
+    pub(crate) fn disconnect(&mut self) {
         self.stream.take();
     }
 
@@ -165,19 +155,6 @@ impl<S: CacheRead + CacheWrite> CacheClient<S> {
             return Err(ClientError::ArtifactDigestMismatch);
         }
         Ok(result)
-    }
-
-    pub fn publish_one(
-        &mut self,
-        key: crate::ArtifactKey,
-        artifact: Vec<u8>,
-    ) -> Result<PublishBatchResponse, ClientError> {
-        let artifact_digest = Digest::hash(&artifact);
-        self.publish_batch(vec![BatchArtifact {
-            key,
-            artifact_digest,
-            artifact,
-        }])
     }
 
     pub fn stats(&mut self) -> Result<StatsResponse, ClientError> {
