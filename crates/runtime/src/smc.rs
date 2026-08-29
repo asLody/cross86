@@ -79,6 +79,10 @@ impl SmcTracker {
     #[must_use]
     pub fn new(platform: SmcPlatform) -> Self {
         let page_size = (platform.page_size)();
+        assert!(
+            page_size.is_power_of_two(),
+            "SMC page size must be a non-zero power of two"
+        );
         let page_shift = page_size.trailing_zeros();
         Self {
             page_shift,
@@ -642,6 +646,9 @@ mod tests {
     fn mock_page_size() -> usize {
         4096
     }
+    fn invalid_page_size() -> usize {
+        3072
+    }
     fn mock_protect(_addr: usize, _len: usize, _perms: MemoryPerms) -> bool {
         true
     }
@@ -655,6 +662,16 @@ mod tests {
             protect_page: mock_protect,
             restore_page: mock_restore,
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "SMC page size must be a non-zero power of two")]
+    fn rejects_invalid_page_sizes() {
+        let _ = SmcTracker::new(SmcPlatform {
+            page_size: invalid_page_size,
+            protect_page: mock_protect,
+            restore_page: mock_restore,
+        });
     }
 
     #[derive(Copy, Clone, Debug)]
