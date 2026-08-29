@@ -29,12 +29,10 @@ impl<T, I: ArenaId> Arena<T, I> {
         }
     }
 
-    /// Preallocates room for `capacity` entries.
-    ///
-    /// A compiled unit is small and its size is known from the decode, so
-    /// sizing the arenas up front keeps IR construction from walking a chain
-    /// of doubling reallocations for every arena it fills.
     /// Rebuilds an arena around a recycled buffer.
+    ///
+    /// Existing entries are cleared before room for `capacity` new entries is
+    /// reserved.
     #[must_use]
     pub fn from_buffer(mut values: Vec<T>, capacity: usize) -> Self {
         values.clear();
