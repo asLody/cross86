@@ -50,6 +50,7 @@ const SECTION_MAP_READ: u32 = 0x0004;
 const SECTION_MAP_EXECUTE: u32 = 0x0008;
 const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
 const STATUS_END_OF_FILE: i32 = 0xc000_0011_u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xc000_0023_u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xc000_000f_u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xc000_0034_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xc000_003a_u32 as i32;
@@ -700,18 +701,30 @@ pub fn environment_variable_is_one(name: &[u16]) -> bool {
 
 pub fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
     let name = make_unicode_string(name)?;
-    // Windows limits one environment variable to 32,767 UTF-16 code units.
-    let mut buffer = vec![0_u16; 32_767];
     let mut value = UnicodeString {
         length: 0,
-        capacity: u16::MAX - 1,
-        buffer: buffer.as_mut_ptr(),
+        capacity: 0,
+        buffer: ptr::null(),
     };
-    if unsafe { RtlQueryEnvironmentVariable_U(ptr::null_mut(), &name, &mut value) } != 0 {
-        return None;
+    let mut status = unsafe { RtlQueryEnvironmentVariable_U(ptr::null_mut(), &name, &mut value) };
+    if status == 0 {
+        return Some(Vec::new());
     }
-    buffer.truncate(usize::from(value.length) / size_of::<u16>());
-    Some(buffer)
+    while status == STATUS_BUFFER_TOO_SMALL {
+        if value.length % size_of::<u16>() as u16 != 0 {
+            return None;
+        }
+        let mut buffer = vec![0_u16; usize::from(value.length) / size_of::<u16>()];
+        value.capacity = value.length;
+        value.length = 0;
+        value.buffer = buffer.as_mut_ptr();
+        status = unsafe { RtlQueryEnvironmentVariable_U(ptr::null_mut(), &name, &mut value) };
+        if status == 0 {
+            buffer.truncate(usize::from(value.length) / size_of::<u16>());
+            return Some(buffer);
+        }
+    }
+    None
 }
 
 pub fn environment_variable_ascii(name: &[u8]) -> Option<Vec<u16>> {
