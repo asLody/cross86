@@ -66,7 +66,7 @@ struct LinuxConnector {
     logs: SpinMutex<BTreeMap<ArchiveMapKey, LogMapEntry>>,
     queried: SpinMutex<BTreeSet<ArchiveMapKey>>,
     service_usable: AtomicBool,
-    queue: SpinMutex<PublicationQueue>,
+    queue: SpinMutex<Vec<QueuedArtifact>>,
 }
 
 impl LinuxConnector {
@@ -80,7 +80,7 @@ impl LinuxConnector {
             logs: SpinMutex::new(BTreeMap::new()),
             queried: SpinMutex::new(BTreeSet::new()),
             service_usable: AtomicBool::new(true),
-            queue: SpinMutex::new(PublicationQueue::default()),
+            queue: SpinMutex::new(Vec::new()),
         })
     }
 
@@ -204,7 +204,7 @@ impl LinuxConnector {
     }
 
     fn shutdown(&self) {
-        let queued = self.queue.lock().take();
+        let queued = core::mem::take(&mut *self.queue.lock());
         publish_queued(&self.endpoint, &mut BTreeMap::new(), queued);
     }
 
@@ -471,24 +471,6 @@ struct QueuedArtifact {
     key: ArtifactKey,
     artifact: PortableArtifact,
     byte_len: usize,
-}
-
-#[derive(Debug, Default)]
-struct PublicationQueue {
-    artifacts: Vec<QueuedArtifact>,
-    bytes: usize,
-}
-
-impl PublicationQueue {
-    fn push(&mut self, artifact: QueuedArtifact) {
-        self.bytes = self.bytes.saturating_add(artifact.byte_len);
-        self.artifacts.push(artifact);
-    }
-
-    fn take(&mut self) -> Vec<QueuedArtifact> {
-        self.bytes = 0;
-        core::mem::take(&mut self.artifacts)
-    }
 }
 
 #[derive(Debug)]
