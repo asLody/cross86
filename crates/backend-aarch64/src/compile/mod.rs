@@ -116,6 +116,9 @@ impl<'ctx> BlockCompiler<'ctx> {
                 decode_frontend,
             )?;
             let lowered_at = read_counter(timed);
+            Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at))
+        })();
+        if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result {
             let input = recorder.map(InputRecorder::into_events);
             if let Some(observer) = self.observer {
                 let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
@@ -127,7 +130,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                     translation_options: self.context.translation_options(),
                     register_constraints: self.context.register_constraints(),
                     ir: &ir,
-                    output: &output,
+                    output,
                     cross_block_uses,
                     timing: timed.then(|| CompileTiming {
                         decode: decoded_at.wrapping_sub(started),
@@ -140,20 +143,19 @@ impl<'ctx> BlockCompiler<'ctx> {
                             lift_timing.finish,
                         ],
                         optimize: optimized_at.wrapping_sub(lifted_at),
-                        codegen: codegen_at.wrapping_sub(optimized_at),
+                        codegen: codegen_at.wrapping_sub(*optimized_at),
                         schedule: codegen_timing.schedule,
                         allocation: codegen_timing.allocation,
                         emission: codegen_timing.emission,
                         retained_ir: codegen_timing.retained_instructions,
-                        abi: lowered_at.wrapping_sub(codegen_at),
+                        abi: lowered_at.wrapping_sub(*codegen_at),
                     }),
                 });
             }
-            Ok(output)
-        })();
+        }
         ir.recycle(&buffers.ir);
         recycle_decoded(decoded, buffers);
-        result
+        result.map(|(output, ..)| output)
     }
 
     /// Lifts one production decode window without optimizing or emitting it.
