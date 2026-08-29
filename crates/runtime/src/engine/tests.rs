@@ -677,7 +677,7 @@ impl ArtifactCache for TestArtifactCache {
     fn acquire(
         &self,
         key: code_cache::ArtifactKey,
-        _resolver: &dyn code_cache::RelocationResolver,
+        _bases: &code_cache::RelocationBases,
     ) -> ArtifactAcquire {
         *self
             .key

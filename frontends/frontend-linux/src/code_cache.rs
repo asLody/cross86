@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
     Digest, ImageArchive, ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, PortableArtifact,
-    ProtocolError, RelocationResolver,
+    ProtocolError, RelocationBases,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactExport, MappedArtifact};
@@ -50,8 +50,8 @@ impl ArtifactCache for LinuxCodeCache {
         self.inner.is_available()
     }
 
-    fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
-        self.inner.acquire(key, resolver)
+    fn acquire(&self, key: ArtifactKey, bases: &RelocationBases) -> ArtifactAcquire {
+        self.inner.acquire(key, bases)
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
@@ -92,7 +92,7 @@ impl LinuxConnector {
         &self,
         archive: &ArchiveResponse,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<Box<dyn MappedArtifact>> {
         if archive.access != ArchiveAccess::File
             || archive.generation != 0
@@ -100,11 +100,11 @@ impl LinuxConnector {
         {
             return None;
         }
-        let map_key = archive_map_key(key, resolver);
+        let map_key = archive_map_key(key, bases);
         if let Some(entry) = self.archives.lock().get(&map_key)
             && entry.digest == archive.archive_digest
         {
-            return mapped_entry(Arc::clone(&entry.owner), key.digest(), resolver);
+            return mapped_entry(Arc::clone(&entry.owner), key.digest(), bases);
         }
 
         let len = usize::try_from(archive.archive_len).ok()?.max(1);
@@ -138,19 +138,19 @@ impl LinuxConnector {
                 owner: Arc::clone(&owner),
             },
         );
-        mapped_entry(owner, key.digest(), resolver)
+        mapped_entry(owner, key.digest(), bases)
     }
 
     fn map_log(
         &self,
         log: &ArchiveResponse,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<Vec<u8>> {
         if log.access != ArchiveAccess::LogFile || log.generation != 0 || log.image != key.image {
             return None;
         }
-        let map_key = archive_map_key(key, resolver);
+        let map_key = archive_map_key(key, bases);
         if let Some(entry) = self.logs.lock().get(&map_key)
             && entry.digest == log.archive_digest
         {
@@ -186,20 +186,20 @@ impl LinuxConnector {
     fn find_mapped(
         &self,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<Box<dyn MappedArtifact>> {
         let owner = Arc::clone(
             &self
                 .archives
                 .lock()
-                .get(&archive_map_key(key, resolver))?
+                .get(&archive_map_key(key, bases))?
                 .owner,
         );
-        mapped_entry(owner, key.digest(), resolver)
+        mapped_entry(owner, key.digest(), bases)
     }
 
-    fn find_log(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> Option<Vec<u8>> {
-        let owner = Arc::clone(&self.logs.lock().get(&archive_map_key(key, resolver))?.owner);
+    fn find_log(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<Vec<u8>> {
+        let owner = Arc::clone(&self.logs.lock().get(&archive_map_key(key, bases))?.owner);
         log_artifact(&owner, key.digest())
     }
 
@@ -226,28 +226,17 @@ impl ArtifactConnector for LinuxConnector {
         self.service_usable.load(Ordering::Acquire)
     }
 
-    fn find_cached(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
-        self.find_log(key, resolver)
+    fn find_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
+        self.find_log(key, bases)
             .map(ConnectorArtifact::Encoded)
-            .or_else(|| {
-                self.find_mapped(key, resolver)
-                    .map(ConnectorArtifact::Mapped)
-            })
+            .or_else(|| self.find_mapped(key, bases).map(ConnectorArtifact::Mapped))
     }
 
-    fn query_cached(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
+    fn query_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
         if !self.service_usable.load(Ordering::Acquire) {
             return Some(ConnectorArtifact::Unavailable);
         }
-        let map_key = archive_map_key(key, resolver);
+        let map_key = archive_map_key(key, bases);
         if !self.queried.lock().insert(map_key) {
             return None;
         }
@@ -255,13 +244,13 @@ impl ArtifactConnector for LinuxConnector {
             self.service_usable.store(false, Ordering::Release);
             return Some(ConnectorArtifact::Unavailable);
         };
-        match client.lookup_image(key.image, code_cache::address_binding(resolver), 0) {
+        match client.lookup_image(key.image, code_cache::address_binding(bases), 0) {
             Ok(ImageLookup::Archive(archive)) => match archive.access {
                 ArchiveAccess::LogFile => self
-                    .map_log(&archive, key, resolver)
+                    .map_log(&archive, key, bases)
                     .map(ConnectorArtifact::Encoded),
                 ArchiveAccess::File => self
-                    .map_archive(&archive, key, resolver)
+                    .map_archive(&archive, key, bases)
                     .map(ConnectorArtifact::Mapped),
                 ArchiveAccess::Section | ArchiveAccess::SharedSection => None,
             },
@@ -336,7 +325,7 @@ impl LinuxArchiveOwner {
     fn prepare_entry(
         &self,
         key: Digest,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<ImageArchiveEntryLayout> {
         let entry = ImageArchive::open_served(self.mapping.bytes())
             .ok()?
@@ -347,7 +336,7 @@ impl LinuxArchiveOwner {
         let relocated = relocated.get_mut(entry.index())?;
         if !*relocated {
             entry
-                .apply_relocations(unsafe { self.mapping.bytes_mut() }, resolver)
+                .apply_relocations(unsafe { self.mapping.bytes_mut() }, bases)
                 .ok()?;
             let code = entry.code_range();
             crate::jit::sync_instruction_visibility(
@@ -587,21 +576,21 @@ impl UnixAddress {
     }
 }
 
-fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArchiveMapKey {
+fn archive_map_key(key: ArtifactKey, bases: &RelocationBases) -> ArchiveMapKey {
     ArchiveMapKey {
         namespace: key.namespace.digest(),
         image: key.image,
-        image_base: resolver.primary_image_base(),
-        shared_code_base: resolver.shared_code_base(),
+        image_base: bases.primary_image_base(),
+        shared_code_base: bases.shared_code_base(),
     }
 }
 
 fn mapped_entry(
     owner: Arc<LinuxArchiveOwner>,
     key: Digest,
-    resolver: &dyn RelocationResolver,
+    bases: &RelocationBases,
 ) -> Option<Box<dyn MappedArtifact>> {
-    let entry = owner.prepare_entry(key, resolver)?;
+    let entry = owner.prepare_entry(key, bases)?;
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
     Some(Box::new(LinuxMappedArtifact {
         owner,

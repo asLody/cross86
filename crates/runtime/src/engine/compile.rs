@@ -4,7 +4,7 @@ use core::{mem::size_of, num::NonZeroU64};
 use code_cache::{
     Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
     ArtifactExecutionExtent, ArtifactKey, Digest, GuestCodeRange, PortableArtifact,
-    RelocationResolver, VerifiedArtifact,
+    RelocationBases, VerifiedArtifact,
 };
 
 use crate::artifact_cache::{
@@ -216,31 +216,12 @@ enum CachedArtifact<T> {
     Reject(Digest),
 }
 
-struct ArtifactAddressResolver {
-    image_base: u64,
-}
-
-impl RelocationResolver for ArtifactAddressResolver {
-    fn primary_image_base(&self) -> u64 {
-        self.image_base
-    }
-
-    fn shared_code_base(&self) -> u64 {
-        0
-    }
-}
-
 fn acquire_artifact(
     cache: &dyn ArtifactCache,
     key: ArtifactKey,
     image: CodeImage,
 ) -> ArtifactAcquire {
-    cache.acquire(
-        key,
-        &ArtifactAddressResolver {
-            image_base: image.base,
-        },
-    )
+    cache.acquire(key, &RelocationBases::new(image.base, 0))
 }
 
 impl<B, F> Engine<B, F>

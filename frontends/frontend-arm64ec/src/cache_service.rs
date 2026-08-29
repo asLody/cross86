@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, ArtifactNamespace, BatchArtifact, CacheClient,
     CacheRead, CacheWrite, ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup,
-    PortableArtifact, ProtocolError, RelocationResolver, SharedEntry, SharedFind, SharedImage,
+    PortableArtifact, ProtocolError, RelocationBases, SharedEntry, SharedFind, SharedImage,
     SharedLookup, SharedWriter,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
@@ -157,27 +157,11 @@ impl MappedArtifact for WindowsSharedArtifact {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-struct SharedAddressResolver {
-    image_base: u64,
-    shared_code_base: u64,
-}
-
-impl RelocationResolver for SharedAddressResolver {
-    fn primary_image_base(&self) -> u64 {
-        self.image_base
-    }
-
-    fn shared_code_base(&self) -> u64 {
-        self.shared_code_base
-    }
-}
-
 #[derive(Debug)]
 struct WindowsSharedLease {
     owner: Arc<WindowsSharedOwner>,
     key: ArtifactKey,
-    resolver: SharedAddressResolver,
+    bases: RelocationBases,
     requirements: ArtifactRequirements,
     execute_in_place: bool,
     writer: SharedWriter,
@@ -189,7 +173,7 @@ impl ArtifactLease for WindowsSharedLease {
     }
 
     fn publish(self: Box<Self>, artifact: PortableArtifact) {
-        let Ok(code_words) = artifact.backend.relocate(&self.resolver) else {
+        let Ok(code_words) = artifact.backend.relocate(&self.bases) else {
             return;
         };
         let Ok(SharedLookup::Vacant(reservation)) = self
@@ -294,10 +278,10 @@ impl NamedPipeConnector {
         &self,
         archive: &ArchiveResponse,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<ConnectorArtifact> {
         if archive.access == ArchiveAccess::SharedSection {
-            return self.map_shared_image(archive, key, resolver);
+            return self.map_shared_image(archive, key, bases);
         }
         if archive.access != ArchiveAccess::Section
             || archive.generation != 0
@@ -305,7 +289,7 @@ impl NamedPipeConnector {
         {
             return None;
         }
-        let map_key = archive_map_key(key, resolver);
+        let map_key = archive_map_key(key, bases);
         if let Some(owner) = self
             .archives
             .lock()
@@ -313,7 +297,7 @@ impl NamedPipeConnector {
             .filter(|entry| entry.digest == archive.archive_digest)
             .map(|entry| Arc::clone(&entry.owner))
         {
-            return cached_entry(owner, key.digest(), resolver);
+            return cached_entry(owner, key.digest(), bases);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = core::str::from_utf8(&archive.location).ok()?;
@@ -361,21 +345,21 @@ impl NamedPipeConnector {
                 owner: Arc::clone(&owner),
             },
         );
-        cached_entry(owner, key.digest(), resolver)
+        cached_entry(owner, key.digest(), bases)
     }
 
     fn map_shared_image(
         &self,
         archive: &ArchiveResponse,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<ConnectorArtifact> {
         if archive.image != key.image
-            || archive.archive_digest != code_cache::address_binding(resolver)
+            || archive.archive_digest != code_cache::address_binding(bases)
         {
             return None;
         }
-        let map_key = archive_map_key(key, resolver);
+        let map_key = archive_map_key(key, bases);
         let generation = usize::try_from(archive.generation).ok()?;
         if let Some(owners) = self
             .shared_images
@@ -384,7 +368,7 @@ impl NamedPipeConnector {
             .filter(|owners| generation < owners.len())
             .cloned()
         {
-            return shared_entry(&owners, key, resolver, self.writer);
+            return shared_entry(&owners, key, bases, self.writer);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = valid_section_basename(&archive.location)?;
@@ -420,29 +404,25 @@ impl NamedPipeConnector {
             }
             owners.clone()
         };
-        shared_entry(&owners, key, resolver, self.writer)
+        shared_entry(&owners, key, bases, self.writer)
     }
 
-    fn find_mapped(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
+    fn find_mapped(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
         if let Some(owners) = self
             .shared_images
             .lock()
-            .get(&archive_map_key(key, resolver))
+            .get(&archive_map_key(key, bases))
             .cloned()
         {
-            return shared_entry(&owners, key, resolver, self.writer);
+            return shared_entry(&owners, key, bases, self.writer);
         }
         let owner = self
             .archives
             .lock()
-            .get(&archive_map_key(key, resolver))?
+            .get(&archive_map_key(key, bases))?
             .owner
             .clone();
-        cached_entry(owner, key.digest(), resolver)
+        cached_entry(owner, key.digest(), bases)
     }
 
     fn run_worker(&self) {
@@ -495,7 +475,7 @@ fn valid_section_basename(location: &[u8]) -> Option<&str> {
 fn shared_entry(
     owners: &[Arc<WindowsSharedOwner>],
     key: ArtifactKey,
-    resolver: &dyn RelocationResolver,
+    bases: &RelocationBases,
     writer: SharedWriter,
 ) -> Option<ConnectorArtifact> {
     let shared_key = key.shared_entry_digest();
@@ -552,14 +532,10 @@ fn shared_entry(
     }
     let owner = vacant?;
     let execute_in_place = owner.execute_in_place;
-    let resolver = SharedAddressResolver {
-        image_base: resolver.primary_image_base(),
-        shared_code_base: resolver.shared_code_base(),
-    };
     Some(ConnectorArtifact::Lease(Box::new(WindowsSharedLease {
         owner,
         key,
-        resolver,
+        bases: *bases,
         requirements: if execute_in_place {
             ArtifactRequirements::ALL
         } else {
@@ -591,20 +567,12 @@ impl ArtifactConnector for NamedPipeConnector {
         }
     }
 
-    fn find_cached(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
-        NamedPipeConnector::find_mapped(self, key, resolver)
+    fn find_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
+        NamedPipeConnector::find_mapped(self, key, bases)
     }
 
-    fn query_cached(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
-        let map_key = archive_map_key(key, resolver);
+    fn query_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
+        let map_key = archive_map_key(key, bases);
         let generation = self
             .shared_images
             .lock()
@@ -622,8 +590,7 @@ impl ArtifactConnector for NamedPipeConnector {
             self.queried.lock().remove(&query_key);
             return None;
         };
-        let lookup =
-            client.lookup_image(key.image, code_cache::address_binding(resolver), generation);
+        let lookup = client.lookup_image(key.image, code_cache::address_binding(bases), generation);
         let Ok(ImageLookup::Archive(archive)) = lookup else {
             self.queried.lock().remove(&query_key);
             return None;
@@ -633,7 +600,7 @@ impl ArtifactConnector for NamedPipeConnector {
             return None;
         }
         let access = archive.access;
-        let entry = self.map_archive(&archive, key, resolver);
+        let entry = self.map_archive(&archive, key, bases);
         if entry.is_none() && access == ArchiveAccess::SharedSection {
             self.queried.lock().remove(&query_key);
         }
@@ -713,19 +680,19 @@ fn publish_queued(
     }
 }
 
-fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArchiveMapKey {
+fn archive_map_key(key: ArtifactKey, bases: &RelocationBases) -> ArchiveMapKey {
     ArchiveMapKey {
         namespace: key.namespace,
         image: key.image,
-        image_base: resolver.primary_image_base(),
-        shared_code_base: resolver.shared_code_base(),
+        image_base: bases.primary_image_base(),
+        shared_code_base: bases.shared_code_base(),
     }
 }
 
 fn mapped_entry(
     owner: Arc<WindowsArchiveOwner>,
     key: Digest,
-    resolver: &dyn RelocationResolver,
+    bases: &RelocationBases,
 ) -> Option<Box<dyn MappedArtifact>> {
     let archive_entry = owner.entries.get(&key)?;
     if !archive_entry.relocated.load(Ordering::Acquire) {
@@ -734,10 +701,7 @@ fn mapped_entry(
             // SAFETY: relocation_lock serializes archive writes, and this entry is not published
             // until the release store below. Entry code ranges never overlap.
             let bytes = unsafe { owner.mapping.bytes_mut_unchecked() };
-            archive_entry
-                .layout
-                .apply_relocations(bytes, resolver)
-                .ok()?;
+            archive_entry.layout.apply_relocations(bytes, bases).ok()?;
             let code = archive_entry.layout.code_range();
             ntdll::flush_instruction_cache(owner.mapping.address() + code.start, code.len());
             archive_entry.relocated.store(true, Ordering::Release);
@@ -757,9 +721,9 @@ fn mapped_entry(
 fn cached_entry(
     owner: Arc<WindowsArchiveOwner>,
     key: Digest,
-    resolver: &dyn RelocationResolver,
+    bases: &RelocationBases,
 ) -> Option<ConnectorArtifact> {
-    mapped_entry(owner, key, resolver).map(ConnectorArtifact::Mapped)
+    mapped_entry(owner, key, bases).map(ConnectorArtifact::Mapped)
 }
 
 fn permanent_client_error(error: &ClientError) -> bool {

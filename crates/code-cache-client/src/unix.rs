@@ -13,7 +13,7 @@ use std::thread;
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, Digest, ImageArchive,
-    ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, PortableArtifact, RelocationResolver,
+    ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, PortableArtifact, RelocationBases,
     default_unix_socket_path,
 };
 use memmap2::Mmap;
@@ -52,8 +52,8 @@ impl ArtifactCache for UnixArtifactCache {
         self.inner.is_available()
     }
 
-    fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
-        self.inner.acquire(key, resolver)
+    fn acquire(&self, key: ArtifactKey, bases: &RelocationBases) -> ArtifactAcquire {
+        self.inner.acquire(key, bases)
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
@@ -167,7 +167,7 @@ impl UnixArchiveOwner {
     fn prepare_entry(
         &self,
         key: Digest,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<ImageArchiveEntryLayout> {
         let entry = ImageArchive::open_served(self.mapping.bytes())
             .ok()?
@@ -183,7 +183,7 @@ impl UnixArchiveOwner {
             let relocated = relocated.get_mut(entry.index())?;
             if !*relocated {
                 entry
-                    .apply_relocations(unsafe { self.mapping.bytes_mut() }, resolver)
+                    .apply_relocations(unsafe { self.mapping.bytes_mut() }, bases)
                     .ok()?;
                 let code = entry.code_range();
                 sync_instruction_visibility(
@@ -194,7 +194,7 @@ impl UnixArchiveOwner {
             }
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let _ = resolver;
+        let _ = bases;
         Some(entry)
     }
 }
@@ -256,7 +256,7 @@ impl UnixConnector {
         &self,
         archive: &ArchiveResponse,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<Box<dyn MappedArtifact>> {
         if archive.access != ArchiveAccess::File || archive.image != key.image {
             return None;
@@ -264,8 +264,8 @@ impl UnixConnector {
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
-            image_base: resolver.primary_image_base(),
-            shared_code_base: resolver.shared_code_base(),
+            image_base: bases.primary_image_base(),
+            shared_code_base: bases.shared_code_base(),
         };
         if let Some(owner) = self
             .archives
@@ -275,7 +275,7 @@ impl UnixConnector {
             .filter(|entry| entry.digest == archive.archive_digest)
             .and_then(|entry| entry.owner.upgrade())
         {
-            return mapped_entry(owner, key.digest(), resolver);
+            return mapped_entry(owner, key.digest(), bases);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
@@ -296,7 +296,7 @@ impl UnixConnector {
         let entry_count = parsed.len();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         for layout in parsed.entry_layouts().ok()? {
-            layout.apply_relocations(&mut mapping, resolver).ok()?;
+            layout.apply_relocations(&mut mapping, bases).ok()?;
         }
         let mapping = finish_mapping(mapping)?;
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -317,14 +317,14 @@ impl UnixConnector {
                     owner: Arc::downgrade(&owner),
                 },
             );
-        mapped_entry(owner, key.digest(), resolver)
+        mapped_entry(owner, key.digest(), bases)
     }
 
     fn map_log(
         &self,
         log: &ArchiveResponse,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<Vec<u8>> {
         if log.access != ArchiveAccess::LogFile || log.image != key.image {
             return None;
@@ -332,8 +332,8 @@ impl UnixConnector {
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
-            image_base: resolver.primary_image_base(),
-            shared_code_base: resolver.shared_code_base(),
+            image_base: bases.primary_image_base(),
+            shared_code_base: bases.shared_code_base(),
         };
         if let Some(owner) = self
             .logs
@@ -373,13 +373,13 @@ impl UnixConnector {
     fn find_mapped(
         &self,
         key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Option<Box<dyn MappedArtifact>> {
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
-            image_base: resolver.primary_image_base(),
-            shared_code_base: resolver.shared_code_base(),
+            image_base: bases.primary_image_base(),
+            shared_code_base: bases.shared_code_base(),
         };
         let owner = self
             .archives
@@ -388,15 +388,15 @@ impl UnixConnector {
             .get(&map_key)?
             .owner
             .upgrade()?;
-        mapped_entry(owner, key.digest(), resolver)
+        mapped_entry(owner, key.digest(), bases)
     }
 
-    fn find_log(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> Option<Vec<u8>> {
+    fn find_log(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<Vec<u8>> {
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
-            image_base: resolver.primary_image_base(),
-            shared_code_base: resolver.shared_code_base(),
+            image_base: bases.primary_image_base(),
+            shared_code_base: bases.shared_code_base(),
         };
         let owner = Arc::clone(
             &self
@@ -415,32 +415,21 @@ impl ArtifactConnector for UnixConnector {
         self.service_usable.load(Ordering::Acquire)
     }
 
-    fn find_cached(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
-        self.find_log(key, resolver)
+    fn find_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
+        self.find_log(key, bases)
             .map(ConnectorArtifact::Encoded)
-            .or_else(|| {
-                self.find_mapped(key, resolver)
-                    .map(ConnectorArtifact::Mapped)
-            })
+            .or_else(|| self.find_mapped(key, bases).map(ConnectorArtifact::Mapped))
     }
 
-    fn query_cached(
-        &self,
-        key: ArtifactKey,
-        resolver: &dyn RelocationResolver,
-    ) -> Option<ConnectorArtifact> {
+    fn query_cached(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
         if !self.service_usable.load(Ordering::Acquire) {
             return Some(ConnectorArtifact::Unavailable);
         }
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
-            image_base: resolver.primary_image_base(),
-            shared_code_base: resolver.shared_code_base(),
+            image_base: bases.primary_image_base(),
+            shared_code_base: bases.shared_code_base(),
         };
         if !self
             .queried
@@ -455,7 +444,7 @@ impl ArtifactConnector for UnixConnector {
             self.service_usable.store(false, Ordering::Release);
             return Some(ConnectorArtifact::Unavailable);
         };
-        let Ok(image) = client.lookup_image(key.image, code_cache::address_binding(resolver), 0)
+        let Ok(image) = client.lookup_image(key.image, code_cache::address_binding(bases), 0)
         else {
             self.service_usable.store(false, Ordering::Release);
             return Some(ConnectorArtifact::Unavailable);
@@ -465,10 +454,10 @@ impl ArtifactConnector for UnixConnector {
         };
         match archive.access {
             ArchiveAccess::LogFile => self
-                .map_log(&archive, key, resolver)
+                .map_log(&archive, key, bases)
                 .map(ConnectorArtifact::Encoded),
             ArchiveAccess::File => self
-                .map_archive(&archive, key, resolver)
+                .map_archive(&archive, key, bases)
                 .map(ConnectorArtifact::Mapped),
             ArchiveAccess::Section | ArchiveAccess::SharedSection => None,
         }
@@ -590,9 +579,9 @@ fn publish_queued(
 fn mapped_entry(
     owner: Arc<UnixArchiveOwner>,
     key: Digest,
-    resolver: &dyn RelocationResolver,
+    bases: &RelocationBases,
 ) -> Option<Box<dyn MappedArtifact>> {
-    let entry = owner.prepare_entry(key, resolver)?;
+    let entry = owner.prepare_entry(key, bases)?;
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
     Some(Box::new(UnixMappedArtifact {
         owner,
@@ -724,18 +713,6 @@ mod tests {
         }
     }
 
-    struct TestResolver;
-
-    impl RelocationResolver for TestResolver {
-        fn primary_image_base(&self) -> u64 {
-            0
-        }
-
-        fn shared_code_base(&self) -> u64 {
-            0
-        }
-    }
-
     #[test]
     fn missing_service_stays_unavailable() {
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -747,12 +724,12 @@ mod tests {
         let key = key();
 
         assert!(matches!(
-            provider.acquire(key, &TestResolver),
+            provider.acquire(key, &RelocationBases::new(0, 0)),
             ArtifactAcquire::Unavailable
         ));
         assert!(!provider.is_available());
         assert!(matches!(
-            provider.acquire(key, &TestResolver),
+            provider.acquire(key, &RelocationBases::new(0, 0)),
             ArtifactAcquire::Unavailable
         ));
     }
@@ -805,12 +782,12 @@ mod tests {
             .into_encoded()
             .unwrap_or_else(|| panic!("encode test artifact"));
 
-        let producer = match provider.acquire(key, &TestResolver) {
+        let producer = match provider.acquire(key, &RelocationBases::new(0, 0)) {
             ArtifactAcquire::Lease(lease) => lease,
             result => panic!("expected lease, got {result:?}"),
         };
         assert!(matches!(
-            provider.acquire(key, &TestResolver),
+            provider.acquire(key, &RelocationBases::new(0, 0)),
             ArtifactAcquire::Lease(_)
         ));
         producer.publish(artifact.clone());
@@ -828,7 +805,7 @@ mod tests {
         drop(diagnostics);
         drop(provider);
         let consumer = UnixArtifactCache::new(&socket);
-        match consumer.acquire(key, &TestResolver) {
+        match consumer.acquire(key, &RelocationBases::new(0, 0)) {
             ArtifactAcquire::Mapped(hit) => {
                 assert_eq!(hit.artifact_digest(), Digest::hash(&encoded));
                 assert_eq!(hit.code_words(), &[0xd65f_03c0]);

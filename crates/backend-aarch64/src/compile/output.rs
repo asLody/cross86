@@ -5,8 +5,7 @@ use aarch64_codegen::{
     CompiledStatepoint, RecoveryImmediate,
 };
 use code_cache::{
-    Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,
-    RelocationTarget,
+    Aarch64Artifact, ArtifactError, Relocation, RelocationBases, RelocationKind, RelocationTarget,
 };
 
 use runtime::code::{CodeVersion, EntrypointTemplate, MappedCode};
@@ -236,7 +235,7 @@ impl Aarch64CompileOutput {
         image: CodeImage,
     ) -> Result<Self, CacheArtifactError> {
         let artifact = Aarch64Artifact::decode(artifact)?;
-        let code_words = artifact.relocate(&PrimaryImageResolver(image.base))?;
+        let code_words = artifact.relocate(&RelocationBases::new(image.base, 0))?;
         Self::decode_cache_metadata(code_words, &artifact.metadata, image).map_err(Into::into)
     }
 
@@ -546,18 +545,6 @@ impl From<ArtifactError> for CacheArtifactError {
 impl From<CacheMetadataError> for CacheArtifactError {
     fn from(error: CacheMetadataError) -> Self {
         Self::Metadata(error)
-    }
-}
-
-struct PrimaryImageResolver(u64);
-
-impl RelocationResolver for PrimaryImageResolver {
-    fn primary_image_base(&self) -> u64 {
-        self.0
-    }
-
-    fn shared_code_base(&self) -> u64 {
-        0
     }
 }
 

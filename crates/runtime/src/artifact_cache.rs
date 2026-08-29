@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{fmt::Debug, num::NonZeroU64};
 
-use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationResolver};
+use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationBases};
 
 use crate::code_owner::MappedCodeOwnership;
 
@@ -11,7 +11,7 @@ pub trait ArtifactCache: Debug + Send + Sync {
         true
     }
 
-    fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire;
+    fn acquire(&self, key: ArtifactKey, bases: &RelocationBases) -> ArtifactAcquire;
 
     fn reject(&self, _key: ArtifactKey, _artifact_digest: Digest) {}
 }

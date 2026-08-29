@@ -118,16 +118,16 @@ impl Aarch64Artifact {
         Ok(artifact)
     }
 
-    pub fn relocate(&self, resolver: &impl RelocationResolver) -> Result<Vec<u32>, ArtifactError> {
+    pub fn relocate(&self, bases: &RelocationBases) -> Result<Vec<u32>, ArtifactError> {
         self.validate()?;
         let mut words = self.code_words.clone();
         for &relocation in &self.relocations {
             let address = match relocation.target {
-                RelocationTarget::PrimaryImageOffset(offset) => resolver
+                RelocationTarget::PrimaryImageOffset(offset) => bases
                     .primary_image_base()
                     .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
-                RelocationTarget::SharedCodeOffset(offset) => resolver
+                RelocationTarget::SharedCodeOffset(offset) => bases
                     .shared_code_base()
                     .checked_add(u64::from(offset))
                     .ok_or(ArtifactError::AddressOverflow)?,
@@ -271,16 +271,37 @@ impl RelocationTarget {
     }
 }
 
-pub trait RelocationResolver {
-    fn primary_image_base(&self) -> u64;
-    fn shared_code_base(&self) -> u64;
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RelocationBases {
+    primary_image_base: u64,
+    shared_code_base: u64,
+}
+
+impl RelocationBases {
+    #[must_use]
+    pub const fn new(primary_image_base: u64, shared_code_base: u64) -> Self {
+        Self {
+            primary_image_base,
+            shared_code_base,
+        }
+    }
+
+    #[must_use]
+    pub const fn primary_image_base(&self) -> u64 {
+        self.primary_image_base
+    }
+
+    #[must_use]
+    pub const fn shared_code_base(&self) -> u64 {
+        self.shared_code_base
+    }
 }
 
 #[must_use]
-pub fn address_binding(resolver: &dyn RelocationResolver) -> Digest {
+pub fn address_binding(bases: &RelocationBases) -> Digest {
     let mut bytes = [0; 16];
-    bytes[..8].copy_from_slice(&resolver.primary_image_base().to_le_bytes());
-    bytes[8..].copy_from_slice(&resolver.shared_code_base().to_le_bytes());
+    bytes[..8].copy_from_slice(&bases.primary_image_base().to_le_bytes());
+    bytes[8..].copy_from_slice(&bases.shared_code_base().to_le_bytes());
     Digest::hash(&bytes)
 }
 
@@ -364,19 +385,7 @@ mod tests {
     const PRIMARY_BASE: u64 = 0x0000_7ff6_0000_0000;
     const SHARED_BASE: u64 = 0x0000_7000_1000_0000;
 
-    struct Resolver;
-
-    impl RelocationResolver for Resolver {
-        fn primary_image_base(&self) -> u64 {
-            PRIMARY_BASE
-        }
-
-        fn shared_code_base(&self) -> u64 {
-            SHARED_BASE
-        }
-    }
-
-    fn artifact() -> (Aarch64Artifact, Resolver) {
+    fn artifact() -> (Aarch64Artifact, RelocationBases) {
         let relocations = vec![
             Relocation {
                 word_offset: 0,
@@ -395,7 +404,7 @@ mod tests {
                 relocations,
                 metadata: b"backend metadata".to_vec(),
             },
-            Resolver,
+            RelocationBases::new(PRIMARY_BASE, SHARED_BASE),
         )
     }
 
@@ -418,9 +427,9 @@ mod tests {
 
     #[test]
     fn relocates_primary_and_shared_addresses() {
-        let (artifact, resolver) = artifact();
+        let (artifact, bases) = artifact();
         let words = artifact
-            .relocate(&resolver)
+            .relocate(&bases)
             .unwrap_or_else(|error| panic!("relocation failed: {error}"));
         assert_eq!(decoded_mov_wide(&words[0..4]), PRIMARY_BASE - 0x1234);
         assert_eq!(decoded_mov_wide(&words[4..8]), SHARED_BASE + 0x90);

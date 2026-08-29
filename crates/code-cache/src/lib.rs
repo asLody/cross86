@@ -41,8 +41,8 @@ pub fn windows_ready_event_basename() -> alloc::string::String {
 }
 
 pub use artifact::{
-    Aarch64Artifact, ArtifactError, Relocation, RelocationKind, RelocationResolver,
-    RelocationTarget, address_binding,
+    Aarch64Artifact, ArtifactError, Relocation, RelocationBases, RelocationKind, RelocationTarget,
+    address_binding,
 };
 pub use client::{CacheClient, ClientError, ImageLookup, StoredArtifact};
 pub use image_archive::{

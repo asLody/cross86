@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::fmt;
 
-use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationResolver};
+use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationBases};
 use runtime::artifact_cache::{
     ArtifactAcquire, ArtifactCache, ArtifactExport, ArtifactLease, MappedArtifact,
 };
@@ -23,7 +23,7 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     fn find_cached(
         &self,
         _key: ArtifactKey,
-        _resolver: &dyn RelocationResolver,
+        _bases: &RelocationBases,
     ) -> Option<ConnectorArtifact> {
         None
     }
@@ -31,7 +31,7 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     fn query_cached(
         &self,
         _key: ArtifactKey,
-        _resolver: &dyn RelocationResolver,
+        _bases: &RelocationBases,
     ) -> Option<ConnectorArtifact> {
         None
     }
@@ -90,11 +90,11 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
         self.connector.is_available()
     }
 
-    fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
-        if let Some(artifact) = self.connector.find_cached(key, resolver) {
+    fn acquire(&self, key: ArtifactKey, bases: &RelocationBases) -> ArtifactAcquire {
+        if let Some(artifact) = self.connector.find_cached(key, bases) {
             return artifact.acquire();
         }
-        if let Some(artifact) = self.connector.query_cached(key, resolver) {
+        if let Some(artifact) = self.connector.query_cached(key, bases) {
             return artifact.acquire();
         }
         if !self.connector.accepts_miss() {
@@ -152,7 +152,7 @@ mod tests {
     use super::*;
     use code_cache::{
         ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
-        ArtifactNamespace, GuestMode, RelocationResolver,
+        ArtifactNamespace, GuestMode, RelocationBases,
     };
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use runtime::artifact_cache::ArtifactAcquire;
@@ -213,7 +213,7 @@ mod tests {
         fn query_cached(
             &self,
             _key: ArtifactKey,
-            _resolver: &dyn RelocationResolver,
+            _bases: &RelocationBases,
         ) -> Option<ConnectorArtifact> {
             self.queries.fetch_add(1, Ordering::Relaxed);
             None
@@ -224,23 +224,11 @@ mod tests {
         }
     }
 
-    struct TestResolver;
-
-    impl RelocationResolver for TestResolver {
-        fn primary_image_base(&self) -> u64 {
-            0
-        }
-
-        fn shared_code_base(&self) -> u64 {
-            0
-        }
-    }
-
     #[test]
     fn missing_artifact_compiles_locally_and_queues_publication() {
         let cache = ClientArtifactCache::new(TestConnector::default());
         let key = key();
-        let lease = match cache.acquire(key, &TestResolver) {
+        let lease = match cache.acquire(key, &RelocationBases::new(0, 0)) {
             ArtifactAcquire::Lease(lease) => lease,
             other => panic!("expected local compile lease, got {other:?}"),
         };
@@ -267,7 +255,7 @@ mod tests {
         let cache = ClientArtifactCache::new(connector);
 
         assert!(matches!(
-            cache.acquire(key(), &TestResolver),
+            cache.acquire(key(), &RelocationBases::new(0, 0)),
             ArtifactAcquire::Unavailable
         ));
         assert_eq!(cache.connector().queries.load(Ordering::Relaxed), 1);

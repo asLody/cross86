@@ -7,7 +7,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{
     Aarch64Artifact, ArtifactError, ArtifactKey, Digest, GuestCodeRange, Relocation,
-    RelocationKind, RelocationResolver, RelocationTarget, VerifiedArtifact, VerifiedArtifactError,
+    RelocationBases, RelocationKind, RelocationTarget, VerifiedArtifact, VerifiedArtifactError,
 };
 
 const MAGIC: [u8; 4] = *b"C86I";
@@ -575,7 +575,7 @@ impl<'a> ImageArchiveEntry<'a> {
     pub fn apply_relocations(
         self,
         words: &mut [u32],
-        resolver: &impl RelocationResolver,
+        bases: &RelocationBases,
     ) -> Result<(), ImageArchiveError> {
         if words.len() != self.entry.code_words.get() as usize {
             return Err(ImageArchiveError::InvalidEntry);
@@ -583,11 +583,11 @@ impl<'a> ImageArchiveEntry<'a> {
         for encoded in self.relocations()? {
             let relocation = encoded.relocation()?;
             let address = match relocation.target {
-                RelocationTarget::PrimaryImageOffset(offset) => resolver
+                RelocationTarget::PrimaryImageOffset(offset) => bases
                     .primary_image_base()
                     .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
-                RelocationTarget::SharedCodeOffset(offset) => resolver
+                RelocationTarget::SharedCodeOffset(offset) => bases
                     .shared_code_base()
                     .checked_add(u64::from(offset))
                     .ok_or(ArtifactError::AddressOverflow)?,
@@ -687,7 +687,7 @@ impl ImageArchiveEntryLayout {
     pub fn apply_relocations(
         &self,
         bytes: &mut [u8],
-        resolver: &dyn RelocationResolver,
+        bases: &RelocationBases,
     ) -> Result<(), ImageArchiveError> {
         let code = bytes
             .get_mut(self.code.clone())
@@ -698,11 +698,11 @@ impl ImageArchiveEntryLayout {
         }
         for relocation in &self.relocations {
             let address = match relocation.target {
-                RelocationTarget::PrimaryImageOffset(offset) => resolver
+                RelocationTarget::PrimaryImageOffset(offset) => bases
                     .primary_image_base()
                     .checked_add_signed(offset)
                     .ok_or(ArtifactError::AddressOverflow)?,
-                RelocationTarget::SharedCodeOffset(offset) => resolver
+                RelocationTarget::SharedCodeOffset(offset) => bases
                     .shared_code_base()
                     .checked_add(u64::from(offset))
                     .ok_or(ArtifactError::AddressOverflow)?,
@@ -933,18 +933,6 @@ mod tests {
         )
     }
 
-    struct Resolver(u64);
-
-    impl RelocationResolver for Resolver {
-        fn primary_image_base(&self) -> u64 {
-            self.0
-        }
-
-        fn shared_code_base(&self) -> u64 {
-            0
-        }
-    }
-
     #[test]
     fn fixed_layout_has_no_padding() {
         assert_eq!(HEADER_LEN, 160);
@@ -990,13 +978,13 @@ mod tests {
 
         let mut words = vec![0; 5];
         must(
-            entry.apply_relocations(&mut words, &Resolver(0x0001_4000_0000)),
+            entry.apply_relocations(&mut words, &RelocationBases::new(0x0001_4000_0000, 0)),
             "apply archive relocations",
         );
         let verified = must(VerifiedArtifact::decode(&first_artifact), "verified");
         let backend = must(Aarch64Artifact::decode(&verified.backend), "backend");
         let expected = must(
-            backend.relocate(&Resolver(0x0001_4000_0000)),
+            backend.relocate(&RelocationBases::new(0x0001_4000_0000, 0)),
             "relocate expected",
         );
         assert_eq!(words, expected);
