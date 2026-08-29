@@ -30,6 +30,7 @@ struct CodeRangeCacheEntry {
     mapping_end: u64,
     code_start: u64,
     code_end: u64,
+    translated: bool,
     entry_validated: bool,
     stamp: u64,
 }
@@ -40,6 +41,7 @@ impl CodeRangeCacheEntry {
         mapping_end: 0,
         code_start: 0,
         code_end: 0,
+        translated: false,
         entry_validated: false,
         stamp: 0,
     };
@@ -374,7 +376,9 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
             continue;
         }
         if let Some(entry) = entry {
-            return Ok(Some((entry.code_start, entry.code_end)));
+            return Ok(entry
+                .translated
+                .then_some((entry.code_start, entry.code_end)));
         }
         drop(cache);
 
@@ -400,6 +404,21 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
         };
         let Some((code_start, code_end)) = x64_code_range(address, mapping_start, mapping_end)
         else {
+            let code_start = address & !0xfff;
+            let code_end = code_start.saturating_add(0x1000).min(mapping_end);
+            let mut cache = CODE_RANGE_CACHE.write();
+            if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
+                continue;
+            }
+            cache.insert(CodeRangeCacheEntry {
+                mapping_start,
+                mapping_end,
+                code_start,
+                code_end,
+                translated: false,
+                entry_validated: false,
+                stamp: 0,
+            });
             return Ok(None);
         };
         {
@@ -412,6 +431,7 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 mapping_end,
                 code_start,
                 code_end,
+                translated: true,
                 // Wine reports x64 ARM64EC code through side metadata even when
                 // the host mapping is writable or non-executable. Its memory
                 // callbacks are synchronous, so translated entries should rely
@@ -433,7 +453,7 @@ fn copy_cached_code(address: u64, dst: &mut [u8]) -> bool {
     let Some(entry) = cache.find(address) else {
         return false;
     };
-    if end > entry.code_end {
+    if !entry.translated || end > entry.code_end {
         return false;
     }
     unsafe {
@@ -592,12 +612,18 @@ mod tests {
         }
     }
 
-    fn code_entry(start: u64, end: u64, entry_validated: bool) -> CodeRangeCacheEntry {
+    fn code_entry(
+        start: u64,
+        end: u64,
+        translated: bool,
+        entry_validated: bool,
+    ) -> CodeRangeCacheEntry {
         CodeRangeCacheEntry {
             mapping_start: start,
             mapping_end: end,
             code_start: start,
             code_end: end,
+            translated,
             entry_validated,
             stamp: 0,
         }
@@ -616,14 +642,23 @@ mod tests {
     #[test]
     fn code_cache_requires_complete_entry_validated_coverage() {
         let mut cache = CodeRangeCache::new();
-        cache.insert(code_entry(0x1000, 0x2000, true));
-        cache.insert(code_entry(0x2000, 0x3000, true));
-        cache.insert(code_entry(0x4000, 0x5000, false));
+        cache.insert(code_entry(0x1000, 0x2000, true, true));
+        cache.insert(code_entry(0x2000, 0x3000, true, true));
+        cache.insert(code_entry(0x4000, 0x5000, true, false));
 
         assert!(cache.contains_entry_validated_range(0x1800, 0x2800));
         assert!(!cache.contains_entry_validated_range(0x1800, 0x3800));
         assert!(!cache.contains_entry_validated_range(0x4000, 0x4800));
         assert!(!cache.contains_entry_validated_range(0x2000, 0x2000));
+    }
+
+    #[test]
+    fn code_cache_keeps_nontranslated_pages() {
+        let mut cache = CodeRangeCache::new();
+        cache.insert(code_entry(0x1000, 0x2000, false, false));
+
+        let entry = cache.find(0x1800).unwrap_or_else(|| unreachable!());
+        assert!(!entry.translated);
     }
 
     #[test]
