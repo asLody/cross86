@@ -11,7 +11,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use crate::{Digest, GuestCodeRange};
 
 const MAGIC: [u8; 4] = *b"C86S";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER_BYTES: usize = 4096;
 const SLOT_COUNT: usize = 32_768;
 const MAX_SLOT_SEARCH: usize = 32;
@@ -46,7 +46,9 @@ struct SharedSlot {
     payload_offset: u64,
     key: [u8; Digest::LEN],
     artifact_digest: [u8; Digest::LEN],
-    reserved: [u8; 48],
+    writer_process: u64,
+    writer_started: u64,
+    reserved: [u8; 32],
 }
 
 const _: () = assert!(size_of::<SharedSlot>() == 128);
@@ -108,14 +110,20 @@ pub enum SharedLookup {
 pub enum SharedFind {
     Hit(SharedEntry),
     Missing,
-    Busy,
+    Busy(SharedWriter),
     Full,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SharedWriter {
+    pub process: u64,
+    pub started: u64,
 }
 
 enum SlotSearch {
     Hit(SharedEntry),
     Vacant(usize),
-    Busy,
+    Busy(SharedWriter),
     Full,
 }
 
@@ -210,13 +218,21 @@ impl SharedImage {
     }
 
     pub fn acquire(&self, key: Digest) -> Result<SharedLookup, SharedImageError> {
+        self.acquire_as(key, SharedWriter::default())
+    }
+
+    pub fn acquire_as(
+        &self,
+        key: Digest,
+        writer: SharedWriter,
+    ) -> Result<SharedLookup, SharedImageError> {
         match self.search(key)? {
             SlotSearch::Hit(entry) => Ok(SharedLookup::Hit(entry)),
-            SlotSearch::Vacant(index) => match self.claim(index, key) {
+            SlotSearch::Vacant(index) => match self.claim(index, key, writer) {
                 Some(reservation) => Ok(SharedLookup::Vacant(reservation)),
                 None => Ok(SharedLookup::Busy),
             },
-            SlotSearch::Busy => Ok(SharedLookup::Busy),
+            SlotSearch::Busy(_) => Ok(SharedLookup::Busy),
             SlotSearch::Full => Ok(SharedLookup::Full),
         }
     }
@@ -225,7 +241,7 @@ impl SharedImage {
         match self.search(key)? {
             SlotSearch::Hit(entry) => Ok(SharedFind::Hit(entry)),
             SlotSearch::Vacant(_) => Ok(SharedFind::Missing),
-            SlotSearch::Busy => Ok(SharedFind::Busy),
+            SlotSearch::Busy(writer) => Ok(SharedFind::Busy(writer)),
             SlotSearch::Full => Ok(SharedFind::Full),
         }
     }
@@ -243,6 +259,39 @@ impl SharedImage {
                         .state
                         .compare_exchange(
                             SLOT_READY,
+                            SLOT_UNUSED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok();
+                }
+                SLOT_EMPTY => return false,
+                SLOT_READY | SLOT_CLAIMED | SLOT_WRITING | SLOT_UNUSED => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Reclaims a write owned by a process that can no longer access this section.
+    ///
+    /// # Safety
+    ///
+    /// The caller must prove that `writer` has exited. Reclaiming a live writer
+    /// would permit concurrent non-atomic writes to the same slot.
+    pub unsafe fn reclaim_writer(&self, key: Digest, writer: SharedWriter) -> bool {
+        let start = slot_start(key);
+        for distance in 0..MAX_SLOT_SEARCH {
+            let slot = self.slot((start + distance) & (SLOT_COUNT - 1));
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_WRITING if slot.key == *key.as_bytes() => {
+                    if shared_writer(slot) != writer {
+                        return false;
+                    }
+                    return slot
+                        .state
+                        .compare_exchange(
+                            SLOT_WRITING,
                             SLOT_UNUSED,
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -276,7 +325,7 @@ impl SharedImage {
                 }
                 SLOT_WRITING => {
                     if slot.key == *key.as_bytes() {
-                        return Ok(SlotSearch::Busy);
+                        return Ok(SlotSearch::Busy(shared_writer(slot)));
                     }
                 }
                 SLOT_CLAIMED => {}
@@ -297,7 +346,7 @@ impl SharedImage {
         data_offset()..self.len
     }
 
-    fn claim(&self, index: usize, key: Digest) -> Option<SharedReservation> {
+    fn claim(&self, index: usize, key: Digest, writer: SharedWriter) -> Option<SharedReservation> {
         let slot = self.slot(index);
         let state = slot.state.load(Ordering::Relaxed);
         if !matches!(state, SLOT_EMPTY | SLOT_UNUSED)
@@ -310,6 +359,14 @@ impl SharedImage {
         }
         unsafe {
             ptr::write(ptr::addr_of!(slot.key).cast_mut(), *key.as_bytes());
+            ptr::write(
+                ptr::addr_of!(slot.writer_process).cast_mut(),
+                writer.process,
+            );
+            ptr::write(
+                ptr::addr_of!(slot.writer_started).cast_mut(),
+                writer.started,
+            );
         }
         slot.state.store(SLOT_WRITING, Ordering::Release);
         Some(SharedReservation {
@@ -642,6 +699,13 @@ fn slot_start(key: Digest) -> usize {
     u64::from_le_bytes(bytes) as usize & (SLOT_COUNT - 1)
 }
 
+fn shared_writer(slot: &SharedSlot) -> SharedWriter {
+    SharedWriter {
+        process: slot.writer_process,
+        started: slot.writer_started,
+    }
+}
+
 fn align_up(value: usize, alignment: usize) -> Option<usize> {
     value
         .checked_add(alignment.checked_sub(1)?)
@@ -852,8 +916,51 @@ mod tests {
         else {
             panic!("entry was not vacant");
         };
-        assert!(matches!(image.find(key), Ok(SharedFind::Busy)));
+        assert!(matches!(image.find(key), Ok(SharedFind::Busy(_))));
         drop(reservation);
         assert!(matches!(image.find(key), Ok(SharedFind::Missing)));
+    }
+
+    #[test]
+    fn confirmed_dead_writer_can_be_reclaimed() {
+        let mut storage = Storage::new();
+        let image = image(&mut storage);
+        let key = Digest::hash(b"entry");
+        let old_writer = SharedWriter {
+            process: 17,
+            started: 23,
+        };
+        let SharedLookup::Vacant(reservation) = image
+            .acquire_as(key, old_writer)
+            .unwrap_or_else(|error| panic!("acquire: {error:?}"))
+        else {
+            panic!("entry was not vacant");
+        };
+        core::mem::forget(reservation);
+        assert!(matches!(
+            image.find(key),
+            Ok(SharedFind::Busy(writer)) if writer == old_writer
+        ));
+
+        assert!(!unsafe {
+            image.reclaim_writer(
+                key,
+                SharedWriter {
+                    process: old_writer.process,
+                    started: old_writer.started + 1,
+                },
+            )
+        });
+        assert!(unsafe { image.reclaim_writer(key, old_writer) });
+        assert!(matches!(
+            image.acquire_as(
+                key,
+                SharedWriter {
+                    process: 29,
+                    started: 31,
+                },
+            ),
+            Ok(SharedLookup::Vacant(_))
+        ));
     }
 }
