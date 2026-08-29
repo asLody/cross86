@@ -183,6 +183,7 @@ struct WindowsSharedLease {
     key: ArtifactKey,
     resolver: SharedAddressResolver,
     requirements: ArtifactRequirements,
+    execute_in_place: bool,
     writer: SharedWriter,
 }
 
@@ -212,7 +213,12 @@ impl ArtifactLease for WindowsSharedLease {
         let Ok(code) = entry.code_range() else {
             return;
         };
-        ntdll::flush_instruction_cache(self.owner.executable.address() + code.start, code.len());
+        if self.execute_in_place {
+            ntdll::flush_instruction_cache(
+                self.owner.executable.address() + code.start,
+                code.len(),
+            );
+        }
     }
 }
 
@@ -524,10 +530,12 @@ fn shared_entry(
             match found {
                 SharedFind::Hit(entry) => {
                     let code = entry.code_range().ok()?;
-                    ntdll::flush_instruction_cache(
-                        owner.executable.address() + code.start,
-                        code.len(),
-                    );
+                    if execute_in_place {
+                        ntdll::flush_instruction_cache(
+                            owner.executable.address() + code.start,
+                            code.len(),
+                        );
+                    }
                     let owner = Arc::clone(owner);
                     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
                     return Some(ConnectorArtifact::Mapped(Box::new(WindowsSharedArtifact {
@@ -580,6 +588,7 @@ fn shared_entry(
                 retain_multiple_entries: true,
             }
         },
+        execute_in_place,
         writer,
     })))
 }
