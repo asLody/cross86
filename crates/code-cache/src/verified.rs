@@ -34,6 +34,21 @@ pub struct PortableArtifact {
 
 impl PortableArtifact {
     #[must_use]
+    pub fn transport_len(&self) -> Option<usize> {
+        let backend_len = self.backend.encoded_len()?;
+        let range_headers = self.guest_code.len().checked_mul(RANGE_HEADER_LEN)?;
+        let guest_bytes = self
+            .guest_code
+            .iter()
+            .try_fold(0_usize, |total, range| total.checked_add(range.bytes.len()))?;
+        HEADER_LEN
+            .checked_add(range_headers)?
+            .checked_add(guest_bytes)?
+            .checked_add(backend_len)
+            .filter(|len| *len <= MAX_PAYLOAD_LEN)
+    }
+
+    #[must_use]
     pub fn into_encoded(self) -> Option<Vec<u8>> {
         let backend = self.backend.encode().ok()?;
         VerifiedArtifact {

@@ -18,26 +18,19 @@ pub struct Aarch64Artifact {
 }
 
 impl Aarch64Artifact {
+    pub(crate) fn encoded_len(&self) -> Option<usize> {
+        let code_bytes = self.code_words.len().checked_mul(size_of::<u32>())?;
+        let relocation_bytes = self.relocations.len().checked_mul(RELOCATION_LEN)?;
+        HEADER_LEN
+            .checked_add(code_bytes)?
+            .checked_add(relocation_bytes)?
+            .checked_add(self.metadata.len())
+            .filter(|len| *len <= MAX_PAYLOAD_LEN)
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, ArtifactError> {
         self.validate()?;
-        let code_bytes = self
-            .code_words
-            .len()
-            .checked_mul(size_of::<u32>())
-            .ok_or(ArtifactError::TooLarge)?;
-        let relocation_bytes = self
-            .relocations
-            .len()
-            .checked_mul(RELOCATION_LEN)
-            .ok_or(ArtifactError::TooLarge)?;
-        let encoded_len = HEADER_LEN
-            .checked_add(code_bytes)
-            .and_then(|len| len.checked_add(relocation_bytes))
-            .and_then(|len| len.checked_add(self.metadata.len()))
-            .ok_or(ArtifactError::TooLarge)?;
-        if encoded_len > MAX_PAYLOAD_LEN {
-            return Err(ArtifactError::TooLarge);
-        }
+        let encoded_len = self.encoded_len().ok_or(ArtifactError::TooLarge)?;
 
         let code_count =
             u32::try_from(self.code_words.len()).map_err(|_| ArtifactError::TooLarge)?;

@@ -30,7 +30,7 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
         None
     }
 
-    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>);
+    fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact);
 
     fn reject(&self, _key: ArtifactKey, _artifact_digest: Digest) {}
 }
@@ -114,9 +114,7 @@ impl<C: ArtifactConnector> fmt::Debug for LocalArtifactLease<C> {
 
 impl<C: ArtifactConnector + 'static> ArtifactLease for LocalArtifactLease<C> {
     fn publish(self: Box<Self>, artifact: PortableArtifact) {
-        if let Some(bytes) = artifact.into_encoded() {
-            self.connector.enqueue(self.key, bytes);
-        }
+        self.connector.enqueue(self.key, artifact);
     }
 }
 
@@ -134,7 +132,7 @@ mod tests {
     #[derive(Debug)]
     struct TestConnector {
         queries: AtomicUsize,
-        publications: SpinMutex<Vec<(ArtifactKey, Vec<u8>)>>,
+        publications: SpinMutex<Vec<(ArtifactKey, PortableArtifact)>>,
     }
 
     impl Default for TestConnector {
@@ -186,7 +184,7 @@ mod tests {
             None
         }
 
-        fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+        fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact) {
             self.publications.lock().push((key, artifact));
         }
     }
@@ -223,15 +221,11 @@ mod tests {
                 metadata: vec![1, 2, 3],
             },
         };
-        let expected = artifact
-            .clone()
-            .into_encoded()
-            .unwrap_or_else(|| panic!("test artifact encode failed"));
         lease.publish(artifact);
         assert_eq!(cache.connector.queries.load(Ordering::Relaxed), 1);
         let publications = cache.connector.publications.lock();
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].0, key);
-        assert_eq!(publications[0].1, expected);
+        assert_eq!(publications[0].1.backend.metadata, vec![1, 2, 3]);
     }
 }

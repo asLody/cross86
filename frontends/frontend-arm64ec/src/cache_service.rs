@@ -53,7 +53,8 @@ impl NamedPipeConnector {
 #[derive(Debug)]
 struct QueuedArtifact {
     key: ArtifactKey,
-    bytes: Vec<u8>,
+    artifact: PortableArtifact,
+    byte_len: usize,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -470,11 +471,11 @@ impl NamedPipeConnector {
                 while count < queued.len() && count < MAX_BATCH_ARTIFACTS {
                     let candidate = &queued[count];
                     if candidate.key.namespace.digest() != namespace
-                        || byte_len.saturating_add(candidate.bytes.len()) > MAX_BATCH_BYTES
+                        || byte_len.saturating_add(candidate.byte_len) > MAX_BATCH_BYTES
                     {
                         break;
                     }
-                    byte_len = byte_len.saturating_add(candidate.bytes.len());
+                    byte_len = byte_len.saturating_add(candidate.byte_len);
                     count += 1;
                 }
                 if count == 0 {
@@ -645,13 +646,17 @@ impl ArtifactConnector for NamedPipeConnector {
         entry
     }
 
-    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+    fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact) {
         if !self.worker_started.load(Ordering::Acquire) {
             return;
         }
+        let Some(byte_len) = artifact.transport_len() else {
+            return;
+        };
         self.queue.lock().push(QueuedArtifact {
             key,
-            bytes: artifact,
+            artifact,
+            byte_len,
         });
         let _ = ntdll::set_event(&self.event);
     }
@@ -694,12 +699,18 @@ fn publish_queued(
     }
     let artifacts = batch
         .into_iter()
-        .map(|queued| BatchArtifact {
-            key: queued.key,
-            artifact_digest: Digest::hash(&queued.bytes),
-            artifact: queued.bytes,
+        .filter_map(|queued| {
+            let artifact = queued.artifact.into_encoded()?;
+            Some(BatchArtifact {
+                key: queued.key,
+                artifact_digest: Digest::hash(&artifact),
+                artifact,
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if artifacts.is_empty() {
+        return;
+    }
     if clients
         .get_mut(&namespace)
         .is_some_and(|client| client.publish_batch(artifacts).is_err())

@@ -12,7 +12,7 @@ use std::thread;
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, Digest, ImageArchive,
-    ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, RelocationResolver,
+    ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, PortableArtifact, RelocationResolver,
     default_unix_socket_path,
 };
 use memmap2::Mmap;
@@ -85,7 +85,8 @@ impl UnixConnector {
 
 struct QueuedArtifact {
     key: ArtifactKey,
-    bytes: Vec<u8>,
+    artifact: PortableArtifact,
+    byte_len: usize,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -409,10 +410,14 @@ impl ArtifactConnector for UnixConnector {
         }
     }
 
-    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+    fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact) {
+        let Some(byte_len) = artifact.transport_len() else {
+            return;
+        };
         let _ = self.sender.send(QueuedArtifact {
             key,
-            bytes: artifact,
+            artifact,
+            byte_len,
         });
     }
 
@@ -444,14 +449,14 @@ fn publication_worker(socket: PathBuf, receiver: Receiver<QueuedArtifact>) {
     let mut clients = HashMap::new();
     while let Ok(first) = receiver.recv() {
         let namespace = first.key.namespace.digest();
-        let mut byte_len = first.bytes.len();
+        let mut byte_len = first.byte_len;
         let mut batch = vec![first];
         while batch.len() < MAX_BATCH_ARTIFACTS && byte_len < MAX_BATCH_BYTES {
             let Ok(next) = receiver.try_recv() else {
                 break;
             };
             if next.key.namespace.digest() != namespace
-                || byte_len.saturating_add(next.bytes.len()) > MAX_BATCH_BYTES
+                || byte_len.saturating_add(next.byte_len) > MAX_BATCH_BYTES
             {
                 let _ = publish_queued(
                     &socket,
@@ -461,7 +466,7 @@ fn publication_worker(socket: PathBuf, receiver: Receiver<QueuedArtifact>) {
                 );
                 continue;
             }
-            byte_len = byte_len.saturating_add(next.bytes.len());
+            byte_len = byte_len.saturating_add(next.byte_len);
             batch.push(next);
         }
         let _ = publish_queued(&socket, &mut clients, namespace, batch);
@@ -485,12 +490,18 @@ fn publish_queued(
     };
     let artifacts = batch
         .into_iter()
-        .map(|queued| BatchArtifact {
-            key: queued.key,
-            artifact_digest: Digest::hash(&queued.bytes),
-            artifact: queued.bytes,
+        .filter_map(|queued| {
+            let artifact = queued.artifact.into_encoded()?;
+            Some(BatchArtifact {
+                key: queued.key,
+                artifact_digest: Digest::hash(&artifact),
+                artifact,
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if artifacts.is_empty() {
+        return true;
+    }
     if client.publish_batch(artifacts).is_ok() {
         true
     } else {

@@ -12,8 +12,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
-    Digest, ImageArchive, ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, ProtocolError,
-    RelocationResolver,
+    Digest, ImageArchive, ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, PortableArtifact,
+    ProtocolError, RelocationResolver,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
@@ -357,11 +357,13 @@ impl ArtifactConnector for LinuxConnector {
         }
     }
 
-    fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
+    fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact) {
         if !self.worker_started.load(Ordering::Acquire) {
             return;
         }
-        let len = artifact.len();
+        let Some(len) = artifact.transport_len() else {
+            return;
+        };
         let mut queue = self.queue.lock();
         let current = self.queued_bytes.load(Ordering::Relaxed);
         if current.saturating_add(len) > MAX_QUEUED_BYTES {
@@ -369,7 +371,8 @@ impl ArtifactConnector for LinuxConnector {
         }
         queue.push(QueuedArtifact {
             key,
-            bytes: artifact,
+            artifact,
+            byte_len: len,
         });
         let queued_bytes = self.queued_bytes.fetch_add(len, Ordering::Release) + len;
         let wake = queue.len() >= MAX_BATCH_ARTIFACTS || queued_bytes >= MAX_BATCH_BYTES;
@@ -551,7 +554,8 @@ impl Drop for ExecutableFileMap {
 #[derive(Debug)]
 struct QueuedArtifact {
     key: ArtifactKey,
-    bytes: Vec<u8>,
+    artifact: PortableArtifact,
+    byte_len: usize,
 }
 
 #[derive(Debug)]
@@ -736,11 +740,11 @@ fn publish_queued(
         while count < queued.len() && count < MAX_BATCH_ARTIFACTS {
             let candidate = &queued[count];
             if candidate.key.namespace.digest() != namespace
-                || bytes.saturating_add(candidate.bytes.len()) > MAX_BATCH_BYTES
+                || bytes.saturating_add(candidate.byte_len) > MAX_BATCH_BYTES
             {
                 break;
             }
-            bytes = bytes.saturating_add(candidate.bytes.len());
+            bytes = bytes.saturating_add(candidate.byte_len);
             count += 1;
         }
         if count == 0 {
@@ -748,12 +752,18 @@ fn publish_queued(
         }
         let artifacts = queued
             .drain(..count)
-            .map(|queued| BatchArtifact {
-                key: queued.key,
-                artifact_digest: Digest::hash(&queued.bytes),
-                artifact: queued.bytes,
+            .filter_map(|queued| {
+                let artifact = queued.artifact.into_encoded()?;
+                Some(BatchArtifact {
+                    key: queued.key,
+                    artifact_digest: Digest::hash(&artifact),
+                    artifact,
+                })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if artifacts.is_empty() {
+            continue;
+        }
         if !clients.contains_key(&namespace) {
             let Some(stream) = LinuxStream::connect(endpoint) else {
                 continue;
