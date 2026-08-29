@@ -274,20 +274,8 @@ impl Drop for NamedPipe {
 }
 
 pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
-    let length = u16::try_from(path.len().checked_mul(size_of::<u16>())?).ok()?;
-    let name = UnicodeString {
-        length,
-        capacity: length,
-        buffer: path.as_ptr(),
-    };
-    let attributes = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: ptr::null_mut(),
-        object_name: &name,
-        attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: ptr::null_mut(),
-        security_quality_of_service: ptr::null_mut(),
-    };
+    let name = make_unicode_string(path)?;
+    let attributes = object_attributes(&name);
     let mut handle = ptr::null_mut();
     let mut status = IoStatusBlock {
         status: 0,
@@ -317,18 +305,7 @@ pub(crate) fn spawn_process(path: &[u16]) -> Option<OwnedHandle> {
     let Some(path) = nt_path(path) else {
         return None;
     };
-    let Some(length) = path
-        .len()
-        .checked_mul(size_of::<u16>())
-        .and_then(|bytes| u16::try_from(bytes).ok())
-    else {
-        return None;
-    };
-    let image = UnicodeString {
-        length,
-        capacity: length,
-        buffer: path.as_ptr(),
-    };
+    let image = make_unicode_string(&path)?;
     let mut parameters = ptr::null_mut();
     let status = unsafe {
         RtlCreateProcessParametersEx(
@@ -630,20 +607,8 @@ fn object_attributes(name: &UnicodeString) -> ObjectAttributes {
 
 impl PerfMapFile {
     pub(crate) fn create(path: &[u16]) -> Option<Self> {
-        let length = u16::try_from(path.len().checked_mul(size_of::<u16>())?).ok()?;
-        let name = UnicodeString {
-            length,
-            capacity: length,
-            buffer: path.as_ptr(),
-        };
-        let attributes = ObjectAttributes {
-            length: size_of::<ObjectAttributes>() as u32,
-            root_directory: ptr::null_mut(),
-            object_name: &name,
-            attributes: OBJ_CASE_INSENSITIVE,
-            security_descriptor: ptr::null_mut(),
-            security_quality_of_service: ptr::null_mut(),
-        };
+        let name = make_unicode_string(path)?;
+        let attributes = object_attributes(&name);
         let mut handle = ptr::null_mut();
         let mut status = IoStatusBlock {
             status: 0,
@@ -717,13 +682,8 @@ impl Drop for PerfMapFile {
 }
 
 pub fn environment_variable_is_one(name: &[u16]) -> bool {
-    let Ok(length) = u16::try_from(name.len() * size_of::<u16>()) else {
+    let Some(name) = make_unicode_string(name) else {
         return false;
-    };
-    let name = UnicodeString {
-        length,
-        capacity: length,
-        buffer: name.as_ptr(),
     };
     let mut buffer = [0_u16; 1];
     let mut value = UnicodeString {
@@ -739,12 +699,7 @@ pub fn environment_variable_is_one(name: &[u16]) -> bool {
 }
 
 pub fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
-    let length = u16::try_from(name.len().checked_mul(size_of::<u16>())?).ok()?;
-    let name = UnicodeString {
-        length,
-        capacity: length,
-        buffer: name.as_ptr(),
-    };
+    let name = make_unicode_string(name)?;
     // Windows limits one environment variable to 32,767 UTF-16 code units.
     let mut buffer = vec![0_u16; 32_767];
     let mut value = UnicodeString {
@@ -831,25 +786,8 @@ pub(crate) fn module_path_for_address(address: *const c_void) -> Option<Vec<u16>
 
 pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFileError> {
     let path = nt_path(path).ok_or(ReadFileError::InvalidPath)?;
-    let length = u16::try_from(
-        path.len()
-            .checked_mul(size_of::<u16>())
-            .ok_or(ReadFileError::TooLarge)?,
-    )
-    .map_err(|_| ReadFileError::TooLarge)?;
-    let name = UnicodeString {
-        length,
-        capacity: length,
-        buffer: path.as_ptr(),
-    };
-    let attributes = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: ptr::null_mut(),
-        object_name: &name,
-        attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: ptr::null_mut(),
-        security_quality_of_service: ptr::null_mut(),
-    };
+    let name = make_unicode_string(&path).ok_or(ReadFileError::TooLarge)?;
+    let attributes = object_attributes(&name);
     let mut handle = ptr::null_mut();
     let mut status = IoStatusBlock {
         status: 0,
@@ -1121,20 +1059,8 @@ fn map_named_section(
     if name.is_empty() || len == 0 {
         return None;
     }
-    let name_len = u16::try_from(name.len().checked_mul(size_of::<u16>())?).ok()?;
-    let name = UnicodeString {
-        length: name_len,
-        capacity: name_len,
-        buffer: name.as_ptr(),
-    };
-    let attributes = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: ptr::null_mut(),
-        object_name: &name,
-        attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: ptr::null_mut(),
-        security_quality_of_service: ptr::null_mut(),
-    };
+    let name = make_unicode_string(name)?;
+    let attributes = object_attributes(&name);
     let mut handle = ptr::null_mut();
     let status = unsafe {
         NtOpenSection(
