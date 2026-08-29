@@ -21,12 +21,12 @@ impl LiftCtx<'_, '_> {
         bits: u32,
         wide: Type,
         signedness: Signedness,
-    ) -> Result<(ValueId, Option<ValueId>, bool), LiftError> {
+    ) -> Result<(ValueId, Option<ValueId>), LiftError> {
         if bits == 8 {
             // AH:AL is a single 16-bit read rather than a register pair.
             let view = self.gpr(Register::AX)?;
             let value = self.state.read_gpr(self.block, self.source, view)?;
-            return Ok((self.widen(value, Type::I16, wide, signedness)?, None, false));
+            return Ok((self.widen(value, Type::I16, wide, signedness)?, None));
         }
         if bits == 32 {
             // Inserting EDX over the upper half of RAX forms EDX:EAX directly.
@@ -40,10 +40,9 @@ impl LiftCtx<'_, '_> {
             let high_view = self.gpr(Register::EDX)?;
             let low = self.state.read_gpr(self.block, self.source, low_view)?;
             let high = self.state.read_gpr(self.block, self.source, high_view)?;
-            let quotient_fits = false;
             let low = self.widen(low, low_view.ty(), Type::I64, Signedness::Unsigned)?;
             let dividend = self.block.insert(self.source, low, high, Type::I64, 4)?;
-            return Ok((dividend, None, quotient_fits));
+            return Ok((dividend, None));
         }
         let (low, high, narrow) = match bits {
             16 => (Register::AX, Register::DX, Type::I16),
@@ -54,12 +53,11 @@ impl LiftCtx<'_, '_> {
         let high_view = self.gpr(high)?;
         let low = self.state.read_gpr(self.block, self.source, low_view)?;
         let high = self.state.read_gpr(self.block, self.source, high_view)?;
-        let quotient_fits = false;
         let high_wide = self.widen(high, narrow, wide, Signedness::Unsigned)?;
         if bits == 64 {
             // The 128-bit dividend cannot be formed. The caller decides
             // whether the upper half permits scalar host division.
-            return Ok((low, Some(high_wide), false));
+            return Ok((low, Some(high_wide)));
         }
         let low_wide = self.widen(low, narrow, wide, Signedness::Unsigned)?;
         let shift = self.block.immediate(self.source, wide, u64::from(bits))?;
@@ -76,7 +74,7 @@ impl LiftCtx<'_, '_> {
             }
             Signedness::Unsigned => dividend,
         };
-        Ok((dividend, None, quotient_fits))
+        Ok((dividend, None))
     }
 
     /// Whether the quotient does not fit `bits`, which x86 reports as #DE.
@@ -222,7 +220,7 @@ impl LiftCtx<'_, '_> {
         let wide = Type::I64;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
 
-        let (dividend, upper, quotient_fits) = self.divide_dividend(bits, wide, signedness)?;
+        let (dividend, upper) = self.divide_dividend(bits, wide, signedness)?;
         let divisor_is_known_nonzero = self
             .block
             .immediate_value(divisor)
@@ -254,17 +252,15 @@ impl LiftCtx<'_, '_> {
                     self.is_zero(divisor, wide)?
                 };
                 if let Some(upper) = upper {
-                    let runtime = if bits == 64 && signedness == Signedness::Signed {
-                        self.signed_wide_runtime_condition(dividend, upper, divisor)?
-                    } else {
-                        self.is_nonzero(upper, wide)?
-                    };
+                    debug_assert_eq!(bits, 64);
+                    debug_assert_eq!(signedness, Signedness::Signed);
+                    let runtime = self.signed_wide_runtime_condition(dividend, upper, divisor)?;
                     fault = self.any(fault, runtime)?;
                 }
                 (results[0], results[1], fault, false)
             };
 
-        if bits != 64 && !quotient_fits {
+        if bits != 64 {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }
