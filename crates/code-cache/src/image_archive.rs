@@ -313,6 +313,20 @@ pub struct ImageArchive<'a> {
 
 impl<'a> ImageArchive<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ImageArchiveError> {
+        let archive = Self::open_served(bytes)?;
+        if Digest::hash(&bytes[HEADER_LEN..]) != Digest::new(archive.header.digest) {
+            return Err(ImageArchiveError::DigestMismatch);
+        }
+        archive.validate_entries()?;
+        Ok(archive)
+    }
+
+    /// Opens an immutable archive already checked by the cache service.
+    ///
+    /// Header and table bounds remain checked here. Individual entries are
+    /// checked when accessed, avoiding a full-file digest and an eager walk of
+    /// every entry in each client process.
+    pub fn open_served(bytes: &'a [u8]) -> Result<Self, ImageArchiveError> {
         let (header, _) =
             ArchiveHeader::ref_from_prefix(bytes).map_err(|_| ImageArchiveError::Truncated)?;
         if header.magic != MAGIC
@@ -331,9 +345,6 @@ impl<'a> ImageArchive<'a> {
         let total_len = to_usize(header.total_len.get())?;
         if total_len != bytes.len() {
             return Err(ImageArchiveError::InvalidHeader);
-        }
-        if Digest::hash(&bytes[HEADER_LEN..]) != Digest::new(header.digest) {
-            return Err(ImageArchiveError::DigestMismatch);
         }
         let table_len = checked_mul(entry_count, ENTRY_LEN)?;
         let table_end = checked_add(HEADER_LEN, table_len)?;
@@ -357,14 +368,20 @@ impl<'a> ImageArchive<'a> {
             header,
             entries,
         };
+        Ok(archive)
+    }
+
+    fn validate_entries(self) -> Result<(), ImageArchiveError> {
+        let code_offset = to_usize(self.header.code_offset.get())?;
+        let payload_offset = to_usize(self.header.payload_offset.get())?;
         let mut previous_key = None;
         let mut previous_code_end = code_offset;
         let mut previous_payload_end = payload_offset;
-        for entry in entries {
+        for entry in self.entries {
             if previous_key.is_some_and(|key| key >= entry.key) {
                 return Err(ImageArchiveError::InvalidEntry);
             }
-            let (code_end, payload_end) = archive.validate_entry(entry)?;
+            let (code_end, payload_end) = self.validate_entry(entry)?;
             if to_usize(entry.code_offset.get())? < previous_code_end
                 || to_usize(entry.relocation_offset.get())? < previous_payload_end
             {
@@ -374,7 +391,7 @@ impl<'a> ImageArchive<'a> {
             previous_code_end = code_end;
             previous_payload_end = payload_end;
         }
-        Ok(archive)
+        Ok(())
     }
 
     #[must_use]
@@ -403,7 +420,7 @@ impl<'a> ImageArchive<'a> {
             .binary_search_by(|entry| entry.key.as_slice().cmp(key))
             .ok()
             .map(|index| ImageArchiveEntry {
-                bytes: self.bytes,
+                archive: self,
                 entry: &self.entries[index],
             })
     }
@@ -413,7 +430,7 @@ impl<'a> ImageArchive<'a> {
             .iter()
             .map(|entry| {
                 ImageArchiveEntry {
-                    bytes: self.bytes,
+                    archive: self,
                     entry,
                 }
                 .layout()
@@ -460,7 +477,7 @@ impl<'a> ImageArchive<'a> {
             return Err(ImageArchiveError::InvalidEntry);
         }
         let item = ImageArchiveEntry {
-            bytes: self.bytes,
+            archive: self,
             entry,
         };
         let mut previous_relocation_end = 0_usize;
@@ -499,7 +516,7 @@ impl<'a> ImageArchive<'a> {
 
 #[derive(Copy, Clone, Debug)]
 pub struct ImageArchiveEntry<'a> {
-    bytes: &'a [u8],
+    archive: ImageArchive<'a>,
     entry: &'a ArchiveEntry,
 }
 
@@ -517,7 +534,8 @@ impl<'a> ImageArchiveEntry<'a> {
     pub fn code_bytes(self) -> Result<&'a [u8], ImageArchiveError> {
         let start = to_usize(self.entry.code_offset.get())?;
         let len = checked_mul(self.entry.code_words.get() as usize, size_of::<u32>())?;
-        self.bytes
+        self.archive
+            .bytes
             .get(start..checked_add(start, len)?)
             .ok_or(ImageArchiveError::InvalidEntry)
     }
@@ -529,6 +547,7 @@ impl<'a> ImageArchiveEntry<'a> {
             size_of::<ArchiveRelocation>(),
         )?;
         let bytes = self
+            .archive
             .bytes
             .get(start..checked_add(start, len)?)
             .ok_or(ImageArchiveError::InvalidEntry)?;
@@ -537,7 +556,8 @@ impl<'a> ImageArchiveEntry<'a> {
 
     pub fn metadata(self) -> Result<&'a [u8], ImageArchiveError> {
         let start = to_usize(self.entry.metadata_offset.get())?;
-        self.bytes
+        self.archive
+            .bytes
             .get(start..checked_add(start, self.entry.metadata_len.get() as usize)?)
             .ok_or(ImageArchiveError::InvalidEntry)
     }
@@ -545,11 +565,11 @@ impl<'a> ImageArchiveEntry<'a> {
     pub fn guest_code(self) -> Result<GuestCodeIter<'a>, ImageArchiveError> {
         let offset = to_usize(self.entry.guest_ranges_offset.get())?;
         let end = to_usize(self.entry.payload_end.get())?;
-        if offset > end || end > self.bytes.len() {
+        if offset > end || end > self.archive.bytes.len() {
             return Err(ImageArchiveError::InvalidEntry);
         }
         Ok(GuestCodeIter {
-            bytes: self.bytes,
+            bytes: self.archive.bytes,
             offset,
             end,
             remaining: self.entry.guest_range_count.get(),
@@ -587,6 +607,7 @@ impl<'a> ImageArchiveEntry<'a> {
     }
 
     pub fn layout(self) -> Result<ImageArchiveEntryLayout, ImageArchiveError> {
+        self.archive.validate_entry(self.entry)?;
         let code_start = to_usize(self.entry.code_offset.get())?;
         let code_len = checked_mul(self.entry.code_words.get() as usize, size_of::<u32>())?;
         let metadata_start = to_usize(self.entry.metadata_offset.get())?;
@@ -599,7 +620,7 @@ impl<'a> ImageArchiveEntry<'a> {
         let mut guest_code = Vec::with_capacity(self.entry.guest_range_count.get() as usize);
         for range in self.guest_code()? {
             let range = range?;
-            let offset = range.bytes.as_ptr() as usize - self.bytes.as_ptr() as usize;
+            let offset = range.bytes.as_ptr() as usize - self.archive.bytes.as_ptr() as usize;
             guest_code.push(ArchiveGuestCodeLocation {
                 rva: range.rva,
                 offset,
@@ -1009,6 +1030,28 @@ mod tests {
         assert!(matches!(
             ImageArchive::parse(&bytes),
             Err(ImageArchiveError::DigestMismatch)
+        ));
+    }
+
+    #[test]
+    fn served_archive_checks_selected_entry() {
+        let image = Digest::hash(b"image");
+        let key = key(image, 0x100);
+        let artifact = artifact(0x100, 1);
+        let mut builder = ImageArchiveBuilder::new(key.namespace.digest(), image);
+        must(builder.push(key, &artifact), "push");
+        let mut bytes = must(builder.finish(), "finish");
+        let (entry, _) = must(
+            ArchiveEntry::mut_from_prefix(&mut bytes[HEADER_LEN..]),
+            "entry header",
+        );
+        entry.code_offset = U64::new(HEADER_LEN as u64);
+
+        let archive = must(ImageArchive::open_served(&bytes), "open served archive");
+        let entry = must_some(archive.find(key.digest()), "find entry");
+        assert!(matches!(
+            entry.layout(),
+            Err(ImageArchiveError::InvalidEntry)
         ));
     }
 }

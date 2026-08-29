@@ -131,7 +131,8 @@ struct UnixLogOwner {
 struct UnixArchiveOwner {
     mapping: UnixExecutableMapping,
     code: Range<usize>,
-    entries: HashMap<Digest, ImageArchiveEntryLayout>,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    relocated: Mutex<HashSet<Digest>>,
 }
 
 #[derive(Debug)]
@@ -154,6 +155,46 @@ impl UnixExecutableMapping {
 
     fn as_ptr(&self) -> *const u8 {
         self.bytes().as_ptr()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    unsafe fn bytes_mut(&self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.as_ptr().cast_mut(), self.bytes().len()) }
+    }
+}
+
+impl UnixArchiveOwner {
+    fn prepare_entry(
+        &self,
+        key: Digest,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<ImageArchiveEntryLayout> {
+        let entry = ImageArchive::open_served(self.mapping.bytes())
+            .ok()?
+            .find(key)?
+            .layout()
+            .ok()?;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let mut relocated = self
+                .relocated
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !relocated.contains(&key) {
+                entry
+                    .apply_relocations(unsafe { self.mapping.bytes_mut() }, resolver)
+                    .ok()?;
+                let code = entry.code_range();
+                sync_instruction_visibility(
+                    self.mapping.as_ptr() as usize + code.start,
+                    code.len(),
+                );
+                relocated.insert(key);
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let _ = resolver;
+        Some(entry)
     }
 }
 
@@ -233,7 +274,7 @@ impl UnixConnector {
             .filter(|entry| entry.digest == archive.archive_digest)
             .and_then(|entry| entry.owner.upgrade())
         {
-            return mapped_entry(owner, key.digest());
+            return mapped_entry(owner, key.digest(), resolver);
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
@@ -245,28 +286,23 @@ impl UnixConnector {
             return None;
         }
         let mut mapping = unsafe { MmapOptions::new().len(length).map_copy(&file).ok()? };
-        if Digest::hash(&mapping) != archive.archive_digest {
-            return None;
-        }
-        let parsed = ImageArchive::parse(&mapping).ok()?;
+        let parsed = ImageArchive::open_served(&mapping).ok()?;
         if parsed.namespace() != key.namespace.digest() || parsed.image() != key.image {
             return None;
         }
         let code = parsed.code_range().ok()?;
-        let layouts = parsed.entry_layouts().ok()?;
-        for layout in &layouts {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for layout in parsed.entry_layouts().ok()? {
             layout.apply_relocations(&mut mapping, resolver).ok()?;
         }
         let mapping = finish_mapping(mapping)?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         sync_instruction_visibility(mapping.as_ptr() as usize + code.start, code.len());
-        let entries = layouts
-            .into_iter()
-            .map(|layout| (layout.key(), layout))
-            .collect();
         let owner = Arc::new(UnixArchiveOwner {
             mapping,
             code,
-            entries,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            relocated: Mutex::new(HashSet::new()),
         });
         self.archives
             .lock()
@@ -278,7 +314,7 @@ impl UnixConnector {
                     owner: Arc::downgrade(&owner),
                 },
             );
-        mapped_entry(owner, key.digest())
+        mapped_entry(owner, key.digest(), resolver)
     }
 
     fn map_log(
@@ -349,7 +385,7 @@ impl UnixConnector {
             .get(&map_key)?
             .owner
             .upgrade()?;
-        mapped_entry(owner, key.digest())
+        mapped_entry(owner, key.digest(), resolver)
     }
 
     fn find_log(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> Option<Vec<u8>> {
@@ -548,8 +584,12 @@ fn publish_queued(
     }
 }
 
-fn mapped_entry(owner: Arc<UnixArchiveOwner>, key: Digest) -> Option<Box<dyn MappedArtifact>> {
-    let entry = owner.entries.get(&key)?.clone();
+fn mapped_entry(
+    owner: Arc<UnixArchiveOwner>,
+    key: Digest,
+    resolver: &dyn RelocationResolver,
+) -> Option<Box<dyn MappedArtifact>> {
+    let entry = owner.prepare_entry(key, resolver)?;
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
     Some(Box::new(UnixMappedArtifact {
         owner,

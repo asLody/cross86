@@ -117,25 +117,17 @@ impl LinuxConnector {
         let mapping = ExecutableFileMap::map(fd, len);
         hostcalls::close_quietly(fd);
         let mapping = mapping?;
-        if Digest::hash(mapping.bytes()) != archive.archive_digest {
-            return None;
-        }
-        let (code, layouts) = {
-            let parsed = ImageArchive::parse(mapping.bytes()).ok()?;
+        let code = {
+            let parsed = ImageArchive::open_served(mapping.bytes()).ok()?;
             if parsed.namespace() != key.namespace.digest() || parsed.image() != key.image {
                 return None;
             }
-            (parsed.code_range().ok()?, parsed.entry_layouts().ok()?)
+            parsed.code_range().ok()?
         };
         mapping.make_executable()?;
-        let entries = layouts
-            .into_iter()
-            .map(|layout| (layout.key(), layout))
-            .collect();
         let owner = Arc::new(LinuxArchiveOwner {
             mapping,
             code,
-            entries,
             relocated: SpinMutex::new(BTreeSet::new()),
         });
         self.archives.lock().insert(
@@ -336,7 +328,6 @@ struct LinuxLogOwner {
 struct LinuxArchiveOwner {
     mapping: ExecutableFileMap,
     code: Range<usize>,
-    entries: BTreeMap<Digest, ImageArchiveEntryLayout>,
     relocated: SpinMutex<BTreeSet<Digest>>,
 }
 
@@ -346,7 +337,11 @@ impl LinuxArchiveOwner {
         key: Digest,
         resolver: &dyn RelocationResolver,
     ) -> Option<ImageArchiveEntryLayout> {
-        let entry = self.entries.get(&key)?.clone();
+        let entry = ImageArchive::open_served(self.mapping.bytes())
+            .ok()?
+            .find(key)?
+            .layout()
+            .ok()?;
         let mut relocated = self.relocated.lock();
         if !relocated.contains(&key) {
             entry
