@@ -7,7 +7,7 @@ use core::mem::offset_of;
 use core::num::NonZeroU64;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
@@ -15,7 +15,7 @@ use code_cache::{
     ProtocolError, RelocationResolver,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
-use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
+use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactExport, MappedArtifact};
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 use runtime::sync::SpinMutex;
 
@@ -26,7 +26,6 @@ const SOCK_STREAM: i32 = 1;
 const SOCK_CLOEXEC: i32 = 0x0008_0000;
 const MAX_BATCH_ARTIFACTS: usize = 1024;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PUBLICATION_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LinuxCodeCache {
@@ -66,7 +65,6 @@ struct LinuxConnector {
     logs: SpinMutex<BTreeMap<ArchiveMapKey, LogMapEntry>>,
     queried: SpinMutex<BTreeSet<ArchiveMapKey>>,
     service_usable: AtomicBool,
-    publication_bytes: AtomicUsize,
     queue: SpinMutex<PublicationQueue>,
 }
 
@@ -81,7 +79,6 @@ impl LinuxConnector {
             logs: SpinMutex::new(BTreeMap::new()),
             queried: SpinMutex::new(BTreeSet::new()),
             service_usable: AtomicBool::new(true),
-            publication_bytes: AtomicUsize::new(0),
             queue: SpinMutex::new(PublicationQueue::default()),
         })
     }
@@ -215,10 +212,15 @@ impl LinuxConnector {
 
     fn shutdown(&self) {
         let queued = self.queue.lock().take();
-        if queued.is_empty() {
-            return;
-        }
         publish_queued(&self.endpoint, &mut BTreeMap::new(), queued);
+    }
+
+    fn enqueue_content(&self, key: ArtifactKey, content: QueuedContent, byte_len: usize) {
+        self.queue.lock().push(QueuedArtifact {
+            key,
+            content,
+            byte_len,
+        });
     }
 }
 
@@ -228,7 +230,7 @@ impl ArtifactConnector for LinuxConnector {
     }
 
     fn accepts_miss(&self) -> bool {
-        self.publication_bytes.load(Ordering::Acquire) < MAX_PUBLICATION_BYTES
+        self.service_usable.load(Ordering::Acquire)
     }
 
     fn find_cached(
@@ -282,30 +284,12 @@ impl ArtifactConnector for LinuxConnector {
         let Some(len) = artifact.transport_len() else {
             return;
         };
-        if self
-            .publication_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current
-                    .checked_add(len)
-                    .filter(|next| *next <= MAX_PUBLICATION_BYTES)
-            })
-            .is_err()
-        {
-            return;
-        }
-        let mut queue = self.queue.lock();
-        queue.artifacts.push(QueuedArtifact {
-            key,
-            artifact,
-            byte_len: len,
-        });
-        queue.bytes = queue.bytes.saturating_add(len);
-        if queue.artifacts.len() < MAX_BATCH_ARTIFACTS && queue.bytes < MAX_BATCH_BYTES {
-            return;
-        }
-        let queued = queue.take();
-        drop(queue);
-        publish_queued(&self.endpoint, &mut BTreeMap::new(), queued);
+        self.enqueue_content(key, QueuedContent::Artifact(artifact), len);
+    }
+
+    fn enqueue_export(&self, key: ArtifactKey, export: Box<dyn ArtifactExport>) {
+        let len = export.estimated_len();
+        self.enqueue_content(key, QueuedContent::Export(export), len);
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
@@ -504,8 +488,14 @@ impl Drop for ExecutableFileMap {
 #[derive(Debug)]
 struct QueuedArtifact {
     key: ArtifactKey,
-    artifact: PortableArtifact,
+    content: QueuedContent,
     byte_len: usize,
+}
+
+#[derive(Debug)]
+enum QueuedContent {
+    Artifact(PortableArtifact),
+    Export(Box<dyn ArtifactExport>),
 }
 
 #[derive(Debug, Default)]
@@ -515,6 +505,11 @@ struct PublicationQueue {
 }
 
 impl PublicationQueue {
+    fn push(&mut self, artifact: QueuedArtifact) {
+        self.bytes = self.bytes.saturating_add(artifact.byte_len);
+        self.artifacts.push(artifact);
+    }
+
     fn take(&mut self) -> Vec<QueuedArtifact> {
         self.bytes = 0;
         core::mem::take(&mut self.artifacts)
@@ -652,7 +647,11 @@ fn publish_queued(
         let artifacts = queued
             .drain(..count)
             .filter_map(|queued| {
-                let artifact = queued.artifact.into_encoded()?;
+                let artifact = match queued.content {
+                    QueuedContent::Artifact(artifact) => artifact,
+                    QueuedContent::Export(export) => export.finish()?,
+                }
+                .into_encoded()?;
                 Some(BatchArtifact {
                     key: queued.key,
                     artifact_digest: Digest::hash(&artifact),
