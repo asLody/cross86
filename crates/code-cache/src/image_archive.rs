@@ -7,11 +7,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{
     Aarch64Artifact, ArtifactError, ArtifactKey, Digest, GuestCodeRange, Relocation,
-    RelocationBases, RelocationKind, RelocationTarget, VerifiedArtifact, VerifiedArtifactError,
+    RelocationBases, RelocationTarget, VerifiedArtifact, VerifiedArtifactError,
 };
 
 const MAGIC: [u8; 4] = *b"C86I";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const ARCH_AARCH64: u8 = 1;
 const HEADER_LEN: usize = size_of::<ArchiveHeader>();
 const ENTRY_LEN: usize = size_of::<ArchiveEntry>();
@@ -105,34 +105,29 @@ struct ArchiveEntry {
 #[derive(Copy, Clone, Debug, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 struct ArchiveRelocation {
     word_offset: U32,
-    kind: u8,
     target: u8,
     register: u8,
-    reserved: u8,
+    reserved: U16,
     value: U64,
 }
 
 impl ArchiveRelocation {
     fn from_relocation(relocation: Relocation) -> Self {
-        let (kind, register) = match relocation.kind {
-            RelocationKind::Aarch64MovWide64 { register } => (1, register),
-        };
         let (target, value) = match relocation.target {
             RelocationTarget::PrimaryImageOffset(offset) => (1, offset as u64),
             RelocationTarget::SharedCodeOffset(offset) => (3, u64::from(offset)),
         };
         Self {
             word_offset: U32::new(relocation.word_offset),
-            kind,
             target,
-            register,
-            reserved: 0,
+            register: relocation.register,
+            reserved: U16::new(0),
             value: U64::new(value),
         }
     }
 
     fn relocation(self) -> Result<Relocation, ImageArchiveError> {
-        if self.reserved != 0 || self.kind != 1 || self.register >= 31 {
+        if self.reserved.get() != 0 || self.register >= 31 {
             return Err(ImageArchiveError::InvalidEntry);
         }
         let target = match self.target {
@@ -144,9 +139,7 @@ impl ArchiveRelocation {
         };
         Ok(Relocation {
             word_offset: self.word_offset.get(),
-            kind: RelocationKind::Aarch64MovWide64 {
-                register: self.register,
-            },
+            register: self.register,
             target,
         })
     }
@@ -910,7 +903,7 @@ mod tests {
                 code_words: vec![0; 5],
                 relocations: vec![Relocation {
                     word_offset: 0,
-                    kind: RelocationKind::Aarch64MovWide64 { register: 9 },
+                    register: 9,
                     target: RelocationTarget::PrimaryImageOffset(
                         i64::try_from(rva).unwrap_or_else(|_| panic!("rva is too large")),
                     ),

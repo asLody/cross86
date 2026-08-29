@@ -4,7 +4,7 @@ use core::fmt;
 use crate::{Digest, MAX_PAYLOAD_LEN};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86P";
-const ARTIFACT_VERSION: u16 = 3;
+const ARTIFACT_VERSION: u16 = 4;
 const ARCH_AARCH64: u8 = 1;
 const HEADER_LEN: usize = 24;
 const RELOCATION_LEN: usize = 16;
@@ -142,13 +142,15 @@ impl Aarch64Artifact {
         for relocation in &self.relocations {
             let start = relocation.word_offset as usize;
             let end = start
-                .checked_add(relocation.kind.word_count())
+                .checked_add(MOV_WIDE_WORDS)
                 .ok_or(ArtifactError::InvalidRelocation)?;
             if start < previous_end || end > self.code_words.len() {
                 return Err(ArtifactError::InvalidRelocation);
             }
             previous_end = end;
-            relocation.kind.validate()?;
+            if relocation.register >= 31 {
+                return Err(ArtifactError::InvalidRelocation);
+            }
         }
         Ok(())
     }
@@ -157,27 +159,29 @@ impl Aarch64Artifact {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Relocation {
     pub word_offset: u32,
-    pub kind: RelocationKind,
+    pub register: u8,
     pub target: RelocationTarget,
 }
 
 impl Relocation {
     fn encode(self, output: &mut Vec<u8>) {
         output.extend_from_slice(&self.word_offset.to_le_bytes());
-        output.push(self.kind.code());
         output.push(self.target.code());
-        output.push(self.kind.register());
-        output.push(0);
+        output.push(self.register);
+        output.extend_from_slice(&[0; 2]);
         output.extend_from_slice(&self.target.value().to_le_bytes());
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, ArtifactError> {
-        if bytes.len() != RELOCATION_LEN || bytes[7] != 0 {
+        if bytes.len() != RELOCATION_LEN || bytes[6..8] != [0; 2] {
             return Err(ArtifactError::InvalidRelocation);
         }
         let word_offset = read_u32(bytes, 0)?;
-        let kind = RelocationKind::decode(bytes[4], bytes[6])?;
-        let target_kind = bytes[5];
+        let target_kind = bytes[4];
+        let register = bytes[5];
+        if register >= 31 {
+            return Err(ArtifactError::InvalidRelocation);
+        }
         let value = read_u64(bytes, 8)?;
         let target = match target_kind {
             1 => RelocationTarget::PrimaryImageOffset(value as i64),
@@ -186,7 +190,7 @@ impl Relocation {
         };
         Ok(Self {
             word_offset,
-            kind,
+            register,
             target,
         })
     }
@@ -194,58 +198,12 @@ impl Relocation {
     pub(crate) fn apply(self, words: &mut [u32], address: u64) -> Result<(), ArtifactError> {
         let start = self.word_offset as usize;
         let end = start
-            .checked_add(self.kind.word_count())
+            .checked_add(MOV_WIDE_WORDS)
             .ok_or(ArtifactError::InvalidRelocation)?;
         let slot = words
             .get_mut(start..end)
             .ok_or(ArtifactError::InvalidRelocation)?;
-        match self.kind {
-            RelocationKind::Aarch64MovWide64 { register } => {
-                encode_mov_wide_slot(slot, register, address)
-            }
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum RelocationKind {
-    Aarch64MovWide64 { register: u8 },
-}
-
-impl RelocationKind {
-    const fn code(self) -> u8 {
-        match self {
-            Self::Aarch64MovWide64 { .. } => 1,
-        }
-    }
-
-    const fn register(self) -> u8 {
-        match self {
-            Self::Aarch64MovWide64 { register } => register,
-        }
-    }
-
-    const fn word_count(self) -> usize {
-        match self {
-            Self::Aarch64MovWide64 { .. } => MOV_WIDE_WORDS,
-        }
-    }
-
-    fn validate(self) -> Result<(), ArtifactError> {
-        if self.register() < 31 {
-            Ok(())
-        } else {
-            Err(ArtifactError::InvalidRelocation)
-        }
-    }
-
-    fn decode(code: u8, register: u8) -> Result<Self, ArtifactError> {
-        let kind = match code {
-            1 => Self::Aarch64MovWide64 { register },
-            _ => return Err(ArtifactError::InvalidRelocation),
-        };
-        kind.validate()?;
-        Ok(kind)
+        encode_mov_wide_slot(slot, self.register, address)
     }
 }
 
@@ -389,12 +347,12 @@ mod tests {
         let relocations = vec![
             Relocation {
                 word_offset: 0,
-                kind: RelocationKind::Aarch64MovWide64 { register: 9 },
+                register: 9,
                 target: RelocationTarget::PrimaryImageOffset(-0x1234),
             },
             Relocation {
                 word_offset: 4,
-                kind: RelocationKind::Aarch64MovWide64 { register: 11 },
+                register: 11,
                 target: RelocationTarget::SharedCodeOffset(0x90),
             },
         ];
@@ -460,10 +418,10 @@ mod tests {
     fn rejects_unknown_version() {
         let (artifact, _) = artifact();
         let mut encoded = artifact.encode().unwrap_or_default();
-        encoded[4..6].copy_from_slice(&4_u16.to_le_bytes());
+        encoded[4..6].copy_from_slice(&5_u16.to_le_bytes());
         assert!(matches!(
             Aarch64Artifact::decode(&encoded),
-            Err(ArtifactError::UnsupportedVersion(4))
+            Err(ArtifactError::UnsupportedVersion(5))
         ));
     }
 }

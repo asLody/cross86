@@ -4,9 +4,7 @@ use aarch64_codegen::{
     CodeBufferState, CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledSourceMap,
     CompiledStatepoint, RecoveryImmediate,
 };
-use code_cache::{
-    Aarch64Artifact, ArtifactError, Relocation, RelocationBases, RelocationKind, RelocationTarget,
-};
+use code_cache::{Aarch64Artifact, ArtifactError, Relocation, RelocationBases, RelocationTarget};
 
 use runtime::code::{CodeVersion, EntrypointTemplate, MappedCode};
 use runtime::compile::{CodeImage, CompileOutput};
@@ -216,9 +214,7 @@ impl Aarch64CompileOutput {
                 )?;
                 Ok(Relocation {
                     word_offset: relocation.word_offset,
-                    kind: RelocationKind::Aarch64MovWide64 {
-                        register: relocation.register,
-                    },
+                    register: relocation.register,
                     target: RelocationTarget::PrimaryImageOffset(offset),
                 })
             })
