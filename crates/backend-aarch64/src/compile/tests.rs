@@ -362,6 +362,16 @@ fn gather_with_known_full_mask_omits_lane_tests() {
 
     assert_eq!(lane_tests(&full_mask), 0);
     assert_eq!(lane_tests(&dynamic_mask), 8);
+    const VECTOR_REGISTERS: u32 = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let compare_equal = enc::cmeq_vec(1, 2, 0, 0, 0) & !VECTOR_REGISTERS;
+    assert_eq!(
+        full_mask
+            .code_words()
+            .iter()
+            .filter(|word| **word & !VECTOR_REGISTERS == compare_equal)
+            .count(),
+        1
+    );
 }
 
 #[test]
