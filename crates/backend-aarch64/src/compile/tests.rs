@@ -1232,6 +1232,32 @@ fn fast_vector_fp_avoids_exact_status_reconstruction() {
 }
 
 #[test]
+fn fast_vector_fp_to_signed_uses_host_range_handling() {
+    let bytes = [
+        0xc4, 0x41, 0x7d, 0x5b, 0xc9, // vcvtps2dq ymm9,ymm9
+        0xc3, // ret
+    ];
+    let request = CompileRequest::new(0x1000);
+    let fast = compile_with(
+        &bytes,
+        request,
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    let exact = compile_with(
+        &bytes,
+        request,
+        HostFeatures::empty(),
+        TranslationOptions {
+            fp_accuracy: FpAccuracy::Exact,
+            ..TranslationOptions::default()
+        },
+    );
+
+    assert!(fast.code_words().len() * 2 < exact.code_words().len());
+}
+
+#[test]
 fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
     let bytes = [
         0xf2, 0x48, 0x0f, 0x2c, 0xc0, // cvttsd2si rax,xmm0

@@ -921,6 +921,13 @@ impl LowerCtx<'_, '_, '_> {
             }
         }
 
+        if self.emitter.config.fp_exception_mask.is_none() {
+            jit!(self.writer();
+                fcvtzs V(dst.index()).s4, V(rounded.index()).s4
+            )?;
+            return Ok(());
+        }
+
         let mask = self.vector_scratch.take()?;
         let bits = self.scratch.take()?;
         emit_constant(self.writer(), Width::W32, bits, 0x4f00_0000)?;
