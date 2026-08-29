@@ -324,6 +324,13 @@ pub(crate) struct FdMapping {
     pub(crate) name: Option<String>,
 }
 
+fn closest_code_anchor(anchors: &[u64], projected: u64) -> Option<u64> {
+    anchors
+        .iter()
+        .copied()
+        .min_by_key(|anchor| (anchor.abs_diff(projected), *anchor))
+}
+
 impl GuestMemoryMap {
     fn validate_regions(&self) {
         #[cfg(not(debug_assertions))]
@@ -1938,12 +1945,24 @@ impl GuestMemoryMap {
             return None;
         }
         let file = region.file_identity?;
-        let base = region.guest_start.checked_sub(region.file_offset)?;
+        let anchors = self
+            .regions
+            .values()
+            .filter(|candidate| candidate.file_identity == Some(file) && candidate.file_offset == 0)
+            .map(|candidate| candidate.guest_start)
+            .collect::<Vec<_>>();
+        let projected_base = region.guest_start.checked_sub(region.file_offset)?;
+        let base = closest_code_anchor(&anchors, projected_base).unwrap_or(projected_base);
         let mut end = region.guest_end();
         for candidate in self.regions.values() {
-            if candidate.file_identity == Some(file)
-                && candidate.guest_start.checked_sub(candidate.file_offset) == Some(base)
-            {
+            if candidate.file_identity != Some(file) {
+                continue;
+            }
+            let Some(candidate_base) = candidate.guest_start.checked_sub(candidate.file_offset)
+            else {
+                continue;
+            };
+            if closest_code_anchor(&anchors, candidate_base).unwrap_or(candidate_base) == base {
                 end = end.max(candidate.guest_end());
             }
         }
@@ -3938,7 +3957,7 @@ mod tests {
             .unwrap_or_else(|errno| panic!("memfd_create failed: {errno}"));
         hostcalls::ftruncate(
             fd,
-            i64::try_from(page_size * 3).unwrap_or_else(|_| panic!("file size overflow")),
+            i64::try_from(page_size * 8).unwrap_or_else(|_| panic!("file size overflow")),
         )
         .unwrap_or_else(|errno| panic!("ftruncate failed: {errno}"));
 
@@ -3947,38 +3966,48 @@ mod tests {
                 Some(base),
                 page_size,
                 page_size,
-                MappingPerms::READ | MappingPerms::EXEC,
+                MappingPerms::READ,
                 fd,
                 0,
-                Some("code".to_owned()),
+                Some("headers".to_owned()),
             )
             .unwrap_or_else(|err| panic!("map_file_backed_fd failed: {err}"));
+            map.map_file_backed_fd(
+                Some(base + page_size * 3),
+                page_size,
+                page_size,
+                MappingPerms::READ | MappingPerms::EXEC,
+                fd,
+                i64::try_from(page_size * 2).unwrap_or_else(|_| panic!("offset overflow")),
+                Some("code".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map code failed: {err}"));
+            map.map_file_backed_fd(
+                Some(base + page_size * 6),
+                page_size,
+                page_size,
+                MappingPerms::READ,
+                fd,
+                i64::try_from(page_size * 4).unwrap_or_else(|_| panic!("offset overflow")),
+                Some("data".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map data failed: {err}"));
         }
-        map.map_file_backed_fd(
-            Some(0x4100_0000 + page_size),
-            page_size,
-            page_size,
-            MappingPerms::READ,
-            fd,
-            i64::try_from(page_size).unwrap_or_else(|_| panic!("page size overflow")),
-            Some("data".to_owned()),
-        )
-        .unwrap_or_else(|err| panic!("map data failed: {err}"));
 
         let first = map
-            .code_image(0x4100_0010)
+            .code_image(0x4100_0000 + page_size * 3 + 0x10)
             .unwrap_or_else(|| panic!("first code image is missing"));
         let second = map
-            .code_image(0x5100_0010)
+            .code_image(0x5100_0000 + page_size * 3 + 0x10)
             .unwrap_or_else(|| panic!("second code image is missing"));
         assert_eq!(first.id, second.id);
         assert_eq!(
             (first.base, first.end),
-            (0x4100_0000, 0x4100_0000 + page_size * 2)
+            (0x4100_0000, 0x4100_0000 + page_size * 7)
         );
         assert_eq!(
             (second.base, second.end),
-            (0x5100_0000, 0x5100_0000 + page_size)
+            (0x5100_0000, 0x5100_0000 + page_size * 7)
         );
 
         hostcalls::close(fd).unwrap_or_else(|errno| panic!("close failed: {errno}"));
