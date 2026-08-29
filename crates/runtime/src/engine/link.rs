@@ -210,7 +210,9 @@ where
         let Some(link_entry) = snapshot.lookup_direct_link_target(key) else {
             return 0;
         };
-        debug_assert_eq!(block, link_entry.block);
+        if block != link_entry.block {
+            return 0;
+        }
         let Some(link) = LinkTarget::from_block(block, exit_tag == ExitTag::Call) else {
             return 0;
         };
