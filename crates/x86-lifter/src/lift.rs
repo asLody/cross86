@@ -9,7 +9,7 @@ mod operand;
 mod source;
 mod state;
 
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 
 use aarch64_ir::BufferPool;
 use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuilder};
@@ -105,7 +105,8 @@ pub fn lift_pooled_timed(
         .iter()
         .position(|block| block.is_primary())
         .unwrap_or(0);
-    let mut interrupt_blocks = vec![false; blocks.len()];
+    let mut interrupt_blocks = pool.take_flags();
+    interrupt_blocks.resize(blocks.len(), false);
     if options.interrupt_polling {
         if let Some(primary) = interrupt_blocks.get_mut(primary_index) {
             *primary = true;
@@ -118,14 +119,18 @@ pub fn lift_pooled_timed(
         cfg.mark_backedge_targets(&mut interrupt_blocks);
     }
     let cfg_at = read_counter(timer);
-    let predecessor_counts = predecessor_counts(cfg.flows(), blocks.len());
+    let mut predecessor_counts = pool.take_shorts();
+    predecessor_counts.resize(blocks.len(), 0);
+    fill_predecessor_counts(cfg.flows(), &mut predecessor_counts);
     let mut entry_flags = vec![None; blocks.len()];
-    let mut entry_ymm_zero = vec![0_u16; blocks.len()];
+    let mut entry_ymm_zero = pool.take_shorts();
+    entry_ymm_zero.resize(blocks.len(), 0);
 
     let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
     let state_layout = GuestStateLayout::new(mode);
     let entry = builder.entry();
-    let mut body_blocks = Vec::with_capacity(blocks.len());
+    let mut body_blocks = pool.take_blocks();
+    body_blocks.reserve(blocks.len());
     for index in 0..blocks.len() {
         body_blocks.push(if index == primary_index {
             entry
@@ -310,6 +315,10 @@ pub fn lift_pooled_timed(
 
     let ir = builder.finish()?;
     let finished_at = read_counter(timer);
+    pool.give_flags(interrupt_blocks);
+    pool.give_shorts(predecessor_counts);
+    pool.give_shorts(entry_ymm_zero);
+    pool.give_blocks(body_blocks);
     Ok((
         ir,
         LiftTiming {
@@ -341,20 +350,18 @@ fn prepare_instruction(
     Ok(())
 }
 
-fn predecessor_counts(flows: &[Flow], block_count: usize) -> Vec<u16> {
-    let mut counts = vec![0_u16; block_count];
+fn fill_predecessor_counts(flows: &[Flow], counts: &mut [u16]) {
     for flow in flows {
         match *flow {
-            Flow::Jump { target, .. } => count_predecessor(target, &mut counts),
+            Flow::Jump { target, .. } => count_predecessor(target, counts),
             Flow::Branch { taken, skipped } => {
-                count_predecessor(taken, &mut counts);
+                count_predecessor(taken, counts);
                 if !same_block(taken, skipped) {
-                    count_predecessor(skipped, &mut counts);
+                    count_predecessor(skipped, counts);
                 }
             }
         }
     }
-    counts
 }
 
 fn count_predecessor(target: Target, counts: &mut [u16]) {

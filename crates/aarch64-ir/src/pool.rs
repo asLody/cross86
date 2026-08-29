@@ -75,6 +75,7 @@ pools! {
     (value_slots, take_value_slots, give_value_slots, Option<ValueId>),
     (values, take_values, give_values, ValueId),
     (indices, take_indices, give_indices, u32),
+    (shorts, take_shorts, give_shorts, u16),
     (bytes, take_bytes, give_bytes, u8),
     (words, take_words, give_words, usize),
     (flags, take_flags, give_flags, bool),
