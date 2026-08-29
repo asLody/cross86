@@ -18,6 +18,8 @@ use super::atomic::AtomicSite;
 use super::tso::{TsoRole, TsoSite};
 use super::{FaultAction, HostFaultKind};
 
+// This is the lookup bucket granularity, not the host VM page size. A larger
+// host page simply contributes entries to several adjacent buckets.
 const PAGE_SHIFT: u32 = 12;
 const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const BUCKET_COUNT: usize = 4096;
