@@ -455,10 +455,6 @@ fn collect_unity_ordered_range(range: AddressRange, code: &mut [u8], accesses: &
     }
 }
 
-fn collect_unity_ordered_accesses(start: u64, code: &[u8], accesses: &mut Vec<u64>) {
-    let _ = collect_unity_ordered_chunk(start, code, code.len(), accesses);
-}
-
 fn collect_unity_ordered_chunk(
     start: u64,
     code: &[u8],
@@ -754,6 +750,7 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use iced_x86::{Decoder, DecoderOptions};
 
