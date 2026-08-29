@@ -1053,8 +1053,16 @@ fn shifted_binary(
 }
 
 fn extends(smaller: Option<Type>, larger: Option<Type>) -> bool {
+    let (Some(smaller), Some(larger)) = (smaller, larger) else {
+        return false;
+    };
+    if !(smaller.is_integer() || smaller.is_address())
+        || !(larger.is_integer() || larger.is_address())
+    {
+        return false;
+    }
     matches!(
-        (smaller.and_then(Type::bit_width), larger.and_then(Type::bit_width)),
+        (smaller.bit_width(), larger.bit_width()),
         (Some(small), Some(large)) if small < large
     )
 }
@@ -1407,7 +1415,7 @@ fn string_compare(
 
 #[cfg(test)]
 mod tests {
-    use super::{Type, extract, insert};
+    use super::{Type, extends, extract, insert};
 
     #[test]
     fn integer_fields_use_byte_offsets() {
@@ -1420,5 +1428,15 @@ mod tests {
             Some(Type::I64),
             7
         ));
+    }
+
+    #[test]
+    fn scalar_resize_stays_in_the_gpr_register_file() {
+        assert!(extends(Some(Type::I32), Some(Type::I64)));
+        assert!(extends(Some(Type::I32), Some(Type::Address64)));
+        assert!(extends(Some(Type::Address32), Some(Type::I64)));
+        assert!(!extends(Some(Type::F32), Some(Type::I64)));
+        assert!(!extends(Some(Type::F32), Some(Type::F64)));
+        assert!(!extends(Some(Type::F64), Some(Type::V128)));
     }
 }
