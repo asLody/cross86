@@ -20,6 +20,7 @@ macro_rules! define_telemetry {
             }
         }
 
+        #[cfg(test)]
         const TELEMETRY_WORDS: usize = 1 + [$(stringify!($field)),+].len();
     };
 }
