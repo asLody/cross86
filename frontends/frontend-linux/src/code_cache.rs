@@ -440,10 +440,12 @@ impl ExecutableFileMap {
     }
 
     fn make_executable(&self) -> Option<()> {
+        // Link branches and veneers are patched in this private mapping after
+        // publication. Keep it writable just like the Linux JIT code heap.
         hostcalls::mprotect(
             self.address.as_ptr().cast(),
             self.len,
-            abi::PROT_READ | abi::PROT_EXEC,
+            abi::PROT_READ | abi::PROT_WRITE | abi::PROT_EXEC,
         )
         .ok()
     }
