@@ -10,6 +10,7 @@ targets="${CROSS86_CACHE_BENCH_TARGETS:-}"
 samples="${CROSS86_CACHE_BENCH_SAMPLES:-5}"
 guest_cpu="${CROSS86_CACHE_BENCH_GUEST_CPU:-7}"
 service_cpu="${CROSS86_CACHE_BENCH_SERVICE_CPU:-6}"
+race_cpus="${CROSS86_CACHE_BENCH_RACE_CPUS:-2,3,4,7}"
 output="$root/target/windows-arm64ec-bench/code-cache-bench.exe"
 remote_dir='C:\cross86-cache-bench'
 remote_exe="$remote_dir\code-cache-bench.exe"
@@ -56,7 +57,8 @@ clear_cache() {
 run_case() {
     local label="$1"
     local config="$2"
-    remote "label='$label' config='$config' exe='$remote_exe' scenario='$scenario' targets='$targets' wine='$wine' guest_cpu='$guest_cpu' bash -s" <<'REMOTE'
+    local cpu="${3:-$guest_cpu}"
+    remote "label='$label' config='$config' exe='$remote_exe' scenario='$scenario' targets='$targets' wine='$wine' guest_cpu='$cpu' bash -s" <<'REMOTE'
 set -euo pipefail
 begin="$(date +%s%N)"
 result="$(mktemp)"
@@ -120,8 +122,33 @@ run_compare() {
     done
 }
 
+run_race() {
+    clear_cache
+    start_service
+    local work
+    work="$(mktemp -d)"
+    local -a cpus
+    IFS=',' read -r -a cpus <<<"$race_cpus"
+    local pids=()
+    for index in "${!cpus[@]}"; do
+        run_case "race-$((index + 1))" "$config_on" "${cpus[index]}" \
+            >"$work/$index.json" &
+        pids+=("$!")
+    done
+    local status=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    for index in "${!cpus[@]}"; do
+        cat "$work/$index.json"
+    done
+    rm -rf "$work"
+    (( status == 0 )) || return "$status"
+    run_case hot-after-race "$config_on"
+}
+
 usage() {
-    echo "usage: $0 {build|push|off|cold|hot|compare|all|clear}"
+    echo "usage: $0 {build|push|off|cold|hot|compare|race|all|clear}"
 }
 
 case "${1:-}" in
@@ -131,6 +158,7 @@ case "${1:-}" in
     cold) run_cold ;;
     hot) run_hot ;;
     compare) run_compare ;;
+    race) run_race ;;
     all) run_off; run_cold; run_hot ;;
     clear) clear_cache ;;
     *) usage; exit 2 ;;
