@@ -594,6 +594,21 @@ fn start_worker(connector: Arc<LinuxConnector>) -> Result<(), i32> {
 
 unsafe extern "C" fn cache_worker_entry(context: *mut c_void) -> ! {
     let connector = unsafe { Arc::from_raw(context.cast::<LinuxConnector>()) };
+    let mask = u64::MAX;
+    if hostcalls::rt_sigprocmask(
+        abi::SIG_SETMASK,
+        &raw const mask,
+        ptr::null_mut(),
+        core::mem::size_of::<u64>(),
+    )
+    .is_err()
+    {
+        connector
+            .worker_state
+            .store(WORKER_EXITED, Ordering::Release);
+        let _ = hostcalls::futex_wake_all(connector.worker_state.as_ptr());
+        hostcalls::exit_thread(0);
+    }
     connector.run_worker()
 }
 
