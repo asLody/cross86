@@ -4,6 +4,7 @@
 ))]
 use core::arch::asm;
 use core::ptr;
+use core::sync::atomic::AtomicUsize;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use core::sync::atomic::{AtomicU8, Ordering};
 #[cfg(all(
@@ -160,6 +161,17 @@ fn protect_guard_page(_addr: usize, _len: usize) {}
 // ---------------------------------------------------------------------------
 
 fn page_size() -> usize {
+    static CACHED: AtomicUsize = AtomicUsize::new(0);
+    let cached = CACHED.load(core::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let detected = detect_page_size();
+    CACHED.store(detected, core::sync::atomic::Ordering::Relaxed);
+    detected
+}
+
+fn detect_page_size() -> usize {
     #[cfg(unix)]
     {
         let size = unsafe {
