@@ -436,6 +436,7 @@ impl<'a> BlockBuilder<'a, Open> {
     ) -> Result<Results<R>, BuildError> {
         #[cfg(debug_assertions)]
         self.validate_append(opcode, Some(source), &operands, &result_types)?;
+        let aux = immediate_aux(opcode, &result_types, aux);
 
         if R == 1
             && canonical_result_opcode(opcode)
@@ -1045,6 +1046,7 @@ impl<'a> BlockBuilder<'a, Open> {
         result_types: &[Type],
         aux: u64,
     ) -> Result<AppendedValues, BuildError> {
+        let aux = immediate_aux(opcode, result_types, aux);
         let result_count = result_types.len() as u8;
         let inst = self
             .owner
@@ -1446,6 +1448,16 @@ fn truncate_to(value: u64, ty: Type) -> u64 {
     }
 }
 
+fn immediate_aux(opcode: Opcode, result_types: &[Type], aux: u64) -> u64 {
+    if opcode == Opcode::Immediate
+        && let Some(&ty) = result_types.first()
+    {
+        truncate_to(aux, ty)
+    } else {
+        aux
+    }
+}
+
 fn sign_extend_from(value: u64, from: Type, to: Type) -> u64 {
     let Some(bits) = from.bit_width() else {
         return truncate_to(value, to);
@@ -1629,6 +1641,54 @@ mod immediate_tests {
             .unwrap_or_else(|error| panic!("immediate must build: {error:?}"));
 
         assert_ne!(word, quad);
+    }
+
+    #[test]
+    fn truncates_immediates_before_caching_and_branch_folding() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let wrapped = block
+            .immediate(source, Type::I8, 0x100)
+            .unwrap_or_else(|error| panic!("wrapped immediate must build: {error:?}"));
+        let zero = block
+            .immediate(source, Type::I8, 0)
+            .unwrap_or_else(|error| panic!("zero must build: {error:?}"));
+
+        assert_eq!(wrapped, zero);
+        assert_eq!(block.immediate_value(wrapped), Some(0));
+
+        block
+            .branch_targets(
+                Some(source),
+                wrapped,
+                crate::BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x2000),
+                },
+                crate::BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x3000),
+                },
+            )
+            .unwrap_or_else(|error| panic!("entry must seal: {error:?}"));
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let condition = superblock
+            .block(entry)
+            .and_then(|block| block.terminator())
+            .and_then(|terminator| match terminator.kind() {
+                TerminatorKind::Branch { condition, .. } => Some(condition),
+                _ => None,
+            });
+        assert_eq!(condition, Some(crate::BranchCondition::Constant(false)));
     }
 }
 
