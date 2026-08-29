@@ -5,6 +5,9 @@ use aarch64_ir::{
 use iced_x86::Register;
 
 use crate::LiftError;
+
+pub(super) const FS_BASE_DIRTY: u64 = 1 << 0;
+pub(super) const GS_BASE_DIRTY: u64 = 1 << 1;
 use crate::gpr::{GprView, GprWrite};
 use crate::lift::flags::FlagState;
 use crate::vector::VectorView;

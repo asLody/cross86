@@ -4,6 +4,7 @@ use iced_x86::Register;
 use crate::{LegacyAdjustSem, LiftError};
 
 use super::super::context::LiftCtx;
+use super::{RFLAGS_AF_BIT, RFLAGS_CF_BIT, RFLAGS_PF_BIT, RFLAGS_SF_BIT, RFLAGS_ZF_BIT};
 
 #[derive(Copy, Clone)]
 enum Direction {
@@ -200,20 +201,20 @@ impl LiftCtx<'_, '_> {
             let pf = self
                 .block
                 .parity(self.source, result, ParityControl::new(true, true))?;
-            word = self.insert_flag(word, pf, 2)?;
-            word = self.insert_flag(word, zf, 6)?;
-            word = self.insert_flag(word, sf, 7)?;
+            word = self.insert_flag(word, pf, RFLAGS_PF_BIT)?;
+            word = self.insert_flag(word, zf, RFLAGS_ZF_BIT)?;
+            word = self.insert_flag(word, sf, RFLAGS_SF_BIT)?;
             mask = mask
                 .union(FlagMask::PF)
                 .union(FlagMask::ZF)
                 .union(FlagMask::SF);
         }
         if let Some(carry) = flags.carry {
-            word = self.insert_flag(word, carry, 0)?;
+            word = self.insert_flag(word, carry, RFLAGS_CF_BIT)?;
             mask = mask.union(FlagMask::CF);
         }
         if let Some(auxiliary) = flags.auxiliary {
-            word = self.insert_flag(word, auxiliary, 4)?;
+            word = self.insert_flag(word, auxiliary, RFLAGS_AF_BIT)?;
             mask = mask.union(FlagMask::AF);
         }
 

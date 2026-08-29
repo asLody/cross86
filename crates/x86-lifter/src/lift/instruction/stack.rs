@@ -6,8 +6,9 @@ use crate::gpr::GprView;
 
 use super::super::context::LiftCtx;
 use super::super::operand::access_size;
+use super::super::state::{FS_BASE_DIRTY, GS_BASE_DIRTY};
+use super::RFLAGS_DF_BIT;
 
-const RFLAGS_DF_BIT: u64 = 10;
 const RFLAGS_USER_POP_MASK: u64 = (1 << 8) | (1 << 14) | (1 << 18) | (1 << 21);
 const RFLAGS_USER_POP_MASK16: u64 = RFLAGS_USER_POP_MASK & u16::MAX as u64;
 const DIRECTION_STEP_FORWARD: u64 = 0x0804_0201;
@@ -110,8 +111,8 @@ impl LiftCtx<'_, '_> {
         self.state
             .set_segment_selector(self.block, semantic.slot(), selector)?;
         let dirty = match semantic.slot() {
-            StateSlot::Fs => 1,
-            StateSlot::Gs => 2,
+            StateSlot::Fs => FS_BASE_DIRTY,
+            StateSlot::Gs => GS_BASE_DIRTY,
             _ => return Ok(()),
         };
         let dirty = self.block.immediate(self.source, Type::I8, dirty)?;

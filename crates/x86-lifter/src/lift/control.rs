@@ -11,7 +11,7 @@ use super::cfg::{SyscallMechanism, Transfer};
 use super::context::LiftCtx;
 use super::input::is_near_branch;
 use super::operand::{access_size, address_constant};
-use super::state::segment_slot;
+use super::state::{FS_BASE_DIRTY, GS_BASE_DIRTY, segment_slot};
 
 impl LiftCtx<'_, '_> {
     /// Assembles the dividend, returning the upper half when the complete
@@ -418,8 +418,8 @@ impl LiftCtx<'_, '_> {
         self.state
             .set_segment_selector(self.block, slot, selector)?;
         let dirty = match slot {
-            StateSlot::Fs => 1,
-            StateSlot::Gs => 2,
+            StateSlot::Fs => FS_BASE_DIRTY,
+            StateSlot::Gs => GS_BASE_DIRTY,
             _ => return Ok(()),
         };
         let dirty = self.block.immediate(self.source, Type::I8, dirty)?;

@@ -16,6 +16,13 @@ mod string;
 mod vector;
 mod x87;
 
+const RFLAGS_CF_BIT: u64 = 0;
+const RFLAGS_PF_BIT: u64 = 2;
+const RFLAGS_AF_BIT: u64 = 4;
+const RFLAGS_ZF_BIT: u64 = 6;
+const RFLAGS_SF_BIT: u64 = 7;
+const RFLAGS_DF_BIT: u64 = 10;
+
 pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
     ctx.check_simd_alignment()?;
     if ctx.deliver_pending_x87_exceptions && crate::support::delivers_pending_x87(ctx.inst) {
