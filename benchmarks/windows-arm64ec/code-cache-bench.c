@@ -22,6 +22,12 @@ enum {
     BRANCH_COUNT = 4096,
     CALL_BYTES = 64,
     CALL_COUNT = 4096,
+    FAULT_BYTES = 64,
+    FAULT_COUNT = 256,
+    FAULT_OFFSET = 3,
+    FAULT_LENGTH = 3,
+    FAULT_DIV_OFFSET = 10,
+    FAULT_CALL_OFFSET = 11,
     MIXED_COUNT = TINY_COUNT + SMALL_COUNT + MEDIUM_COUNT + HEAVY_COUNT +
                   MEMORY_COUNT + BRANCH_COUNT + CALL_COUNT,
 };
@@ -36,6 +42,10 @@ extern const unsigned char code_cache_bench_pressure[];
 extern const unsigned char code_cache_bench_memory[];
 extern const unsigned char code_cache_bench_branch[];
 extern const unsigned char code_cache_bench_call[];
+extern const unsigned char code_cache_bench_fault[];
+extern const unsigned char code_cache_bench_fault_store[];
+extern const unsigned char code_cache_bench_fault_div[];
+extern const unsigned char code_cache_bench_fault_call[];
 
 typedef uint32_t (*target_fn)(void);
 
@@ -64,11 +74,47 @@ static const Scenario scenarios[] = {
     {"memory", code_cache_bench_memory, MEMORY_BYTES, MEMORY_COUNT},
     {"branch", code_cache_bench_branch, BRANCH_BYTES, BRANCH_COUNT},
     {"call", code_cache_bench_call, CALL_BYTES, CALL_COUNT},
+    {"fault-load", code_cache_bench_fault, FAULT_BYTES, FAULT_COUNT},
+    {"fault-store", code_cache_bench_fault_store, FAULT_BYTES, FAULT_COUNT},
+    {"fault-div", code_cache_bench_fault_div, FAULT_BYTES, FAULT_COUNT},
+    {"fault-call", code_cache_bench_fault_call, FAULT_BYTES, FAULT_COUNT},
     {"mixed", NULL, 0, MIXED_COUNT},
     {"pressure", code_cache_bench_pressure, PRESSURE_BYTES, PRESSURE_COUNT},
 };
 
 static target_fn mixed_target_storage[MIXED_COUNT];
+
+static int resume_fault(CONTEXT *context, uintptr_t rip, const unsigned char *entries,
+                        uint32_t offset) {
+    const uintptr_t start = (uintptr_t)entries;
+    const uintptr_t end = start + FAULT_BYTES * FAULT_COUNT;
+    if (rip < start || rip >= end || (rip - start) % FAULT_BYTES != offset) {
+        return 0;
+    }
+    context->Rip += FAULT_LENGTH;
+    return 1;
+}
+
+static LONG WINAPI fault_handler(EXCEPTION_POINTERS *exception) {
+    if (!exception || !exception->ExceptionRecord || !exception->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const uintptr_t rip = (uintptr_t)exception->ContextRecord->Rip;
+    const DWORD code = exception->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION &&
+        (resume_fault(exception->ContextRecord, rip, code_cache_bench_fault, FAULT_OFFSET) ||
+         resume_fault(exception->ContextRecord, rip, code_cache_bench_fault_store, FAULT_OFFSET) ||
+         resume_fault(exception->ContextRecord, rip, code_cache_bench_fault_call,
+                      FAULT_CALL_OFFSET))) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_INT_DIVIDE_BY_ZERO &&
+        resume_fault(exception->ContextRecord, rip, code_cache_bench_fault_div,
+                     FAULT_DIV_OFFSET)) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static uint64_t counter_ticks(void) {
     LARGE_INTEGER value;
@@ -149,6 +195,16 @@ int main(int argc, char **argv) {
         return 2;
     }
     const uint64_t count = parse_count(argc, argv, scenario);
+    PVOID exception_handler = NULL;
+    if (scenario->entries == code_cache_bench_fault ||
+        scenario->entries == code_cache_bench_fault_store ||
+        scenario->entries == code_cache_bench_fault_div ||
+        scenario->entries == code_cache_bench_fault_call) {
+        exception_handler = AddVectoredExceptionHandler(1, fault_handler);
+        if (!exception_handler) {
+            return 2;
+        }
+    }
     target_fn *mixed_targets = NULL;
     if (!scenario->entries) {
         if (!make_mixed_targets(count)) {
@@ -176,5 +232,8 @@ int main(int argc, char **argv) {
     printf("{\"scenario\":\"%s\",\"targets\":%" PRIu64
            ",\"first_use_ms\":%.3f,\"checksum\":%" PRIu64 "}\n",
            scenario->name, count, elapsed_ms, checksum);
+    if (exception_handler) {
+        RemoveVectoredExceptionHandler(exception_handler);
+    }
     return checksum == count ? 0 : 1;
 }

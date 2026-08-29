@@ -126,6 +126,69 @@ code_cache_bench_call:
     .fill 50, 1, 0x90
 .endr
 
+.p2align 6
+.globl code_cache_bench_fault
+code_cache_bench_fault:
+.rept 256
+    xor r10d, r10d
+    mov rax, qword ptr [r10]
+    .rept 20
+        nop
+    .endr
+    mov eax, 1
+    ret
+    .fill 32, 1, 0x90
+.endr
+
+.p2align 6
+.globl code_cache_bench_fault_store
+code_cache_bench_fault_store:
+.rept 256
+    xor r10d, r10d
+    mov qword ptr [r10], rax
+    .rept 20
+        nop
+    .endr
+    mov eax, 1
+    ret
+    .fill 32, 1, 0x90
+.endr
+
+.p2align 6
+.globl code_cache_bench_fault_div
+code_cache_bench_fault_div:
+.rept 256
+    xor edx, edx
+    xor r10d, r10d
+    mov eax, 1
+    div r10
+    .rept 20
+        nop
+    .endr
+    mov eax, 1
+    ret
+    .fill 25, 1, 0x90
+.endr
+
+.p2align 6
+.globl code_cache_bench_fault_call
+code_cache_bench_fault_call:
+.rept 256
+    call 1f
+    jmp 2f
+1:
+    ret
+2:
+    xor r10d, r10d
+    mov rax, qword ptr [r10]
+    .rept 20
+        nop
+    .endr
+    mov eax, 1
+    ret
+    .fill 24, 1, 0x90
+.endr
+
 .section .rdata,"dr"
 .p2align 3
 code_cache_bench_data:
@@ -140,3 +203,7 @@ code_cache_bench_data:
 .ascii " -export:code_cache_bench_memory"
 .ascii " -export:code_cache_bench_branch"
 .ascii " -export:code_cache_bench_call"
+.ascii " -export:code_cache_bench_fault"
+.ascii " -export:code_cache_bench_fault_store"
+.ascii " -export:code_cache_bench_fault_div"
+.ascii " -export:code_cache_bench_fault_call"
