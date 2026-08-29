@@ -17,22 +17,19 @@ use runtime::memory::FrontendMemoryError;
 
 use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
-use crate::context::BackendContext;
 use crate::exception::ExceptionMetadata;
 use crate::recovery::RecoveryMetadata;
 
 #[derive(Debug)]
 struct Aarch64ArtifactExport {
-    ctx: Arc<BackendContext>,
-    output: Aarch64CompileOutput,
-    image: CodeImage,
+    backend: code_cache::Aarch64Artifact,
     guest_code: Vec<GuestCodeRange>,
 }
 
 impl ArtifactExport for Aarch64ArtifactExport {
     fn estimated_len(&self) -> usize {
-        self.output
-            .code_words()
+        self.backend
+            .code_words
             .len()
             .saturating_mul(core::mem::size_of::<u32>())
             .saturating_add(
@@ -44,15 +41,10 @@ impl ArtifactExport for Aarch64ArtifactExport {
     }
 
     fn finish(self: Box<Self>) -> Option<PortableArtifact> {
-        let mut export = *self;
-        let backend = export.output.cache_artifact(export.image).ok();
-        export.ctx.recycle_code(
-            mem::take(&mut export.output.code_words),
-            export.output.code_storage,
-        );
-        backend.map(|backend| PortableArtifact {
+        let export = *self;
+        Some(PortableArtifact {
             guest_code: export.guest_code,
-            backend,
+            backend: export.backend,
         })
     }
 }
@@ -107,15 +99,13 @@ impl Compiler for Aarch64Backend {
 
     fn defer_cache_export(
         &self,
-        output: Self::Output,
+        output: &Self::Output,
         image: CodeImage,
-        guest_code: Vec<GuestCodeRange>,
-    ) -> Result<Box<dyn ArtifactExport>, (Self::Output, Vec<GuestCodeRange>)> {
-        Ok(Box::new(Aarch64ArtifactExport {
-            ctx: Arc::clone(&self.ctx),
-            output,
-            image,
-            guest_code,
+        guest_code: &[GuestCodeRange],
+    ) -> Option<Box<dyn ArtifactExport>> {
+        Some(Box::new(Aarch64ArtifactExport {
+            backend: output.cache_artifact(image).ok()?,
+            guest_code: guest_code.to_vec(),
         }))
     }
 
@@ -269,7 +259,7 @@ fn publish_exceptions(
         return;
     };
     let metadata = ExceptionMetadata {
-        recovery: RecoveryMetadata {
+        recovery: Arc::new(RecoveryMetadata {
             code_len_bytes,
             body_word_offset: output.body_word_offset,
             frame_bytes: output.frame_bytes,
@@ -283,9 +273,10 @@ fn publish_exceptions(
             flag_recipes: mem::take(&mut output.flag_recipes),
             recovery_immediates: mem::take(&mut output.recovery_immediates),
             source_map: mem::take(&mut output.source_map),
-        },
-        atomic_slow_paths: mem::take(&mut output.atomic_slow_paths),
-        tso_patches: mem::take(&mut output.tso_patches),
+        }),
+        atomic_slow_paths: Arc::new(mem::take(&mut output.atomic_slow_paths)),
+        tso_patches: Arc::new(mem::take(&mut output.tso_patches)),
     };
+    output.published_exceptions = Some(metadata.clone());
     backend.ctx.exceptions().publish(entry_addr, metadata);
 }

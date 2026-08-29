@@ -1255,6 +1255,7 @@ impl RuntimeAbi {
             guest_address_relocations: address_relocations.entries,
             code_version: guard.map(|guard| guard.version),
             cache_exportable: address_mode == AddressMode::Relocatable,
+            published_exceptions: None,
         })
     }
 }

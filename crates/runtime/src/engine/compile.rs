@@ -1026,37 +1026,34 @@ where
 
     fn finish_published_output(
         &self,
-        source: &dyn CodeSource,
         output: B::Output,
         pending: Option<PendingArtifact>,
+        guest_code: Option<Vec<GuestCodeRange>>,
         entry_addr: u64,
     ) {
         let Some(pending) = pending else {
             self.backend.on_block_published(output, entry_addr);
             return;
         };
-        let Some(guest_code) = self.collect_guest_code(source, pending.image, &output) else {
-            Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
+        let deferred = guest_code.as_deref().and_then(|guest_code| {
+            self.backend
+                .defer_cache_export(&output, pending.image, guest_code)
+        });
+        if let Some(deferred) = deferred {
             self.backend.on_block_published(output, entry_addr);
+            pending.publish_export(deferred);
             return;
-        };
-        match self
-            .backend
-            .defer_cache_export(output, pending.image, guest_code)
-        {
-            Ok(export) => pending.publish_export(export),
-            Err((output, guest_code)) => {
-                let artifact = self
-                    .backend
-                    .export_cache_artifact(&output, pending.image)
-                    .and_then(|backend| self.build_portable_artifact(guest_code, backend));
-                self.backend.on_block_published(output, entry_addr);
-                if let Some(artifact) = artifact {
-                    pending.publish(artifact);
-                } else {
-                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
-                }
-            }
+        }
+        let artifact = guest_code.and_then(|guest_code| {
+            self.backend
+                .export_cache_artifact(&output, pending.image)
+                .and_then(|backend| self.build_portable_artifact(guest_code, backend))
+        });
+        self.backend.on_block_published(output, entry_addr);
+        if let Some(artifact) = artifact {
+            pending.publish(artifact);
+        } else {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
         }
     }
 
@@ -1112,6 +1109,9 @@ where
         };
         let primary_block = published.unit.primary_block();
         let primary_entry_addr = primary_block.entry_addr();
+        let guest_code = pending_artifact
+            .as_ref()
+            .and_then(|pending| self.collect_guest_code(&source, pending.image, &compiled));
         let Some((publish_result, _retired_units)) = self.cache.publish_unit_with_generation(
             domain,
             published.unit,
@@ -1139,7 +1139,7 @@ where
             });
         }
 
-        self.finish_published_output(&source, compiled, pending_artifact, primary_entry_addr);
+        self.finish_published_output(compiled, pending_artifact, guest_code, primary_entry_addr);
         Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
         Ok(UnitPublishOutcome::Inserted {
             primary_block,

@@ -14,6 +14,7 @@ use runtime::compile::{CodeImage, CompileOutput};
 use runtime::memory::GuestRange;
 use serde::{Deserialize, Serialize};
 
+use crate::exception::ExceptionMetadata;
 use crate::link::PendingLink;
 
 use super::atomic::AtomicSlowPath;
@@ -49,6 +50,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
     pub(crate) code_version: Option<CodeVersion>,
     pub(crate) cache_exportable: bool,
+    pub(crate) published_exceptions: Option<ExceptionMetadata>,
 }
 
 impl Aarch64CompileOutput {
@@ -353,6 +355,7 @@ impl CachedAarch64Output {
             .end
             .checked_sub(image.base)
             .ok_or(CacheMetadataError::InvalidMetadata)?;
+        let published = output.published_exceptions.as_ref();
         Ok(Self {
             image_base: image.base,
             image_len,
@@ -368,14 +371,38 @@ impl CachedAarch64Output {
             body_word_offset: output.body_word_offset,
             literal_pool_offset: output.literal_pool_offset,
             frame_bytes: output.frame_bytes,
-            faults: output.faults.clone(),
-            atomic_slow_paths: output.atomic_slow_paths.clone(),
-            tso_patches: output.tso_patches.clone(),
-            statepoints: output.statepoints.clone(),
-            recovery_values: output.recovery_values.clone(),
-            flag_recipes: output.flag_recipes.clone(),
-            recovery_immediates: output.recovery_immediates.clone(),
-            source_map: output.source_map.clone(),
+            faults: published.map_or_else(
+                || output.faults.clone(),
+                |metadata| metadata.recovery.faults.clone(),
+            ),
+            atomic_slow_paths: published.map_or_else(
+                || output.atomic_slow_paths.clone(),
+                |metadata| metadata.atomic_slow_paths.as_ref().clone(),
+            ),
+            tso_patches: published.map_or_else(
+                || output.tso_patches.clone(),
+                |metadata| metadata.tso_patches.as_ref().clone(),
+            ),
+            statepoints: published.map_or_else(
+                || output.statepoints.clone(),
+                |metadata| metadata.recovery.statepoints.clone(),
+            ),
+            recovery_values: published.map_or_else(
+                || output.recovery_values.clone(),
+                |metadata| metadata.recovery.recovery_values.clone(),
+            ),
+            flag_recipes: published.map_or_else(
+                || output.flag_recipes.clone(),
+                |metadata| metadata.recovery.flag_recipes.clone(),
+            ),
+            recovery_immediates: published.map_or_else(
+                || output.recovery_immediates.clone(),
+                |metadata| metadata.recovery.recovery_immediates.clone(),
+            ),
+            source_map: published.map_or_else(
+                || output.source_map.clone(),
+                |metadata| metadata.recovery.source_map.clone(),
+            ),
             pending_links: output.pending_links.clone(),
             code_version: output.code_version.clone(),
         })
@@ -458,6 +485,7 @@ impl CachedAarch64Output {
             guest_address_relocations: Vec::new(),
             code_version: self.code_version,
             cache_exportable: true,
+            published_exceptions: None,
         }
     }
 }

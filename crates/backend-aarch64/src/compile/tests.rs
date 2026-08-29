@@ -7,10 +7,10 @@ use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
 use runtime::code::{
     BlockBudget, EntrypointAccess, MappedCode, MappedCodeOwner, MappedCodeOwnership,
 };
-use runtime::compile::CodeSource;
 use runtime::compile::{
     CodeImage, CodeImageId, CodeValidation, CompileOutput, CompileRequest, TranslationContext,
 };
+use runtime::compile::{CodeSource, Compiler};
 use runtime::context::{GuestContext, GuestContextLayout};
 use runtime::execution::Backend;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -217,6 +217,43 @@ fn adaptive_cache_exports_multiple_entries() {
     let output = compile_cacheable_with_requirements(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3], requirements);
 
     assert!(output.cache_exportable());
+}
+
+#[test]
+fn deferred_cache_export_keeps_published_exception_metadata() {
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let mut output = backend
+        .compiler()
+        .compile_cacheable_in(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &[0x8b, 0x00, 0xc3],
+            },
+            TranslationContext::BASELINE,
+            runtime::artifact_cache::ArtifactRequirements::ALL,
+        )
+        .unwrap_or_else(|error| panic!("cacheable compilation failed: {error}"));
+    let image = CodeImage::new(CodeImageId::new([0x44; CodeImageId::LEN]), 0x1000, 0x2000)
+        .unwrap_or_else(|| panic!("valid test image rejected"));
+    let expected = output
+        .cache_artifact(image)
+        .unwrap_or_else(|error| panic!("cache artifact failed: {error}"));
+
+    <Aarch64Backend as Backend>::on_code_published(&backend, &mut output, 0x10_0000);
+    assert!(output.faults.is_empty());
+    let export = <Aarch64Backend as Compiler>::defer_cache_export(&backend, &output, image, &[])
+        .unwrap_or_else(|| panic!("deferred export was rejected"));
+    let artifact = export
+        .finish()
+        .unwrap_or_else(|| panic!("deferred export failed"));
+    <Aarch64Backend as Backend>::on_block_published(&backend, output, 0x10_0000);
+
+    assert_eq!(artifact.backend, expected);
 }
 
 fn compile_with_constraints(

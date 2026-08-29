@@ -3,7 +3,7 @@
 mod flags;
 mod state;
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 
 use aarch64_codegen::{
     CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlagSnapshot, CompiledFlags,
@@ -14,6 +14,7 @@ use runtime::context::GuestContext;
 
 pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
 
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryMetadata {
     pub code_len_bytes: u32,
     pub body_word_offset: u32,
@@ -42,14 +43,11 @@ pub(crate) struct RecoveryBlock {
     instruction_count: u16,
     faults: Box<[RecoveryFault]>,
     statepoints: Box<[RecoveryStatepoint]>,
-    recovery_values: Box<[CompiledRecoveryValue]>,
-    flag_recipes: Box<[CompiledFlags]>,
-    recovery_immediates: Box<[RecoveryImmediate]>,
-    source_map: CompiledSourceMap,
+    metadata: Arc<RecoveryMetadata>,
 }
 
 impl RecoveryBlock {
-    pub(crate) fn new(entry: u64, metadata: RecoveryMetadata) -> Option<Self> {
+    pub(crate) fn new(entry: u64, metadata: Arc<RecoveryMetadata>) -> Option<Self> {
         if metadata.source_map.is_empty() || metadata.code_len_bytes == 0 {
             return None;
         }
@@ -62,12 +60,14 @@ impl RecoveryBlock {
         let guest_start = metadata.guest_start;
         let faults = metadata
             .faults
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|fault| RecoveryFault::new(guest_start, fault))
             .collect::<Option<alloc::vec::Vec<_>>>()?;
         let statepoints = metadata
             .statepoints
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|point| RecoveryStatepoint::new(guest_start, point))
             .collect::<Option<alloc::vec::Vec<_>>>()?;
         Some(Self {
@@ -81,10 +81,7 @@ impl RecoveryBlock {
             instruction_count: metadata.instruction_count,
             faults: faults.into_boxed_slice(),
             statepoints: statepoints.into_boxed_slice(),
-            recovery_values: metadata.recovery_values.into_boxed_slice(),
-            flag_recipes: metadata.flag_recipes.into_boxed_slice(),
-            recovery_immediates: metadata.recovery_immediates.into_boxed_slice(),
-            source_map: metadata.source_map,
+            metadata,
         })
     }
 
@@ -125,12 +122,14 @@ impl RecoveryBlock {
 
     fn recovery_values(&self, point: RecoveryStatepoint) -> &[CompiledRecoveryValue] {
         let start = self
+            .metadata
             .recovery_values
             .partition_point(|value| value.word_offset() < point.word_offset());
         let end = self
+            .metadata
             .recovery_values
             .partition_point(|value| value.word_offset() <= point.word_offset());
-        &self.recovery_values[start..end]
+        &self.metadata.recovery_values[start..end]
     }
 
     pub(crate) fn recover<S: MachineState>(
@@ -141,11 +140,11 @@ impl RecoveryBlock {
         context: &mut GuestContext,
     ) -> Result<FaultSite, RecoveryError> {
         let flags = point
-            .flags(&self.flag_recipes)
+            .flags(&self.metadata.flag_recipes)
             .ok_or(RecoveryError::InvalidMetadata)?;
         RecoveryReader {
             machine,
-            immediates: &self.recovery_immediates,
+            immediates: &self.metadata.recovery_immediates,
         }
         .apply(
             flags,
@@ -200,7 +199,7 @@ impl RecoveryBlock {
         }
         let word_offset =
             u32::try_from(byte_offset / 4).map_err(|_| RecoveryError::InvalidMetadata)?;
-        let Some(source) = self.source_map.lookup(word_offset) else {
+        let Some(source) = self.metadata.source_map.lookup(word_offset) else {
             return Ok(None);
         };
         let body_word_offset = u32::try_from(
@@ -217,14 +216,14 @@ impl RecoveryBlock {
             .checked_sub(1)
             .and_then(|index| self.statepoints.get(index).copied());
         let flags = point
-            .and_then(|point| point.flags(&self.flag_recipes))
+            .and_then(|point| point.flags(&self.metadata.flag_recipes))
             .unwrap_or(CompiledFlags::Native {
                 carry_inverted: false,
             });
         let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
         RecoveryReader {
             machine,
-            immediates: &self.recovery_immediates,
+            immediates: &self.metadata.recovery_immediates,
         }
         .apply(flags, None, recovery_values, context)?;
         context.rip = source.guest_ip();

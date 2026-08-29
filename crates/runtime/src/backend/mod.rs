@@ -876,14 +876,11 @@ pub trait Compiler: Sync {
     #[inline]
     fn defer_cache_export(
         &self,
-        output: Self::Output,
+        _output: &Self::Output,
         _image: CodeImage,
-        guest_code: Vec<code_cache::GuestCodeRange>,
-    ) -> Result<
-        alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>,
-        (Self::Output, Vec<code_cache::GuestCodeRange>),
-    > {
-        Err((output, guest_code))
+        _guest_code: &[code_cache::GuestCodeRange],
+    ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
+        None
     }
 
     /// Reconstruct an output for this process from a portable artifact.
@@ -1044,13 +1041,10 @@ where
     #[inline]
     fn defer_cache_export(
         &self,
-        output: Self::Output,
+        output: &Self::Output,
         image: CodeImage,
-        guest_code: Vec<code_cache::GuestCodeRange>,
-    ) -> Result<
-        alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>,
-        (Self::Output, Vec<code_cache::GuestCodeRange>),
-    > {
+        guest_code: &[code_cache::GuestCodeRange],
+    ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
         B::defer_cache_export(self.as_ref(), output, image, guest_code)
     }
 
