@@ -18,11 +18,10 @@ struct StackValue {
 /// Between boundaries, arithmetic results stay in SSA values and only the last
 /// producer for each logical stack slot commits to the runtime state.
 pub(super) fn forward(superblock: &mut SuperBlock) {
-    let blocks = superblock
-        .blocks()
-        .map(|(block, _)| block)
-        .collect::<alloc::vec::Vec<_>>();
-    for block in blocks {
+    let block_count = superblock.blocks().count();
+    for index in 0..block_count {
+        let block = BlockId::from_index(index)
+            .unwrap_or_else(|| unreachable!("block indices are representable"));
         forward_block(superblock, block);
     }
     debug_assert!(crate::verify(superblock).map_or_else(
@@ -78,11 +77,10 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId) {
                     invalidate(&mut stack, superblock);
                     continue;
                 };
-                let Some(operands) = superblock.operands(inst).map(<[_]>::to_vec) else {
-                    invalidate(&mut stack, superblock);
-                    continue;
-                };
-                let [target, target_valid, source, source_valid] = operands.as_slice() else {
+                let Some([target, target_valid, source, source_valid]) = superblock
+                    .operands(inst)
+                    .and_then(|operands| <[ValueId; 4]>::try_from(operands).ok())
+                else {
                     invalidate(&mut stack, superblock);
                     continue;
                 };
@@ -98,11 +96,11 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId) {
 
                 let target_slot = operation.target().get() as usize;
                 let target_known = stack[target_slot].is_some_and(|entry| {
-                    entry.value == *target && entry.valid == *target_valid && entry.known_valid
+                    entry.value == target && entry.valid == target_valid && entry.known_valid
                 });
                 let source_known = operation.source_is_valid()
                     || stack.iter().flatten().any(|entry| {
-                        entry.value == *source && entry.valid == *source_valid && entry.known_valid
+                        entry.value == source && entry.valid == source_valid && entry.known_valid
                     });
                 operation = operation
                     .with_known_validity(target_known, source_known)
@@ -116,7 +114,7 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId) {
                 };
                 stack[target_slot] = Some(StackValue {
                     value: result,
-                    valid: *target_valid,
+                    valid: target_valid,
                     known_valid: true,
                     dirty: Some(inst),
                 });
