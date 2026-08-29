@@ -106,7 +106,7 @@ impl LinuxConnector {
         if let Some(entry) = self.archives.lock().get(&map_key)
             && entry.digest == archive.archive_digest
         {
-            return mapped_entry(Arc::clone(&entry.owner), key.digest());
+            return mapped_entry(Arc::clone(&entry.owner), key.digest(), resolver);
         }
 
         let len = usize::try_from(archive.archive_len).ok()?.max(1);
@@ -130,13 +130,7 @@ impl LinuxConnector {
             }
             (parsed.code_range().ok()?, parsed.entry_layouts().ok()?)
         };
-        for layout in &layouts {
-            layout
-                .apply_relocations(unsafe { mapping.bytes_mut() }, resolver)
-                .ok()?;
-        }
         mapping.make_executable()?;
-        crate::jit::sync_instruction_visibility(mapping.address() + code.start, code.len());
         let entries = layouts
             .into_iter()
             .map(|layout| (layout.key(), layout))
@@ -145,6 +139,7 @@ impl LinuxConnector {
             mapping,
             code,
             entries,
+            relocated: SpinMutex::new(BTreeSet::new()),
         });
         self.archives.lock().insert(
             map_key,
@@ -153,7 +148,7 @@ impl LinuxConnector {
                 owner: Arc::clone(&owner),
             },
         );
-        mapped_entry(owner, key.digest())
+        mapped_entry(owner, key.digest(), resolver)
     }
 
     fn map_log(
@@ -210,7 +205,7 @@ impl LinuxConnector {
                 .get(&archive_map_key(key, resolver))?
                 .owner,
         );
-        mapped_entry(owner, key.digest())
+        mapped_entry(owner, key.digest(), resolver)
     }
 
     fn find_log(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> Option<Vec<u8>> {
@@ -358,6 +353,30 @@ struct LinuxArchiveOwner {
     mapping: ExecutableFileMap,
     code: Range<usize>,
     entries: BTreeMap<Digest, ImageArchiveEntryLayout>,
+    relocated: SpinMutex<BTreeSet<Digest>>,
+}
+
+impl LinuxArchiveOwner {
+    fn prepare_entry(
+        &self,
+        key: Digest,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<ImageArchiveEntryLayout> {
+        let entry = self.entries.get(&key)?.clone();
+        let mut relocated = self.relocated.lock();
+        if !relocated.contains(&key) {
+            entry
+                .apply_relocations(unsafe { self.mapping.bytes_mut() }, resolver)
+                .ok()?;
+            let code = entry.code_range();
+            crate::jit::sync_instruction_visibility(
+                self.mapping.address() + code.start,
+                code.len(),
+            );
+            relocated.insert(key);
+        }
+        Some(entry)
+    }
 }
 
 unsafe impl MappedCodeOwner for LinuxArchiveOwner {
@@ -585,8 +604,12 @@ fn archive_map_key(key: ArtifactKey, resolver: &dyn RelocationResolver) -> Archi
     }
 }
 
-fn mapped_entry(owner: Arc<LinuxArchiveOwner>, key: Digest) -> Option<Box<dyn MappedArtifact>> {
-    let entry = owner.entries.get(&key)?.clone();
+fn mapped_entry(
+    owner: Arc<LinuxArchiveOwner>,
+    key: Digest,
+    resolver: &dyn RelocationResolver,
+) -> Option<Box<dyn MappedArtifact>> {
+    let entry = owner.prepare_entry(key, resolver)?;
     let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
     Some(Box::new(LinuxMappedArtifact {
         owner,
