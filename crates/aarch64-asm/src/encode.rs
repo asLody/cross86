@@ -915,6 +915,10 @@ pub fn mrs(rt: u32, sysreg: u32) -> u32 {
     0xD5200000 | ((sysreg & 0xFFFF) << 5) | r(rt)
 }
 
+pub const FPCR_SYSREG: u32 = (3 << 14) | (3 << 11) | (4 << 7) | (4 << 3);
+pub const FPSR_SYSREG: u32 = FPCR_SYSREG | 1;
+pub const NZCV_SYSREG: u32 = (3 << 14) | (3 << 11) | (4 << 7) | (2 << 3);
+
 #[inline(always)]
 pub fn msr(sysreg: u32, rt: u32) -> u32 {
     0xD5000000 | ((sysreg & 0xFFFF) << 5) | r(rt)
@@ -2187,10 +2191,6 @@ pub fn stnp_simd_off(opc: u32, rt: u32, rt2: u32, rn: u32, imm7: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const FPCR_SYSREG: u32 = (3 << 14) | (3 << 11) | (4 << 7) | (4 << 3);
-    const FPSR_SYSREG: u32 = FPCR_SYSREG | 1;
-    const NZCV_SYSREG: u32 = (3 << 14) | (3 << 11) | (4 << 7) | (2 << 3);
 
     #[test]
     fn mrs_encodes_el0_system_registers_correctly() {

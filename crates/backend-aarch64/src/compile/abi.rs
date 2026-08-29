@@ -2237,8 +2237,8 @@ fn emit_dispatch_save(words: &mut Vec<u32>) {
 }
 
 fn emit_dispatch_fp_save(words: &mut Vec<u32>) {
-    words.push(enc::mrs(CODEGEN_RESULT.into(), 0xda20));
-    words.push(enc::mrs(CACHE_ADDR.into(), 0xda21));
+    words.push(enc::mrs(CODEGEN_RESULT.into(), enc::FPCR_SYSREG));
+    words.push(enc::mrs(CACHE_ADDR.into(), enc::FPSR_SYSREG));
     words.push(enc::stp_off(
         1,
         CODEGEN_RESULT.into(),
@@ -2325,7 +2325,7 @@ fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
 }
 
 fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
+    words.push(enc::mrs(CACHE_ADDR.into(), enc::NZCV_SYSREG));
     let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
         .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair store"));
     for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
@@ -2360,7 +2360,7 @@ fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
 
 #[cfg(target_arch = "arm64ec")]
 fn emit_native_state_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    words.push(enc::mrs(CACHE_ADDR.into(), 0xda10));
+    words.push(enc::mrs(CACHE_ADDR.into(), enc::NZCV_SYSREG));
     words.push(enc::str_uoff(
         1,
         CALLRET_SP.into(),
