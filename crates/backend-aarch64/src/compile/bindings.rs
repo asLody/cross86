@@ -11,42 +11,48 @@ use crate::shared::abi::JIT_ABI;
 
 pub(super) struct ContextBindings;
 
+const FIXED_GPRS: RegisterSet<GprClass> =
+    match RegisterSet::from_bits(register_bits(&JIT_ABI.guest.gprs)) {
+        Some(registers) => registers,
+        None => panic!("guest GPR bindings must be valid"),
+    };
+const FIXED_VECTORS: RegisterSet<VectorClass> =
+    match RegisterSet::from_bits(register_bits(&JIT_ABI.guest.vectors)) {
+        Some(registers) => registers,
+        None => panic!("guest vector bindings must be valid"),
+    };
+const NATIVE_FLAGS: NativeFlags = match (Gpr::new(JIT_ABI.flags.pf), Gpr::new(JIT_ABI.flags.af)) {
+    (Some(pf), Some(af)) => match NativeFlags::new(pf, af) {
+        Some(flags) => flags,
+        None => panic!("native flag registers must be distinct"),
+    },
+    _ => panic!("native flag registers must be valid"),
+};
+
+const fn register_bits(registers: &[u8]) -> u32 {
+    let mut bits = 0;
+    let mut index = 0;
+    while index < registers.len() {
+        bits |= 1 << registers[index];
+        index += 1;
+    }
+    bits
+}
+
 impl StateBindings for ContextBindings {
     #[inline]
     fn fixed_gprs(&self) -> RegisterSet<GprClass> {
-        JIT_ABI
-            .guest
-            .gprs
-            .iter()
-            .fold(RegisterSet::EMPTY, |set, &index| {
-                set.with(
-                    Gpr::new(index)
-                        .unwrap_or_else(|| unreachable!("guest GPR binding must be valid")),
-                )
-            })
+        FIXED_GPRS
     }
 
     #[inline]
     fn fixed_vectors(&self) -> RegisterSet<VectorClass> {
-        JIT_ABI
-            .guest
-            .vectors
-            .iter()
-            .fold(RegisterSet::EMPTY, |set, &index| {
-                set.with(
-                    VectorRegister::new(index)
-                        .unwrap_or_else(|| unreachable!("guest vector binding must be valid")),
-                )
-            })
+        FIXED_VECTORS
     }
 
     #[inline]
     fn flags(&self) -> NativeFlags {
-        NativeFlags::new(
-            Gpr::new(JIT_ABI.flags.pf).unwrap_or_else(|| unreachable!("PF register must be valid")),
-            Gpr::new(JIT_ABI.flags.af).unwrap_or_else(|| unreachable!("AF register must be valid")),
-        )
-        .unwrap_or_else(|| unreachable!("native flag registers must be distinct"))
+        NATIVE_FLAGS
     }
 
     #[inline]
