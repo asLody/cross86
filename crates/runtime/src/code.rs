@@ -11,4 +11,5 @@ pub use crate::code_heap::{
     DEFAULT_ENTRY_ALIGN_BYTES, DEFAULT_INITIAL_CAPACITY_BYTES, DEFAULT_MAX_CAPACITY_BYTES,
     patch_code_pair, patch_code_u64, patch_code_word, patch_code_words,
 };
+pub use crate::code_owner::{MappedCode, MappedCodeOwner, MappedCodeOwnership};
 pub use crate::code_pos::{CodeOffset, HostAddr, PcRelSpace};

@@ -8,6 +8,7 @@ extern crate alloc;
 mod abi;
 #[cfg(not(test))]
 mod allocator;
+mod cache_service;
 mod call_checker;
 mod callret;
 mod config_file;
@@ -18,6 +19,7 @@ mod exception;
 mod exception_resume;
 mod exports;
 mod failure;
+mod image_identity;
 mod memory;
 mod memory_events;
 mod ntdll;

@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::block::{BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange};
+use crate::code_owner::MappedCode;
 use crate::context::GuestContext;
 use crate::fault::ExecutionFault;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
@@ -244,7 +245,7 @@ impl CompileRequest {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EntrypointAccess {
     /// Internal metadata label only; runtime lookup must not resume here.
     Internal,
@@ -278,7 +279,7 @@ impl EntrypointAccess {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntrypointTemplate {
     pub guest_rip: u64,
     pub dispatcher_offset: u32,
@@ -374,6 +375,56 @@ impl EntrypointTemplate {
 pub struct ExecutableRange {
     pub start: u64,
     pub end: u64,
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(transparent)]
+pub struct CodeImageId([u8; Self::LEN]);
+
+impl CodeImageId {
+    pub const LEN: usize = 32;
+
+    #[must_use]
+    pub const fn new(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CodeImage {
+    pub id: CodeImageId,
+    pub base: u64,
+    pub end: u64,
+}
+
+impl CodeImage {
+    #[must_use]
+    pub const fn new(id: CodeImageId, base: u64, end: u64) -> Option<Self> {
+        if base < end {
+            Some(Self { id, base, end })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn contains(self, address: u64) -> bool {
+        address >= self.base && address < self.end
+    }
+
+    #[must_use]
+    pub const fn rva(self, address: u64) -> Option<u64> {
+        if self.contains(address) {
+            Some(address - self.base)
+        } else {
+            None
+        }
+    }
 }
 
 impl ExecutableRange {
@@ -493,6 +544,41 @@ pub trait CodeSource: Sync {
     ) -> Result<ExecutableRange, FrontendMemoryError>;
 
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError>;
+
+    /// Stable content identity and mapping base for a cacheable executable image.
+    /// Returning `None` keeps compilation process-local.
+    #[inline]
+    fn code_image(&self, _guest_address: u64) -> Option<CodeImage> {
+        None
+    }
+
+    /// Stable frontend policy affecting generated code for this image.
+    /// Returning `None` keeps compilation process-local until the policy is stable.
+    #[inline]
+    fn cache_guest_profile(&self, _image: CodeImage) -> Option<u64> {
+        Some(0)
+    }
+
+    /// Return whether the image digest covers every executable byte.
+    #[inline]
+    fn cache_image_covers_source(&self, _image: CodeImage) -> bool {
+        false
+    }
+
+    /// Return whether every decoded guest-code range can be reused in another
+    /// process that maps the same image at a different address.
+    ///
+    /// Frontends override this for loader-relocated or otherwise process-local
+    /// instruction bytes. The runtime checks both imported and newly compiled
+    /// artifacts, after the backend has reported the complete covered ranges.
+    #[inline]
+    fn cache_artifact_ranges_are_portable(
+        &self,
+        _image: CodeImage,
+        _ranges: &[GuestRange],
+    ) -> bool {
+        true
+    }
 
     /// Classify a statically known control-flow target.
     ///
@@ -759,6 +845,67 @@ pub trait Compiler: Sync {
         self.compile(request, code)
     }
 
+    /// Compile an output whose process-dependent addresses are described by
+    /// backend relocation metadata. Backends without a portable form retain
+    /// the normal compilation path and can decline export after compilation.
+    #[inline]
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        code: &dyn CodeSource,
+        context: TranslationContext,
+        _requirements: crate::artifact_cache::ArtifactRequirements,
+    ) -> Result<Self::Output, Self::Error> {
+        self.compile_in(request, code, context)
+    }
+
+    /// Compatibility namespace for portable artifacts produced by this backend.
+    #[inline]
+    fn cache_namespace(
+        &self,
+        _guest_mode: GuestMode,
+        _context: TranslationContext,
+    ) -> Option<code_cache::ArtifactNamespace> {
+        None
+    }
+
+    /// Export one cacheable output before process-local publication consumes it.
+    #[inline]
+    fn export_cache_artifact(
+        &self,
+        _output: &Self::Output,
+        _image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
+        None
+    }
+
+    #[inline]
+    fn defer_cache_export(
+        &self,
+        _output: &Self::Output,
+        _image: CodeImage,
+        _guest_code: &[code_cache::GuestCodeRange],
+    ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
+        None
+    }
+
+    /// Reconstruct an output for this process from a portable artifact.
+    #[inline]
+    fn decode_cache_artifact(&self, _artifact: &[u8], _image: CodeImage) -> Option<Self::Output> {
+        None
+    }
+
+    /// Reconstruct metadata for code already present in an executable mapping.
+    #[inline]
+    fn decode_mapped_cache_artifact(
+        &self,
+        _code: MappedCode,
+        _metadata: &[u8],
+        _image: CodeImage,
+    ) -> Option<Self::Output> {
+        None
+    }
+
     /// Classify guest state that affects generated code but is not part of the
     /// frontend guest mode.
     #[inline]
@@ -869,6 +1016,60 @@ where
     }
 
     #[inline]
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        code: &dyn CodeSource,
+        context: TranslationContext,
+        requirements: crate::artifact_cache::ArtifactRequirements,
+    ) -> Result<Self::Output, Self::Error> {
+        B::compile_cacheable_in(self.as_ref(), request, code, context, requirements)
+    }
+
+    #[inline]
+    fn cache_namespace(
+        &self,
+        guest_mode: GuestMode,
+        context: TranslationContext,
+    ) -> Option<code_cache::ArtifactNamespace> {
+        B::cache_namespace(self.as_ref(), guest_mode, context)
+    }
+
+    #[inline]
+    fn export_cache_artifact(
+        &self,
+        output: &Self::Output,
+        image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
+        B::export_cache_artifact(self.as_ref(), output, image)
+    }
+
+    #[inline]
+    fn defer_cache_export(
+        &self,
+        output: &Self::Output,
+        image: CodeImage,
+        guest_code: &[code_cache::GuestCodeRange],
+    ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
+        B::defer_cache_export(self.as_ref(), output, image, guest_code)
+    }
+
+    #[inline]
+    fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
+        B::decode_cache_artifact(self.as_ref(), artifact, image)
+    }
+
+    #[inline]
+    fn decode_mapped_cache_artifact(
+        &self,
+        code: MappedCode,
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Option<Self::Output> {
+        B::decode_mapped_cache_artifact(self.as_ref(), code, metadata, image)
+    }
+
+    #[inline]
     fn context(&self, guest_context: &GuestContext) -> TranslationContext {
         B::context(self.as_ref(), guest_context)
     }
@@ -957,7 +1158,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::SegmentDescriptor;
+    use super::{CodeImage, CodeImageId, SegmentDescriptor};
+
+    #[test]
+    fn code_image_rva_is_bounded_by_mapping() {
+        let image = CodeImage::new(CodeImageId::new([7; CodeImageId::LEN]), 0x1000, 0x3000)
+            .unwrap_or_else(|| unreachable!("test mapping is valid"));
+        assert_eq!(image.rva(0x1000), Some(0));
+        assert_eq!(image.rva(0x2fff), Some(0x1fff));
+        assert_eq!(image.rva(0x3000), None);
+        assert_eq!(CodeImage::new(image.id, 0x3000, 0x3000), None);
+    }
 
     #[test]
     fn segment_limit_expands_page_granularity() {

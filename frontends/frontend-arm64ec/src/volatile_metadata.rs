@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction};
-use runtime::compile::MemoryOrderOverride;
+use runtime::compile::{CodeImage, MemoryOrderOverride};
 use spin::RwLock;
 
 use crate::{memory, ntdll};
@@ -99,6 +99,32 @@ impl ModuleMetadata {
                 MetadataCoverage::Sparse => true,
                 MetadataCoverage::ValidRanges(ranges) => ranges.is_empty(),
             }
+    }
+
+    fn cache_guest_profile(&self) -> u64 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cross86-arm64ec-memory-order-v1\0");
+        hasher.update(&(self.mapping.end - self.mapping.start).to_le_bytes());
+        hasher.update(&(self.accesses.len() as u64).to_le_bytes());
+        for &address in &self.accesses {
+            hasher.update(&(address - self.mapping.start).to_le_bytes());
+        }
+        match &self.coverage {
+            MetadataCoverage::Sparse => {
+                hasher.update(&[0]);
+            }
+            MetadataCoverage::ValidRanges(ranges) => {
+                hasher.update(&[1]);
+                hasher.update(&(ranges.len() as u64).to_le_bytes());
+                for range in ranges {
+                    hasher.update(&(range.start - self.mapping.start).to_le_bytes());
+                    hasher.update(&(range.end - range.start).to_le_bytes());
+                }
+            }
+        }
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+        u64::from_le_bytes(bytes).max(1)
     }
 }
 
@@ -215,6 +241,17 @@ pub(crate) fn memory_order_override(address: u64) -> MemoryOrderOverride {
     }
 
     load_module(address)
+}
+
+pub(crate) fn cache_guest_profile(image: CodeImage) -> Option<u64> {
+    let _ = memory_order_override(image.base);
+    let cache = CACHE.read();
+    if cache.is_poisoned(image.base) {
+        return None;
+    }
+    let module = cache.module(image.base)?;
+    (module.mapping.start == image.base && module.mapping.end == image.end)
+        .then(|| module.cache_guest_profile())
 }
 
 pub(crate) fn poison(range: Option<AddressRange>) {
@@ -817,6 +854,34 @@ mod tests {
         assert!(!sparse.retry_without_cache(false, false));
         let sparse = sparse_ordered_metadata(mapping, vec![0x1810]);
         assert!(!sparse.retry_without_cache(true, false));
+    }
+
+    #[test]
+    fn cache_guest_profile_uses_relative_policy_addresses() {
+        let first = sparse_ordered_metadata(
+            AddressRange {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            vec![0x1810, 0x1900],
+        );
+        let rebased = sparse_ordered_metadata(
+            AddressRange {
+                start: 0x5000,
+                end: 0x7000,
+            },
+            vec![0x5810, 0x5900],
+        );
+        let changed = sparse_ordered_metadata(
+            AddressRange {
+                start: 0x5000,
+                end: 0x7000,
+            },
+            vec![0x5810, 0x5904],
+        );
+
+        assert_eq!(first.cache_guest_profile(), rebased.cache_guest_profile());
+        assert_ne!(first.cache_guest_profile(), changed.cache_guest_profile());
     }
 
     #[test]

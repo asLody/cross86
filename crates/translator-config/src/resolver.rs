@@ -165,7 +165,8 @@ mod tests {
                 br#"{
                     "version": 1,
                     "defaults": {
-                        "translation": { "tso_mode": "Barriered" }
+                        "translation": { "tso_mode": "Barriered" },
+                        "shared_code_cache": true
                     },
                     "profiles": [
                         {
@@ -205,6 +206,7 @@ mod tests {
         );
         assert_eq!(resolved.config.engine.block_budget().block_limit, 8);
         assert_eq!(resolved.config.engine.block_budget().instruction_limit, 256);
+        assert!(resolved.config.shared_code_cache);
     }
 
     #[test]

@@ -1,16 +1,70 @@
-use alloc::vec::Vec;
-use core::num::NonZeroU64;
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::{mem::size_of, num::NonZeroU64};
 
-use crate::backend::{
-    Backend, CodeSource, CodeValidation, CompileOutput, CompileRequest, ExecutableRange,
-    ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
+use code_cache::{
+    Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
+    ArtifactExecutionExtent, ArtifactKey, Digest, GuestCodeRange, PortableArtifact,
+    RelocationResolver, VerifiedArtifact,
 };
-use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, HostBlockId};
+
+use crate::artifact_cache::{
+    ArtifactAcquire, ArtifactCache, ArtifactLease, ArtifactMetrics, ArtifactRequirements,
+    MappedArtifact,
+};
+use crate::backend::{
+    Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
+    ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
+};
+use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId};
 use crate::cache::{CacheKey, CacheStamp};
+use crate::code_owner::{MappedCode, MappedCodeOwnership};
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
 use crate::sync::SpinMutex;
 use crate::telemetry::Cross86Telemetry;
+
+#[derive(Debug)]
+struct PendingArtifact {
+    lease: Option<Box<dyn ArtifactLease>>,
+    image: CodeImage,
+}
+
+#[derive(Clone, Debug)]
+struct MappedPublication {
+    code_start: NonZeroU64,
+    owner: MappedCodeOwnership,
+}
+
+#[derive(Debug)]
+struct CompileProduct<T> {
+    output: T,
+    pending: Option<PendingArtifact>,
+    mapped: Option<MappedPublication>,
+}
+
+impl PendingArtifact {
+    fn publish(mut self, artifact: PortableArtifact) {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
+        if let Some(lease) = self.lease.take() {
+            lease.publish(artifact);
+        }
+    }
+
+    fn publish_export(mut self, export: Box<dyn crate::artifact_cache::ArtifactExport>) {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_publish_attempts);
+        if let Some(lease) = self.lease.take() {
+            lease.publish_export(export);
+        }
+    }
+}
+
+impl Drop for PendingArtifact {
+    fn drop(&mut self) {
+        if self.lease.is_some() {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+        }
+    }
+}
 
 /// Frontend view handed to one compilation. Executable mappings are stable
 /// under the engine's compilation guard, so repeated block discovery can
@@ -53,6 +107,26 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     }
 
     #[inline]
+    fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
+        self.inner.code_image(guest_address)
+    }
+
+    #[inline]
+    fn cache_guest_profile(&self, image: CodeImage) -> Option<u64> {
+        self.inner.cache_guest_profile(image)
+    }
+
+    #[inline]
+    fn cache_image_covers_source(&self, image: CodeImage) -> bool {
+        self.inner.cache_image_covers_source(image)
+    }
+
+    #[inline]
+    fn cache_artifact_ranges_are_portable(&self, image: CodeImage, ranges: &[GuestRange]) -> bool {
+        self.inner.cache_artifact_ranges_are_portable(image, ranges)
+    }
+
+    #[inline]
     fn classify_static_target(&self, guest_rip: u64) -> crate::backend::StaticTarget {
         self.inner.classify_static_target(guest_rip)
     }
@@ -77,6 +151,36 @@ fn should_protect_code_reads(code_validation: CodeValidation) -> bool {
     code_validation == CodeValidation::None
 }
 
+#[inline]
+fn merge_guest_profile(base: u64, frontend: u64) -> u64 {
+    if frontend == 0 {
+        return base;
+    }
+    base ^ frontend.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
+}
+
+fn guest_bytes_match(
+    source: &dyn CodeSource,
+    start: u64,
+    expected: &[u8],
+    scratch: &mut [u8],
+) -> bool {
+    let mut offset = 0_usize;
+    while offset < expected.len() {
+        let len = scratch.len().min(expected.len() - offset);
+        let Some(address) = start.checked_add(offset as u64) else {
+            return false;
+        };
+        if source.read_code(address, &mut scratch[..len]).is_err()
+            || scratch[..len] != expected[offset..offset + len]
+        {
+            return false;
+        }
+        offset += len;
+    }
+    true
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PublishedUnit {
     pub(super) unit: CompiledUnit,
@@ -96,11 +200,517 @@ pub(super) enum UnitPublishOutcome {
     Invalidated,
 }
 
+enum VerifiedArtifactDecode<T> {
+    Hit(T),
+    SourceMismatch,
+    Invalid,
+}
+
+enum CachedArtifact<T> {
+    Accepted(T),
+    AcceptedMapped {
+        output: T,
+        publication: MappedPublication,
+    },
+    LocalOnly,
+    Reject(Digest),
+}
+
+struct ArtifactAddressResolver {
+    image: Digest,
+    image_base: u64,
+}
+
+impl RelocationResolver for ArtifactAddressResolver {
+    fn primary_image_base(&self) -> u64 {
+        self.image_base
+    }
+
+    fn image_base(&self, image: Digest) -> Option<u64> {
+        (image == self.image).then_some(self.image_base)
+    }
+
+    fn shared_code_base(&self) -> u64 {
+        0
+    }
+}
+
+fn acquire_artifact(
+    cache: &dyn ArtifactCache,
+    key: ArtifactKey,
+    image: CodeImage,
+) -> ArtifactAcquire {
+    cache.acquire(
+        key,
+        &ArtifactAddressResolver {
+            image: key.image,
+            image_base: image.base,
+        },
+    )
+}
+
 impl<B, F> Engine<B, F>
 where
     B: Backend,
     F: Frontend,
 {
+    fn collect_guest_code(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        output: &B::Output,
+    ) -> Option<Vec<GuestCodeRange>> {
+        let image_covers_source = source.cache_image_covers_source(image);
+        let mut guest_code = if image_covers_source {
+            Vec::new()
+        } else {
+            Vec::with_capacity(output.covered_ranges().len())
+        };
+        for range in output.covered_ranges() {
+            let rva = image.rva(range.start)?;
+            let end_rva = range.end.checked_sub(image.base)?;
+            let image_len = image.end.checked_sub(image.base)?;
+            if range.start >= range.end || end_rva > image_len {
+                return None;
+            }
+            if image_covers_source {
+                continue;
+            }
+            let len = usize::try_from(range.end - range.start).ok()?;
+            let mut bytes = vec![0; len];
+            source.read_code(range.start, &mut bytes).ok()?;
+            guest_code.push(GuestCodeRange { rva, bytes });
+        }
+        Some(guest_code)
+    }
+
+    fn build_portable_artifact(
+        &self,
+        guest_code: Vec<GuestCodeRange>,
+        backend: Aarch64Artifact,
+    ) -> Option<PortableArtifact> {
+        let artifact = PortableArtifact {
+            guest_code,
+            backend,
+        };
+        artifact.transport_len()?;
+        Some(artifact)
+    }
+
+    fn decode_verified_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        bytes: &[u8],
+    ) -> VerifiedArtifactDecode<B::Output> {
+        let Ok(artifact) = VerifiedArtifact::decode(bytes) else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        let image_covers_source = artifact.guest_code.is_empty();
+        if image_covers_source && !source.cache_image_covers_source(image) {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        for range in &artifact.guest_code {
+            let Some(start) = image.base.checked_add(range.rva) else {
+                return VerifiedArtifactDecode::Invalid;
+            };
+            let Some(end) = start.checked_add(range.bytes.len() as u64) else {
+                return VerifiedArtifactDecode::Invalid;
+            };
+            if start < image.base || end > image.end {
+                return VerifiedArtifactDecode::Invalid;
+            }
+            let mut current = vec![0; range.bytes.len()];
+            if source.read_code(start, &mut current).is_err() || current != range.bytes {
+                return VerifiedArtifactDecode::SourceMismatch;
+            }
+        }
+        let Some(output) = self.backend.decode_cache_artifact(&artifact.backend, image) else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        if !image_covers_source
+            && (output.covered_ranges().len() != artifact.guest_code.len()
+                || output
+                    .covered_ranges()
+                    .iter()
+                    .zip(&artifact.guest_code)
+                    .any(|(range, cached)| {
+                        let Some(start) = image.base.checked_add(cached.rva) else {
+                            return true;
+                        };
+                        let Some(end) = start.checked_add(cached.bytes.len() as u64) else {
+                            return true;
+                        };
+                        range.start != start || range.end != end
+                    }))
+        {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        VerifiedArtifactDecode::Hit(output)
+    }
+
+    fn decode_mapped_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        artifact: &dyn MappedArtifact,
+    ) -> VerifiedArtifactDecode<B::Output> {
+        let mut source_mismatch = false;
+        let mut invalid = false;
+        let mut source_range_count = 0_usize;
+        let mut scratch = [0_u8; 256];
+        let complete = artifact.visit_guest_code(&mut |rva, bytes| {
+            source_range_count += 1;
+            let Some(start) = image.base.checked_add(rva) else {
+                invalid = true;
+                return false;
+            };
+            let Some(end) = start.checked_add(bytes.len() as u64) else {
+                invalid = true;
+                return false;
+            };
+            if bytes.is_empty() || start < image.base || end > image.end {
+                invalid = true;
+                return false;
+            }
+            if !guest_bytes_match(source, start, bytes, &mut scratch) {
+                source_mismatch = true;
+                return false;
+            }
+            true
+        });
+        if source_mismatch {
+            return VerifiedArtifactDecode::SourceMismatch;
+        }
+        if invalid || !complete {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        let image_covers_source = source_range_count == 0;
+        if image_covers_source && !source.cache_image_covers_source(image) {
+            return VerifiedArtifactDecode::Invalid;
+        }
+        let code_words = artifact.code_words();
+        let Some(code) = MappedCode::new(code_words, artifact.ownership())
+            .filter(|code| code.start() == artifact.code_start())
+        else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        let Some(output) =
+            self.backend
+                .decode_mapped_cache_artifact(code, artifact.metadata(), image)
+        else {
+            return VerifiedArtifactDecode::Invalid;
+        };
+        if !image_covers_source {
+            let mut range_index = 0_usize;
+            let mut ranges_match = true;
+            let complete = artifact.visit_guest_code(&mut |rva, bytes| {
+                let Some(range) = output.covered_ranges().get(range_index) else {
+                    ranges_match = false;
+                    return false;
+                };
+                range_index += 1;
+                let Some(start) = image.base.checked_add(rva) else {
+                    ranges_match = false;
+                    return false;
+                };
+                let Some(end) = start.checked_add(bytes.len() as u64) else {
+                    ranges_match = false;
+                    return false;
+                };
+                if range.start != start || range.end != end {
+                    ranges_match = false;
+                    return false;
+                }
+                true
+            });
+            if !complete || !ranges_match || range_index != output.covered_ranges().len() {
+                return VerifiedArtifactDecode::Invalid;
+            }
+        }
+        VerifiedArtifactDecode::Hit(output)
+    }
+
+    fn inspect_cached_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        guest_profile: u64,
+        bytes: &[u8],
+    ) -> CachedArtifact<B::Output> {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
+        if source.cache_guest_profile(image) != Some(guest_profile) {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+            return CachedArtifact::LocalOnly;
+        }
+        match self.decode_verified_artifact(source, image, bytes) {
+            VerifiedArtifactDecode::Hit(output) => {
+                if source.cache_guest_profile(image) == Some(guest_profile)
+                    && source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+                {
+                    CachedArtifact::Accepted(output)
+                } else {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+                    CachedArtifact::LocalOnly
+                }
+            }
+            VerifiedArtifactDecode::SourceMismatch => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_source_mismatches);
+                CachedArtifact::Reject(Digest::hash(bytes))
+            }
+            VerifiedArtifactDecode::Invalid => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
+                CachedArtifact::Reject(Digest::hash(bytes))
+            }
+        }
+    }
+
+    fn inspect_mapped_artifact(
+        &self,
+        source: &dyn CodeSource,
+        image: CodeImage,
+        guest_profile: u64,
+        artifact: &dyn MappedArtifact,
+    ) -> CachedArtifact<B::Output> {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_hits);
+        if source.cache_guest_profile(image) != Some(guest_profile) {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+            return CachedArtifact::LocalOnly;
+        }
+        match self.decode_mapped_artifact(source, image, artifact) {
+            VerifiedArtifactDecode::Hit(output) => {
+                if source.cache_guest_profile(image) == Some(guest_profile)
+                    && source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+                {
+                    if artifact.execute_in_place() {
+                        CachedArtifact::AcceptedMapped {
+                            output,
+                            publication: MappedPublication {
+                                code_start: artifact.code_start(),
+                                owner: artifact.ownership(),
+                            },
+                        }
+                    } else {
+                        CachedArtifact::Accepted(output)
+                    }
+                } else {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+                    CachedArtifact::LocalOnly
+                }
+            }
+            VerifiedArtifactDecode::SourceMismatch => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_source_mismatches);
+                CachedArtifact::Reject(artifact.artifact_digest())
+            }
+            VerifiedArtifactDecode::Invalid => {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_decode_failures);
+                CachedArtifact::Reject(artifact.artifact_digest())
+            }
+        }
+    }
+
+    fn compile_cacheable_artifact(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        image: CodeImage,
+        guest_profile: u64,
+        lease: Box<dyn ArtifactLease>,
+    ) -> Result<(B::Output, Option<PendingArtifact>), B::Error> {
+        Cross86Telemetry.increment(&Cross86Telemetry.artifact_leases);
+        let requirements: ArtifactRequirements = lease.requirements();
+        let output = self
+            .backend
+            .compile_cacheable_in(request, source, context, requirements)?;
+        let metrics = ArtifactMetrics {
+            code_words: output.code_words().len(),
+            guest_instructions: output.instruction_count(),
+            entrypoints: output.entrypoints().len(),
+        };
+        let pending = if !output.cache_exportable()
+            || !requirements.accepts(metrics)
+            || source.cache_guest_profile(image) != Some(guest_profile)
+            || !source.cache_artifact_ranges_are_portable(image, output.covered_ranges())
+        {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_range_rejections);
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_aborted);
+            None
+        } else {
+            Some(PendingArtifact {
+                lease: Some(lease),
+                image,
+            })
+        };
+        Ok((output, pending))
+    }
+
+    fn compile_with_artifact_cache(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        domain: CacheDomain,
+    ) -> Result<CompileProduct<B::Output>, B::Error> {
+        let available_cache = self
+            .artifact_cache
+            .as_ref()
+            .filter(|cache| cache.is_available());
+        let cache_context = available_cache.and_then(|cache| {
+            let image = source.code_image(request.guest_rip)?;
+            let guest_profile = source.cache_guest_profile(image)?;
+            let namespace = self.backend.cache_namespace(request.guest_mode, context)?;
+            let entry_rva = image.rva(request.guest_rip)?;
+            let image_digest = Digest::new(*image.id.as_bytes());
+            let key = ArtifactKey {
+                namespace,
+                image: image_digest,
+                entry_rva,
+                compile: ArtifactCompileKey {
+                    domain: ArtifactDomainKey {
+                        environment: domain.environment.value(),
+                        extent: match domain.extent {
+                            ExecutionExtent::Block => ArtifactExecutionExtent::Block,
+                            ExecutionExtent::Instruction => ArtifactExecutionExtent::Instruction,
+                        },
+                        backend_profile: domain.backend_profile,
+                        guest_profile: merge_guest_profile(domain.guest_profile, guest_profile),
+                    },
+                    context: context.value(),
+                    instruction_limit: request.instruction_limit,
+                    block_limit: request.block_limit,
+                    single_instruction: request.single_instruction,
+                    record_source_map: request.record_source_map,
+                    code_validation: match request.code_validation {
+                        CodeValidation::None => ArtifactCodeValidation::None,
+                        CodeValidation::Entry => ArtifactCodeValidation::Entry,
+                    },
+                },
+                guest_code: image_digest,
+                guest_len: 0,
+            };
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
+            Some((
+                cache.as_ref(),
+                acquire_artifact(cache.as_ref(), key, image),
+                image,
+                guest_profile,
+                key,
+            ))
+        });
+
+        let Some((cache, mut acquired, image, guest_profile, key)) = cache_context else {
+            return self
+                .backend
+                .compile_in(request, source, context)
+                .map(|output| CompileProduct {
+                    output,
+                    pending: None,
+                    mapped: None,
+                });
+        };
+        let mut repair_attempted = false;
+        loop {
+            match acquired {
+                ArtifactAcquire::Hit(bytes) => {
+                    match self.inspect_cached_artifact(source, image, guest_profile, &bytes) {
+                        CachedArtifact::Accepted(output) => {
+                            return Ok(CompileProduct {
+                                output,
+                                pending: None,
+                                mapped: None,
+                            });
+                        }
+                        CachedArtifact::AcceptedMapped { .. } => {
+                            unreachable!("encoded cache hit returned mapped code")
+                        }
+                        CachedArtifact::LocalOnly => break,
+                        CachedArtifact::Reject(artifact_digest) => {
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_reject_attempts);
+                            cache.reject(key, artifact_digest);
+                            if repair_attempted {
+                                break;
+                            }
+                            repair_attempted = true;
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_attempts);
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
+                            acquired = acquire_artifact(cache, key, image);
+                        }
+                    }
+                }
+                ArtifactAcquire::Mapped(artifact) => {
+                    match self.inspect_mapped_artifact(
+                        source,
+                        image,
+                        guest_profile,
+                        artifact.as_ref(),
+                    ) {
+                        CachedArtifact::AcceptedMapped {
+                            output,
+                            publication,
+                        } => {
+                            return Ok(CompileProduct {
+                                output,
+                                pending: None,
+                                mapped: Some(publication),
+                            });
+                        }
+                        CachedArtifact::Accepted(output) => {
+                            return Ok(CompileProduct {
+                                output,
+                                pending: None,
+                                mapped: None,
+                            });
+                        }
+                        CachedArtifact::LocalOnly => break,
+                        CachedArtifact::Reject(artifact_digest) => {
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_reject_attempts);
+                            cache.reject(key, artifact_digest);
+                            if repair_attempted {
+                                break;
+                            }
+                            repair_attempted = true;
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_attempts);
+                            Cross86Telemetry.increment(&Cross86Telemetry.artifact_lookup_attempts);
+                            acquired = acquire_artifact(cache, key, image);
+                        }
+                    }
+                }
+                ArtifactAcquire::Lease(lease) => {
+                    if repair_attempted {
+                        Cross86Telemetry.increment(&Cross86Telemetry.artifact_repair_leases);
+                    }
+                    return self
+                        .compile_cacheable_artifact(
+                            request,
+                            source,
+                            context,
+                            image,
+                            guest_profile,
+                            lease,
+                        )
+                        .map(|(output, pending)| CompileProduct {
+                            output,
+                            pending,
+                            mapped: None,
+                        });
+                }
+                ArtifactAcquire::Unavailable => {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_unavailable);
+                    break;
+                }
+            }
+        }
+
+        self.backend
+            .compile_in(request, source, context)
+            .map(|output| CompileProduct {
+                output,
+                pending: None,
+                mapped: None,
+            })
+    }
+
     pub(super) fn publish_output<T: CompileOutput>(
         &self,
         request_rip: u64,
@@ -123,6 +733,43 @@ where
                 self.code_heap.retired_count(),
             );
         }
+        self.describe_published_output(output, published.entry, published.len_bytes, None)
+    }
+
+    pub(super) fn publish_mapped_output<T: CompileOutput>(
+        &self,
+        request_rip: u64,
+        output: &T,
+        code_start: NonZeroU64,
+        owner: MappedCodeOwnership,
+    ) -> Result<PublishedUnit, EngineError<B::Error>> {
+        let guest_start = output.guest_start();
+        let guest_end = output.guest_end();
+        if guest_start != request_rip || guest_end <= guest_start {
+            return Err(EngineError::InvalidBlockRange);
+        }
+        let code_len_bytes = output
+            .code_words()
+            .len()
+            .checked_mul(size_of::<u32>())
+            .and_then(|len| u32::try_from(len).ok())
+            .filter(|len| *len != 0)
+            .ok_or(EngineError::InvalidBlockRange)?;
+        if !owner.contains(code_start.get(), code_len_bytes) {
+            return Err(EngineError::InvalidBlockRange);
+        }
+        self.describe_published_output(output, code_start, code_len_bytes, Some(owner))
+    }
+
+    fn describe_published_output<T: CompileOutput>(
+        &self,
+        output: &T,
+        code_start_addr: NonZeroU64,
+        code_len_bytes: u32,
+        owner: Option<MappedCodeOwnership>,
+    ) -> Result<PublishedUnit, EngineError<B::Error>> {
+        let guest_start = output.guest_start();
+        let guest_end = output.guest_end();
         let templates = output.entrypoints();
         if templates.is_empty()
             || templates[0].guest_rip != guest_start
@@ -131,17 +778,15 @@ where
         {
             return Err(EngineError::InvalidBlockRange);
         }
-        let primary_linked_offset =
-            valid_entry_offset(templates[0].linked_offset, published.len_bytes);
-        let primary_cache_offset =
-            valid_entry_offset(templates[0].cache_offset, published.len_bytes);
-        let code_start = HostBlockId::new(published.entry);
+        let primary_linked_offset = valid_entry_offset(templates[0].linked_offset, code_len_bytes);
+        let primary_cache_offset = valid_entry_offset(templates[0].cache_offset, code_len_bytes);
+        let code_start = HostBlockId::new(code_start_addr);
         let block = CompiledBlock {
             guest_start,
             guest_end,
             code_start,
             entry: code_start,
-            code_len_bytes: published.len_bytes,
+            code_len_bytes,
             instruction_count: output.instruction_count(),
             chained_entry_offset: primary_linked_offset.unwrap_or(0),
             direct_link_valid: templates[0].allow_direct_link() && primary_linked_offset.is_some(),
@@ -150,7 +795,7 @@ where
             cut_at_budget: output.cut_at_budget(),
         };
 
-        let primary_entry_addr = published.entry.get();
+        let primary_entry_addr = code_start_addr.get();
         let mut entries = Vec::new();
         for template in templates
             .iter()
@@ -166,7 +811,7 @@ where
                 return Err(EngineError::InvalidBlockRange);
             }
             let Some(dispatcher_offset) =
-                valid_entry_offset(template.dispatcher_offset, published.len_bytes)
+                valid_entry_offset(template.dispatcher_offset, code_len_bytes)
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
@@ -175,8 +820,8 @@ where
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
-            let linked_offset = valid_entry_offset(template.linked_offset, published.len_bytes);
-            let cache_offset = valid_entry_offset(template.cache_offset, published.len_bytes);
+            let linked_offset = valid_entry_offset(template.linked_offset, code_len_bytes);
+            let cache_offset = valid_entry_offset(template.cache_offset, code_len_bytes);
             if entries.is_empty() {
                 entries.push(block);
             }
@@ -185,7 +830,7 @@ where
                 guest_end,
                 code_start,
                 entry: HostBlockId::new(entry_raw),
-                code_len_bytes: published.len_bytes,
+                code_len_bytes,
                 instruction_count: output.instruction_count(),
                 chained_entry_offset: linked_offset.unwrap_or(0),
                 direct_link_valid: template.allow_direct_link() && linked_offset.is_some(),
@@ -195,14 +840,20 @@ where
             });
         }
 
+        let mut unit = CompiledUnit::from_primary_entries(
+            block,
+            entries,
+            output.covered_ranges(),
+            output.code_version().cloned(),
+        );
+        if let Some(owner) = owner {
+            unit = unit
+                .with_mapped_code(owner)
+                .ok_or(EngineError::InvalidBlockRange)?;
+        }
         Ok(PublishedUnit {
-            unit: CompiledUnit::from_primary_entries(
-                block,
-                entries,
-                output.covered_ranges(),
-                output.code_version().cloned(),
-            ),
-            len_bytes: published.len_bytes,
+            unit,
+            len_bytes: code_len_bytes,
         })
     }
 
@@ -378,6 +1029,39 @@ where
         Ok(BlockOrigin::Compiled(block))
     }
 
+    fn finish_published_output(
+        &self,
+        output: B::Output,
+        pending: Option<PendingArtifact>,
+        guest_code: Option<Vec<GuestCodeRange>>,
+        entry_addr: u64,
+    ) {
+        let Some(pending) = pending else {
+            self.backend.on_block_published(output, entry_addr);
+            return;
+        };
+        let deferred = guest_code.as_deref().and_then(|guest_code| {
+            self.backend
+                .defer_cache_export(&output, pending.image, guest_code)
+        });
+        if let Some(deferred) = deferred {
+            self.backend.on_block_published(output, entry_addr);
+            pending.publish_export(deferred);
+            return;
+        }
+        let artifact = guest_code.and_then(|guest_code| {
+            self.backend
+                .export_cache_artifact(&output, pending.image)
+                .and_then(|backend| self.build_portable_artifact(guest_code, backend))
+        });
+        self.backend.on_block_published(output, entry_addr);
+        if let Some(artifact) = artifact {
+            pending.publish(artifact);
+        } else {
+            Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
+        }
+    }
+
     /// Compiles `compile_rip` under `budget` and publishes the result: code
     /// heap, block cache, retirement of displaced units, observers, backend
     /// link tables, and SMC tracking. The cache may refuse the unit in favor
@@ -406,10 +1090,11 @@ where
             protect_code_reads: should_protect_code_reads(code_validation),
         };
         Cross86Telemetry.increment(&Cross86Telemetry.compile_unit_attempts);
-        let mut compiled = self
-            .backend
-            .compile_in(compile_request, &source, context)
+        let product = self
+            .compile_with_artifact_cache(compile_request, &source, context, domain)
             .map_err(EngineError::Backend)?;
+        let mut compiled = product.output;
+        let pending_artifact = product.pending;
 
         if self.cache.generation() != cache_generation {
             Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
@@ -421,9 +1106,17 @@ where
                 existing_primary: existing.block,
             });
         }
-        let published = self.publish_output(compile_rip, &compiled)?;
+        let published = match product.mapped {
+            Some(mapped) => {
+                self.publish_mapped_output(compile_rip, &compiled, mapped.code_start, mapped.owner)?
+            }
+            None => self.publish_output(compile_rip, &compiled)?,
+        };
         let primary_block = published.unit.primary_block();
         let primary_entry_addr = primary_block.entry_addr();
+        let guest_code = pending_artifact
+            .as_ref()
+            .and_then(|pending| self.collect_guest_code(&source, pending.image, &compiled));
         let Some((publish_result, _retired_units)) = self.cache.publish_unit_with_generation(
             domain,
             published.unit,
@@ -451,8 +1144,7 @@ where
             });
         }
 
-        self.backend
-            .on_block_published(compiled, primary_entry_addr);
+        self.finish_published_output(compiled, pending_artifact, guest_code, primary_entry_addr);
         Cross86Telemetry.increment(&Cross86Telemetry.compile_inserted);
         Ok(UnitPublishOutcome::Inserted {
             primary_block,

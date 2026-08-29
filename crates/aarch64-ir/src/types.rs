@@ -1,5 +1,5 @@
 /// Guest execution mode.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum GuestMode {
     X86,
@@ -15,7 +15,7 @@ pub enum Signedness {
 }
 
 /// Semantic value type.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum Type {
     I8,
@@ -57,7 +57,7 @@ impl Type {
 }
 
 /// Guest memory ordering selected for a translated access.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum MemoryOrder {
     /// Relaxed host access with no additional ordering.

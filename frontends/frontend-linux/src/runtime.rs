@@ -1,10 +1,12 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use backend_aarch64::{
     Aarch64Backend, BackendError, CompileObserver, HostFeatures, TranslationOptions,
     cpuid::{CpuidFeatureOverrides, CpuidTable, cross86_cpuid_helper},
 };
 use runtime::code::{CodeHeap, CodeHeapConfig};
+use runtime::compile::{Compiler, TranslationContext};
 use runtime::context::GuestContext;
 use runtime::execution::{Engine, EngineConfig};
 use runtime::frontend::EnvironmentId;
@@ -27,6 +29,8 @@ pub struct LinuxRuntime {
     engine_config: EngineConfig,
     code_heap_config: CodeHeapConfig,
     observer: Option<Arc<dyn CompileObserver>>,
+    cache_endpoint: Option<Vec<u8>>,
+    code_cache: Option<Arc<crate::code_cache::LinuxCodeCache>>,
     backend: LinuxBackend,
     cpuid_table: Box<CpuidTable>,
     engine: LinuxEngine,
@@ -73,6 +77,7 @@ impl LinuxRuntime {
             engine_config,
             code_heap_config,
             None,
+            None,
         )
     }
 
@@ -84,6 +89,7 @@ impl LinuxRuntime {
         engine_config: EngineConfig,
         code_heap_config: CodeHeapConfig,
         observer: Option<Arc<dyn CompileObserver>>,
+        cache_endpoint: Option<Vec<u8>>,
     ) -> Self {
         translation_options.runtime_capabilities.callret_guard_pages = true;
         let platform = linux_code_heap_platform();
@@ -106,6 +112,23 @@ impl LinuxRuntime {
             engine_config_for_process(&process, engine_config),
             code_heap,
         );
+        let code_cache = if cache_endpoint.is_some()
+            && backend
+                .cache_namespace(process.guest_mode(), TranslationContext::BASELINE)
+                .is_some()
+        {
+            cache_endpoint
+                .as_ref()
+                .and_then(|endpoint| crate::code_cache::LinuxCodeCache::new(endpoint.clone()))
+                .map(Arc::new)
+        } else {
+            None
+        };
+        if let Some(cache) = code_cache.as_ref() {
+            engine = engine.with_artifact_cache(
+                Arc::clone(cache) as Arc<dyn runtime::artifact_cache::ArtifactCache>
+            );
+        }
         engine.set_cpuid_helper(cross86_cpuid_helper);
         engine.set_environment_call_handler(crate::vdso_host::linux_vdso);
         process.set_cpuid_table_ptr((&*cpuid_table) as *const CpuidTable as u64);
@@ -117,6 +140,8 @@ impl LinuxRuntime {
             engine_config,
             code_heap_config,
             observer,
+            cache_endpoint,
+            code_cache,
             backend,
             cpuid_table,
             engine,
@@ -154,7 +179,14 @@ impl LinuxRuntime {
             self.observer
                 .as_ref()
                 .and_then(|observer| observer.recreate_for_process()),
+            self.cache_endpoint.clone(),
         )
+    }
+
+    pub(crate) fn shutdown_code_cache(&self) {
+        if let Some(cache) = self.code_cache.as_ref() {
+            cache.shutdown();
+        }
     }
 
     #[must_use]

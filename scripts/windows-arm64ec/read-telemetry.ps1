@@ -68,12 +68,29 @@ $names = @(
     'arm64ec_dirty_requests',
     'arm64ec_dirty_removed',
     'arm64ec_read_file_requests',
-    'arm64ec_read_file_removed'
+    'arm64ec_read_file_removed',
+    'artifact_lookup_attempts',
+    'artifact_hits',
+    'artifact_leases',
+    'artifact_unavailable',
+    'artifact_decode_failures',
+    'artifact_export_failures',
+    'artifact_publish_attempts',
+    'artifact_aborted',
+    'artifact_range_rejections',
+    'artifact_source_mismatches',
+    'artifact_reject_attempts',
+    'artifact_repair_attempts',
+    'artifact_repair_leases',
+    'artifact_image_cache_hits',
+    'artifact_image_scans',
+    'artifact_image_unavailable',
+    'artifact_image_bytes_hashed'
 )
 $counterFirst = 2
 $counterLast = 17
 $arm64ecCounterFirst = 20
-$telemetryVersion = 2
+$telemetryVersion = 7
 $processAccess = 0x1038
 
 function Read-Telemetry([IntPtr]$Handle, [IntPtr]$Address) {

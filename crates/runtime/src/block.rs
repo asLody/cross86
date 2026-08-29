@@ -1,3 +1,4 @@
+use crate::code_owner::MappedCodeOwnership;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
@@ -26,7 +27,7 @@ impl Default for HostBlockId {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum ExitTag {
     #[default]
@@ -284,7 +285,7 @@ impl BlockBudget {
     };
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct GuestRange {
     pub start: u64,
     pub end: u64,
@@ -305,7 +306,7 @@ impl GuestRange {
 }
 
 /// Exact guest bytes represented by one cached translation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CodeRange {
     guest_start: u64,
     bytes: Box<[u8]>,
@@ -332,7 +333,7 @@ impl CodeRange {
 }
 
 /// Source version validated by a cached translation before execution.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CodeVersion {
     ranges: Box<[CodeRange]>,
 }
@@ -342,6 +343,23 @@ impl CodeVersion {
     #[inline]
     pub fn new(ranges: Box<[CodeRange]>) -> Self {
         Self { ranges }
+    }
+
+    pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
+        let mut starts = Vec::with_capacity(self.ranges.len());
+        for range in &self.ranges {
+            let Some(offset) = range.guest_start.checked_sub(old_base) else {
+                return false;
+            };
+            let Some(start) = new_base.checked_add(offset) else {
+                return false;
+            };
+            starts.push(start);
+        }
+        for (range, start) in self.ranges.iter_mut().zip(starts) {
+            range.guest_start = start;
+        }
+        true
     }
 
     #[must_use]
@@ -452,6 +470,7 @@ pub struct CompiledUnit {
     primary_entry_count: usize,
     covered_ranges: CoveredRanges,
     code_version: Option<CodeVersion>,
+    mapped_code: Option<MappedCodeOwnership>,
 }
 
 impl CompiledUnit {
@@ -464,6 +483,7 @@ impl CompiledUnit {
             primary_entry_count: 1,
             covered_ranges: CoveredRanges::primary(primary),
             code_version: None,
+            mapped_code: None,
         }
     }
 
@@ -480,6 +500,7 @@ impl CompiledUnit {
             primary_entry_count: 1,
             covered_ranges: CoveredRanges::from_box(primary, covered_ranges),
             code_version: None,
+            mapped_code: None,
         }
     }
 
@@ -501,7 +522,26 @@ impl CompiledUnit {
             primary_entry_count,
             covered_ranges: CoveredRanges::from_slice(primary, covered_ranges),
             code_version,
+            mapped_code: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_mapped_code(mut self, owner: MappedCodeOwnership) -> Option<Self> {
+        if self
+            .entry_blocks()
+            .iter()
+            .any(|block| !owner.contains(block.code_start.get().get(), block.code_len_bytes))
+        {
+            return None;
+        }
+        self.mapped_code = Some(owner);
+        Some(self)
+    }
+
+    #[must_use]
+    pub const fn mapped_code(&self) -> Option<&MappedCodeOwnership> {
+        self.mapped_code.as_ref()
     }
 
     #[must_use]

@@ -68,7 +68,7 @@ categorized in the final summary and are never counted as passes.
 
 `rockstar_ipc_path_hot.asm` embeds those bytes directly, checks both sides of
 their branches, and repeats the sequence 10,000 times. It exercises normal JIT
-translation, block linking, translated-block reuse, and flags crossing block exits.
+translation, block linking, code-cache reuse, and flags crossing block exits.
 
 Run it against both translators:
 

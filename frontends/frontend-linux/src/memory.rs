@@ -13,6 +13,8 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bitflags::bitflags;
+use code_cache::Digest;
+use runtime::compile::{CodeImage, CodeImageId};
 use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
 use runtime::memory::{ExecutableRange, MemoryPerms, SmcWriteAlias};
@@ -320,6 +322,13 @@ pub(crate) struct FdMapping {
     pub(crate) file_identity: FileIdentity,
     pub(crate) file_offset: i64,
     pub(crate) name: Option<String>,
+}
+
+fn closest_code_anchor(anchors: &[u64], projected: u64) -> Option<u64> {
+    anchors
+        .iter()
+        .copied()
+        .min_by_key(|anchor| (anchor.abs_diff(projected), *anchor))
 }
 
 impl GuestMemoryMap {
@@ -1925,6 +1934,57 @@ impl GuestMemoryMap {
         }
 
         Ok(ExecutableRange { start, end })
+    }
+
+    pub(crate) fn code_image(&self, guest_rip: u64) -> Option<CodeImage> {
+        let region = self.find_region(guest_rip)?;
+        if region.shared
+            || !region.perms.contains(MappingPerms::EXEC)
+            || region.perms.contains(MappingPerms::WRITE)
+        {
+            return None;
+        }
+        let file = region.file_identity?;
+        let anchors = self
+            .regions
+            .values()
+            .filter(|candidate| candidate.file_identity == Some(file) && candidate.file_offset == 0)
+            .map(|candidate| candidate.guest_start)
+            .collect::<Vec<_>>();
+        let projected_base = region.guest_start.checked_sub(region.file_offset)?;
+        let base = closest_code_anchor(&anchors, projected_base).unwrap_or(projected_base);
+        let mut end = region.guest_end();
+        for candidate in self.regions.values() {
+            if candidate.file_identity != Some(file) {
+                continue;
+            }
+            let Some(candidate_base) = candidate.guest_start.checked_sub(candidate.file_offset)
+            else {
+                continue;
+            };
+            if closest_code_anchor(&anchors, candidate_base).unwrap_or(candidate_base) == base {
+                end = end.max(candidate.guest_end());
+            }
+        }
+        if guest_rip < base || guest_rip >= end {
+            return None;
+        }
+
+        let mut key = [0_u8; 40];
+        for (index, value) in [
+            file.dev,
+            file.ino,
+            file.size,
+            file.modified_sec as u64,
+            file.modified_nsec as u64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            key[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let digest = Digest::hash(&key);
+        CodeImage::new(CodeImageId::new(*digest.as_bytes()), base, end)
     }
 
     fn map_fixed_anonymous_range(
@@ -3883,6 +3943,72 @@ mod tests {
             .unwrap_or_else(|err| panic!("read_memory failed: {err:?}"));
         assert_eq!(&read_back[..source.len()], source.as_slice());
         assert!(read_back[source.len()..].iter().all(|&byte| byte == 0));
+
+        hostcalls::close(fd).unwrap_or_else(|errno| panic!("close failed: {errno}"));
+    }
+
+    #[test]
+    fn file_backed_code_image_reuses_key_after_rebase() {
+        let mut map = GuestMemoryMap::new(GuestMode::X86_64);
+        let page_size = map.page_size();
+        let name = CString::new("cross86-code-image")
+            .unwrap_or_else(|err| panic!("cstring failed: {err}"));
+        let fd = hostcalls::memfd_create(&name, 0)
+            .unwrap_or_else(|errno| panic!("memfd_create failed: {errno}"));
+        hostcalls::ftruncate(
+            fd,
+            i64::try_from(page_size * 8).unwrap_or_else(|_| panic!("file size overflow")),
+        )
+        .unwrap_or_else(|errno| panic!("ftruncate failed: {errno}"));
+
+        for base in [0x4100_0000, 0x5100_0000] {
+            map.map_file_backed_fd(
+                Some(base),
+                page_size,
+                page_size,
+                MappingPerms::READ,
+                fd,
+                0,
+                Some("headers".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map_file_backed_fd failed: {err}"));
+            map.map_file_backed_fd(
+                Some(base + page_size * 3),
+                page_size,
+                page_size,
+                MappingPerms::READ | MappingPerms::EXEC,
+                fd,
+                i64::try_from(page_size * 2).unwrap_or_else(|_| panic!("offset overflow")),
+                Some("code".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map code failed: {err}"));
+            map.map_file_backed_fd(
+                Some(base + page_size * 6),
+                page_size,
+                page_size,
+                MappingPerms::READ,
+                fd,
+                i64::try_from(page_size * 4).unwrap_or_else(|_| panic!("offset overflow")),
+                Some("data".to_owned()),
+            )
+            .unwrap_or_else(|err| panic!("map data failed: {err}"));
+        }
+
+        let first = map
+            .code_image(0x4100_0000 + page_size * 3 + 0x10)
+            .unwrap_or_else(|| panic!("first code image is missing"));
+        let second = map
+            .code_image(0x5100_0000 + page_size * 3 + 0x10)
+            .unwrap_or_else(|| panic!("second code image is missing"));
+        assert_eq!(first.id, second.id);
+        assert_eq!(
+            (first.base, first.end),
+            (0x4100_0000, 0x4100_0000 + page_size * 7)
+        );
+        assert_eq!(
+            (second.base, second.end),
+            (0x5100_0000, 0x5100_0000 + page_size * 7)
+        );
 
         hostcalls::close(fd).unwrap_or_else(|errno| panic!("close failed: {errno}"));
     }

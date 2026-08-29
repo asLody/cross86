@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const TELEMETRY_VERSION: u64 = 2;
+pub const TELEMETRY_VERSION: u64 = 7;
 
 macro_rules! define_telemetry {
     ($($field:ident),+ $(,)?) => {
@@ -61,6 +61,23 @@ define_telemetry! {
     arm64ec_dirty_removed,
     arm64ec_read_file_requests,
     arm64ec_read_file_removed,
+    artifact_lookup_attempts,
+    artifact_hits,
+    artifact_leases,
+    artifact_unavailable,
+    artifact_decode_failures,
+    artifact_export_failures,
+    artifact_publish_attempts,
+    artifact_aborted,
+    artifact_range_rejections,
+    artifact_source_mismatches,
+    artifact_reject_attempts,
+    artifact_repair_attempts,
+    artifact_repair_leases,
+    artifact_image_cache_hits,
+    artifact_image_scans,
+    artifact_image_unavailable,
+    artifact_image_bytes_hashed,
 }
 
 impl Telemetry {
@@ -122,6 +139,14 @@ mod tests {
         assert_eq!(offset_of!(Telemetry, enabled), 8);
         assert_eq!(offset_of!(Telemetry, heap_retired_regions), 19 * 8);
         assert_eq!(offset_of!(Telemetry, arm64ec_read_file_removed), 35 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_lookup_attempts), 36 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_aborted), 43 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_range_rejections), 44 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_source_mismatches), 45 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_reject_attempts), 46 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_repair_leases), 48 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_image_cache_hits), 49 * 8);
+        assert_eq!(offset_of!(Telemetry, artifact_image_bytes_hashed), 52 * 8);
     }
 
     #[test]

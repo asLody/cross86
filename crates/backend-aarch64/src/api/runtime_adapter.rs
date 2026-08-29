@@ -1,20 +1,53 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use code_cache::{GuestCodeRange, PortableArtifact};
 use core::mem;
+use runtime::artifact_cache::{ArtifactExport, ArtifactRequirements};
 use runtime::compile::Compiler;
-use runtime::compile::{CompileRequest, TranslationContext};
+use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
-use runtime::code::CompiledBlock;
+use runtime::code::{CompiledBlock, MappedCode};
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
 use runtime::execution::{Backend, ExitTag, LinkExit};
 use runtime::fault::{ExceptionCause, ExecutionFault, SynchronousFault, TrapVector};
+use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
 
 use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
 use crate::exception::ExceptionMetadata;
 use crate::recovery::RecoveryMetadata;
+
+#[derive(Debug)]
+struct Aarch64ArtifactExport {
+    backend: code_cache::Aarch64Artifact,
+    guest_code: Vec<GuestCodeRange>,
+}
+
+impl ArtifactExport for Aarch64ArtifactExport {
+    fn estimated_len(&self) -> usize {
+        self.backend
+            .code_words
+            .len()
+            .saturating_mul(core::mem::size_of::<u32>())
+            .saturating_add(
+                self.guest_code
+                    .iter()
+                    .map(|range| range.bytes.len())
+                    .sum::<usize>(),
+            )
+    }
+
+    fn finish(self: Box<Self>) -> Option<PortableArtifact> {
+        let export = *self;
+        Some(PortableArtifact {
+            guest_code: export.guest_code,
+            backend: export.backend,
+        })
+    }
+}
 
 impl Compiler for Aarch64Backend {
     type Error = BackendError;
@@ -35,6 +68,58 @@ impl Compiler for Aarch64Backend {
         context: TranslationContext,
     ) -> Result<Self::Output, Self::Error> {
         self.compiler().compile_in(request, source, context)
+    }
+
+    fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        requirements: ArtifactRequirements,
+    ) -> Result<Self::Output, Self::Error> {
+        self.compiler()
+            .compile_cacheable_in(request, source, context, requirements)
+    }
+
+    fn cache_namespace(
+        &self,
+        guest_mode: GuestMode,
+        context: TranslationContext,
+    ) -> Option<code_cache::ArtifactNamespace> {
+        Aarch64Backend::cache_namespace(self, guest_mode, context)
+    }
+
+    fn export_cache_artifact(
+        &self,
+        output: &Self::Output,
+        image: CodeImage,
+    ) -> Option<code_cache::Aarch64Artifact> {
+        output.cache_artifact(image).ok()
+    }
+
+    fn defer_cache_export(
+        &self,
+        output: &Self::Output,
+        image: CodeImage,
+        guest_code: &[GuestCodeRange],
+    ) -> Option<Box<dyn ArtifactExport>> {
+        Some(Box::new(Aarch64ArtifactExport {
+            backend: output.cache_artifact(image).ok()?,
+            guest_code: guest_code.to_vec(),
+        }))
+    }
+
+    fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {
+        Aarch64CompileOutput::decode_cache_artifact(artifact, image).ok()
+    }
+
+    fn decode_mapped_cache_artifact(
+        &self,
+        code: MappedCode,
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Option<Self::Output> {
+        Aarch64CompileOutput::decode_mapped_cache_metadata(code, metadata, image).ok()
     }
 
     fn context(&self, _guest_context: &GuestContext) -> TranslationContext {
@@ -87,11 +172,14 @@ impl Backend for Aarch64Backend {
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
         self.ctx
             .links()
-            .publish(entry_addr, mem::take(&mut output.pending_links));
+            .publish(entry_addr, output.pending_links.clone());
         if let Some(observer) = &self.observer {
             observer.published(output, entry_addr);
         }
         publish_exceptions(self, output, entry_addr);
+    }
+
+    fn on_block_published(&self, mut output: Self::Output, _entry_addr: u64) {
         self.ctx
             .recycle_code(mem::take(&mut output.code_words), output.code_storage);
     }
@@ -171,7 +259,7 @@ fn publish_exceptions(
         return;
     };
     let metadata = ExceptionMetadata {
-        recovery: RecoveryMetadata {
+        recovery: Arc::new(RecoveryMetadata {
             code_len_bytes,
             body_word_offset: output.body_word_offset,
             frame_bytes: output.frame_bytes,
@@ -185,9 +273,10 @@ fn publish_exceptions(
             flag_recipes: mem::take(&mut output.flag_recipes),
             recovery_immediates: mem::take(&mut output.recovery_immediates),
             source_map: mem::take(&mut output.source_map),
-        },
-        atomic_slow_paths: mem::take(&mut output.atomic_slow_paths),
-        tso_patches: mem::take(&mut output.tso_patches),
+        }),
+        atomic_slow_paths: Arc::new(mem::take(&mut output.atomic_slow_paths)),
+        tso_patches: Arc::new(mem::take(&mut output.tso_patches)),
     };
+    output.published_exceptions = Some(metadata.clone());
     backend.ctx.exceptions().publish(entry_addr, metadata);
 }

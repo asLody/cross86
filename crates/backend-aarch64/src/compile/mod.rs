@@ -11,6 +11,7 @@ use aarch64_ir::{
     BlockId, BranchCondition, BranchTarget, ExitTarget, SuperBlock, TerminatorKind, ValueId,
 };
 use alloc::{vec, vec::Vec};
+use runtime::artifact_cache::{ArtifactMetrics, ArtifactRequirements};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
 
 use crate::config::TsoMode;
@@ -53,6 +54,31 @@ impl<'ctx> BlockCompiler<'ctx> {
         source: &dyn CodeSource,
         context: TranslationContext,
     ) -> Result<Aarch64CompileOutput, BackendError> {
+        self.compile_with_address_mode(request, source, context, AddressMode::Compact)
+    }
+
+    pub fn compile_cacheable_in(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        requirements: ArtifactRequirements,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
+        self.compile_with_address_mode(
+            request,
+            source,
+            context,
+            AddressMode::Adaptive(requirements),
+        )
+    }
+
+    fn compile_with_address_mode(
+        &self,
+        request: CompileRequest,
+        source: &dyn CodeSource,
+        context: TranslationContext,
+        address_mode: AddressMode,
+    ) -> Result<Aarch64CompileOutput, BackendError> {
         let timed = self
             .observer
             .is_some_and(|observer| observer.wants_timing());
@@ -91,7 +117,9 @@ impl<'ctx> BlockCompiler<'ctx> {
             let optimized_at = read_counter(timed);
             let guard = self.entry_guard(request, &decoded)?;
             let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
-            let compile_config = self.codegen_config(guard_words, timed);
+            let compile_config = self
+                .codegen_config(guard_words, timed)
+                .with_guest_address_slots(address_mode != AddressMode::Compact);
             let code = aarch64_codegen::compile_with(
                 &ir,
                 &ContextBindings,
@@ -104,6 +132,11 @@ impl<'ctx> BlockCompiler<'ctx> {
             })?;
             let codegen_timing = code.timing().unwrap_or_default();
             let codegen_at = read_counter(timed);
+            let address_mode = address_mode.resolve(ArtifactMetrics {
+                code_words: code.words().len(),
+                guest_instructions: u16::try_from(decoded.instruction_count()).unwrap_or(u16::MAX),
+                entrypoints: decoded.entrypoint_count(),
+            });
             let output = RuntimeAbi::lower(
                 code,
                 request,
@@ -114,6 +147,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                     .runtime_capabilities
                     .callret_guard_pages,
                 decode_frontend,
+                address_mode,
             )?;
             let lowered_at = read_counter(timed);
             Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at))
@@ -353,6 +387,23 @@ impl<'ctx> BlockCompiler<'ctx> {
     fn deadline_scale(&self) -> CounterScale {
         let scale = self.context.translation_options().tsc.guest_to_counter;
         CounterScale::new(scale.multiplier, scale.shift)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum AddressMode {
+    Compact,
+    Relocatable,
+    Adaptive(ArtifactRequirements),
+}
+
+impl AddressMode {
+    fn resolve(self, metrics: ArtifactMetrics) -> Self {
+        match self {
+            Self::Adaptive(requirements) if requirements.accepts(metrics) => Self::Relocatable,
+            Self::Adaptive(_) => Self::Compact,
+            mode => mode,
+        }
     }
 }
 

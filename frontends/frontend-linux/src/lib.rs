@@ -13,6 +13,7 @@ mod abi;
 mod allocator;
 mod callret;
 mod clone;
+mod code_cache;
 mod compiler_observer;
 mod config_environment;
 mod config_file;

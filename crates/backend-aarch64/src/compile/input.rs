@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use runtime::compile::CodeSource;
+use runtime::compile::{CodeImage, CodeSource};
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 use runtime::sync::SpinMutex;
 use translation_trace::{AddressRange, FrontendEvent, MemoryError};
@@ -48,6 +48,11 @@ impl CodeSource for InputRecorder<'_> {
             result: result.map(|()| dst.to_vec()).map_err(memory_error),
         });
         result
+    }
+
+    #[inline]
+    fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
+        self.source.code_image(guest_address)
     }
 
     #[inline]

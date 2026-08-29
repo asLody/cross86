@@ -1,6 +1,7 @@
 param(
     [string]$Root = "C:\cross86",
-    [string]$Translator = ""
+    [string]$Translator = "",
+    [string]$CacheService = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,8 +10,12 @@ $root = $Root
 if ([string]::IsNullOrEmpty($Translator)) {
     $Translator = Join-Path $root "xtajit64se.dll"
 }
+if ([string]::IsNullOrEmpty($CacheService)) {
+    $CacheService = Join-Path $root "cross86-cache-service.exe"
+}
 $log = Join-Path $root "setup.log"
 $target = "C:\Windows\System32\cross86jit64se.dll"
+$cacheServiceTarget = "C:\Windows\System32\cross86-cache-service.exe"
 $mapper = "C:\Windows\System32\cross86-translator-map.ps1"
 $debugger = "C:\Program Files\cross86\debugger"
 $debuggerScript = "C:\Windows\System32\cross86-arm64x-debug.ps1"
@@ -23,6 +28,9 @@ Start-Transcript -Force -Path $log | Out-Null
 if (!(Test-Path $Translator)) {
     throw "translator not found: $Translator"
 }
+if (!(Test-Path $CacheService)) {
+    throw "cache service not found: $CacheService"
+}
 
 $translatorHash = (Get-FileHash $Translator).Hash
 $targetHash = if (Test-Path $target) { (Get-FileHash $target).Hash } else { "" }
@@ -30,6 +38,11 @@ if ($translatorHash -ne $targetHash) {
     Copy-Item -Force $Translator $target
 }
 & icacls.exe $target /grant "${user}:(M)" | Out-Null
+
+Get-Process -Name "cross86-cache-service" -ErrorAction SilentlyContinue | Stop-Process -Force
+Copy-Item -Force $CacheService $cacheServiceTarget
+& icacls.exe $cacheServiceTarget /grant "${user}:(M)" | Out-Null
+Start-Process -WindowStyle Hidden $cacheServiceTarget
 
 New-Item -Force -Path $selector | Out-Null
 New-ItemProperty -Force -Path $selector -Name "hello-x64.exe" -Value "cross86jit64se.dll" | Out-Null

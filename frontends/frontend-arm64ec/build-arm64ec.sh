@@ -5,6 +5,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 toolchain="${LLVM_MINGW_ROOT:?set LLVM_MINGW_ROOT to an LLVM-MinGW toolchain with ARM64X support}"
 profile="${PROFILE:-dev}"
 target="arm64ec-pc-windows-msvc"
+service_target="aarch64-pc-windows-gnullvm"
 clang="$toolchain/bin/arm64ec-w64-mingw32-clang"
 native_clang="$toolchain/bin/aarch64-w64-mingw32-clang"
 arm64ec_dlltool="$toolchain/bin/arm64ec-w64-mingw32-dlltool"
@@ -24,6 +25,9 @@ kernel32_import="$("$clang" -print-file-name=libkernel32.a)"
 export CC_arm64ec_pc_windows_msvc="$clang"
 export AR_arm64ec_pc_windows_msvc="$toolchain/bin/llvm-lib"
 export ARFLAGS_arm64ec_pc_windows_msvc="/machine:arm64ec"
+export CC_aarch64_pc_windows_gnullvm="$native_clang"
+export AR_aarch64_pc_windows_gnullvm="$toolchain/bin/llvm-ar"
+export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="$native_clang"
 
 cargo_args=(
   --manifest-path "$root/Cargo.toml" \
@@ -32,12 +36,20 @@ cargo_args=(
   --profile "$profile"
 )
 cargo build "${cargo_args[@]}"
+service_rustflags="${RUSTFLAGS:-}"
+RUSTFLAGS="${service_rustflags:+$service_rustflags }-C target-feature=+crt-static" cargo build \
+  --manifest-path "$root/Cargo.toml" \
+  --package code-cache \
+  --bin cross86-cache-service \
+  --target "$service_target" \
+  --profile "$profile"
 
 case "$profile" in
   dev) output_profile=debug ;;
   *) output_profile="$profile" ;;
 esac
 out="$root/target/$target/$output_profile"
+service_out="$root/target/$service_target/$output_profile/cross86-cache-service.exe"
 mkdir -p "$out"
 "$arm64ec_dlltool" \
   -d "$root/frontends/frontend-arm64ec/ntdll-cross86.def" \
@@ -67,4 +79,6 @@ mkdir -p "$out"
 printf 'Wine builtin DLL\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0' \
   | dd bs=32 count=1 seek=2 conv=notrunc of="$out/xtajit64se.dll" status=none
 cp "$out/xtajit64se.dll" "$out/libarm64ecfex.dll"
+cp "$service_out" "$out/cross86-cache-service.exe"
+
 echo "$out/xtajit64se.dll"

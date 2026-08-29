@@ -4,11 +4,17 @@ use aarch64_codegen::{
     CodeBufferState, CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledSourceMap,
     CompiledStatepoint, RecoveryImmediate,
 };
+use code_cache::{
+    Aarch64Artifact, ArtifactError, Digest, Relocation, RelocationKind, RelocationResolver,
+    RelocationTarget,
+};
 
-use runtime::code::{CodeVersion, EntrypointTemplate};
-use runtime::compile::CompileOutput;
+use runtime::code::{CodeVersion, EntrypointTemplate, MappedCode};
+use runtime::compile::{CodeImage, CompileOutput};
 use runtime::memory::GuestRange;
+use serde::{Deserialize, Serialize};
 
+use crate::exception::ExceptionMetadata;
 use crate::link::PendingLink;
 
 use super::atomic::AtomicSlowPath;
@@ -17,6 +23,7 @@ use super::tso::TsoPatch;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Aarch64CompileOutput {
     pub(crate) code_words: Vec<u32>,
+    pub(crate) mapped_code: Option<MappedCode>,
     pub(crate) code_storage: CodeBufferState,
     pub(crate) code_word_offset: usize,
     pub guest_start: u64,
@@ -40,13 +47,19 @@ pub struct Aarch64CompileOutput {
     pub(crate) recovery_immediates: Vec<RecoveryImmediate>,
     pub(crate) source_map: CompiledSourceMap,
     pub(crate) pending_links: Vec<PendingLink>,
+    pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
     pub(crate) code_version: Option<CodeVersion>,
+    pub(crate) cache_exportable: bool,
+    pub(crate) published_exceptions: Option<ExceptionMetadata>,
 }
 
 impl Aarch64CompileOutput {
     #[must_use]
     pub fn code_words(&self) -> &[u32] {
-        &self.code_words[self.code_word_offset..]
+        self.mapped_code.as_ref().map_or_else(
+            || &self.code_words[self.code_word_offset..],
+            MappedCode::words,
+        )
     }
 
     #[must_use]
@@ -135,6 +148,440 @@ impl Aarch64CompileOutput {
     pub const fn literal_pool_offset(&self) -> Option<u32> {
         self.literal_pool_offset
     }
+
+    #[must_use]
+    pub fn guest_address_relocations(&self) -> &[GuestAddressRelocation] {
+        &self.guest_address_relocations
+    }
+
+    pub fn encode_cache_metadata(&self, image: CodeImage) -> Result<Vec<u8>, CacheMetadataError> {
+        self.validate_image_addresses(image)?;
+        let cached = CachedAarch64Output::from_output(self, image)?;
+        postcard::to_allocvec(&cached).map_err(CacheMetadataError::Codec)
+    }
+
+    pub fn decode_cache_metadata(
+        code_words: Vec<u32>,
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Result<Self, CacheMetadataError> {
+        if code_words.is_empty() {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        let mut cached: CachedAarch64Output =
+            postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
+        cached.rebase(image)?;
+        let code_storage = CodeBufferState::for_loaded_code(&code_words);
+        let output = cached.into_output(code_words, code_storage);
+        output.validate_code_offsets()?;
+        output.validate_image_addresses(image)?;
+        Ok(output)
+    }
+
+    pub fn decode_mapped_cache_metadata(
+        code: MappedCode,
+        metadata: &[u8],
+        image: CodeImage,
+    ) -> Result<Self, CacheMetadataError> {
+        if code.words().is_empty() {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        let mut cached: CachedAarch64Output =
+            postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
+        cached.rebase(image)?;
+        let code_storage = CodeBufferState::for_loaded_code(code.words());
+        let mut output = cached.into_output(Vec::new(), code_storage);
+        output.mapped_code = Some(code);
+        output.validate_code_offsets()?;
+        output.validate_image_addresses(image)?;
+        Ok(output)
+    }
+
+    pub fn encode_cache_artifact(&self, image: CodeImage) -> Result<Vec<u8>, CacheArtifactError> {
+        self.cache_artifact(image)?
+            .encode()
+            .map_err(CacheArtifactError::Artifact)
+    }
+
+    pub fn cache_artifact(&self, image: CodeImage) -> Result<Aarch64Artifact, CacheMetadataError> {
+        if !self.cache_exportable {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        let metadata = self.encode_cache_metadata(image)?;
+        let relocations = self
+            .guest_address_relocations
+            .iter()
+            .map(|relocation| {
+                let rva = image.rva(relocation.guest_address).ok_or(
+                    CacheMetadataError::AddressOutsideImage(relocation.guest_address),
+                )?;
+                Ok(Relocation {
+                    word_offset: relocation.word_offset,
+                    kind: RelocationKind::Aarch64MovWide64 {
+                        register: relocation.register,
+                    },
+                    target: RelocationTarget::PrimaryImageRva(rva),
+                })
+            })
+            .collect::<Result<Vec<_>, CacheMetadataError>>()?;
+        Ok(Aarch64Artifact {
+            code_words: self.code_words().to_vec(),
+            relocations,
+            metadata,
+        })
+    }
+
+    pub fn decode_cache_artifact(
+        artifact: &[u8],
+        image: CodeImage,
+    ) -> Result<Self, CacheArtifactError> {
+        let artifact = Aarch64Artifact::decode(artifact)?;
+        let code_words = artifact.relocate(&PrimaryImageResolver(image.base))?;
+        Self::decode_cache_metadata(code_words, &artifact.metadata, image).map_err(Into::into)
+    }
+
+    fn validate_image_addresses(&self, image: CodeImage) -> Result<(), CacheMetadataError> {
+        validate_range(image, self.guest_base, self.guest_end)?;
+        if !image.contains(self.guest_start) {
+            return Err(CacheMetadataError::AddressOutsideImage(self.guest_start));
+        }
+        for range in &self.covered_ranges {
+            validate_range(image, range.start, range.end)?;
+        }
+        for entry in &self.entrypoints {
+            validate_address(image, entry.guest_rip)?;
+        }
+        for fault in &self.faults {
+            validate_address(image, fault.guest_ip())?;
+        }
+        for statepoint in &self.statepoints {
+            validate_address(image, statepoint.guest_ip())?;
+        }
+        for entry in &self.source_map {
+            validate_address(image, entry.guest_ip())?;
+        }
+        for link in &self.pending_links {
+            validate_address(image, link.target_rip)?;
+            validate_address(image, link.exit_rip)?;
+        }
+        for relocation in &self.guest_address_relocations {
+            validate_address(image, relocation.guest_address)?;
+        }
+        if let Some(version) = &self.code_version {
+            for range in version.ranges() {
+                let end = range
+                    .guest_start()
+                    .checked_add(range.bytes().len() as u64)
+                    .ok_or(CacheMetadataError::InvalidMetadata)?;
+                validate_range(image, range.guest_start(), end)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_code_offsets(&self) -> Result<(), CacheMetadataError> {
+        let code_bytes = self
+            .code_words()
+            .len()
+            .checked_mul(size_of::<u32>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(CacheMetadataError::InvalidMetadata)?;
+        if self.body_word_offset as usize > self.code_words().len()
+            || self.epilogue_offset > code_bytes
+            || self
+                .literal_pool_offset
+                .is_some_and(|offset| offset > code_bytes)
+            || self.entrypoints.iter().any(|entry| {
+                entry.dispatcher_offset >= code_bytes
+                    || entry.linked_offset >= code_bytes
+                    || entry.cache_offset >= code_bytes
+            })
+            || self
+                .faults
+                .iter()
+                .any(|fault| fault.word_offset() as usize >= self.code_words().len())
+            || self
+                .statepoints
+                .iter()
+                .any(|statepoint| statepoint.word_offset() as usize >= self.code_words().len())
+        {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GuestAddressRelocation {
+    pub word_offset: u32,
+    pub register: u8,
+    pub guest_address: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct CachedAarch64Output {
+    image_base: u64,
+    image_len: u64,
+    guest_start: u64,
+    guest_base: u64,
+    guest_end: u64,
+    instruction_count: u16,
+    exit_count: u16,
+    cut_at_budget: bool,
+    covered_ranges: Vec<GuestRange>,
+    epilogue_offset: u32,
+    entrypoints: Vec<EntrypointTemplate>,
+    body_word_offset: u32,
+    literal_pool_offset: Option<u32>,
+    frame_bytes: u32,
+    faults: Vec<CompiledFault>,
+    atomic_slow_paths: Vec<AtomicSlowPath>,
+    tso_patches: Vec<TsoPatch>,
+    statepoints: Vec<CompiledStatepoint>,
+    recovery_values: Vec<CompiledRecoveryValue>,
+    flag_recipes: Vec<CompiledFlags>,
+    recovery_immediates: Vec<RecoveryImmediate>,
+    source_map: CompiledSourceMap,
+    pending_links: Vec<PendingLink>,
+    code_version: Option<CodeVersion>,
+}
+
+impl CachedAarch64Output {
+    fn from_output(
+        output: &Aarch64CompileOutput,
+        image: CodeImage,
+    ) -> Result<Self, CacheMetadataError> {
+        let image_len = image
+            .end
+            .checked_sub(image.base)
+            .ok_or(CacheMetadataError::InvalidMetadata)?;
+        let published = output.published_exceptions.as_ref();
+        Ok(Self {
+            image_base: image.base,
+            image_len,
+            guest_start: output.guest_start,
+            guest_base: output.guest_base,
+            guest_end: output.guest_end,
+            instruction_count: output.instruction_count,
+            exit_count: output.exit_count,
+            cut_at_budget: output.cut_at_budget,
+            covered_ranges: output.covered_ranges.clone(),
+            epilogue_offset: output.epilogue_offset,
+            entrypoints: output.entrypoints.clone(),
+            body_word_offset: output.body_word_offset,
+            literal_pool_offset: output.literal_pool_offset,
+            frame_bytes: output.frame_bytes,
+            faults: published.map_or_else(
+                || output.faults.clone(),
+                |metadata| metadata.recovery.faults.clone(),
+            ),
+            atomic_slow_paths: published.map_or_else(
+                || output.atomic_slow_paths.clone(),
+                |metadata| metadata.atomic_slow_paths.as_ref().clone(),
+            ),
+            tso_patches: published.map_or_else(
+                || output.tso_patches.clone(),
+                |metadata| metadata.tso_patches.as_ref().clone(),
+            ),
+            statepoints: published.map_or_else(
+                || output.statepoints.clone(),
+                |metadata| metadata.recovery.statepoints.clone(),
+            ),
+            recovery_values: published.map_or_else(
+                || output.recovery_values.clone(),
+                |metadata| metadata.recovery.recovery_values.clone(),
+            ),
+            flag_recipes: published.map_or_else(
+                || output.flag_recipes.clone(),
+                |metadata| metadata.recovery.flag_recipes.clone(),
+            ),
+            recovery_immediates: published.map_or_else(
+                || output.recovery_immediates.clone(),
+                |metadata| metadata.recovery.recovery_immediates.clone(),
+            ),
+            source_map: published.map_or_else(
+                || output.source_map.clone(),
+                |metadata| metadata.recovery.source_map.clone(),
+            ),
+            pending_links: output.pending_links.clone(),
+            code_version: output.code_version.clone(),
+        })
+    }
+
+    fn rebase(&mut self, image: CodeImage) -> Result<(), CacheMetadataError> {
+        if image.end.checked_sub(image.base) != Some(self.image_len) {
+            return Err(CacheMetadataError::ImageSizeMismatch);
+        }
+        let old_base = self.image_base;
+        let new_base = image.base;
+        self.guest_start = rebase_address(self.guest_start, old_base, new_base)?;
+        self.guest_base = rebase_address(self.guest_base, old_base, new_base)?;
+        self.guest_end = rebase_address(self.guest_end, old_base, new_base)?;
+        for range in &mut self.covered_ranges {
+            range.start = rebase_address(range.start, old_base, new_base)?;
+            range.end = rebase_address(range.end, old_base, new_base)?;
+        }
+        for entry in &mut self.entrypoints {
+            entry.guest_rip = rebase_address(entry.guest_rip, old_base, new_base)?;
+        }
+        if self
+            .faults
+            .iter_mut()
+            .any(|fault| !fault.rebase_guest(old_base, new_base))
+            || self
+                .statepoints
+                .iter_mut()
+                .any(|statepoint| !statepoint.rebase_guest(old_base, new_base))
+            || !self.source_map.rebase_guest(old_base, new_base)
+        {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        for link in &mut self.pending_links {
+            link.target_rip = rebase_address(link.target_rip, old_base, new_base)?;
+            link.exit_rip = rebase_address(link.exit_rip, old_base, new_base)?;
+        }
+        if self
+            .code_version
+            .as_mut()
+            .is_some_and(|version| !version.rebase_guest(old_base, new_base))
+        {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        self.image_base = new_base;
+        Ok(())
+    }
+
+    fn into_output(
+        self,
+        code_words: Vec<u32>,
+        code_storage: CodeBufferState,
+    ) -> Aarch64CompileOutput {
+        Aarch64CompileOutput {
+            code_words,
+            mapped_code: None,
+            code_storage,
+            code_word_offset: 0,
+            guest_start: self.guest_start,
+            guest_base: self.guest_base,
+            guest_end: self.guest_end,
+            instruction_count: self.instruction_count,
+            exit_count: self.exit_count,
+            cut_at_budget: self.cut_at_budget,
+            covered_ranges: self.covered_ranges,
+            epilogue_offset: self.epilogue_offset,
+            entrypoints: self.entrypoints,
+            body_word_offset: self.body_word_offset,
+            literal_pool_offset: self.literal_pool_offset,
+            frame_bytes: self.frame_bytes,
+            faults: self.faults,
+            atomic_slow_paths: self.atomic_slow_paths,
+            tso_patches: self.tso_patches,
+            statepoints: self.statepoints,
+            recovery_values: self.recovery_values,
+            flag_recipes: self.flag_recipes,
+            recovery_immediates: self.recovery_immediates,
+            source_map: self.source_map,
+            pending_links: self.pending_links,
+            guest_address_relocations: Vec::new(),
+            code_version: self.code_version,
+            cache_exportable: true,
+            published_exceptions: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CacheMetadataError {
+    Codec(postcard::Error),
+    AddressOutsideImage(u64),
+    ImageSizeMismatch,
+    InvalidMetadata,
+}
+
+impl core::fmt::Display for CacheMetadataError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Codec(error) => write!(f, "cache metadata codec failed: {error}"),
+            Self::AddressOutsideImage(address) => {
+                write!(
+                    f,
+                    "cache metadata address {address:#x} is outside its image"
+                )
+            }
+            Self::ImageSizeMismatch => f.write_str("cache metadata image size changed"),
+            Self::InvalidMetadata => f.write_str("cache metadata is invalid"),
+        }
+    }
+}
+
+impl core::error::Error for CacheMetadataError {}
+
+#[derive(Debug)]
+pub enum CacheArtifactError {
+    Artifact(ArtifactError),
+    Metadata(CacheMetadataError),
+}
+
+impl core::fmt::Display for CacheArtifactError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Artifact(error) => write!(f, "cache artifact is invalid: {error}"),
+            Self::Metadata(error) => write!(f, "cache artifact metadata is invalid: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for CacheArtifactError {}
+
+impl From<ArtifactError> for CacheArtifactError {
+    fn from(error: ArtifactError) -> Self {
+        Self::Artifact(error)
+    }
+}
+
+impl From<CacheMetadataError> for CacheArtifactError {
+    fn from(error: CacheMetadataError) -> Self {
+        Self::Metadata(error)
+    }
+}
+
+struct PrimaryImageResolver(u64);
+
+impl RelocationResolver for PrimaryImageResolver {
+    fn primary_image_base(&self) -> u64 {
+        self.0
+    }
+
+    fn image_base(&self, _image: Digest) -> Option<u64> {
+        None
+    }
+
+    fn shared_code_base(&self) -> u64 {
+        0
+    }
+}
+
+fn validate_address(image: CodeImage, address: u64) -> Result<(), CacheMetadataError> {
+    if image.contains(address) {
+        Ok(())
+    } else {
+        Err(CacheMetadataError::AddressOutsideImage(address))
+    }
+}
+
+fn validate_range(image: CodeImage, start: u64, end: u64) -> Result<(), CacheMetadataError> {
+    if start < end && start >= image.base && end <= image.end {
+        Ok(())
+    } else {
+        Err(CacheMetadataError::InvalidMetadata)
+    }
+}
+
+fn rebase_address(address: u64, old_base: u64, new_base: u64) -> Result<u64, CacheMetadataError> {
+    address
+        .checked_sub(old_base)
+        .and_then(|offset| new_base.checked_add(offset))
+        .ok_or(CacheMetadataError::InvalidMetadata)
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -192,6 +639,11 @@ impl CompileOutput for Aarch64CompileOutput {
     #[inline]
     fn entrypoints(&self) -> &[EntrypointTemplate] {
         &self.entrypoints
+    }
+
+    #[inline]
+    fn cache_exportable(&self) -> bool {
+        self.cache_exportable
     }
 
     #[inline]
