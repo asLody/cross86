@@ -20,7 +20,7 @@ use crate::shared::error::BackendError;
 use self::abi::RuntimeAbi;
 pub(crate) use self::abi::RuntimeStubs;
 use self::bindings::ContextBindings;
-use self::decode::{DecodedSuperBlock, decode};
+use self::decode::{DecodedSuperBlock, decode_into};
 use self::input::InputRecorder;
 use self::output::Aarch64CompileOutput;
 use crate::api::{CompileObserver, CompileRecord, CompileTiming};
@@ -74,76 +74,89 @@ impl<'ctx> BlockCompiler<'ctx> {
         let mut decoded = self.decode(request, decode_frontend, buffers)?;
         let decoded_at = read_counter(timed);
         let (mut ir, lift_timing) =
-            self.lift_with_pruning(request, &mut decoded, decode_frontend, buffers, timed)?;
+            match self.lift_with_pruning(request, &mut decoded, decode_frontend, buffers, timed) {
+                Ok(result) => result,
+                Err(error) => {
+                    recycle_decoded(decoded, buffers);
+                    return Err(error);
+                }
+            };
         let lifted_at = read_counter(timed);
-        aarch64_ir::optimize_pooled(
-            &mut ir,
-            &buffers.ir,
-            self.context.translation_options().semantics.precise_faults,
-        );
-        let optimized_at = read_counter(timed);
-        let guard = self.entry_guard(request, &decoded)?;
-        let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
-        let compile_config = self.codegen_config(guard_words, timed);
-        let code =
-            aarch64_codegen::compile_with(&ir, &ContextBindings, compile_config, &buffers.codegen)
-                .map_err(|error| BackendError::Codegen {
-                    rip: request.guest_rip,
-                    error,
-                })?;
-        let codegen_timing = code.timing().unwrap_or_default();
-        let codegen_at = read_counter(timed);
-        let output = RuntimeAbi::lower(
-            code,
-            request,
-            &decoded,
-            guard,
-            self.context
-                .translation_options()
-                .runtime_capabilities
-                .callret_guard_pages,
-            decode_frontend,
-        )?;
-        let lowered_at = read_counter(timed);
-        let input = recorder.map(InputRecorder::into_events);
-        if let Some(observer) = self.observer {
-            let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
-            observer.compiled(CompileRecord {
+        let result = (|| {
+            aarch64_ir::optimize_pooled(
+                &mut ir,
+                &buffers.ir,
+                self.context.translation_options().semantics.precise_faults,
+            );
+            let optimized_at = read_counter(timed);
+            let guard = self.entry_guard(request, &decoded)?;
+            let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
+            let compile_config = self.codegen_config(guard_words, timed);
+            let code = aarch64_codegen::compile_with(
+                &ir,
+                &ContextBindings,
+                compile_config,
+                &buffers.codegen,
+            )
+            .map_err(|error| BackendError::Codegen {
+                rip: request.guest_rip,
+                error,
+            })?;
+            let codegen_timing = code.timing().unwrap_or_default();
+            let codegen_at = read_counter(timed);
+            let output = RuntimeAbi::lower(
+                code,
                 request,
-                context,
-                input: input.as_deref(),
-                host_features: self.context.host_features(),
-                translation_options: self.context.translation_options(),
-                register_constraints: self.context.register_constraints(),
-                ir: &ir,
-                output: &output,
-                cross_block_uses,
-                timing: timed.then(|| CompileTiming {
-                    decode: decoded_at.wrapping_sub(started),
-                    lift: lifted_at.wrapping_sub(decoded_at),
-                    lift_detail: [
-                        lift_timing.input,
-                        lift_timing.cfg,
-                        lift_timing.setup,
-                        lift_timing.body,
-                        lift_timing.dataflow,
-                        lift_timing.recovery,
-                        lift_timing.finish,
-                    ],
-                    lift_finish_detail: lift_timing.finish_detail,
-                    optimize: optimized_at.wrapping_sub(lifted_at),
-                    codegen: codegen_at.wrapping_sub(optimized_at),
-                    schedule: codegen_timing.schedule,
-                    allocation: codegen_timing.allocation,
-                    emission: codegen_timing.emission,
-                    retained_ir: codegen_timing.retained_instructions,
-                    abi: lowered_at.wrapping_sub(codegen_at),
-                }),
-            });
-        }
+                &decoded,
+                guard,
+                self.context
+                    .translation_options()
+                    .runtime_capabilities
+                    .callret_guard_pages,
+                decode_frontend,
+            )?;
+            let lowered_at = read_counter(timed);
+            let input = recorder.map(InputRecorder::into_events);
+            if let Some(observer) = self.observer {
+                let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
+                observer.compiled(CompileRecord {
+                    request,
+                    context,
+                    input: input.as_deref(),
+                    host_features: self.context.host_features(),
+                    translation_options: self.context.translation_options(),
+                    register_constraints: self.context.register_constraints(),
+                    ir: &ir,
+                    output: &output,
+                    cross_block_uses,
+                    timing: timed.then(|| CompileTiming {
+                        decode: decoded_at.wrapping_sub(started),
+                        lift: lifted_at.wrapping_sub(decoded_at),
+                        lift_detail: [
+                            lift_timing.input,
+                            lift_timing.cfg,
+                            lift_timing.setup,
+                            lift_timing.body,
+                            lift_timing.dataflow,
+                            lift_timing.recovery,
+                            lift_timing.finish,
+                        ],
+                        lift_finish_detail: lift_timing.finish_detail,
+                        optimize: optimized_at.wrapping_sub(lifted_at),
+                        codegen: codegen_at.wrapping_sub(optimized_at),
+                        schedule: codegen_timing.schedule,
+                        allocation: codegen_timing.allocation,
+                        emission: codegen_timing.emission,
+                        retained_ir: codegen_timing.retained_instructions,
+                        abi: lowered_at.wrapping_sub(codegen_at),
+                    }),
+                });
+            }
+            Ok(output)
+        })();
         ir.recycle(&buffers.ir);
         recycle_decoded(decoded, buffers);
-        Ok(output)
+        result
     }
 
     /// Lifts one production decode window without optimizing or emitting it.
@@ -178,8 +191,12 @@ impl<'ctx> BlockCompiler<'ctx> {
         source: &dyn CodeSource,
         buffers: &mut CompilationBuffers,
     ) -> Result<DecodedSuperBlock, BackendError> {
-        let instructions = core::mem::take(&mut buffers.decoded_instructions);
-        decode(request, source, &mut buffers.decode_window, instructions)
+        decode_into(
+            request,
+            source,
+            &mut buffers.decode_window,
+            &mut buffers.decoded_instructions,
+        )
     }
 
     fn lift_decoded(

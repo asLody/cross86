@@ -176,20 +176,30 @@ fn resolve_memory_order(
     }
 }
 
-pub(in crate::compile) fn decode(
+pub(in crate::compile) fn decode_into(
     request: CompileRequest,
     source: &dyn CodeSource,
     window: &mut Vec<u8>,
-    instructions: Vec<Instruction>,
+    instructions: &mut Vec<Instruction>,
 ) -> Result<DecodedSuperBlock, BackendError> {
     SuperBlockDecoder::new(request, source, window, instructions).decode()
 }
 
-struct SuperBlockDecoder<'source, 'buffer> {
+#[cfg(test)]
+fn decode(
+    request: CompileRequest,
+    source: &dyn CodeSource,
+    window: &mut Vec<u8>,
+    mut instructions: Vec<Instruction>,
+) -> Result<DecodedSuperBlock, BackendError> {
+    decode_into(request, source, window, &mut instructions)
+}
+
+struct SuperBlockDecoder<'source, 'buffer, 'instructions> {
     request: CompileRequest,
     block_decoder: BlockDecoder<'source, 'buffer>,
     blocks: Vec<DecodedBlock>,
-    instructions: Vec<Instruction>,
+    instructions: &'instructions mut Vec<Instruction>,
     pending: AddressSet,
     rejected: AddressSet,
     entrypoints: AddressSet,
@@ -200,12 +210,12 @@ struct SuperBlockDecoder<'source, 'buffer> {
     cut_at_budget: bool,
 }
 
-impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
+impl<'source, 'buffer, 'instructions> SuperBlockDecoder<'source, 'buffer, 'instructions> {
     fn new(
         request: CompileRequest,
         source: &'source dyn CodeSource,
         window: &'buffer mut Vec<u8>,
-        mut instructions: Vec<Instruction>,
+        instructions: &'instructions mut Vec<Instruction>,
     ) -> Self {
         instructions.clear();
         let instruction_limit = if request.single_instruction {
@@ -320,7 +330,7 @@ impl<'source, 'buffer> SuperBlockDecoder<'source, 'buffer> {
             .ok_or(BackendError::EmptyBlock)?;
         Ok(DecodedSuperBlock {
             blocks: self.blocks,
-            instructions: self.instructions,
+            instructions: core::mem::take(self.instructions),
             entrypoints: self.entrypoints,
             primary: self.request.guest_rip,
             guest_start,
