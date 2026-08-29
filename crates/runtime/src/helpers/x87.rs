@@ -77,7 +77,10 @@ pub mod x87_invalid_arg {
 }
 
 const X87_SW_IE: u16 = 1 << 0;
-#[cfg(test)]
+const X87_SW_DE: u16 = 1 << 1;
+const X87_SW_ZE: u16 = 1 << 2;
+const X87_SW_OE: u16 = 1 << 3;
+const X87_SW_UE: u16 = 1 << 4;
 pub(super) const X87_SW_PE: u16 = 1 << 5;
 const X87_SW_SF: u16 = 1 << 6;
 const X87_SW_C0: u16 = 1 << 8;
@@ -85,6 +88,11 @@ const X87_SW_C1: u16 = 1 << 9;
 pub(super) const X87_SW_C2: u16 = 1 << 10;
 const X87_SW_C3: u16 = 1 << 14;
 const X87_SW_COMPARE_UNORDERED: u16 = X87_SW_C0 | X87_SW_C2 | X87_SW_C3;
+const SOFTFLOAT_INEXACT: u8 = 1;
+const SOFTFLOAT_UNDERFLOW: u8 = 2;
+const SOFTFLOAT_OVERFLOW: u8 = 4;
+const SOFTFLOAT_DIVIDE_BY_ZERO: u8 = 8;
+const SOFTFLOAT_INVALID: u8 = 16;
 const X87_F32_INDEFINITE_BITS: u32 = 0xFFC0_0000;
 const X87_BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0xFF];
 
@@ -161,22 +169,22 @@ unsafe fn x87_apply_softfloat_status(
     let mut status = c.fp_status;
 
     if denormal_input {
-        status |= 1 << 1;
+        status |= X87_SW_DE;
     }
-    if (exception_flags & 16) != 0 {
-        status |= 1 << 0;
+    if (exception_flags & SOFTFLOAT_INVALID) != 0 {
+        status |= X87_SW_IE;
     }
-    if (exception_flags & 8) != 0 {
-        status |= 1 << 2;
+    if (exception_flags & SOFTFLOAT_DIVIDE_BY_ZERO) != 0 {
+        status |= X87_SW_ZE;
     }
-    if (exception_flags & 4) != 0 {
-        status |= 1 << 3;
+    if (exception_flags & SOFTFLOAT_OVERFLOW) != 0 {
+        status |= X87_SW_OE;
     }
-    if (exception_flags & 2) != 0 {
-        status |= 1 << 4;
+    if (exception_flags & SOFTFLOAT_UNDERFLOW) != 0 {
+        status |= X87_SW_UE;
     }
-    if (exception_flags & 1) != 0 {
-        status |= 1 << 5;
+    if (exception_flags & SOFTFLOAT_INEXACT) != 0 {
+        status |= X87_SW_PE;
     }
 
     status &= !(1 << 9);
