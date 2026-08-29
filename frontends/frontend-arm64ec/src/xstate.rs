@@ -126,27 +126,39 @@ fn read_xrstor_area(context: &GuestContext, address: u64, buffer: &mut [u8]) -> 
     const XMM_SIZE: usize = 0x100;
     const YMM_HI: usize = 0x240;
     const YMM_HI_SIZE: usize = 0x100;
+    let header_address = address.checked_add(HEADER as u64).ok_or(u64::MAX)?;
     let header = buffer
         .get_mut(HEADER..HEADER + HEADER_SIZE)
-        .ok_or(address)?;
-    read_restore_range(address + HEADER as u64, header)?;
-    let xstate_bv = u64::from_le_bytes(header[..8].try_into().unwrap());
+        .ok_or(header_address)?;
+    read_restore_range(header_address, header)?;
+    let xstate_bv = u64::from_le_bytes(
+        header
+            .get(..8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(header_address)?,
+    );
     let selection = xrstor_components(context, xstate_bv);
 
     if selection.restores_x87() {
-        read_restore_range(address, &mut buffer[..XMM])?;
+        let x87 = buffer.get_mut(..XMM).ok_or(address)?;
+        read_restore_range(address, x87)?;
     }
     if selection.restores_mxcsr() {
-        read_restore_range(address + 0x18, &mut buffer[0x18..0x1c])?;
+        let mxcsr_address = address.checked_add(0x18).ok_or(u64::MAX)?;
+        let mxcsr = buffer.get_mut(0x18..0x1c).ok_or(mxcsr_address)?;
+        read_restore_range(mxcsr_address, mxcsr)?;
     }
     if selection.restores_sse() {
-        read_restore_range(address + XMM as u64, &mut buffer[XMM..XMM + XMM_SIZE])?;
+        let xmm_address = address.checked_add(XMM as u64).ok_or(u64::MAX)?;
+        let xmm = buffer.get_mut(XMM..XMM + XMM_SIZE).ok_or(xmm_address)?;
+        read_restore_range(xmm_address, xmm)?;
     }
     if selection.restores_avx() {
-        read_restore_range(
-            address + YMM_HI as u64,
-            &mut buffer[YMM_HI..YMM_HI + YMM_HI_SIZE],
-        )?;
+        let ymm_hi_address = address.checked_add(YMM_HI as u64).ok_or(u64::MAX)?;
+        let ymm_hi = buffer
+            .get_mut(YMM_HI..YMM_HI + YMM_HI_SIZE)
+            .ok_or(ymm_hi_address)?;
+        read_restore_range(ymm_hi_address, ymm_hi)?;
     }
     Ok(())
 }
