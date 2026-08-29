@@ -10,7 +10,7 @@ use crate::gpr::GprView;
 use super::cfg::{SyscallMechanism, Transfer};
 use super::context::LiftCtx;
 use super::input::is_near_branch;
-use super::operand::{access_size, address_constant};
+use super::operand::access_size;
 use super::state::segment_slot;
 
 impl LiftCtx<'_, '_> {
@@ -375,8 +375,7 @@ impl LiftCtx<'_, '_> {
             ExitTarget::Value(value) => Some(value),
         };
         let ty = self.call_type();
-        let return_ip = address_constant(self.inst.next_ip(), ty);
-        let return_address = self.block.immediate(self.source, ty, return_ip)?;
+        let return_address = self.guest_address_as(self.inst.next_ip(), ty)?;
         let return_address = self.push_value(return_address, ty)?;
         Ok((target, return_address))
     }
@@ -399,9 +398,7 @@ impl LiftCtx<'_, '_> {
         let direction = self.state.direction_flag(self.block)?;
         let system = self.state.rflags_system(self.block)?;
         let rflags = self.packed_flags(direction, system)?;
-        let next_ip = self
-            .block
-            .immediate(self.source, Type::I64, self.inst.next_ip())?;
+        let next_ip = self.guest_address_as(self.inst.next_ip(), Type::I64)?;
         let rcx = self.gpr(Register::RCX)?;
         let r11 = self.gpr(Register::R11)?;
         self.state

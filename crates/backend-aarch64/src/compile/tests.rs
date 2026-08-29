@@ -311,6 +311,27 @@ fn rip_relative_addresses_follow_image_base() {
 }
 
 #[test]
+fn call_and_syscall_return_addresses_remain_relocatable() {
+    for (bytes, next_ip) in [
+        (&[0xe8, 0, 0, 0, 0][..], 0x1005_u64), // call next instruction
+        (&[0x0f, 0x05][..], 0x1002_u64),       // syscall
+    ] {
+        let ir = lift(bytes);
+        assert!(ir.instructions().any(|(_, instruction)| {
+            instruction.opcode() == Opcode::GuestAddress && instruction.aux() == next_ip
+        }));
+
+        let output = compile_cacheable(bytes);
+        assert!(
+            output
+                .guest_address_relocations()
+                .iter()
+                .any(|entry| entry.guest_address == next_ip)
+        );
+    }
+}
+
+#[test]
 fn cache_metadata_round_trips_at_a_different_image_base() {
     let bytes = [
         0x48, 0x8b, 0x00, // mov rax,[rax]
