@@ -12,7 +12,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
-    Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup, ProtocolError, RelocationResolver,
+    Digest, ImageArchive, ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, ProtocolError,
+    RelocationResolver,
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
@@ -75,6 +76,7 @@ impl ArtifactCache for LinuxCodeCache {
 struct LinuxConnector {
     endpoint: Vec<u8>,
     archives: SpinMutex<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
+    logs: SpinMutex<BTreeMap<ArchiveMapKey, LogMapEntry>>,
     queried: SpinMutex<BTreeSet<ArchiveMapKey>>,
     queue: SpinMutex<Vec<QueuedArtifact>>,
     queued_bytes: AtomicUsize,
@@ -92,6 +94,7 @@ impl LinuxConnector {
         Some(Self {
             endpoint,
             archives: SpinMutex::new(BTreeMap::new()),
+            logs: SpinMutex::new(BTreeMap::new()),
             queried: SpinMutex::new(BTreeSet::new()),
             queue: SpinMutex::new(Vec::new()),
             queued_bytes: AtomicUsize::new(0),
@@ -171,6 +174,48 @@ impl LinuxConnector {
         mapped_entry(owner, key.digest())
     }
 
+    fn map_log(
+        &self,
+        log: &ArchiveResponse,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Vec<u8>> {
+        if log.access != ArchiveAccess::LogFile || log.generation != 0 || log.image != key.image {
+            return None;
+        }
+        let map_key = archive_map_key(key, resolver);
+        if let Some(entry) = self.logs.lock().get(&map_key)
+            && entry.digest == log.archive_digest
+        {
+            return log_artifact(&entry.owner, key.digest());
+        }
+
+        let len = usize::try_from(log.archive_len).ok()?.max(1);
+        let path = CString::new(log.location.clone()).ok()?;
+        let fd = hostcalls::open(&path, abi::O_RDONLY | abi::O_CLOEXEC, 0).ok()?;
+        let stat = hostcalls::fstat(fd).ok();
+        if stat
+            .and_then(|value| u64::try_from(value.st_size).ok())
+            .is_none_or(|size| size < log.archive_len)
+        {
+            hostcalls::close_quietly(fd);
+            return None;
+        }
+        let mapping = ExecutableFileMap::map_read_only(fd, len);
+        hostcalls::close_quietly(fd);
+        let mapping = mapping?;
+        let index = ImageLogIndex::parse(mapping.bytes(), map_key.namespace, key.image).ok()?;
+        let owner = Arc::new(LinuxLogOwner { mapping, index });
+        self.logs.lock().insert(
+            map_key,
+            LogMapEntry {
+                digest: log.archive_digest,
+                owner: Arc::clone(&owner),
+            },
+        );
+        log_artifact(&owner, key.digest())
+    }
+
     fn find_mapped(
         &self,
         key: ArtifactKey,
@@ -184,6 +229,11 @@ impl LinuxConnector {
                 .owner,
         );
         mapped_entry(owner, key.digest())
+    }
+
+    fn find_log(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> Option<Vec<u8>> {
+        let owner = Arc::clone(&self.logs.lock().get(&archive_map_key(key, resolver))?.owner);
+        log_artifact(&owner, key.digest())
     }
 
     fn run_worker(&self) -> ! {
@@ -265,8 +315,12 @@ impl ArtifactConnector for LinuxConnector {
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
     ) -> Option<ConnectorArtifact> {
-        self.find_mapped(key, resolver)
-            .map(ConnectorArtifact::Mapped)
+        self.find_log(key, resolver)
+            .map(ConnectorArtifact::Encoded)
+            .or_else(|| {
+                self.find_mapped(key, resolver)
+                    .map(ConnectorArtifact::Mapped)
+            })
     }
 
     fn query_cached(
@@ -286,9 +340,15 @@ impl ArtifactConnector for LinuxConnector {
             .lookup_image(key.image, code_cache::address_binding(resolver), 0)
             .ok()
         {
-            Some(ImageLookup::Archive(archive)) => self
-                .map_archive(&archive, key, resolver)
-                .map(ConnectorArtifact::Mapped),
+            Some(ImageLookup::Archive(archive)) => match archive.access {
+                ArchiveAccess::LogFile => self
+                    .map_log(&archive, key, resolver)
+                    .map(ConnectorArtifact::Encoded),
+                ArchiveAccess::File => self
+                    .map_archive(&archive, key, resolver)
+                    .map(ConnectorArtifact::Mapped),
+                ArchiveAccess::Section | ArchiveAccess::SharedSection => None,
+            },
             Some(ImageLookup::Missing) => None,
             None => {
                 self.queried.lock().remove(&map_key);
@@ -324,6 +384,9 @@ impl ArtifactConnector for LinuxConnector {
         self.archives.lock().retain(|map_key, _| {
             map_key.namespace != map_key_namespace || map_key.image != key.image
         });
+        self.logs.lock().retain(|map_key, _| {
+            map_key.namespace != map_key_namespace || map_key.image != key.image
+        });
         if let Some(mut client) = self.connect_client(map_key_namespace) {
             let _ = client.reject(key, artifact_digest);
         }
@@ -342,6 +405,18 @@ struct ArchiveMapKey {
 struct ArchiveMapEntry {
     digest: Digest,
     owner: Arc<LinuxArchiveOwner>,
+}
+
+#[derive(Debug)]
+struct LogMapEntry {
+    digest: Digest,
+    owner: Arc<LinuxLogOwner>,
+}
+
+#[derive(Debug)]
+struct LinuxLogOwner {
+    mapping: ExecutableFileMap,
+    index: ImageLogIndex,
 }
 
 #[derive(Debug)]
@@ -416,6 +491,22 @@ impl ExecutableFileMap {
             ptr::null_mut(),
             len,
             abi::PROT_READ | abi::PROT_WRITE,
+            abi::MAP_PRIVATE,
+            fd,
+            0,
+        )
+        .ok()?;
+        Some(Self {
+            address: NonNull::new(address.cast())?,
+            len,
+        })
+    }
+
+    fn map_read_only(fd: i32, len: usize) -> Option<Self> {
+        let address = hostcalls::mmap(
+            ptr::null_mut(),
+            len,
+            abi::PROT_READ,
             abi::MAP_PRIVATE,
             fd,
             0,
@@ -554,6 +645,15 @@ fn mapped_entry(owner: Arc<LinuxArchiveOwner>, key: Digest) -> Option<Box<dyn Ma
         ownership,
         entry,
     }))
+}
+
+fn log_artifact(owner: &LinuxLogOwner, key: Digest) -> Option<Vec<u8>> {
+    owner
+        .index
+        .find(key)?
+        .artifact(owner.mapping.bytes())
+        .ok()
+        .map(<[u8]>::to_vec)
 }
 
 fn start_worker(connector: Arc<LinuxConnector>) -> Result<(), i32> {

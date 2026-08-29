@@ -12,9 +12,9 @@ use std::thread;
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, Digest, ImageArchive,
-    ImageArchiveEntryLayout, ImageLookup, RelocationResolver, default_unix_socket_path,
+    ImageArchiveEntryLayout, ImageLogIndex, ImageLookup, RelocationResolver,
+    default_unix_socket_path,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 use memmap2::Mmap;
 use memmap2::{MmapMut, MmapOptions};
 use runtime::artifact_cache::{ArtifactAcquire, ArtifactCache, MappedArtifact};
@@ -60,6 +60,7 @@ impl ArtifactCache for UnixArtifactCache {
 struct UnixConnector {
     socket: PathBuf,
     archives: Mutex<HashMap<ArchiveMapKey, ArchiveMapEntry>>,
+    logs: Mutex<HashMap<ArchiveMapKey, LogMapEntry>>,
     queried: Mutex<HashSet<ArchiveMapKey>>,
     sender: Sender<QueuedArtifact>,
 }
@@ -75,6 +76,7 @@ impl UnixConnector {
         Self {
             socket,
             archives: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
             queried: Mutex::new(HashSet::new()),
             sender,
         }
@@ -98,6 +100,18 @@ struct ArchiveMapKey {
 struct ArchiveMapEntry {
     digest: Digest,
     owner: Weak<UnixArchiveOwner>,
+}
+
+#[derive(Debug)]
+struct LogMapEntry {
+    digest: Digest,
+    owner: Arc<UnixLogOwner>,
+}
+
+#[derive(Debug)]
+struct UnixLogOwner {
+    mapping: Mmap,
+    index: ImageLogIndex,
 }
 
 #[derive(Debug)]
@@ -254,6 +268,56 @@ impl UnixConnector {
         mapped_entry(owner, key.digest())
     }
 
+    fn map_log(
+        &self,
+        log: &ArchiveResponse,
+        key: ArtifactKey,
+        resolver: &dyn RelocationResolver,
+    ) -> Option<Vec<u8>> {
+        if log.access != ArchiveAccess::LogFile || log.image != key.image {
+            return None;
+        }
+        let map_key = ArchiveMapKey {
+            namespace: key.namespace.digest(),
+            image: key.image,
+            image_base: resolver.primary_image_base(),
+            shared_code_base: resolver.shared_code_base(),
+        };
+        if let Some(owner) = self
+            .logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&map_key)
+            .filter(|entry| entry.digest == log.archive_digest)
+            .map(|entry| Arc::clone(&entry.owner))
+        {
+            return log_artifact(&owner, key.digest());
+        }
+        let length = usize::try_from(log.archive_len).ok()?;
+        let path = PathBuf::from(OsString::from_vec(log.location.clone()));
+        if length == 0 || !path.is_absolute() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        if file.metadata().ok()?.len() < log.archive_len {
+            return None;
+        }
+        let mapping = unsafe { MmapOptions::new().len(length).map(&file).ok()? };
+        let index = ImageLogIndex::parse(&mapping, map_key.namespace, key.image).ok()?;
+        let owner = Arc::new(UnixLogOwner { mapping, index });
+        self.logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                map_key,
+                LogMapEntry {
+                    digest: log.archive_digest,
+                    owner: Arc::clone(&owner),
+                },
+            );
+        log_artifact(&owner, key.digest())
+    }
+
     fn find_mapped(
         &self,
         key: ArtifactKey,
@@ -274,6 +338,24 @@ impl UnixConnector {
             .upgrade()?;
         mapped_entry(owner, key.digest())
     }
+
+    fn find_log(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> Option<Vec<u8>> {
+        let map_key = ArchiveMapKey {
+            namespace: key.namespace.digest(),
+            image: key.image,
+            image_base: resolver.primary_image_base(),
+            shared_code_base: resolver.shared_code_base(),
+        };
+        let owner = Arc::clone(
+            &self
+                .logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&map_key)?
+                .owner,
+        );
+        log_artifact(&owner, key.digest())
+    }
 }
 
 impl ArtifactConnector for UnixConnector {
@@ -282,7 +364,12 @@ impl ArtifactConnector for UnixConnector {
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
     ) -> Option<ConnectorArtifact> {
-        UnixConnector::find_mapped(self, key, resolver).map(ConnectorArtifact::Mapped)
+        self.find_log(key, resolver)
+            .map(ConnectorArtifact::Encoded)
+            .or_else(|| {
+                self.find_mapped(key, resolver)
+                    .map(ConnectorArtifact::Mapped)
+            })
     }
 
     fn query_cached(
@@ -311,8 +398,15 @@ impl ArtifactConnector for UnixConnector {
         else {
             return None;
         };
-        self.map_archive(&archive, key, resolver)
-            .map(ConnectorArtifact::Mapped)
+        match archive.access {
+            ArchiveAccess::LogFile => self
+                .map_log(&archive, key, resolver)
+                .map(ConnectorArtifact::Encoded),
+            ArchiveAccess::File => self
+                .map_archive(&archive, key, resolver)
+                .map(ConnectorArtifact::Mapped),
+            ArchiveAccess::Section | ArchiveAccess::SharedSection => None,
+        }
     }
 
     fn enqueue(&self, key: ArtifactKey, artifact: Vec<u8>) {
@@ -324,6 +418,12 @@ impl ArtifactConnector for UnixConnector {
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
         self.archives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|map_key, _| {
+                map_key.namespace != key.namespace.digest() || map_key.image != key.image
+            });
+        self.logs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|map_key, _| {
@@ -407,6 +507,15 @@ fn mapped_entry(owner: Arc<UnixArchiveOwner>, key: Digest) -> Option<Box<dyn Map
         ownership,
         entry,
     }))
+}
+
+fn log_artifact(owner: &UnixLogOwner, key: Digest) -> Option<Vec<u8>> {
+    owner
+        .index
+        .find(key)?
+        .artifact(&owner.mapping)
+        .ok()
+        .map(<[u8]>::to_vec)
 }
 
 fn sync_instruction_visibility(address: usize, len: usize) {
@@ -523,23 +632,6 @@ mod tests {
         }
     }
 
-    fn assert_mapped(hit: &dyn MappedArtifact, key: ArtifactKey, artifact: &[u8], byte: u8) {
-        assert_eq!(hit.artifact_digest(), Digest::hash(artifact));
-        assert_eq!(hit.code_words(), &[0xd65f_03c0]);
-        assert_eq!(hit.metadata(), &[byte]);
-        let mut visited = false;
-        assert!(hit.visit_guest_code(&mut |rva, bytes| {
-            visited = rva == key.entry_rva && bytes == [byte];
-            visited
-        }));
-        assert!(visited);
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        unsafe {
-            // SAFETY: the mapped entry is live and Unix targets retain write permission for linking.
-            core::ptr::write_volatile(hit.code_start().get() as *mut u32, hit.code_words()[0]);
-        }
-    }
-
     struct TestResolver;
 
     impl RelocationResolver for TestResolver {
@@ -625,7 +717,7 @@ mod tests {
         drop(provider);
         let consumer = UnixArtifactCache::new(&socket);
         match consumer.acquire(key, &TestResolver) {
-            ArtifactAcquire::Mapped(hit) => assert_mapped(hit.as_ref(), key, &encoded, 1),
+            ArtifactAcquire::Hit(hit) => assert_eq!(hit, encoded),
             result => panic!("expected hit, got {result:?}"),
         }
         drop(consumer);

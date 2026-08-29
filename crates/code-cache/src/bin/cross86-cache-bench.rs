@@ -6,6 +6,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use code_cache::ImageLogIndex;
 use code_cache::{
     Aarch64Artifact, ArchiveAccess, ArchiveResponse, ArtifactCodeValidation, ArtifactCompileKey,
     ArtifactDomainKey, ArtifactExecutionExtent, ArtifactKey, ArtifactNamespace, BatchArtifact,
@@ -198,6 +200,10 @@ fn run_child(options: &Options) -> Result<(), String> {
         .lookup_image(Digest::hash(b"benchmark-image"), Digest::ZERO, 0)
         .map_err(|error| error.to_string())?
     {
+        #[cfg(unix)]
+        if archive.access == ArchiveAccess::LogFile {
+            return verify_log_hits(&archive, namespace_seed, options);
+        }
         for offset in 0..options.keys {
             let index = (offset + options.child_index) % options.keys;
             let key = benchmark_key(namespace_seed, index);
@@ -223,6 +229,41 @@ fn run_child(options: &Options) -> Result<(), String> {
     client
         .publish_batch(artifacts)
         .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_log_hits(
+    archive: &ArchiveResponse,
+    namespace_seed: Digest,
+    options: &Options,
+) -> Result<(), String> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
+    let mut bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let length = usize::try_from(archive.archive_len).map_err(|_| "image log is too large")?;
+    if bytes.len() < length {
+        return Err("image log is shorter than advertised".to_owned());
+    }
+    bytes.truncate(length);
+    let namespace = benchmark_namespace(namespace_seed).digest();
+    let index = ImageLogIndex::parse(&bytes, namespace, archive.image)
+        .map_err(|error| error.to_string())?;
+    for offset in 0..options.keys {
+        let key_index = (offset + options.child_index) % options.keys;
+        let key = benchmark_key(namespace_seed, key_index);
+        let expected = benchmark_artifact(namespace_seed, key_index, options.artifact_bytes);
+        let hit = index
+            .find(key.digest())
+            .ok_or_else(|| format!("missing artifact for key {key_index}"))?
+            .artifact(&bytes)
+            .map_err(|error| error.to_string())?;
+        if hit != expected {
+            return Err(format!("artifact mismatch for key {key_index}"));
+        }
+    }
     Ok(())
 }
 
@@ -287,22 +328,37 @@ fn verify_archive_hit(archive: &ArchiveResponse, key: ArtifactKey, artifact: &[u
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        if archive.access != ArchiveAccess::File || archive.image != key.image {
+        if archive.image != key.image {
             return false;
         }
         let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(mut bytes) = std::fs::read(path) else {
             return false;
         };
-        if bytes.len() as u64 != archive.archive_len
-            || Digest::hash(&bytes) != archive.archive_digest
-        {
+        let Ok(length) = usize::try_from(archive.archive_len) else {
+            return false;
+        };
+        if bytes.len() < length {
             return false;
         }
-        ImageArchive::parse(&bytes)
-            .ok()
-            .and_then(|image| image.find(key.digest()))
-            .is_some_and(|entry| entry.artifact_digest() == Digest::hash(artifact))
+        bytes.truncate(length);
+        match archive.access {
+            ArchiveAccess::File => {
+                Digest::hash(&bytes) == archive.archive_digest
+                    && ImageArchive::parse(&bytes)
+                        .ok()
+                        .and_then(|image| image.find(key.digest()))
+                        .is_some_and(|entry| entry.artifact_digest() == Digest::hash(artifact))
+            }
+            ArchiveAccess::LogFile => {
+                ImageLogIndex::parse(&bytes, key.namespace.digest(), key.image)
+                    .ok()
+                    .and_then(|index| index.find(key.digest()).cloned())
+                    .and_then(|entry| entry.artifact(&bytes).ok())
+                    .is_some_and(|bytes| bytes == artifact)
+            }
+            ArchiveAccess::Section | ArchiveAccess::SharedSection => false,
+        }
     }
     #[cfg(not(unix))]
     #[cfg(windows)]
@@ -432,7 +488,10 @@ fn validate_results(
         ));
     }
     if disk.image_hits != options.processes as u64
-        || disk.built_image_hits != 1
+        || disk
+            .resident_image_hits
+            .saturating_add(disk.built_image_hits)
+            != disk.image_hits
         || disk.published_artifacts != 0
     {
         return Err(format!(

@@ -9,6 +9,7 @@ extern crate alloc;
 mod artifact;
 mod client;
 mod image_archive;
+mod image_log;
 mod key;
 #[cfg(feature = "std")]
 mod paths;
@@ -48,6 +49,7 @@ pub use image_archive::{
     ImageArchive, ImageArchiveBuilder, ImageArchiveEntry, ImageArchiveEntryLayout,
     ImageArchiveError,
 };
+pub use image_log::{ImageLogEntry, ImageLogError, ImageLogIndex};
 pub use key::{
     ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
     ArtifactKey, ArtifactNamespace, Digest, GuestMode,

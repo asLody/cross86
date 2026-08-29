@@ -8,15 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::{ArtifactKey, Digest, ImageArchiveBuilder, StoredArtifact};
+#[cfg(any(test, windows))]
+use crate::ImageArchiveBuilder;
+use crate::image_log::{
+    IMAGE_LOG_ARTIFACT, IMAGE_LOG_MAGIC, IMAGE_LOG_REJECTION, IMAGE_LOG_VERSION, ImageLogRecord,
+};
+use crate::{ArtifactKey, Digest, StoredArtifact};
 
 const ARTIFACT_MAGIC: [u8; 4] = *b"C86A";
 const ARTIFACT_VERSION: u16 = 2;
 const HEADER_LEN: usize = size_of::<ArtifactFileHeader>();
-const IMAGE_LOG_MAGIC: [u8; 4] = *b"C86L";
-const IMAGE_LOG_VERSION: u16 = 1;
-const IMAGE_LOG_ARTIFACT: u8 = 1;
-const IMAGE_LOG_REJECTION: u8 = 2;
 const IMAGE_LOG_LOCK_COUNT: usize = 64;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -80,25 +81,23 @@ pub(crate) struct ImageLogArtifact<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-struct ImageLogRecord {
-    magic: [u8; 4],
-    version: U16,
-    kind: u8,
-    reserved: u8,
-    key: [u8; ArtifactKey::ENCODED_LEN],
-    artifact_digest: [u8; Digest::LEN],
-    artifact_len: U32,
-}
-
+#[cfg(any(test, windows))]
 #[derive(Debug)]
 pub(crate) struct BuiltImageArchive {
     pub(crate) bytes: Vec<u8>,
 }
 
+#[cfg(any(test, windows))]
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedImageArchive {
+    pub(crate) path: PathBuf,
+    pub(crate) digest: Digest,
+    pub(crate) len: u64,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug)]
+pub(crate) struct PublishedImageLog {
     pub(crate) path: PathBuf,
     pub(crate) digest: Digest,
     pub(crate) len: u64,
@@ -308,11 +307,47 @@ impl ArtifactStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path)?;
+        let mut file = options.open(&path)?;
         file.write_all(bytes)?;
+        let len = file.metadata()?.len();
+        drop(file);
+        self.touch(&path, len);
+        self.enforce_limit();
         Ok(())
     }
 
+    #[cfg(not(windows))]
+    pub(crate) fn publish_image_log(
+        &self,
+        namespace: Digest,
+        image: Digest,
+    ) -> Result<Option<PublishedImageLog>, StoreError> {
+        let _lock = self.image_logs[image_log_lock_index(namespace, image)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.image_log_path(namespace, image);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let len = metadata.len();
+        if len < size_of::<ImageLogRecord>() as u64 {
+            return Ok(None);
+        }
+        let mut key = [0_u8; Digest::LEN * 2 + size_of::<u64>()];
+        key[..Digest::LEN].copy_from_slice(namespace.as_bytes());
+        key[Digest::LEN..Digest::LEN * 2].copy_from_slice(image.as_bytes());
+        key[Digest::LEN * 2..].copy_from_slice(&len.to_le_bytes());
+        self.touch(&path, len);
+        Ok(Some(PublishedImageLog {
+            path,
+            digest: Digest::hash(&key),
+            len,
+        }))
+    }
+
+    #[cfg(any(test, windows))]
     pub(crate) fn build_image_archive(
         &self,
         namespace: Digest,
@@ -436,6 +471,7 @@ impl ArtifactStore {
         Ok(Some(BuiltImageArchive { bytes }))
     }
 
+    #[cfg(any(test, windows))]
     pub(crate) fn publish_image_archive(
         &self,
         namespace: Digest,
@@ -472,11 +508,10 @@ impl ArtifactStore {
             let _ = fs::remove_file(&temporary);
             write_result?;
         }
-        Ok(Some(PublishedImageArchive {
-            path,
-            digest,
-            len: archive.bytes.len() as u64,
-        }))
+        let len = archive.bytes.len() as u64;
+        self.touch(&path, len);
+        self.enforce_limit();
+        Ok(Some(PublishedImageArchive { path, digest, len }))
     }
 
     pub fn remove(&self, namespace: Digest, key: Digest) -> Result<(), StoreError> {
@@ -510,6 +545,7 @@ impl ArtifactStore {
         Ok(true)
     }
 
+    #[cfg(any(test, windows))]
     pub(crate) fn shared_image_path(
         &self,
         namespace: Digest,
@@ -525,6 +561,7 @@ impl ArtifactStore {
             .join(format!("{}-{generation:08x}.c86s", digest_text(binding)))
     }
 
+    #[cfg(any(test, windows))]
     pub(crate) fn track_shared_image(&self, path: &Path) -> Result<(), StoreError> {
         let bytes = fs::metadata(path)?.len();
         self.touch(path, bytes);
@@ -615,9 +652,9 @@ impl StoreIndex {
                     continue;
                 }
                 let path = entry.path();
-                let stored = path
-                    .extension()
-                    .is_some_and(|extension| matches!(extension.to_str(), Some("c86a" | "c86s")));
+                let stored = path.extension().is_some_and(|extension| {
+                    matches!(extension.to_str(), Some("c86a" | "c86i" | "c86l" | "c86s"))
+                });
                 if !file_type.is_file() || !stored {
                     continue;
                 }

@@ -9,7 +9,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{ArtifactKey, Digest, MAX_PAYLOAD_LEN};
 
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 const FRAME_MAGIC: [u8; 4] = *b"C86C";
 const HEADER_LEN: usize = 24;
 const MAX_ERROR_MESSAGE_LEN: usize = 4096;
@@ -301,6 +301,7 @@ pub enum ArchiveAccess {
     File = 1,
     Section = 2,
     SharedSection = 3,
+    LogFile = 4,
 }
 
 impl ArchiveAccess {
@@ -309,6 +310,7 @@ impl ArchiveAccess {
             1 => Some(Self::File),
             2 => Some(Self::Section),
             3 => Some(Self::SharedSection),
+            4 => Some(Self::LogFile),
             _ => None,
         }
     }

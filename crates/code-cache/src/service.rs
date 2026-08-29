@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 #[cfg(windows)]
 use crate::SHARED_IMAGE_BYTES;
+#[cfg(windows)]
 use crate::store::PublishedImageArchive;
 #[cfg(windows)]
 use crate::windows_archive::WindowsArchiveSection;
@@ -22,6 +25,7 @@ const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_LOAD_LOCK_COUNT: usize = 256;
+#[cfg(windows)]
 const IMAGE_ARCHIVE_LOCK_COUNT: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -148,7 +152,7 @@ mod batch_service_tests {
     }
 
     #[test]
-    fn resident_archive_survives_later_publications() {
+    fn image_log_response_advances_after_later_publications() {
         let root = std::env::temp_dir().join(format!(
             "cross86-cache-resident-{}-{}",
             std::process::id(),
@@ -195,7 +199,10 @@ mod batch_service_tests {
             other => panic!("expected resident archive, got {other:?}"),
         };
 
-        assert_eq!(after.archive_digest, before.archive_digest);
+        assert_eq!(before.access, ArchiveAccess::LogFile);
+        assert_eq!(after.access, ArchiveAccess::LogFile);
+        assert_ne!(after.archive_digest, before.archive_digest);
+        assert!(after.archive_len > before.archive_len);
         assert_eq!(after.location, before.location);
         client.disconnect();
         drop(client);
@@ -235,6 +242,7 @@ struct SharedImageKey {
     generation: u32,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug)]
 struct ServedImageArchive {
     file: PublishedImageArchive,
@@ -746,9 +754,11 @@ pub struct CacheService {
     writer: StoreWriter,
     store: Arc<ArtifactStore>,
     memory: Mutex<MemoryCache>,
+    #[cfg(windows)]
     image_archives: Mutex<HashMap<ImageArchiveKey, ServedImageArchive>>,
     #[cfg(windows)]
     shared_images: Mutex<HashMap<SharedImageKey, Arc<WindowsArchiveSection>>>,
+    #[cfg(windows)]
     image_archive_locks: Arc<[Mutex<()>]>,
     load_locks: Arc<[Mutex<()>]>,
     stats: Arc<ServiceStats>,
@@ -765,6 +775,7 @@ impl CacheService {
             .map(|_| Mutex::new(()))
             .collect::<Vec<_>>()
             .into();
+        #[cfg(windows)]
         let image_archive_locks: Arc<[Mutex<()>]> = (0..IMAGE_ARCHIVE_LOCK_COUNT)
             .map(|_| Mutex::new(()))
             .collect::<Vec<_>>()
@@ -777,9 +788,11 @@ impl CacheService {
             ),
             store,
             memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
+            #[cfg(windows)]
             image_archives: Mutex::new(HashMap::new()),
             #[cfg(windows)]
             shared_images: Mutex::new(HashMap::new()),
+            #[cfg(windows)]
             image_archive_locks,
             load_locks,
             stats,
@@ -962,54 +975,76 @@ impl CacheService {
         binding: Digest,
         generation: u32,
     ) -> Result<Option<ArchiveResponse>, StoreError> {
-        #[cfg(windows)]
-        if binding != Digest::ZERO {
-            return self
-                .shared_image_response(namespace, image, binding, generation)
-                .map(Some);
-        }
         #[cfg(not(windows))]
-        let _ = binding;
-        if generation != 0 {
-            return Ok(None);
-        }
-        let archive_key = ImageArchiveKey { namespace, image };
-        let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(archive) = lock_unpoisoned(&self.image_archives)
-            .get(&archive_key)
-            .cloned()
         {
+            use std::os::unix::ffi::OsStrExt;
+
+            let _ = binding;
+            if generation != 0 {
+                return Ok(None);
+            }
+            self.writer.flush();
+            let Some(log) = self.store.publish_image_log(namespace, image)? else {
+                self.stats.image_misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            };
             self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
             self.stats
                 .resident_image_hits
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(describe_archive(image, &archive));
+            return Ok(Some(ArchiveResponse {
+                access: ArchiveAccess::LogFile,
+                generation: 0,
+                image,
+                archive_digest: log.digest,
+                archive_len: log.len,
+                location: log.path.as_os_str().as_bytes().to_vec(),
+            }));
         }
-        self.writer.flush();
-        let archive = self
-            .store
-            .publish_image_archive(archive_key.namespace, archive_key.image)?;
-        let Some(archive) = archive else {
-            self.stats.image_misses.fetch_add(1, Ordering::Relaxed);
-            #[cfg(windows)]
-            {
+
+        #[cfg(windows)]
+        {
+            if binding != Digest::ZERO {
                 return self
                     .shared_image_response(namespace, image, binding, generation)
                     .map(Some);
             }
-            #[cfg(not(windows))]
-            return Ok(None);
-        };
-        let archive = serve_image_archive(archive)?;
-        let response = describe_archive(image, &archive);
-        if response.is_some() {
-            lock_unpoisoned(&self.image_archives).insert(archive_key, archive);
-            self.stats.built_image_hits.fetch_add(1, Ordering::Relaxed);
-            self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
+            if generation != 0 {
+                return Ok(None);
+            }
+            let archive_key = ImageArchiveKey { namespace, image };
+            let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(archive) = lock_unpoisoned(&self.image_archives)
+                .get(&archive_key)
+                .cloned()
+            {
+                self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .resident_image_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(describe_archive(image, &archive));
+            }
+            self.writer.flush();
+            let archive = self
+                .store
+                .publish_image_archive(archive_key.namespace, archive_key.image)?;
+            let Some(archive) = archive else {
+                self.stats.image_misses.fetch_add(1, Ordering::Relaxed);
+                return self
+                    .shared_image_response(namespace, image, binding, generation)
+                    .map(Some);
+            };
+            let archive = serve_image_archive(archive)?;
+            let response = describe_archive(image, &archive);
+            if response.is_some() {
+                lock_unpoisoned(&self.image_archives).insert(archive_key, archive);
+                self.stats.built_image_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(response)
         }
-        Ok(response)
     }
 
     #[cfg(windows)]
@@ -1152,14 +1187,17 @@ impl CacheService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove_if_digest(key, artifact_digest);
-        let archive_key = ImageArchiveKey {
-            namespace,
-            image: artifact_key.image,
-        };
-        let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lock_unpoisoned(&self.image_archives).remove(&archive_key);
+        #[cfg(windows)]
+        {
+            let archive_key = ImageArchiveKey {
+                namespace,
+                image: artifact_key.image,
+            };
+            let _archive_lock = self.image_archive_locks[image_archive_lock_index(archive_key)]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lock_unpoisoned(&self.image_archives).remove(&archive_key);
+        }
         if disk.is_some() {
             self.store.remove(namespace, artifact)?;
         }
@@ -1217,6 +1255,7 @@ fn load_lock_index(key: LeaseKey) -> usize {
     (namespace ^ artifact) as usize & (STORE_LOAD_LOCK_COUNT - 1)
 }
 
+#[cfg(windows)]
 fn image_archive_lock_index(key: ImageArchiveKey) -> usize {
     let namespace = u64::from_le_bytes(
         key.namespace.as_bytes()[..8]
@@ -1231,6 +1270,7 @@ fn image_archive_lock_index(key: ImageArchiveKey) -> usize {
     (namespace ^ image.rotate_left(17)) as usize & (IMAGE_ARCHIVE_LOCK_COUNT - 1)
 }
 
+#[cfg(windows)]
 fn serve_image_archive(archive: PublishedImageArchive) -> Result<ServedImageArchive, StoreError> {
     #[cfg(windows)]
     let section = {
@@ -1247,6 +1287,7 @@ fn serve_image_archive(archive: PublishedImageArchive) -> Result<ServedImageArch
     })
 }
 
+#[cfg(windows)]
 fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<ArchiveResponse> {
     #[cfg(unix)]
     {
@@ -1279,6 +1320,7 @@ fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<Archi
     }
 }
 
+#[cfg(windows)]
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
