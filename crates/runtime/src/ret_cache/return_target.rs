@@ -1,3 +1,4 @@
+use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -36,10 +37,19 @@ struct CacheTable {
 
 impl CacheTable {
     fn new(size: usize) -> Box<Self> {
-        let entries = (0..size)
-            .map(|_| AtomicRetCacheEntry::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let layout = match Layout::array::<AtomicRetCacheEntry>(size) {
+            Ok(layout) => layout,
+            Err(_) => panic!("return cache allocation size overflow"),
+        };
+        let entries = unsafe {
+            // SAFETY: AtomicU64 accepts the all-zero bit pattern. The allocation
+            // uses the exact slice layout and transfers ownership to Box.
+            let entries = alloc_zeroed(layout).cast::<AtomicRetCacheEntry>();
+            if entries.is_null() {
+                handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr::slice_from_raw_parts_mut(entries, size))
+        };
         Box::new(Self { entries })
     }
 
