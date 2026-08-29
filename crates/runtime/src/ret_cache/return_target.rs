@@ -24,6 +24,7 @@ const RET_CACHE_ZERO_MISS_TAG: u64 = u64::MAX;
 #[repr(C, align(64))]
 pub struct ReturnTargetCache {
     active: AtomicPtr<CacheTable>,
+    growth: SpinMutex<()>,
     retired: SpinMutex<Vec<Box<CacheTable>>>,
     sampled_misses: AtomicU32,
     sampled_conflicts: AtomicU32,
@@ -53,6 +54,7 @@ impl ReturnTargetCache {
         let active = Box::into_raw(CacheTable::new(RET_CACHE_SIZE));
         Self {
             active: AtomicPtr::new(active),
+            growth: SpinMutex::new(()),
             retired: SpinMutex::new(Vec::new()),
             sampled_misses: AtomicU32::new(0),
             sampled_conflicts: AtomicU32::new(0),
@@ -130,7 +132,7 @@ impl ReturnTargetCache {
         let conflicts = self.sampled_conflicts.swap(0, Ordering::Relaxed);
         self.sampled_misses.store(0, Ordering::Relaxed);
         if conflicts.saturating_mul(CONFLICT_RATIO) >= misses {
-            self.grow();
+            self.grow(self.active().entries.len());
         }
     }
 
@@ -147,10 +149,11 @@ impl ReturnTargetCache {
         active.entries[index_with_mask(0, active.mask())].publish(RET_CACHE_ZERO_MISS_TAG, 0);
     }
 
-    fn grow(&self) {
+    fn grow(&self, expected_size: usize) {
+        let _growth = self.growth.lock();
         let active = self.active();
         let current_size = active.entries.len();
-        if current_size >= RET_CACHE_MAX_SIZE {
+        if current_size != expected_size || current_size >= RET_CACHE_MAX_SIZE {
             return;
         }
         let next = Box::into_raw(CacheTable::new(current_size * 2));
@@ -209,7 +212,13 @@ impl core::fmt::Debug for ReturnTargetCache {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use std::sync::Barrier;
+    use std::thread;
 
     #[test]
     fn empty_return_cache_misses_zero_target() {
@@ -262,6 +271,29 @@ mod tests {
         assert_eq!(cache.retired.lock().len(), 1);
         cache.update(conflict, 0x5678);
         assert_eq!(cache.snapshot(conflict).host_chained_entry, 0x5678);
+    }
+
+    #[test]
+    fn concurrent_growth_requests_expand_once() {
+        let cache = ReturnTargetCache::new_shared();
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut joins = Vec::new();
+        for _ in 0..workers {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            joins.push(thread::spawn(move || {
+                barrier.wait();
+                cache.grow(RET_CACHE_SIZE);
+            }));
+        }
+        for join in joins {
+            join.join()
+                .unwrap_or_else(|error| panic!("growth worker failed: {error:?}"));
+        }
+
+        assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE * 2);
+        assert_eq!(cache.retired.lock().len(), 1);
     }
 
     #[test]
