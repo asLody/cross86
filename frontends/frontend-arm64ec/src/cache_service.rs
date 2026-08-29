@@ -46,7 +46,7 @@ impl NamedPipeConnector {
             queue: SpinMutex::new(Vec::new()),
             event: ntdll::create_event()?,
             worker_started: AtomicBool::new(false),
-            execute_mapped_code: !ntdll::uses_wine_synchronous_notifications(),
+            execute_mapped_code: ntdll::shared_cache_fault_recovery(),
             writer: ntdll::current_cache_writer(),
         })
     }

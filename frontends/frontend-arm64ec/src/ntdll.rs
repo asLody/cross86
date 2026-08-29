@@ -86,6 +86,14 @@ pub(crate) fn uses_wine_synchronous_notifications() -> bool {
     memory_notification_model() == MemoryNotificationModel::WineSynchronous
 }
 
+const fn shared_cache_fault_recovery_for(model: MemoryNotificationModel) -> bool {
+    matches!(model, MemoryNotificationModel::WindowsKernel)
+}
+
+pub(crate) fn shared_cache_fault_recovery() -> bool {
+    shared_cache_fault_recovery_for(memory_notification_model())
+}
+
 pub(crate) fn enable_hardware_tso() -> bool {
     let enabled = 1_u32;
     unsafe {
@@ -2208,6 +2216,7 @@ mod tests {
         MemoryNotificationModel, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
         PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
         RtlUserProcessInformation, memory_notification_model_for, nt_path, protection_allows_write,
+        shared_cache_fault_recovery_for,
     };
 
     #[test]
@@ -2225,6 +2234,12 @@ mod tests {
             memory_notification_model_for(1_usize as *const c_void),
             MemoryNotificationModel::WineSynchronous
         );
+        assert!(shared_cache_fault_recovery_for(
+            MemoryNotificationModel::WindowsKernel
+        ));
+        assert!(!shared_cache_fault_recovery_for(
+            MemoryNotificationModel::WineSynchronous
+        ));
     }
 
     #[test]
