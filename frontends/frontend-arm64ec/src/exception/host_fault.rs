@@ -1,5 +1,6 @@
 use core::ffi::c_void;
 use core::hint::spin_loop;
+use core::mem::size_of;
 use core::ptr;
 
 use backend_aarch64::{FaultAction, FaultKind, HostFaultKind, MachineState};
@@ -14,8 +15,8 @@ use super::{
     EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_WRITE_FAULT, ExceptionRecord,
 };
 use crate::abi::{Arm64EcContext, CpuArea, current_cpu_area};
-use crate::process;
 use crate::thread::{self, CallbackGuard, ThreadState};
+use crate::{ntdll, process};
 
 const STATUS_SUCCESS: i32 = 0;
 const SUSPEND_TRAP: u32 = 0xd439_5fc0;
@@ -46,7 +47,12 @@ impl MachineState for NativeMachineState<'_> {
     }
 
     fn memory_u64(&self, address: u64) -> Option<u64> {
-        (address != 0).then(|| unsafe { (address as *const u64).read_unaligned() })
+        if address == 0 {
+            return None;
+        }
+        let mut bytes = [0; size_of::<u64>()];
+        ntdll::read_memory(address, &mut bytes).ok()?;
+        Some(u64::from_le_bytes(bytes))
     }
 }
 
