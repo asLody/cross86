@@ -2,89 +2,67 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const TELEMETRY_VERSION: u64 = 2;
 
-#[repr(C)]
-#[derive(Debug)]
-pub struct Telemetry {
-    pub version: AtomicU64,
-    pub enabled: AtomicU64,
-    pub compile_unit_attempts: AtomicU64,
-    pub compile_instruction_attempts: AtomicU64,
-    pub compile_ephemeral_attempts: AtomicU64,
-    pub compile_code_bytes: AtomicU64,
-    pub compile_inserted: AtomicU64,
-    pub compile_kept_existing: AtomicU64,
-    pub compile_invalidated: AtomicU64,
-    pub range_invalidate_requests: AtomicU64,
-    pub range_invalidate_removed: AtomicU64,
-    pub global_invalidate_requests: AtomicU64,
-    pub global_invalidate_removed: AtomicU64,
-    pub smc_events: AtomicU64,
-    pub smc_removed: AtomicU64,
-    pub code_mismatch_events: AtomicU64,
-    pub code_mismatch_removed: AtomicU64,
-    pub smc_reused: AtomicU64,
-    pub heap_generation: AtomicU64,
-    pub heap_retired_regions: AtomicU64,
-    pub arm64ec_alloc_requests: AtomicU64,
-    pub arm64ec_alloc_removed: AtomicU64,
-    pub arm64ec_free_requests: AtomicU64,
-    pub arm64ec_free_removed: AtomicU64,
-    pub arm64ec_protect_requests: AtomicU64,
-    pub arm64ec_protect_removed: AtomicU64,
-    pub arm64ec_map_requests: AtomicU64,
-    pub arm64ec_map_removed: AtomicU64,
-    pub arm64ec_unmap_requests: AtomicU64,
-    pub arm64ec_unmap_removed: AtomicU64,
-    pub arm64ec_flush_requests: AtomicU64,
-    pub arm64ec_flush_removed: AtomicU64,
-    pub arm64ec_dirty_requests: AtomicU64,
-    pub arm64ec_dirty_removed: AtomicU64,
-    pub arm64ec_read_file_requests: AtomicU64,
-    pub arm64ec_read_file_removed: AtomicU64,
+macro_rules! define_telemetry {
+    ($($field:ident),+ $(,)?) => {
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct Telemetry {
+            pub version: AtomicU64,
+            $(pub $field: AtomicU64,)+
+        }
+
+        impl Telemetry {
+            pub const fn new() -> Self {
+                Self {
+                    version: AtomicU64::new(TELEMETRY_VERSION),
+                    $($field: AtomicU64::new(0),)+
+                }
+            }
+        }
+
+        const TELEMETRY_WORDS: usize = 1 + [$(stringify!($field)),+].len();
+    };
+}
+
+define_telemetry! {
+    enabled,
+    compile_unit_attempts,
+    compile_instruction_attempts,
+    compile_ephemeral_attempts,
+    compile_code_bytes,
+    compile_inserted,
+    compile_kept_existing,
+    compile_invalidated,
+    range_invalidate_requests,
+    range_invalidate_removed,
+    global_invalidate_requests,
+    global_invalidate_removed,
+    smc_events,
+    smc_removed,
+    code_mismatch_events,
+    code_mismatch_removed,
+    smc_reused,
+    heap_generation,
+    heap_retired_regions,
+    arm64ec_alloc_requests,
+    arm64ec_alloc_removed,
+    arm64ec_free_requests,
+    arm64ec_free_removed,
+    arm64ec_protect_requests,
+    arm64ec_protect_removed,
+    arm64ec_map_requests,
+    arm64ec_map_removed,
+    arm64ec_unmap_requests,
+    arm64ec_unmap_removed,
+    arm64ec_flush_requests,
+    arm64ec_flush_removed,
+    arm64ec_dirty_requests,
+    arm64ec_dirty_removed,
+    arm64ec_read_file_requests,
+    arm64ec_read_file_removed,
 }
 
 impl Telemetry {
-    pub const fn new() -> Self {
-        Self {
-            version: AtomicU64::new(TELEMETRY_VERSION),
-            enabled: AtomicU64::new(0),
-            compile_unit_attempts: AtomicU64::new(0),
-            compile_instruction_attempts: AtomicU64::new(0),
-            compile_ephemeral_attempts: AtomicU64::new(0),
-            compile_code_bytes: AtomicU64::new(0),
-            compile_inserted: AtomicU64::new(0),
-            compile_kept_existing: AtomicU64::new(0),
-            compile_invalidated: AtomicU64::new(0),
-            range_invalidate_requests: AtomicU64::new(0),
-            range_invalidate_removed: AtomicU64::new(0),
-            global_invalidate_requests: AtomicU64::new(0),
-            global_invalidate_removed: AtomicU64::new(0),
-            smc_events: AtomicU64::new(0),
-            smc_removed: AtomicU64::new(0),
-            code_mismatch_events: AtomicU64::new(0),
-            code_mismatch_removed: AtomicU64::new(0),
-            smc_reused: AtomicU64::new(0),
-            heap_generation: AtomicU64::new(0),
-            heap_retired_regions: AtomicU64::new(0),
-            arm64ec_alloc_requests: AtomicU64::new(0),
-            arm64ec_alloc_removed: AtomicU64::new(0),
-            arm64ec_free_requests: AtomicU64::new(0),
-            arm64ec_free_removed: AtomicU64::new(0),
-            arm64ec_protect_requests: AtomicU64::new(0),
-            arm64ec_protect_removed: AtomicU64::new(0),
-            arm64ec_map_requests: AtomicU64::new(0),
-            arm64ec_map_removed: AtomicU64::new(0),
-            arm64ec_unmap_requests: AtomicU64::new(0),
-            arm64ec_unmap_removed: AtomicU64::new(0),
-            arm64ec_flush_requests: AtomicU64::new(0),
-            arm64ec_flush_removed: AtomicU64::new(0),
-            arm64ec_dirty_requests: AtomicU64::new(0),
-            arm64ec_dirty_removed: AtomicU64::new(0),
-            arm64ec_read_file_requests: AtomicU64::new(0),
-            arm64ec_read_file_removed: AtomicU64::new(0),
-        }
-    }
-
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed) != 0
@@ -133,13 +111,13 @@ pub static Cross86Telemetry: Telemetry = Telemetry::new();
 
 #[cfg(test)]
 mod tests {
-    use super::Telemetry;
+    use super::{TELEMETRY_WORDS, Telemetry};
     use core::mem::{offset_of, size_of};
     use core::sync::atomic::Ordering;
 
     #[test]
     fn exported_layout_is_stable() {
-        assert_eq!(size_of::<Telemetry>(), 36 * 8);
+        assert_eq!(size_of::<Telemetry>(), TELEMETRY_WORDS * 8);
         assert_eq!(offset_of!(Telemetry, enabled), 8);
         assert_eq!(offset_of!(Telemetry, heap_retired_regions), 19 * 8);
         assert_eq!(offset_of!(Telemetry, arm64ec_read_file_removed), 35 * 8);
