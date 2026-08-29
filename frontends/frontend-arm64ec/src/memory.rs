@@ -517,30 +517,11 @@ fn ranges_overlap(left_start: u64, left_end: u64, right_start: u64, right_end: u
     left_start < right_end && right_start < left_end
 }
 
-pub(crate) fn read_process_memory(
-    mut address: u64,
-    mut dst: &mut [u8],
-) -> Result<(), FrontendMemoryError> {
-    while !dst.is_empty() {
-        let info = query(address)?;
-        let perms = protection(info.protection);
-        if !perms.contains(MemoryPerms::READ) {
-            return Err(FrontendMemoryError::Fault);
-        }
-        let region_end = (info.base_address as u64).saturating_add(info.region_size as u64);
-        let available = usize::try_from(region_end.saturating_sub(address))
-            .unwrap_or(usize::MAX)
-            .min(dst.len());
-        if available == 0 {
-            return Err(FrontendMemoryError::Fault);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(address as *const u8, dst.as_mut_ptr(), available);
-        }
-        address = address.saturating_add(available as u64);
-        dst = &mut dst[available..];
+pub(crate) fn read_process_memory(address: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+    if dst.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    ntdll::read_memory(address, dst).map_err(|_| FrontendMemoryError::Fault)
 }
 
 fn query(address: u64) -> Result<MemoryBasicInformation, FrontendMemoryError> {
