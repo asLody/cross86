@@ -132,7 +132,7 @@ struct UnixArchiveOwner {
     mapping: UnixExecutableMapping,
     code: Range<usize>,
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    relocated: Mutex<HashSet<Digest>>,
+    relocated: Mutex<Vec<bool>>,
 }
 
 #[derive(Debug)]
@@ -180,7 +180,8 @@ impl UnixArchiveOwner {
                 .relocated
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !relocated.contains(&key) {
+            let relocated = relocated.get_mut(entry.index())?;
+            if !*relocated {
                 entry
                     .apply_relocations(unsafe { self.mapping.bytes_mut() }, resolver)
                     .ok()?;
@@ -189,7 +190,7 @@ impl UnixArchiveOwner {
                     self.mapping.as_ptr() as usize + code.start,
                     code.len(),
                 );
-                relocated.insert(key);
+                *relocated = true;
             }
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -291,6 +292,8 @@ impl UnixConnector {
             return None;
         }
         let code = parsed.code_range().ok()?;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let entry_count = parsed.len();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         for layout in parsed.entry_layouts().ok()? {
             layout.apply_relocations(&mut mapping, resolver).ok()?;
@@ -302,7 +305,7 @@ impl UnixConnector {
             mapping,
             code,
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            relocated: Mutex::new(HashSet::new()),
+            relocated: Mutex::new(vec![false; entry_count]),
         });
         self.archives
             .lock()

@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::ffi::CString;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 use core::num::NonZeroU64;
@@ -117,18 +118,18 @@ impl LinuxConnector {
         let mapping = ExecutableFileMap::map(fd, len);
         hostcalls::close_quietly(fd);
         let mapping = mapping?;
-        let code = {
+        let (code, entry_count) = {
             let parsed = ImageArchive::open_served(mapping.bytes()).ok()?;
             if parsed.namespace() != key.namespace.digest() || parsed.image() != key.image {
                 return None;
             }
-            parsed.code_range().ok()?
+            (parsed.code_range().ok()?, parsed.len())
         };
         mapping.make_executable()?;
         let owner = Arc::new(LinuxArchiveOwner {
             mapping,
             code,
-            relocated: SpinMutex::new(BTreeSet::new()),
+            relocated: SpinMutex::new(vec![false; entry_count]),
         });
         self.archives.lock().insert(
             map_key,
@@ -328,7 +329,7 @@ struct LinuxLogOwner {
 struct LinuxArchiveOwner {
     mapping: ExecutableFileMap,
     code: Range<usize>,
-    relocated: SpinMutex<BTreeSet<Digest>>,
+    relocated: SpinMutex<Vec<bool>>,
 }
 
 impl LinuxArchiveOwner {
@@ -343,7 +344,8 @@ impl LinuxArchiveOwner {
             .layout()
             .ok()?;
         let mut relocated = self.relocated.lock();
-        if !relocated.contains(&key) {
+        let relocated = relocated.get_mut(entry.index())?;
+        if !*relocated {
             entry
                 .apply_relocations(unsafe { self.mapping.bytes_mut() }, resolver)
                 .ok()?;
@@ -352,7 +354,7 @@ impl LinuxArchiveOwner {
                 self.mapping.address() + code.start,
                 code.len(),
             );
-            relocated.insert(key);
+            *relocated = true;
         }
         Some(entry)
     }

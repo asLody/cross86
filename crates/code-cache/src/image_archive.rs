@@ -422,16 +422,19 @@ impl<'a> ImageArchive<'a> {
             .map(|index| ImageArchiveEntry {
                 archive: self,
                 entry: &self.entries[index],
+                index,
             })
     }
 
     pub fn entry_layouts(self) -> Result<Vec<ImageArchiveEntryLayout>, ImageArchiveError> {
         self.entries
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(index, entry)| {
                 ImageArchiveEntry {
                     archive: self,
                     entry,
+                    index,
                 }
                 .layout()
             })
@@ -479,6 +482,7 @@ impl<'a> ImageArchive<'a> {
         let item = ImageArchiveEntry {
             archive: self,
             entry,
+            index: 0,
         };
         let mut previous_relocation_end = 0_usize;
         for relocation in item.relocations()? {
@@ -518,6 +522,7 @@ impl<'a> ImageArchive<'a> {
 pub struct ImageArchiveEntry<'a> {
     archive: ImageArchive<'a>,
     entry: &'a ArchiveEntry,
+    index: usize,
 }
 
 impl<'a> ImageArchiveEntry<'a> {
@@ -628,6 +633,7 @@ impl<'a> ImageArchiveEntry<'a> {
             });
         }
         Ok(ImageArchiveEntryLayout {
+            index: self.index,
             key: self.key(),
             artifact_digest: self.artifact_digest(),
             code: code_start..checked_add(code_start, code_len)?,
@@ -640,6 +646,7 @@ impl<'a> ImageArchiveEntry<'a> {
 
 #[derive(Clone, Debug)]
 pub struct ImageArchiveEntryLayout {
+    index: usize,
     key: Digest,
     artifact_digest: Digest,
     code: Range<usize>,
@@ -649,6 +656,11 @@ pub struct ImageArchiveEntryLayout {
 }
 
 impl ImageArchiveEntryLayout {
+    #[must_use]
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
     #[must_use]
     pub const fn key(&self) -> Digest {
         self.key
@@ -990,6 +1002,8 @@ mod tests {
         assert_eq!(guest.bytes, &[7, 2, 3, 4]);
         assert_eq!(must(entry.code_bytes(), "code").len(), 20);
         let layout = must(entry.layout(), "entry layout");
+        let layouts = must(archive.entry_layouts(), "entry layouts");
+        assert_eq!(layouts[layout.index()].key(), first.digest());
         assert_eq!(
             must(layout.encode_verified_artifact(&bytes), "rebuild artifact"),
             first_artifact
