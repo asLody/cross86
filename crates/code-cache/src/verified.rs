@@ -36,16 +36,7 @@ impl PortableArtifact {
     #[must_use]
     pub fn transport_len(&self) -> Option<usize> {
         let backend_len = self.backend.encoded_len()?;
-        let range_headers = self.guest_code.len().checked_mul(RANGE_HEADER_LEN)?;
-        let guest_bytes = self
-            .guest_code
-            .iter()
-            .try_fold(0_usize, |total, range| total.checked_add(range.bytes.len()))?;
-        HEADER_LEN
-            .checked_add(range_headers)?
-            .checked_add(guest_bytes)?
-            .checked_add(backend_len)
-            .filter(|len| *len <= MAX_PAYLOAD_LEN)
+        encoded_artifact_len(&self.guest_code, backend_len).ok()
     }
 
     #[must_use]
@@ -63,24 +54,7 @@ impl PortableArtifact {
 impl VerifiedArtifact {
     pub fn encode(&self) -> Result<Vec<u8>, VerifiedArtifactError> {
         self.validate()?;
-        let range_headers = self
-            .guest_code
-            .len()
-            .checked_mul(RANGE_HEADER_LEN)
-            .ok_or(VerifiedArtifactError::TooLarge)?;
-        let guest_bytes = self.guest_code.iter().try_fold(0_usize, |total, range| {
-            total
-                .checked_add(range.bytes.len())
-                .ok_or(VerifiedArtifactError::TooLarge)
-        })?;
-        let encoded_len = HEADER_LEN
-            .checked_add(range_headers)
-            .and_then(|len| len.checked_add(guest_bytes))
-            .and_then(|len| len.checked_add(self.backend.len()))
-            .ok_or(VerifiedArtifactError::TooLarge)?;
-        if encoded_len > MAX_PAYLOAD_LEN {
-            return Err(VerifiedArtifactError::TooLarge);
-        }
+        let encoded_len = encoded_artifact_len(&self.guest_code, self.backend.len())?;
 
         let range_count =
             u32::try_from(self.guest_code.len()).map_err(|_| VerifiedArtifactError::TooLarge)?;
@@ -204,6 +178,27 @@ impl VerifiedArtifact {
         }
         Ok(())
     }
+}
+
+fn encoded_artifact_len(
+    guest_code: &[GuestCodeRange],
+    backend_len: usize,
+) -> Result<usize, VerifiedArtifactError> {
+    let range_headers = guest_code
+        .len()
+        .checked_mul(RANGE_HEADER_LEN)
+        .ok_or(VerifiedArtifactError::TooLarge)?;
+    let guest_bytes = guest_code.iter().try_fold(0_usize, |total, range| {
+        total
+            .checked_add(range.bytes.len())
+            .ok_or(VerifiedArtifactError::TooLarge)
+    })?;
+    HEADER_LEN
+        .checked_add(range_headers)
+        .and_then(|len| len.checked_add(guest_bytes))
+        .and_then(|len| len.checked_add(backend_len))
+        .filter(|len| *len <= MAX_PAYLOAD_LEN)
+        .ok_or(VerifiedArtifactError::TooLarge)
 }
 
 #[derive(Debug, Eq, PartialEq)]
