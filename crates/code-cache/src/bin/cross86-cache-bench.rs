@@ -204,15 +204,7 @@ fn run_child(options: &Options) -> Result<(), String> {
         if archive.access == ArchiveAccess::LogFile {
             return verify_log_hits(&archive, namespace_seed, options);
         }
-        for offset in 0..options.keys {
-            let index = (offset + options.child_index) % options.keys;
-            let key = benchmark_key(namespace_seed, index);
-            let expected = benchmark_artifact(namespace_seed, index, options.artifact_bytes);
-            if !verify_archive_hit(&archive, key, &expected) {
-                return Err(format!("artifact mismatch for key {index}"));
-            }
-        }
-        return Ok(());
+        return verify_archive_hits(&archive, namespace_seed, options);
     }
     let mut artifacts = Vec::with_capacity(options.keys);
     for offset in 0..options.keys {
@@ -322,43 +314,52 @@ fn benchmark_artifact(namespace: Digest, index: usize, len: usize) -> Vec<u8> {
     .unwrap_or_else(|error| panic!("benchmark artifact failed: {error}"))
 }
 
-fn verify_archive_hit(archive: &ArchiveResponse, key: ArtifactKey, artifact: &[u8]) -> bool {
+fn verify_archive_entries(
+    archive: &ArchiveResponse,
+    bytes: &[u8],
+    namespace_seed: Digest,
+    options: &Options,
+) -> Result<(), String> {
+    if Digest::hash(bytes) != archive.archive_digest {
+        return Err("archive digest mismatch".to_owned());
+    }
+    let image = ImageArchive::parse(bytes).map_err(|error| error.to_string())?;
+    for offset in 0..options.keys {
+        let index = (offset + options.child_index) % options.keys;
+        let key = benchmark_key(namespace_seed, index);
+        let expected = benchmark_artifact(namespace_seed, index, options.artifact_bytes);
+        let matches = image
+            .find(key.digest())
+            .is_some_and(|entry| entry.artifact_digest() == Digest::hash(&expected));
+        if !matches {
+            return Err(format!("artifact mismatch for key {index}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_archive_hits(
+    archive: &ArchiveResponse,
+    namespace_seed: Digest,
+    options: &Options,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        if archive.image != key.image {
-            return false;
+        if archive.access != ArchiveAccess::File {
+            return Err("unexpected archive access".to_owned());
         }
         let path = PathBuf::from(OsString::from_vec(archive.location.clone()));
-        let Ok(mut bytes) = std::fs::read(path) else {
-            return false;
-        };
-        let Ok(length) = usize::try_from(archive.archive_len) else {
-            return false;
-        };
+        let mut bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let length =
+            usize::try_from(archive.archive_len).map_err(|_| "archive is too large".to_owned())?;
         if bytes.len() < length {
-            return false;
+            return Err("archive is shorter than advertised".to_owned());
         }
         bytes.truncate(length);
-        match archive.access {
-            ArchiveAccess::File => {
-                Digest::hash(&bytes) == archive.archive_digest
-                    && ImageArchive::parse(&bytes)
-                        .ok()
-                        .and_then(|image| image.find(key.digest()))
-                        .is_some_and(|entry| entry.artifact_digest() == Digest::hash(artifact))
-            }
-            ArchiveAccess::LogFile => {
-                ImageLogIndex::parse(&bytes, key.namespace.digest(), key.image)
-                    .ok()
-                    .and_then(|index| index.find(key.digest()).cloned())
-                    .and_then(|entry| entry.artifact(&bytes).ok())
-                    .is_some_and(|bytes| bytes == artifact)
-            }
-            ArchiveAccess::Section | ArchiveAccess::SharedSection => false,
-        }
+        verify_archive_entries(archive, &bytes, namespace_seed, options)
     }
     #[cfg(not(unix))]
     #[cfg(windows)]
@@ -369,48 +370,46 @@ fn verify_archive_hit(archive: &ArchiveResponse, key: ArtifactKey, artifact: &[u
             UnmapViewOfFile,
         };
 
-        if archive.access != ArchiveAccess::Section || archive.image != key.image {
-            return false;
+        if archive.access != ArchiveAccess::Section {
+            return Err("unexpected archive access".to_owned());
         }
-        let Ok(name) = core::str::from_utf8(&archive.location) else {
-            return false;
-        };
+        let name = core::str::from_utf8(&archive.location)
+            .map_err(|_| "archive section name is invalid".to_owned())?;
         let mut win32_name = "Local\\".encode_utf16().collect::<Vec<_>>();
         win32_name.extend(name.bytes().map(u16::from));
         win32_name.push(0);
         let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, win32_name.as_ptr()) };
         if handle.is_null() {
-            return false;
+            return Err("open archive section failed".to_owned());
         }
-        let Ok(length) = usize::try_from(archive.archive_len) else {
-            unsafe {
-                CloseHandle(handle);
+        let length = match usize::try_from(archive.archive_len) {
+            Ok(length) => length,
+            Err(_) => {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err("archive is too large".to_owned());
             }
-            return false;
         };
         let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, length).Value };
         if view.is_null() {
             unsafe {
                 CloseHandle(handle);
             }
-            return false;
+            return Err("map archive section failed".to_owned());
         }
         let bytes = unsafe { core::slice::from_raw_parts(view.cast(), length) };
-        let matches = Digest::hash(bytes) == archive.archive_digest
-            && ImageArchive::parse(bytes)
-                .ok()
-                .and_then(|image| image.find(key.digest()))
-                .is_some_and(|entry| entry.artifact_digest() == Digest::hash(artifact));
+        let result = verify_archive_entries(archive, bytes, namespace_seed, options);
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
             CloseHandle(handle);
         }
-        matches
+        result
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (archive, key, artifact);
-        false
+        let _ = (archive, namespace_seed, options);
+        Err("archive benchmark is unsupported on this platform".to_owned())
     }
 }
 
