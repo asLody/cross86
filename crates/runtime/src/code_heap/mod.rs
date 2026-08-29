@@ -191,7 +191,13 @@ impl CodeHeap {
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        return self.publish_reserved(region, watermark, code, code_bytes);
+                        return self.publish_reserved(
+                            region,
+                            watermark,
+                            new_watermark,
+                            code,
+                            code_bytes,
+                        );
                     }
                     Err(updated) => {
                         watermark = updated;
@@ -242,6 +248,7 @@ impl CodeHeap {
         &self,
         region: &Region,
         offset_bytes: usize,
+        reserved_end: usize,
         code: &[u32],
         code_bytes: usize,
     ) -> Result<CodeHeapEntry, CodeHeapError> {
@@ -256,6 +263,12 @@ impl CodeHeap {
         };
         let commit_bytes = commit_end.saturating_sub(commit_start);
         if !(self.platform.commit_exec_range)(commit_start, commit_bytes) {
+            let _ = region.watermark.compare_exchange(
+                reserved_end,
+                offset_bytes,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
             return Err(CodeHeapError::RegionAllocFailed {
                 requested_bytes: commit_bytes,
             });
@@ -405,6 +418,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -417,6 +431,7 @@ mod tests {
 
     static PLATFORM_EVENT_TEST_LOCK: Mutex<()> = Mutex::new(());
     static PLATFORM_EVENTS: Mutex<Vec<PlatformEvent>> = Mutex::new(Vec::new());
+    static COMMIT_SUCCEEDS: AtomicBool = AtomicBool::new(false);
 
     fn lock_platform_events() -> std::sync::MutexGuard<'static, ()> {
         PLATFORM_EVENT_TEST_LOCK
@@ -450,6 +465,13 @@ mod tests {
             sync_instruction_visibility: |addr, len| {
                 push_platform_event(PlatformEvent::Sync { addr, len });
             },
+            ..test_platform()
+        }
+    }
+
+    fn fail_first_commit_platform() -> CodeHeapPlatform {
+        CodeHeapPlatform {
+            commit_exec_range: |_, _| COMMIT_SUCCEEDS.swap(true, Ordering::SeqCst),
             ..test_platform()
         }
     }
@@ -513,6 +535,28 @@ mod tests {
         assert_ne!(entry.entry.get(), 0);
         assert_eq!(entry.len_bytes, 8);
         assert_eq!(entry.generation, 1);
+    }
+
+    #[test]
+    fn failed_commit_releases_the_latest_reservation() {
+        COMMIT_SUCCEEDS.store(false, Ordering::SeqCst);
+        let heap = CodeHeap::new(
+            CodeHeapConfig {
+                initial_capacity_bytes: 4096,
+                max_capacity_bytes: 4096,
+                entry_align_bytes: 16,
+            },
+            fail_first_commit_platform(),
+        );
+
+        assert!(matches!(
+            heap.publish(&[0xD503_201F, 0xD65F_03C0]),
+            Err(CodeHeapError::RegionAllocFailed { .. })
+        ));
+        let entry = heap
+            .publish(&[0xD503_201F, 0xD65F_03C0])
+            .unwrap_or_else(|error| panic!("second publish must succeed: {error:?}"));
+        assert_eq!(entry.region_offset, 0);
     }
 
     #[test]
