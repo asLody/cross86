@@ -7,6 +7,10 @@ use crate::code_owner::MappedCodeOwnership;
 
 /// Fail-open source of portable compiled artifacts.
 pub trait ArtifactCache: Debug + Send + Sync {
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire;
 
     fn reject(&self, _key: ArtifactKey, _artifact_digest: Digest) {}

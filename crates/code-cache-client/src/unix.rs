@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -47,6 +48,10 @@ impl UnixArtifactCache {
 }
 
 impl ArtifactCache for UnixArtifactCache {
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+
     fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
         self.inner.acquire(key, resolver)
     }
@@ -62,6 +67,7 @@ struct UnixConnector {
     archives: Mutex<HashMap<ArchiveMapKey, ArchiveMapEntry>>,
     logs: Mutex<HashMap<ArchiveMapKey, LogMapEntry>>,
     queried: Mutex<HashSet<ArchiveMapKey>>,
+    service_usable: AtomicBool,
     sender: Sender<QueuedArtifact>,
 }
 
@@ -78,6 +84,7 @@ impl UnixConnector {
             archives: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             queried: Mutex::new(HashSet::new()),
+            service_usable: AtomicBool::new(true),
             sender,
         }
     }
@@ -360,6 +367,10 @@ impl UnixConnector {
 }
 
 impl ArtifactConnector for UnixConnector {
+    fn is_available(&self) -> bool {
+        self.service_usable.load(Ordering::Acquire)
+    }
+
     fn find_cached(
         &self,
         key: ArtifactKey,
@@ -378,6 +389,9 @@ impl ArtifactConnector for UnixConnector {
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
     ) -> Option<ConnectorArtifact> {
+        if !self.service_usable.load(Ordering::Acquire) {
+            return Some(ConnectorArtifact::Unavailable);
+        }
         let map_key = ArchiveMapKey {
             namespace: key.namespace.digest(),
             image: key.image,
@@ -392,11 +406,17 @@ impl ArtifactConnector for UnixConnector {
         {
             return None;
         }
-        let mut client = CacheClient::connect_if_available(&self.socket, map_key.namespace)?;
-        let ImageLookup::Archive(archive) = client
-            .lookup_image(key.image, code_cache::address_binding(resolver), 0)
-            .ok()?
+        let Some(mut client) = CacheClient::connect_if_available(&self.socket, map_key.namespace)
         else {
+            self.service_usable.store(false, Ordering::Release);
+            return Some(ConnectorArtifact::Unavailable);
+        };
+        let Ok(image) = client.lookup_image(key.image, code_cache::address_binding(resolver), 0)
+        else {
+            self.service_usable.store(false, Ordering::Release);
+            return Some(ConnectorArtifact::Unavailable);
+        };
+        let ImageLookup::Archive(archive) = image else {
             return None;
         };
         match archive.access {
@@ -657,6 +677,27 @@ mod tests {
         fn shared_code_base(&self) -> u64 {
             0
         }
+    }
+
+    #[test]
+    fn missing_service_stays_unavailable() {
+        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let socket = std::env::temp_dir().join(format!(
+            "cross86-missing-service-{}-{sequence}.sock",
+            std::process::id()
+        ));
+        let provider = UnixArtifactCache::new(socket);
+        let key = key();
+
+        assert!(matches!(
+            provider.acquire(key, &TestResolver),
+            ArtifactAcquire::Unavailable
+        ));
+        assert!(!provider.is_available());
+        assert!(matches!(
+            provider.acquire(key, &TestResolver),
+            ArtifactAcquire::Unavailable
+        ));
     }
 
     #[test]

@@ -14,6 +14,10 @@ pub enum ConnectorArtifact {
 pub trait ArtifactConnector: fmt::Debug + Send + Sync {
     fn start_worker(self: &Arc<Self>) {}
 
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn find_cached(
         &self,
         _key: ArtifactKey,
@@ -42,9 +46,9 @@ pub struct ClientArtifactCache<C: ArtifactConnector> {
 impl<C: ArtifactConnector> ClientArtifactCache<C> {
     #[must_use]
     pub fn new(connector: C) -> Self {
-        let connector = Arc::new(connector);
-        connector.start_worker();
-        Self { connector }
+        Self {
+            connector: Arc::new(connector),
+        }
     }
 
     #[must_use]
@@ -70,6 +74,10 @@ impl<C: ArtifactConnector> fmt::Debug for ClientArtifactCache<C> {
 }
 
 impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
+    fn is_available(&self) -> bool {
+        self.connector.is_available()
+    }
+
     fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
         if let Some(artifact) = self.connector.find_cached(key, resolver) {
             return artifact.acquire();
@@ -77,6 +85,7 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
         if let Some(artifact) = self.connector.query_cached(key, resolver) {
             return artifact.acquire();
         }
+        self.connector.start_worker();
         ArtifactAcquire::Lease(Box::new(LocalArtifactLease {
             connector: Arc::clone(&self.connector),
             key,

@@ -63,6 +63,10 @@ impl LinuxCodeCache {
 }
 
 impl ArtifactCache for LinuxCodeCache {
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+
     fn acquire(&self, key: ArtifactKey, resolver: &dyn RelocationResolver) -> ArtifactAcquire {
         self.inner.acquire(key, resolver)
     }
@@ -78,6 +82,7 @@ struct LinuxConnector {
     archives: SpinMutex<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
     logs: SpinMutex<BTreeMap<ArchiveMapKey, LogMapEntry>>,
     queried: SpinMutex<BTreeSet<ArchiveMapKey>>,
+    service_usable: AtomicBool,
     queue: SpinMutex<Vec<QueuedArtifact>>,
     queued_bytes: AtomicUsize,
     event_fd: i32,
@@ -96,6 +101,7 @@ impl LinuxConnector {
             archives: SpinMutex::new(BTreeMap::new()),
             logs: SpinMutex::new(BTreeMap::new()),
             queried: SpinMutex::new(BTreeSet::new()),
+            service_usable: AtomicBool::new(true),
             queue: SpinMutex::new(Vec::new()),
             queued_bytes: AtomicUsize::new(0),
             event_fd,
@@ -296,6 +302,10 @@ impl Drop for LinuxConnector {
 }
 
 impl ArtifactConnector for LinuxConnector {
+    fn is_available(&self) -> bool {
+        self.service_usable.load(Ordering::Acquire)
+    }
+
     fn start_worker(self: &Arc<Self>) {
         if self
             .worker_started
@@ -328,19 +338,19 @@ impl ArtifactConnector for LinuxConnector {
         key: ArtifactKey,
         resolver: &dyn RelocationResolver,
     ) -> Option<ConnectorArtifact> {
+        if !self.service_usable.load(Ordering::Acquire) {
+            return Some(ConnectorArtifact::Unavailable);
+        }
         let map_key = archive_map_key(key, resolver);
         if !self.queried.lock().insert(map_key) {
             return None;
         }
         let Some(mut client) = self.connect_client(map_key.namespace) else {
-            self.queried.lock().remove(&map_key);
-            return None;
+            self.service_usable.store(false, Ordering::Release);
+            return Some(ConnectorArtifact::Unavailable);
         };
-        match client
-            .lookup_image(key.image, code_cache::address_binding(resolver), 0)
-            .ok()
-        {
-            Some(ImageLookup::Archive(archive)) => match archive.access {
+        match client.lookup_image(key.image, code_cache::address_binding(resolver), 0) {
+            Ok(ImageLookup::Archive(archive)) => match archive.access {
                 ArchiveAccess::LogFile => self
                     .map_log(&archive, key, resolver)
                     .map(ConnectorArtifact::Encoded),
@@ -349,10 +359,10 @@ impl ArtifactConnector for LinuxConnector {
                     .map(ConnectorArtifact::Mapped),
                 ArchiveAccess::Section | ArchiveAccess::SharedSection => None,
             },
-            Some(ImageLookup::Missing) => None,
-            None => {
-                self.queried.lock().remove(&map_key);
-                None
+            Ok(ImageLookup::Missing) => None,
+            Err(_) => {
+                self.service_usable.store(false, Ordering::Release);
+                Some(ConnectorArtifact::Unavailable)
             }
         }
     }

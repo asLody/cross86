@@ -542,7 +542,11 @@ where
         context: TranslationContext,
         domain: CacheDomain,
     ) -> Result<CompileProduct<B::Output>, B::Error> {
-        let cache_context = self.artifact_cache.as_ref().and_then(|cache| {
+        let available_cache = self
+            .artifact_cache
+            .as_ref()
+            .filter(|cache| cache.is_available());
+        let cache_context = available_cache.and_then(|cache| {
             let image = source.code_image(request.guest_rip)?;
             let guest_profile = source.cache_guest_profile(image)?;
             let namespace = self.backend.cache_namespace(request.guest_mode, context)?;
