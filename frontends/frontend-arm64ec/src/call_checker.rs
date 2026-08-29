@@ -96,16 +96,37 @@ pub fn native_ntdll_export(name: &[u8]) -> Option<usize> {
 
 fn build_redirections(module: *mut c_void, metadata: &Arm64EcMetadata) -> Result<(), i32> {
     let count = metadata.redirection_metadata_count as usize;
-    if count == 0 {
+    if count == 0 || metadata.redirection_metadata == 0 {
         return Err(STATUS_UNSUCCESSFUL);
     }
-    let entries = unsafe {
-        core::slice::from_raw_parts(
-            (module as usize + metadata.redirection_metadata as usize) as *const Redirection,
-            count,
-        )
+    let module_base = module as usize;
+    let Some((allocation_base, allocation_end)) = ntdll::allocation_range(module_base) else {
+        return Err(STATUS_UNSUCCESSFUL);
     };
-    let Some(size) = entries.last().and_then(|entry| entry.source.checked_add(1)) else {
+    if allocation_base != module_base as u64 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    let Some(entries_bytes) = count.checked_mul(size_of::<Redirection>()) else {
+        return Err(STATUS_UNSUCCESSFUL);
+    };
+    let Some(entries_address) = module_base.checked_add(metadata.redirection_metadata as usize)
+    else {
+        return Err(STATUS_UNSUCCESSFUL);
+    };
+    let Some(entries_end) = entries_address.checked_add(entries_bytes) else {
+        return Err(STATUS_UNSUCCESSFUL);
+    };
+    if entries_end as u64 > allocation_end {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    let entries =
+        unsafe { core::slice::from_raw_parts(entries_address as *const Redirection, count) };
+    let Some(size) = entries
+        .iter()
+        .map(|entry| entry.source)
+        .max()
+        .and_then(|source| source.checked_add(1))
+    else {
         return Err(STATUS_UNSUCCESSFUL);
     };
     let Some(bytes) = (size as usize).checked_mul(size_of::<u32>()) else {
