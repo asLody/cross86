@@ -1,5 +1,5 @@
 use aarch64_ir::{ExitReason, GuestMode, SyscallAbi};
-use iced_x86::{FlowControl, Mnemonic, OpKind};
+use iced_x86::{FlowControl, Mnemonic};
 
 use crate::support::instruction_class;
 use crate::{InstClass, LiftError, SegmentStackSem};
@@ -242,7 +242,7 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             }
             let value = match last.flow_control() {
                 FlowControl::Call if is_near_branch(last.op0_kind()) => {
-                    ExitValue::Guest(direct_call_target(last))
+                    ExitValue::Guest(last.near_branch_target())
                 }
                 FlowControl::IndirectCall => ExitValue::Dynamic,
                 _ => return unsupported(last),
@@ -388,21 +388,6 @@ fn direct_target(cfg: &Cfg<'_>, block: usize, rip: u64) -> Target {
     }
 }
 
-fn direct_call_target(inst: &iced_x86::Instruction) -> u64 {
-    let target = inst.near_branch_target();
-    let next = match inst.op0_kind() {
-        OpKind::NearBranch16 => inst.next_ip() & u64::from(u16::MAX),
-        OpKind::NearBranch32 => inst.next_ip() & u64::from(u32::MAX),
-        OpKind::NearBranch64 => inst.next_ip(),
-        _ => return target,
-    };
-    if target == next {
-        inst.next_ip()
-    } else {
-        target
-    }
-}
-
 fn trap_rip(inst: &iced_x86::Instruction, kind: aarch64_ir::TrapKind) -> u64 {
     match kind {
         aarch64_ir::TrapKind::Breakpoint | aarch64_ir::TrapKind::Debug => inst.next_ip(),
@@ -524,16 +509,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zero_displacement_rel16_call_keeps_its_truncated_target() {
+        let flow = decode_flow_at(
+            GuestMode::X86,
+            SoftwareInterruptAbi::Linux,
+            &[0x66, 0xe8, 0, 0],
+            0x1_0000_fffc,
+        );
+        assert!(matches!(
+            flow,
+            Flow::Jump {
+                target: Target::Exit {
+                    reason: ExitReason::Call,
+                    value: ExitValue::Guest(0),
+                },
+                transfer: Transfer::Call,
+            }
+        ));
+    }
+
     fn decode_flow(
         mode: GuestMode,
         software_interrupt_abi: SoftwareInterruptAbi,
         bytes: &[u8],
     ) -> Flow {
+        decode_flow_at(mode, software_interrupt_abi, bytes, 0x1000)
+    }
+
+    fn decode_flow_at(
+        mode: GuestMode,
+        software_interrupt_abi: SoftwareInterruptAbi,
+        bytes: &[u8],
+        ip: u64,
+    ) -> Flow {
         let bitness = match mode {
             GuestMode::X86 => 32,
             GuestMode::X86_64 => 64,
         };
-        let instruction = Decoder::with_ip(bitness, bytes, 0x1000, DecoderOptions::NONE).decode();
+        let instruction = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE).decode();
         let instructions = [instruction];
         let blocks = [DecodedBlock::new(
             &instructions,
