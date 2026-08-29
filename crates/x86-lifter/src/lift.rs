@@ -92,6 +92,9 @@ pub fn lift_pooled_timed(
 ) -> Result<(SuperBlock, LiftTiming), LiftError> {
     let started = read_counter(timer);
     let instruction_count = blocks.iter().try_fold(0usize, |count, block| {
+        if block.instructions().is_empty() {
+            return Err(LiftError::EmptyBlock);
+        }
         count
             .checked_add(block.instructions().len())
             .ok_or(LiftError::EmptyBlock)
@@ -478,7 +481,36 @@ mod tests {
     use aarch64_ir::{GuestMode, MemoryOperand, MemoryOrder, Opcode};
     use iced_x86::{Decoder, DecoderOptions};
 
-    use super::{BlockEntry, DecodedBlock, LiftOptions, SoftwareInterruptAbi, lift};
+    use super::{BlockEntry, DecodedBlock, LiftError, LiftOptions, SoftwareInterruptAbi, lift};
+
+    fn options() -> LiftOptions {
+        LiftOptions {
+            memory_order: MemoryOrder::Barriered,
+            processor_id: 0,
+            precise_faults: false,
+            reproduce_imul_parity: false,
+            deliver_pending_x87_exceptions: true,
+            strict_simd_alignment: false,
+            interrupt_polling: false,
+            software_interrupt_abi: SoftwareInterruptAbi::Linux,
+        }
+    }
+
+    #[test]
+    fn rejects_an_empty_block_beside_nonempty_input() {
+        let bytes = [0xc3];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let instruction = decoder.decode();
+        let blocks = [
+            DecodedBlock::new(&[], BlockEntry::Internal),
+            DecodedBlock::new(core::slice::from_ref(&instruction), BlockEntry::Primary),
+        ];
+
+        assert!(matches!(
+            lift(GuestMode::X86_64, options(), &blocks),
+            Err(LiftError::EmptyBlock)
+        ));
+    }
 
     #[test]
     fn decoded_instruction_memory_orders_override_the_block_default() {
@@ -494,21 +526,7 @@ mod tests {
             &orders,
             BlockEntry::Primary,
         )];
-        let ir = lift(
-            GuestMode::X86_64,
-            LiftOptions {
-                memory_order: MemoryOrder::Barriered,
-                processor_id: 0,
-                precise_faults: false,
-                reproduce_imul_parity: false,
-                deliver_pending_x87_exceptions: true,
-                strict_simd_alignment: false,
-                interrupt_polling: false,
-                software_interrupt_abi: SoftwareInterruptAbi::Linux,
-            },
-            &blocks,
-        )
-        .expect("lift");
+        let ir = lift(GuestMode::X86_64, options(), &blocks).expect("lift");
 
         assert_eq!(memory_order(&ir, Opcode::LoadMem), MemoryOrder::Relaxed);
         assert_eq!(memory_order(&ir, Opcode::StoreMem), MemoryOrder::AcqRel);
