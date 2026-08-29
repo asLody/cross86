@@ -190,9 +190,7 @@ impl SmcTracker {
             });
         let rec = match self.pages.get_mut(&page) {
             Some(rec) => {
-                if perms.contains(MemoryPerms::WRITE) {
-                    rec.perms = perms;
-                }
+                rec.perms |= perms;
                 rec
             }
             None => self.pages.entry(page).or_insert(PageRecord {
@@ -1249,6 +1247,7 @@ mod tests {
 
         let rec = tracker.pages.get(&0x9000);
         assert!(rec.is_some_and(|r| r.perms.contains(MemoryPerms::WRITE)));
+        assert!(rec.is_some_and(|r| r.perms.contains(MemoryPerms::EXEC)));
         assert!(matches!(
             tracker.handle_write_fault(0x9008),
             SmcFaultResult::Handled { .. }
