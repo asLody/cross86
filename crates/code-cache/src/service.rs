@@ -363,14 +363,7 @@ impl MemoryCache {
 }
 
 enum StoreJob {
-    Artifact {
-        namespace: Digest,
-        key: Digest,
-        artifact_key: Box<crate::ArtifactKey>,
-        digest: Digest,
-        generation: u64,
-        bytes: Arc<[u8]>,
-    },
+    Artifact(StoreArtifact),
     Flush(mpsc::Sender<()>),
 }
 
@@ -412,55 +405,35 @@ impl StoreVersions {
 
 #[derive(Default)]
 struct StoreOverflow {
-    jobs: HashMap<LeaseKey, StoreJob>,
+    jobs: HashMap<LeaseKey, StoreArtifact>,
     used_bytes: usize,
 }
 
 impl StoreOverflow {
-    fn insert(&mut self, job: StoreJob) -> Result<(), StoreJob> {
-        let (key, byte_len) = match &job {
-            StoreJob::Artifact {
-                namespace,
-                key,
-                bytes,
-                ..
-            } => (
-                LeaseKey {
-                    namespace: *namespace,
-                    artifact: *key,
-                },
-                bytes.len(),
-            ),
-            StoreJob::Flush(_) => return Err(job),
-        };
-        let replaced_bytes = self.jobs.get(&key).map_or(0, |existing| match existing {
-            StoreJob::Artifact { bytes, .. } => bytes.len(),
-            StoreJob::Flush(_) => 0,
-        });
+    fn insert(&mut self, artifact: StoreArtifact) -> Option<StoreArtifact> {
+        let key = artifact.key;
+        let byte_len = artifact.bytes.len();
+        let replaced_bytes = self.jobs.get(&key).map_or(0, |entry| entry.bytes.len());
         let Some(projected) = self
             .used_bytes
             .checked_sub(replaced_bytes)
             .and_then(|used| used.checked_add(byte_len))
         else {
-            return Err(job);
+            return Some(artifact);
         };
         if projected > STORE_OVERFLOW_CAPACITY_BYTES {
-            return Err(job);
+            return Some(artifact);
         }
         self.used_bytes = projected;
-        self.jobs.insert(key, job);
-        Ok(())
+        self.jobs.insert(key, artifact);
+        None
     }
 
-    fn pop(&mut self) -> Option<StoreJob> {
+    fn pop(&mut self) -> Option<StoreArtifact> {
         let key = *self.jobs.keys().next()?;
-        let job = self.jobs.remove(&key)?;
-        let byte_len = match &job {
-            StoreJob::Artifact { bytes, .. } => bytes.len(),
-            StoreJob::Flush(_) => 0,
-        };
-        self.used_bytes = self.used_bytes.saturating_sub(byte_len);
-        Some(job)
+        let artifact = self.jobs.remove(&key)?;
+        self.used_bytes = self.used_bytes.saturating_sub(artifact.bytes.len());
+        Some(artifact)
     }
 }
 
@@ -492,15 +465,15 @@ impl StoreWriter {
                 while let Ok(job) = receiver.recv() {
                     let mut completed = Vec::new();
                     match job {
-                        job @ StoreJob::Artifact { .. } => {
-                            queue_store_job(&persistence, &mut pending, job);
+                        StoreJob::Artifact(artifact) => {
+                            queue_store_job(&persistence, &mut pending, artifact);
                         }
                         StoreJob::Flush(done) => completed.push(done),
                     }
                     while let Ok(job) = receiver.try_recv() {
                         match job {
-                            job @ StoreJob::Artifact { .. } => {
-                                queue_store_job(&persistence, &mut pending, job);
+                            StoreJob::Artifact(artifact) => {
+                                queue_store_job(&persistence, &mut pending, artifact);
                             }
                             StoreJob::Flush(done) => completed.push(done),
                         }
@@ -544,18 +517,19 @@ impl StoreWriter {
             .invalidate(key);
     }
 
-    fn enqueue(&self, job: StoreJob) -> bool {
+    fn enqueue(&self, artifact: StoreArtifact) -> bool {
         let Some(sender) = self.sender.as_ref() else {
             return false;
         };
-        match sender.try_send(job) {
+        match sender.try_send(StoreJob::Artifact(artifact)) {
             Ok(()) => true,
-            Err(mpsc::TrySendError::Full(job)) => self
+            Err(mpsc::TrySendError::Full(StoreJob::Artifact(artifact))) => self
                 .overflow
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(job)
-                .is_ok(),
+                .insert(artifact)
+                .is_none(),
+            Err(mpsc::TrySendError::Full(StoreJob::Flush(_))) => false,
             Err(mpsc::TrySendError::Disconnected(_)) => false,
         }
     }
@@ -642,29 +616,21 @@ impl StorePersistence<'_> {
     }
 }
 
-fn queue_store_job(persistence: &StorePersistence<'_>, pending: &mut StoreOverflow, job: StoreJob) {
-    let Err(job) = pending.insert(job) else {
+fn queue_store_job(
+    persistence: &StorePersistence<'_>,
+    pending: &mut StoreOverflow,
+    artifact: StoreArtifact,
+) {
+    let Some(artifact) = pending.insert(artifact) else {
         return;
     };
     persist_store_jobs(persistence, pending);
-    if let Err(StoreJob::Artifact {
-        namespace,
-        key,
-        generation,
-        ..
-    }) = pending.insert(job)
-    {
+    if let Some(artifact) = pending.insert(artifact) {
         persistence
             .versions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finish(
-                LeaseKey {
-                    namespace,
-                    artifact: key,
-                },
-                generation,
-            );
+            .finish(artifact.key, artifact.generation);
         persistence
             .stats
             .queue_drops
@@ -691,31 +657,14 @@ fn move_store_jobs(
 
 fn persist_store_jobs(persistence: &StorePersistence<'_>, pending: &mut StoreOverflow) {
     let mut images: HashMap<ImageArchiveKey, Vec<StoreArtifact>> = HashMap::new();
-    while let Some(StoreJob::Artifact {
-        namespace,
-        key,
-        artifact_key,
-        digest,
-        generation,
-        bytes,
-    }) = pending.pop()
-    {
+    while let Some(artifact) = pending.pop() {
         images
             .entry(ImageArchiveKey {
-                namespace,
-                image: artifact_key.image,
+                namespace: artifact.key.namespace,
+                image: artifact.artifact_key.image,
             })
             .or_default()
-            .push(StoreArtifact {
-                key: LeaseKey {
-                    namespace,
-                    artifact: key,
-                },
-                artifact_key,
-                digest,
-                generation,
-                bytes,
-            });
+            .push(artifact);
     }
     for jobs in images.into_values() {
         persistence.persist_group(jobs);
@@ -1181,9 +1130,8 @@ impl CacheService {
             memory.insert(key, request.artifact_digest, Arc::clone(&artifact));
             drop(memory);
             let generation = self.writer.begin(key);
-            if !self.writer.enqueue(StoreJob::Artifact {
-                namespace,
-                key: key_digest,
+            if !self.writer.enqueue(StoreArtifact {
+                key,
                 artifact_key: Box::new(request.key),
                 digest: request.artifact_digest,
                 generation,
