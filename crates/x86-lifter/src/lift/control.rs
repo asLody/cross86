@@ -146,11 +146,6 @@ impl LiftCtx<'_, '_> {
         self.icmp(value, zero, aarch64_ir::NzcvCondition::Equal)
     }
 
-    fn is_nonzero(&mut self, value: ValueId, ty: Type) -> Result<ValueId, LiftError> {
-        let zero = self.block.immediate(self.source, ty, 0)?;
-        self.icmp(value, zero, aarch64_ir::NzcvCondition::NotEqual)
-    }
-
     fn is_nonequal(&mut self, lhs: ValueId, rhs: ValueId, ty: Type) -> Result<ValueId, LiftError> {
         let _ = ty;
         self.icmp(lhs, rhs, aarch64_ir::NzcvCondition::NotEqual)
