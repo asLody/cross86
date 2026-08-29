@@ -717,6 +717,8 @@ pub(super) const fn map_condition(condition: IcedCondition) -> Option<ConditionC
 }
 
 fn stack_view(mode: GuestMode) -> Result<GprView, LiftError> {
+    // Long mode fixes the implicit stack address size at 64 bits. Address-size
+    // prefixes affect explicit memory operands, not RSP used by CALL/RET.
     let register = match mode {
         GuestMode::X86 => Register::ESP,
         GuestMode::X86_64 => Register::RSP,

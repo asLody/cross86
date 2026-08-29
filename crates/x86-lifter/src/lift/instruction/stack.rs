@@ -138,6 +138,8 @@ impl LiftCtx<'_, '_> {
     }
 
     fn stack_pointer(&self) -> Result<GprView, LiftError> {
+        // Long mode keeps the implicit stack address in RSP even when 67h is
+        // present; that prefix only changes explicit memory operands.
         self.gpr_view(Register::ESP)
     }
 
@@ -418,6 +420,14 @@ mod tests {
         );
         state_write_value(&ir, StateSlot::Es);
         assert!(ir.display().to_string().contains("exit Direct 0x1001"));
+    }
+
+    #[test]
+    fn address_size_prefix_keeps_the_long_mode_stack_in_rsp() {
+        let ir = lift_bytes(GuestMode::X86_64, &[0x67, 0x50]); // addr32 push rax
+        let stack = state_write_value(&ir, StateSlot::Gpr(4));
+        assert_eq!(ir.value(stack).map(|value| value.ty()), Some(Type::I64));
+        assert!(ir.display().to_string().contains("exit Direct 0x1002"));
     }
 
     fn lift_bytes(mode: GuestMode, bytes: &[u8]) -> SuperBlock {
