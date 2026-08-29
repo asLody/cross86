@@ -14,6 +14,8 @@ enum {
     MEDIUM_COUNT = 4096,
     HEAVY_BYTES = 512,
     HEAVY_COUNT = 4096,
+    PRESSURE_BYTES = 512,
+    PRESSURE_COUNT = 65536,
     MEMORY_BYTES = 64,
     MEMORY_COUNT = 8192,
     BRANCH_BYTES = 128,
@@ -26,6 +28,7 @@ extern const unsigned char code_cache_bench_tiny[];
 extern const unsigned char code_cache_bench_small[];
 extern const unsigned char code_cache_bench_medium[];
 extern const unsigned char code_cache_bench_heavy[];
+extern const unsigned char code_cache_bench_pressure[];
 extern const unsigned char code_cache_bench_memory[];
 extern const unsigned char code_cache_bench_branch[];
 extern const unsigned char code_cache_bench_call[];
@@ -44,6 +47,7 @@ static const Scenario scenarios[] = {
     {"small", code_cache_bench_small, SMALL_BYTES, SMALL_COUNT},
     {"medium", code_cache_bench_medium, MEDIUM_BYTES, MEDIUM_COUNT},
     {"heavy", code_cache_bench_heavy, HEAVY_BYTES, HEAVY_COUNT},
+    {"pressure", code_cache_bench_pressure, PRESSURE_BYTES, PRESSURE_COUNT},
     {"memory", code_cache_bench_memory, MEMORY_BYTES, MEMORY_COUNT},
     {"branch", code_cache_bench_branch, BRANCH_BYTES, BRANCH_COUNT},
     {"call", code_cache_bench_call, CALL_BYTES, CALL_COUNT},

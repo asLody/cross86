@@ -58,6 +58,23 @@ code_cache_bench_heavy:
     .fill 120, 1, 0x90
 .endr
 
+.p2align 9
+.globl code_cache_bench_pressure
+code_cache_bench_pressure:
+.rept 65536
+    xor eax, eax
+    .rept 24
+        add rax, rcx
+        xor rax, rdx
+        add rax, r8
+        xor rax, r9
+        rol rax, 7
+    .endr
+    mov eax, 1
+    ret
+    .fill 120, 1, 0x90
+.endr
+
 .p2align 6
 .globl code_cache_bench_memory
 code_cache_bench_memory:
@@ -119,6 +136,7 @@ code_cache_bench_data:
 .ascii " -export:code_cache_bench_small"
 .ascii " -export:code_cache_bench_medium"
 .ascii " -export:code_cache_bench_heavy"
+.ascii " -export:code_cache_bench_pressure"
 .ascii " -export:code_cache_bench_memory"
 .ascii " -export:code_cache_bench_branch"
 .ascii " -export:code_cache_bench_call"
