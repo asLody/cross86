@@ -94,26 +94,6 @@ impl RegisterConstraints {
         self.scratch_vectors |= 1_u32 << index;
         self
     }
-
-    #[must_use]
-    pub(crate) const fn gprs(self) -> u32 {
-        self.gprs
-    }
-
-    #[must_use]
-    pub(crate) const fn vectors(self) -> u32 {
-        self.vectors
-    }
-
-    #[must_use]
-    pub(crate) const fn scratch_gprs(self) -> u32 {
-        self.scratch_gprs
-    }
-
-    #[must_use]
-    pub(crate) const fn scratch_vectors(self) -> u32 {
-        self.scratch_vectors
-    }
 }
 
 #[cfg(test)]
@@ -130,21 +110,21 @@ mod tests {
             .reserve_scratch_gpr(18)
             .reserve_scratch_vector(4);
 
-        assert_eq!(constraints.gprs(), (1 << 20) | (1 << 30));
-        assert_eq!(constraints.vectors(), (1 << 2) | (1 << 15));
-        assert_eq!(constraints.scratch_gprs(), 1 << 18);
-        assert_eq!(constraints.scratch_vectors(), 1 << 4);
+        assert_eq!(constraints.gpr_mask(), (1 << 20) | (1 << 30));
+        assert_eq!(constraints.vector_mask(), (1 << 2) | (1 << 15));
+        assert_eq!(constraints.scratch_gpr_mask(), 1 << 18);
+        assert_eq!(constraints.scratch_vector_mask(), 1 << 4);
     }
 
     #[test]
     fn arm64ec_budget_withholds_linux_only_scratch() {
         let constraints = RegisterConstraints::ARM64EC_SCRATCH_BUDGET;
 
-        assert_eq!(constraints.gprs(), 0);
-        assert_eq!(constraints.vectors(), 0);
-        assert_eq!(constraints.scratch_gprs(), 1 << 18);
+        assert_eq!(constraints.gpr_mask(), 0);
+        assert_eq!(constraints.vector_mask(), 0);
+        assert_eq!(constraints.scratch_gpr_mask(), 1 << 18);
         assert_eq!(
-            constraints.scratch_vectors(),
+            constraints.scratch_vector_mask(),
             (1 << 2) | (1 << 3) | (1 << 4)
         );
     }

@@ -912,16 +912,16 @@ impl RuntimeAbi {
         constraints: RegisterConstraints,
     ) -> CompileConfig {
         let gprs = RegisterBank::new(
-            register_set::<GprClass>(ALLOCATABLE_GPRS & !constraints.gprs()),
-            register_set::<GprClass>(SCRATCH_GPRS & !constraints.scratch_gprs()),
+            register_set::<GprClass>(ALLOCATABLE_GPRS & !constraints.gpr_mask()),
+            register_set::<GprClass>(SCRATCH_GPRS & !constraints.scratch_gpr_mask()),
         )
         .unwrap_or_else(|| unreachable!("runtime GPR banks are disjoint"));
         let vectors = RegisterBank::new(
             register_set::<VectorClass>(
-                JIT_ABI.codegen.allocatable_vectors & !constraints.vectors(),
+                JIT_ABI.codegen.allocatable_vectors & !constraints.vector_mask(),
             ),
             register_set::<VectorClass>(
-                JIT_ABI.codegen.scratch_vectors & !constraints.scratch_vectors(),
+                JIT_ABI.codegen.scratch_vectors & !constraints.scratch_vector_mask(),
             ),
         )
         .unwrap_or_else(|| unreachable!("runtime vector banks are disjoint"));
@@ -2571,6 +2571,7 @@ fn branch_delta(source: usize, target: usize) -> Result<i32, BackendError> {
     relative_word_delta(source, target, 26)
 }
 
+#[cfg(any(target_arch = "arm64ec", test))]
 fn branch14_delta(source: usize, target: usize) -> Result<i32, BackendError> {
     relative_word_delta(source, target, 14)
 }
