@@ -9,6 +9,8 @@ use crate::{
     StateWrite, Value, ValueId,
 };
 
+const BUFFER_POOL_LIMIT: usize = 8;
+
 /// Buffers recycled across IR constructions.
 ///
 /// Compiled units are small enough that their arena allocations dominate.
@@ -33,7 +35,10 @@ macro_rules! pools {
 
                 pub fn $give(&self, mut buffer: Vec<$ty>) {
                     buffer.clear();
-                    self.$field.borrow_mut().push(buffer);
+                    let mut buffers = self.$field.borrow_mut();
+                    if buffers.len() < BUFFER_POOL_LIMIT {
+                        buffers.push(buffer);
+                    }
                 }
             )*
 
@@ -43,6 +48,24 @@ macro_rules! pools {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUFFER_POOL_LIMIT, BufferPool};
+    use alloc::vec::Vec;
+
+    #[test]
+    fn each_buffer_class_has_a_fixed_limit() {
+        let pool = BufferPool::default();
+        for _ in 0..BUFFER_POOL_LIMIT + 1 {
+            pool.give_bytes(Vec::with_capacity(1));
+        }
+        for _ in 0..BUFFER_POOL_LIMIT {
+            assert!(pool.take_bytes().capacity() >= 1);
+        }
+        assert_eq!(pool.take_bytes().capacity(), 0);
+    }
 }
 
 pools! {
