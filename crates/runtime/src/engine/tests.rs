@@ -3,7 +3,9 @@ extern crate std;
 use crate::backend::Compiler;
 
 use super::*;
-use crate::artifact_cache::{ArtifactAcquire, ArtifactCache, ArtifactLease, MappedArtifact};
+use crate::artifact_cache::{
+    ArtifactAcquire, ArtifactCache, ArtifactExport, ArtifactLease, MappedArtifact,
+};
 use crate::backend::{
     Backend, CodeImage, CodeImageId, CodeSource, CompileOutput, EntrypointTemplate, EnvironmentId,
     ExecutableRange, Frontend, FrontendMemoryError, FrontendThread, GuestMode, MemoryPerms,
@@ -20,7 +22,7 @@ use crate::context::{SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
 use crate::fault::{SynchronousFault, TrapVector};
 use crate::memory::GuestRange;
 use crate::smc::SmcPlatform;
-use alloc::vec;
+use alloc::{boxed::Box, vec};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -479,6 +481,19 @@ struct ArtifactBackend {
     state: Arc<ArtifactState>,
 }
 
+#[derive(Debug)]
+struct TestArtifactExport(code_cache::PortableArtifact);
+
+impl ArtifactExport for TestArtifactExport {
+    fn estimated_len(&self) -> usize {
+        self.0.transport_len().unwrap_or(usize::MAX)
+    }
+
+    fn finish(self: Box<Self>) -> Option<code_cache::PortableArtifact> {
+        Some(self.0)
+    }
+}
+
 impl ArtifactBackend {
     fn output(&self, guest_start: u64) -> MockOutput {
         let guest_end = if self.state.invalid_output.load(Ordering::Relaxed) {
@@ -553,12 +568,18 @@ impl Compiler for ArtifactBackend {
         &self,
         output: &Self::Output,
         _image: CodeImage,
-    ) -> Option<code_cache::Aarch64Artifact> {
-        Some(code_cache::Aarch64Artifact {
-            code_words: output.code_words.clone(),
-            relocations: Vec::new(),
-            metadata: b"portable-artifact".to_vec(),
-        })
+        guest_code: &[code_cache::GuestCodeRange],
+    ) -> Option<Box<dyn ArtifactExport>> {
+        let artifact = code_cache::PortableArtifact {
+            backend: code_cache::Aarch64Artifact {
+                code_words: output.code_words.clone(),
+                relocations: Vec::new(),
+                metadata: b"portable-artifact".to_vec(),
+            },
+            guest_code: guest_code.to_vec(),
+        };
+        artifact.transport_len()?;
+        Some(Box::new(TestArtifactExport(artifact)))
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {

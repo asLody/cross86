@@ -93,14 +93,6 @@ impl Compiler for Aarch64Backend {
         &self,
         output: &Self::Output,
         image: CodeImage,
-    ) -> Option<code_cache::Aarch64Artifact> {
-        output.cache_artifact(image).ok()
-    }
-
-    fn defer_cache_export(
-        &self,
-        output: &Self::Output,
-        image: CodeImage,
         guest_code: &[GuestCodeRange],
     ) -> Option<Box<dyn ArtifactExport>> {
         Some(Box::new(Aarch64ArtifactExport {

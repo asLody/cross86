@@ -2,9 +2,8 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::{mem::size_of, num::NonZeroU64};
 
 use code_cache::{
-    Aarch64Artifact, ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey,
-    ArtifactExecutionExtent, ArtifactKey, Digest, GuestCodeRange, PortableArtifact,
-    RelocationBases, VerifiedArtifact,
+    ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
+    ArtifactKey, Digest, GuestCodeRange, PortableArtifact, RelocationBases, VerifiedArtifact,
 };
 
 use crate::artifact_cache::{
@@ -257,19 +256,6 @@ where
             guest_code.push(GuestCodeRange { rva, bytes });
         }
         Some(guest_code)
-    }
-
-    fn build_portable_artifact(
-        &self,
-        guest_code: Vec<GuestCodeRange>,
-        backend: Aarch64Artifact,
-    ) -> Option<PortableArtifact> {
-        let artifact = PortableArtifact {
-            guest_code,
-            backend,
-        };
-        artifact.transport_len()?;
-        Some(artifact)
     }
 
     fn decode_verified_artifact(
@@ -1015,23 +1001,13 @@ where
             self.backend.on_block_published(output, entry_addr);
             return;
         };
-        let deferred = guest_code.as_deref().and_then(|guest_code| {
+        let export = guest_code.as_deref().and_then(|guest_code| {
             self.backend
-                .defer_cache_export(&output, pending.image, guest_code)
-        });
-        if let Some(deferred) = deferred {
-            self.backend.on_block_published(output, entry_addr);
-            pending.publish_export(deferred);
-            return;
-        }
-        let artifact = guest_code.and_then(|guest_code| {
-            self.backend
-                .export_cache_artifact(&output, pending.image)
-                .and_then(|backend| self.build_portable_artifact(guest_code, backend))
+                .export_cache_artifact(&output, pending.image, guest_code)
         });
         self.backend.on_block_published(output, entry_addr);
-        if let Some(artifact) = artifact {
-            pending.publish(artifact);
+        if let Some(export) = export {
+            pending.publish_export(export);
         } else {
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_export_failures);
         }

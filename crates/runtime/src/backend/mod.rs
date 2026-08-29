@@ -869,18 +869,8 @@ pub trait Compiler: Sync {
         None
     }
 
-    /// Export one cacheable output before process-local publication consumes it.
     #[inline]
     fn export_cache_artifact(
-        &self,
-        _output: &Self::Output,
-        _image: CodeImage,
-    ) -> Option<code_cache::Aarch64Artifact> {
-        None
-    }
-
-    #[inline]
-    fn defer_cache_export(
         &self,
         _output: &Self::Output,
         _image: CodeImage,
@@ -1040,18 +1030,9 @@ where
         &self,
         output: &Self::Output,
         image: CodeImage,
-    ) -> Option<code_cache::Aarch64Artifact> {
-        B::export_cache_artifact(self.as_ref(), output, image)
-    }
-
-    #[inline]
-    fn defer_cache_export(
-        &self,
-        output: &Self::Output,
-        image: CodeImage,
         guest_code: &[code_cache::GuestCodeRange],
     ) -> Option<alloc::boxed::Box<dyn crate::artifact_cache::ArtifactExport>> {
-        B::defer_cache_export(self.as_ref(), output, image, guest_code)
+        B::export_cache_artifact(self.as_ref(), output, image, guest_code)
     }
 
     #[inline]

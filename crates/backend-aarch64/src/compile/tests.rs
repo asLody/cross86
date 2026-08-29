@@ -246,7 +246,7 @@ fn deferred_cache_export_keeps_published_exception_metadata() {
 
     <Aarch64Backend as Backend>::on_code_published(&backend, &mut output, 0x10_0000);
     assert!(output.faults.is_empty());
-    let export = <Aarch64Backend as Compiler>::defer_cache_export(&backend, &output, image, &[])
+    let export = <Aarch64Backend as Compiler>::export_cache_artifact(&backend, &output, image, &[])
         .unwrap_or_else(|| panic!("deferred export was rejected"));
     let artifact = export
         .finish()
