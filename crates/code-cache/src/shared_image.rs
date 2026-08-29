@@ -166,8 +166,8 @@ impl SharedImage {
         if bytes.len() < minimum_len() {
             return Err(SharedImageError::TooSmall);
         }
-        bytes.fill(0);
         let data_offset = data_offset();
+        bytes[..data_offset].fill(0);
         unsafe {
             ptr::write(
                 shared.base.cast::<SharedHeader>(),
@@ -762,6 +762,10 @@ mod tests {
             Self(vec![0; SHARED_IMAGE_BYTES / size_of::<u128>()])
         }
 
+        fn dirty() -> Self {
+            Self(vec![u128::MAX; SHARED_IMAGE_BYTES / size_of::<u128>()])
+        }
+
         fn bytes(&mut self) -> &mut [u8] {
             unsafe {
                 slice::from_raw_parts_mut(
@@ -781,6 +785,19 @@ mod tests {
             0,
         )
         .unwrap_or_else(|error| panic!("initialize shared image: {error:?}"))
+    }
+
+    #[test]
+    fn initialization_does_not_touch_unpublished_payload_bytes() {
+        let mut storage = Storage::dirty();
+        let image = image(&mut storage);
+        assert_eq!(storage.bytes()[SHARED_IMAGE_BYTES - 1], u8::MAX);
+
+        let SharedLookup::Vacant(entry) = image.acquire(Digest::hash(b"dirty")).unwrap() else {
+            panic!("entry was not vacant");
+        };
+        let entry = entry.publish(&[0xd65f_03c0], &[1], &[]).unwrap();
+        assert_eq!(entry.code_words().unwrap(), &[0xd65f_03c0]);
     }
 
     #[test]
