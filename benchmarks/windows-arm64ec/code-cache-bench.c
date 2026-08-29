@@ -83,6 +83,7 @@ static const Scenario scenarios[] = {
 };
 
 static target_fn mixed_target_storage[MIXED_COUNT];
+static unsigned char mixed_seen[MIXED_COUNT];
 
 static int resume_fault(CONTEXT *context, uintptr_t rip, const unsigned char *entries,
                         uint32_t offset) {
@@ -144,10 +145,11 @@ static const Scenario *find_scenario(const char *name) {
     return NULL;
 }
 
-static target_fn resolve_mixed_target(uint32_t selected) {
+static target_fn resolve_mixed_target(uint32_t selected, size_t *group_index) {
     for (size_t group = 0; group < sizeof(mixed_groups) / sizeof(mixed_groups[0]); ++group) {
         const Scenario *scenario = &mixed_groups[group];
         if (selected < scenario->entry_count) {
+            *group_index = group;
             return (target_fn)(uintptr_t)(scenario->entries + selected * scenario->entry_bytes);
         }
         selected -= scenario->entry_count;
@@ -156,13 +158,28 @@ static target_fn resolve_mixed_target(uint32_t selected) {
 }
 
 static int make_mixed_targets(uint64_t count) {
+    uint32_t group_counts[sizeof(mixed_groups) / sizeof(mixed_groups[0])] = {0};
+    memset(mixed_seen, 0, sizeof(mixed_seen));
     for (uint64_t index = 0; index < count; ++index) {
         const uint32_t selected = (uint32_t)(index * 40503u + 17u) & (MIXED_COUNT - 1);
-        target_fn target = resolve_mixed_target(selected);
+        if (mixed_seen[selected]) {
+            return 0;
+        }
+        mixed_seen[selected] = 1;
+        size_t group = 0;
+        target_fn target = resolve_mixed_target(selected, &group);
         if (!target) {
             return 0;
         }
+        ++group_counts[group];
         mixed_target_storage[index] = target;
+    }
+    if (count == MIXED_COUNT) {
+        for (size_t group = 0; group < sizeof(mixed_groups) / sizeof(mixed_groups[0]); ++group) {
+            if (group_counts[group] != mixed_groups[group].entry_count) {
+                return 0;
+            }
+        }
     }
     return 1;
 }
