@@ -1001,13 +1001,14 @@ mod tests {
     fn shared_images_use_stable_paths_and_store_capacity() {
         let root = test_root("shared-images");
         let mut config = StoreConfig::new(&root);
-        config.max_total_bytes = 100;
+        config.max_total_bytes = 80;
         let store = ArtifactStore::new(config.clone()).unwrap();
         let namespace = Digest::hash(b"namespace");
         let image = Digest::hash(b"image");
         let binding = Digest::hash(b"binding");
         let first = store.shared_image_path(namespace, image, binding, 0);
         let second = store.shared_image_path(namespace, image, binding, 1);
+        let third = store.shared_image_path(namespace, image, binding, 2);
         assert_ne!(first, second);
         assert_eq!(
             first.extension().and_then(|value| value.to_str()),
@@ -1015,17 +1016,22 @@ mod tests {
         );
 
         fs::create_dir_all(first.parent().unwrap()).unwrap();
-        fs::write(&first, [1; 60]).unwrap();
+        fs::write(&first, [1; 40]).unwrap();
         store.track_shared_image(&first).unwrap();
-        fs::write(&second, [2; 60]).unwrap();
+        fs::write(&second, [2; 40]).unwrap();
         store.track_shared_image(&second).unwrap();
-        assert!(!first.exists());
-        assert!(second.exists());
+        store.track_shared_image(&first).unwrap();
+        fs::write(&third, [3; 40]).unwrap();
+        store.track_shared_image(&third).unwrap();
+        assert!(first.exists());
+        assert!(!second.exists());
+        assert!(third.exists());
 
         drop(store);
-        config.max_total_bytes = 50;
+        config.max_total_bytes = 20;
         ArtifactStore::new(config).unwrap();
-        assert!(!second.exists());
+        assert!(!first.exists());
+        assert!(!third.exists());
         let _ = fs::remove_dir_all(root);
     }
 }

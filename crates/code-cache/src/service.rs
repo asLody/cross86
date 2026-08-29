@@ -970,25 +970,25 @@ impl CacheService {
             binding,
             generation,
         };
+        let path = self
+            .store
+            .shared_image_path(namespace, image, binding, generation);
         let section = {
             let mut images = lock_unpoisoned(&self.shared_images);
             if let Some(section) = images.get(&key) {
                 Arc::clone(section)
             } else {
-                let path = self
-                    .store
-                    .shared_image_path(namespace, image, binding, generation);
                 let section = Arc::new(
                     WindowsArchiveSection::create_shared(
                         &path, namespace, image, binding, generation,
                     )
                     .map_err(StoreError::Io)?,
                 );
-                self.store.track_shared_image(&path)?;
                 images.insert(key, Arc::clone(&section));
                 section
             }
         };
+        self.store.track_shared_image(&path)?;
         Ok(ArchiveResponse {
             access: ArchiveAccess::SharedSection,
             generation,
