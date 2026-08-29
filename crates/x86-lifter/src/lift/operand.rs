@@ -550,6 +550,7 @@ impl LiftCtx<'_, '_> {
             return self.unsupported_operand(operand);
         }
         let int_ty = self.gather_address_type(operand)?;
+        let narrow_index = index;
         let index = match (
             index_ty.bit_width().unwrap_or(0),
             int_ty.bit_width().unwrap_or(0),
@@ -563,6 +564,43 @@ impl LiftCtx<'_, '_> {
         if !matches!(scale, 1 | 2 | 4 | 8) {
             return self.unsupported_operand(operand);
         }
+        let base = self.inst.memory_base();
+        if int_ty == Type::I64
+            && !matches!(self.inst.memory_segment(), Register::FS | Register::GS)
+            && !matches!(base, Register::None | Register::EIP | Register::RIP)
+            && self.inst.memory_displacement64() == 0
+            && (scale == 1 || scale == u32::from(size.bytes()))
+        {
+            let view =
+                GprView::from_register(self.mode, base).ok_or(LiftError::UnsupportedOperand {
+                    ip: self.inst.ip(),
+                    operand,
+                })?;
+            if view.ty() == int_ty {
+                let base = self.state.read_gpr(self.block, self.source, view)?;
+                let access = MemoryAccess::temporal(
+                    size,
+                    Alignment::Unknown,
+                    self.order,
+                    FaultMode::Guest,
+                    RestartMode::Source,
+                )?;
+                let access = self.block.add_memory(access)?;
+                let (index, offset) = if index_ty == Type::I32 {
+                    (
+                        narrow_index,
+                        MemoryOffset::RegisterSigned32 { scaled: scale != 1 },
+                    )
+                } else {
+                    (index, MemoryOffset::Register { scaled: scale != 1 })
+                };
+                return Ok(AddressMode {
+                    base,
+                    index,
+                    operand: MemoryOperand::new(access, offset),
+                });
+            }
+        }
         let index = if scale == 1 {
             index
         } else {
@@ -573,7 +611,6 @@ impl LiftCtx<'_, '_> {
         };
 
         let mut offset = index;
-        let base = self.inst.memory_base();
         if !matches!(base, Register::None | Register::EIP | Register::RIP) {
             let view =
                 GprView::from_register(self.mode, base).ok_or(LiftError::UnsupportedOperand {

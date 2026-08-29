@@ -133,7 +133,7 @@ impl ScheduledLoad {
             MemoryOffset::Base => 0,
             MemoryOffset::Scaled(offset) => i32::from(offset) * bytes,
             MemoryOffset::Unscaled(offset) => i32::from(offset),
-            MemoryOffset::Register { .. } => return None,
+            MemoryOffset::Register { .. } | MemoryOffset::RegisterSigned32 { .. } => return None,
         };
         Some(Self {
             position,
@@ -188,7 +188,7 @@ impl ScheduledStore {
             MemoryOffset::Base => 0,
             MemoryOffset::Scaled(offset) => i32::from(offset) * bytes,
             MemoryOffset::Unscaled(offset) => i32::from(offset),
-            MemoryOffset::Register { .. } => return None,
+            MemoryOffset::Register { .. } | MemoryOffset::RegisterSigned32 { .. } => return None,
         };
         Some(Self {
             position,
@@ -943,6 +943,9 @@ impl LowerCtx<'_, '_, '_> {
             MemoryOffset::Scaled(offset) => AddressMode::Scaled(offset),
             MemoryOffset::Unscaled(offset) => AddressMode::Unscaled(offset),
             MemoryOffset::Register { scaled } => AddressMode::Register { index, scaled },
+            MemoryOffset::RegisterSigned32 { scaled } => {
+                AddressMode::RegisterSigned32 { index, scaled }
+            }
         };
         Ok(SelectedMemory::new(access, MemoryAddress::new(base, mode)))
     }

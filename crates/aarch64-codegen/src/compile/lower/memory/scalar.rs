@@ -89,7 +89,34 @@ enum HostAddressMode {
     Base(Gpr),
     Scaled { base: Gpr, offset: u16 },
     Unscaled { base: Gpr, offset: i16 },
-    Register { base: Gpr, index: Gpr, scaled: bool },
+    Register {
+        base: Gpr,
+        index: Gpr,
+        scaled: bool,
+        kind: RegisterIndex,
+    },
+}
+
+#[derive(Copy, Clone)]
+enum RegisterIndex {
+    X64,
+    Signed32,
+}
+
+impl RegisterIndex {
+    const fn width(self) -> Width {
+        match self {
+            Self::X64 => Width::X64,
+            Self::Signed32 => Width::W32,
+        }
+    }
+
+    const fn option(self) -> u32 {
+        match self {
+            Self::X64 => 3,
+            Self::Signed32 => 6,
+        }
+    }
 }
 
 impl HostAddress {
@@ -113,8 +140,15 @@ impl HostAddress {
             AddressMode::Unscaled(offset) => HostAddressMode::Unscaled { base, offset },
             AddressMode::Register { index, scaled } => HostAddressMode::Register {
                 base,
-                index: ctx.input(index, Width::X64)?,
+                index: ctx.input(index, RegisterIndex::X64.width())?,
                 scaled,
+                kind: RegisterIndex::X64,
+            },
+            AddressMode::RegisterSigned32 { index, scaled } => HostAddressMode::Register {
+                base,
+                index: ctx.input(index, RegisterIndex::Signed32.width())?,
+                scaled,
+                kind: RegisterIndex::Signed32,
             },
         };
         Ok(Self {
@@ -205,11 +239,23 @@ impl HostAddress {
                 base,
                 index,
                 scaled,
+                kind,
             } => {
                 let shift = if scaled { size_shift } else { 0 };
-                jit!(writer;
-                    add X(address.index()), X(base.index()), X(index.index()), lsl #shift
-                )
+                if matches!(kind, RegisterIndex::Signed32) {
+                    writer.emit_word(enc::add_ext(
+                        1,
+                        u32::from(address.index()),
+                        u32::from(base.index()),
+                        u32::from(index.index()),
+                        6,
+                        u32::from(shift),
+                    ))
+                } else {
+                    jit!(writer;
+                        add X(address.index()), X(base.index()), X(index.index()), lsl #shift
+                    )
+                }
             }
         }
     }
@@ -312,13 +358,14 @@ impl HostAddress {
                 base,
                 index,
                 scaled,
+                kind,
             } => enc::ldr_simd_reg(
                 size,
                 opc,
                 dst,
                 u32::from(base.index()),
                 u32::from(index.index()),
-                3,
+                kind.option(),
                 u32::from(scaled),
             ),
         }
@@ -340,13 +387,14 @@ impl HostAddress {
                 base,
                 index,
                 scaled,
+                kind,
             } => enc::str_simd_reg(
                 size,
                 opc,
                 value,
                 u32::from(base.index()),
                 u32::from(index.index()),
-                3,
+                kind.option(),
                 u32::from(scaled),
             ),
         }
@@ -773,7 +821,8 @@ impl ScalarSize {
                 base,
                 index,
                 scaled,
-            } => self.load_register(dst, base, index, scaled),
+                kind,
+            } => self.load_register(dst, base, index, scaled, kind),
         }
     }
 
@@ -786,7 +835,8 @@ impl ScalarSize {
                 base,
                 index,
                 scaled,
-            } => self.store_register(value, base, index, scaled),
+                kind,
+            } => self.store_register(value, base, index, scaled, kind),
         }
     }
 
@@ -836,16 +886,24 @@ impl ScalarSize {
         }
     }
 
-    pub(super) fn load_register(self, dst: Gpr, base: Gpr, index: Gpr, scaled: bool) -> u32 {
+    fn load_register(
+        self,
+        dst: Gpr,
+        base: Gpr,
+        index: Gpr,
+        scaled: bool,
+        kind: RegisterIndex,
+    ) -> u32 {
         let dst = u32::from(dst.index());
         let base = u32::from(base.index());
         let index = u32::from(index.index());
         let scaled = u32::from(scaled);
+        let option = kind.option();
         match self {
-            Self::Byte => enc::ldrb_reg(dst, base, index, 3, scaled),
-            Self::Word => enc::ldrh_reg(dst, base, index, 3, scaled),
-            Self::Dword => enc::ldr_reg(0, dst, base, index, 3, scaled),
-            Self::Qword => enc::ldr_reg(1, dst, base, index, 3, scaled),
+            Self::Byte => enc::ldrb_reg(dst, base, index, option, scaled),
+            Self::Word => enc::ldrh_reg(dst, base, index, option, scaled),
+            Self::Dword => enc::ldr_reg(0, dst, base, index, option, scaled),
+            Self::Qword => enc::ldr_reg(1, dst, base, index, option, scaled),
         }
     }
 
@@ -873,22 +931,24 @@ impl ScalarSize {
         }
     }
 
-    pub(super) fn store_register(
+    fn store_register(
         self,
         value: StoreOperand,
         base: Gpr,
         index: Gpr,
         scaled: bool,
+        kind: RegisterIndex,
     ) -> u32 {
         let value = u32::from(value.index());
         let base = u32::from(base.index());
         let index = u32::from(index.index());
         let scaled = u32::from(scaled);
+        let option = kind.option();
         match self {
-            Self::Byte => enc::strb_reg(value, base, index, 3, scaled),
-            Self::Word => enc::strh_reg(value, base, index, 3, scaled),
-            Self::Dword => enc::str_reg(0, value, base, index, 3, scaled),
-            Self::Qword => enc::str_reg(1, value, base, index, 3, scaled),
+            Self::Byte => enc::strb_reg(value, base, index, option, scaled),
+            Self::Word => enc::strh_reg(value, base, index, option, scaled),
+            Self::Dword => enc::str_reg(0, value, base, index, option, scaled),
+            Self::Qword => enc::str_reg(1, value, base, index, option, scaled),
         }
     }
 }

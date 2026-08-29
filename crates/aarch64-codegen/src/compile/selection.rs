@@ -482,6 +482,7 @@ pub(super) enum AddressMode {
     Scaled(u16),
     Unscaled(i16),
     Register { index: ValueId, scaled: bool },
+    RegisterSigned32 { index: ValueId, scaled: bool },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

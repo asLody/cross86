@@ -9,6 +9,7 @@ pub enum MemoryOffset {
     Scaled(u16),
     Unscaled(i16),
     Register { scaled: bool },
+    RegisterSigned32 { scaled: bool },
 }
 
 /// Memory access and selected AArch64 addressing form stored in an IR op.
@@ -48,6 +49,8 @@ impl MemoryOperand {
             MemoryOffset::Unscaled(offset) => (2, offset as u16),
             MemoryOffset::Register { scaled: false } => (3, 0),
             MemoryOffset::Register { scaled: true } => (4, 0),
+            MemoryOffset::RegisterSigned32 { scaled: false } => (5, 0),
+            MemoryOffset::RegisterSigned32 { scaled: true } => (6, 0),
         };
         self.access.raw().get() as u64
             | (kind << Self::KIND_SHIFT)
@@ -67,6 +70,8 @@ impl MemoryOperand {
             2 => MemoryOffset::Unscaled(payload as i16),
             3 => MemoryOffset::Register { scaled: false },
             4 => MemoryOffset::Register { scaled: true },
+            5 => MemoryOffset::RegisterSigned32 { scaled: false },
+            6 => MemoryOffset::RegisterSigned32 { scaled: true },
             _ => return None,
         };
         Some(Self { access, offset })

@@ -3,7 +3,9 @@ use core::num::NonZeroU64;
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
-use aarch64_ir::{FlagArithmetic, IntegerSize, Opcode, StateSlot};
+use aarch64_ir::{
+    FlagArithmetic, IntegerSize, MemoryOffset, Opcode, StateSlot, VectorElementMemory,
+};
 use runtime::code::{
     BlockBudget, EntrypointAccess, MappedCode, MappedCodeOwner, MappedCodeOwnership,
 };
@@ -287,6 +289,39 @@ fn lift_with(bytes: &[u8], options: TranslationOptions) -> aarch64_ir::SuperBloc
         .compiler()
         .lift(CompileRequest::new(rip), &Code { rip, bytes })
         .unwrap_or_else(|error| panic!("production lifting failed: {error}"))
+}
+
+#[test]
+fn gather_keeps_scaled_index_in_the_memory_operand() {
+    let bytes = [
+        0xc4, 0xc2, 0x65, 0x92, 0x04, 0x88, // vgatherdps ymm0,[r8+ymm1*4],ymm3
+        0xc3, // ret
+    ];
+    let ir = lift(&bytes);
+    let mut lanes = 0;
+    for (_, instruction) in ir
+        .instructions()
+        .filter(|(_, instruction)| instruction.opcode() == Opcode::VectorGatherLane)
+    {
+        let element = VectorElementMemory::decode(instruction.aux())
+            .unwrap_or_else(|| panic!("gather lane must carry a vector memory operand"));
+        assert_eq!(
+            element.address().offset(),
+            MemoryOffset::RegisterSigned32 { scaled: true }
+        );
+        lanes += 1;
+    }
+    assert_eq!(lanes, 8);
+
+    let output = compile(&bytes);
+    const REGISTER_FIELDS: u32 = 0x1f | (0x1f << 5) | (0x1f << 16);
+    let indexed_add = enc::add_ext(1, 0, 0, 0, 6, 2) & !REGISTER_FIELDS;
+    let indexed_adds = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !REGISTER_FIELDS == indexed_add)
+        .count();
+    assert_eq!(indexed_adds, 8);
 }
 
 #[test]
