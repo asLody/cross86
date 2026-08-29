@@ -429,8 +429,9 @@ impl<'a> BlockBuilder<'a, Open> {
         result_types: [Type; R],
         aux: u64,
     ) -> Result<Results<R>, BuildError> {
+        self.validate_references(Some(source), &operands)?;
         #[cfg(debug_assertions)]
-        self.validate_append(opcode, Some(source), &operands, &result_types)?;
+        self.validate_signature(opcode, &operands, &result_types)?;
         let aux = immediate_aux(opcode, &result_types, aux);
 
         if R == 1
@@ -1002,19 +1003,37 @@ impl<'a> BlockBuilder<'a, Open> {
         operands: &[ValueId],
         result_types: &[Type],
     ) -> Result<OpSignature, BuildError> {
+        self.validate_references(source, operands)?;
+        self.validate_signature(opcode, operands, result_types)
+    }
+
+    fn validate_references(
+        &self,
+        source: Option<SourceId>,
+        operands: &[ValueId],
+    ) -> Result<(), BuildError> {
         if let Some(source) = source
             && self.owner.superblock.sources.get(source).is_none()
         {
             return Err(BuildError::InvalidSource(source));
         }
+        for &value in operands {
+            self.owner.require_value(value)?;
+        }
+        Ok(())
+    }
+
+    fn validate_signature(
+        &self,
+        opcode: Opcode,
+        operands: &[ValueId],
+        result_types: &[Type],
+    ) -> Result<OpSignature, BuildError> {
         let operand_count = u8::try_from(operands.len()).map_err(|_| BuildError::ListTooLong)?;
         let result_count = u8::try_from(result_types.len()).map_err(|_| BuildError::ListTooLong)?;
         let signature = opcode.signature();
         if !signature.accepts(operand_count, result_count) {
             return Err(BuildError::OpcodeArity(opcode));
-        }
-        for &value in operands {
-            self.owner.require_value(value)?;
         }
         if let Some(types) = signature.type_scheme()
             && !types.matches(
@@ -1684,6 +1703,26 @@ mod immediate_tests {
                 _ => None,
             });
         assert_eq!(condition, Some(crate::BranchCondition::Constant(false)));
+    }
+
+    #[test]
+    fn fixed_operations_reject_unknown_values() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let unknown = ValueId::from_index(100)
+            .unwrap_or_else(|| panic!("test value ID must be representable"));
+
+        assert_eq!(
+            block.copy(source, unknown, Type::I64),
+            Err(BuildError::InvalidValue(unknown))
+        );
     }
 }
 
