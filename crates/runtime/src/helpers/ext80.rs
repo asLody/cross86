@@ -53,7 +53,14 @@ pub(super) unsafe fn from_f64(value: f64, ptr: *mut u8) {
             (0x7fff, 0xc000_0000_0000_0000)
         }
     } else if exponent == 0 {
-        (0, 0)
+        if fraction == 0 {
+            (0, 0)
+        } else {
+            let highest_bit = 63 - fraction.leading_zeros();
+            let extended_exponent = (16383 - 1074 + highest_bit) as u16;
+            let significand = fraction << (63 - highest_bit);
+            (extended_exponent, significand)
+        }
     } else {
         let extended_exponent = (i32::from(exponent) - 1023 + 16383) as u16;
         let significand = 0x8000_0000_0000_0000 | (fraction << 11);
@@ -66,4 +73,32 @@ pub(super) unsafe fn from_f64(value: f64, ptr: *mut u8) {
     }
     unsafe { *ptr.add(8) = (extended_exponent & 0xff) as u8 };
     unsafe { *ptr.add(9) = ((extended_exponent >> 8) as u8) | (sign << 7) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{from_f64, read_parts, to_f64_bits};
+
+    #[test]
+    fn f64_subnormals_remain_nonzero_in_ext80() {
+        for bits in [1_u64, 0x000f_ffff_ffff_ffff, 1_u64 << 63 | 1] {
+            let mut bytes = [0_u8; 10];
+            unsafe { from_f64(f64::from_bits(bits), bytes.as_mut_ptr()) };
+            let (significand, signexp) = unsafe { read_parts(bytes.as_ptr()) };
+            assert_ne!(significand, 0);
+            assert_ne!(signexp & 0x7fff, 0);
+            assert_eq!(signexp >> 15, (bits >> 63) as u16);
+            assert_eq!(unsafe { to_f64_bits(bytes.as_ptr()) }, bits);
+        }
+    }
+
+    #[test]
+    fn minimum_f64_subnormal_has_the_expected_ext80_exponent() {
+        let mut bytes = [0_u8; 10];
+        unsafe { from_f64(f64::from_bits(1), bytes.as_mut_ptr()) };
+        assert_eq!(
+            unsafe { read_parts(bytes.as_ptr()) },
+            (0x8000_0000_0000_0000, 15309)
+        );
+    }
 }
