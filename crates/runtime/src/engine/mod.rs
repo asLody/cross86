@@ -1,5 +1,3 @@
-#[cfg(test)]
-use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
