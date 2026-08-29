@@ -36,6 +36,10 @@ pub trait ArtifactConnector: fmt::Debug + Send + Sync {
 
     fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact);
 
+    fn accepts_miss(&self) -> bool {
+        true
+    }
+
     fn reject(&self, _key: ArtifactKey, _artifact_digest: Digest) {}
 }
 
@@ -85,7 +89,9 @@ impl<C: ArtifactConnector + 'static> ArtifactCache for ClientArtifactCache<C> {
         if let Some(artifact) = self.connector.query_cached(key, resolver) {
             return artifact.acquire();
         }
-        self.connector.start_worker();
+        if !self.connector.accepts_miss() {
+            return ArtifactAcquire::Unavailable;
+        }
         ArtifactAcquire::Lease(Box::new(LocalArtifactLease {
             connector: Arc::clone(&self.connector),
             key,
@@ -123,6 +129,7 @@ impl<C: ArtifactConnector> fmt::Debug for LocalArtifactLease<C> {
 
 impl<C: ArtifactConnector + 'static> ArtifactLease for LocalArtifactLease<C> {
     fn publish(self: Box<Self>, artifact: PortableArtifact) {
+        self.connector.start_worker();
         self.connector.enqueue(self.key, artifact);
     }
 }
@@ -134,12 +141,13 @@ mod tests {
         ArtifactCodeValidation, ArtifactCompileKey, ArtifactDomainKey, ArtifactExecutionExtent,
         ArtifactNamespace, GuestMode, RelocationResolver,
     };
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use runtime::artifact_cache::ArtifactAcquire;
     use runtime::sync::SpinMutex;
 
     #[derive(Debug)]
     struct TestConnector {
+        accepts_misses: AtomicBool,
         queries: AtomicUsize,
         publications: SpinMutex<Vec<(ArtifactKey, PortableArtifact)>>,
     }
@@ -147,6 +155,7 @@ mod tests {
     impl Default for TestConnector {
         fn default() -> Self {
             Self {
+                accepts_misses: AtomicBool::new(true),
                 queries: AtomicUsize::new(0),
                 publications: SpinMutex::new(Vec::new()),
             }
@@ -184,6 +193,10 @@ mod tests {
     }
 
     impl ArtifactConnector for TestConnector {
+        fn accepts_miss(&self) -> bool {
+            self.accepts_misses.load(Ordering::Acquire)
+        }
+
         fn query_cached(
             &self,
             _key: ArtifactKey,
@@ -236,5 +249,18 @@ mod tests {
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].0, key);
         assert_eq!(publications[0].1.backend.metadata, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn publication_limit_falls_back_without_a_lease() {
+        let connector = TestConnector::default();
+        connector.accepts_misses.store(false, Ordering::Release);
+        let cache = ClientArtifactCache::new(connector);
+
+        assert!(matches!(
+            cache.acquire(key(), &TestResolver),
+            ArtifactAcquire::Unavailable
+        ));
+        assert_eq!(cache.connector().queries.load(Ordering::Relaxed), 1);
     }
 }

@@ -3,12 +3,11 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::ffi::CString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::offset_of;
 use core::num::NonZeroU64;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, BatchArtifact, CacheClient, CacheRead, CacheWrite,
@@ -25,25 +24,9 @@ use crate::{abi, hostcalls};
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
 const SOCK_CLOEXEC: i32 = 0x0008_0000;
-const EFD_CLOEXEC: i32 = 0x0008_0000;
-const EFD_NONBLOCK: i32 = 0x0000_0800;
-const EAGAIN: i32 = 11;
-const FUTEX_WAIT: u32 = 0;
-const WORKER_RUNNING: u32 = 1;
-const WORKER_STOP: u32 = 2;
-const WORKER_EXITED: u32 = 3;
-const WORKER_STACK_BYTES: usize = 512 * 1024;
-const WORKER_GUARD_BYTES: usize = 64 * 1024;
-const WORKER_CLONE_FLAGS: usize = abi::CLONE_VM
-    | abi::CLONE_FS
-    | abi::CLONE_FILES
-    | abi::CLONE_SIGHAND
-    | abi::CLONE_THREAD
-    | abi::CLONE_SYSVSEM;
-const PUBLISH_INTERVAL_MS: i32 = 50;
-const MAX_BATCH_ARTIFACTS: usize = 256;
-const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
-const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BATCH_ARTIFACTS: usize = 1024;
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PUBLICATION_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LinuxCodeCache {
@@ -83,11 +66,8 @@ struct LinuxConnector {
     logs: SpinMutex<BTreeMap<ArchiveMapKey, LogMapEntry>>,
     queried: SpinMutex<BTreeSet<ArchiveMapKey>>,
     service_usable: AtomicBool,
-    queue: SpinMutex<Vec<QueuedArtifact>>,
-    queued_bytes: AtomicUsize,
-    event_fd: i32,
-    worker_started: AtomicBool,
-    worker_state: AtomicU32,
+    publication_bytes: AtomicUsize,
+    queue: SpinMutex<PublicationQueue>,
 }
 
 impl LinuxConnector {
@@ -95,18 +75,14 @@ impl LinuxConnector {
         if endpoint.is_empty() || endpoint.len() >= UnixAddress::PATH_BYTES {
             return None;
         }
-        let event_fd = hostcalls::eventfd2(0, EFD_CLOEXEC | EFD_NONBLOCK).ok()?;
         Some(Self {
             endpoint,
             archives: SpinMutex::new(BTreeMap::new()),
             logs: SpinMutex::new(BTreeMap::new()),
             queried: SpinMutex::new(BTreeSet::new()),
             service_usable: AtomicBool::new(true),
-            queue: SpinMutex::new(Vec::new()),
-            queued_bytes: AtomicUsize::new(0),
-            event_fd,
-            worker_started: AtomicBool::new(false),
-            worker_state: AtomicU32::new(WORKER_RUNNING),
+            publication_bytes: AtomicUsize::new(0),
+            queue: SpinMutex::new(PublicationQueue::default()),
         })
     }
 
@@ -242,62 +218,12 @@ impl LinuxConnector {
         log_artifact(&owner, key.digest())
     }
 
-    fn run_worker(&self) -> ! {
-        let mut clients = BTreeMap::new();
-        loop {
-            let mut event = abi::HostPollFd {
-                fd: self.event_fd,
-                events: abi::POLLIN,
-                revents: 0,
-            };
-            match hostcalls::poll(&mut event, 1, PUBLISH_INTERVAL_MS) {
-                Ok(_) | Err(abi::EINTR) => {}
-                Err(_) => hostcalls::exit_thread(0),
-            }
-            drain_event(self.event_fd);
-            let mut queue = self.queue.lock();
-            let queued = core::mem::take(&mut *queue);
-            self.queued_bytes.store(0, Ordering::Release);
-            drop(queue);
-            if !queued.is_empty() {
-                publish_queued(&self.endpoint, &mut clients, queued);
-            }
-            if self.worker_state.load(Ordering::Acquire) != WORKER_RUNNING {
-                if !self.queue.lock().is_empty() {
-                    continue;
-                }
-                self.worker_state.store(WORKER_EXITED, Ordering::Release);
-                let _ = hostcalls::futex_wake_all(self.worker_state.as_ptr());
-                hostcalls::exit_thread(0);
-            }
-        }
-    }
-
     fn shutdown(&self) {
-        if !self.worker_started.load(Ordering::Acquire) {
+        let queued = self.queue.lock().take();
+        if queued.is_empty() {
             return;
         }
-        let previous = self.worker_state.swap(WORKER_STOP, Ordering::AcqRel);
-        if previous == WORKER_EXITED {
-            return;
-        }
-        let _ = hostcalls::write(self.event_fd, &1_u64.to_ne_bytes());
-        while self.worker_state.load(Ordering::Acquire) != WORKER_EXITED {
-            let _ = hostcalls::futex(
-                self.worker_state.as_ptr(),
-                FUTEX_WAIT,
-                WORKER_STOP,
-                0,
-                ptr::null_mut(),
-                0,
-            );
-        }
-    }
-}
-
-impl Drop for LinuxConnector {
-    fn drop(&mut self) {
-        hostcalls::close_quietly(self.event_fd);
+        publish_queued(&self.endpoint, &mut BTreeMap::new(), queued);
     }
 }
 
@@ -306,18 +232,8 @@ impl ArtifactConnector for LinuxConnector {
         self.service_usable.load(Ordering::Acquire)
     }
 
-    fn start_worker(self: &Arc<Self>) {
-        if self
-            .worker_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        if start_worker(Arc::clone(self)).is_err() {
-            self.worker_started.store(false, Ordering::Release);
-            self.worker_state.store(WORKER_EXITED, Ordering::Release);
-        }
+    fn accepts_miss(&self) -> bool {
+        self.publication_bytes.load(Ordering::Acquire) < MAX_PUBLICATION_BYTES
     }
 
     fn find_cached(
@@ -368,28 +284,33 @@ impl ArtifactConnector for LinuxConnector {
     }
 
     fn enqueue(&self, key: ArtifactKey, artifact: PortableArtifact) {
-        if !self.worker_started.load(Ordering::Acquire) {
-            return;
-        }
         let Some(len) = artifact.transport_len() else {
             return;
         };
-        let mut queue = self.queue.lock();
-        let current = self.queued_bytes.load(Ordering::Relaxed);
-        if current.saturating_add(len) > MAX_QUEUED_BYTES {
+        if self
+            .publication_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(len)
+                    .filter(|next| *next <= MAX_PUBLICATION_BYTES)
+            })
+            .is_err()
+        {
             return;
         }
-        queue.push(QueuedArtifact {
+        let mut queue = self.queue.lock();
+        queue.artifacts.push(QueuedArtifact {
             key,
             artifact,
             byte_len: len,
         });
-        let queued_bytes = self.queued_bytes.fetch_add(len, Ordering::Release) + len;
-        let wake = queue.len() >= MAX_BATCH_ARTIFACTS || queued_bytes >= MAX_BATCH_BYTES;
-        drop(queue);
-        if wake {
-            let _ = hostcalls::write(self.event_fd, &1_u64.to_ne_bytes());
+        queue.bytes = queue.bytes.saturating_add(len);
+        if queue.artifacts.len() < MAX_BATCH_ARTIFACTS && queue.bytes < MAX_BATCH_BYTES {
+            return;
         }
+        let queued = queue.take();
+        drop(queue);
+        publish_queued(&self.endpoint, &mut BTreeMap::new(), queued);
     }
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
@@ -568,6 +489,19 @@ struct QueuedArtifact {
     byte_len: usize,
 }
 
+#[derive(Debug, Default)]
+struct PublicationQueue {
+    artifacts: Vec<QueuedArtifact>,
+    bytes: usize,
+}
+
+impl PublicationQueue {
+    fn take(&mut self) -> Vec<QueuedArtifact> {
+        self.bytes = 0;
+        core::mem::take(&mut self.artifacts)
+    }
+}
+
 #[derive(Debug)]
 struct LinuxStream {
     fd: i32,
@@ -668,74 +602,6 @@ fn log_artifact(owner: &LinuxLogOwner, key: Digest) -> Option<Vec<u8>> {
         .artifact(owner.mapping.bytes())
         .ok()
         .map(<[u8]>::to_vec)
-}
-
-fn start_worker(connector: Arc<LinuxConnector>) -> Result<(), i32> {
-    let stack_len = WORKER_GUARD_BYTES + WORKER_STACK_BYTES;
-    let stack = hostcalls::mmap(
-        ptr::null_mut(),
-        stack_len,
-        abi::PROT_READ | abi::PROT_WRITE,
-        abi::MAP_PRIVATE | abi::MAP_ANON,
-        -1,
-        0,
-    )?;
-    if let Err(errno) = hostcalls::mprotect(stack, WORKER_GUARD_BYTES, abi::PROT_NONE) {
-        let _ = hostcalls::munmap(stack, stack_len);
-        return Err(errno);
-    }
-    let context = Arc::into_raw(connector).cast_mut().cast::<c_void>();
-    let stack_top = (stack as usize + stack_len) as *mut c_void;
-    let result = unsafe {
-        hostcalls::spawn_host_thread(
-            WORKER_CLONE_FLAGS,
-            stack_top,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            cache_worker_entry,
-            context,
-        )
-    };
-    if let Err(errno) = result {
-        unsafe {
-            drop(Arc::from_raw(context.cast::<LinuxConnector>()));
-        }
-        let _ = hostcalls::munmap(stack, stack_len);
-        return Err(errno);
-    }
-    Ok(())
-}
-
-unsafe extern "C" fn cache_worker_entry(context: *mut c_void) -> ! {
-    let connector = unsafe { Arc::from_raw(context.cast::<LinuxConnector>()) };
-    let mask = u64::MAX;
-    if hostcalls::rt_sigprocmask(
-        abi::SIG_SETMASK,
-        &raw const mask,
-        ptr::null_mut(),
-        core::mem::size_of::<u64>(),
-    )
-    .is_err()
-    {
-        connector
-            .worker_state
-            .store(WORKER_EXITED, Ordering::Release);
-        let _ = hostcalls::futex_wake_all(connector.worker_state.as_ptr());
-        hostcalls::exit_thread(0);
-    }
-    connector.run_worker()
-}
-
-fn drain_event(fd: i32) {
-    let mut value = [0_u8; 8];
-    loop {
-        match hostcalls::read(fd, &mut value) {
-            Ok(8) => {}
-            Ok(_) | Err(EAGAIN) => return,
-            Err(abi::EINTR) => {}
-            Err(_) => return,
-        }
-    }
 }
 
 fn publish_queued(
