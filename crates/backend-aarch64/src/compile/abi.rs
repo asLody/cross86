@@ -446,7 +446,8 @@ impl<'a> ExitEmitter<'a> {
         if cfg!(target_arch = "arm64ec") {
             return Ok(false);
         }
-        let Some((_, patch_end)) = inline_patch_bounds(self.words, exit, patch_start)? else {
+        let Some((patch_words, patch_end)) = inline_patch_bounds(self.words, exit, patch_start)?
+        else {
             return Ok(false);
         };
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
@@ -488,6 +489,9 @@ impl<'a> ExitEmitter<'a> {
             ))
             || !hot.push(enc::blr(ABI_SCRATCH.into()))
         {
+            return Ok(false);
+        }
+        if hot.len > patch_words {
             return Ok(false);
         }
 
