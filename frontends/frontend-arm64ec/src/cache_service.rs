@@ -21,7 +21,7 @@ use runtime::sync::SpinMutex;
 use crate::ntdll;
 
 const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
-const LOCAL_CACHE_MIN_UNITS: usize = 64;
+const LOCAL_CACHE_MIN_UNITS: usize = 16;
 
 #[derive(Debug)]
 pub(crate) struct NamedPipeConnector {
