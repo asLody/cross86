@@ -466,7 +466,7 @@ pub enum ValueDef {
 pub struct Value {
     owner: NonZeroU32,
     metadata: u16,
-    uses: u16,
+    uses: u32,
 }
 
 impl Value {
@@ -536,7 +536,7 @@ impl Value {
     }
 
     #[must_use]
-    pub const fn use_count(self) -> u16 {
+    pub const fn use_count(self) -> u32 {
         self.uses
     }
 
@@ -828,7 +828,7 @@ impl SuperBlock {
     }
 
     #[must_use]
-    pub fn use_count(&self, id: ValueId) -> Option<u16> {
+    pub fn use_count(&self, id: ValueId) -> Option<u32> {
         self.values.get(id).map(|value| value.use_count())
     }
 
@@ -998,7 +998,18 @@ mod tests {
     #[test]
     fn hot_records_stay_compact() {
         assert_eq!(size_of::<Instruction>(), 32);
-        assert_eq!(size_of::<Value>(), 8);
+        assert_eq!(size_of::<Value>(), 12);
+    }
+
+    #[test]
+    fn value_use_counts_exceed_u16_capacity() {
+        let inst = InstId::from_index(0)
+            .unwrap_or_else(|| panic!("first instruction ID must be representable"));
+        let mut value = Value::instruction(inst, 0, Type::I64);
+        for _ in 0..=u16::MAX {
+            value.retain();
+        }
+        assert_eq!(value.use_count(), u32::from(u16::MAX) + 1);
     }
 
     #[test]
