@@ -5,6 +5,20 @@ use crate::{LiftError, gpr::GprView, vector::VectorView};
 
 use super::{BlockBuilder, LiftOptions, state::GuestState};
 
+macro_rules! forward_flag_ops {
+    ($(
+        fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty => $target:ident;
+    )*) => {
+        $(
+            pub(super) fn $name(&mut self, $($arg: $ty),*) -> Result<$result, LiftError> {
+                self.state
+                    .flags_mut()
+                    .$target(self.block, self.source, $($arg),*)
+            }
+        )*
+    };
+}
+
 pub(super) struct LiftCtx<'a, 'ir> {
     pub(super) block: &'a mut BlockBuilder<'ir>,
     pub(super) state: &'a mut GuestState,
@@ -85,195 +99,25 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
         self.state.zero_vector(self.block, self.source)
     }
 
-    pub(super) fn flag_condition(
-        &mut self,
-        condition: ConditionCode,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .condition(self.block, self.source, condition)
-    }
-
-    pub(super) fn add_with_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .add(self.block, self.source, lhs, rhs, ty)
-    }
-
-    pub(super) fn sub_with_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .sub(self.block, self.source, lhs, rhs, ty)
-    }
-
-    pub(super) fn compare_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .compare(self.block, self.source, lhs, rhs, ty)
-    }
-
-    pub(super) fn neg_with_flags(
-        &mut self,
-        input: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .neg(self.block, self.source, input, ty)
-    }
-
-    pub(super) fn add_result_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .add_result(self.block, self.source, lhs, rhs, result, ty)
-    }
-
-    pub(super) fn sub_result_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .sub_result(self.block, self.source, lhs, rhs, result, ty)
-    }
-
-    pub(super) fn neg_result_flags(
-        &mut self,
-        input: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .neg_result(self.block, self.source, input, result, ty)
-    }
-
-    pub(super) fn increment(
-        &mut self,
-        input: ValueId,
-        one: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .increment(self.block, self.source, input, one, ty)
-    }
-
-    pub(super) fn decrement(
-        &mut self,
-        input: ValueId,
-        one: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .decrement(self.block, self.source, input, one, ty)
-    }
-
-    pub(super) fn increment_result_flags(
-        &mut self,
-        input: ValueId,
-        one: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .increment_result(self.block, self.source, input, one, result, ty)
-    }
-
-    pub(super) fn decrement_result_flags(
-        &mut self,
-        input: ValueId,
-        one: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .decrement_result(self.block, self.source, input, one, result, ty)
-    }
-
-    pub(super) fn adc_with_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .adc(self.block, self.source, lhs, rhs, ty)
-    }
-
-    pub(super) fn sbb_with_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        ty: Type,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .sbb(self.block, self.source, lhs, rhs, ty)
-    }
-
-    pub(super) fn adc_value(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .adc_value(self.block, self.source, lhs, rhs)
-    }
-
-    pub(super) fn sbb_value(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .sbb_value(self.block, self.source, lhs, rhs)
-    }
-
-    pub(super) fn adc_result_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .adc_result(self.block, self.source, lhs, rhs, result, ty)
-    }
-
-    pub(super) fn sbb_result_flags(
-        &mut self,
-        lhs: ValueId,
-        rhs: ValueId,
-        result: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .sbb_result(self.block, self.source, lhs, rhs, result, ty)
+    forward_flag_ops! {
+        fn flag_condition(condition: ConditionCode) -> ValueId => condition;
+        fn add_with_flags(lhs: ValueId, rhs: ValueId, ty: Type) -> ValueId => add;
+        fn sub_with_flags(lhs: ValueId, rhs: ValueId, ty: Type) -> ValueId => sub;
+        fn compare_flags(lhs: ValueId, rhs: ValueId, ty: Type) -> () => compare;
+        fn neg_with_flags(input: ValueId, ty: Type) -> ValueId => neg;
+        fn add_result_flags(lhs: ValueId, rhs: ValueId, result: ValueId, ty: Type) -> () => add_result;
+        fn sub_result_flags(lhs: ValueId, rhs: ValueId, result: ValueId, ty: Type) -> () => sub_result;
+        fn neg_result_flags(input: ValueId, result: ValueId, ty: Type) -> () => neg_result;
+        fn increment(input: ValueId, one: ValueId, ty: Type) -> ValueId => increment;
+        fn decrement(input: ValueId, one: ValueId, ty: Type) -> ValueId => decrement;
+        fn increment_result_flags(input: ValueId, one: ValueId, result: ValueId, ty: Type) -> () => increment_result;
+        fn decrement_result_flags(input: ValueId, one: ValueId, result: ValueId, ty: Type) -> () => decrement_result;
+        fn adc_with_flags(lhs: ValueId, rhs: ValueId, ty: Type) -> ValueId => adc;
+        fn sbb_with_flags(lhs: ValueId, rhs: ValueId, ty: Type) -> ValueId => sbb;
+        fn adc_value(lhs: ValueId, rhs: ValueId) -> ValueId => adc_value;
+        fn sbb_value(lhs: ValueId, rhs: ValueId) -> ValueId => sbb_value;
+        fn adc_result_flags(lhs: ValueId, rhs: ValueId, result: ValueId, ty: Type) -> () => adc_result;
+        fn sbb_result_flags(lhs: ValueId, rhs: ValueId, result: ValueId, ty: Type) -> () => sbb_result;
     }
 
     pub(super) fn adx_with_flags(
@@ -293,81 +137,21 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
         )
     }
 
-    pub(super) fn logic_flags(&mut self, value: ValueId, ty: Type) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .logic(self.block, self.source, value, ty)
-    }
-
-    pub(super) fn count_zero_flags(&mut self, value: ValueId, ty: Type) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .count_zeros(self.block, self.source, value, ty)
-    }
-
-    pub(super) fn bzhi_flags(
-        &mut self,
-        result: ValueId,
-        index: ValueId,
-        carry: ValueId,
-        ty: Type,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .bzhi(self.block, self.source, result, index, carry, ty)
-    }
-
-    pub(super) fn zero_with_flags(&mut self, input: ValueId) -> Result<ValueId, LiftError> {
-        self.state.flags_mut().zero(self.block, self.source, input)
-    }
-
-    pub(super) fn packed_flags(
-        &mut self,
-        direction: ValueId,
-        system: ValueId,
-    ) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .pack(self.block, self.source, direction, system)
-    }
-
-    pub(super) fn write_carry(&mut self, value: ValueId) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .set_carry(self.block, self.source, value)
-    }
-
-    pub(super) fn write_carry_bit_zero(&mut self, value: ValueId) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .set_carry_bit_zero(self.block, self.source, value)
+    forward_flag_ops! {
+        fn logic_flags(value: ValueId, ty: Type) -> () => logic;
+        fn count_zero_flags(value: ValueId, ty: Type) -> () => count_zeros;
+        fn bzhi_flags(result: ValueId, index: ValueId, carry: ValueId, ty: Type) -> () => bzhi;
+        fn zero_with_flags(input: ValueId) -> ValueId => zero;
+        fn packed_flags(direction: ValueId, system: ValueId) -> ValueId => pack;
+        fn write_carry(value: ValueId) -> () => set_carry;
+        fn write_carry_bit_zero(value: ValueId) -> () => set_carry_bit_zero;
+        fn auxiliary_carry() -> ValueId => auxiliary_carry;
+        fn load_status_byte(value: ValueId) -> () => load_status_byte;
+        fn write_rflags(value: ValueId, condition: ValueId, mask: aarch64_ir::FlagMask) -> () => write_word;
     }
 
     pub(super) fn invert_carry(&mut self) -> Result<(), LiftError> {
         self.state.flags_mut().complement_carry()
-    }
-
-    pub(super) fn auxiliary_carry(&mut self) -> Result<ValueId, LiftError> {
-        self.state
-            .flags_mut()
-            .auxiliary_carry(self.block, self.source)
-    }
-
-    pub(super) fn load_status_byte(&mut self, value: ValueId) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .load_status_byte(self.block, self.source, value)
-    }
-
-    pub(super) fn write_rflags(
-        &mut self,
-        value: ValueId,
-        condition: ValueId,
-        mask: aarch64_ir::FlagMask,
-    ) -> Result<(), LiftError> {
-        self.state
-            .flags_mut()
-            .write_word(self.block, self.source, value, condition, mask)
     }
 
     pub(super) fn signed_multiply_flags(
