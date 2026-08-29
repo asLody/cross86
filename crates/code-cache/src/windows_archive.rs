@@ -5,6 +5,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -171,10 +172,13 @@ impl WindowsArchiveSection {
             return Err(error);
         }
         let bytes = unsafe { core::slice::from_raw_parts_mut(view.cast(), SHARED_IMAGE_BYTES) };
-        let created = match SharedImage::open(bytes, namespace, image, binding, generation) {
-            Ok(_) => false,
+        let (image, created) = match SharedImage::open(bytes, namespace, image, binding, generation)
+        {
+            Ok(image) => (image, false),
             Err(_) => {
-                if SharedImage::initialize(bytes, namespace, image, binding, generation).is_err() {
+                let Ok(image) =
+                    SharedImage::initialize(bytes, namespace, image, binding, generation)
+                else {
                     unsafe {
                         UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
                         CloseHandle(handle);
@@ -183,10 +187,23 @@ impl WindowsArchiveSection {
                         io::ErrorKind::InvalidData,
                         "shared section initialization failed",
                     ));
-                }
-                true
+                };
+                (image, true)
             }
         };
+        if image
+            .begin_validation_session(validation_session(sequence))
+            .is_err()
+        {
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+                CloseHandle(handle);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid validation session",
+            ));
+        }
         if created && unsafe { FlushViewOfFile(view, SHARED_IMAGE_BYTES) } == 0 {
             let error = io::Error::last_os_error();
             unsafe {
@@ -221,4 +238,20 @@ impl Drop for WindowsArchiveSection {
 
 fn digest_text(digest: Digest) -> String {
     String::from_utf8(digest.to_hex().to_vec()).unwrap_or_else(|_| unreachable!("hex is ASCII"))
+}
+
+fn validation_session(sequence: u64) -> u64 {
+    let process = std::process::id();
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut bytes = [0_u8; 28];
+    bytes[..4].copy_from_slice(&process.to_le_bytes());
+    bytes[4..12].copy_from_slice(&sequence.to_le_bytes());
+    bytes[12..].copy_from_slice(&time.to_le_bytes());
+    let digest = Digest::hash(&bytes);
+    let mut session = [0_u8; 8];
+    session.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(session).max(1)
 }

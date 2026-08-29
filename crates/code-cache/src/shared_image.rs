@@ -12,7 +12,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use crate::{Digest, GuestCodeRange};
 
 const MAGIC: [u8; 4] = *b"C86S";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const HEADER_BYTES: usize = 4096;
 const SLOT_COUNT: usize = 32_768;
 const MAX_SLOT_SEARCH: usize = 32;
@@ -42,6 +42,7 @@ struct SharedHeader {
     image: [u8; Digest::LEN],
     binding: [u8; Digest::LEN],
     data_cursor: AtomicU64,
+    validation_session: AtomicU64,
 }
 
 #[repr(C, align(64))]
@@ -53,7 +54,8 @@ struct SharedSlot {
     artifact_digest: [u8; Digest::LEN],
     writer_process: u64,
     writer_started: u64,
-    reserved: [u8; 32],
+    validated_session: AtomicU64,
+    reserved: [u8; 24],
 }
 
 const _: () = assert!(size_of::<SharedSlot>() == 128);
@@ -184,6 +186,7 @@ impl SharedImage {
                     image: *image.as_bytes(),
                     binding: *binding.as_bytes(),
                     data_cursor: AtomicU64::new(data_offset as u64),
+                    validation_session: AtomicU64::new(1),
                 },
             );
         }
@@ -222,10 +225,21 @@ impl SharedImage {
             || header.namespace != *namespace.as_bytes()
             || header.image != *image.as_bytes()
             || header.binding != *binding.as_bytes()
+            || header.validation_session.load(Ordering::Relaxed) == 0
         {
             return Err(SharedImageError::InvalidHeader);
         }
         Ok(shared)
+    }
+
+    pub fn begin_validation_session(&self, session: u64) -> Result<(), SharedImageError> {
+        if session == 0 {
+            return Err(SharedImageError::InvalidHeader);
+        }
+        self.header()
+            .validation_session
+            .store(session, Ordering::Release);
+        Ok(())
     }
 
     pub fn acquire(&self, key: Digest) -> Result<SharedLookup, SharedImageError> {
@@ -341,7 +355,7 @@ impl SharedImage {
                             image: *self,
                             slot_index: index,
                         };
-                        entry.validate()?;
+                        entry.validate_for_session()?;
                         return Ok(SlotSearch::Hit(entry));
                     }
                 }
@@ -399,6 +413,7 @@ impl SharedImage {
                 writer.started,
             );
         }
+        slot.validated_session.store(0, Ordering::Relaxed);
         slot.state.store(SLOT_WRITING, Ordering::Release);
         Some(SharedReservation {
             image: *self,
@@ -518,6 +533,13 @@ impl SharedReservation {
                 *artifact_digest.as_bytes(),
             );
         }
+        slot.validated_session.store(
+            self.image
+                .header()
+                .validation_session
+                .load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
         fence(Ordering::Release);
         slot.state.store(SLOT_READY, Ordering::Release);
         self.active = false;
@@ -649,6 +671,24 @@ impl SharedEntry {
         if Digest::hash(payload) != self.artifact_digest() {
             return Err(SharedImageError::InvalidEntry);
         }
+        Ok(())
+    }
+
+    fn validate_for_session(&self) -> Result<(), SharedImageError> {
+        let session = self
+            .image
+            .header()
+            .validation_session
+            .load(Ordering::Acquire);
+        if session == 0 {
+            return Err(SharedImageError::InvalidHeader);
+        }
+        let slot = self.image.slot(self.slot_index);
+        if slot.validated_session.load(Ordering::Acquire) == session {
+            return Ok(());
+        }
+        self.validate()?;
+        slot.validated_session.store(session, Ordering::Release);
         Ok(())
     }
 
@@ -845,6 +885,38 @@ mod tests {
     }
 
     #[test]
+    fn successful_validation_is_shared_for_one_service_session() {
+        let mut storage = Storage::new();
+        let image = image(&mut storage);
+        let key = Digest::hash(b"entry");
+        let SharedLookup::Vacant(entry) = image.acquire(key).unwrap() else {
+            panic!("entry was not vacant");
+        };
+        let entry = entry.publish(&[0xd65f_03c0], b"metadata", &[]).unwrap();
+        assert_eq!(
+            image
+                .slot(entry.slot_index)
+                .validated_session
+                .load(Ordering::Acquire),
+            1
+        );
+
+        assert!(matches!(
+            image.begin_validation_session(0),
+            Err(SharedImageError::InvalidHeader)
+        ));
+        image.begin_validation_session(42).unwrap();
+        assert!(matches!(image.find(key), Ok(SharedFind::Hit(_))));
+        assert_eq!(
+            image
+                .slot(entry.slot_index)
+                .validated_session
+                .load(Ordering::Acquire),
+            42
+        );
+    }
+
+    #[test]
     fn publishes_and_reads_one_entry() {
         let mut storage = Storage::new();
         let image = image(&mut storage);
@@ -896,6 +968,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("publish: {error:?}"));
         let payload_offset = image.slot(entry.slot_index).payload_offset as usize;
         storage.bytes()[payload_offset + size_of::<PayloadHeader>()] ^= 1;
+        image.begin_validation_session(2).unwrap();
 
         assert!(matches!(
             image.acquire(key),
