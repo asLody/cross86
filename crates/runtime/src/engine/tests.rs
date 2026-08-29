@@ -481,19 +481,6 @@ struct ArtifactBackend {
     state: Arc<ArtifactState>,
 }
 
-#[derive(Debug)]
-struct TestArtifactExport(code_cache::PortableArtifact);
-
-impl ArtifactExport for TestArtifactExport {
-    fn estimated_len(&self) -> usize {
-        self.0.transport_len().unwrap_or(usize::MAX)
-    }
-
-    fn finish(self: Box<Self>) -> Option<code_cache::PortableArtifact> {
-        Some(self.0)
-    }
-}
-
 impl ArtifactBackend {
     fn output(&self, guest_start: u64) -> MockOutput {
         let guest_end = if self.state.invalid_output.load(Ordering::Relaxed) {
@@ -579,7 +566,7 @@ impl Compiler for ArtifactBackend {
             guest_code: guest_code.to_vec(),
         };
         artifact.transport_len()?;
-        Some(Box::new(TestArtifactExport(artifact)))
+        Some(Box::new(artifact))
     }
 
     fn decode_cache_artifact(&self, artifact: &[u8], image: CodeImage) -> Option<Self::Output> {

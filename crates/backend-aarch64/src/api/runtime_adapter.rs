@@ -1,6 +1,6 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use code_cache::{GuestCodeRange, PortableArtifact};
 use core::mem;
 use runtime::artifact_cache::{ArtifactExport, ArtifactRequirements};
@@ -19,35 +19,6 @@ use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
 use crate::exception::ExceptionMetadata;
 use crate::recovery::RecoveryMetadata;
-
-#[derive(Debug)]
-struct Aarch64ArtifactExport {
-    backend: code_cache::Aarch64Artifact,
-    guest_code: Vec<GuestCodeRange>,
-}
-
-impl ArtifactExport for Aarch64ArtifactExport {
-    fn estimated_len(&self) -> usize {
-        self.backend
-            .code_words
-            .len()
-            .saturating_mul(core::mem::size_of::<u32>())
-            .saturating_add(
-                self.guest_code
-                    .iter()
-                    .map(|range| range.bytes.len())
-                    .sum::<usize>(),
-            )
-    }
-
-    fn finish(self: Box<Self>) -> Option<PortableArtifact> {
-        let export = *self;
-        Some(PortableArtifact {
-            guest_code: export.guest_code,
-            backend: export.backend,
-        })
-    }
-}
 
 impl Compiler for Aarch64Backend {
     type Error = BackendError;
@@ -95,9 +66,9 @@ impl Compiler for Aarch64Backend {
         image: CodeImage,
         guest_code: &[GuestCodeRange],
     ) -> Option<Box<dyn ArtifactExport>> {
-        Some(Box::new(Aarch64ArtifactExport {
-            backend: output.cache_artifact(image).ok()?,
+        Some(Box::new(PortableArtifact {
             guest_code: guest_code.to_vec(),
+            backend: output.cache_artifact(image).ok()?,
         }))
     }
 

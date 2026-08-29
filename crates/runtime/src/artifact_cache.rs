@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::{fmt::Debug, num::NonZeroU64};
+use core::{fmt::Debug, mem::size_of, num::NonZeroU64};
 
 use code_cache::{ArtifactKey, Digest, PortableArtifact, RelocationBases};
 
@@ -41,6 +41,25 @@ pub struct ArtifactRequirements {
 pub trait ArtifactExport: Debug + Send {
     fn estimated_len(&self) -> usize;
     fn finish(self: Box<Self>) -> Option<PortableArtifact>;
+}
+
+impl ArtifactExport for PortableArtifact {
+    fn estimated_len(&self) -> usize {
+        self.backend
+            .code_words
+            .len()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(
+                self.guest_code
+                    .iter()
+                    .map(|range| range.bytes.len())
+                    .sum::<usize>(),
+            )
+    }
+
+    fn finish(self: Box<Self>) -> Option<PortableArtifact> {
+        Some(*self)
+    }
 }
 
 impl ArtifactRequirements {
