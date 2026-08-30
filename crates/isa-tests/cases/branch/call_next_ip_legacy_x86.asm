@@ -4,6 +4,8 @@
 @guest_mode x86
 
 [init.reg]
+; Near rel16 targets truncate EIP to 16 bits.
+rip = 0x4000
 rsp = 0x10001000
 
 [init.map]
