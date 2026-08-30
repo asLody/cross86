@@ -11084,7 +11084,7 @@ pub fn fault_undefined_flags_mask_for_request_rip(
     )?;
     let prefix_len = instructions
         .iter()
-        .position(|inst| inst.ip() >= fault_rip)
+        .position(|inst| inst.ip() <= fault_rip && fault_rip < inst.next_ip())
         .unwrap_or(instructions.len());
     analyze_program_flags(&instructions[..prefix_len])
 }
@@ -11121,7 +11121,9 @@ fn analyze_program_flags(instructions: &[Instruction]) -> Option<u64> {
 
     for inst in instructions {
         let read = inst.rflags_read() & tracked_flag_bits();
-        if read & tainted != 0 {
+        let writes_flags_to_memory =
+            matches!(inst.code(), Code::Pushfw | Code::Pushfd | Code::Pushfq);
+        if read & tainted != 0 || (writes_flags_to_memory && tainted != 0) {
             return None;
         }
 
@@ -11168,7 +11170,47 @@ fn instruction_undefined_flags(inst: &Instruction) -> u32 {
     if inst.mnemonic() == Mnemonic::Imul && inst.op_count() >= 2 {
         undefined &= !RflagsBits::PF;
     }
+    if matches!(
+        inst.mnemonic(),
+        Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Shld | Mnemonic::Shrd
+    ) {
+        let count = literal_shift_count(inst);
+        if count != Some(0) {
+            undefined |= RflagsBits::AF;
+        }
+        if count.is_some_and(|count| count > 1) {
+            undefined |= RflagsBits::OF;
+        }
+    }
     undefined
+}
+
+fn literal_shift_count(inst: &Instruction) -> Option<u8> {
+    if has_variable_count_shift_rotate(inst)
+        || !matches!(
+            inst.mnemonic(),
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Shld | Mnemonic::Shrd
+        )
+    {
+        return None;
+    }
+
+    let mask = if matches!(
+        inst.code(),
+        Code::Shl_rm64_1
+            | Code::Shl_rm64_imm8
+            | Code::Shr_rm64_1
+            | Code::Shr_rm64_imm8
+            | Code::Sar_rm64_1
+            | Code::Sar_rm64_imm8
+            | Code::Shld_rm64_r64_imm8
+            | Code::Shrd_rm64_r64_imm8
+    ) {
+        0x3f
+    } else {
+        0x1f
+    };
+    Some(inst.immediate8() & mask)
 }
 
 fn selector_query_undefined_flags(code: Code) -> u32 {
@@ -20639,6 +20681,9 @@ mod tests {
         assert_ne!(mask & rflags_bits_to_mask(RflagsBits::ZF), 0);
         assert_ne!(mask & rflags_bits_to_mask(RflagsBits::SF), 0);
         assert_eq!(mask & rflags_bits_to_mask(RflagsBits::PF), 0);
+
+        let mul = Instruction::with1(Code::Mul_rm64, Register::R11).expect("mul r11");
+        assert!(analyze_program_flags(&[mul, pushf]).is_none());
     }
 
     #[test]
@@ -20670,13 +20715,39 @@ mod tests {
         let shift = Instruction::with2(Code::Shl_rm64_CL, Register::RSI, Register::CL)
             .expect("shl rsi, cl");
         let undefined = instruction_undefined_flags(&shift);
+        let fixed = Instruction::with2(Code::Sar_rm64_1, Register::RAX, 1_i32).expect("sar rax, 1");
 
         assert_ne!(undefined & RflagsBits::AF, 0);
         assert_ne!(undefined & RflagsBits::OF, 0);
+        assert_ne!(instruction_undefined_flags(&fixed) & RflagsBits::AF, 0);
+        let wide_count = decode_program_for_mode(
+            GuestMode::X86_64,
+            &[0x41, 0xc1, 0xe9, 0x1f, 0x41, 0x0f, 0xb6, 0xc1, 0xc3],
+        )
+        .expect("shr; movzx; ret");
+        assert_ne!(
+            analyze_program_flags(&wide_count).expect("wide-count flag mask")
+                & rflags_bits_to_mask(RflagsBits::OF),
+            0
+        );
         assert_eq!(
             analyze_program_flags(&[shift]).expect("runtime-count shift mask"),
             rflags_bits_to_mask(undefined)
         );
+    }
+
+    #[test]
+    fn fault_outside_request_uses_completed_flag_writes() {
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            ..TestRequest::default()
+        };
+        let program = [0x48, 0xd1, 0xf8, 0xc3]; // sar rax, 1; ret
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+        request.code_len = program.len() as u16;
+
+        let mask = fault_undefined_flags_mask_for_request_rip(&request, 0).expect("flag mask");
+        assert_ne!(mask & rflags_bits_to_mask(RflagsBits::AF), 0);
     }
 
     #[test]
