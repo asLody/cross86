@@ -1689,12 +1689,11 @@ fn return_uses_inline_shadow_stack_fast_path() {
     );
 
     assert_eq!(empty_fallback, mismatch_fallback);
-    assert_eq!(output.code_words()[empty_fallback], end_load);
     let fallback = &output.code_words()[empty_fallback..];
-    assert_eq!(fallback[1], enc::orr_shifted(1, transfer, 31, target, 0, 0));
-    assert_eq!(fallback[2], enc::movz(1, 30, 0x1000, 0));
+    assert_eq!(fallback[0], enc::orr_shifted(1, transfer, 31, target, 0, 0));
+    assert_eq!(fallback[1], enc::movz(1, 30, 0x1000, 0));
     assert_eq!(
-        fallback[3],
+        fallback[2],
         enc::ldr_uoff(
             1,
             scratch,
@@ -1702,7 +1701,11 @@ fn return_uses_inline_shadow_stack_fast_path() {
             (GuestContextLayout::JIT_RETURN_CACHE_ENTRY / 8) as u32,
         )
     );
-    assert_eq!(fallback[4], enc::br(scratch));
+    assert_eq!(fallback[3], enc::br(scratch));
+
+    let stubs = super::RuntimeStubs::new(HostFeatures::empty());
+    let shared = (stubs.return_cache_entry(0) / 4) as usize;
+    assert_eq!(stubs.words()[shared], end_load);
 }
 
 #[test]
