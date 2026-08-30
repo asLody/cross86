@@ -1691,20 +1691,10 @@ fn return_uses_inline_shadow_stack_fast_path() {
     assert_eq!(empty_fallback, mismatch_fallback);
     assert_eq!(output.code_words()[empty_fallback], end_load);
     let fallback = &output.code_words()[empty_fallback..];
-    let codegen_result = u32::from(JIT_ABI.codegen.result);
-    let guest_rsp = u32::from(JIT_ABI.guest.gprs[4]);
     assert_eq!(fallback[1], enc::orr_shifted(1, transfer, 31, target, 0, 0));
-    assert_eq!(
-        fallback[2],
-        enc::orr_shifted(1, codegen_result, 31, guest_rsp, 0, 0)
-    );
+    assert_eq!(fallback[2], enc::movz(1, 30, 0x1000, 0));
     assert_eq!(
         fallback[3],
-        enc::sub_imm(1, codegen_result, codegen_result, 8, 0)
-    );
-    assert_eq!(fallback[4], enc::movz(1, 30, 0x1000, 0));
-    assert_eq!(
-        fallback[5],
         enc::ldr_uoff(
             1,
             scratch,
@@ -1712,7 +1702,7 @@ fn return_uses_inline_shadow_stack_fast_path() {
             (GuestContextLayout::JIT_RETURN_CACHE_ENTRY / 8) as u32,
         )
     );
-    assert_eq!(fallback[6], enc::br(scratch));
+    assert_eq!(fallback[4], enc::br(scratch));
 }
 
 #[test]

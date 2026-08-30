@@ -515,17 +515,20 @@ impl<'a> ExitEmitter<'a> {
             scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
         ));
         let (source_rip, stack_increment) = return_miss_details(exit, self.decoded)?;
-        self.words.push(enc::orr_shifted(
-            1,
-            TRANSFER_VALUE.into(),
-            31,
-            target.index().into(),
-            0,
-            0,
-        ));
-        emit_old_return_rsp(self.words, CODEGEN_RESULT, stack_increment);
-        self.address_relocations.emit(self.words, 30, source_rip)?;
-        emit_shared_tail(self.words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY)?;
+        if stack_increment == 8 {
+            self.words.push(enc::orr_shifted(
+                1,
+                TRANSFER_VALUE.into(),
+                31,
+                target.index().into(),
+                0,
+                0,
+            ));
+            self.address_relocations.emit(self.words, 30, source_rip)?;
+            emit_shared_tail(self.words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY)?;
+        } else {
+            emit_cache(self.words, exit, self.decoded, self.address_relocations)?;
+        }
         hot.set(
             empty,
             enc::cbz(
@@ -1641,6 +1644,7 @@ fn emit_cache(
 
 fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
     emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_old_return_rsp(words, CODEGEN_RESULT, 8);
     emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
     emit_cache_miss_tail(words, ExitReason::Return)
 }
