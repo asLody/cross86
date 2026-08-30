@@ -1673,6 +1673,23 @@ fn return_uses_inline_shadow_stack_fast_path() {
     );
     assert_eq!(words[4] & 0xff00_001f, enc::cbnz(1, scratch, 0));
     assert_eq!(words[5], enc::br(transfer));
+
+    let branch_target = |site: usize, word: u32| {
+        let delta = ((word as i32) << 8) >> 13;
+        site.checked_add_signed(delta as isize)
+            .unwrap_or_else(|| panic!("RET miss branch target is invalid"))
+    };
+    let empty_fallback = branch_target(start + 2, words[2]);
+    let mismatch_fallback = branch_target(start + 4, words[4]);
+    let end_load = enc::ldr_uoff(
+        1,
+        u32::from(JIT_ABI.shadow_stack),
+        u32::from(JIT_ABI.context),
+        (GuestContextLayout::CALLRET_STACK_END / 8) as u32,
+    );
+
+    assert_eq!(empty_fallback, mismatch_fallback);
+    assert_eq!(output.code_words()[empty_fallback], end_load);
 }
 
 #[test]

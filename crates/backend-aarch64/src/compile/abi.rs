@@ -508,6 +508,12 @@ impl<'a> ExitEmitter<'a> {
         }
 
         let fallback = self.words.len();
+        self.words.push(enc::ldr_uoff(
+            1,
+            CALLRET_SP.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+        ));
         emit_cache(self.words, exit, self.decoded, self.address_relocations)?;
         hot.set(
             empty,
