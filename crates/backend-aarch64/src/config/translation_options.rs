@@ -349,6 +349,26 @@ impl TranslationOptions {
         visit("pause_mode", self.pause_mode.reflect_name());
         visit("x87_precision", self.x87_precision.reflect_name());
         visit(
+            "precise_faults",
+            if self.semantics.precise_faults {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        visit(
+            "reproduce_imul_parity",
+            if self.semantics.reproduce_imul_parity {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        visit(
+            "x87_exceptions",
+            self.semantics.x87_exceptions.reflect_name(),
+        );
+        visit(
             "software_interrupt_abi",
             self.guest_abi.software_interrupt.reflect_name(),
         );

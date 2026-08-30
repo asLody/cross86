@@ -485,6 +485,16 @@ pub fn default_profile_specs() -> Vec<ProfileSpec> {
             },
             host_features: host,
         },
+        ProfileSpec {
+            id: "performance",
+            options: TranslationOptions {
+                tso_mode: TsoMode::AcqRel,
+                strict_simd_alignment: true,
+                semantics: SemanticPolicy::performance(),
+                ..TranslationOptions::default()
+            },
+            host_features: host,
+        },
     ]
 }
 
