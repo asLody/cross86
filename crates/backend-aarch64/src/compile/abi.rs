@@ -514,7 +514,18 @@ impl<'a> ExitEmitter<'a> {
             STATE_BASE.into(),
             scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
         ));
-        emit_cache(self.words, exit, self.decoded, self.address_relocations)?;
+        let (source_rip, stack_increment) = return_miss_details(exit, self.decoded)?;
+        self.words.push(enc::orr_shifted(
+            1,
+            TRANSFER_VALUE.into(),
+            31,
+            target.index().into(),
+            0,
+            0,
+        ));
+        emit_old_return_rsp(self.words, CODEGEN_RESULT, stack_increment);
+        self.address_relocations.emit(self.words, 30, source_rip)?;
+        emit_shared_tail(self.words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY)?;
         hot.set(
             empty,
             enc::cbz(
@@ -749,6 +760,7 @@ pub(crate) struct RuntimeStubs {
     dispatch_offset: u32,
     native_exit_offset: u32,
     native_leaf_return_offset: u32,
+    return_cache_offset: u32,
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
@@ -846,6 +858,10 @@ impl RuntimeStubs {
         }
         #[cfg(not(target_arch = "arm64ec"))]
         words.push(enc::brk(0));
+        let return_cache_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_return_cache_entry(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
@@ -909,6 +925,7 @@ impl RuntimeStubs {
             dispatch_offset,
             native_exit_offset,
             native_leaf_return_offset,
+            return_cache_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             call_miss_offset: byte_offset(miss_veneers[1].1)
@@ -939,6 +956,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn native_leaf_return_entry(&self, base: u64) -> u64 {
         base + self.native_leaf_return_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn return_cache_entry(&self, base: u64) -> u64 {
+        base + self.return_cache_offset as u64
     }
 
     #[inline]
@@ -1617,6 +1639,12 @@ fn emit_cache(
     emit_cache_miss(words, exit, decoded, address_relocations)
 }
 
+fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
+    emit_cache_miss_tail(words, ExitReason::Return)
+}
+
 fn emit_cache_miss(
     words: &mut Vec<u32>,
     exit: CompiledExit,
@@ -1657,7 +1685,11 @@ fn emit_cache_miss(
             scaled_offset(GuestContextLayout::RIP, 8)?,
         ));
     }
-    let entry = match exit.reason() {
+    emit_cache_miss_tail(words, exit.reason())
+}
+
+fn emit_cache_miss_tail(words: &mut Vec<u32>, reason: ExitReason) -> Result<(), BackendError> {
+    let entry = match reason {
         ExitReason::Indirect => GuestContextLayout::JIT_INDIRECT_MISS_ENTRY,
         ExitReason::Call => GuestContextLayout::JIT_CALL_MISS_ENTRY,
         ExitReason::Return => GuestContextLayout::JIT_RETURN_MISS_ENTRY,
@@ -1688,15 +1720,10 @@ fn emit_cache_miss(
         words.push(enc::movz(
             0,
             CACHE_ADDR.into(),
-            u32::from(exit.reason() == ExitReason::Return),
+            u32::from(reason == ExitReason::Return),
             0,
         ));
-        words.push(enc::movz(
-            1,
-            30,
-            u32::from(exit.reason() == ExitReason::Call),
-            0,
-        ));
+        words.push(enc::movz(1, 30, u32::from(reason == ExitReason::Call), 0));
         words.push(enc::br(ABI_SCRATCH.into()));
         let fallback = words.len();
         words[no_dynamic] = enc::cbz(1, ABI_SCRATCH.into(), branch19_delta(no_dynamic, fallback)?);
@@ -1712,6 +1739,16 @@ fn emit_return_miss_record(
     target: Gpr,
     address_relocations: &mut AddressRelocations,
 ) -> Result<(), BackendError> {
+    let (source_rip, stack_increment) = return_miss_details(exit, decoded)?;
+    emit_old_return_rsp(words, CODEGEN_RESULT, stack_increment);
+    address_relocations.emit(words, ABI_SCRATCH, source_rip)?;
+    emit_return_miss_values(words, ABI_SCRATCH, target.index(), CODEGEN_RESULT)
+}
+
+fn return_miss_details(
+    exit: CompiledExit,
+    decoded: &DecodedSuperBlock,
+) -> Result<(u64, u64), BackendError> {
     let source_rip = exit.guest_ip().ok_or(BackendError::EmptyBlock)?;
     let instruction = decoded
         .instruction(source_rip)
@@ -1722,25 +1759,14 @@ fn emit_return_miss_record(
     };
     let stack_increment = x86_lifter::near_return_stack_increment(mode, instruction)
         .ok_or(BackendError::EmptyBlock)?;
+    Ok((source_rip, stack_increment))
+}
 
-    address_relocations.emit(words, ABI_SCRATCH, source_rip)?;
-    words.push(enc::str_uoff(
-        1,
-        ABI_SCRATCH.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
-    ));
-    words.push(enc::str_uoff(
-        1,
-        target.index().into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::EXIT_ARG0, 8)?,
-    ));
-
+fn emit_old_return_rsp(words: &mut Vec<u32>, destination: u8, stack_increment: u64) {
     let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
     words.push(enc::orr_shifted(
         1,
-        ABI_SCRATCH.into(),
+        destination.into(),
         31,
         guest_rsp.into(),
         0,
@@ -1751,16 +1777,36 @@ fn emit_return_miss_record(
         let step = remaining.min(4095);
         words.push(enc::sub_imm(
             1,
-            ABI_SCRATCH.into(),
-            ABI_SCRATCH.into(),
+            destination.into(),
+            destination.into(),
             step as u32,
             0,
         ));
         remaining -= step;
     }
+}
+
+fn emit_return_miss_values(
+    words: &mut Vec<u32>,
+    source_rip: u8,
+    target: u8,
+    old_rsp: u8,
+) -> Result<(), BackendError> {
     words.push(enc::str_uoff(
         1,
-        ABI_SCRATCH.into(),
+        source_rip.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_RIP, 8)?,
+    ));
+    words.push(enc::str_uoff(
+        1,
+        target.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::EXIT_ARG0, 8)?,
+    ));
+    words.push(enc::str_uoff(
+        1,
+        old_rsp.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::EXIT_ARG1, 8)?,
     ));

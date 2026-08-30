@@ -66,6 +66,7 @@ pub struct BackendState {
     /// Chained host entry for `callback_fast_rip`.
     pub callback_fast_host: u64,
     pub atomic_helper_arg2: u64,
+    pub jit_return_cache_entry: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -385,6 +386,7 @@ impl GuestContext {
         self.backend.callback_fast_rip = 0;
         self.backend.callback_fast_host = 0;
         self.backend.atomic_helper_arg2 = 0;
+        self.backend.jit_return_cache_entry = 0;
     }
 
     /// Replace the guest MXCSR image and keep the derived unmasked-exception
@@ -524,6 +526,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, helper_call_entry);
     pub const JIT_NATIVE_LEAF_RETURN_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
+    pub const JIT_RETURN_CACHE_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, jit_return_cache_entry);
     pub const CALLBACK_FAST_RIP: usize =
         Self::BACKEND + offset_of!(BackendState, callback_fast_rip);
     pub const CALLBACK_FAST_HOST: usize =
@@ -698,9 +702,11 @@ mod tests {
         let mut ctx = GuestContext::default();
         ctx.backend.callback_fast_rip = 1;
         ctx.backend.callback_fast_host = 2;
+        ctx.backend.jit_return_cache_entry = 3;
         ctx.clear_runtime_bindings();
         assert_eq!(ctx.backend.callback_fast_rip, 0);
         assert_eq!(ctx.backend.callback_fast_host, 0);
+        assert_eq!(ctx.backend.jit_return_cache_entry, 0);
     }
 
     #[test]
