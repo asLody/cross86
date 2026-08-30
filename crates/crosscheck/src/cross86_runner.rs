@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use backend_aarch64::{
-    Aarch64Backend, FpAccuracy, RegisterConstraints, TranslationOptions, TsoMode,
+    Aarch64Backend, RegisterConstraints, TranslationOptions, TsoMode,
     cpuid::{CpuidTable, cross86_cpuid_helper},
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig, CodeHeapPlatform};
@@ -73,7 +73,6 @@ pub struct Cross86RunnerOptions {
     pub block_budget: BlockBudget,
     pub block_link_enabled: bool,
     pub tso_mode: TsoMode,
-    pub fp_accuracy: FpAccuracy,
     pub strict_simd_alignment: bool,
     pub register_constraints: RegisterConstraints,
 }
@@ -84,7 +83,6 @@ impl Default for Cross86RunnerOptions {
             block_budget: BlockBudget::DEFAULT,
             block_link_enabled: true,
             tso_mode: TsoMode::Relaxed,
-            fp_accuracy: FpAccuracy::Exact,
             strict_simd_alignment: true,
             register_constraints: RegisterConstraints::NONE,
         }
@@ -123,7 +121,6 @@ impl Cross86Runner {
         let host_features = isa_tests::detect::detect_host_features();
         let options = TranslationOptions {
             tso_mode: runner_options.tso_mode,
-            fp_accuracy: runner_options.fp_accuracy,
             strict_simd_alignment: runner_options.strict_simd_alignment,
             semantics: backend_aarch64::SemanticPolicy::precise(),
             ..TranslationOptions::default()
@@ -1382,30 +1379,11 @@ mod tests {
     use crate::compare;
     use crate::generate::{self, guest_rsp};
     use crate::state::{GPR_COUNT, MemoryLayout, STACK_WINDOW_SIZE, TestRequest, TestResponse};
-    use backend_aarch64::{FpAccuracy, TscClock, cpuid::CpuidTable};
+    use backend_aarch64::{TscClock, cpuid::CpuidTable};
     use runtime::code::BlockBudget;
     use runtime::context::Gpr;
     use runtime::fault::TrapVector;
     use runtime::frontend::GuestMode;
-
-    fn run_cross86_exact(request: &TestRequest) -> Result<TestResponse, Cross86Error> {
-        Cross86Runner::new_with_options(
-            request.guest_mode,
-            Cross86RunnerOptions {
-                fp_accuracy: FpAccuracy::Exact,
-                ..Cross86RunnerOptions::default()
-            },
-        )?
-        .run(request)
-    }
-
-    #[test]
-    fn differential_runner_defaults_to_exact_fp_semantics() {
-        assert_eq!(
-            Cross86RunnerOptions::default().fp_accuracy,
-            FpAccuracy::Exact
-        );
-    }
 
     fn live_wide_hazard_request(program: &[u8]) -> TestRequest {
         let mem_base = crate::generate::TEST_MEM_BASE_X64;
@@ -1570,155 +1548,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_vcvttpd2dq_accumulates_invalid_and_precision_across_lanes() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x1F80,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.xmm[2] = pack_f64x2([f64::NAN, 2_147_483_648.0]);
-        request.ymm_hi[2] = pack_f64x2([-2_147_483_649.0, 42.5]);
-        request.code_bytes[..4].copy_from_slice(&[0xC5, 0xFD, 0xE6, 0xC2]);
-        request.code_len = 4;
-        request.instruction_starts[0] = 1;
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(!response.faulted);
-        assert_eq!(response.mxcsr & 0x3F, 0x21);
-    }
-
-    #[test]
-    fn exact_vcmptrueps_accumulates_invalid_and_denormal_inputs() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x1F80,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.xmm[1] = pack_f32x4([f32::from_bits(0x7f80_0001), f32::from_bits(1), 1.0, 2.0]);
-        request.xmm[2] = pack_f32x4([3.0, 4.0, 5.0, 6.0]);
-        request.code_bytes[..5].copy_from_slice(&[0xC5, 0xF0, 0xC2, 0xC2, 0x0F]);
-        request.code_len = 5;
-        request.instruction_starts[0] = 1;
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(!response.faulted);
-        assert_eq!(response.mxcsr & 0x3F, 0x03);
-    }
-
-    #[test]
-    fn exact_vdppd_masked_destination_retains_precision_status() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x1F80,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.xmm[1] = pack_u64x2([0x88e1_fed7_2c05_126b, 0xd029_061f_744d_5ab3]);
-        request.xmm[2] = pack_u64x2([0x59b6_8fe4_fdca_2338, 0xe1fe_d72c_0512_6b40]);
-        request.code_bytes[..6].copy_from_slice(&[0xC4, 0xE3, 0x71, 0x41, 0xC2, 0xE4]);
-        request.code_len = 6;
-        request.instruction_starts[0] = 1;
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(!response.faulted);
-        assert_eq!(response.mxcsr & 0x3F, 0x20);
-        assert_eq!(response.xmm[0], [0; 16]);
-    }
-
-    #[test]
-    fn exact_vfnmadd213ps_prioritizes_invalid_across_ymm_halves() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x1F00,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.xmm[0] = pack_u64x2([0x7f7f_ffff_3f80_0000, 0]);
-        request.xmm[1] = pack_u64x2([0x7f7f_ffff_7f80_0001, 0]);
-        let initial_xmm0 = request.xmm[0];
-        let initial_ymm0 = request.ymm_hi[0];
-        request.code_bytes[..5].copy_from_slice(&[0xC4, 0xE2, 0x75, 0xAC, 0xC2]);
-        request.code_len = 5;
-        request.instruction_starts[0] = 1;
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(response.faulted);
-        assert_eq!(response.fault_signal, 8);
-        assert_eq!(response.mxcsr & 0x3F, 0x01);
-        assert_eq!(response.xmm[0], initial_xmm0);
-        assert_eq!(response.ymm_hi[0], initial_ymm0);
-    }
-
-    #[test]
-    fn exact_vcvttpd2dq_prioritizes_unmasked_invalid_over_precision() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x1F00,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.xmm[2] = pack_f64x2([f64::NAN, 2_147_483_648.0]);
-        request.ymm_hi[2] = pack_f64x2([-2_147_483_649.0, 42.5]);
-        request.code_bytes[..4].copy_from_slice(&[0xC5, 0xFD, 0xE6, 0xC2]);
-        request.code_len = 4;
-        request.instruction_starts[0] = 1;
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(response.faulted);
-        assert_eq!(response.fault_signal, 8);
-        assert_eq!(response.mxcsr & 0x3F, 0x01);
-    }
-
-    #[test]
-    fn exact_vcvtpd2dq_unmasked_invalid_preserves_prior_arithmetic_flags() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x1F00,
-            rflags: 0x202,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.gpr[8] = 0x8000_0000_0000_0000;
-        request.gpr[9] = 0;
-        request.xmm[2] = pack_f64x2([f64::NAN, 2_147_483_648.0]);
-        request.ymm_hi[2] = pack_f64x2([-2_147_483_649.0, 42.5]);
-        // adc r8, r9 ; vcvtpd2dq xmm0, ymm2
-        request.code_bytes[..7].copy_from_slice(&[0x4d, 0x13, 0xc1, 0xc5, 0xff, 0xe6, 0xc2]);
-        request.code_len = 7;
-        request.instruction_starts[0] = 1;
-        request.instruction_starts[3] = 1;
-
-        let runner = super::Cross86Runner::new(GuestMode::X86_64).expect("runner");
-        for mode in [
-            super::Cross86ExecutionMode::Normal,
-            super::Cross86ExecutionMode::SingleStep,
-        ] {
-            let response = runner
-                .run_with_mode(&request, mode)
-                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
-            assert!(response.faulted, "{mode:?} should raise #XM");
-            assert_eq!(response.fault_signal, 8, "{mode:?} signal");
-            assert_eq!(response.fault_trap, TrapVector::Xm as u8, "{mode:?} trap");
-            assert_eq!(response.gpr[8], 0x8000_0000_0000_0000, "{mode:?} R8");
-            // ADC of 1<<63 + 0: CF=0 SF=1 ZF=0 OF=0 PF=1.
-            assert_eq!(
-                response.rflags & 0x8c5,
-                0x084,
-                "{mode:?} must keep ADC flags, got {:#x}",
-                response.rflags
-            );
-        }
-    }
-
-    #[test]
     fn constrained_oob_store_after_live_chain_recovers_as_guest_fault() {
         let _guard = cross86_test_guard();
         let mem_base = crate::generate::TEST_MEM_BASE_X64;
@@ -1805,42 +1634,6 @@ mod tests {
         assert!(!response.faulted);
         assert_eq!(response.gpr[0], 1_u64 << 63);
         assert_eq!(response.gpr[2], 0);
-    }
-
-    #[test]
-    fn exact_fp_entry_preserves_pending_mxcsr_status() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x0000_2c56,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.xmm[0] = [
-            0xd9, 0xdc, 0xfa, 0x94, 0x8e, 0x95, 0x2e, 0x1e, 0xbb, 0xae, 0xfc, 0xc3, 0xfd, 0x12,
-            0xf8, 0xe7,
-        ];
-        request.xmm[1] = [
-            0x24, 0x63, 0xd7, 0x03, 0x9f, 0x9b, 0x6b, 0xe9, 0xf1, 0x2e, 0x19, 0x53, 0xa1, 0xb1,
-            0x4a, 0x60,
-        ];
-        request.code_bytes[..3].copy_from_slice(&[0x0f, 0x5e, 0xc1]); // divps xmm0, xmm1
-        request.code_len = 3;
-        request.instruction_starts[0] = 1;
-
-        let runner = Cross86Runner::new_with_options(
-            GuestMode::X86_64,
-            Cross86RunnerOptions {
-                fp_accuracy: FpAccuracy::Exact,
-                ..Cross86RunnerOptions::default()
-            },
-        )
-        .expect("runner");
-        let response = runner.run(&request).expect("execution");
-
-        assert!(response.faulted);
-        assert_eq!(response.fault_signal, isa_tests::linux_exception::SIGFPE);
-        assert_eq!(response.fault_trap, TrapVector::Xm as u8);
     }
 
     #[test]
@@ -3442,122 +3235,6 @@ mod tests {
     }
 
     #[test]
-    fn run_cross86_vcvtpd2dq_invalid_lanes_preserve_precision_flag_state() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x0000_38DC,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.code_bytes[..4].copy_from_slice(&[0xC5, 0xFB, 0xE6, 0xC0]);
-        request.code_len = 4;
-        request.instruction_starts[0] = 1;
-        request.xmm[0] = pack_u64x2([0xC2E0_BA5D_48D0_54F8, 0x4CFC_353B_F9C0_CEAE]);
-        request.ymm_hi[0] = [0xA5; 16];
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(!response.faulted);
-        assert_eq!(
-            response.final_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64) + 4
-        );
-        assert_eq!(
-            response.xmm[0],
-            pack_u32x4([0x8000_0000, 0x8000_0000, 0, 0])
-        );
-        assert_eq!(response.ymm_hi[0], [0; 16]);
-        assert_eq!(response.mxcsr, 0x0000_38DD);
-    }
-
-    #[test]
-    fn run_cross86_cvttpd2dq_invalid_lane_suppresses_precision_status() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            rflags: 0x0000_0000_0000_0AC7,
-            mxcsr: 0x0000_D35F,
-            ..TestRequest::default()
-        };
-        request.gpr = [
-            0x2C38_C4AC_54D3_6589,
-            0x7C5B_3AD9_4FD4_2137,
-            0xA510_1768_46E3_99BE,
-            0xEED9_07AB_9A59_6A43,
-            guest_rsp(request.guest_mode),
-            0x12EB_D1AE_949B_A234,
-            0xA1AC_B6F3_361A_BC7F,
-            0x4B83_19C2_2C6C_567A,
-            0x11DD_DE42_DC5B_41EC,
-            0xDFEF_3B24_CE18_1BCC,
-            0x2C50_F277_6F10_8FFE,
-            0x2514_3EE4_756C_BE35,
-            0xAFA7_A841_4277_B608,
-            0x0C88_34B0_7C61_9086,
-            0x6ED0_4A94_81C6_A1D8,
-            0x620B_61DB_9610_73FC,
-        ];
-        request.code_bytes[..4].copy_from_slice(&[0x66, 0x0F, 0xE6, 0xC1]);
-        request.code_len = 4;
-        request.instruction_starts[0] = 1;
-        request.xmm[0] = pack_u64x2([0xE9E5_5C52_08DB_3CBF, 0xB4E1_5D67_0A08_F79D]);
-        request.xmm[1] = pack_u64x2([0x27F1_2403_F366_8B96, 0xECE0_26B2_3769_63AE]);
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(response.faulted);
-        assert_eq!(response.fault_signal, 8);
-        assert_eq!(
-            response.final_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(
-            response.fault_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(
-            response.xmm[0],
-            pack_u64x2([0xE9E5_5C52_08DB_3CBF, 0xB4E1_5D67_0A08_F79D])
-        );
-        assert_eq!(response.mxcsr, 0x0000_D35F);
-    }
-
-    #[test]
-    fn run_cross86_sqrtsd_delivers_pending_unmasked_exception_before_commit() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x0000_2056,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.code_bytes[..4].copy_from_slice(&[0xF2, 0x0F, 0x51, 0xC1]);
-        request.code_len = 4;
-        request.instruction_starts[0] = 1;
-        request.xmm[0] = pack_u64x2([0xAB16_D7D2_88D3_C16A, 0x3B9D_106C_60AA_5997]);
-        request.xmm[1] = pack_u64x2([0x3387_1048_D662_685D, 0x7470_5C4B_6A91_3FD8]);
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(response.faulted);
-        assert_eq!(response.fault_signal, 8);
-        assert_eq!(response.fault_trap, 19);
-        assert_eq!(response.fault_si_code, 3);
-        assert_eq!(
-            response.final_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(
-            response.fault_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(
-            response.fault_addr,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(response.xmm[0], request.xmm[0]);
-        assert_eq!(response.mxcsr, 0x0000_2076);
-    }
-
-    #[test]
     fn run_cross86_setle_keeps_packed_flags_live_across_all_terms() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {
@@ -3954,40 +3631,6 @@ mod tests {
             &(request.gpr[3] as u32).to_le_bytes()
         );
         assert_ne!(response.rflags & (1 << 6), 0, "ZF");
-    }
-
-    #[test]
-    fn run_cross86_vcvtpd2dq_invalid_lanes_unmasked_invalid_faults() {
-        let _guard = cross86_test_guard();
-        let mut request = TestRequest {
-            guest_mode: GuestMode::X86_64,
-            mxcsr: 0x0000_385C,
-            ..TestRequest::default()
-        };
-        request.gpr[4] = guest_rsp(request.guest_mode);
-        request.code_bytes[..4].copy_from_slice(&[0xC5, 0xFB, 0xE6, 0xC0]);
-        request.code_len = 4;
-        request.instruction_starts[0] = 1;
-        request.xmm[0] = pack_u64x2([0xC2E0_BA5D_48D0_54F8, 0x4CFC_353B_F9C0_CEAE]);
-        request.ymm_hi[0] = [0xA5; 16];
-
-        let response = run_cross86_exact(&request).expect("cross86 execution must succeed");
-        assert!(response.faulted);
-        assert_eq!(response.fault_signal, 8);
-        assert_eq!(
-            response.final_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(
-            response.fault_rip,
-            super::crosscheck_guest_rip(GuestMode::X86_64)
-        );
-        assert_eq!(
-            response.xmm[0],
-            pack_u64x2([0xC2E0_BA5D_48D0_54F8, 0x4CFC_353B_F9C0_CEAE])
-        );
-        assert_eq!(response.ymm_hi[0], [0xA5; 16]);
-        assert_eq!(response.mxcsr, 0x0000_385D);
     }
 
     #[test]

@@ -699,16 +699,12 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let operation =
             FpToIntOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
+        if !self.needed(result) {
+            return Ok(());
+        }
         let input = self.input_vector(input)?;
         if self.emitter.config.fp_exception_mask.is_none() {
-            let needed = self.needed(result);
-            let (dst, spill) = if needed {
-                self.output_vector(result)?
-            } else {
-                // The value is dead, but the conversion still accumulates
-                // architecturally visible MXCSR status in FPSR.
-                (self.vector_scratch.take()?, None)
-            };
+            let (dst, spill) = self.output_vector(result)?;
             let source = if dst == input {
                 let source = self.vector_scratch.take()?;
                 emit_move(self.writer(), source, input)?;
@@ -717,11 +713,7 @@ impl LowerCtx<'_, '_, '_> {
                 input
             };
             self.emit_vector_fp_to_signed(operation, dst, source)?;
-            return if needed {
-                self.finish_vector(dst, spill)
-            } else {
-                Ok(())
-            };
+            return self.finish_vector(dst, spill);
         }
 
         let value = self.vector_scratch.take()?;
@@ -741,6 +733,9 @@ impl LowerCtx<'_, '_, '_> {
             FpToIntOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         if operation.size() != FpSize::F64 {
             return Err(CompileError::InvalidInstruction(self.inst));
+        }
+        if !self.needed(result) {
+            return Ok(());
         }
         let lower = self.input_vector(lower)?;
         let upper = self.input_vector(upper)?;
@@ -770,22 +765,14 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let target =
             FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
+        if !self.needed(result) {
+            return Ok(());
+        }
         let input = self.input_vector(input)?;
         if self.emitter.config.fp_exception_mask.is_none() {
-            let needed = self.needed(result);
-            let (dst, spill) = if needed {
-                self.output_vector(result)?
-            } else {
-                // SCVTF can set FPSR.  Fast mode skips synchronous exception
-                // delivery, not the guest-visible sticky MXCSR status.
-                (self.vector_scratch.take()?, None)
-            };
+            let (dst, spill) = self.output_vector(result)?;
             self.emit_vector_signed_to_fp(target, dst, input)?;
-            return if needed {
-                self.finish_vector(dst, spill)
-            } else {
-                Ok(())
-            };
+            return self.finish_vector(dst, spill);
         }
 
         let value = self.vector_scratch.take()?;
@@ -804,6 +791,9 @@ impl LowerCtx<'_, '_, '_> {
             FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         if target != FpSize::F64 {
             return Err(CompileError::InvalidInstruction(self.inst));
+        }
+        if !self.needed(lower) && !self.needed(upper) {
+            return Ok(());
         }
         let input = self.input_vector(input)?;
         if self.emitter.config.fp_exception_mask.is_some() {
@@ -919,13 +909,6 @@ impl LowerCtx<'_, '_, '_> {
             FpRoundingMode::TowardZero => {
                 emit_move(self.writer(), rounded, input)?;
             }
-        }
-
-        if self.emitter.config.fp_exception_mask.is_none() {
-            jit!(self.writer();
-                fcvtzs V(dst.index()).s4, V(rounded.index()).s4
-            )?;
-            return Ok(());
         }
 
         let mask = self.vector_scratch.take()?;
@@ -1382,7 +1365,10 @@ impl LowerCtx<'_, '_, '_> {
         result: ValueId,
         emit: impl FnOnce(&mut CodeWriter<'_>, VectorRegister) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
-        if self.emitter.config.fp_exception_mask.is_none() && self.needed(result) {
+        if self.emitter.config.fp_exception_mask.is_none() {
+            if !self.needed(result) {
+                return Ok(());
+            }
             let (dst, spill) = self.output_vector(result)?;
             emit(self.writer(), dst)?;
             return self.finish_vector(dst, spill);

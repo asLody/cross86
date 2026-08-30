@@ -29,7 +29,7 @@ use runtime::ret_cache::{
     RET_CACHE_ENTRY_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_NATIVE_TARGET_TAG,
 };
 
-use crate::config::{FpAccuracy, HostFeatures, RegisterConstraints};
+use crate::config::{HostFeatures, RegisterConstraints};
 use crate::link::PendingLink;
 use crate::shared::abi::JIT_ABI;
 use crate::shared::error::BackendError;
@@ -998,7 +998,6 @@ impl RuntimeAbi {
 
     pub(super) fn compile_config(
         features: HostFeatures,
-        accuracy: FpAccuracy,
         x87_precision: crate::X87Precision,
         interrupt_polling: bool,
         string_fault_semantics: aarch64_codegen::StringFaultSemantics,
@@ -1072,13 +1071,6 @@ impl RuntimeAbi {
             .with_x87_precision(x87_precision)
             .with_indirect_exit_patch_words(INLINE_CACHE_PATCH_WORDS)
             .with_call_exit_patch_words(INLINE_CALL_PATCH_WORDS);
-        let config = if accuracy == FpAccuracy::Exact {
-            config.with_fp_exception_mask(aarch64_codegen::StateOffset::new(
-                GuestContextLayout::MXCSR_UNMASKED_FPSR as u32,
-            ))
-        } else {
-            config
-        };
         if interrupt_polling {
             config.with_interrupt_poll(aarch64_codegen::InterruptPoll::new(
                 aarch64_codegen::StateOffset::new(GuestContextLayout::INTERRUPT_DOORBELL as u32),
@@ -2585,54 +2577,28 @@ fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
                 bfxil X(fpcr), X(control), #6, #1
             )?;
         }
-        jit!(writer; msr S3_3_C4_C4_0, X(fpcr))?;
-        // FPSR carries the sticky x86 MXCSR status between independently
-        // compiled blocks. This is required in every accuracy mode: fast mode
-        // relaxes synchronous exception delivery, not architecturally visible
-        // status accumulation.
-        jit!(writer;
-            and W(fpcr), W(control), #1;
-            ubfx W(work), W(control), #2, #4;
-            orr W(fpcr), W(fpcr), W(work), lsl #1;
-            ubfx W(work), W(control), #1, #1;
-            orr W(fpcr), W(fpcr), W(work), lsl #7;
-            msr S3_3_C4_C4_1, X(fpcr)
-        )
+        jit!(writer; msr S3_3_C4_C4_0, X(fpcr))
     })
 }
 
 fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    let mxcsr = GuestContextLayout::MXCSR as i64;
-    let status = CODEGEN_RESULT;
-    let flags = CACHE_ADDR;
-    let current = ABI_SCRATCH;
-    append_jit(words, |writer| {
-        jit!(writer;
-            mrs X(status), S3_3_C4_C4_1
-        )
-    })?;
+    let fpcr = CODEGEN_RESULT;
+    let fpsr = CACHE_ADDR;
     if cfg!(target_arch = "arm64ec") {
         append_jit(words, |writer| {
             jit!(writer;
-                mrs X(flags), S3_3_C4_C4_0;
-                bfi X(status), X(flags), #32, #32;
-                str X(status), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]
+                mrs X(fpsr), S3_3_C4_C4_1;
+                mrs X(fpcr), S3_3_C4_C4_0;
+                bfi X(fpsr), X(fpcr), #32, #32;
+                str X(fpsr), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]
             )
         })?;
     }
     append_jit(words, |writer| {
         jit!(writer;
-            and W(flags), W(status), #1;
-            ubfx W(current), W(status), #1, #4;
-            orr W(flags), W(flags), W(current), lsl #2;
-            ubfx W(current), W(status), #7, #1;
-            orr W(flags), W(flags), W(current), lsl #1;
-            ldr W(current), [X(STATE_BASE), #mxcsr];
-            orr W(current), W(current), W(flags);
-            str W(current), [X(STATE_BASE), #mxcsr];
-            ldp X(flags), X(current), [sp, #HOST_FP_SAVE_OFFSET];
-            msr S3_3_C4_C4_0, X(flags);
-            msr S3_3_C4_C4_1, X(current)
+            ldp X(fpcr), X(fpsr), [sp, #HOST_FP_SAVE_OFFSET];
+            msr S3_3_C4_C4_0, X(fpcr);
+            msr S3_3_C4_C4_1, X(fpsr)
         )
     })
 }

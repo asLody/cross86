@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 const MAGIC: [u8; 8] = *b"C86TRACE";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 pub const FRAME_HEADER_BYTES: usize = 20;
 const HEADER_FRAME: u16 = 1;
 const UNIT_FRAME: u16 = 2;
@@ -36,7 +36,6 @@ pub struct BackendConfig {
     pub reserved_vectors: u32,
     pub tso_mode: u8,
     pub vector_tso_mode: u8,
-    pub fp_accuracy: u8,
     pub x87_precision: u8,
     pub pause_mode: u8,
     /// Legacy deterministic-execution bit retained for trace format compatibility.
@@ -464,7 +463,6 @@ fn encode_config(output: &mut Vec<u8>, config: BackendConfig) {
     put_u32(output, config.reserved_vectors);
     output.push(config.tso_mode);
     output.push(config.vector_tso_mode);
-    output.push(config.fp_accuracy);
     output.push(config.pause_mode);
     output.push(config.fixed_tsc.into());
     output.push(config.strict_simd_alignment.into());
@@ -494,7 +492,6 @@ fn decode_config(input: &mut Reader<'_>) -> Result<BackendConfig, DecodeError> {
         reserved_vectors: input.u32()?,
         tso_mode: input.u8()?,
         vector_tso_mode: input.u8()?,
-        fp_accuracy: input.u8()?,
         pause_mode: input.u8()?,
         fixed_tsc: input.boolean()?,
         strict_simd_alignment: input.boolean()?,

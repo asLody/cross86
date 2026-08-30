@@ -1,8 +1,7 @@
 use alloc::string::String;
 
 use backend_aarch64::{
-    FpAccuracy, PauseMode, TranslationOptions, TsoMode, VectorTsoMode, X87ExceptionMode,
-    X87Precision,
+    PauseMode, TranslationOptions, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision,
 };
 use runtime::code::{BlockBudget, CodeHeapConfig};
 use runtime::execution::EngineConfig;
@@ -127,9 +126,6 @@ pub struct TranslationOptionsPatch {
     /// Vector memory ordering policy.
     #[serde(deserialize_with = "named::optional")]
     pub vector_tso_mode: Option<VectorTsoMode>,
-    /// Floating-point compatibility policy.
-    #[serde(deserialize_with = "named::optional")]
-    pub fp_accuracy: Option<FpAccuracy>,
     /// Precision retained by x87 operations.
     #[serde(deserialize_with = "named::optional")]
     pub x87_precision: Option<X87Precision>,
@@ -149,7 +145,6 @@ impl TranslationOptionsPatch {
         assign(&mut options.tso_mode, self.tso_mode);
         assign(&mut options.use_hardware_tso, self.use_hardware_tso);
         assign(&mut options.vector_tso_mode, self.vector_tso_mode);
-        assign(&mut options.fp_accuracy, self.fp_accuracy);
         assign(&mut options.x87_precision, self.x87_precision);
         assign(&mut options.pause_mode, self.pause_mode);
         assign(
@@ -296,9 +291,7 @@ fn assign<T: Copy>(target: &mut T, value: Option<T>) {
 mod named {
     use alloc::string::String;
 
-    use backend_aarch64::{
-        FpAccuracy, PauseMode, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision,
-    };
+    use backend_aarch64::{PauseMode, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision};
     use serde::{Deserialize, Deserializer, de};
 
     pub(super) fn optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -338,7 +331,6 @@ mod named {
 
     named_value!(TsoMode, "Barriered, AcqRel, or Relaxed");
     named_value!(VectorTsoMode, "Relaxed or MatchTso");
-    named_value!(FpAccuracy, "Exact or Fast");
     named_value!(X87Precision, "Extended or Double");
     named_value!(PauseMode, "Ignore, Yield, Wfi, or SevlWfe");
     named_value!(X87ExceptionMode, "Precise, StatusOnly, or Ignore");

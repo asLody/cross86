@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use backend_aarch64::{
-    Aarch64Backend, CompileObserver, CompileRecord, FpAccuracy, HostFeatures, PauseMode,
-    RegisterConstraints, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
-    TscRatio, TsoMode, VectorTsoMode,
+    Aarch64Backend, CompileObserver, CompileRecord, HostFeatures, PauseMode, RegisterConstraints,
+    SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock, TscRatio, TsoMode,
+    VectorTsoMode,
 };
 use clap::{Parser, ValueEnum};
 use runtime::code::CodeHeapPlatform;
@@ -970,11 +970,6 @@ fn backend_config(config: BackendConfig) -> Result<TranslationOptions, String> {
             0 => VectorTsoMode::Relaxed,
             1 => VectorTsoMode::MatchTso,
             value => return Err(format!("invalid vector TSO mode {value}")),
-        },
-        fp_accuracy: match config.fp_accuracy {
-            0 => FpAccuracy::Exact,
-            1 => FpAccuracy::Fast,
-            value => return Err(format!("invalid FP accuracy {value}")),
         },
         x87_precision: match config.x87_precision {
             0 => backend_aarch64::X87Precision::Extended,

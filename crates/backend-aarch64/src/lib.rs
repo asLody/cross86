@@ -25,10 +25,9 @@ pub use crate::api::{
     CompileObserver, CompileRecord, CompileTiming, GuestAddressRelocation,
 };
 pub use crate::config::{
-    ExperimentalCodegenOptions, FpAccuracy, GuestAbiOptions, HostFeatures, PauseMode,
-    RegisterConstraints, RuntimeCapabilities, SemanticPolicy, SoftwareInterruptAbi,
-    StringFaultSemantics, TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode,
-    X87ExceptionMode, X87Precision,
+    ExperimentalCodegenOptions, GuestAbiOptions, HostFeatures, PauseMode, RegisterConstraints,
+    RuntimeCapabilities, SemanticPolicy, SoftwareInterruptAbi, StringFaultSemantics,
+    TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision,
 };
 pub use crate::exception::{
     FaultAction, HostFaultKind, NativeExclusiveState, resolve_native_alignment,

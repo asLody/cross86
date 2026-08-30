@@ -98,15 +98,6 @@ define_reflective_enum! {
 define_reflective_enum! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     #[repr(u8)]
-    pub enum FpAccuracy {
-        Exact = 0,
-        Fast = 1,
-    }
-}
-
-define_reflective_enum! {
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    #[repr(u8)]
     pub enum SoftwareInterruptAbi {
         Linux = 0,
         Windows = 1,
@@ -328,9 +319,6 @@ pub struct TranslationOptions {
     /// default still follows x86 TSO: vector stores inside a critical section
     /// must become visible before the scalar unlock/release store.
     pub vector_tso_mode: VectorTsoMode,
-    /// Floating-point compatibility level. Exact preserves guest-visible
-    /// MXCSR behavior; Fast permits host-native handling of uncommon modes.
-    pub fp_accuracy: FpAccuracy,
     /// Precision retained by x87 stack operations. Double is an explicit
     /// compatibility/performance tradeoff and may change numerical results.
     pub x87_precision: X87Precision,
@@ -359,7 +347,6 @@ impl TranslationOptions {
         visit("tso_mode", self.tso_mode.reflect_name());
         visit("vector_tso_mode", self.vector_tso_mode.reflect_name());
         visit("pause_mode", self.pause_mode.reflect_name());
-        visit("fp_accuracy", self.fp_accuracy.reflect_name());
         visit("x87_precision", self.x87_precision.reflect_name());
         visit(
             "software_interrupt_abi",
@@ -376,7 +363,6 @@ impl TranslationOptions {
             tso_mode: TsoMode::AcqRel,
             use_hardware_tso: true,
             vector_tso_mode: VectorTsoMode::MatchTso,
-            fp_accuracy: FpAccuracy::Fast,
             x87_precision: X87Precision::Extended,
             pause_mode: PauseMode::Ignore,
             tsc: TscClock::raw(),

@@ -779,12 +779,6 @@ impl CompileConfig {
     }
 
     #[must_use]
-    pub const fn with_fp_exception_mask(mut self, offset: StateOffset) -> Self {
-        self.fp_exception_mask = Some(offset);
-        self
-    }
-
-    #[must_use]
     pub const fn with_interrupt_poll(mut self, poll: InterruptPoll) -> Self {
         self.interrupt_poll = Some(poll);
         self

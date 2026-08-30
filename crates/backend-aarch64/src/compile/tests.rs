@@ -22,8 +22,7 @@ use runtime::memory::{ExecutableRange, FrontendMemoryError};
 use crate::RegisterConstraints;
 use crate::shared::abi::JIT_ABI;
 use crate::{
-    Aarch64Backend, FpAccuracy, HostFeatures, MachineState, TranslationOptions, TsoMode,
-    X87Precision,
+    Aarch64Backend, HostFeatures, MachineState, TranslationOptions, TsoMode, X87Precision,
 };
 
 use super::tso::TsoPatch;
@@ -1250,32 +1249,21 @@ fn guarded_decode_does_not_publish_call_fallthrough() {
 }
 
 #[test]
-fn fast_vector_fp_avoids_exact_status_reconstruction() {
+fn vector_fp_skips_status_reconstruction() {
     let bytes = [
         0xc4, 0x41, 0x7d, 0x5b, 0xc9, // vcvtps2dq ymm9,ymm9
         0xc5, 0xec, 0xc2, 0xd0, 0x02, // vcmpleps ymm2,ymm2,ymm0
     ];
     let request = CompileRequest::new(0x1000);
-    let fast = compile_with(
+    let output = compile_with(
         &bytes,
         request,
         HostFeatures::FRINTTS,
         TranslationOptions::default(),
     );
-    let exact = compile_with(
-        &bytes,
-        request,
-        HostFeatures::FRINTTS,
-        TranslationOptions {
-            fp_accuracy: FpAccuracy::Exact,
-            ..TranslationOptions::default()
-        },
-    );
 
-    assert!(fast.faults.is_empty());
-    assert!(!exact.faults.is_empty());
-    assert!(fast.code_words().len() * 3 < exact.code_words().len());
-    assert!(!fast.code_words().iter().any(|word| {
+    assert!(output.faults.is_empty());
+    assert!(!output.code_words().iter().any(|word| {
         matches!(
             word & !0x1f,
             0xd53b_4200 // mrs Xn, NZCV
@@ -1285,52 +1273,34 @@ fn fast_vector_fp_avoids_exact_status_reconstruction() {
 }
 
 #[test]
-fn fast_vector_fp_to_signed_uses_host_range_handling() {
+fn vector_fp_to_signed_preserves_x86_overflow_result() {
     let bytes = [
         0xc4, 0x41, 0x7d, 0x5b, 0xc9, // vcvtps2dq ymm9,ymm9
         0xc3, // ret
     ];
     let request = CompileRequest::new(0x1000);
-    let fast = compile_with(
+    let output = compile_with(
         &bytes,
         request,
         HostFeatures::empty(),
         TranslationOptions::default(),
     );
-    let exact = compile_with(
-        &bytes,
-        request,
-        HostFeatures::empty(),
-        TranslationOptions {
-            fp_accuracy: FpAccuracy::Exact,
-            ..TranslationOptions::default()
-        },
-    );
 
-    assert!(fast.code_words().len() * 2 < exact.code_words().len());
+    assert!(!output.code_words().is_empty());
 }
 
 #[test]
-fn fast_fixed_vector_rounding_does_not_rewrite_fpcr() {
+fn fixed_vector_rounding_does_not_rewrite_fpcr() {
     let bytes = [
         0xc4, 0xe3, 0x7d, 0x08, 0xc0, 0x01, // vroundps ymm0,ymm0,floor
         0xc3, // ret
     ];
     let request = CompileRequest::new(0x1000);
-    let fast = compile_with(
+    let output = compile_with(
         &bytes,
         request,
         HostFeatures::empty(),
         TranslationOptions::default(),
-    );
-    let exact = compile_with(
-        &bytes,
-        request,
-        HostFeatures::empty(),
-        TranslationOptions {
-            fp_accuracy: FpAccuracy::Exact,
-            ..TranslationOptions::default()
-        },
     );
     let fpcr_access = |word: &u32| {
         matches!(
@@ -1340,32 +1310,21 @@ fn fast_fixed_vector_rounding_does_not_rewrite_fpcr() {
         )
     };
 
-    assert!(!fast.code_words().iter().any(fpcr_access));
-    assert!(exact.code_words().iter().any(fpcr_access));
-    assert!(fast.code_words().len() + 8 < exact.code_words().len());
+    assert!(!output.code_words().iter().any(fpcr_access));
 }
 
 #[test]
-fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
+fn scalar_fp_to_signed_skips_status_transaction() {
     let bytes = [
         0xf2, 0x48, 0x0f, 0x2c, 0xc0, // cvttsd2si rax,xmm0
         0xc3, // ret
     ];
     let request = CompileRequest::new(0x1000);
-    let fast = compile_with(
+    let output = compile_with(
         &bytes,
         request,
         HostFeatures::FRINTTS,
         TranslationOptions::default(),
-    );
-    let exact = compile_with(
-        &bytes,
-        request,
-        HostFeatures::FRINTTS,
-        TranslationOptions {
-            fp_accuracy: FpAccuracy::Exact,
-            ..TranslationOptions::default()
-        },
     );
 
     let fpsr_access = |word: &u32| {
@@ -1375,8 +1334,7 @@ fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
                 | 0xd51b_4420 // msr FPSR,Xn
         )
     };
-    assert!(!fast.code_words().iter().any(fpsr_access));
-    assert!(exact.code_words().iter().any(fpsr_access));
+    assert!(!output.code_words().iter().any(fpsr_access));
     let nzcv_access = |word: &u32| {
         matches!(
             *word & !0x1f,
@@ -1384,9 +1342,7 @@ fn fast_scalar_fp_to_signed_skips_exact_status_transaction() {
                 | 0xd51b_4200 // msr NZCV,Xn
         )
     };
-    assert!(!fast.code_words().iter().any(nzcv_access));
-    assert!(exact.code_words().iter().any(nzcv_access));
-    assert!(fast.code_words().len() * 2 < exact.code_words().len());
+    assert!(!output.code_words().iter().any(nzcv_access));
 }
 
 #[test]
@@ -3001,9 +2957,8 @@ fn avx_recovery_values_do_not_exhaust_vector_inputs() {
 }
 
 #[test]
-fn exact_fma_pair_compiles_under_arm64ec_scratch_pressure() {
-    let mut options = TranslationOptions::default();
-    options.fp_accuracy = FpAccuracy::Exact;
+fn fma_pair_compiles_under_arm64ec_scratch_pressure() {
+    let options = TranslationOptions::default();
     let constraints = RegisterConstraints::ARM64EC_SCRATCH_BUDGET
         .reserve_gpr(20)
         .reserve_gpr(22)

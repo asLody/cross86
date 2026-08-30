@@ -331,7 +331,6 @@ impl<'ctx> BlockCompiler<'ctx> {
         let options = self.context.translation_options();
         RuntimeAbi::compile_config(
             self.context.host_features(),
-            options.fp_accuracy,
             options.x87_precision,
             options.runtime_capabilities.interrupt_polling,
             options.guest_abi.string_faults,

@@ -1,9 +1,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use backend_aarch64::{
-    FpAccuracy, PauseMode, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision,
-};
+use backend_aarch64::{PauseMode, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision};
 use translator_config::{CacheLimit, ProcessConfigPatch};
 
 use crate::LinuxHostEnvironment;
@@ -62,10 +60,6 @@ pub(crate) fn process_overrides(
                     VectorTsoMode::from_name,
                     "Relaxed/MatchTso",
                 )?)
-            }
-            b"CROSS86_FP_ACCURACY" => {
-                patch.translation.fp_accuracy =
-                    Some(parse_named(value, FpAccuracy::from_name, "Exact/Fast")?)
             }
             b"CROSS86_X87_PRECISION" => {
                 patch.translation.x87_precision = Some(parse_named(
