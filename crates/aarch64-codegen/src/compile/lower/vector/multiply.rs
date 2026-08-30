@@ -97,8 +97,19 @@ impl LowerCtx<'_, '_, '_> {
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
         let (dst, spill) = self.output_vector(result)?;
+        let lower = if dst == lhs || dst == rhs {
+            self.vector_scratch.take()?
+        } else {
+            dst
+        };
+        let upper = self.vector_scratch.take()?;
         jit!(self.writer();
-            sqrdmulh V(dst.index()).h8, V(lhs.index()).h8, V(rhs.index()).h8
+            smull V(lower.index()).s4, V(lhs.index()).h4, V(rhs.index()).h4;
+            smull2 V(upper.index()).s4, V(lhs.index()).h8, V(rhs.index()).h8;
+            srshr V(lower.index()).s4, V(lower.index()).s4, #15;
+            srshr V(upper.index()).s4, V(upper.index()).s4, #15;
+            xtn V(dst.index()).h4, V(lower.index()).s4;
+            xtn2 V(dst.index()).h8, V(upper.index()).s4
         )?;
         self.finish_vector(dst, spill)
     }
