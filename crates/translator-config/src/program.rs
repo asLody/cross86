@@ -174,8 +174,10 @@ mod tests {
 
     #[test]
     fn windows_matching_is_ascii_case_insensitive() {
-        let program =
-            ProgramDescriptor::from_path(r"C:\\Games\\B1-Win64-Shipping.exe", ProgramPlatform::Wine);
+        let program = ProgramDescriptor::from_path(
+            r"C:\\Games\\B1-Win64-Shipping.exe",
+            ProgramPlatform::Wine,
+        );
         let selector = ProgramSelector {
             executable: Some("b1-*.EXE".to_string()),
             ..ProgramSelector::default()

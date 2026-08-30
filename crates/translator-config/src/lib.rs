@@ -5,14 +5,14 @@
 extern crate alloc;
 
 mod document;
-mod program;
 mod options;
+mod program;
 mod resolver;
 
 pub use document::{ConfigDocument, ConfigError, ProfileRule};
-pub use program::{ProgramDescriptor, ProgramPlatform, ProgramSelector};
 pub use options::{
     CacheLimit, CodeHeapConfigPatch, DiagnosticsConfig, DiagnosticsConfigPatch, EngineConfigPatch,
     ProcessConfig, ProcessConfigPatch, SemanticPolicyPatch, TranslationOptionsPatch,
 };
+pub use program::{ProgramDescriptor, ProgramPlatform, ProgramSelector};
 pub use resolver::{AppliedConfig, ConfigResolver, ResolvedProcessConfig};

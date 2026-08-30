@@ -78,12 +78,9 @@ impl LiftCtx<'_, '_> {
                 self.require_operands(2)?;
                 if self.inst.op_kind(1) == OpKind::Memory {
                     let scalar = self.read_operand(1, element_type(element))?;
-                    let value = self.block.scalar_to_vector(
-                        self.source,
-                        scalar,
-                        Type::V128,
-                        element,
-                    )?;
+                    let value =
+                        self.block
+                            .scalar_to_vector(self.source, scalar, Type::V128, element)?;
                     return self.write_vector(destination, value);
                 }
                 (self.state.read_vector(self.block, destination)?, 1)
@@ -91,12 +88,9 @@ impl LiftCtx<'_, '_> {
             EncodingKind::VEX => match self.inst.op_count() {
                 2 if self.inst.op_kind(1) == OpKind::Memory => {
                     let scalar = self.read_operand(1, element_type(element))?;
-                    let value = self.block.scalar_to_vector(
-                        self.source,
-                        scalar,
-                        Type::V128,
-                        element,
-                    )?;
+                    let value =
+                        self.block
+                            .scalar_to_vector(self.source, scalar, Type::V128, element)?;
                     return self.write_vector(destination, value);
                 }
                 3 => (self.read_operand(1, Type::V128)?, 2),

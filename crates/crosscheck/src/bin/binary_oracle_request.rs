@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use crosscheck::generate::{
-    TEST_RSP_X64, TraceGuidedOptions, build_trace_guided_case_variant,
-    canonicalize_request_rflags, trace_guided_program,
+    TEST_RSP_X64, TraceGuidedOptions, build_trace_guided_case_variant, canonicalize_request_rflags,
+    trace_guided_program,
 };
 use crosscheck::state::{MAX_CODE_LEN, STACK_WINDOW_SIZE, TestRequest};
 use iced_x86::{

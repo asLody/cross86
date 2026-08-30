@@ -444,7 +444,10 @@ mod tests {
         let layout = stack.layout();
         let top = layout.end - CALLRET_STACK_ENTRY_SIZE as u64;
 
-        assert_eq!(stack.pop_matching(layout.end, super::CALLRET_EMPTY_GUEST_RIP), None);
+        assert_eq!(
+            stack.pop_matching(layout.end, super::CALLRET_EMPTY_GUEST_RIP),
+            None
+        );
 
         unsafe {
             // SAFETY: `top` is the final regular entry in the owned stack.

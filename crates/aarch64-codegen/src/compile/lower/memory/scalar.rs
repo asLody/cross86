@@ -87,8 +87,14 @@ pub(super) struct HostAddress {
 #[derive(Copy, Clone)]
 enum HostAddressMode {
     Base(Gpr),
-    Scaled { base: Gpr, offset: u16 },
-    Unscaled { base: Gpr, offset: i16 },
+    Scaled {
+        base: Gpr,
+        offset: u16,
+    },
+    Unscaled {
+        base: Gpr,
+        offset: i16,
+    },
     Register {
         base: Gpr,
         index: Gpr,

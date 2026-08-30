@@ -2003,9 +2003,7 @@ fn vector_is_all_ones(superblock: &aarch64_ir::SuperBlock, value: ValueId) -> bo
     let Some(operation) = VectorBinaryOp::decode(instruction.aux()) else {
         return false;
     };
-    if instruction.opcode() != Opcode::VectorBinary
-        || operation.kind() != VectorBinaryKind::CmpEq
-    {
+    if instruction.opcode() != Opcode::VectorBinary || operation.kind() != VectorBinaryKind::CmpEq {
         return false;
     }
     let Some([lhs, rhs]) = superblock
