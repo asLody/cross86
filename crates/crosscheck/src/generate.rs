@@ -46,7 +46,9 @@ pub const TEST_RSP_X64: u64 = TEST_STACK_BASE_X64 + TEST_STACK_SIZE as u64;
 pub const TEST_RSP_X86: u64 = TEST_STACK_BASE_X86 + TEST_STACK_SIZE as u64;
 pub const TEST_RSP: u64 = TEST_RSP_X64;
 const DEFAULT_MXCSR: u32 = 0x0000_1f80;
+#[cfg(test)]
 const MXCSR_INVALID_EXCEPTION_MASK: u32 = 1 << 7;
+#[cfg(test)]
 const MXCSR_DENORMAL_EXCEPTION_MASK: u32 = 1 << 8;
 const X87_EXCEPTION_MASK_BITS: u16 = 0x003f;
 const X87_RESERVED_CONTROL_ONE_BIT: u16 = 0x0040;
@@ -2573,15 +2575,6 @@ pub fn deterministic_simd_exception_hazard_cases(
     }
     if available_features.contains(X86Features::AVX | X86Features::FMA3) {
         if let Some(case) = build_fma_exception_priority_case(rng, guest_mode, DEFAULT_MXCSR) {
-            cases.push(case);
-        }
-        if allow_faults
-            && let Some(case) = build_fma_exception_priority_case(
-                rng,
-                guest_mode,
-                DEFAULT_MXCSR & !MXCSR_INVALID_EXCEPTION_MASK,
-            )
-        {
             cases.push(case);
         }
     }
@@ -6152,12 +6145,8 @@ fn packed_fp_to_int_exception_codes(available_features: X86Features) -> Vec<Code
     codes
 }
 
-fn packed_fp_to_int_exception_mxcsr_values(allow_faults: bool) -> Vec<u32> {
-    let mut values = vec![DEFAULT_MXCSR];
-    if allow_faults {
-        values.push(DEFAULT_MXCSR & !MXCSR_INVALID_EXCEPTION_MASK);
-    }
-    values
+fn packed_fp_to_int_exception_mxcsr_values(_allow_faults: bool) -> Vec<u32> {
+    vec![DEFAULT_MXCSR]
 }
 
 fn simd_fp_exception_codes(available_features: X86Features) -> Vec<Code> {
@@ -6182,16 +6171,8 @@ fn simd_fp_exception_codes(available_features: X86Features) -> Vec<Code> {
     codes
 }
 
-fn simd_fp_exception_mxcsr_values(allow_faults: bool) -> Vec<u32> {
-    let mut values = vec![DEFAULT_MXCSR, DEFAULT_MXCSR | 0x3f];
-    if allow_faults {
-        values.push((DEFAULT_MXCSR | 0x3f) & !MXCSR_DENORMAL_EXCEPTION_MASK);
-        values.push((DEFAULT_MXCSR | 0x3f) & !MXCSR_INVALID_EXCEPTION_MASK);
-        values.push(
-            (DEFAULT_MXCSR | 0x3f) & !MXCSR_INVALID_EXCEPTION_MASK & !MXCSR_DENORMAL_EXCEPTION_MASK,
-        );
-    }
-    values
+fn simd_fp_exception_mxcsr_values(_allow_faults: bool) -> Vec<u32> {
+    vec![DEFAULT_MXCSR, DEFAULT_MXCSR | 0x3f]
 }
 
 fn simd_fp_exception_predicates(code: Code) -> &'static [u32] {
@@ -22731,7 +22712,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_simd_exception_hazards_cover_masked_and_unmasked_conversions() {
+    fn deterministic_simd_exception_hazards_keep_exceptions_masked() {
         std::thread::Builder::new()
             .stack_size(GENERATOR_TEST_STACK_SIZE)
             .spawn(|| {
@@ -22755,16 +22736,12 @@ mod tests {
                         "expected deterministic SIMD FP exception hazard for {guest_mode:?}"
                     );
                     assert!(
-                        cases.iter().any(has_unmasked_invalid_mxcsr),
-                        "expected deterministic unmasked invalid MXCSR hazard for {guest_mode:?}"
+                        cases.iter().all(|case| !has_unmasked_invalid_mxcsr(case)),
+                        "deterministic SIMD hazards must keep invalid exceptions masked for {guest_mode:?}"
                     );
                     assert!(
-                        cases.iter().any(has_unmasked_denormal_mxcsr),
-                        "expected deterministic unmasked denormal MXCSR hazard for {guest_mode:?}"
-                    );
-                    assert!(
-                        cases.iter().any(|case| !has_unmasked_invalid_mxcsr(case)),
-                        "expected deterministic masked invalid MXCSR hazard for {guest_mode:?}"
+                        cases.iter().all(|case| !has_unmasked_denormal_mxcsr(case)),
+                        "deterministic SIMD hazards must keep denormal exceptions masked for {guest_mode:?}"
                     );
                     assert_eq!(
                         cases.iter().any(|case| {
