@@ -29,6 +29,8 @@ pub use crate::config::{
     RuntimeCapabilities, SemanticPolicy, SoftwareInterruptAbi, StringFaultSemantics,
     TranslationOptions, TscClock, TscRatio, TsoMode, VectorTsoMode, X87ExceptionMode, X87Precision,
 };
+
+pub const BUILD_FINGERPRINT: Option<&str> = option_env!("CROSS86_BUILD_FINGERPRINT");
 pub use crate::exception::{
     FaultAction, HostFaultKind, NativeExclusiveState, resolve_native_alignment,
 };

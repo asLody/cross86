@@ -331,6 +331,7 @@ dependencies = [
  "crossbeam-queue",
  "iced-x86",
  "runtime",
+ "serde_json",
  "spin 0.10.0",
  "translator-config",
  "windows-aarch64",

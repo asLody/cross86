@@ -696,7 +696,24 @@ fn object_attributes(name: &UnicodeString) -> ObjectAttributes {
 
 impl PerfMapFile {
     pub(crate) fn create(path: &[u16]) -> Option<Self> {
-        let name = make_unicode_string(path)?;
+        match Self::create_quiet(path) {
+            Ok(file) => Some(file),
+            Err(status) => {
+                unsafe {
+                    DbgPrint(
+                        c"cross86: perf map NtCreateFile failed: %#x\n"
+                            .as_ptr()
+                            .cast(),
+                        status as u32,
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    fn create_quiet(path: &[u16]) -> Result<Self, i32> {
+        let name = make_unicode_string(path).ok_or(STATUS_UNSUCCESSFUL)?;
         let attributes = object_attributes(&name);
         let mut handle = ptr::null_mut();
         let mut status = IoStatusBlock {
@@ -718,18 +735,13 @@ impl PerfMapFile {
                 0,
             )
         };
-        if result < 0 || handle.is_null() {
-            unsafe {
-                DbgPrint(
-                    c"cross86: perf map NtCreateFile failed: %#x\n"
-                        .as_ptr()
-                        .cast(),
-                    result as u32,
-                );
-            }
-            return None;
+        if result < 0 {
+            return Err(result);
         }
-        Some(Self(handle as usize))
+        if handle.is_null() {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        Ok(Self(handle as usize))
     }
 
     pub(crate) fn write(&self, bytes: &[u8]) -> bool {
@@ -768,6 +780,45 @@ impl Drop for PerfMapFile {
             NtClose(self.0 as *mut c_void);
         }
     }
+}
+
+pub(crate) fn write_failure_log(bytes: &[u8]) -> Option<Vec<u16>> {
+    let thread = current_thread_info().ok();
+    let mut path = environment_variable_ascii(b"TEMP")
+        .or_else(|| environment_variable_ascii(b"TMP"))
+        .or_else(|| environment_variable_ascii(b"LOCALAPPDATA"))?;
+    if !path.ends_with(&[b'\\' as u16]) && !path.ends_with(&[b'/' as u16]) {
+        path.push(b'\\' as u16);
+    }
+    path.extend("cross86-failure-".encode_utf16());
+    if let Some(thread) = thread {
+        push_hex_utf16(&mut path, thread.process_id);
+        path.push(b'-' as u16);
+        push_hex_utf16(&mut path, thread.id);
+    } else {
+        path.extend("unknown".encode_utf16());
+    }
+    path.extend(".json".encode_utf16());
+    let nt_name = nt_path(&path)?;
+    let file = PerfMapFile::create_quiet(&nt_name).ok()?;
+    file.write(bytes).then_some(path)
+}
+
+fn push_hex_utf16(dst: &mut Vec<u16>, mut value: usize) {
+    let start = dst.len();
+    loop {
+        let digit = (value & 0xf) as u8;
+        dst.push(u16::from(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        }));
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    dst[start..].reverse();
 }
 
 pub fn environment_variable_is_one(name: &[u16]) -> bool {

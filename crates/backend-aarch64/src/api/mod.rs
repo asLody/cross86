@@ -163,7 +163,7 @@ impl Aarch64Backend {
         let host_features = host_features | HostFeatures::REQUIRED;
         let ctx = BackendContext::new(host_features, translation_options, code_heap_platform);
         Self {
-            cache_namespaces: option_env!("CROSS86_BUILD_FINGERPRINT")
+            cache_namespaces: crate::BUILD_FINGERPRINT
                 .map(|build| CacheNamespaces::new(&ctx, build)),
             ctx,
             stubs: RuntimeStubs::new(host_features),
@@ -181,8 +181,8 @@ impl Aarch64Backend {
     #[must_use]
     pub fn with_register_constraints(mut self, constraints: RegisterConstraints) -> Self {
         self.ctx.set_register_constraints(constraints);
-        self.cache_namespaces = option_env!("CROSS86_BUILD_FINGERPRINT")
-            .map(|build| CacheNamespaces::new(&self.ctx, build));
+        self.cache_namespaces =
+            crate::BUILD_FINGERPRINT.map(|build| CacheNamespaces::new(&self.ctx, build));
         self
     }
 
