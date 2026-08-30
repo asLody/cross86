@@ -70,6 +70,7 @@ const SCRATCH_GPRS: u32 = JIT_ABI.codegen.scratch_gprs;
 const INLINE_CACHE_PATCH_WORDS: u8 = 7;
 // Dynamic calls add STR, LDR, ADR, STP, and BLR after the cache probe.
 const INLINE_CALL_PATCH_WORDS: u8 = 11;
+const INLINE_RETURN_PATCH_WORDS: u8 = 5;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
 
@@ -1070,7 +1071,8 @@ impl RuntimeAbi {
             .with_features(codegen_features)
             .with_x87_precision(x87_precision)
             .with_indirect_exit_patch_words(INLINE_CACHE_PATCH_WORDS)
-            .with_call_exit_patch_words(INLINE_CALL_PATCH_WORDS);
+            .with_call_exit_patch_words(INLINE_CALL_PATCH_WORDS)
+            .with_return_exit_patch_words(INLINE_RETURN_PATCH_WORDS);
         if interrupt_polling {
             config.with_interrupt_poll(aarch64_codegen::InterruptPoll::new(
                 aarch64_codegen::StateOffset::new(GuestContextLayout::INTERRUPT_DOORBELL as u32),

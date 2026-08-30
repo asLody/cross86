@@ -1642,6 +1642,40 @@ fn call_continuation_uses_its_inline_external_entry() {
 }
 
 #[test]
+fn return_uses_inline_shadow_stack_fast_path() {
+    let output = compile(&[0xc3]);
+    let source = output
+        .source_map()
+        .iter()
+        .find(|entry| entry.guest_ip() == 0x1000)
+        .unwrap_or_else(|| panic!("RET must have a source-map entry"));
+    let start = source.word_offset() as usize;
+    let words = output
+        .code_words()
+        .get(start..start + 6)
+        .unwrap_or_else(|| panic!("RET fast path is incomplete"));
+    let target = words[0] & 31;
+    let scratch = u32::from(JIT_ABI.runtime.resolver_scratch);
+    let transfer = u32::from(JIT_ABI.runtime.transfer);
+
+    assert_eq!(
+        words[0],
+        enc::ldr_post(1, target, u32::from(JIT_ABI.guest.gprs[4]), 8)
+    );
+    assert_eq!(
+        words[1],
+        enc::ldp_post(1, scratch, transfer, u32::from(JIT_ABI.shadow_stack), 2,)
+    );
+    assert_eq!(words[2] & 0xff00_001f, enc::cbz(1, transfer, 0));
+    assert_eq!(
+        words[3],
+        enc::sub_shifted(1, scratch, scratch, target, 0, 0)
+    );
+    assert_eq!(words[4] & 0xff00_001f, enc::cbnz(1, scratch, 0));
+    assert_eq!(words[5], enc::br(transfer));
+}
+
+#[test]
 fn variable_shift_flags_compile_under_call_pressure() {
     let output = compile(&[
         0x48, 0x8b, 0x16, // mov rdx, [rsi]

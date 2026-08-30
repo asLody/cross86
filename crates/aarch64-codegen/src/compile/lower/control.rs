@@ -628,6 +628,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             (aarch64_ir::ExitReason::Call, CompiledExitTarget::Register(_)) => {
                 self.emitter.config.call_exit_patch_words
             }
+            (aarch64_ir::ExitReason::Return, _) => self.emitter.config.return_exit_patch_words,
             _ => 1,
         };
         for _ in 1..patch_words {

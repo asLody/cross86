@@ -450,6 +450,7 @@ pub struct CompileConfig {
     block_entry_words: u8,
     indirect_exit_patch_words: u8,
     call_exit_patch_words: u8,
+    return_exit_patch_words: u8,
     prologue_words: Option<fn(u32) -> Option<usize>>,
     prologue_extra_words: usize,
     native_flags: Option<NativeFlags>,
@@ -615,6 +616,7 @@ impl CompileConfig {
                 block_entry_words: 0,
                 indirect_exit_patch_words: 1,
                 call_exit_patch_words: 1,
+                return_exit_patch_words: 1,
                 prologue_words: None,
                 prologue_extra_words: 0,
                 native_flags: None,
@@ -817,6 +819,16 @@ impl CompileConfig {
         self
     }
 
+    #[must_use]
+    pub const fn with_return_exit_patch_words(mut self, words: u8) -> Self {
+        assert!(
+            words != 0,
+            "an exit patchpoint must contain at least one word"
+        );
+        self.return_exit_patch_words = words;
+        self
+    }
+
     /// Reserves the exact ABI prologue size after register allocation has
     /// determined the spill frame. The backend fills this prefix in place.
     #[must_use]
@@ -847,6 +859,7 @@ impl CompileConfig {
         for words in [
             &mut self.indirect_exit_patch_words,
             &mut self.call_exit_patch_words,
+            &mut self.return_exit_patch_words,
         ] {
             if *words > 1 {
                 *words = words
