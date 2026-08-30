@@ -173,7 +173,9 @@ fn finish(kind: FailureKind, context: Option<&GuestContext>, error: Value) -> ! 
         kind.name(),
         FAILURE_STATUS
     ));
-    ntdll::debug_print(&text);
+    for line in text.lines() {
+        ntdll::debug_print(line);
+    }
     if let Some(path) = path {
         ntdll::debug_print(&format!(
             "failure log written to {}",
