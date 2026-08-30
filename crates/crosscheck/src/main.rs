@@ -2269,15 +2269,21 @@ fn main_inner() {
                             break;
                         }
                         let chunk = chunks[chunk_idx];
-                        handles.push(scope.spawn(move || {
-                            let mut on_request = |_: usize, _: &TestRequest| {
-                                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                if verbose || done as u64 % ref_step == 0 {
-                                    emit_progress("reference", done as u64, ref_total);
-                                }
-                            };
-                            runner.run_batch_with_progress(chunk, &mut on_request)
-                        }));
+                        handles.push(
+                            thread::Builder::new()
+                                .name(format!("crosscheck-reference-{chunk_idx}"))
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, move || {
+                                    let mut on_request = |_: usize, _: &TestRequest| {
+                                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if verbose || done as u64 % ref_step == 0 {
+                                            emit_progress("reference", done as u64, ref_total);
+                                        }
+                                    };
+                                    runner.run_batch_with_progress(chunk, &mut on_request)
+                                })
+                                .expect("failed to spawn reference worker"),
+                        );
                     }
                     // Chunk 0 runs on the main thread while the workers run, which
                     // also keeps `first_runner` alive for later canonicalization.
