@@ -155,7 +155,12 @@ impl OperandInfo {
                     )?;
                 }
                 if let Some(access) = info.static_accesses[position] {
-                    info.preferences[access.value.index()] = Some(access.register);
+                    let preference = &mut info.preferences[access.value.index()];
+                    if !matches!(instruction.opcode(), Opcode::StorePf | Opcode::StoreAf)
+                        || preference.is_none()
+                    {
+                        *preference = Some(access.register);
+                    }
                     set_next_static(&mut next_gpr, &mut next_vector, access);
                 }
                 for result in 0..instruction.result_count() {

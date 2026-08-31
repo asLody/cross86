@@ -1332,9 +1332,27 @@ fn static_access<B: StateBindings>(
     let instruction = superblock
         .instruction(inst)
         .ok_or(CompileError::InvalidInstruction(inst))?;
-    // PF/AF are implicit flag scratch homes. Several flag-producing lowerings
-    // clobber them without explicit StorePf/StoreAf IR, so they must not become
-    // canonical SSA locations through static coalescing.
+    if matches!(instruction.opcode(), Opcode::StorePf | Opcode::StoreAf) {
+        let input = inputs
+            .first()
+            .copied()
+            .ok_or(CompileError::InvalidInstruction(inst))?;
+        // Flag scratch homes may absorb a value only at its final use. Other
+        // flag lowerings can overwrite these registers without explicit IR.
+        if !input.kills() {
+            return Ok(None);
+        }
+        let value = representatives[input.value().index()];
+        let register = match instruction.opcode() {
+            Opcode::StorePf => bindings.flags().pf(),
+            Opcode::StoreAf => bindings.flags().af(),
+            _ => unreachable!(),
+        };
+        return Ok(Some(StaticAccess {
+            value,
+            register: StaticRegister::Gpr(register),
+        }));
+    }
     let value = match instruction.opcode() {
         Opcode::ReadState => superblock
             .result_id(inst, 0)
@@ -1369,7 +1387,7 @@ fn static_access<B: StateBindings>(
 const fn static_access_kind(opcode: Opcode) -> Option<StaticAccessKind> {
     match opcode {
         Opcode::ReadState => Some(StaticAccessKind::Read),
-        Opcode::WriteState => Some(StaticAccessKind::Write),
+        Opcode::WriteState | Opcode::StorePf | Opcode::StoreAf => Some(StaticAccessKind::Write),
         _ => None,
     }
 }
