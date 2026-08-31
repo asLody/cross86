@@ -757,6 +757,7 @@ impl BlockCache {
             }
         }
         drop(units);
+        self.remove_interior_records_covered_by(&ranges);
 
         // Cache entries are no longer visible after `remove_unit_locked`.
         // Let callers disconnect non-cache fast paths before running side
@@ -778,6 +779,7 @@ impl BlockCache {
             return false;
         }
 
+        self.remove_interior_records_covered_by(core::slice::from_ref(&range));
         // A compiler that passed its first generation check may already be
         // waiting for publish_lock. Generation-aware publication rechecks here.
         self.invalidation_lock.advance_generation();
@@ -875,19 +877,46 @@ impl BlockCache {
         keys
     }
 
-    /// Classifies a miss as an interior entry, a fragmented page with many
-    /// independent roots, or an ordinary first entry.
+    /// Classifies a miss and reports whether its large executable region has
+    /// accumulated enough independent interior pages for a smaller budget.
     #[must_use]
-    pub(crate) fn entry_compile_pressure<const ROOT_LIMIT: usize>(
+    pub(crate) fn entry_compile_profile<const ROOT_LIMIT: usize, const PAGE_LIMIT: usize>(
         &self,
         domain: CacheDomain,
         guest_rip: u64,
-    ) -> EntryCompilePressure {
+        check_interior_region: bool,
+    ) -> (EntryCompilePressure, bool) {
         const { assert!(ROOT_LIMIT != 0) };
+        const { assert!(PAGE_LIMIT != 0) };
         let page = cover_page(guest_rip);
         let cover_pages = self.cover_pages.lock();
+        if check_interior_region
+            && cover_pages
+                .get(&interior_region_key(guest_rip))
+                .is_some_and(|records| {
+                    let Some(first) = records.iter().find(|record| {
+                        record.domain == domain
+                            && guest_rip >= record.start
+                            && guest_rip < record.end
+                    }) else {
+                        return false;
+                    };
+                    records
+                        .iter()
+                        .filter(|record| {
+                            record.domain == domain
+                                && record.start == first.start
+                                && record.end == first.end
+                        })
+                        .take(PAGE_LIMIT)
+                        .count()
+                        == PAGE_LIMIT
+                })
+        {
+            return (EntryCompilePressure::None, true);
+        }
         let Some(records) = cover_pages.get(&page) else {
-            return EntryCompilePressure::None;
+            return (EntryCompilePressure::None, false);
         };
         let mut roots = [0_u64; ROOT_LIMIT];
         let mut root_count = 0;
@@ -896,7 +925,7 @@ impl BlockCache {
                 continue;
             }
             if guest_rip >= record.start && guest_rip < record.end {
-                return EntryCompilePressure::Overlap;
+                return (EntryCompilePressure::Overlap, false);
             }
             if cover_page(record.unit_guest_start) != page
                 || roots[..root_count].contains(&record.unit_guest_start)
@@ -906,35 +935,10 @@ impl BlockCache {
             roots[root_count] = record.unit_guest_start;
             root_count += 1;
             if root_count == ROOT_LIMIT {
-                return EntryCompilePressure::Fragmented;
+                return (EntryCompilePressure::Fragmented, false);
             }
         }
-        EntryCompilePressure::None
-    }
-
-    #[must_use]
-    pub(crate) fn scattered_interior_region<const PAGE_LIMIT: usize>(
-        &self,
-        domain: CacheDomain,
-        range: ExecutableRange,
-        guest_rip: u64,
-    ) -> bool {
-        const { assert!(PAGE_LIMIT != 0) };
-        let records = self.cover_pages.lock();
-        records
-            .get(&interior_region_key(guest_rip))
-            .is_some_and(|records| {
-                records
-                    .iter()
-                    .filter(|record| {
-                        record.domain == domain
-                            && record.start == range.start
-                            && record.end == range.end
-                    })
-                    .take(PAGE_LIMIT)
-                    .count()
-                    == PAGE_LIMIT
-            })
+        (EntryCompilePressure::None, false)
     }
 
     pub(crate) fn record_interior_page(
@@ -1029,6 +1033,33 @@ impl BlockCache {
         empty_pages.dedup();
         for page in empty_pages {
             cover_pages.remove(&page);
+        }
+    }
+
+    fn remove_interior_records_covered_by(&self, ranges: &[GuestRange]) {
+        let mut cover_pages = self.cover_pages.lock();
+        let mut empty_regions = Vec::new();
+        for range in ranges {
+            if range.end <= range.start {
+                continue;
+            }
+            let first_region = range.start >> INTERIOR_REGION_SHIFT;
+            let last_region = range.end.saturating_sub(1) >> INTERIOR_REGION_SHIFT;
+            for region in first_region..=last_region {
+                let key = INTERIOR_REGION_TAG | region;
+                let Some(records) = cover_pages.get_mut(&key) else {
+                    continue;
+                };
+                records.retain(|record| range.start > record.start || range.end < record.end);
+                if records.is_empty() {
+                    empty_regions.push(key);
+                }
+            }
+        }
+        empty_regions.sort_unstable();
+        empty_regions.dedup();
+        for key in empty_regions {
+            cover_pages.remove(&key);
         }
     }
 }

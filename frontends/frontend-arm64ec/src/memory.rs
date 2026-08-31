@@ -227,6 +227,10 @@ impl CodeSource for Arm64EcFrontend {
         read_process_memory(guest_rip, dst)
     }
 
+    fn supplies_static_executable_ranges(&self) -> bool {
+        true
+    }
+
     fn static_executable_range(&self, guest_address: u64) -> Option<ExecutableRange> {
         let (start, end) = cached_static_x64_code_range(guest_address).ok()??;
         Some(ExecutableRange { start, end })

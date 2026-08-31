@@ -102,10 +102,11 @@ impl Frontend for TestFrontend {}
 
 impl FrontendThread for TestFrontend {}
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct LargeRangeFrontend {
     start: u64,
     end: u64,
+    range_queries: Arc<AtomicUsize>,
 }
 
 impl CodeSource for LargeRangeFrontend {
@@ -127,7 +128,12 @@ impl CodeSource for LargeRangeFrontend {
         TestFrontend.read_code(guest_rip, dst)
     }
 
+    fn supplies_static_executable_ranges(&self) -> bool {
+        true
+    }
+
     fn static_executable_range(&self, guest_address: u64) -> Option<ExecutableRange> {
+        self.range_queries.fetch_add(1, Ordering::Relaxed);
         self.query_executable_range(guest_address).ok()
     }
 }
@@ -2482,9 +2488,11 @@ fn large_executable_scattered_entries_use_a_small_budget() {
     let allocation_start = code.as_ptr() as u64;
     let region_start = allocation_start.div_ceil(REGION_SIZE) * REGION_SIZE;
     assert!(region_start + REGION_SIZE <= allocation_start + code.len() as u64);
+    let range_queries = Arc::new(AtomicUsize::new(0));
     let frontend = LargeRangeFrontend {
         start: region_start,
         end: region_start + super::LARGE_EXECUTABLE_MIN_BYTES,
+        range_queries: range_queries.clone(),
     };
     let engine: Engine<TierBackend, LargeRangeFrontend> = Engine::new(
         TierBackend::new(false).with_guest_len(16),
@@ -2514,15 +2522,30 @@ fn large_executable_scattered_entries_use_a_small_budget() {
     }
     assert_eq!(limits.last(), Some(&8));
 
-    engine.invalidate_all();
+    engine.invalidate_guest_range(region_start, region_start + PAGE_SIZE);
     engine
         .resolve_block(CompileRequest::new(
             region_start + (super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT as u64 + 1) * PAGE_SIZE,
+        ))
+        .unwrap_or_else(|err| panic!("post-page-invalidation compile failed: {err:?}"));
+    assert_eq!(engine.backend.limits().last(), Some(&8));
+
+    engine.invalidate_guest_range(
+        region_start,
+        region_start + super::LARGE_EXECUTABLE_MIN_BYTES,
+    );
+    engine
+        .resolve_block(CompileRequest::new(
+            region_start + (super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT as u64 + 2) * PAGE_SIZE,
         ))
         .unwrap_or_else(|err| panic!("post-invalidation compile failed: {err:?}"));
     assert_eq!(
         engine.backend.limits().last(),
         Some(&BlockBudget::DEFAULT.instruction_limit)
+    );
+    assert_eq!(
+        range_queries.load(Ordering::Relaxed),
+        super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT
     );
 }
 

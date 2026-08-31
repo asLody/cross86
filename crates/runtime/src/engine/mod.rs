@@ -602,34 +602,17 @@ where
             if let Some(entry) = cached_entry {
                 return Ok(ResolvedBlock::cached(entry, cache_stamp));
             }
-            let large_executable_range = self
-                .config
-                .large_executable_entry_budget
-                .then(|| self.frontend.static_executable_range(request.guest_rip))
-                .flatten()
-                .filter(|range| {
-                    range.end.saturating_sub(range.start) >= LARGE_EXECUTABLE_MIN_BYTES
-                });
-            let scattered_interior = large_executable_range.is_some_and(|range| {
-                self.cache
-                    .scattered_interior_region::<LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT>(
-                        key.domain,
-                        range,
-                        request.guest_rip,
-                    )
-            });
-            let entry_pressure = if scattered_interior {
-                EntryCompilePressure::None
-            } else {
-                self.cache
-                    .entry_compile_pressure::<FRAGMENTED_PAGE_ROOT_LIMIT>(
-                        key.domain,
-                        request.guest_rip,
-                    )
-            };
+            let track_large_executable = self.config.large_executable_entry_budget
+                && self.frontend.supplies_static_executable_ranges();
+            let (entry_pressure, scattered_interior) = self.cache.entry_compile_profile::<
+                FRAGMENTED_PAGE_ROOT_LIMIT,
+                LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT,
+            >(key.domain, request.guest_rip, track_large_executable);
             if !scattered_interior
                 && entry_pressure == EntryCompilePressure::Overlap
-                && let Some(range) = large_executable_range
+                && track_large_executable
+                && let Some(range) = self.frontend.static_executable_range(request.guest_rip)
+                && range.end.saturating_sub(range.start) >= LARGE_EXECUTABLE_MIN_BYTES
             {
                 self.cache
                     .record_interior_page(key.domain, range, request.guest_rip);
