@@ -18,7 +18,7 @@ use translator_config::{
 
 use crate::cpu::{ProcessorInfo, host_features};
 use crate::deferred_invalidation::{
-    InvalidationKind, PendingInvalidationAction, PendingInvalidations,
+    InvalidationKind, MetadataUpdateKind, PendingInvalidationAction, PendingInvalidations,
 };
 use crate::memory::Arm64EcFrontend;
 use crate::{config_file, failure, ntdll};
@@ -139,6 +139,14 @@ impl Process {
         self.pending_invalidations.record_all();
     }
 
+    pub(crate) fn defer_metadata_update(&self, start: u64, end: u64, kind: MetadataUpdateKind) {
+        self.pending_invalidations.record_metadata(start, end, kind);
+    }
+
+    pub(crate) fn defer_all_metadata_updates(&self, kind: MetadataUpdateKind) {
+        self.pending_invalidations.record_all_metadata(kind);
+    }
+
     pub(crate) fn process_pending_invalidations(&self) {
         self.pending_invalidations.drain(|action| match action {
             PendingInvalidationAction::All => {
@@ -156,6 +164,20 @@ impl Process {
                     } else {
                         self.engine.invalidate_guest_range(range.start, range.end);
                     }
+                }
+            }
+            PendingInvalidationAction::MetadataAll(kind) => {
+                apply_metadata_update(kind, None);
+            }
+            PendingInvalidationAction::MetadataUpdates(updates) => {
+                for update in updates {
+                    apply_metadata_update(
+                        update.kind,
+                        Some(crate::volatile_metadata::AddressRange {
+                            start: update.start,
+                            end: update.end,
+                        }),
+                    );
                 }
             }
         });
@@ -206,6 +228,16 @@ impl Process {
         self.engine.invalidate_all();
         let handler = self.continue_handler.swap(0, Ordering::AcqRel);
         crate::exception::remove_continue_handler(handler);
+    }
+}
+
+fn apply_metadata_update(
+    kind: MetadataUpdateKind,
+    range: Option<crate::volatile_metadata::AddressRange>,
+) {
+    match kind {
+        MetadataUpdateKind::Remove => crate::volatile_metadata::remove_mapping(range),
+        MetadataUpdateKind::Poison => crate::volatile_metadata::poison(range),
     }
 }
 

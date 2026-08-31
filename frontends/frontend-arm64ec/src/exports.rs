@@ -12,6 +12,7 @@ use crate::abi::{
     current_cpu_area, current_teb,
 };
 use crate::cpu::SystemCpuInformation;
+use crate::deferred_invalidation::MetadataUpdateKind;
 use crate::memory_events::{self, EventKind, MemoryRange};
 use crate::process::ThreadRemoval;
 use crate::{call_checker, ntdll, process, thread};
@@ -233,8 +234,9 @@ pub extern "system" fn NotifyMemoryAlloc(
         && allocation_type & (MEM_RESET | MEM_RESET_UNDO) == 0
         && protection & PAGE_EXECUTE_MASK != 0
     {
-        crate::volatile_metadata::remove_mapping(
-            pending.or_else(|| range(address, size)).map(metadata_range),
+        update_cached_metadata(
+            pending.or_else(|| range(address, size)),
+            MetadataUpdateKind::Remove,
         );
         record_invalidation(
             &Cross86Telemetry.arm64ec_alloc_requests,
@@ -272,7 +274,7 @@ pub extern "system" fn NotifyMemoryFree(
     if let Some(Some(pending)) = pending
         && status == STATUS_SUCCESS
     {
-        crate::volatile_metadata::remove_mapping(Some(metadata_range(pending)));
+        update_cached_metadata(Some(pending), MetadataUpdateKind::Remove);
         record_invalidation(
             &Cross86Telemetry.arm64ec_free_requests,
             &Cross86Telemetry.arm64ec_free_removed,
@@ -301,7 +303,7 @@ pub extern "system" fn NotifyMemoryProtect(
         && status == STATUS_SUCCESS
     {
         let pending = pending.or_else(|| range(address, size));
-        crate::volatile_metadata::poison(pending.map(metadata_range));
+        update_cached_metadata(pending, MetadataUpdateKind::Poison);
         record_invalidation(
             &Cross86Telemetry.arm64ec_protect_requests,
             &Cross86Telemetry.arm64ec_protect_removed,
@@ -323,15 +325,12 @@ pub extern "system" fn NotifyMapViewOfSection(
         return STATUS_SUCCESS;
     }
     crate::syscall_fastpath::invalidate();
-    crate::volatile_metadata::remove_mapping(
-        range(address, size)
-            .or_else(|| allocation_range(address))
-            .map(metadata_range),
-    );
+    let mapped = range(address, size).or_else(|| allocation_range(address));
+    update_cached_metadata(mapped, MetadataUpdateKind::Remove);
     record_invalidation(
         &Cross86Telemetry.arm64ec_map_requests,
         &Cross86Telemetry.arm64ec_map_removed,
-        invalidate_range(range(address, size).or_else(|| allocation_range(address))),
+        invalidate_range(mapped),
     );
     STATUS_SUCCESS
 }
@@ -353,7 +352,7 @@ pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32
         if status == STATUS_SUCCESS
             && let Some(Some(pending)) = pending
         {
-            crate::volatile_metadata::remove_mapping(Some(metadata_range(pending)));
+            update_cached_metadata(Some(pending), MetadataUpdateKind::Remove);
         }
     }
 }
@@ -432,7 +431,7 @@ pub extern "system" fn BTCpu64NotifyReadFile(
     let pending = memory_events::finish(EventKind::ReadFile);
     if status >= 0 {
         let pending = pending.flatten().or_else(|| range(address, size));
-        crate::volatile_metadata::poison(pending.map(metadata_range));
+        update_cached_metadata(pending, MetadataUpdateKind::Poison);
         record_invalidation(
             &Cross86Telemetry.arm64ec_read_file_requests,
             &Cross86Telemetry.arm64ec_read_file_removed,
@@ -466,6 +465,26 @@ const fn metadata_range(range: MemoryRange) -> crate::volatile_metadata::Address
     crate::volatile_metadata::AddressRange {
         start: range.start,
         end: range.end,
+    }
+}
+
+fn update_cached_metadata(range: Option<MemoryRange>, kind: MetadataUpdateKind) {
+    if ntdll::uses_wine_synchronous_notifications() {
+        let Some(process) = process::get() else {
+            return;
+        };
+        if let Some(range) = range {
+            process.defer_metadata_update(range.start, range.end, kind);
+        } else {
+            process.defer_all_metadata_updates(kind);
+        }
+        return;
+    }
+
+    let range = range.map(metadata_range);
+    match kind {
+        MetadataUpdateKind::Remove => crate::volatile_metadata::remove_mapping(range),
+        MetadataUpdateKind::Poison => crate::volatile_metadata::poison(range),
     }
 }
 
@@ -511,7 +530,7 @@ fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
         return None;
     };
     if address.is_null() {
-        crate::volatile_metadata::poison(None);
+        update_cached_metadata(None, MetadataUpdateKind::Poison);
         if ntdll::uses_wine_synchronous_notifications() {
             process.defer_all_invalidation();
             return Some(0);
@@ -521,7 +540,7 @@ fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
     let Some(range) = range(address.cast_mut(), size) else {
         return None;
     };
-    crate::volatile_metadata::poison(Some(metadata_range(range)));
+    update_cached_metadata(Some(range), MetadataUpdateKind::Poison);
     if ntdll::uses_wine_synchronous_notifications() {
         process.defer_engine_invalidation(range.start, range.end);
         Some(0)

@@ -7,6 +7,8 @@ use spin::Mutex;
 const MAX_PENDING_RANGES: usize = 4096;
 const DRAIN_IN_PROGRESS: u8 = 1 << 0;
 const INVALIDATE_ALL: u8 = 1 << 1;
+const REMOVE_ALL_METADATA: u8 = 1 << 2;
+const POISON_ALL_METADATA: u8 = 1 << 3;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum InvalidationKind {
@@ -32,6 +34,19 @@ pub(super) struct PendingRange {
     pub(super) start: u64,
     pub(super) end: u64,
     pub(super) kind: InvalidationKind,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum MetadataUpdateKind {
+    Remove,
+    Poison,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingMetadataUpdate {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) kind: MetadataUpdateKind,
 }
 
 #[derive(Copy, Clone)]
@@ -91,11 +106,14 @@ fn update_count(count: &mut usize, increment: bool) {
 pub(super) enum PendingInvalidationAction {
     All,
     Ranges(Vec<PendingRange>),
+    MetadataAll(MetadataUpdateKind),
+    MetadataUpdates(Vec<PendingMetadataUpdate>),
 }
 
 pub(super) struct PendingInvalidations {
     state: AtomicU8,
     ranges: ArrayQueue<PendingRange>,
+    metadata: ArrayQueue<PendingMetadataUpdate>,
     drain_lock: Mutex<()>,
 }
 
@@ -120,6 +138,7 @@ impl PendingInvalidations {
         Self {
             state: AtomicU8::new(0),
             ranges: ArrayQueue::new(MAX_PENDING_RANGES),
+            metadata: ArrayQueue::new(MAX_PENDING_RANGES),
             drain_lock: Mutex::new(()),
         }
     }
@@ -140,6 +159,32 @@ impl PendingInvalidations {
         self.state.fetch_or(INVALIDATE_ALL, Ordering::Release);
     }
 
+    pub(super) fn record_metadata(&self, start: u64, end: u64, kind: MetadataUpdateKind) {
+        if start >= end {
+            return;
+        }
+
+        if self
+            .metadata
+            .push(PendingMetadataUpdate { start, end, kind })
+            .is_err()
+        {
+            let all = match kind {
+                MetadataUpdateKind::Remove => REMOVE_ALL_METADATA,
+                MetadataUpdateKind::Poison => POISON_ALL_METADATA,
+            };
+            self.state.fetch_or(all, Ordering::Release);
+        }
+    }
+
+    pub(super) fn record_all_metadata(&self, kind: MetadataUpdateKind) {
+        let all = match kind {
+            MetadataUpdateKind::Remove => REMOVE_ALL_METADATA,
+            MetadataUpdateKind::Poison => POISON_ALL_METADATA,
+        };
+        self.state.fetch_or(all, Ordering::Release);
+    }
+
     pub(super) fn drain(&self, mut apply: impl FnMut(PendingInvalidationAction)) {
         if !self.needs_drain() {
             return;
@@ -150,13 +195,25 @@ impl PendingInvalidations {
         // observing an emptied queue but before another dispatcher applies it.
         let _drain = self.drain_lock.lock();
         let _in_progress = DrainInProgress::begin(&self.state);
-        while let Some(action) = self.take() {
-            apply(action);
+        loop {
+            let invalidation = self.take();
+            let metadata = self.take_metadata();
+            if invalidation.is_none() && metadata.is_none() {
+                break;
+            }
+            if let Some(action) = invalidation {
+                apply(action);
+            }
+            if let Some(action) = metadata {
+                apply(action);
+            }
         }
     }
 
     fn needs_drain(&self) -> bool {
-        !self.ranges.is_empty() || self.state.load(Ordering::Acquire) != 0
+        !self.ranges.is_empty()
+            || !self.metadata.is_empty()
+            || self.state.load(Ordering::Acquire) != 0
     }
 
     fn take(&self) -> Option<PendingInvalidationAction> {
@@ -215,6 +272,39 @@ impl PendingInvalidations {
             }
             debug_assert!(active.kind().is_none());
             (!merged.is_empty()).then_some(PendingInvalidationAction::Ranges(merged))
+        }
+    }
+
+    fn take_metadata(&self) -> Option<PendingInvalidationAction> {
+        let all = self.state.fetch_and(
+            !(REMOVE_ALL_METADATA | POISON_ALL_METADATA),
+            Ordering::AcqRel,
+        );
+        let count = self.metadata.len();
+        let poison_all = all & POISON_ALL_METADATA != 0;
+        let remove_all = all & REMOVE_ALL_METADATA != 0;
+        let mut updates = Vec::with_capacity(if poison_all || remove_all { 0 } else { count });
+        let mut queued_poison = false;
+        for _ in 0..count {
+            let Some(update) = self.metadata.pop() else {
+                break;
+            };
+            queued_poison |= update.kind == MetadataUpdateKind::Poison;
+            if !poison_all && !remove_all {
+                updates.push(update);
+            }
+        }
+
+        if poison_all || (remove_all && queued_poison) {
+            Some(PendingInvalidationAction::MetadataAll(
+                MetadataUpdateKind::Poison,
+            ))
+        } else if remove_all {
+            Some(PendingInvalidationAction::MetadataAll(
+                MetadataUpdateKind::Remove,
+            ))
+        } else {
+            (!updates.is_empty()).then_some(PendingInvalidationAction::MetadataUpdates(updates))
         }
     }
 }
@@ -390,6 +480,8 @@ mod tests {
                     PendingInvalidationAction::All => {
                         panic!("bounded producer set must not overflow")
                     }
+                    PendingInvalidationAction::MetadataAll(_)
+                    | PendingInvalidationAction::MetadataUpdates(_) => unreachable!(),
                 }
             }
             thread::yield_now();
@@ -401,6 +493,8 @@ mod tests {
             match action {
                 PendingInvalidationAction::Ranges(ranges) => observed += ranges.len(),
                 PendingInvalidationAction::All => panic!("bounded producer set must not overflow"),
+                PendingInvalidationAction::MetadataAll(_)
+                | PendingInvalidationAction::MetadataUpdates(_) => unreachable!(),
             }
         }
 
