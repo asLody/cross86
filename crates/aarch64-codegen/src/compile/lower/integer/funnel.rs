@@ -1,4 +1,4 @@
-use aarch64_asm::jit;
+use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
 use aarch64_ir::{Opcode, ValueId};
 
 use super::{CompileError, LowerCtx, Width, immediate, width};
@@ -55,36 +55,31 @@ impl LowerCtx<'_, '_, '_> {
                 (Width::W32, true) => jit!(writer;
                     lslv W(dst.index()), W(lhs_register.index()), W(count.index());
                     neg W(work.index()), W(count.index());
-                    lsrv W(work.index()), W(rhs.index()), W(work.index());
-                    cmp W(count.index()), #0_i64;
-                    csel W(work.index()), WZR, W(work.index()), eq;
-                    orr W(dst.index()), W(dst.index()), W(work.index())
+                    lsrv W(work.index()), W(rhs.index()), W(work.index())
                 )?,
                 (Width::W32, false) => jit!(writer;
                     lsrv W(dst.index()), W(lhs_register.index()), W(count.index());
                     neg W(work.index()), W(count.index());
-                    lslv W(work.index()), W(rhs.index()), W(work.index());
-                    cmp W(count.index()), #0_i64;
-                    csel W(work.index()), WZR, W(work.index()), eq;
-                    orr W(dst.index()), W(dst.index()), W(work.index())
+                    lslv W(work.index()), W(rhs.index()), W(work.index())
                 )?,
                 (Width::X64, true) => jit!(writer;
                     lslv X(dst.index()), X(lhs_register.index()), X(count.index());
                     neg W(work.index()), W(count.index());
-                    lsrv X(work.index()), X(rhs.index()), X(work.index());
-                    cmp W(count.index()), #0_i64;
-                    csel X(work.index()), XZR, X(work.index()), eq;
-                    orr X(dst.index()), X(dst.index()), X(work.index())
+                    lsrv X(work.index()), X(rhs.index()), X(work.index())
                 )?,
                 (Width::X64, false) => jit!(writer;
                     lsrv X(dst.index()), X(lhs_register.index()), X(count.index());
                     neg W(work.index()), W(count.index());
-                    lslv X(work.index()), X(rhs.index()), X(work.index());
-                    cmp W(count.index()), #0_i64;
-                    csel X(work.index()), XZR, X(work.index()), eq;
-                    orr X(dst.index()), X(dst.index()), X(work.index())
+                    lslv X(work.index()), X(rhs.index()), X(work.index())
                 )?,
             }
+            let done = writer.pos();
+            writer.emit_word(enc::cbz(0, count.index().into(), 0))?;
+            match width {
+                Width::W32 => jit!(writer; orr W(dst.index()), W(dst.index()), W(work.index()))?,
+                Width::X64 => jit!(writer; orr X(dst.index()), X(dst.index()), X(work.index()))?,
+            }
+            patch_relocation(writer, done, writer.pos(), BranchRelocKind::Cbz19)?;
         }
         self.finish(dst, spill)
     }

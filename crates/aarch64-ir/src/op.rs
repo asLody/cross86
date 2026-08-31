@@ -2354,12 +2354,10 @@ aarch64_ir_macros::define_ops! {
 
     #[pure]
     #[late_use(lhs, rhs, count)]
-    #[implicit_nzcv_clobber]
     FunnelShiftLeft(lhs, rhs, count) -> (value);
 
     #[pure]
     #[late_use(lhs, rhs, count)]
-    #[implicit_nzcv_clobber]
     FunnelShiftRight(lhs, rhs, count) -> (value);
 
     #[pure]
