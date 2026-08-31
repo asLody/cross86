@@ -231,6 +231,7 @@ pub struct BlockCache {
     compile_gates: Box<[CompileGate]>,
     shards: Vec<CacheShardSlot>,
     shard_mask: usize,
+    track_unit_order: bool,
     units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
     unit_order: SpinMutex<UnitOrder>,
     cover_pages: SpinMutex<HashMap<u64, Vec<CoverRecord>>>,
@@ -253,6 +254,11 @@ impl BlockCache {
     #[must_use]
     #[inline]
     pub fn new(config: CacheConfig) -> Self {
+        Self::new_with_unit_order(config, true)
+    }
+
+    #[must_use]
+    pub(crate) fn new_with_unit_order(config: CacheConfig, track_unit_order: bool) -> Self {
         let shard_count = config.effective_shard_count();
         let shards = (0..shard_count)
             .map(|_| CacheShardSlot::default())
@@ -267,6 +273,7 @@ impl BlockCache {
             compile_gates,
             shards,
             shard_mask: shard_count - 1,
+            track_unit_order,
             units: SpinMutex::new(HashMap::new()),
             unit_order: SpinMutex::new(UnitOrder::default()),
             cover_pages: SpinMutex::new(HashMap::new()),
@@ -567,9 +574,12 @@ impl BlockCache {
             on_retire(retired);
         }
 
-        let mut order = self.unit_order.lock();
-        let publication = order.next_publication;
-        order.next_publication = order.next_publication.wrapping_add(1);
+        let mut order = self.track_unit_order.then(|| self.unit_order.lock());
+        let publication = order.as_mut().map_or(0, |order| {
+            let publication = order.next_publication;
+            order.next_publication = order.next_publication.wrapping_add(1);
+            publication
+        });
         let mut units = self.units.lock();
         units.insert(
             unit_key,
@@ -579,15 +589,17 @@ impl BlockCache {
                 publication,
             },
         );
-        order.entries.push_back((unit_key, publication));
-        if order.entries.len() >= UNIT_ORDER_COMPACT_MIN
-            && order.entries.len() > units.len().saturating_mul(2)
-        {
-            order.entries.retain(|(key, publication)| {
-                units
-                    .get(key)
-                    .is_some_and(|record| record.publication == *publication)
-            });
+        if let Some(order) = order.as_mut() {
+            order.entries.push_back((unit_key, publication));
+            if order.entries.len() >= UNIT_ORDER_COMPACT_MIN
+                && order.entries.len() > units.len().saturating_mul(2)
+            {
+                order.entries.retain(|(key, publication)| {
+                    units
+                        .get(key)
+                        .is_some_and(|record| record.publication == *publication)
+                });
+            }
         }
         let Some(record) = units.get(&unit_key) else {
             unreachable!("published unit record must exist");
@@ -686,6 +698,9 @@ impl BlockCache {
         target_count: usize,
         mut on_removed: impl FnMut(CachedUnit),
     ) -> usize {
+        if !self.track_unit_order {
+            return 0;
+        }
         let _invalidation = self.invalidation_lock.invalidation();
         let _publish = self.publish_lock.lock();
         let mut order = self.unit_order.lock();

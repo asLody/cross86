@@ -264,8 +264,10 @@ impl<B, F> Engine<B, F> {
         let smc_tracker = config
             .smc_platform
             .map(|p| SpinMutex::new(SmcTracker::new(p)));
+        let cache =
+            BlockCache::new_with_unit_order(config.cache, config.max_cached_units.is_some());
         Self {
-            cache: BlockCache::new(config.cache),
+            cache,
             code_heap,
             shared_code_entry,
             backend,
