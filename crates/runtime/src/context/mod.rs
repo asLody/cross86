@@ -68,6 +68,7 @@ pub struct BackendState {
     pub atomic_helper_arg2: u64,
     pub jit_return_cache_entry: u64,
     pub ret_cache_second_ptr: u64,
+    pub jit_link_miss_entry: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -389,6 +390,7 @@ impl GuestContext {
         self.backend.atomic_helper_arg2 = 0;
         self.backend.jit_return_cache_entry = 0;
         self.backend.ret_cache_second_ptr = 0;
+        self.backend.jit_link_miss_entry = 0;
     }
 
     /// Replace the guest MXCSR image and keep the derived unmasked-exception
@@ -532,6 +534,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, jit_return_cache_entry);
     pub const RET_CACHE_SECOND_PTR: usize =
         Self::BACKEND + offset_of!(BackendState, ret_cache_second_ptr);
+    pub const JIT_LINK_MISS_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, jit_link_miss_entry);
     pub const CALLBACK_FAST_RIP: usize =
         Self::BACKEND + offset_of!(BackendState, callback_fast_rip);
     pub const CALLBACK_FAST_HOST: usize =

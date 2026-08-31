@@ -812,6 +812,7 @@ pub(crate) struct RuntimeStubs {
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
+    link_miss_offset: u32,
     return_offset: u32,
     recovery_offset: u32,
     helper_call_offset: u32,
@@ -980,6 +981,8 @@ impl RuntimeStubs {
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             return_miss_offset: byte_offset(miss_veneers[2].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
+            link_miss_offset: byte_offset(resolver)
+                .unwrap_or_else(|_| unreachable!("shared code is small")),
             return_offset,
             recovery_offset,
             helper_call_offset,
@@ -1024,6 +1027,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn return_miss_entry(&self, base: u64) -> u64 {
         base + self.return_miss_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn link_miss_entry(&self, base: u64) -> u64 {
+        base + self.link_miss_offset as u64
     }
 
     #[inline]
@@ -2351,14 +2359,7 @@ fn emit_link_miss_from_lr(words: &mut Vec<u32>) -> Result<usize, BackendError> {
         1,
         ABI_SCRATCH.into(),
         STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::JIT_RETURN_MISS_ENTRY, 8)?,
-    ));
-    words.push(enc::add_imm(
-        1,
-        ABI_SCRATCH.into(),
-        ABI_SCRATCH.into(),
-        8,
-        0,
+        scaled_offset(GuestContextLayout::JIT_LINK_MISS_ENTRY, 8)?,
     ));
     words.push(enc::br(ABI_SCRATCH.into()));
     Ok(miss)

@@ -132,6 +132,7 @@ impl Backend for Aarch64Backend {
             self.stubs.native_leaf_return_entry(shared_code_entry);
         guest_context.backend.jit_return_cache_entry =
             self.stubs.return_cache_entry(shared_code_entry);
+        guest_context.backend.jit_link_miss_entry = self.stubs.link_miss_entry(shared_code_entry);
     }
 
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
