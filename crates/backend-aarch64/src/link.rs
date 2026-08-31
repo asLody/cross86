@@ -54,15 +54,108 @@ pub(crate) struct LinkIndex {
 #[derive(Debug, Default)]
 struct LinkTable {
     sites: HashMap<HostAddr, LinkSite>,
-    outgoing: HashMap<HostAddr, Vec<HostAddr>>,
-    incoming: HashMap<HostAddr, HashSet<HostAddr>>,
+    outgoing: HashMap<HostAddr, LinkAddresses>,
+    incoming: HashMap<HostAddr, LinkSources>,
     incoming_pages: HashMap<usize, HashSet<HostAddr>>,
+}
+
+#[derive(Clone, Debug)]
+enum LinkAddresses {
+    One(HostAddr),
+    Multiple(Vec<HostAddr>),
+}
+
+impl LinkAddresses {
+    fn push(addresses: &mut Option<Self>, address: HostAddr) {
+        match addresses {
+            None => *addresses = Some(Self::One(address)),
+            Some(Self::One(first)) => {
+                let first = *first;
+                let mut multiple = Vec::with_capacity(2);
+                multiple.push(first);
+                multiple.push(address);
+                *addresses = Some(Self::Multiple(multiple));
+            }
+            Some(Self::Multiple(multiple)) => multiple.push(address),
+        }
+    }
+
+    fn for_each(self, mut apply: impl FnMut(HostAddr)) {
+        match self {
+            Self::One(address) => apply(address),
+            Self::Multiple(addresses) => addresses.into_iter().for_each(apply),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LinkSources {
+    One(HostAddr),
+    Multiple(HashSet<HostAddr>),
+}
+
+impl LinkSources {
+    fn insert(&mut self, site: HostAddr) {
+        match self {
+            Self::One(first) if *first == site => {}
+            Self::One(first) => {
+                let first = *first;
+                let mut multiple = HashSet::with_capacity(2);
+                multiple.insert(first);
+                multiple.insert(site);
+                *self = Self::Multiple(multiple);
+            }
+            Self::Multiple(multiple) => {
+                multiple.insert(site);
+            }
+        }
+    }
+
+    fn remove(&mut self, site: HostAddr) -> bool {
+        match self {
+            Self::One(first) => *first == site,
+            Self::Multiple(multiple) => {
+                multiple.remove(&site);
+                if multiple.len() == 1 {
+                    let remaining = *multiple
+                        .iter()
+                        .next()
+                        .unwrap_or_else(|| unreachable!("one source remains"));
+                    *self = Self::One(remaining);
+                    return false;
+                }
+                multiple.is_empty()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Multiple(multiple) => multiple.len(),
+        }
+    }
+
+    fn for_each(self, mut apply: impl FnMut(HostAddr)) {
+        match self {
+            Self::One(site) => apply(site),
+            Self::Multiple(sites) => sites.into_iter().for_each(apply),
+        }
+    }
 }
 
 impl LinkTable {
     fn insert_incoming(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
         let new_target = !self.incoming.contains_key(&target);
-        self.incoming.entry(target).or_default().insert(site);
+        match self.incoming.entry(target) {
+            hashbrown::hash_map::Entry::Occupied(mut sources) => {
+                sources.get_mut().insert(site);
+            }
+            hashbrown::hash_map::Entry::Vacant(sources) => {
+                sources.insert(LinkSources::One(site));
+            }
+        }
         if new_target {
             self.incoming_pages
                 .entry(target.get() as usize / page_size)
@@ -71,7 +164,7 @@ impl LinkTable {
         }
     }
 
-    fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<HashSet<HostAddr>> {
+    fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<LinkSources> {
         let incoming = self.incoming.remove(&target)?;
         let page = target.get() as usize / page_size;
         let remove_page = self.incoming_pages.get_mut(&page).is_some_and(|targets| {
@@ -85,10 +178,10 @@ impl LinkTable {
     }
 
     fn unlink(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
-        let remove_target = self.incoming.get_mut(&target).is_some_and(|sites| {
-            sites.remove(&site);
-            sites.is_empty()
-        });
+        let remove_target = self
+            .incoming
+            .get_mut(&target)
+            .is_some_and(|sites| sites.remove(site));
         if remove_target {
             let _ = self.remove_target(target, page_size);
         }
@@ -110,7 +203,7 @@ impl LinkIndex {
 
         let mut table = self.table.lock();
         let block = HostAddr::new(entry);
-        let mut outgoing = Vec::with_capacity(pending.len());
+        let mut outgoing = None;
         table.sites.reserve(pending.len());
         for pending in pending {
             let Some(site_addr) = entry.checked_add(u64::from(pending.site_offset)) else {
@@ -135,10 +228,12 @@ impl LinkIndex {
                 previous.is_none(),
                 "published code addresses must be unique"
             );
-            outgoing.push(HostAddr::new(site_addr));
+            LinkAddresses::push(&mut outgoing, HostAddr::new(site_addr));
         }
-        let previous = table.outgoing.insert(block, outgoing);
-        debug_assert!(previous.is_none(), "published blocks must be unique");
+        if let Some(outgoing) = outgoing {
+            let previous = table.outgoing.insert(block, outgoing);
+            debug_assert!(previous.is_none(), "published blocks must be unique");
+        }
     }
 
     pub(crate) fn exit(&self, site_addr: u64) -> Option<LinkExit> {
@@ -219,7 +314,7 @@ impl LinkIndex {
         let mut patches = alloc::vec::Vec::new();
 
         if let Some(outgoing) = table.outgoing.get(&start).cloned() {
-            for site_addr in outgoing {
+            outgoing.for_each(|site_addr| {
                 if let Some(target) = table.sites.get(&site_addr).and_then(|site| site.target()) {
                     table.unlink(site_addr, target, page_size);
                 }
@@ -235,7 +330,7 @@ impl LinkIndex {
                         word: site.fallback_word,
                     });
                 }
-            }
+            });
         }
 
         let first_page = start.get() as usize / page_size;
@@ -255,9 +350,9 @@ impl LinkIndex {
             let Some(incoming) = table.remove_target(target, page_size) else {
                 continue;
             };
-            for patch in incoming {
+            incoming.for_each(|patch| {
                 let Some(site) = table.sites.get_mut(&patch) else {
-                    continue;
+                    return;
                 };
                 if site.target() == Some(target) {
                     site.linked_target = None;
@@ -266,7 +361,7 @@ impl LinkIndex {
                         word: site.fallback_word,
                     });
                 }
-            }
+            });
         }
         patch_code_words(&self.platform, &mut patches);
     }
@@ -277,12 +372,12 @@ impl LinkIndex {
         let Some(outgoing) = table.outgoing.get(&start).cloned() else {
             return;
         };
-        for site_addr in outgoing {
+        outgoing.for_each(|site_addr| {
             if let Some(site) = table.sites.get_mut(&site_addr) {
                 debug_assert!(site.linked_target.is_none());
                 site.retired = false;
             }
-        }
+        });
     }
 }
 
@@ -345,7 +440,10 @@ mod tests {
             table.insert_incoming(HostAddr::new(0x40_0000 + index * 4), target, 4096);
         }
 
-        assert_eq!(table.incoming.get(&target).map(HashSet::len), Some(4096));
+        assert_eq!(
+            table.incoming.get(&target).map(LinkSources::len),
+            Some(4096)
+        );
         assert!(
             table
                 .incoming_pages
