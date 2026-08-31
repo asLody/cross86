@@ -162,6 +162,11 @@ impl ReturnTargetCache {
         (self.active().mask() as u64) << RET_CACHE_BUCKET_SHIFT
     }
 
+    #[inline]
+    pub(crate) fn reclaim_retired(&self) {
+        self.retired.lock().clear();
+    }
+
     /// Observe one generated-cache miss and grow when conflicts dominate a sample.
     #[inline]
     pub(crate) fn note_miss(&self, guest_rip: u64) {
@@ -222,8 +227,7 @@ impl ReturnTargetCache {
             Box::from_raw(previous)
         };
         // Generated code can retain the old entries pointer until the miss
-        // resolver resumes it with the new pointer. Keep old tables alive for
-        // the owning EngineThread lifetime instead of adding a hot-path epoch.
+        // resolver publishes the new pointer in its guest context.
         self.retired.lock().push(previous);
         self.mark_zero_miss();
     }

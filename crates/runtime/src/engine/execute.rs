@@ -290,6 +290,7 @@ where
         let runtime = &mut guest_context.runtime;
         runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
         runtime.ret_cache_mask = self.ret_cache.scaled_mask();
+        self.ret_cache.reclaim_retired();
     }
 
     #[inline]
