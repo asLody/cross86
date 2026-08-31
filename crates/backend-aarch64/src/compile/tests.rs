@@ -275,7 +275,7 @@ fn deferred_cache_export_keeps_published_exception_metadata() {
         .unwrap_or_else(|error| panic!("cache artifact failed: {error}"));
 
     <Aarch64Backend as Backend>::on_code_published(&backend, &mut output, 0x10_0000);
-    assert!(output.faults.is_empty());
+    assert!(!output.faults.is_empty());
     let artifact =
         <Aarch64Backend as Compiler>::export_cache_artifact(&backend, &output, image, &[])
             .unwrap_or_else(|| panic!("deferred export was rejected"));
@@ -3711,8 +3711,8 @@ fn published_fault_recovers_canonical_guest_state() {
 
     Backend::on_code_published(&backend, &mut output, entry);
     assert!(
-        output.faults.is_empty(),
-        "publication must move fault metadata"
+        !output.faults.is_empty(),
+        "publication must retain cache-export fault metadata"
     );
     let site = backend
         .fault_site(fault_pc)

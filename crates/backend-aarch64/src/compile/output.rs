@@ -379,10 +379,7 @@ impl CachedAarch64Output {
             body_word_offset: output.body_word_offset,
             literal_pool_offset: output.literal_pool_offset,
             frame_bytes: output.frame_bytes,
-            faults: published.map_or_else(
-                || output.faults.clone(),
-                |metadata| metadata.recovery.faults.clone(),
-            ),
+            faults: output.faults.clone(),
             atomic_slow_paths: published.map_or_else(
                 || output.atomic_slow_paths.clone(),
                 |metadata| metadata.atomic_slow_paths.as_ref().clone(),
@@ -391,10 +388,7 @@ impl CachedAarch64Output {
                 || output.tso_patches.clone(),
                 |metadata| metadata.tso_patches.as_ref().clone(),
             ),
-            statepoints: published.map_or_else(
-                || output.statepoints.clone(),
-                |metadata| metadata.recovery.statepoints.clone(),
-            ),
+            statepoints: output.statepoints.clone(),
             recovery_values: published.map_or_else(
                 || output.recovery_values.clone(),
                 |metadata| metadata.recovery.recovery_values.clone(),

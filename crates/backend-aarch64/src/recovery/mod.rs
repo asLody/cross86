@@ -23,12 +23,63 @@ pub(crate) struct RecoveryMetadata {
     pub guest_start: u64,
     pub guest_end: u64,
     pub instruction_count: u16,
-    pub faults: alloc::vec::Vec<CompiledFault>,
-    pub statepoints: alloc::vec::Vec<CompiledStatepoint>,
+    faults: Box<[RecoveryFault]>,
+    statepoints: Box<[RecoveryStatepoint]>,
     pub recovery_values: alloc::vec::Vec<CompiledRecoveryValue>,
     pub flag_recipes: alloc::vec::Vec<CompiledFlags>,
     pub recovery_immediates: alloc::vec::Vec<RecoveryImmediate>,
     pub source_map: CompiledSourceMap,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecoveryHeader {
+    pub code_len_bytes: u32,
+    pub body_word_offset: u32,
+    pub frame_bytes: u32,
+    pub return_byte_offset: u32,
+    pub guest_start: u64,
+    pub guest_end: u64,
+    pub instruction_count: u16,
+}
+
+impl RecoveryMetadata {
+    pub(crate) fn new(
+        header: RecoveryHeader,
+        faults: &[CompiledFault],
+        statepoints: &[CompiledStatepoint],
+        recovery_values: &mut alloc::vec::Vec<CompiledRecoveryValue>,
+        flag_recipes: &mut alloc::vec::Vec<CompiledFlags>,
+        recovery_immediates: &mut alloc::vec::Vec<RecoveryImmediate>,
+        source_map: &mut CompiledSourceMap,
+    ) -> Option<Self> {
+        let faults = faults
+            .iter()
+            .copied()
+            .map(|fault| RecoveryFault::new(header.guest_start, fault))
+            .collect::<Option<alloc::vec::Vec<_>>>()?
+            .into_boxed_slice();
+        let statepoints = statepoints
+            .iter()
+            .copied()
+            .map(|point| RecoveryStatepoint::new(header.guest_start, point))
+            .collect::<Option<alloc::vec::Vec<_>>>()?
+            .into_boxed_slice();
+        Some(Self {
+            code_len_bytes: header.code_len_bytes,
+            body_word_offset: header.body_word_offset,
+            frame_bytes: header.frame_bytes,
+            return_byte_offset: header.return_byte_offset,
+            guest_start: header.guest_start,
+            guest_end: header.guest_end,
+            instruction_count: header.instruction_count,
+            faults,
+            statepoints,
+            recovery_values: core::mem::take(recovery_values),
+            flag_recipes: core::mem::take(flag_recipes),
+            recovery_immediates: core::mem::take(recovery_immediates),
+            source_map: core::mem::take(source_map),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -41,8 +92,6 @@ pub(crate) struct RecoveryBlock {
     guest_start: u64,
     guest_end: u64,
     instruction_count: u16,
-    faults: Box<[RecoveryFault]>,
-    statepoints: Box<[RecoveryStatepoint]>,
     metadata: Arc<RecoveryMetadata>,
 }
 
@@ -58,18 +107,6 @@ impl RecoveryBlock {
             return None;
         }
         let guest_start = metadata.guest_start;
-        let faults = metadata
-            .faults
-            .iter()
-            .cloned()
-            .map(|fault| RecoveryFault::new(guest_start, fault))
-            .collect::<Option<alloc::vec::Vec<_>>>()?;
-        let statepoints = metadata
-            .statepoints
-            .iter()
-            .cloned()
-            .map(|point| RecoveryStatepoint::new(guest_start, point))
-            .collect::<Option<alloc::vec::Vec<_>>>()?;
         Some(Self {
             host_start: entry,
             host_end,
@@ -79,8 +116,6 @@ impl RecoveryBlock {
             guest_start,
             guest_end: metadata.guest_end,
             instruction_count: metadata.instruction_count,
-            faults: faults.into_boxed_slice(),
-            statepoints: statepoints.into_boxed_slice(),
             metadata,
         })
     }
@@ -104,19 +139,21 @@ impl RecoveryBlock {
         }
         let word_offset = u32::try_from(byte_offset / 4).ok()?;
         let index = self
+            .metadata
             .faults
             .partition_point(|fault| fault.word_offset() < word_offset);
-        let fault = *self.faults.get(index)?;
+        let fault = *self.metadata.faults.get(index)?;
         (fault.word_offset() == word_offset)
             .then(|| self.statepoint(fault).map(|point| (fault, point)))?
     }
 
     pub(crate) fn statepoint(&self, fault: RecoveryFault) -> Option<RecoveryStatepoint> {
         let index = self
+            .metadata
             .statepoints
             .partition_point(|point| point.word_offset() <= fault.word_offset())
             .checked_sub(1)?;
-        let point = self.statepoints[index];
+        let point = self.metadata.statepoints[index];
         (point.guest_ip(self.guest_start) == fault.guest_ip(self.guest_start)).then_some(point)
     }
 
@@ -211,10 +248,11 @@ impl RecoveryBlock {
         .map_err(|_| RecoveryError::InvalidMetadata)?;
         let body_offset = word_offset.saturating_sub(body_word_offset);
         let point = self
+            .metadata
             .statepoints
             .partition_point(|point| point.word_offset() <= body_offset)
             .checked_sub(1)
-            .and_then(|index| self.statepoints.get(index).copied());
+            .and_then(|index| self.metadata.statepoints.get(index).copied());
         let flags = point
             .and_then(|point| point.flags(&self.metadata.flag_recipes))
             .unwrap_or(CompiledFlags::Native {

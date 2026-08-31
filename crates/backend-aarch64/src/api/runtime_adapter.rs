@@ -18,7 +18,7 @@ use runtime::memory::FrontendMemoryError;
 use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
 use crate::exception::ExceptionMetadata;
-use crate::recovery::RecoveryMetadata;
+use crate::recovery::{RecoveryHeader, RecoveryMetadata};
 
 impl Compiler for Aarch64Backend {
     type Error = BackendError;
@@ -223,8 +223,8 @@ fn publish_exceptions(
     else {
         return;
     };
-    let metadata = ExceptionMetadata {
-        recovery: Arc::new(RecoveryMetadata {
+    let Some(recovery) = RecoveryMetadata::new(
+        RecoveryHeader {
             code_len_bytes,
             body_word_offset: output.body_word_offset,
             frame_bytes: output.frame_bytes,
@@ -232,13 +232,18 @@ fn publish_exceptions(
             guest_start: output.guest_base,
             guest_end: output.guest_end,
             instruction_count: output.instruction_count,
-            faults: mem::take(&mut output.faults),
-            statepoints: mem::take(&mut output.statepoints),
-            recovery_values: mem::take(&mut output.recovery_values),
-            flag_recipes: mem::take(&mut output.flag_recipes),
-            recovery_immediates: mem::take(&mut output.recovery_immediates),
-            source_map: mem::take(&mut output.source_map),
-        }),
+        },
+        &output.faults,
+        &output.statepoints,
+        &mut output.recovery_values,
+        &mut output.flag_recipes,
+        &mut output.recovery_immediates,
+        &mut output.source_map,
+    ) else {
+        return;
+    };
+    let metadata = ExceptionMetadata {
+        recovery: Arc::new(recovery),
         atomic_slow_paths: Arc::new(mem::take(&mut output.atomic_slow_paths)),
         tso_patches: Arc::new(mem::take(&mut output.tso_patches)),
     };
