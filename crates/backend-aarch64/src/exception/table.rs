@@ -57,13 +57,13 @@ impl ExceptionTable {
         let Some(recovery) = RecoveryBlock::new(host_entry, Arc::clone(&metadata.recovery)) else {
             return;
         };
-        let mut sites = Vec::with_capacity(tso_patches.len());
+        let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
         for patch in tso_patches.iter().cloned() {
             let Some(site) = TsoSite::new(host_entry, patch) else {
                 continue;
             };
             if recovery.lookup(site.hot_pc()).is_some() {
-                sites.push(site);
+                sites.push(ExceptionSite::Tso(site));
             } else {
                 debug_assert!(
                     false,
@@ -71,13 +71,12 @@ impl ExceptionTable {
                 );
             }
         }
-        let mut atomic_sites = Vec::with_capacity(atomic_slow_paths.len());
         for slow_path in atomic_slow_paths.iter().cloned() {
             let Some(site) = AtomicSite::new(host_entry, slow_path) else {
                 continue;
             };
             if recovery.lookup(site.fault_pc()).is_some() {
-                atomic_sites.push(site);
+                sites.push(ExceptionSite::Atomic(site));
             } else {
                 debug_assert!(
                     false,
@@ -95,8 +94,7 @@ impl ExceptionTable {
 
         let block = PublishedBlock {
             recovery,
-            atomic_sites: atomic_sites.into_boxed_slice(),
-            tso_sites: sites.into_boxed_slice(),
+            sites: sites.into_boxed_slice(),
             pages: BlockPages::new(page_count),
         };
 
@@ -207,23 +205,33 @@ impl ExceptionTable {
 #[derive(Debug)]
 struct PublishedBlock {
     recovery: RecoveryBlock,
-    atomic_sites: Box<[AtomicSite]>,
-    tso_sites: Box<[TsoSite]>,
+    sites: Box<[ExceptionSite]>,
     pages: BlockPages,
+}
+
+#[derive(Debug)]
+enum ExceptionSite {
+    Atomic(AtomicSite),
+    Tso(TsoSite),
 }
 
 impl PublishedBlock {
     fn atomic_binding(&self, host_pc: u64) -> Option<AtomicBinding> {
-        self.atomic_sites
-            .iter()
-            .find(|site| site.fault_pc() == host_pc)
-            .map(|site| AtomicBinding {
+        self.sites.iter().find_map(|site| {
+            let ExceptionSite::Atomic(site) = site else {
+                return None;
+            };
+            (site.fault_pc() == host_pc).then_some(AtomicBinding {
                 site: site as *const AtomicSite as usize,
             })
+        })
     }
 
     fn tso_binding(&self, host_pc: u64) -> Option<TsoBinding> {
-        self.tso_sites.iter().find_map(|site| {
+        self.sites.iter().find_map(|site| {
+            let ExceptionSite::Tso(site) = site else {
+                return None;
+            };
             let role = if site.hot_pc() == host_pc {
                 TsoRole::Hot
             } else if site.cold_pc() == Some(host_pc) {
