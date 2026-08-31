@@ -1,9 +1,10 @@
 use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
 use aarch64_ir::{RmifControl, ShiftFlagsControl, ShiftType, ValueId};
 
+use crate::compile::Aarch64Features;
 use crate::compile::CompileError;
 use crate::compile::lower::LowerCtx;
-use crate::compile::lower::integer::{Width, emit_move};
+use crate::compile::lower::integer::{Width, emit_move, immediate};
 
 impl LowerCtx<'_, '_, '_> {
     pub(in crate::compile::lower) fn shift_flags(
@@ -28,18 +29,33 @@ impl LowerCtx<'_, '_, '_> {
             emit_move(self.writer(), Width::W32, pf, previous_pf)?;
         }
 
+        let count_mask = if bits == 64 { 0x3f_u8 } else { 0x1f_u8 };
+        let immediate_count =
+            immediate(self.emitter.superblock, count).map(|count| (count as u8) & count_mask);
+        if immediate_count == Some(0) {
+            if let Some((pf, spill)) = pf_output {
+                self.finish(pf, spill)?;
+            }
+            return Ok(());
+        }
+        let direct_count = immediate_count.filter(|&count| count <= bits);
+
         let result = self.input(result, width)?;
         let input = self.input(input, width)?;
-        let count = self.input(count, Width::W32)?;
         let temporary = self.scratch.take()?;
-        let count_mask = if bits == 64 { 0x3f_i64 } else { 0x1f_i64 };
-        jit!(self.writer(); and W(temporary.index()), W(count.index()), #count_mask)?;
-        let done = self.writer().pos();
-        self.writer().emit_word(enc::cbz(
-            u32::from(width == Width::X64),
-            temporary.index().into(),
-            0,
-        ))?;
+        let done = if direct_count.is_none() {
+            let count = self.input(count, Width::W32)?;
+            jit!(self.writer(); and W(temporary.index()), W(count.index()), #i64::from(count_mask))?;
+            let done = self.writer().pos();
+            self.writer().emit_word(enc::cbz(
+                u32::from(width == Width::X64),
+                temporary.index().into(),
+                0,
+            ))?;
+            Some(done)
+        } else {
+            None
+        };
 
         if bits >= 32 {
             match (width, pf_output) {
@@ -64,8 +80,30 @@ impl LowerCtx<'_, '_, '_> {
             jit!(self.writer(); adds WZR, WZR, W(result.index()), lsl #shift)?;
         }
 
-        let mut carry = temporary;
-        let carry_bit: u8 = {
+        if let Some(count) = direct_count {
+            let carry_bit = match control.shift() {
+                ShiftType::Lsl => bits - count,
+                ShiftType::Lsr | ShiftType::Asr => count - 1,
+                ShiftType::Ror => return Err(CompileError::InvalidInstruction(self.inst)),
+            };
+            let carry_control = RmifControl::new(carry_bit.wrapping_sub(1) & 63, 0b0010)
+                .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
+            if control.inverted_carry()
+                && !self
+                    .emitter
+                    .config
+                    .features
+                    .contains(Aarch64Features::FLAGM)
+            {
+                jit!(self.writer(); mvn X(temporary.index()), X(input.index()))?;
+                self.rmif_temporary(temporary, carry_control)?;
+            } else {
+                self.rmif_register(input, carry_control)?;
+                if control.inverted_carry() {
+                    super::emit_carry_invert(self.emitter)?;
+                }
+            }
+        } else {
             // Narrow shifts operate on an aligned 32-bit image when deriving
             // carry. This discards dirty upper bits and keeps the shifted-out
             // bit available after the data result has been canonicalized.
@@ -114,18 +152,13 @@ impl LowerCtx<'_, '_, '_> {
                     jit!(self.writer(); lsr X(temporary.index()), X(carry_input.index()), X(temporary.index()))?
                 }
             }
-            0
-        };
-        if carry != temporary {
-            emit_move(self.writer(), width, temporary, carry)?;
-            carry = temporary;
+            if control.inverted_carry() {
+                jit!(self.writer(); mvn X(temporary.index()), X(temporary.index()))?;
+            }
+            let carry_control = RmifControl::new(63, 0b0010)
+                .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
+            self.rmif_temporary(temporary, carry_control)?;
         }
-        if control.inverted_carry() {
-            jit!(self.writer(); mvn X(carry.index()), X(carry.index()))?;
-        }
-        let carry_control = RmifControl::new(carry_bit.wrapping_sub(1) & 63, 0b0010)
-            .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
-        self.rmif_temporary(carry, carry_control)?;
 
         if control.shift() != ShiftType::Asr {
             match width {
@@ -141,8 +174,10 @@ impl LowerCtx<'_, '_, '_> {
             self.rmif_temporary(temporary, overflow)?;
         }
 
-        let target = self.writer().pos();
-        patch_relocation(self.writer(), done, target, BranchRelocKind::Cbz19)?;
+        if let Some(done) = done {
+            let target = self.writer().pos();
+            patch_relocation(self.writer(), done, target, BranchRelocKind::Cbz19)?;
+        }
         if let Some((pf, spill)) = pf_output {
             self.finish(pf, spill)?;
         }
