@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 
 use hashbrown::{HashMap, HashSet};
 
@@ -26,9 +27,22 @@ struct LinkSite {
     target_rip: u64,
     exit_rip: u64,
     exit_tag: ExitTag,
-    linked_target: Option<HostAddr>,
-    linked_via_veneer: bool,
+    linked_target: Option<NonZeroU64>,
     retired: bool,
+}
+
+impl LinkSite {
+    #[inline]
+    fn target(self) -> Option<HostAddr> {
+        self.linked_target.map(|target| HostAddr::new(target.get()))
+    }
+
+    #[inline]
+    fn uses_veneer(self, site_addr: HostAddr) -> bool {
+        self.target().is_some_and(|target| {
+            direct_branch(site_addr, target, self.exit_tag == ExitTag::Call).is_none()
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -114,7 +128,6 @@ impl LinkIndex {
                     exit_rip: pending.exit_rip,
                     exit_tag: pending.exit_tag,
                     linked_target: None,
-                    linked_via_veneer: false,
                     retired: false,
                 },
             );
@@ -153,6 +166,9 @@ impl LinkIndex {
         } else {
             cache_target
         };
+        let Some(target_id) = NonZeroU64::new(target) else {
+            return false;
+        };
         let target = HostAddr::new(target);
         let call = site.exit_tag == ExitTag::Call;
         let (word, via_veneer) = match direct_branch(site_addr, target, call) {
@@ -165,10 +181,12 @@ impl LinkIndex {
             }
         };
 
-        if site.linked_target == Some(target) && site.linked_via_veneer == via_veneer {
+        let previous = site.target();
+        let previous_via_veneer = site.uses_veneer(site_addr);
+        if previous == Some(target) && previous_via_veneer == via_veneer {
             return true;
         }
-        if site.linked_via_veneer && site.linked_target != Some(target) {
+        if previous_via_veneer && previous != Some(target) {
             patch_code_word(&self.platform, site_addr, site.fallback_word);
         }
         if via_veneer {
@@ -177,15 +195,14 @@ impl LinkIndex {
             };
             patch_code_u64(&self.platform, HostAddr::new(target_addr), target.get());
         }
-        if let Some(previous) = site.linked_target {
+        if let Some(previous) = previous {
             table.unlink(site_addr, previous, page_size);
         }
         table.insert_incoming(site_addr, target, page_size);
         let Some(site) = table.sites.get_mut(&site_addr) else {
             unreachable!("link site disappeared while locked");
         };
-        site.linked_target = Some(target);
-        site.linked_via_veneer = via_veneer;
+        site.linked_target = Some(target_id);
         patch_code_word(&self.platform, site_addr, word);
         true
     }
@@ -203,11 +220,7 @@ impl LinkIndex {
 
         if let Some(outgoing) = table.outgoing.get(&start).cloned() {
             for site_addr in outgoing {
-                if let Some(target) = table
-                    .sites
-                    .get(&site_addr)
-                    .and_then(|site| site.linked_target)
-                {
+                if let Some(target) = table.sites.get(&site_addr).and_then(|site| site.target()) {
                     table.unlink(site_addr, target, page_size);
                 }
                 if let Some(site) = table.sites.get_mut(&site_addr) {
@@ -216,7 +229,6 @@ impl LinkIndex {
                     // can reconstruct guest control flow, but never patch the
                     // retired source again.
                     site.linked_target = None;
-                    site.linked_via_veneer = false;
                     site.retired = true;
                     patches.push(CodePatchWord {
                         addr: site_addr,
@@ -247,9 +259,8 @@ impl LinkIndex {
                 let Some(site) = table.sites.get_mut(&patch) else {
                     continue;
                 };
-                if site.linked_target == Some(target) {
+                if site.target() == Some(target) {
                     site.linked_target = None;
-                    site.linked_via_veneer = false;
                     patches.push(CodePatchWord {
                         addr: patch,
                         word: site.fallback_word,
