@@ -12,7 +12,7 @@ use super::RFLAGS_DF_BIT;
 const RFLAGS_USER_POP_MASK: u64 = (1 << 8) | (1 << 14) | (1 << 18) | (1 << 21);
 const RFLAGS_USER_POP_MASK16: u64 = RFLAGS_USER_POP_MASK & u16::MAX as u64;
 const DIRECTION_STEP_FORWARD: u64 = 0x0804_0201;
-const DIRECTION_STEP_BACKWARD: u64 = 0xf8fc_feff;
+const DIRECTION_STEP_BYTE_BIAS: u64 = 0x0101_0101;
 
 impl LiftCtx<'_, '_> {
     pub(super) fn push(&mut self) -> Result<(), LiftError> {
@@ -275,16 +275,17 @@ impl LiftCtx<'_, '_> {
         let one = self.block.immediate(self.source, Type::I64, 1)?;
         let direction = self.block.and(self.source, direction, one, Type::I64)?;
         let direction8 = self.block.truncate(self.source, direction, Type::I8)?;
-        let condition = self.block.zero_extend(self.source, direction8, Type::I32)?;
+        let direction = self.block.zero_extend(self.source, direction8, Type::I32)?;
+        let mask = self.block.neg(self.source, direction, Type::I32)?;
         let forward = self
             .block
             .immediate(self.source, Type::I32, DIRECTION_STEP_FORWARD)?;
-        let backward = self
+        let step = self.block.xor(self.source, forward, mask, Type::I32)?;
+        let byte_bias = self
             .block
-            .immediate(self.source, Type::I32, DIRECTION_STEP_BACKWARD)?;
-        let step = self
-            .block
-            .select(self.source, condition, backward, forward, Type::I32)?;
+            .immediate(self.source, Type::I32, DIRECTION_STEP_BYTE_BIAS)?;
+        let correction = self.block.and(self.source, mask, byte_bias, Type::I32)?;
+        let step = self.block.add(self.source, step, correction, Type::I32)?;
         self.state.set_direction(self.block, direction8, step)
     }
 
