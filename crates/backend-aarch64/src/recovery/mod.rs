@@ -3,7 +3,8 @@
 mod flags;
 mod state;
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::ops::Deref;
 
 use aarch64_codegen::{
     CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlags, CompiledRecoveryValue,
@@ -24,9 +25,9 @@ pub(crate) struct RecoveryMetadata {
     pub instruction_count: u16,
     faults: Box<[RecoveryFault]>,
     statepoints: RecoveryStatepoints,
-    pub recovery_values: alloc::vec::Vec<CompiledRecoveryValue>,
-    pub flag_recipes: alloc::vec::Vec<CompiledFlags>,
-    pub recovery_immediates: alloc::vec::Vec<RecoveryImmediate>,
+    pub recovery_values: RecoveryList<CompiledRecoveryValue>,
+    pub flag_recipes: RecoveryList<CompiledFlags>,
+    pub recovery_immediates: RecoveryList<RecoveryImmediate>,
     pub source_map: CompiledSourceMap,
 }
 
@@ -68,13 +69,50 @@ impl RecoveryMetadata {
             instruction_count: header.instruction_count,
             faults,
             statepoints,
-            recovery_values: core::mem::take(recovery_values),
-            flag_recipes: core::mem::take(flag_recipes),
-            recovery_immediates: core::mem::take(recovery_immediates),
+            recovery_values: RecoveryList::from(core::mem::take(recovery_values)),
+            flag_recipes: RecoveryList::from(core::mem::take(flag_recipes)),
+            recovery_immediates: RecoveryList::from(core::mem::take(recovery_immediates)),
             source_map: core::mem::take(source_map),
         })
     }
 }
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryList<T> {
+    Empty,
+    One(T),
+    Many(Box<[T]>),
+}
+
+impl<T> From<Vec<T>> for RecoveryList<T> {
+    fn from(mut values: Vec<T>) -> Self {
+        match values.len() {
+            0 => Self::Empty,
+            1 => Self::One(
+                values
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("one value was present")),
+            ),
+            _ => Self::Many(values.into_boxed_slice()),
+        }
+    }
+}
+
+impl<T> Deref for RecoveryList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Empty => &[],
+            Self::One(value) => core::slice::from_ref(value),
+            Self::Many(values) => values,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<RecoveryList<CompiledFlags>>() == 32);
+const _: () = assert!(core::mem::size_of::<RecoveryList<CompiledRecoveryValue>>() == 24);
+const _: () = assert!(core::mem::size_of::<RecoveryList<RecoveryImmediate>>() == 24);
 
 #[derive(Debug)]
 pub(crate) struct RecoveryBlock {

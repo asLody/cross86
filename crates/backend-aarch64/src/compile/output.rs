@@ -385,15 +385,15 @@ impl CachedAarch64Output {
             statepoints: output.statepoints.clone(),
             recovery_values: published.map_or_else(
                 || output.recovery_values.clone(),
-                |metadata| metadata.recovery.recovery_values.clone(),
+                |metadata| metadata.recovery.recovery_values.to_vec(),
             ),
             flag_recipes: published.map_or_else(
                 || output.flag_recipes.clone(),
-                |metadata| metadata.recovery.flag_recipes.clone(),
+                |metadata| metadata.recovery.flag_recipes.to_vec(),
             ),
             recovery_immediates: published.map_or_else(
                 || output.recovery_immediates.clone(),
-                |metadata| metadata.recovery.recovery_immediates.clone(),
+                |metadata| metadata.recovery.recovery_immediates.to_vec(),
             ),
             source_map: published.map_or_else(
                 || output.source_map.clone(),
