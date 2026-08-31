@@ -228,6 +228,7 @@ const fn needs_operand_selection(opcode: Opcode) -> bool {
             | Opcode::CountLeadingZeros
             | Opcode::CountTrailingZeros
             | Opcode::PopulationCount
+            | Opcode::ShiftFlags
             | Opcode::StoreMem
     )
 }
@@ -370,6 +371,22 @@ fn visit_selected_inputs(
                 .map(|value| value.ty())
                 .ok_or(CompileError::InvalidInstruction(inst))?;
             selected(0, word_input(superblock, *input, ty)?)?;
+        }
+        Opcode::ShiftFlags => {
+            let [result, input, count, previous_pf] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            selected(0, *result)?;
+            selected(1, *input)?;
+            selected(2, *count)?;
+            let bits = superblock
+                .value(*result)
+                .and_then(|value| value.ty().bit_width())
+                .ok_or(CompileError::InvalidValue(*result))?;
+            let mask = if bits == 64 { 0x3f } else { 0x1f };
+            if immediate_value(superblock, *count).is_none_or(|count| count as u64 & mask == 0) {
+                selected(3, *previous_pf)?;
+            }
         }
         _ => unreachable!("direct operands bypass selection"),
     }

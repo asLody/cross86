@@ -23,15 +23,17 @@ impl LowerCtx<'_, '_, '_> {
             .and_then(|bits| u8::try_from(bits).ok())
             .ok_or(CompileError::UnsupportedType(ty))?;
         let width = if bits == 64 { Width::X64 } else { Width::W32 };
+        let count_mask = if bits == 64 { 0x3f_u8 } else { 0x1f_u8 };
+        let immediate_count =
+            immediate(self.emitter.superblock, count).map(|count| (count as u8) & count_mask);
         let pf_output = self.needed(pf).then(|| self.output(pf)).transpose()?;
-        if let Some((pf, _)) = pf_output {
+        if immediate_count.is_none_or(|count| count == 0)
+            && let Some((pf, _)) = pf_output
+        {
             let previous_pf = self.input(previous_pf, Width::W32)?;
             emit_move(self.writer(), Width::W32, pf, previous_pf)?;
         }
 
-        let count_mask = if bits == 64 { 0x3f_u8 } else { 0x1f_u8 };
-        let immediate_count =
-            immediate(self.emitter.superblock, count).map(|count| (count as u8) & count_mask);
         if immediate_count == Some(0) {
             if let Some((pf, spill)) = pf_output {
                 self.finish(pf, spill)?;

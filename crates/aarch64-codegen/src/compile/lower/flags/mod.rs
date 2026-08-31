@@ -24,6 +24,9 @@ enum RmifSource {
 
 impl LowerCtx<'_, '_, '_> {
     pub(super) fn load_pf(&mut self, result: ValueId) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            return Ok(());
+        }
         let (dst, spill) = self.output(result)?;
         let pf = self.emitter.config.flags().pf();
         emit_move(self.writer(), Width::W32, dst, pf)?;
