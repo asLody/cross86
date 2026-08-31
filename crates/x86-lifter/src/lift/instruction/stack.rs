@@ -294,12 +294,11 @@ impl LiftCtx<'_, '_> {
         } else {
             RFLAGS_USER_POP_MASK
         };
-        let mask = self.block.immediate(self.source, Type::I64, writable)?;
-        let incoming = self.block.and(self.source, word, mask, Type::I64)?;
         let current = self.state.rflags_system(self.block)?;
-        let keep = self.block.immediate(self.source, Type::I64, !writable)?;
-        let current = self.block.and(self.source, current, keep, Type::I64)?;
-        let system = self.block.or(self.source, current, incoming, Type::I64)?;
+        let changed = self.block.xor(self.source, current, word, Type::I64)?;
+        let mask = self.block.immediate(self.source, Type::I64, writable)?;
+        let changed = self.block.and(self.source, changed, mask, Type::I64)?;
+        let system = self.block.xor(self.source, current, changed, Type::I64)?;
         self.state.set_rflags_system(self.block, system)
     }
 }
