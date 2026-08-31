@@ -237,6 +237,32 @@ impl LowerCtx<'_, '_, '_> {
         self.select_resolved(result, SelectCondition::Value(condition), taken, skipped)
     }
 
+    pub(super) fn select_bool(
+        &mut self,
+        result: ValueId,
+        condition: ValueId,
+        taken: ValueId,
+        skipped: ValueId,
+    ) -> Result<(), CompileError> {
+        let width = width(self.value_type(result)?)?;
+        let condition = self.input(condition, Width::W32)?;
+        let taken = self.input(taken, width)?;
+        let skipped = self.input(skipped, width)?;
+        let (dst, spill) = self.output(result)?;
+        let work = self.scratch.take()?;
+        match width {
+            Width::W32 => jit!(self.writer();
+                sub W(work.index()), W(taken.index()), W(skipped.index());
+                madd W(dst.index()), W(work.index()), W(condition.index()), W(skipped.index())
+            )?,
+            Width::X64 => jit!(self.writer();
+                sub X(work.index()), X(taken.index()), X(skipped.index());
+                madd X(dst.index()), X(work.index()), X(condition.index()), X(skipped.index())
+            )?,
+        }
+        self.finish(dst, spill)
+    }
+
     pub(super) fn select_cmp(
         &mut self,
         result: ValueId,

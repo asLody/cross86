@@ -450,6 +450,9 @@ pub(super) fn emit_instruction<B: StateBindings>(
             SelectCmp(lhs, rhs, taken, skipped) -> (value) {
                 ctx.select_cmp(value, lhs, rhs, taken, skipped)
             }
+            SelectBool(condition, taken, skipped) -> (value) {
+                ctx.select_bool(value, condition, taken, skipped)
+            }
             SelectTest(lhs, rhs, taken, skipped) -> (value) {
                 ctx.select_test(value, lhs, rhs, taken, skipped)
             }

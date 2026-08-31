@@ -2543,6 +2543,10 @@ aarch64_ir_macros::define_ops! {
     Select(condition, taken, skipped) -> (value);
 
     #[pure]
+    #[coalesce(value: skipped)]
+    SelectBool(condition: I32, taken, skipped) -> (value);
+
+    #[pure]
     #[implicit_nzcv_clobber]
     #[aux(control: crate::NzcvControl)]
     SelectCmp(lhs, rhs, taken, skipped) -> (value);

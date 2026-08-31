@@ -628,6 +628,13 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && operand_types(1) == operand_types(2)
                     && operand_types(1) == result_types(0)
             }
+            Opcode::SelectBool => {
+                let result = result_types(0);
+                operand_types(0) == Some(Type::I32)
+                    && operand_types(1) == operand_types(2)
+                    && operand_types(1) == result
+                    && result.is_some_and(|ty| ty.is_integer() || ty.is_address())
+            }
             Opcode::SelectCmp | Opcode::SelectTest => {
                 let result = result_types(0);
                 operand_types(0) == operand_types(1)

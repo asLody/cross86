@@ -10,9 +10,9 @@ use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
     GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
-    NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, RecoverySource, RecoveryValue,
-    Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef,
-    ValueId, VerifyError,
+    NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl, RecoverySource,
+    RecoveryValue, Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value,
+    ValueDef, ValueId, VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
@@ -614,7 +614,24 @@ impl<'a> BlockBuilder<'a, Open> {
                         .ok_or(BuildError::OpcodeArity(Opcode::SelectNzcv))
                         .map(Some);
                 }
-                crate::BranchCondition::Value(_) => {}
+                crate::BranchCondition::Value(condition) => {
+                    if let Some((Opcode::Parity, inst)) = self.defining_instruction(condition)
+                        && ParityControl::decode(self.owner.superblock.instructions[inst].aux())
+                            .is_some_and(ParityControl::mask)
+                    {
+                        return self
+                            .append(
+                                Opcode::SelectBool,
+                                Some(source),
+                                &[condition, *taken, *skipped],
+                                &[result_type],
+                                0,
+                            )?
+                            .get(0)
+                            .ok_or(BuildError::OpcodeArity(Opcode::SelectBool))
+                            .map(Some);
+                    }
+                }
             }
         }
 
