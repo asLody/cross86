@@ -152,7 +152,53 @@ struct CoverRecord {
 
 #[derive(Debug, Default)]
 struct CacheShard {
-    entries: HashMap<CacheKey, Vec<CachedEntrypoint>>,
+    entries: HashMap<CacheKey, CachedEntries>,
+}
+
+#[derive(Debug)]
+enum CachedEntries {
+    One(CachedEntrypoint),
+    Multiple(Vec<CachedEntrypoint>),
+}
+
+impl CachedEntries {
+    #[inline]
+    fn as_slice(&self) -> &[CachedEntrypoint] {
+        match self {
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Multiple(entries) => entries,
+        }
+    }
+
+    fn push(&mut self, entry: CachedEntrypoint) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                let mut entries = Vec::with_capacity(2);
+                entries.push(first);
+                entries.push(entry);
+                *self = Self::Multiple(entries);
+            }
+            Self::Multiple(entries) => entries.push(entry),
+        }
+    }
+
+    fn remove_unit(&mut self, unit_guest_start: u64) -> bool {
+        match self {
+            Self::One(entry) => entry.unit_guest_start == unit_guest_start,
+            Self::Multiple(entries) => {
+                entries.retain(|entry| entry.unit_guest_start != unit_guest_start);
+                match entries.as_slice() {
+                    [] => true,
+                    [entry] => {
+                        *self = Self::One(*entry);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
 }
 
 #[repr(align(64))]
@@ -287,7 +333,7 @@ impl BlockCache {
         let entry = shard
             .entries
             .get(&key)
-            .and_then(|entries| preferred_lookup_entry(key, entries));
+            .and_then(|entries| preferred_lookup_entry(key, entries.as_slice()));
         let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
         (entry, stamp)
     }
@@ -316,7 +362,7 @@ impl BlockCache {
         let entry = shard
             .entries
             .get(&key)
-            .and_then(|entries| preferred_direct_link_entry(key, entries));
+            .and_then(|entries| preferred_direct_link_entry(key, entries.as_slice()));
         let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
         (entry, stamp)
     }
@@ -327,10 +373,9 @@ impl BlockCache {
         key: CacheKey,
     ) -> (Option<CachedEntrypoint>, Option<CachedEntrypoint>) {
         let shard = self.shards[self.shard_index(key)].lock.read();
-        shard
-            .entries
-            .get(&key)
-            .map_or((None, None), |entries| preferred_entries(key, entries))
+        shard.entries.get(&key).map_or((None, None), |entries| {
+            preferred_entries(key, entries.as_slice())
+        })
     }
 
     pub(crate) fn lookup_preferred_existing_candidate(
@@ -474,7 +519,7 @@ impl BlockCache {
             let Some(entries) = shard.entries.get(&key) else {
                 return;
             };
-            for existing in entries {
+            for existing in entries.as_slice() {
                 let existing_unit_key = CacheKey {
                     guest_rip: existing.unit_guest_start,
                     domain,
@@ -558,14 +603,18 @@ impl BlockCache {
             };
             let slot = &self.shards[self.shard_index(key)];
             let mut shard = slot.lock.write();
-            shard
-                .entries
-                .entry(key)
-                .or_default()
-                .push(CachedEntrypoint {
-                    block: entry,
-                    unit_guest_start,
-                });
+            let cached = CachedEntrypoint {
+                block: entry,
+                unit_guest_start,
+            };
+            match shard.entries.entry(key) {
+                hashbrown::hash_map::Entry::Occupied(mut entries) => {
+                    entries.get_mut().push(cached);
+                }
+                hashbrown::hash_map::Entry::Vacant(entries) => {
+                    entries.insert(CachedEntries::One(cached));
+                }
+            }
             slot.version.fetch_add(1, AtomicOrdering::Release);
         };
         if let Some(entry) = single_new_entry {
@@ -787,7 +836,7 @@ impl BlockCache {
         shard
             .entries
             .get(&key)
-            .and_then(|entries| preferred_lookup_entry(key, entries))
+            .and_then(|entries| preferred_lookup_entry(key, entries.as_slice()))
     }
 
     #[must_use]
@@ -821,11 +870,10 @@ impl BlockCache {
             };
             let slot = &self.shards[self.shard_index(key)];
             let mut shard = slot.lock.write();
-            let mut remove_key = false;
-            if let Some(entries) = shard.entries.get_mut(&key) {
-                entries.retain(|entry| entry.unit_guest_start != unit_key.guest_rip);
-                remove_key = entries.is_empty();
-            }
+            let remove_key = shard
+                .entries
+                .get_mut(&key)
+                .is_some_and(|entries| entries.remove_unit(unit_key.guest_rip));
             if remove_key {
                 shard.entries.remove(&key);
             }
