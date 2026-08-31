@@ -7,9 +7,11 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::sync::SpinMutex;
 
+#[cfg(test)]
+use super::RetCacheEntry;
 use super::{
-    AtomicRetCacheEntry, RET_CACHE_ENTRY_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_INDEX_BITS,
-    RetCacheEntry,
+    AtomicRetCacheBucket, RET_CACHE_BUCKET_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_INDEX_BITS,
+    RET_CACHE_WAYS, RetCacheBucket,
 };
 
 pub const RET_CACHE_SIZE: usize = 65_536;
@@ -32,38 +34,35 @@ pub struct ReturnTargetCache {
 }
 
 struct CacheTable {
-    entries: Box<[AtomicRetCacheEntry]>,
-    second: Box<[AtomicRetCacheEntry]>,
+    buckets: Box<[AtomicRetCacheBucket]>,
 }
 
 impl CacheTable {
     fn new(size: usize) -> Box<Self> {
         Box::new(Self {
-            entries: Self::new_entries(size),
-            second: Self::new_entries(size),
+            buckets: Self::new_buckets(size),
         })
     }
 
-    fn new_entries(size: usize) -> Box<[AtomicRetCacheEntry]> {
-        let layout = match Layout::array::<AtomicRetCacheEntry>(size) {
+    fn new_buckets(size: usize) -> Box<[AtomicRetCacheBucket]> {
+        let layout = match Layout::array::<AtomicRetCacheBucket>(size) {
             Ok(layout) => layout,
             Err(_) => panic!("return cache allocation size overflow"),
         };
-        let entries = unsafe {
+        unsafe {
             // SAFETY: AtomicU64 accepts the all-zero bit pattern. The allocation
             // uses the exact slice layout and transfers ownership to Box.
-            let entries = alloc_zeroed(layout).cast::<AtomicRetCacheEntry>();
-            if entries.is_null() {
+            let buckets = alloc_zeroed(layout).cast::<AtomicRetCacheBucket>();
+            if buckets.is_null() {
                 handle_alloc_error(layout);
             }
-            Box::from_raw(ptr::slice_from_raw_parts_mut(entries, size))
-        };
-        entries
+            Box::from_raw(ptr::slice_from_raw_parts_mut(buckets, size))
+        }
     }
 
     #[inline]
     fn mask(&self) -> usize {
-        self.entries.len() - 1
+        self.buckets.len() - 1
     }
 }
 
@@ -101,21 +100,24 @@ impl ReturnTargetCache {
     pub fn update(&self, guest_rip: u64, host_chained_entry: u64) {
         let active = self.active();
         let index = index_with_mask(guest_rip, active.mask());
-        let first = &active.entries[index];
-        let first_tag = first.tag();
-        if guest_rip == 0 || first_tag == 0 || first_tag == guest_rip {
-            first.publish(guest_rip, host_chained_entry);
-            return;
+        let ways = active.buckets[index].ways();
+        for way in ways {
+            let tag = way.tag();
+            if guest_rip == 0 || tag == 0 || tag == guest_rip {
+                way.publish(guest_rip, host_chained_entry);
+                return;
+            }
         }
-        active.second[index].publish(guest_rip, host_chained_entry);
+        ways[RET_CACHE_WAYS - 1].publish(guest_rip, host_chained_entry);
     }
 
     #[inline]
     pub fn invalidate(&self, guest_rip: u64) {
         let active = self.active();
         let index = index_with_mask(guest_rip, active.mask());
-        active.entries[index].invalidate(guest_rip);
-        active.second[index].invalidate(guest_rip);
+        for way in active.buckets[index].ways() {
+            way.invalidate(guest_rip);
+        }
         if guest_rip == 0 {
             self.mark_zero_miss();
         }
@@ -123,31 +125,24 @@ impl ReturnTargetCache {
 
     #[inline]
     pub fn clear(&self) {
-        for entry in &self.active().entries {
-            entry.clear();
-        }
-        for entry in &self.active().second {
-            entry.clear();
+        for bucket in &self.active().buckets {
+            for way in bucket.ways() {
+                way.clear();
+            }
         }
         self.mark_zero_miss();
     }
 
     #[must_use]
     #[inline]
-    pub fn as_ptr(&self) -> *const RetCacheEntry {
-        self.active().entries.as_ptr().cast()
-    }
-
-    #[must_use]
-    #[inline]
-    pub fn second_ptr(&self) -> *const RetCacheEntry {
-        self.active().second.as_ptr().cast()
+    pub fn as_ptr(&self) -> *const RetCacheBucket {
+        self.active().buckets.as_ptr().cast()
     }
 
     #[must_use]
     #[inline]
     pub fn scaled_mask(&self) -> u64 {
-        (self.active().mask() as u64) << RET_CACHE_ENTRY_SHIFT
+        (self.active().mask() as u64) << RET_CACHE_BUCKET_SHIFT
     }
 
     /// Observe one generated-cache miss and grow when conflicts dominate a sample.
@@ -155,9 +150,10 @@ impl ReturnTargetCache {
     pub(crate) fn note_miss(&self, guest_rip: u64) {
         let index = self.index(guest_rip);
         let active = self.active();
-        let first = active.entries[index].tag();
-        let second = active.second[index].tag();
-        let conflict = first != 0 && first != guest_rip && second != 0 && second != guest_rip;
+        let conflict = active.buckets[index].ways().iter().all(|way| {
+            let tag = way.tag();
+            tag != 0 && tag != guest_rip
+        });
         if conflict {
             self.sampled_conflicts.fetch_add(1, Ordering::Relaxed);
         }
@@ -169,7 +165,7 @@ impl ReturnTargetCache {
         let conflicts = self.sampled_conflicts.swap(0, Ordering::Relaxed);
         self.sampled_misses.store(0, Ordering::Relaxed);
         if conflicts.saturating_mul(CONFLICT_RATIO) >= misses {
-            self.grow(self.active().entries.len());
+            self.grow(self.active().buckets.len());
         }
     }
 
@@ -177,21 +173,22 @@ impl ReturnTargetCache {
     #[cfg(test)]
     pub(crate) fn snapshot(&self, guest_rip: u64) -> RetCacheEntry {
         let active = self.active();
-        active.entries[index_with_mask(guest_rip, active.mask())].snapshot()
+        active.buckets[index_with_mask(guest_rip, active.mask())].ways()[0].snapshot()
     }
 
     #[inline]
     fn mark_zero_miss(&self) {
         let active = self.active();
         let index = index_with_mask(0, active.mask());
-        active.entries[index].publish(RET_CACHE_ZERO_MISS_TAG, 0);
-        active.second[index].publish(RET_CACHE_ZERO_MISS_TAG, 0);
+        for way in active.buckets[index].ways() {
+            way.publish(RET_CACHE_ZERO_MISS_TAG, 0);
+        }
     }
 
     fn grow(&self, expected_size: usize) {
         let _growth = self.growth.lock();
         let active = self.active();
-        let current_size = active.entries.len();
+        let current_size = active.buckets.len();
         if current_size != expected_size || current_size >= RET_CACHE_MAX_SIZE {
             return;
         }
@@ -288,14 +285,14 @@ mod tests {
         cache.update(guest_rip, 0x5550);
         cache.update(conflict, 0x7770);
         let index = cache.index(guest_rip);
-        assert_eq!(cache.active().second[index].tag(), conflict);
+        assert_eq!(cache.active().buckets[index].ways()[1].tag(), conflict);
         cache.invalidate(guest_rip.wrapping_add(2));
-        assert_eq!(cache.active().entries[index].tag(), guest_rip);
+        assert_eq!(cache.active().buckets[index].ways()[0].tag(), guest_rip);
         cache.invalidate(conflict);
-        assert_eq!(cache.active().second[index].tag(), 0);
-        assert_eq!(cache.active().entries[index].tag(), guest_rip);
+        assert_eq!(cache.active().buckets[index].ways()[1].tag(), 0);
+        assert_eq!(cache.active().buckets[index].ways()[0].tag(), guest_rip);
         cache.invalidate(guest_rip);
-        assert_eq!(cache.active().entries[index].tag(), 0);
+        assert_eq!(cache.active().buckets[index].ways()[0].tag(), 0);
     }
 
     #[test]
@@ -306,7 +303,7 @@ mod tests {
         let second = first + stride;
         let conflict = second + stride;
         let initial_mask = cache.scaled_mask();
-        assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE);
+        assert_eq!(cache.active().buckets.len(), RET_CACHE_SIZE);
         assert!(cache.retired.lock().is_empty());
 
         cache.update(first, 0x1234);
@@ -315,8 +312,12 @@ mod tests {
             cache.note_miss(conflict);
         }
 
-        assert_eq!(cache.scaled_mask(), (initial_mask << 1) | 0x10);
-        assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE * 2);
+        assert_eq!(
+            cache.scaled_mask(),
+            ((RET_CACHE_SIZE * 2 - 1) as u64) << RET_CACHE_BUCKET_SHIFT
+        );
+        assert_ne!(cache.scaled_mask(), initial_mask);
+        assert_eq!(cache.active().buckets.len(), RET_CACHE_SIZE * 2);
         assert_eq!(cache.retired.lock().len(), 1);
         cache.update(conflict, 0x5678);
         assert_eq!(cache.snapshot(conflict).host_chained_entry, 0x5678);
@@ -341,7 +342,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("growth worker failed: {error:?}"));
         }
 
-        assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE * 2);
+        assert_eq!(cache.active().buckets.len(), RET_CACHE_SIZE * 2);
         assert_eq!(cache.retired.lock().len(), 1);
     }
 
@@ -362,10 +363,10 @@ mod tests {
         let cache = ReturnTargetCache::new_boxed();
         let mask = cache.scaled_mask();
         let guest_rip = 0x0000_7fff_1234_5678;
-        let offset = (guest_rip << (RET_CACHE_ENTRY_SHIFT - RET_CACHE_GUEST_SHIFT)) & mask;
+        let offset = (guest_rip << (RET_CACHE_BUCKET_SHIFT - RET_CACHE_GUEST_SHIFT)) & mask;
         assert_eq!(
             offset as usize,
-            cache.index(guest_rip) * core::mem::size_of::<RetCacheEntry>()
+            cache.index(guest_rip) * core::mem::size_of::<RetCacheBucket>()
         );
         cache.update(guest_rip, 0x2000);
         assert_eq!(cache.snapshot(guest_rip).guest_rip, guest_rip);

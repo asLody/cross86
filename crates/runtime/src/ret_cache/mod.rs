@@ -4,14 +4,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub use return_target::{RET_CACHE_SIZE, ReturnTargetCache, target_cache_index};
 
 pub const RET_CACHE_INDEX_BITS: u32 = RET_CACHE_SIZE.trailing_zeros();
-pub const RET_CACHE_ENTRY_SHIFT: u32 = core::mem::size_of::<RetCacheEntry>().trailing_zeros();
+pub const RET_CACHE_WAYS: usize = 2;
+pub const RET_CACHE_BUCKET_SHIFT: u32 = core::mem::size_of::<RetCacheBucket>().trailing_zeros();
 pub const RET_CACHE_GUEST_SHIFT: u32 = 3;
 pub const RET_CACHE_NATIVE_TARGET_TAG: u64 = 1;
 
 const _: () = {
     assert!(RET_CACHE_SIZE.is_power_of_two());
-    assert!(core::mem::size_of::<RetCacheEntry>().is_power_of_two());
-    assert!(RET_CACHE_GUEST_SHIFT <= RET_CACHE_ENTRY_SHIFT);
+    assert!(core::mem::size_of::<RetCacheBucket>().is_power_of_two());
+    assert!(RET_CACHE_GUEST_SHIFT <= RET_CACHE_BUCKET_SHIFT);
 };
 
 #[derive(Copy, Clone, Default)]
@@ -21,10 +22,28 @@ pub struct RetCacheEntry {
     pub host_chained_entry: u64,
 }
 
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub struct RetCacheBucket {
+    pub ways: [RetCacheEntry; RET_CACHE_WAYS],
+}
+
 #[repr(C)]
 pub(crate) struct AtomicRetCacheEntry {
     guest_rip: AtomicU64,
     host_chained_entry: AtomicU64,
+}
+
+#[repr(C)]
+pub(crate) struct AtomicRetCacheBucket {
+    ways: [AtomicRetCacheEntry; RET_CACHE_WAYS],
+}
+
+impl AtomicRetCacheBucket {
+    #[inline]
+    pub(crate) const fn ways(&self) -> &[AtomicRetCacheEntry; RET_CACHE_WAYS] {
+        &self.ways
+    }
 }
 
 impl Default for AtomicRetCacheEntry {
@@ -78,6 +97,8 @@ impl AtomicRetCacheEntry {
 
 const _: () =
     assert!(core::mem::size_of::<AtomicRetCacheEntry>() == core::mem::size_of::<RetCacheEntry>());
+const _: () =
+    assert!(core::mem::size_of::<AtomicRetCacheBucket>() == core::mem::size_of::<RetCacheBucket>());
 const _: () = assert!(core::mem::offset_of!(RetCacheEntry, guest_rip) == 0);
 const _: () = assert!(core::mem::offset_of!(RetCacheEntry, host_chained_entry) == 8);
 

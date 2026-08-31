@@ -26,7 +26,7 @@ use runtime::execution::{
 };
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::ret_cache::{
-    RET_CACHE_ENTRY_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_NATIVE_TARGET_TAG,
+    RET_CACHE_BUCKET_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_NATIVE_TARGET_TAG,
 };
 
 use crate::config::{HostFeatures, RegisterConstraints};
@@ -78,7 +78,6 @@ const _: () = assert!(CALLRET_STACK_ENTRY_SIZE == 16);
 const _: () = assert!(GuestContextLayout::RET_CACHE_PTR % 8 == 0);
 const _: () = assert!(GuestContextLayout::RET_CACHE_MASK == GuestContextLayout::RET_CACHE_PTR + 8);
 const _: () = assert!(GuestContextLayout::RET_CACHE_PTR / 8 < 64);
-const _: () = assert!(GuestContextLayout::RET_CACHE_SECOND_PTR % 8 == 0);
 const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);
 const _: () = assert!(GuestContextLayout::XMM_BASE / 16 + 14 < 64);
 const _: () = assert!(HOST_SAVE_SLOTS % 2 == 0);
@@ -2213,20 +2212,7 @@ fn emit_cache_probe(words: &mut Vec<u32>, target: Gpr) -> Result<usize, BackendE
 fn emit_second_cache_lookup(words: &mut Vec<u32>, target: Gpr) -> Result<usize, BackendError> {
     let start = words.len();
     let mut patch = PatchWords::new();
-    if !patch.push(enc::ldr_uoff(
-        1,
-        CACHE_ADDR.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::RET_CACHE_SECOND_PTR, 8)?,
-    )) || !patch.push(enc::ldr_uoff(
-        1,
-        ABI_SCRATCH.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::RET_CACHE_MASK, 8)?,
-    )) {
-        return Err(BackendError::CodeTooLarge);
-    }
-    let tag_miss = emit_cache_match_body(&mut patch, target)?;
+    let tag_miss = emit_cache_match_body(&mut patch, target, 1)?;
     words.extend_from_slice(patch.as_slice());
     Ok(start + tag_miss)
 }
@@ -2242,19 +2228,33 @@ fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, 
     )) {
         return Err(BackendError::CodeTooLarge);
     }
-    emit_cache_match_body(words, target)
+    emit_cache_match_body(words, target, 0)
 }
 
-fn emit_cache_match_body(words: &mut PatchWords, target: Gpr) -> Result<usize, BackendError> {
-    let cache_shift = i64::from(RET_CACHE_ENTRY_SHIFT - RET_CACHE_GUEST_SHIFT);
-    words.emit(|writer| {
-        jit!(writer;
-            and X(ABI_SCRATCH), X(ABI_SCRATCH), X(target.index()), lsl #cache_shift;
-            add X(CACHE_ADDR), X(CACHE_ADDR), X(ABI_SCRATCH);
-            ldp X(CACHE_ADDR), X(ABI_SCRATCH), [X(CACHE_ADDR)];
-            eor X(CACHE_ADDR), X(CACHE_ADDR), X(target.index())
-        )
-    })?;
+fn emit_cache_match_body(
+    words: &mut PatchWords,
+    target: Gpr,
+    way: usize,
+) -> Result<usize, BackendError> {
+    if way == 0 {
+        let cache_shift = i64::from(RET_CACHE_BUCKET_SHIFT - RET_CACHE_GUEST_SHIFT);
+        words.emit(|writer| {
+            jit!(writer;
+                and X(ABI_SCRATCH), X(ABI_SCRATCH), X(target.index()), lsl #cache_shift;
+                add X(CODEGEN_RESULT), X(CACHE_ADDR), X(ABI_SCRATCH)
+            )
+        })?;
+    }
+    if !words.push(enc::ldp_off(
+        1,
+        CACHE_ADDR.into(),
+        ABI_SCRATCH.into(),
+        CODEGEN_RESULT.into(),
+        i32::try_from(way * 2).map_err(|_| BackendError::CodeTooLarge)?,
+    )) {
+        return Err(BackendError::CodeTooLarge);
+    }
+    words.emit(|writer| jit!(writer; eor X(CACHE_ADDR), X(CACHE_ADDR), X(target.index())))?;
     let tag_miss = words.len;
     if !words.push(enc::cbnz(1, CACHE_ADDR.into(), 0)) {
         return Err(BackendError::CodeTooLarge);
