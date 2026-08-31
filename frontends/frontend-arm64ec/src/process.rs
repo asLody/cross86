@@ -25,7 +25,6 @@ use crate::{config_file, failure, ntdll};
 
 const ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
 const ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES: usize = 64 * 1024 * 1024;
-const ARM64EC_WINE_MAX_CACHED_UNITS: usize = 256 * 1024;
 const ARM64EC_WINE_BLOCK_BUDGET: BlockBudget = BlockBudget {
     instruction_limit: 256,
     block_limit: 64,
@@ -265,14 +264,6 @@ const fn block_budget_for_platform(is_wine: bool) -> BlockBudget {
     }
 }
 
-const fn max_cached_units_for_platform(is_wine: bool) -> Option<usize> {
-    if is_wine {
-        Some(ARM64EC_WINE_MAX_CACHED_UNITS)
-    } else {
-        None
-    }
-}
-
 fn resolve_process_config(
     is_wine: bool,
 ) -> Result<translator_config::ResolvedProcessConfig, String> {
@@ -346,9 +337,7 @@ fn platform_process_config(is_wine: bool) -> ProcessConfig {
             },
             ..TranslationOptions::default()
         },
-        engine: EngineConfig::default()
-            .with_block_budget(block_budget_for_platform(is_wine))
-            .with_max_cached_units(max_cached_units_for_platform(is_wine)),
+        engine: EngineConfig::default().with_block_budget(block_budget_for_platform(is_wine)),
         code_heap: code_heap_config_for_platform(is_wine),
         ..ProcessConfig::default()
     }
