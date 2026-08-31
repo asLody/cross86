@@ -244,9 +244,12 @@ fn publish_exceptions(
     };
     let metadata = ExceptionMetadata {
         recovery: Arc::new(recovery),
-        atomic_slow_paths: Arc::new(mem::take(&mut output.atomic_slow_paths)),
-        tso_patches: Arc::new(mem::take(&mut output.tso_patches)),
     };
     output.published_exceptions = Some(metadata.clone());
-    backend.ctx.exceptions().publish(entry_addr, metadata);
+    backend.ctx.exceptions().publish(
+        entry_addr,
+        metadata,
+        &output.atomic_slow_paths,
+        &output.tso_patches,
+    );
 }

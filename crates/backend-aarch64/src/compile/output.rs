@@ -380,14 +380,8 @@ impl CachedAarch64Output {
             literal_pool_offset: output.literal_pool_offset,
             frame_bytes: output.frame_bytes,
             faults: output.faults.clone(),
-            atomic_slow_paths: published.map_or_else(
-                || output.atomic_slow_paths.clone(),
-                |metadata| metadata.atomic_slow_paths.as_ref().clone(),
-            ),
-            tso_patches: published.map_or_else(
-                || output.tso_patches.clone(),
-                |metadata| metadata.tso_patches.as_ref().clone(),
-            ),
+            atomic_slow_paths: output.atomic_slow_paths.clone(),
+            tso_patches: output.tso_patches.clone(),
             statepoints: output.statepoints.clone(),
             recovery_values: published.map_or_else(
                 || output.recovery_values.clone(),
