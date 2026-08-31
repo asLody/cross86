@@ -117,7 +117,6 @@ pub struct CachedUnit {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct UnitRecord {
     unit: CompiledUnit,
-    domain: CacheDomain,
     publication: u64,
 }
 
@@ -130,9 +129,9 @@ struct UnitOrder {
 impl UnitRecord {
     #[must_use]
     #[inline]
-    fn into_cached(self) -> CachedUnit {
+    fn into_cached(self, domain: CacheDomain) -> CachedUnit {
         CachedUnit {
-            domain: self.domain,
+            domain,
             unit: self.unit,
         }
     }
@@ -577,14 +576,7 @@ impl BlockCache {
             publication
         });
         let mut units = self.units.lock();
-        units.insert(
-            unit_key,
-            UnitRecord {
-                unit,
-                domain,
-                publication,
-            },
-        );
+        units.insert(unit_key, UnitRecord { unit, publication });
         if let Some(order) = order.as_mut() {
             order.entries.push_back((unit_key, publication));
             if order.entries.len() >= UNIT_ORDER_COMPACT_MIN
@@ -671,7 +663,7 @@ impl BlockCache {
             let mut units = self.units.lock();
             units
                 .drain()
-                .map(|(_, record)| record.into_cached())
+                .map(|(key, record)| record.into_cached(key.domain))
                 .collect::<Vec<_>>()
         };
 
@@ -881,11 +873,11 @@ impl BlockCache {
         unit_key: CacheKey,
     ) -> Option<CachedUnit> {
         let record = units.remove(&unit_key)?;
-        self.remove_cover_records_for_unit(record.domain, &record.unit);
+        self.remove_cover_records_for_unit(unit_key.domain, &record.unit);
         for entry in record.unit.primary_entries() {
             let key = CacheKey {
                 guest_rip: entry.guest_start,
-                domain: record.domain,
+                domain: unit_key.domain,
             };
             let slot = &self.shards[self.shard_index(key)];
             let mut shard = slot.lock.write();
@@ -898,7 +890,7 @@ impl BlockCache {
             }
             slot.version.fetch_add(1, AtomicOrdering::Release);
         }
-        Some(record.into_cached())
+        Some(record.into_cached(unit_key.domain))
     }
 
     fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {
