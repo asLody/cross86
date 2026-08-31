@@ -31,26 +31,22 @@ impl CompiledSourceMapEntry {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct SourceDelta {
-    word: u32,
-    guest: i32,
-}
-
 /// Host-to-guest instruction boundaries relative to one unit-local base.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledSourceMap {
     mode: GuestMode,
+    wide: bool,
     first_word: u32,
     count: u32,
     first_guest: u64,
-    entries: Vec<SourceDelta>,
+    entries: Vec<u32>,
 }
 
 impl Default for CompiledSourceMap {
     fn default() -> Self {
         Self {
             mode: GuestMode::X86_64,
+            wide: false,
             first_word: 0,
             count: 0,
             first_guest: 0,
@@ -90,7 +86,7 @@ impl CompiledSourceMap {
             0
         } else {
             core::mem::size_of::<CompiledSourceMapEntry>()
-                + self.entries.len() * core::mem::size_of::<SourceDelta>()
+                + self.entries.len() * core::mem::size_of::<u32>()
         }
     }
 
@@ -111,9 +107,8 @@ impl CompiledSourceMap {
         if index == 0 {
             return self.first();
         }
-        self.entries
-            .get(index.checked_sub(1)?)
-            .and_then(|delta| self.resolve(*delta))
+        let (word, guest) = self.entry_delta(index.checked_sub(1)?)?;
+        self.resolve(word, guest)
     }
 
     #[must_use]
@@ -130,11 +125,27 @@ impl CompiledSourceMap {
             return None;
         }
         let relative = word_offset - self.first_word;
-        let index = self.entries.partition_point(|entry| entry.word <= relative);
+        let index = if self.wide {
+            let mut start = 0;
+            let mut end = self.entries.len() / 2;
+            while start < end {
+                let middle = start + (end - start) / 2;
+                if self.entries[middle * 2] <= relative {
+                    start = middle + 1;
+                } else {
+                    end = middle;
+                }
+            }
+            start
+        } else {
+            self.entries
+                .partition_point(|entry| *entry >> 16 <= relative)
+        };
         if index == 0 {
             self.first()
         } else {
-            self.resolve(self.entries[index - 1])
+            let (word, guest) = self.entry_delta(index - 1)?;
+            self.resolve(word, guest)
         }
     }
 
@@ -149,15 +160,26 @@ impl CompiledSourceMap {
         true
     }
 
-    fn resolve(&self, delta: SourceDelta) -> Option<CompiledSourceMapEntry> {
+    fn entry_delta(&self, index: usize) -> Option<(u32, i32)> {
+        if self.wide {
+            let start = index.checked_mul(2)?;
+            Some((
+                *self.entries.get(start)?,
+                *self.entries.get(start + 1)? as i32,
+            ))
+        } else {
+            let entry = *self.entries.get(index)?;
+            Some((entry >> 16, i32::from(entry as u16 as i16)))
+        }
+    }
+
+    fn resolve(&self, word: u32, guest: i32) -> Option<CompiledSourceMapEntry> {
         let guest_ip = match self.mode {
-            GuestMode::X86 => u64::from((self.first_guest as u32).wrapping_add(delta.guest as u32)),
-            GuestMode::X86_64 => self
-                .first_guest
-                .checked_add_signed(i64::from(delta.guest))?,
+            GuestMode::X86 => u64::from((self.first_guest as u32).wrapping_add(guest as u32)),
+            GuestMode::X86_64 => self.first_guest.checked_add_signed(i64::from(guest))?,
         };
         Some(CompiledSourceMapEntry::new(
-            self.first_word.checked_add(delta.word)?,
+            self.first_word.checked_add(word)?,
             guest_ip,
         ))
     }
@@ -241,7 +263,25 @@ impl SourceMapBuilder {
         let Some(count) = self.map.count.checked_add(1) else {
             return false;
         };
-        self.map.entries.push(SourceDelta { word, guest: delta });
+        if !self.map.wide
+            && let (Ok(word), Ok(guest)) = (u16::try_from(word), i16::try_from(delta))
+        {
+            self.map
+                .entries
+                .push((u32::from(word) << 16) | u32::from(guest as u16));
+        } else {
+            if !self.map.wide {
+                let packed = core::mem::take(&mut self.map.entries);
+                self.map.entries = Vec::with_capacity(packed.len().saturating_mul(2) + 2);
+                for entry in packed {
+                    self.map.entries.push(entry >> 16);
+                    self.map.entries.push(i32::from(entry as u16 as i16) as u32);
+                }
+                self.map.wide = true;
+            }
+            self.map.entries.push(word);
+            self.map.entries.push(delta as u32);
+        }
         self.map.count = count;
         self.last_guest = guest;
         true
@@ -264,6 +304,7 @@ mod tests {
         assert!(builder.push(300, 0x1020));
         let mut map = builder.finish();
         assert!(map.shift_words(7));
+        assert_eq!(map.encoded_bytes(), 24);
 
         assert_eq!(
             map.iter().collect::<Vec<_>>(),
@@ -289,6 +330,27 @@ mod tests {
             Some(CompiledSourceMapEntry::new(2, 0))
         );
     }
-}
 
-const _: () = assert!(core::mem::size_of::<SourceDelta>() == 8);
+    #[test]
+    fn wide_boundaries_round_trip() {
+        let mut builder = SourceMapBuilder::with_capacity(GuestMode::X86_64, 3);
+        assert!(builder.push(4, 0x1_0000));
+        assert!(builder.push(70_004, 0x1_0000 + 40_000));
+        assert!(builder.push(70_012, 0x1_0000 - 40_000));
+        let map = builder.finish();
+
+        assert_eq!(map.encoded_bytes(), 32);
+        assert_eq!(
+            map.iter().collect::<Vec<_>>(),
+            [
+                CompiledSourceMapEntry::new(4, 0x1_0000),
+                CompiledSourceMapEntry::new(70_004, 0x1_0000 + 40_000),
+                CompiledSourceMapEntry::new(70_012, 0x1_0000 - 40_000),
+            ]
+        );
+        assert_eq!(
+            map.lookup(70_010),
+            Some(CompiledSourceMapEntry::new(70_004, 0x1_0000 + 40_000))
+        );
+    }
+}
