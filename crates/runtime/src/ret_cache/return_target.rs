@@ -15,7 +15,7 @@ use super::{
 use super::{AtomicRetCacheEntry, RetCacheEntry};
 
 pub const RET_CACHE_SIZE: usize = 65_536;
-const RET_CACHE_MAX_SIZE: usize = 524_288;
+const RET_CACHE_MAX_SIZE: usize = 1_048_576;
 const SAMPLE_MISSES: u32 = 4_096;
 const CONFLICT_RATIO: u32 = 4;
 
