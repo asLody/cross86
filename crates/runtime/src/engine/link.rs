@@ -136,8 +136,7 @@ where
             .on_transfer_miss(source_rip, target_rip, exit_tag, guest_context);
         if cached_exit_tag(record_ptr).is_some() {
             thread.ret_cache.note_miss(target_rip);
-            guest_context.runtime.ret_cache_ptr = thread.ret_cache.as_ptr() as u64;
-            guest_context.runtime.ret_cache_mask = thread.ret_cache.scaled_mask();
+            thread.publish_fast_transfer_cache(guest_context);
         }
         let target_guest_mode = thread.guest_mode_for_context(guest_context);
         if target_guest_mode == GuestMode::X86_64 && !is_canonical_x86_64(target_rip) {

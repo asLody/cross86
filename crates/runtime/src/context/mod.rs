@@ -67,6 +67,7 @@ pub struct BackendState {
     pub callback_fast_host: u64,
     pub atomic_helper_arg2: u64,
     pub jit_return_cache_entry: u64,
+    pub ret_cache_second_ptr: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -387,6 +388,7 @@ impl GuestContext {
         self.backend.callback_fast_host = 0;
         self.backend.atomic_helper_arg2 = 0;
         self.backend.jit_return_cache_entry = 0;
+        self.backend.ret_cache_second_ptr = 0;
     }
 
     /// Replace the guest MXCSR image and keep the derived unmasked-exception
@@ -528,6 +530,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
     pub const JIT_RETURN_CACHE_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, jit_return_cache_entry);
+    pub const RET_CACHE_SECOND_PTR: usize =
+        Self::BACKEND + offset_of!(BackendState, ret_cache_second_ptr);
     pub const CALLBACK_FAST_RIP: usize =
         Self::BACKEND + offset_of!(BackendState, callback_fast_rip);
     pub const CALLBACK_FAST_HOST: usize =
@@ -600,6 +604,8 @@ mod tests {
         let ret_cache_ptr = (&ctx.runtime.ret_cache_ptr as *const u64).cast::<u8>() as usize - base;
         let ret_cache_mask =
             (&ctx.runtime.ret_cache_mask as *const u64).cast::<u8>() as usize - base;
+        let ret_cache_second_ptr =
+            (&ctx.backend.ret_cache_second_ptr as *const u64).cast::<u8>() as usize - base;
         let arithmetic_flags = (&ctx.arithmetic_flags as *const u32).cast::<u8>() as usize - base;
         let es = (&ctx.es as *const u16).cast::<u8>() as usize - base;
         let cs = (&ctx.cs as *const u16).cast::<u8>() as usize - base;
@@ -636,6 +642,10 @@ mod tests {
         assert_eq!(ret_cache_ptr, GuestContextLayout::RET_CACHE_PTR);
         assert_eq!(ret_cache_mask, GuestContextLayout::RET_CACHE_MASK);
         assert_eq!(ret_cache_mask, ret_cache_ptr + size_of::<u64>());
+        assert_eq!(
+            ret_cache_second_ptr,
+            GuestContextLayout::RET_CACHE_SECOND_PTR
+        );
         assert_eq!(arithmetic_flags, GuestContextLayout::ARITHMETIC_FLAGS);
         assert_eq!(es, GuestContextLayout::ES);
         assert_eq!(cs, GuestContextLayout::CS);

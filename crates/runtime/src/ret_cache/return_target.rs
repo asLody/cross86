@@ -13,7 +13,7 @@ use super::{
 };
 
 pub const RET_CACHE_SIZE: usize = 65_536;
-const RET_CACHE_MAX_SIZE: usize = 1_048_576;
+const RET_CACHE_MAX_SIZE: usize = 524_288;
 const SAMPLE_MISSES: u32 = 4_096;
 const CONFLICT_RATIO: u32 = 4;
 
@@ -33,10 +33,18 @@ pub struct ReturnTargetCache {
 
 struct CacheTable {
     entries: Box<[AtomicRetCacheEntry]>,
+    second: Box<[AtomicRetCacheEntry]>,
 }
 
 impl CacheTable {
     fn new(size: usize) -> Box<Self> {
+        Box::new(Self {
+            entries: Self::new_entries(size),
+            second: Self::new_entries(size),
+        })
+    }
+
+    fn new_entries(size: usize) -> Box<[AtomicRetCacheEntry]> {
         let layout = match Layout::array::<AtomicRetCacheEntry>(size) {
             Ok(layout) => layout,
             Err(_) => panic!("return cache allocation size overflow"),
@@ -50,7 +58,7 @@ impl CacheTable {
             }
             Box::from_raw(ptr::slice_from_raw_parts_mut(entries, size))
         };
-        Box::new(Self { entries })
+        entries
     }
 
     #[inline]
@@ -92,14 +100,22 @@ impl ReturnTargetCache {
     #[inline]
     pub fn update(&self, guest_rip: u64, host_chained_entry: u64) {
         let active = self.active();
-        active.entries[index_with_mask(guest_rip, active.mask())]
-            .publish(guest_rip, host_chained_entry);
+        let index = index_with_mask(guest_rip, active.mask());
+        let first = &active.entries[index];
+        let first_tag = first.tag();
+        if guest_rip == 0 || first_tag == 0 || first_tag == guest_rip {
+            first.publish(guest_rip, host_chained_entry);
+            return;
+        }
+        active.second[index].publish(guest_rip, host_chained_entry);
     }
 
     #[inline]
     pub fn invalidate(&self, guest_rip: u64) {
         let active = self.active();
-        active.entries[index_with_mask(guest_rip, active.mask())].invalidate(guest_rip);
+        let index = index_with_mask(guest_rip, active.mask());
+        active.entries[index].invalidate(guest_rip);
+        active.second[index].invalidate(guest_rip);
         if guest_rip == 0 {
             self.mark_zero_miss();
         }
@@ -108,6 +124,9 @@ impl ReturnTargetCache {
     #[inline]
     pub fn clear(&self) {
         for entry in &self.active().entries {
+            entry.clear();
+        }
+        for entry in &self.active().second {
             entry.clear();
         }
         self.mark_zero_miss();
@@ -121,6 +140,12 @@ impl ReturnTargetCache {
 
     #[must_use]
     #[inline]
+    pub fn second_ptr(&self) -> *const RetCacheEntry {
+        self.active().second.as_ptr().cast()
+    }
+
+    #[must_use]
+    #[inline]
     pub fn scaled_mask(&self) -> u64 {
         (self.active().mask() as u64) << RET_CACHE_ENTRY_SHIFT
     }
@@ -129,8 +154,10 @@ impl ReturnTargetCache {
     #[inline]
     pub(crate) fn note_miss(&self, guest_rip: u64) {
         let index = self.index(guest_rip);
-        let current = self.active().entries[index].tag();
-        let conflict = current != 0 && current != guest_rip;
+        let active = self.active();
+        let first = active.entries[index].tag();
+        let second = active.second[index].tag();
+        let conflict = first != 0 && first != guest_rip && second != 0 && second != guest_rip;
         if conflict {
             self.sampled_conflicts.fetch_add(1, Ordering::Relaxed);
         }
@@ -156,7 +183,9 @@ impl ReturnTargetCache {
     #[inline]
     fn mark_zero_miss(&self) {
         let active = self.active();
-        active.entries[index_with_mask(0, active.mask())].publish(RET_CACHE_ZERO_MISS_TAG, 0);
+        let index = index_with_mask(0, active.mask());
+        active.entries[index].publish(RET_CACHE_ZERO_MISS_TAG, 0);
+        active.second[index].publish(RET_CACHE_ZERO_MISS_TAG, 0);
     }
 
     fn grow(&self, expected_size: usize) {
@@ -255,24 +284,34 @@ mod tests {
     fn invalidation_clears_only_the_matching_tag() {
         let cache = ReturnTargetCache::new_boxed();
         let guest_rip = 0x0000_7fff_1234_5678;
+        let conflict = guest_rip + (1_u64 << (RET_CACHE_INDEX_BITS + RET_CACHE_GUEST_SHIFT));
         cache.update(guest_rip, 0x5550);
+        cache.update(conflict, 0x7770);
+        let index = cache.index(guest_rip);
+        assert_eq!(cache.active().second[index].tag(), conflict);
         cache.invalidate(guest_rip.wrapping_add(2));
-        assert_eq!(cache.snapshot(guest_rip).guest_rip, guest_rip);
+        assert_eq!(cache.active().entries[index].tag(), guest_rip);
+        cache.invalidate(conflict);
+        assert_eq!(cache.active().second[index].tag(), 0);
+        assert_eq!(cache.active().entries[index].tag(), guest_rip);
         cache.invalidate(guest_rip);
-        assert_eq!(cache.snapshot(guest_rip).guest_rip, 0);
+        assert_eq!(cache.active().entries[index].tag(), 0);
     }
 
     #[test]
     fn conflict_pressure_grows_the_active_cache() {
         let cache = ReturnTargetCache::new_boxed();
         let first = 0x0000_7fff_0000_1000;
-        let conflict = first + (1_u64 << (RET_CACHE_INDEX_BITS + RET_CACHE_GUEST_SHIFT));
+        let stride = 1_u64 << (RET_CACHE_INDEX_BITS + RET_CACHE_GUEST_SHIFT);
+        let second = first + stride;
+        let conflict = second + stride;
         let initial_mask = cache.scaled_mask();
         assert_eq!(cache.active().entries.len(), RET_CACHE_SIZE);
         assert!(cache.retired.lock().is_empty());
 
+        cache.update(first, 0x1234);
+        cache.update(second, 0x5678);
         for _ in 0..SAMPLE_MISSES {
-            cache.update(first, 0x1234);
             cache.note_miss(conflict);
         }
 

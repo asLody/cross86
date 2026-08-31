@@ -78,6 +78,7 @@ const _: () = assert!(CALLRET_STACK_ENTRY_SIZE == 16);
 const _: () = assert!(GuestContextLayout::RET_CACHE_PTR % 8 == 0);
 const _: () = assert!(GuestContextLayout::RET_CACHE_MASK == GuestContextLayout::RET_CACHE_PTR + 8);
 const _: () = assert!(GuestContextLayout::RET_CACHE_PTR / 8 < 64);
+const _: () = assert!(GuestContextLayout::RET_CACHE_SECOND_PTR % 8 == 0);
 const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);
 const _: () = assert!(GuestContextLayout::XMM_BASE / 16 + 14 < 64);
 const _: () = assert!(HOST_SAVE_SLOTS % 2 == 0);
@@ -609,19 +610,6 @@ impl<'a> ExitEmitter<'a> {
             return Ok(false);
         }
         let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
-        if !hot.push(enc::str_uoff(
-            1,
-            target.index().into(),
-            STATE_BASE.into(),
-            scaled_offset(GuestContextLayout::RIP, 8)?,
-        )) || !hot.push(enc::ldr_uoff(
-            1,
-            ABI_SCRATCH.into(),
-            STATE_BASE.into(),
-            scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
-        )) {
-            return Ok(false);
-        }
         let call = hot.len;
         if !hot.push(enc::adr(CACHE_ADDR.into(), 0))
             || !hot.push(enc::stp_pre(
@@ -647,12 +635,34 @@ impl<'a> ExitEmitter<'a> {
             self.block_entries,
             self.code_start,
         )?;
+        let second = self.words.len();
+        let second_miss = emit_second_cache_lookup(self.words, target)?;
+        let to_call = self.words.len();
+        self.words
+            .push(enc::b(branch_delta(to_call, patch_start + call)?));
+        let resolver = self.words.len();
+        self.words.push(enc::str_uoff(
+            1,
+            target.index().into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::RIP, 8)?,
+        ));
+        self.words.push(enc::ldr_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
+        ));
+        let resolver_call = self.words.len();
+        self.words
+            .push(enc::b(branch_delta(resolver_call, patch_start + call)?));
+        patch_cache_miss(self.words, second_miss, resolver)?;
         hot.set(
             tag_miss,
-            enc::cbz(
+            enc::cbnz(
                 1,
                 CACHE_ADDR.into(),
-                branch19_delta(patch_start + tag_miss, patch_start + call)?,
+                branch19_delta(patch_start + tag_miss, second)?,
             ),
         );
         hot.set(
@@ -1609,7 +1619,17 @@ fn try_emit_inline_cached_exit(
     if !emit_frame_close_patch(&mut hot, frame) || !emit_cache_transfer_patch(&mut hot, false)? {
         return Ok(false);
     }
+    let mut second_hit = PatchWords::new();
+    if !emit_frame_close_patch(&mut second_hit, frame)
+        || !emit_cache_transfer_patch(&mut second_hit, false)?
+    {
+        return Ok(false);
+    }
+    let second = words.len();
+    let second_miss = emit_second_cache_lookup(words, target)?;
+    words.extend_from_slice(second_hit.as_slice());
     let runtime = words.len();
+    patch_cache_miss(words, second_miss, runtime)?;
     emit_exit_prefix(words, frame);
     emit_cache_miss(words, exit, decoded, address_relocations)?;
 
@@ -1618,7 +1638,7 @@ fn try_emit_inline_cached_exit(
         enc::cbnz(
             1,
             CACHE_ADDR.into(),
-            branch19_delta(patch_start + tag_miss, runtime)?,
+            branch19_delta(patch_start + tag_miss, second)?,
         ),
     );
     install_inline_patch(words, patch_start, patch_end, &hot)
@@ -2184,6 +2204,27 @@ fn emit_cache_probe(words: &mut Vec<u32>, target: Gpr) -> Result<usize, BackendE
     Ok(start + tag_miss)
 }
 
+fn emit_second_cache_lookup(words: &mut Vec<u32>, target: Gpr) -> Result<usize, BackendError> {
+    let start = words.len();
+    let mut patch = PatchWords::new();
+    if !patch.push(enc::ldr_uoff(
+        1,
+        CACHE_ADDR.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::RET_CACHE_SECOND_PTR, 8)?,
+    )) || !patch.push(enc::ldr_uoff(
+        1,
+        ABI_SCRATCH.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::RET_CACHE_MASK, 8)?,
+    )) {
+        return Err(BackendError::CodeTooLarge);
+    }
+    let tag_miss = emit_cache_match_body(&mut patch, target)?;
+    words.extend_from_slice(patch.as_slice());
+    Ok(start + tag_miss)
+}
+
 fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, BackendError> {
     if !words.push(enc::ldp_off(
         1,
@@ -2195,6 +2236,10 @@ fn emit_cache_probe_patch(words: &mut PatchWords, target: Gpr) -> Result<usize, 
     )) {
         return Err(BackendError::CodeTooLarge);
     }
+    emit_cache_match_body(words, target)
+}
+
+fn emit_cache_match_body(words: &mut PatchWords, target: Gpr) -> Result<usize, BackendError> {
     let cache_shift = i64::from(RET_CACHE_ENTRY_SHIFT - RET_CACHE_GUEST_SHIFT);
     words.emit(|writer| {
         jit!(writer;
@@ -2237,9 +2282,15 @@ fn emit_cache_lookup(
     if !emit_cache_transfer_patch(&mut transfer, direct_call)? {
         return Err(BackendError::CodeTooLarge);
     }
+    let transfer_start = words.len();
     words.extend_from_slice(transfer.as_slice());
-    let target = words.len();
-    patch_cache_miss(words, miss, target)
+    let second = words.len();
+    patch_cache_miss(words, miss, second)?;
+    let second_miss = emit_second_cache_lookup(words, target)?;
+    let to_transfer = words.len();
+    words.push(enc::b(branch_delta(to_transfer, transfer_start)?));
+    let miss = words.len();
+    patch_cache_miss(words, second_miss, miss)
 }
 
 fn emit_cache_transfer_patch(

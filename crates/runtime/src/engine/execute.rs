@@ -286,6 +286,14 @@ where
     }
 
     #[inline]
+    pub(super) fn publish_fast_transfer_cache(&self, guest_context: &mut GuestContext) {
+        let runtime = &mut guest_context.runtime;
+        runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
+        runtime.ret_cache_mask = self.ret_cache.scaled_mask();
+        guest_context.backend.ret_cache_second_ptr = self.ret_cache.second_ptr() as u64;
+    }
+
+    #[inline]
     pub(super) fn prepare_guest_context(&mut self, guest_context: &mut GuestContext) {
         self.engine
             .backend
@@ -293,8 +301,7 @@ where
         let guest_mode = self.guest_mode_for_context(guest_context);
         self.frontend_thread
             .prepare_guest_context_for_mode(guest_context, guest_mode);
-        guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
-        guest_context.runtime.ret_cache_mask = self.ret_cache.scaled_mask();
+        self.publish_fast_transfer_cache(guest_context);
         self.callret_stack
             .publish_runtime(&mut guest_context.runtime, self.callret_stack_ptr);
         guest_context.runtime.helper_table_ptr = &self.engine.helpers as *const HelperTable as u64;
@@ -372,7 +379,6 @@ where
         self.prepare_guest_context(guest_context);
         // Instruction-extent blocks are never linked, but RET lowering still
         // probes these tables before falling back to a slow transfer.
-        guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
         let saved_runtime_context = guest_context.runtime.jit_runtime_context;
         let saved_resolver_fn = guest_context.runtime.jit_miss_resolver_fn;
         guest_context.runtime.jit_miss_resolver_fn =
@@ -438,7 +444,6 @@ where
         }
 
         self.prepare_guest_context(guest_context);
-        guest_context.runtime.ret_cache_ptr = self.ret_cache.as_ptr() as u64;
         guest_context.runtime.exit = ExitRecord::default();
         guest_context.runtime.fault = SynchronousFault::default();
         self.frontend_thread.enter_translated_code();
