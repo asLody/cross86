@@ -6,9 +6,6 @@ use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 #[cfg(test)]
 extern crate std;
 
-#[cfg(test)]
-use core::cmp::Ordering;
-
 use hashbrown::HashMap;
 use spin::RwLock;
 
@@ -147,7 +144,6 @@ struct CoverRecord {
     end: u64,
     domain: CacheDomain,
     unit_guest_start: u64,
-    primary: CompiledBlock,
 }
 
 #[derive(Debug, Default)]
@@ -867,8 +863,16 @@ impl BlockCache {
         domain: CacheDomain,
         guest_rip: u64,
     ) -> Option<CompiledBlock> {
-        self.find_covering_record(domain, guest_rip)
-            .map(|record| record.primary)
+        let unit_guest_start = self
+            .find_covering_record(domain, guest_rip)?
+            .unit_guest_start;
+        self.units
+            .lock()
+            .get(&CacheKey {
+                guest_rip: unit_guest_start,
+                domain,
+            })
+            .map(|record| record.unit.primary_block())
     }
 
     fn remove_unit_locked(
@@ -1016,7 +1020,6 @@ impl BlockCache {
             end: range.end,
             domain,
             unit_guest_start: page,
-            primary: CompiledBlock::default(),
         });
     }
 
@@ -1024,18 +1027,13 @@ impl BlockCache {
     fn find_covering_record(&self, domain: CacheDomain, guest_rip: u64) -> Option<CoverRecord> {
         let cover_pages = self.cover_pages.lock();
         let records = cover_pages.get(&cover_page(guest_rip))?;
-        records
-            .iter()
-            .copied()
-            .filter(|record| {
-                record.domain == domain && guest_rip >= record.start && guest_rip < record.end
-            })
-            .max_by(compare_cover_records)
+        records.iter().copied().find(|record| {
+            record.domain == domain && guest_rip >= record.start && guest_rip < record.end
+        })
     }
 
     fn insert_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
         let unit_guest_start = unit.guest_start();
-        let primary = unit.primary_block();
         let mut cover_pages = self.cover_pages.lock();
         for range in unit.covered_ranges() {
             if range.end <= range.start {
@@ -1048,7 +1046,6 @@ impl BlockCache {
                 end: range.end,
                 domain,
                 unit_guest_start,
-                primary,
             };
             for page in first_page..=last_page {
                 cover_pages.entry(page).or_default().push(record);
@@ -1123,18 +1120,6 @@ const fn cover_page(guest_rip: u64) -> u64 {
 #[inline]
 const fn interior_region_key(guest_rip: u64) -> u64 {
     INTERIOR_REGION_TAG | (guest_rip >> INTERIOR_REGION_SHIFT)
-}
-
-#[must_use]
-#[cfg(test)]
-fn compare_cover_records(a: &CoverRecord, b: &CoverRecord) -> Ordering {
-    if a.primary.is_preferred_entry_over(b.primary) {
-        Ordering::Greater
-    } else if b.primary.is_preferred_entry_over(a.primary) {
-        Ordering::Less
-    } else {
-        a.unit_guest_start.cmp(&b.unit_guest_start)
-    }
 }
 
 #[must_use]
