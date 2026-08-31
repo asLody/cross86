@@ -1261,9 +1261,6 @@ impl FlagState {
         }
 
         let parity = block.parity(source, pf_raw, ParityControl::new(true, true))?;
-        let one = block.immediate(source, Type::I32, 1)?;
-        let zero = block.immediate(source, Type::I32, 0)?;
-        let parity = block.select(source, parity, one, zero, Type::I32)?;
         word = insert_bit(block, source, word, parity, 2)?;
 
         let af = block.xor(source, af_raw, pf_raw, Type::I32)?;
