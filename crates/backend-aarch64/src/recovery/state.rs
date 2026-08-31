@@ -1,4 +1,4 @@
-use aarch64_codegen::{CompiledFlagSnapshot, CompiledFlags, CompiledRecoveryValue};
+use aarch64_codegen::{CompiledFlags, CompiledRecoveryValue};
 use aarch64_ir::StateSlot;
 use runtime::context::GuestContext;
 
@@ -68,13 +68,13 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
     pub(super) fn apply(
         &self,
         flags: CompiledFlags,
-        flag_snapshot: Option<CompiledFlagSnapshot>,
+        saved_flags: Option<u8>,
         recovery_values: &[CompiledRecoveryValue],
         context: &mut GuestContext,
     ) -> Result<(), RecoveryError> {
         let guest_gprs = guest_gprs(self.machine)?;
         let guest_vectors = guest_vectors(self.machine)?;
-        let arithmetic_flags = self.flags(flags, flag_snapshot)?;
+        let arithmetic_flags = self.flags(flags, saved_flags)?;
 
         context.gpr = guest_gprs;
         context.xmm = guest_vectors;

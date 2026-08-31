@@ -755,6 +755,15 @@ impl CompiledMemoryFault {
     }
 
     #[must_use]
+    pub const fn saved_flag_register(self) -> Option<u8> {
+        if self.attributes & 2 == 0 {
+            None
+        } else {
+            Some(self.attributes >> 2)
+        }
+    }
+
+    #[must_use]
     pub const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
         if self.attributes & Self::SNAPSHOT_PRESENT == 0 {
             return None;

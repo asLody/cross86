@@ -1,4 +1,4 @@
-use aarch64_codegen::{CompiledFlagSnapshot, CompiledFlags};
+use aarch64_codegen::CompiledFlags;
 use aarch64_ir::{FlagArithmetic, FlagMask, ShiftType};
 
 use super::{MachineState, RecoveryError, RecoveryReader};
@@ -14,11 +14,11 @@ impl<S: MachineState> RecoveryReader<'_, S> {
     pub(super) fn flags(
         &self,
         flags: CompiledFlags,
-        snapshot: Option<CompiledFlagSnapshot>,
+        saved_flags: Option<u8>,
     ) -> Result<u32, RecoveryError> {
         Ok(match flags {
             CompiledFlags::Native { carry_inverted } => {
-                self.native_state(snapshot, carry_inverted)?
+                self.native_state(saved_flags, carry_inverted)?
             }
             CompiledFlags::Nzcv { carry_inverted } => self.nzcv_flags(carry_inverted)?,
             CompiledFlags::Arithmetic {
@@ -39,7 +39,7 @@ impl<S: MachineState> RecoveryReader<'_, S> {
                 if preserve == 0 {
                     computed
                 } else {
-                    let native = self.native_state(snapshot, native_carry_inverted)?;
+                    let native = self.native_state(saved_flags, native_carry_inverted)?;
                     (computed & !preserve) | (native & preserve)
                 }
             }
@@ -65,11 +65,11 @@ impl<S: MachineState> RecoveryReader<'_, S> {
                 bits,
             } => bzhi(self.scalar(result)?, self.scalar(index)?, bits)?,
             CompiledFlags::SignedMultiply { lhs, rhs, bits } => {
-                let native = self.native_state(snapshot, true)?;
+                let native = self.native_state(saved_flags, true)?;
                 signed_multiply(self.scalar(lhs)?, self.scalar(rhs)?, bits, native)?
             }
             CompiledFlags::UnsignedMultiply { high } => {
-                let native = self.native_state(snapshot, true)?;
+                let native = self.native_state(saved_flags, true)?;
                 multiply_overflow(self.scalar(high)? != 0, native)
             }
             CompiledFlags::Shift {
@@ -80,7 +80,7 @@ impl<S: MachineState> RecoveryReader<'_, S> {
                 shift,
                 native_carry_inverted,
             } => {
-                let native = self.native_state(snapshot, native_carry_inverted)?;
+                let native = self.native_state(saved_flags, native_carry_inverted)?;
                 shifted(
                     self.scalar(input)?,
                     self.scalar(result)?,
@@ -93,12 +93,8 @@ impl<S: MachineState> RecoveryReader<'_, S> {
         })
     }
 
-    fn native_state(
-        &self,
-        snapshot: Option<CompiledFlagSnapshot>,
-        inverted: bool,
-    ) -> Result<u32, RecoveryError> {
-        let Some(snapshot) = snapshot else {
+    fn native_state(&self, saved_flags: Option<u8>, inverted: bool) -> Result<u32, RecoveryError> {
+        let Some(register) = saved_flags else {
             return self.pstate_flags(
                 crate::shared::abi::JIT_ABI.flags.pf,
                 crate::shared::abi::JIT_ABI.flags.af,
@@ -107,8 +103,8 @@ impl<S: MachineState> RecoveryReader<'_, S> {
         };
         let value = self
             .machine
-            .vector(snapshot.register())
-            .ok_or(RecoveryError::MissingVector(snapshot.register()))?;
+            .vector(register)
+            .ok_or(RecoveryError::MissingVector(register))?;
         let pf = u32::from_le_bytes(value[0..4].try_into().unwrap_or_else(|_| unreachable!()));
         let af = u32::from_le_bytes(value[4..8].try_into().unwrap_or_else(|_| unreachable!()));
         let nzcv = u32::from_le_bytes(value[8..12].try_into().unwrap_or_else(|_| unreachable!()));

@@ -6,9 +6,8 @@ mod state;
 use alloc::{boxed::Box, sync::Arc};
 
 use aarch64_codegen::{
-    CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlagSnapshot, CompiledFlags,
-    CompiledRecoveryValue, CompiledSourceMap, CompiledStatepoint, MemoryAccessKind,
-    RecoveryImmediate, RecoveryScalar,
+    CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlags, CompiledRecoveryValue,
+    CompiledSourceMap, CompiledStatepoint, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
 };
 use runtime::context::GuestContext;
 
@@ -185,32 +184,30 @@ impl RecoveryBlock {
         }
         .apply(
             flags,
-            fault.flag_snapshot(),
+            fault.saved_flag_register(),
             self.recovery_values(point),
             context,
         )?;
         context.rip = point.guest_ip(self.guest_start);
         let dynamic = match fault.kind() {
-            CompiledFaultKind::FloatingPoint { active } => {
+            RecoveryFaultData::FloatingPoint { active } => {
                 let active = machine
-                    .gpr(active.index())
-                    .ok_or(RecoveryError::MissingGpr(active.index()))?
-                    as u32;
+                    .gpr(active)
+                    .ok_or(RecoveryError::MissingGpr(active))? as u32;
                 context.mxcsr |= runtime::context::mxcsr_status_from_fpsr(active);
                 Some(FaultKind::FloatingPoint { active })
             }
-            CompiledFaultKind::X87FloatingPoint { active } => {
+            RecoveryFaultData::X87FloatingPoint { active } => {
                 let active = machine
-                    .gpr(active.index())
-                    .ok_or(RecoveryError::MissingGpr(active.index()))?
-                    as u32;
+                    .gpr(active)
+                    .ok_or(RecoveryError::MissingGpr(active))? as u32;
                 // An architecturally delivered #MF reports both ES and B.
                 context.fp_status |= 0x8080;
                 Some(FaultKind::Trap(runtime::fault::SynchronousFault::x87_fp(
                     active,
                 )))
             }
-            CompiledFaultKind::Memory(_) | CompiledFaultKind::Trap(_) => None,
+            RecoveryFaultData::Memory { .. } | RecoveryFaultData::Trap(_) => None,
         };
         let mut site = self.site(fault);
         if let Some(kind) = dynamic {
@@ -273,15 +270,12 @@ impl RecoveryBlock {
 
     pub(crate) fn site(&self, fault: RecoveryFault) -> FaultSite {
         let kind = match fault.kind() {
-            CompiledFaultKind::Memory(memory) => FaultKind::Memory {
-                bytes: memory.access().size().bytes(),
-                write: memory.operation() == MemoryAccessKind::Store,
-            },
-            CompiledFaultKind::FloatingPoint { .. } => FaultKind::FloatingPoint { active: 0 },
-            CompiledFaultKind::X87FloatingPoint { .. } => FaultKind::Trap(
+            RecoveryFaultData::Memory { bytes, write, .. } => FaultKind::Memory { bytes, write },
+            RecoveryFaultData::FloatingPoint { .. } => FaultKind::FloatingPoint { active: 0 },
+            RecoveryFaultData::X87FloatingPoint { .. } => FaultKind::Trap(
                 runtime::fault::SynchronousFault::exception(runtime::fault::TrapVector::Mf),
             ),
-            CompiledFaultKind::Trap(kind) => FaultKind::Trap(trap_fault(kind)),
+            RecoveryFaultData::Trap(kind) => FaultKind::Trap(trap_fault(kind)),
         };
         FaultSite {
             guest_ip: fault.guest_ip(self.guest_start),
@@ -331,7 +325,7 @@ fn trap_fault(kind: aarch64_ir::TrapKind) -> runtime::fault::SynchronousFault {
 pub(crate) struct RecoveryFault {
     word_offset: u32,
     guest: GuestOffset,
-    kind: CompiledFaultKind,
+    kind: RecoveryFaultKind,
 }
 
 impl RecoveryFault {
@@ -339,7 +333,7 @@ impl RecoveryFault {
         Some(Self {
             word_offset: fault.word_offset(),
             guest: GuestOffset::new(guest_start, fault.guest_ip())?,
-            kind: fault.kind(),
+            kind: RecoveryFaultKind::new(fault.kind())?,
         })
     }
 
@@ -351,21 +345,108 @@ impl RecoveryFault {
         self.guest.resolve(guest_start)
     }
 
-    const fn kind(self) -> CompiledFaultKind {
+    fn kind(self) -> RecoveryFaultData {
         self.kind
+            .decode()
+            .unwrap_or_else(|| unreachable!("stored fault kind is valid"))
     }
 
-    const fn flag_snapshot(self) -> Option<CompiledFlagSnapshot> {
-        match self.kind {
-            CompiledFaultKind::Memory(memory) => memory.flag_snapshot(),
-            CompiledFaultKind::FloatingPoint { .. }
-            | CompiledFaultKind::X87FloatingPoint { .. }
-            | CompiledFaultKind::Trap(_) => None,
+    fn saved_flag_register(self) -> Option<u8> {
+        match self.kind.decode()? {
+            RecoveryFaultData::Memory { saved_flags, .. } => saved_flags,
+            RecoveryFaultData::FloatingPoint { .. }
+            | RecoveryFaultData::X87FloatingPoint { .. }
+            | RecoveryFaultData::Trap(_) => None,
         }
     }
 }
 
-const _: () = assert!(core::mem::size_of::<RecoveryFault>() <= 16);
+const _: () = assert!(core::mem::size_of::<RecoveryFault>() == 12);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+struct RecoveryFaultKind(u32);
+
+impl RecoveryFaultKind {
+    const KIND_SHIFT: u32 = 29;
+    const PAYLOAD_MASK: u32 = (1 << Self::KIND_SHIFT) - 1;
+    const MEMORY_WRITE: u32 = 1 << 6;
+    const SAVED_FLAGS_PRESENT: u32 = 1 << 7;
+    const SAVED_FLAGS_SHIFT: u32 = 8;
+
+    fn new(kind: CompiledFaultKind) -> Option<Self> {
+        let value = match kind {
+            CompiledFaultKind::Memory(memory) => {
+                let mut payload = u32::from(memory.access().size().bytes());
+                if memory.operation() == MemoryAccessKind::Store {
+                    payload |= Self::MEMORY_WRITE;
+                }
+                if let Some(register) = memory.saved_flag_register() {
+                    payload |= Self::SAVED_FLAGS_PRESENT
+                        | (u32::from(register) << Self::SAVED_FLAGS_SHIFT);
+                }
+                payload
+            }
+            CompiledFaultKind::FloatingPoint { active } => {
+                (1 << Self::KIND_SHIFT) | u32::from(active.index())
+            }
+            CompiledFaultKind::X87FloatingPoint { active } => {
+                (2 << Self::KIND_SHIFT) | u32::from(active.index())
+            }
+            CompiledFaultKind::Trap(kind) => {
+                let payload = u32::try_from(kind.encode()).ok()?;
+                if payload > Self::PAYLOAD_MASK {
+                    return None;
+                }
+                (3 << Self::KIND_SHIFT) | payload
+            }
+        };
+        Some(Self(value))
+    }
+
+    fn decode(self) -> Option<RecoveryFaultData> {
+        let payload = self.0 & Self::PAYLOAD_MASK;
+        Some(match self.0 >> Self::KIND_SHIFT {
+            0 => {
+                let bytes = (payload & 0x3f) as u16;
+                if !matches!(bytes, 1 | 2 | 4 | 8 | 16 | 32) {
+                    return None;
+                }
+                let saved_flags = (payload & Self::SAVED_FLAGS_PRESENT != 0)
+                    .then_some(((payload >> Self::SAVED_FLAGS_SHIFT) & 0x1f) as u8);
+                RecoveryFaultData::Memory {
+                    bytes,
+                    write: payload & Self::MEMORY_WRITE != 0,
+                    saved_flags,
+                }
+            }
+            1 => RecoveryFaultData::FloatingPoint {
+                active: u8::try_from(payload).ok().filter(|active| *active < 32)?,
+            },
+            2 => RecoveryFaultData::X87FloatingPoint {
+                active: u8::try_from(payload).ok().filter(|active| *active < 32)?,
+            },
+            3 => RecoveryFaultData::Trap(aarch64_ir::TrapKind::decode(u64::from(payload))?),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RecoveryFaultData {
+    Memory {
+        bytes: u16,
+        write: bool,
+        saved_flags: Option<u8>,
+    },
+    FloatingPoint {
+        active: u8,
+    },
+    X87FloatingPoint {
+        active: u8,
+    },
+    Trap(aarch64_ir::TrapKind),
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryStatepoint {
