@@ -253,7 +253,8 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     break;
                 }
 
-                let control = instruction.flow_control() != FlowControl::Next;
+                let control = instruction.flow_control() != FlowControl::Next
+                    && !x86_lifter::is_next_ip_branch(&instruction);
                 let semantic = x86_lifter::ends_block(&instruction);
                 if code_start.is_some() {
                     code.extend_from_slice(&bytes[instruction_offset..decoder.position()]);

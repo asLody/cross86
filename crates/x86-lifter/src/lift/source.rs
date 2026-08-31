@@ -2,7 +2,7 @@ use aarch64_ir::{GuestSource, SourceId};
 use iced_x86::{Code, FlowControl, Instruction};
 
 use crate::LiftError;
-use crate::support::supports_instruction;
+use crate::support::{is_next_ip_branch, supports_instruction};
 
 use super::BlockBuilder;
 
@@ -24,7 +24,10 @@ pub(super) fn add(
             actual: instruction.ip(),
         });
     }
-    if index + 1 != count && instruction.flow_control() != FlowControl::Next {
+    if index + 1 != count
+        && instruction.flow_control() != FlowControl::Next
+        && !is_next_ip_branch(instruction)
+    {
         return Err(LiftError::NonTerminalControlFlow {
             ip: instruction.ip(),
             code: instruction.code(),

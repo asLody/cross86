@@ -24,6 +24,9 @@ const RFLAGS_SF_BIT: u64 = 7;
 const RFLAGS_DF_BIT: u64 = 10;
 
 pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
+    if crate::support::is_next_ip_branch(ctx.inst) {
+        return ctx.nop();
+    }
     ctx.check_simd_alignment()?;
     if ctx.deliver_pending_x87_exceptions && crate::support::delivers_pending_x87(ctx.inst) {
         ctx.x87_pending_exception()?;

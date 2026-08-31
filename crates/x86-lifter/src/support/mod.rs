@@ -13,7 +13,7 @@ pub(crate) fn requires_statepoint(
 ) -> bool {
     let class = instruction_class(inst.code());
     static_trap(inst).is_some()
-        || class.is_control()
+        || (class.is_control() && !is_next_ip_branch(inst))
         || class.requires_statepoint()
         || (deliver_pending_x87_exceptions && delivers_pending_x87(inst))
         || inst.op_kinds().any(is_memory_operand)
@@ -144,12 +144,23 @@ fn supports_lock(inst: &Instruction) -> bool {
 
 #[must_use]
 pub fn ends_block(inst: &Instruction) -> bool {
+    if is_next_ip_branch(inst) {
+        return false;
+    }
     let class = instruction_class(inst.code());
     is_terminator(inst)
         || matches!(
             class,
             InstClass::LoadMxcsr | InstClass::PopFlags | InstClass::PopSegmentExit(_)
         )
+}
+
+#[must_use]
+pub fn is_next_ip_branch(inst: &Instruction) -> bool {
+    if inst.near_branch_target() != inst.next_ip() {
+        return false;
+    }
+    matches!(instruction_class(inst.code()), InstClass::DirectJump) || inst.is_jcc_short_or_near()
 }
 
 #[must_use]

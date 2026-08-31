@@ -186,9 +186,15 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             {
                 return unsupported(last);
             }
-            Flow::Branch {
-                taken: direct_target(cfg, block_index, last.near_branch_target()),
-                skipped: direct_target(cfg, block_index, last.next_ip()),
+            let taken = direct_target(cfg, block_index, last.near_branch_target());
+            let skipped = direct_target(cfg, block_index, last.next_ip());
+            if last.near_branch_target() == last.next_ip() {
+                Flow::Jump {
+                    target: skipped,
+                    transfer: Transfer::None,
+                }
+            } else {
+                Flow::Branch { taken, skipped }
             }
         }
         InstClass::Loop(_) => Flow::Branch {
