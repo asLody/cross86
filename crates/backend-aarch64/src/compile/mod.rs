@@ -137,18 +137,10 @@ impl<'ctx> BlockCompiler<'ctx> {
         } else {
             None
         };
-        let cached_template = tail_key.and_then(|key| {
-            self.context
-                .tail_templates
-                .lock()
-                .take(key)
-                .map(|template| (key, template))
-        });
-        if let Some((key, template)) = cached_template
-            && let Some(image) = key.image(request.guest_rip)
-            && let Ok(output) = template.instantiate(image)
-        {
-            self.context.tail_templates.lock().insert(key, template);
+        let cached_output = tail_key
+            .and_then(|key| key.image(request.guest_rip).map(|image| (key, image)))
+            .and_then(|(key, image)| self.context.tail_templates.lock().instantiate(key, image));
+        if let Some(output) = cached_output {
             recycle_decoded(decoded, buffers);
             return Ok(output);
         }

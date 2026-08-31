@@ -1,15 +1,16 @@
 use aarch64_ir::MemoryOrder;
 use alloc::collections::VecDeque;
+use hashbrown::HashMap;
 use runtime::compile::{CodeImage, CodeImageId, CompileRequest, TranslationContext};
 use runtime::frontend::GuestMode;
 
-use super::output::Aarch64CompileTemplate;
+use super::output::{Aarch64CompileOutput, Aarch64CompileTemplate};
 
 pub(super) const MAX_CODE_BYTES: usize = 32;
 pub(super) const MAX_INSTRUCTIONS: usize = 8;
 const CAPACITY: usize = 128;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct TailCompileKey {
     code: [u8; MAX_CODE_BYTES],
     memory_orders: [MemoryOrder; MAX_INSTRUCTIONS],
@@ -49,29 +50,32 @@ impl TailCompileKey {
     }
 }
 
-#[derive(Debug)]
-struct TailCompileEntry {
-    key: TailCompileKey,
-    template: Aarch64CompileTemplate,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct TailCompileCache {
-    entries: VecDeque<TailCompileEntry>,
+    entries: HashMap<TailCompileKey, Aarch64CompileTemplate>,
+    order: VecDeque<TailCompileKey>,
 }
 
 impl TailCompileCache {
-    pub(super) fn take(&mut self, key: TailCompileKey) -> Option<Aarch64CompileTemplate> {
-        let index = self.entries.iter().position(|entry| entry.key == key)?;
-        self.entries.remove(index).map(|entry| entry.template)
+    pub(super) fn instantiate(
+        &self,
+        key: TailCompileKey,
+        image: CodeImage,
+    ) -> Option<Aarch64CompileOutput> {
+        self.entries.get(&key)?.instantiate(image).ok()
     }
 
     pub(super) fn insert(&mut self, key: TailCompileKey, template: Aarch64CompileTemplate) {
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            self.entries.remove(index);
-        } else if self.entries.len() == CAPACITY {
-            self.entries.pop_front();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = template;
+            return;
         }
-        self.entries.push_back(TailCompileEntry { key, template });
+        if self.entries.len() == CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, template);
+        self.order.push_back(key);
     }
 }
