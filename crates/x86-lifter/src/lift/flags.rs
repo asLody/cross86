@@ -1264,8 +1264,10 @@ impl FlagState {
         word = insert_bit(block, source, word, parity, 2)?;
 
         let af = block.xor(source, af_raw, pf_raw, Type::I32)?;
-        let af = extract_bit(block, source, af, 4)?;
-        insert_bit(block, source, word, af, 4)
+        let af_mask = block.immediate(source, Type::I32, 1 << 4)?;
+        let af = block.and(source, af, af_mask, Type::I32)?;
+        let af = block.zero_extend(source, af, Type::I64)?;
+        block.or(source, word, af, Type::I64).map_err(Into::into)
     }
 
     pub(super) fn set_carry(
