@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::iter::FusedIterator;
 
 use aarch64_ir::GuestMode;
@@ -39,7 +39,7 @@ pub struct CompiledSourceMap {
     first_word: u32,
     count: u32,
     first_guest: u64,
-    entries: Vec<u32>,
+    entries: Box<[u32]>,
 }
 
 impl Default for CompiledSourceMap {
@@ -50,7 +50,7 @@ impl Default for CompiledSourceMap {
             first_word: 0,
             count: 0,
             first_guest: 0,
-            entries: Vec::new(),
+            entries: Box::default(),
         }
     }
 }
@@ -220,6 +220,7 @@ impl FusedIterator for SourceMapIter<'_> {}
 #[derive(Default)]
 pub(super) struct SourceMapBuilder {
     map: CompiledSourceMap,
+    entries: Vec<u32>,
     last_guest: u64,
 }
 
@@ -228,9 +229,9 @@ impl SourceMapBuilder {
         Self {
             map: CompiledSourceMap {
                 mode,
-                entries: Vec::with_capacity(capacity.saturating_sub(1)),
                 ..CompiledSourceMap::default()
             },
+            entries: Vec::with_capacity(capacity.saturating_sub(1)),
             last_guest: 0,
         }
     }
@@ -266,28 +267,28 @@ impl SourceMapBuilder {
         if !self.map.wide
             && let (Ok(word), Ok(guest)) = (u16::try_from(word), i16::try_from(delta))
         {
-            self.map
-                .entries
+            self.entries
                 .push((u32::from(word) << 16) | u32::from(guest as u16));
         } else {
             if !self.map.wide {
-                let packed = core::mem::take(&mut self.map.entries);
-                self.map.entries = Vec::with_capacity(packed.len().saturating_mul(2) + 2);
+                let packed = core::mem::take(&mut self.entries);
+                self.entries = Vec::with_capacity(packed.len().saturating_mul(2) + 2);
                 for entry in packed {
-                    self.map.entries.push(entry >> 16);
-                    self.map.entries.push(i32::from(entry as u16 as i16) as u32);
+                    self.entries.push(entry >> 16);
+                    self.entries.push(i32::from(entry as u16 as i16) as u32);
                 }
                 self.map.wide = true;
             }
-            self.map.entries.push(word);
-            self.map.entries.push(delta as u32);
+            self.entries.push(word);
+            self.entries.push(delta as u32);
         }
         self.map.count = count;
         self.last_guest = guest;
         true
     }
 
-    pub(super) fn finish(self) -> CompiledSourceMap {
+    pub(super) fn finish(mut self) -> CompiledSourceMap {
+        self.map.entries = self.entries.into_boxed_slice();
         self.map
     }
 }
