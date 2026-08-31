@@ -1,7 +1,7 @@
 use aarch64_ir::{
     BranchCondition, ConditionCode, FlagArithmetic, FlagMask, FlagRecovery, FpCompareOp,
-    IntegerSize, NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl,
-    SourceId, StateSlot, Type, ValueId,
+    IntegerSize, NzcvCondition, ParityControl, RecoveryFlags, RecoverySource, RmifControl, Shift,
+    ShiftType, SourceId, StateSlot, Type, ValueId,
 };
 
 use crate::LiftError;
@@ -1238,9 +1238,9 @@ impl FlagState {
         let pf_raw = block.load_pf(source)?;
         let af_raw = block.load_af(source)?;
         let direction = block.zero_extend(source, direction, Type::I64)?;
-        let shift = block.immediate(source, Type::I64, 10)?;
-        let direction = block.shift_left(source, direction, shift, Type::I64)?;
-        let mut word = block.or(source, system, direction, Type::I64)?;
+        let direction_shift = Shift::new(ShiftType::Lsl, 10)
+            .unwrap_or_else(|| unreachable!("direction shift is encodable"));
+        let mut word = block.or_shift(source, system, direction, Type::I64, direction_shift)?;
         let reserved = block.immediate(source, Type::I64, 2)?;
         word = block.or(source, word, reserved, Type::I64)?;
 
@@ -1249,9 +1249,9 @@ impl FlagState {
         let nz_mask = block.immediate(source, Type::I32, 0b11)?;
         let nz = block.and(source, nz, nz_mask, Type::I32)?;
         let nz = block.zero_extend(source, nz, Type::I64)?;
-        let nz_target_shift = block.immediate(source, Type::I8, 6)?;
-        let nz = block.shift_left(source, nz, nz_target_shift, Type::I64)?;
-        word = block.or(source, word, nz, Type::I64)?;
+        let nz_shift = Shift::new(ShiftType::Lsl, 6)
+            .unwrap_or_else(|| unreachable!("packed N/Z shift is encodable"));
+        word = block.or_shift(source, word, nz, Type::I64, nz_shift)?;
 
         for (source_bit, target_bit, invert) in [(29_u8, 0_u8, self.cf_inverted), (28, 11, false)] {
             let bit = extract_bit(block, source, nzcv, source_bit)?;
@@ -1616,7 +1616,9 @@ fn insert_bit(
     offset: u8,
 ) -> Result<ValueId, LiftError> {
     let bit = block.zero_extend(source, bit, Type::I64)?;
-    let shift = block.immediate(source, Type::I8, u64::from(offset))?;
-    let bit = block.shift_left(source, bit, shift, Type::I64)?;
-    block.or(source, word, bit, Type::I64).map_err(Into::into)
+    let shift = Shift::new(ShiftType::Lsl, offset)
+        .unwrap_or_else(|| unreachable!("packed flag shift is encodable"));
+    block
+        .or_shift(source, word, bit, Type::I64, shift)
+        .map_err(Into::into)
 }
