@@ -4,6 +4,7 @@ mod bindings;
 mod decode;
 mod input;
 pub(crate) mod output;
+mod return_templates;
 pub(crate) mod tso;
 
 use aarch64_codegen::{CompileConfig, CounterScale};
@@ -23,7 +24,12 @@ pub(crate) use self::abi::RuntimeStubs;
 use self::bindings::ContextBindings;
 use self::decode::{DecodedSuperBlock, decode_into};
 use self::input::InputRecorder;
-use self::output::Aarch64CompileOutput;
+use self::output::{Aarch64CompileOutput, Aarch64CompileTemplate};
+pub(crate) use self::return_templates::TailCompileCache;
+use self::return_templates::{
+    MAX_CODE_BYTES as TAIL_TEMPLATE_BYTES, MAX_INSTRUCTIONS as TAIL_TEMPLATE_INSTRUCTIONS,
+    TailCompileKey,
+};
 use crate::api::{CompileObserver, CompileRecord, CompileTiming};
 
 pub struct BlockCompiler<'ctx> {
@@ -99,6 +105,58 @@ impl<'ctx> BlockCompiler<'ctx> {
             .map_or(source, |recorder| recorder as &dyn CodeSource);
         let mut decoded = self.decode(request, decode_frontend, buffers)?;
         let decoded_at = read_counter(timed);
+        let tail_key = if address_mode == AddressMode::Compact
+            && self.observer.is_none()
+            && request.instruction_limit <= TAIL_TEMPLATE_INSTRUCTIONS as u16
+            && request.block_limit <= 2
+            && !request.single_instruction
+            && request.code_validation == CodeValidation::None
+        {
+            decoded.short_return_range().and_then(|range| {
+                let code_len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+                if code_len == 0 || code_len > TAIL_TEMPLATE_BYTES {
+                    return None;
+                }
+                let mut code = [0; TAIL_TEMPLATE_BYTES];
+                decode_frontend
+                    .read_code(range.start, &mut code[..code_len])
+                    .ok()?;
+                decoded.fill_memory_orders(
+                    decode_frontend,
+                    self.memory_order(),
+                    self.volatile_memory_order(),
+                    &mut buffers.instruction_memory_orders,
+                );
+                TailCompileKey::new(
+                    request,
+                    context,
+                    &code[..code_len],
+                    &buffers.instruction_memory_orders,
+                )
+            })
+        } else {
+            None
+        };
+        let cached_template = tail_key.and_then(|key| {
+            self.context
+                .tail_templates
+                .lock()
+                .take(key)
+                .map(|template| (key, template))
+        });
+        if let Some((key, template)) = cached_template
+            && let Some(image) = key.image(request.guest_rip)
+            && let Ok(output) = template.instantiate(image)
+        {
+            self.context.tail_templates.lock().insert(key, template);
+            recycle_decoded(decoded, buffers);
+            return Ok(output);
+        }
+        let address_mode = if tail_key.is_some() {
+            AddressMode::Template
+        } else {
+            address_mode
+        };
         let (mut ir, lift_timing) =
             match self.lift_with_pruning(request, &mut decoded, decode_frontend, buffers, timed) {
                 Ok(result) => result,
@@ -119,7 +177,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
             let compile_config = self
                 .codegen_config(guard_words, timed)
-                .with_guest_address_slots(address_mode != AddressMode::Compact);
+                .with_guest_address_slots(address_mode.records_body_addresses());
             let code = aarch64_codegen::compile_with(
                 &ir,
                 &ContextBindings,
@@ -153,6 +211,12 @@ impl<'ctx> BlockCompiler<'ctx> {
             Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at))
         })();
         if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result {
+            if let Some(key) = tail_key
+                && let Some(image) = key.image(request.guest_rip)
+                && let Ok(template) = Aarch64CompileTemplate::new(output, image)
+            {
+                self.context.tail_templates.lock().insert(key, template);
+            }
             let input = recorder.map(InputRecorder::into_events);
             if let Some(observer) = self.observer {
                 let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
@@ -392,6 +456,7 @@ impl<'ctx> BlockCompiler<'ctx> {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum AddressMode {
     Compact,
+    Template,
     Relocatable,
     Adaptive(ArtifactRequirements),
 }
@@ -403,6 +468,10 @@ impl AddressMode {
             Self::Adaptive(_) => Self::Compact,
             mode => mode,
         }
+    }
+
+    const fn records_body_addresses(self) -> bool {
+        !matches!(self, Self::Compact)
     }
 }
 

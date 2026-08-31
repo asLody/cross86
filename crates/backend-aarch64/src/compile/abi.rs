@@ -36,7 +36,7 @@ use crate::shared::error::BackendError;
 
 use super::AddressMode;
 use super::decode::DecodedSuperBlock;
-use super::output::{Aarch64CompileOutput, GuestAddressRelocation};
+use super::output::{Aarch64CompileOutput, GuestAddressRelocation, TemplateAddressRelocation};
 use super::tso::TsoPatch;
 
 const STATE_BASE: u8 = JIT_ABI.context;
@@ -136,6 +136,7 @@ struct AddressRelocations {
     mode: AddressMode,
     code_start: usize,
     entries: Vec<GuestAddressRelocation>,
+    template_entries: Vec<TemplateAddressRelocation>,
 }
 
 impl AddressRelocations {
@@ -144,6 +145,7 @@ impl AddressRelocations {
             mode,
             code_start,
             entries: Vec::new(),
+            template_entries: Vec::new(),
         }
     }
 
@@ -153,11 +155,24 @@ impl AddressRelocations {
         register: u8,
         guest_address: u64,
     ) -> Result<(), BackendError> {
-        if self.mode == AddressMode::Compact {
-            emit_u64(words, register, guest_address);
+        let start = words.len();
+        if matches!(self.mode, AddressMode::Compact | AddressMode::Template) {
+            let encoding_mask = emit_u64(words, register, guest_address);
+            if self.mode == AddressMode::Compact {
+                return Ok(());
+            }
+            let word_offset = start
+                .checked_sub(self.code_start)
+                .and_then(|offset| u32::try_from(offset).ok())
+                .ok_or(BackendError::CodeTooLarge)?;
+            self.template_entries.push(TemplateAddressRelocation {
+                word_offset,
+                register,
+                guest_address,
+                encoding_mask,
+            });
             return Ok(());
         }
-        let start = words.len();
         emit_u64_fixed(words, register, guest_address);
         let word_offset = start
             .checked_sub(self.code_start)
@@ -178,18 +193,33 @@ fn append_body_address_slots(
     code_start: usize,
     slots: Vec<GuestAddressSlot>,
 ) -> Result<(), BackendError> {
-    relocations.entries.reserve(slots.len());
+    if relocations.mode == AddressMode::Template {
+        relocations.template_entries.reserve(slots.len());
+    } else {
+        relocations.entries.reserve(slots.len());
+    }
     for slot in slots {
         let word_offset = body_start
             .checked_add(slot.word_offset as usize)
             .and_then(|offset| offset.checked_sub(code_start))
             .and_then(|offset| u32::try_from(offset).ok())
             .ok_or(BackendError::CodeTooLarge)?;
-        relocations.entries.push(GuestAddressRelocation {
-            word_offset,
-            register: slot.register,
-            guest_address: slot.guest_address,
-        });
+        if relocations.mode == AddressMode::Template {
+            relocations
+                .template_entries
+                .push(TemplateAddressRelocation {
+                    word_offset,
+                    register: slot.register,
+                    guest_address: slot.guest_address,
+                    encoding_mask: 0xf,
+                });
+        } else {
+            relocations.entries.push(GuestAddressRelocation {
+                word_offset,
+                register: slot.register,
+                guest_address: slot.guest_address,
+            });
+        }
     }
     Ok(())
 }
@@ -1176,7 +1206,7 @@ impl RuntimeAbi {
         }
 
         let mut address_relocations = AddressRelocations::new(address_mode, code_word_offset);
-        if address_mode != AddressMode::Compact {
+        if address_mode.records_body_addresses() {
             append_body_address_slots(
                 &mut address_relocations,
                 body_start,
@@ -1291,6 +1321,7 @@ impl RuntimeAbi {
             source_map,
             pending_links,
             guest_address_relocations: address_relocations.entries,
+            template_address_relocations: address_relocations.template_entries,
             code_version: guard.map(|guard| guard.version),
             cache_exportable: address_mode == AddressMode::Relocatable,
             published_exceptions: None,
@@ -2695,31 +2726,48 @@ fn emit_sp_adjust(words: &mut Vec<u32>, mut bytes: u32, add: bool) {
     }
 }
 
-fn emit_u64(words: &mut Vec<u32>, register: u8, value: u64) {
+fn emit_u64(words: &mut Vec<u32>, register: u8, value: u64) -> u8 {
+    let (encoded, mask, len) = encode_u64_compact(register, value);
+    words.extend_from_slice(&encoded[..len]);
+    mask
+}
+
+pub(super) fn encode_u64_compact(register: u8, value: u64) -> ([u32; 4], u8, usize) {
+    let mut words = [0; 4];
+    let mut mask = 0_u8;
+    let mut len = 0;
     let mut emitted = false;
     for shift in 0..4 {
         let half = ((value >> (shift * 16)) & 0xffff) as u32;
         if half == 0 && (emitted || value != 0) {
             continue;
         }
-        words.push(if emitted {
+        words[len] = if emitted {
             enc::movk(1, register.into(), half, shift)
         } else {
             emitted = true;
             enc::movz(1, register.into(), half, shift)
-        });
+        };
+        mask |= 1 << shift;
+        len += 1;
     }
+    (words, mask, len)
 }
 
 fn emit_u64_fixed(words: &mut Vec<u32>, register: u8, value: u64) {
-    for shift in 0..4 {
+    words.extend_from_slice(&encode_u64_fixed(register, value));
+}
+
+pub(super) fn encode_u64_fixed(register: u8, value: u64) -> [u32; 4] {
+    core::array::from_fn(|index| {
+        let shift = index as u32;
         let half = ((value >> (shift * 16)) & 0xffff) as u32;
-        words.push(if shift == 0 {
+        if shift == 0 {
             enc::movz(1, register.into(), half, shift)
         } else {
             enc::movk(1, register.into(), half, shift)
-        });
-    }
+        }
+    })
 }
 
 fn align_frame(bytes: u32) -> Result<u32, BackendError> {

@@ -30,6 +30,7 @@ pub(crate) struct BackendContext {
     /// recycling. Parallel compilations use separate sets instead of losing
     /// reuse whenever one global pool is busy.
     compilation_buffers: [SpinMutex<CompilationBuffers>; COMPILATION_BUFFER_COUNT],
+    pub(crate) tail_templates: SpinMutex<crate::compile::TailCompileCache>,
 }
 
 impl BackendContext {
@@ -71,6 +72,7 @@ impl BackendContext {
             compilation_buffers: core::array::from_fn(|_| {
                 SpinMutex::new(CompilationBuffers::default())
             }),
+            tail_templates: SpinMutex::new(crate::compile::TailCompileCache::default()),
             exceptions: ExceptionTable::new(code_heap_platform),
         }
     }

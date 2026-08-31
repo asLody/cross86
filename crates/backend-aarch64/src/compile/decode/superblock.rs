@@ -111,6 +111,28 @@ impl DecodedSuperBlock {
         Some(CodeVersion::new(ranges.into_boxed_slice()))
     }
 
+    pub(in crate::compile) fn short_return_range(&self) -> Option<GuestRange> {
+        let block = self.blocks.first()?;
+        if self.blocks.len() != 1 || block.start() != self.primary {
+            return None;
+        }
+        let instructions = block.instructions(&self.instructions);
+        if instructions
+            .iter()
+            .any(Instruction::is_ip_rel_memory_operand)
+        {
+            return None;
+        }
+        let last = instructions.last()?;
+        if last.flow_control() != FlowControl::Return {
+            return None;
+        }
+        Some(GuestRange {
+            start: block.start(),
+            end: block.end(),
+        })
+    }
+
     pub(in crate::compile) fn cut_at_budget(&self) -> bool {
         self.cut_at_budget
     }
@@ -613,6 +635,19 @@ mod tests {
         assert_eq!(
             orders,
             vec![aarch64_ir::MemoryOrder::Barriered; decoded.instruction_count()]
+        );
+    }
+
+    #[test]
+    fn short_straight_return_exposes_its_range() {
+        let bytes = [0x48, 0x83, 0xc4, 0x28, 0xc3];
+        let decoded = decode_bytes(&bytes);
+        assert_eq!(
+            decoded.short_return_range(),
+            Some(GuestRange {
+                start: 0x1000,
+                end: 0x1005,
+            })
         );
     }
 

@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use aarch64_asm::enc;
 use aarch64_codegen::{CompiledFaultKind, CompiledFlags};
@@ -10,7 +11,8 @@ use runtime::code::{
     BlockBudget, EntrypointAccess, MappedCode, MappedCodeOwner, MappedCodeOwnership,
 };
 use runtime::compile::{
-    CodeImage, CodeImageId, CodeValidation, CompileOutput, CompileRequest, TranslationContext,
+    CodeImage, CodeImageId, CodeValidation, CompileOutput, CompileRequest, MemoryOrderOverride,
+    TranslationContext,
 };
 use runtime::compile::{CodeSource, Compiler};
 use runtime::context::{GuestContext, GuestContextLayout};
@@ -30,6 +32,11 @@ use super::tso::TsoPatch;
 struct Code<'a> {
     rip: u64,
     bytes: &'a [u8],
+}
+
+struct OrderedCode<'a> {
+    code: Code<'a>,
+    queries: &'a AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -75,6 +82,28 @@ impl CodeSource for Code<'_> {
             .ok_or(FrontendMemoryError::Fault)?;
         dst.copy_from_slice(source);
         Ok(())
+    }
+}
+
+impl CodeSource for OrderedCode<'_> {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        self.code.query_executable_range(guest_rip)
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        self.code.read_code(guest_rip, dst)
+    }
+
+    fn has_memory_order_overrides(&self) -> bool {
+        true
+    }
+
+    fn memory_order_override(&self, _guest_rip: u64) -> MemoryOrderOverride {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        MemoryOrderOverride::Inherit
     }
 }
 
@@ -401,6 +430,77 @@ fn cacheable_compilation_records_fixed_guest_address_slots() {
                 .all(|word| (word & 31) == u32::from(relocation.register))
         );
     }
+}
+
+#[test]
+fn short_return_template_matches_full_compile_after_move() {
+    let bytes = [0x48, 0x83, 0xc4, 0x28, 0xc3];
+    let budget = BlockBudget {
+        instruction_limit: 8,
+        block_limit: 2,
+    };
+    let original_rip = 0x1_4abe_1000;
+    let moved_rip = 0x1_4bee_2000;
+    let order_queries = AtomicUsize::new(0);
+    let compile = |backend: &Aarch64Backend, rip, source: &dyn CodeSource| {
+        backend
+            .compiler()
+            .compile(CompileRequest::new(rip).with_budget(budget), source)
+            .unwrap_or_else(|error| panic!("compilation failed at {rip:#x}: {error}"))
+    };
+
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let _ = compile(
+        &backend,
+        original_rip,
+        &OrderedCode {
+            code: Code {
+                rip: original_rip,
+                bytes: &bytes,
+            },
+            queries: &order_queries,
+        },
+    );
+    let cached = compile(
+        &backend,
+        moved_rip,
+        &OrderedCode {
+            code: Code {
+                rip: moved_rip,
+                bytes: &bytes,
+            },
+            queries: &order_queries,
+        },
+    );
+    assert_eq!(order_queries.load(Ordering::Relaxed), 6);
+
+    let expected_backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let expected = compile(
+        &expected_backend,
+        moved_rip,
+        &Code {
+            rip: moved_rip,
+            bytes: &bytes,
+        },
+    );
+
+    assert_eq!(cached.code_words(), expected.code_words());
+    assert_eq!(cached.guest_start, expected.guest_start);
+    assert_eq!(cached.guest_end, expected.guest_end);
+    assert_eq!(cached.covered_ranges, expected.covered_ranges);
+    assert_eq!(cached.entrypoints, expected.entrypoints);
+    assert_eq!(cached.faults, expected.faults);
+    assert_eq!(cached.statepoints, expected.statepoints);
+    assert_eq!(cached.source_map, expected.source_map);
+    assert_eq!(cached.pending_links, expected.pending_links);
 }
 
 #[test]

@@ -45,6 +45,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) source_map: CompiledSourceMap,
     pub(crate) pending_links: Vec<PendingLink>,
     pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
+    pub(crate) template_address_relocations: Vec<TemplateAddressRelocation>,
     pub(crate) code_version: Option<CodeVersion>,
     pub(crate) cache_exportable: bool,
     pub(crate) published_exceptions: Option<ExceptionMetadata>,
@@ -310,6 +311,21 @@ pub struct GuestAddressRelocation {
     pub guest_address: u64,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TemplateAddressRelocation {
+    pub(crate) word_offset: u32,
+    pub(crate) register: u8,
+    pub(crate) guest_address: u64,
+    pub(crate) encoding_mask: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Aarch64CompileTemplate {
+    code_words: Vec<u32>,
+    relocations: Vec<TemplateAddressRelocation>,
+    metadata: CachedAarch64Output,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct CachedAarch64Output {
     image_base: u64,
@@ -475,10 +491,82 @@ impl CachedAarch64Output {
             source_map: self.source_map,
             pending_links: self.pending_links,
             guest_address_relocations: Vec::new(),
+            template_address_relocations: Vec::new(),
             code_version: self.code_version,
             cache_exportable: true,
             published_exceptions: None,
         }
+    }
+}
+
+impl Aarch64CompileTemplate {
+    pub(crate) fn new(
+        output: &Aarch64CompileOutput,
+        image: CodeImage,
+    ) -> Result<Self, CacheMetadataError> {
+        if output.template_address_relocations.is_empty() {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        output.validate_image_addresses(image)?;
+        for relocation in &output.template_address_relocations {
+            if !image.contains(relocation.guest_address) {
+                return Err(CacheMetadataError::AddressOutsideImage(
+                    relocation.guest_address,
+                ));
+            }
+        }
+        Ok(Self {
+            code_words: output.code_words().to_vec(),
+            relocations: output.template_address_relocations.clone(),
+            metadata: CachedAarch64Output::from_output(output, image)?,
+        })
+    }
+
+    pub(crate) fn instantiate(
+        &self,
+        image: CodeImage,
+    ) -> Result<Aarch64CompileOutput, CacheMetadataError> {
+        let old_base = self.metadata.image_base;
+        let mut code_words = self.code_words.clone();
+        let mut relocations = Vec::with_capacity(self.relocations.len());
+        for relocation in &self.relocations {
+            let guest_address = rebase_address(relocation.guest_address, old_base, image.base)?;
+            let (encoded, encoding_mask, word_count) = if relocation.encoding_mask == 0xf {
+                (
+                    super::abi::encode_u64_fixed(relocation.register, guest_address),
+                    0xf,
+                    4,
+                )
+            } else {
+                let (encoded, encoding_mask, word_count) =
+                    super::abi::encode_u64_compact(relocation.register, guest_address);
+                if encoding_mask != relocation.encoding_mask {
+                    return Err(CacheMetadataError::InvalidMetadata);
+                }
+                (encoded, encoding_mask, word_count)
+            };
+            let start = relocation.word_offset as usize;
+            let end = start
+                .checked_add(word_count)
+                .filter(|end| *end <= code_words.len())
+                .ok_or(CacheMetadataError::InvalidMetadata)?;
+            code_words[start..end].copy_from_slice(&encoded[..word_count]);
+            relocations.push(TemplateAddressRelocation {
+                word_offset: relocation.word_offset,
+                register: relocation.register,
+                guest_address,
+                encoding_mask,
+            });
+        }
+        let mut metadata = self.metadata.clone();
+        metadata.rebase(image)?;
+        let code_storage = CodeBufferState::for_loaded_code(&code_words);
+        let mut output = metadata.into_output(code_words, code_storage);
+        output.template_address_relocations = relocations;
+        output.cache_exportable = false;
+        output.validate_code_offsets()?;
+        output.validate_image_addresses(image)?;
+        Ok(output)
     }
 }
 
