@@ -23,7 +23,7 @@ pub(crate) struct RecoveryMetadata {
     pub guest_end: u64,
     pub instruction_count: u16,
     faults: Box<[RecoveryFault]>,
-    statepoints: Box<[RecoveryStatepoint]>,
+    statepoints: RecoveryStatepoints,
     pub recovery_values: alloc::vec::Vec<CompiledRecoveryValue>,
     pub flag_recipes: alloc::vec::Vec<CompiledFlags>,
     pub recovery_immediates: alloc::vec::Vec<RecoveryImmediate>,
@@ -57,12 +57,7 @@ impl RecoveryMetadata {
             .map(|fault| RecoveryFault::new(header.guest_start, fault))
             .collect::<Option<alloc::vec::Vec<_>>>()?
             .into_boxed_slice();
-        let statepoints = statepoints
-            .iter()
-            .copied()
-            .map(|point| RecoveryStatepoint::new(header.guest_start, point))
-            .collect::<Option<alloc::vec::Vec<_>>>()?
-            .into_boxed_slice();
+        let statepoints = RecoveryStatepoints::new(header.guest_start, statepoints)?;
         Some(Self {
             code_len_bytes: header.code_len_bytes,
             body_word_offset: header.body_word_offset,
@@ -147,12 +142,10 @@ impl RecoveryBlock {
     }
 
     pub(crate) fn statepoint(&self, fault: RecoveryFault) -> Option<RecoveryStatepoint> {
-        let index = self
+        let point = self
             .metadata
             .statepoints
-            .partition_point(|point| point.word_offset() <= fault.word_offset())
-            .checked_sub(1)?;
-        let point = self.metadata.statepoints[index];
+            .at_or_before(fault.word_offset())?;
         (point.guest_ip(self.guest_start) == fault.guest_ip(self.guest_start)).then_some(point)
     }
 
@@ -244,12 +237,7 @@ impl RecoveryBlock {
         )
         .map_err(|_| RecoveryError::InvalidMetadata)?;
         let body_offset = word_offset.saturating_sub(body_word_offset);
-        let point = self
-            .metadata
-            .statepoints
-            .partition_point(|point| point.word_offset() <= body_offset)
-            .checked_sub(1)
-            .and_then(|index| self.metadata.statepoints.get(index).copied());
+        let point = self.metadata.statepoints.at_or_before(body_offset);
         let flags = point
             .and_then(|point| point.flags(&self.metadata.flag_recipes))
             .unwrap_or(CompiledFlags::Native {
@@ -479,6 +467,61 @@ impl RecoveryStatepoint {
 
 const _: () = assert!(core::mem::size_of::<RecoveryStatepoint>() == 12);
 
+#[derive(Debug, Eq, PartialEq)]
+struct RecoveryStatepoints(Box<[u64]>);
+
+impl RecoveryStatepoints {
+    const WIDE: u32 = u32::MAX;
+
+    fn new(guest_start: u64, points: &[CompiledStatepoint]) -> Option<Self> {
+        let mut entries = alloc::vec::Vec::with_capacity(points.len());
+        for point in points {
+            let point = RecoveryStatepoint::new(guest_start, *point)?;
+            Self::push(&mut entries, point);
+        }
+        Some(Self(entries.into_boxed_slice()))
+    }
+
+    fn push(entries: &mut alloc::vec::Vec<u64>, point: RecoveryStatepoint) {
+        let word = point.word_offset;
+        let guest = point.guest.0;
+        let flags = point.flags.raw();
+        if let (Ok(word), Ok(guest)) = (u16::try_from(word), u16::try_from(guest))
+            && ((u32::from(guest) << 16) | u32::from(word)) != Self::WIDE
+        {
+            entries.push((u64::from(flags) << 32) | (u64::from(guest) << 16) | u64::from(word));
+        } else {
+            entries.push((u64::from(flags) << 32) | u64::from(Self::WIDE));
+            entries.push((u64::from(guest) << 32) | u64::from(word));
+        }
+    }
+
+    fn at_or_before(&self, word_offset: u32) -> Option<RecoveryStatepoint> {
+        let mut index = 0;
+        let mut found = None;
+        while let Some(&header) = self.0.get(index) {
+            let flags = CompiledFlagRef::from_raw((header >> 32) as u32)?;
+            let position = header as u32;
+            let (word, guest, step) = if position == Self::WIDE {
+                let value = *self.0.get(index + 1)?;
+                (value as u32, (value >> 32) as u32, 2)
+            } else {
+                (position & 0xffff, position >> 16, 1)
+            };
+            if word > word_offset {
+                break;
+            }
+            found = Some(RecoveryStatepoint {
+                word_offset: word,
+                guest: GuestOffset(guest),
+                flags,
+            });
+            index += step;
+        }
+        found
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 struct GuestOffset(u32);
@@ -588,4 +631,38 @@ fn extract(value: u64, lsb: u8, bits: u8) -> Option<u64> {
         (1_u64 << bits) - 1
     };
     Some((value >> lsb) & mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_statepoint_widths_find_the_preceding_entry() {
+        let flags = CompiledFlagRef::from_raw(0)
+            .unwrap_or_else(|| unreachable!("recipe zero is a valid flag reference"));
+        let mut entries = alloc::vec::Vec::new();
+        RecoveryStatepoints::push(
+            &mut entries,
+            RecoveryStatepoint {
+                word_offset: 4,
+                guest: GuestOffset(5),
+                flags,
+            },
+        );
+        RecoveryStatepoints::push(
+            &mut entries,
+            RecoveryStatepoint {
+                word_offset: 70_000,
+                guest: GuestOffset(80_000),
+                flags,
+            },
+        );
+        let points = RecoveryStatepoints(entries.into_boxed_slice());
+
+        assert_eq!(points.0.len(), 3);
+        assert_eq!(points.at_or_before(3), None);
+        assert_eq!(points.at_or_before(69_999).unwrap().word_offset(), 4);
+        assert_eq!(points.at_or_before(70_000).unwrap().word_offset(), 70_000);
+    }
 }

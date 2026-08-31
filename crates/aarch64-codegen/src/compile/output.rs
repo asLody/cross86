@@ -368,6 +368,23 @@ impl CompiledFlagRef {
     const NZCV_ONLY: u32 = 1 << 29;
     const RECIPE_MASK: u32 = Self::NZCV_ONLY - 1;
 
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        if raw & Self::NATIVE != 0 {
+            if raw & !(Self::NATIVE | Self::CARRY_INVERTED | Self::NZCV_ONLY) != 0 {
+                return None;
+            }
+        } else if raw > Self::RECIPE_MASK {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
     const fn native(carry_inverted: bool) -> Self {
         Self(
             Self::NATIVE
