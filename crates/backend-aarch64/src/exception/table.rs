@@ -1,4 +1,5 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -95,16 +96,18 @@ impl ExceptionTable {
         let block = PublishedBlock {
             recovery,
             sites: sites.into_boxed_slice(),
-            pages: BlockPages::new(page_count),
         };
 
         let mut owned = self.owned.lock();
-        let block = owned.blocks.push(block);
-        let block_ptr = block as *const PublishedBlock as usize;
-        block.pages.bind(block_ptr);
-        for (index, entry) in block.pages.as_mut_slice().iter_mut().enumerate() {
+        let block_ptr = {
+            let block = owned.blocks.push(block);
+            NonZeroUsize::new(block as *const PublishedBlock as usize)
+                .unwrap_or_else(|| unreachable!("arena addresses are non-zero"))
+        };
+        for index in 0..page_count {
             let page = first_page + index as u64;
             let bucket = &self.buckets[bucket(page << PAGE_SHIFT)];
+            let entry = owned.pages.push(PageEntry::new(block_ptr));
             let entry_ptr = entry as *mut PageEntry;
             loop {
                 let head = bucket.load(Ordering::Acquire);
@@ -206,7 +209,6 @@ impl ExceptionTable {
 struct PublishedBlock {
     recovery: RecoveryBlock,
     sites: Box<[ExceptionSite]>,
-    pages: BlockPages,
 }
 
 #[derive(Debug)]
@@ -248,49 +250,15 @@ impl PublishedBlock {
 }
 
 #[derive(Debug)]
-enum BlockPages {
-    Inline { entries: [PageEntry; 2], len: u8 },
-    Heap(Box<[PageEntry]>),
-}
-
-impl BlockPages {
-    fn new(len: usize) -> Self {
-        if len <= 2 {
-            Self::Inline {
-                entries: core::array::from_fn(|_| PageEntry::new()),
-                len: len as u8,
-            }
-        } else {
-            let mut entries = Vec::with_capacity(len);
-            entries.resize_with(len, PageEntry::new);
-            Self::Heap(entries.into_boxed_slice())
-        }
-    }
-
-    fn bind(&mut self, block: usize) {
-        for entry in self.as_mut_slice() {
-            entry.block = block;
-        }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [PageEntry] {
-        match self {
-            Self::Inline { entries, len } => &mut entries[..usize::from(*len)],
-            Self::Heap(entries) => entries,
-        }
-    }
-}
-
-#[derive(Debug)]
 struct PageEntry {
-    block: usize,
+    block: NonZeroUsize,
     bucket_next: AtomicPtr<PageEntry>,
 }
 
 impl PageEntry {
-    fn new() -> Self {
+    fn new(block: NonZeroUsize) -> Self {
         Self {
-            block: 0,
+            block,
             bucket_next: AtomicPtr::new(ptr::null_mut()),
         }
     }
@@ -298,10 +266,14 @@ impl PageEntry {
     fn block(&self) -> &PublishedBlock {
         unsafe {
             // SAFETY: published blocks remain owned by this append-only table.
-            &*(self.block as *const PublishedBlock)
+            &*(self.block.get() as *const PublishedBlock)
         }
     }
 }
+
+const _: () = assert!(core::mem::size_of::<PageEntry>() == 2 * core::mem::size_of::<usize>());
+const _: () =
+    assert!(core::mem::size_of::<Option<PageEntry>>() == core::mem::size_of::<PageEntry>());
 
 #[derive(Copy, Clone)]
 struct Lookup {
@@ -391,8 +363,9 @@ impl<T, const N: usize> StableArena<T, N> {
 
 #[derive(Debug, Default)]
 struct OwnedTable {
-    // Page entries retain raw pointers to slab-backed blocks, whose addresses remain stable.
+    // Page entries retain pointers to slab-backed blocks; both arenas are append-only.
     blocks: StableArena<PublishedBlock, 64>,
+    pages: StableArena<PageEntry, 256>,
 }
 
 #[cfg(test)]
