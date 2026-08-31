@@ -3336,6 +3336,32 @@ fn static_transfers_publish_link_metadata() {
 }
 
 #[test]
+fn static_transfers_share_link_miss_code() {
+    let output = compile(&[0x74, 0x7e]); // je 0x1080, otherwise fall through to 0x1002
+    assert_eq!(output.pending_links.len(), 2);
+
+    let words = output.code_words();
+    let mut miss = None;
+    for link in &output.pending_links {
+        assert_eq!(link.site_offset, link.patch_offset);
+        let patch = link.patch_offset as usize / 4;
+        let word = words[patch];
+        assert_eq!(word & 0xfc00_0000, enc::bl(0) & 0xfc00_0000);
+        let delta = ((word << 6) as i32 >> 6) as isize;
+        let target = patch
+            .checked_add_signed(delta)
+            .unwrap_or_else(|| panic!("link miss branch target is invalid"));
+        assert_eq!(*miss.get_or_insert(target), target);
+    }
+
+    let miss = miss.unwrap_or_else(|| panic!("link miss code is absent"));
+    assert_eq!(
+        words[miss],
+        enc::sub_imm(1, u32::from(JIT_ABI.runtime.transfer), 30, 3, 0)
+    );
+}
+
+#[test]
 fn heap_callret_stack_push_checks_its_lower_bound() {
     let bytes = &[0xe8, 0x00, 0x00, 0x00, 0x00]; // call 0x1005
     let checked = compile(bytes);

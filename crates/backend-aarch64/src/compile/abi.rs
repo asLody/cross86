@@ -128,6 +128,7 @@ struct ExitEmitter<'a> {
     code_start: usize,
     callret_stack: CallRetStackMode,
     pending_links: Vec<PendingLink>,
+    link_miss_stub: Option<usize>,
     return_stubs: [Option<usize>; 32],
     address_relocations: &'a mut AddressRelocations,
 }
@@ -359,6 +360,7 @@ impl<'a> ExitEmitter<'a> {
                     self.decoded,
                     self.frame,
                     branch,
+                    &mut self.link_miss_stub,
                     self.code_start,
                 )?);
                 Ok(())
@@ -431,6 +433,7 @@ impl<'a> ExitEmitter<'a> {
                     exit,
                     self.decoded,
                     None,
+                    &mut self.link_miss_stub,
                     self.code_start,
                 )?),
                 CompiledExitTarget::Register(_) => {
@@ -447,6 +450,7 @@ impl<'a> ExitEmitter<'a> {
         let continuation = continuation_target(
             self.words,
             &mut self.pending_links,
+            &mut self.link_miss_stub,
             return_rip,
             self.block_entries,
             self.code_start,
@@ -638,6 +642,7 @@ impl<'a> ExitEmitter<'a> {
         let continuation = continuation_target(
             self.words,
             &mut self.pending_links,
+            &mut self.link_miss_stub,
             return_rip,
             self.block_entries,
             self.code_start,
@@ -1225,6 +1230,7 @@ impl RuntimeAbi {
             code_start: code_word_offset,
             callret_stack: CallRetStackMode::from_guard_pages(callret_guard_pages),
             pending_links: Vec::new(),
+            link_miss_stub: None,
             return_stubs: [None; 32],
             address_relocations: &mut address_relocations,
         }
@@ -1533,11 +1539,12 @@ fn emit_link_exit(
     decoded: &DecodedSuperBlock,
     frame: u32,
     branch: usize,
+    link_miss_stub: &mut Option<usize>,
     code_start: usize,
 ) -> Result<PendingLink, BackendError> {
     emit_exit_prefix(words, frame);
     let patch = (frame == 0).then_some(branch);
-    emit_link(words, exit, decoded, patch, code_start)
+    emit_link(words, exit, decoded, patch, link_miss_stub, code_start)
 }
 
 fn emit_link(
@@ -1545,24 +1552,21 @@ fn emit_link(
     exit: CompiledExit,
     decoded: &DecodedSuperBlock,
     direct_patch: Option<usize>,
+    link_miss_stub: &mut Option<usize>,
     code_start: usize,
 ) -> Result<PendingLink, BackendError> {
     let patch = direct_patch.unwrap_or_else(|| {
         let patch = words.len();
-        words.push(if exit.reason() == ExitReason::Call {
-            enc::bl(1)
-        } else {
-            enc::b(1)
-        });
+        words.push(enc::bl(1));
         patch
     });
+    let miss = shared_link_miss(words, link_miss_stub)?;
+    words[patch] = enc::bl(branch_delta(patch, miss)?);
     let fallback_word = *words.get(patch).ok_or(BackendError::CodeTooLarge)?;
-    let site = words.len();
-    emit_link_miss(words, site)?;
     let veneer = emit_link_veneer(words, code_start)?;
 
     Ok(PendingLink {
-        site_offset: published_byte_offset(code_start, site)?,
+        site_offset: published_byte_offset(code_start, patch)?,
         patch_offset: published_byte_offset(code_start, patch)?,
         veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
@@ -1909,17 +1913,18 @@ fn emit_callret_push(
 
 fn emit_continuation(
     words: &mut Vec<u32>,
+    link_miss_stub: &mut Option<usize>,
     return_rip: u64,
     code_start: usize,
 ) -> Result<PendingLink, BackendError> {
     let patch = words.len();
-    let fallback_word = enc::b(1);
-    words.push(fallback_word);
-    let site = words.len();
-    emit_link_miss(words, site)?;
+    words.push(enc::bl(1));
+    let miss = shared_link_miss(words, link_miss_stub)?;
+    words[patch] = enc::bl(branch_delta(patch, miss)?);
+    let fallback_word = words[patch];
     let veneer = emit_link_veneer(words, code_start)?;
     Ok(PendingLink {
-        site_offset: published_byte_offset(code_start, site)?,
+        site_offset: published_byte_offset(code_start, patch)?,
         patch_offset: published_byte_offset(code_start, patch)?,
         veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
@@ -1932,6 +1937,7 @@ fn emit_continuation(
 fn continuation_target(
     words: &mut Vec<u32>,
     links: &mut Vec<PendingLink>,
+    link_miss_stub: &mut Option<usize>,
     return_rip: u64,
     block_entries: &[BlockEntryLayout],
     code_start: usize,
@@ -1946,7 +1952,12 @@ fn continuation_target(
         return Ok(target);
     }
     let target = words.len();
-    links.push(emit_continuation(words, return_rip, code_start)?);
+    links.push(emit_continuation(
+        words,
+        link_miss_stub,
+        return_rip,
+        code_start,
+    )?);
     Ok(target)
 }
 
@@ -2277,12 +2288,14 @@ fn emit_cache_transfer_patch(
         && words.push(enc::br(14)))
 }
 
-fn emit_link_miss(words: &mut Vec<u32>, site: usize) -> Result<(), BackendError> {
-    let adr = words.len();
-    let tagged = adr_delta(adr, site)?
-        .checked_add(JIT_LINK_EXIT_PTR_TAG as i32)
+fn emit_link_miss_from_lr(words: &mut Vec<u32>) -> Result<usize, BackendError> {
+    let miss = words.len();
+    // The fallback uses BL, so LR points one instruction past the patch.
+    // Recreate the tagged patch address consumed by the link index.
+    let adjust = 4_u32
+        .checked_sub(JIT_LINK_EXIT_PTR_TAG as u32)
         .ok_or(BackendError::CodeTooLarge)?;
-    words.push(enc::adr(TRANSFER_VALUE.into(), tagged));
+    words.push(enc::sub_imm(1, TRANSFER_VALUE.into(), 30, adjust, 0));
     words.push(enc::ldr_uoff(
         1,
         ABI_SCRATCH.into(),
@@ -2297,7 +2310,19 @@ fn emit_link_miss(words: &mut Vec<u32>, site: usize) -> Result<(), BackendError>
         0,
     ));
     words.push(enc::br(ABI_SCRATCH.into()));
-    Ok(())
+    Ok(miss)
+}
+
+fn shared_link_miss(
+    words: &mut Vec<u32>,
+    link_miss_stub: &mut Option<usize>,
+) -> Result<usize, BackendError> {
+    if let Some(miss) = *link_miss_stub {
+        return Ok(miss);
+    }
+    let miss = emit_link_miss_from_lr(words)?;
+    *link_miss_stub = Some(miss);
+    Ok(miss)
 }
 
 fn emit_link_veneer(words: &mut Vec<u32>, code_start: usize) -> Result<usize, BackendError> {
