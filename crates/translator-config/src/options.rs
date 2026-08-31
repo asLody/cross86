@@ -193,6 +193,9 @@ pub struct EngineConfigPatch {
     pub block_limit: Option<u16>,
     /// Enable direct translated-block linking.
     pub block_linking: Option<bool>,
+    /// Reduce cold translation expansion in very large executable mappings
+    /// after interior entries are observed across many pages.
+    pub large_executable_entry_budget: Option<bool>,
     /// Maximum number of cached translation units, or `"unlimited"`.
     #[serde(deserialize_with = "cache_limit::optional")]
     pub max_cached_units: Option<CacheLimit>,
@@ -215,6 +218,10 @@ impl EngineConfigPatch {
         *config = config
             .with_block_budget(budget)
             .with_block_linking(self.block_linking.unwrap_or(config.block_linking()))
+            .with_large_executable_entry_budget(
+                self.large_executable_entry_budget
+                    .unwrap_or(config.large_executable_entry_budget()),
+            )
             .with_max_cached_units(max_cached_units);
     }
 }

@@ -18,6 +18,7 @@ const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const PAGE_GUARD: u32 = 0x100;
+const MEM_IMAGE: u32 = 0x0100_0000;
 const CODE_RANGE_CACHE_SIZE: usize = 256;
 const PERMISSION_CACHE_SIZE: usize = 256;
 const FAST_FORWARD_SEQUENCE: [u8; 10] =
@@ -31,6 +32,7 @@ struct CodeRangeCacheEntry {
     code_start: u64,
     code_end: u64,
     translated: bool,
+    image_mapping: bool,
     entry_validated: bool,
     stamp: u64,
 }
@@ -42,6 +44,7 @@ impl CodeRangeCacheEntry {
         code_start: 0,
         code_end: 0,
         translated: false,
+        image_mapping: false,
         entry_validated: false,
         stamp: 0,
     };
@@ -224,6 +227,11 @@ impl CodeSource for Arm64EcFrontend {
         read_process_memory(guest_rip, dst)
     }
 
+    fn static_executable_range(&self, guest_address: u64) -> Option<ExecutableRange> {
+        let (start, end) = cached_static_x64_code_range(guest_address).ok()??;
+        Some(ExecutableRange { start, end })
+    }
+
     fn code_image(&self, guest_address: u64) -> Option<CodeImage> {
         crate::image_identity::query(guest_address)
     }
@@ -399,6 +407,7 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
         drop(cache);
 
         let info = query(address)?;
+        let image_mapping = info.kind == MEM_IMAGE;
         let executable = is_executable(info.protection);
         if !allows_x64_translation(
             info.protection,
@@ -432,6 +441,7 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 code_start,
                 code_end,
                 translated: false,
+                image_mapping,
                 entry_validated: false,
                 stamp: 0,
             });
@@ -448,6 +458,7 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
                 code_start,
                 code_end,
                 translated: true,
+                image_mapping,
                 // Wine reports x64 ARM64EC code through side metadata even when
                 // the host mapping is writable or non-executable. Its memory
                 // callbacks are synchronous, so translated entries should rely
@@ -458,6 +469,21 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
             });
         }
         return Ok(Some((code_start, code_end)));
+    }
+}
+
+fn cached_static_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMemoryError> {
+    loop {
+        let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
+        let cache = CODE_RANGE_CACHE.read();
+        let entry = cache.find(address);
+        if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
+            drop(cache);
+            continue;
+        }
+        return Ok(entry
+            .filter(|entry| entry.image_mapping && entry.translated)
+            .map(|entry| (entry.code_start, entry.code_end)));
     }
 }
 
@@ -641,6 +667,7 @@ mod tests {
             code_start: start,
             code_end: end,
             translated,
+            image_mapping: false,
             entry_validated,
             stamp: 0,
         }

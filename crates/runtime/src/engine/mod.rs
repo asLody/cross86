@@ -456,7 +456,13 @@ const FRAGMENTED_ENTRY_BUDGET: BlockBudget = BlockBudget {
     instruction_limit: 64,
     block_limit: 16,
 };
+const LARGE_EXECUTABLE_ENTRY_BUDGET: BlockBudget = BlockBudget {
+    instruction_limit: 8,
+    block_limit: 2,
+};
+const LARGE_EXECUTABLE_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const FRAGMENTED_PAGE_ROOT_LIMIT: usize = 4;
+const LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT: usize = 16;
 
 #[must_use]
 const fn overlapping_entry_budget(budget: BlockBudget) -> BlockBudget {
@@ -596,21 +602,51 @@ where
             if let Some(entry) = cached_entry {
                 return Ok(ResolvedBlock::cached(entry, cache_stamp));
             }
-            let entry_pressure = self
-                .cache
-                .entry_compile_pressure::<FRAGMENTED_PAGE_ROOT_LIMIT>(
-                    key.domain,
-                    request.guest_rip,
-                );
+            let large_executable_range = self
+                .config
+                .large_executable_entry_budget
+                .then(|| self.frontend.static_executable_range(request.guest_rip))
+                .flatten()
+                .filter(|range| {
+                    range.end.saturating_sub(range.start) >= LARGE_EXECUTABLE_MIN_BYTES
+                });
+            let scattered_interior = large_executable_range.is_some_and(|range| {
+                self.cache
+                    .scattered_interior_region::<LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT>(
+                        key.domain,
+                        range,
+                        request.guest_rip,
+                    )
+            });
+            let entry_pressure = if scattered_interior {
+                EntryCompilePressure::None
+            } else {
+                self.cache
+                    .entry_compile_pressure::<FRAGMENTED_PAGE_ROOT_LIMIT>(
+                        key.domain,
+                        request.guest_rip,
+                    )
+            };
+            if !scattered_interior
+                && entry_pressure == EntryCompilePressure::Overlap
+                && let Some(range) = large_executable_range
+            {
+                self.cache
+                    .record_interior_page(key.domain, range, request.guest_rip);
+            }
             if self.cache.generation() != cache_generation {
                 continue;
             }
 
-            let compile_budget = match entry_pressure {
-                EntryCompilePressure::None => budget,
-                EntryCompilePressure::Overlap => overlapping_entry_budget(budget),
-                EntryCompilePressure::Fragmented => {
-                    bounded_entry_budget(budget, FRAGMENTED_ENTRY_BUDGET)
+            let compile_budget = if scattered_interior {
+                bounded_entry_budget(budget, LARGE_EXECUTABLE_ENTRY_BUDGET)
+            } else {
+                match entry_pressure {
+                    EntryCompilePressure::None => budget,
+                    EntryCompilePressure::Overlap => overlapping_entry_budget(budget),
+                    EntryCompilePressure::Fragmented => {
+                        bounded_entry_budget(budget, FRAGMENTED_ENTRY_BUDGET)
+                    }
                 }
             };
 

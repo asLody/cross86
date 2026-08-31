@@ -12,7 +12,7 @@ use core::cmp::Ordering;
 use hashbrown::HashMap;
 use spin::RwLock;
 
-use crate::backend::CacheDomain;
+use crate::backend::{CacheDomain, ExecutableRange};
 use crate::block::{CompiledBlock, CompiledUnit, GuestRange};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 
@@ -25,6 +25,8 @@ const COMPILE_GATE_COUNT: usize = 1024;
 const UNIT_ORDER_COMPACT_MIN: usize = 4096;
 const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
 const COVER_PAGE_SHIFT: u32 = 12;
+const INTERIOR_REGION_SHIFT: u32 = 21;
+const INTERIOR_REGION_TAG: u64 = 1 << 63;
 
 const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());
 
@@ -910,6 +912,61 @@ impl BlockCache {
         EntryCompilePressure::None
     }
 
+    #[must_use]
+    pub(crate) fn scattered_interior_region<const PAGE_LIMIT: usize>(
+        &self,
+        domain: CacheDomain,
+        range: ExecutableRange,
+        guest_rip: u64,
+    ) -> bool {
+        const { assert!(PAGE_LIMIT != 0) };
+        let records = self.cover_pages.lock();
+        records
+            .get(&interior_region_key(guest_rip))
+            .is_some_and(|records| {
+                records
+                    .iter()
+                    .filter(|record| {
+                        record.domain == domain
+                            && record.start == range.start
+                            && record.end == range.end
+                    })
+                    .take(PAGE_LIMIT)
+                    .count()
+                    == PAGE_LIMIT
+            })
+    }
+
+    pub(crate) fn record_interior_page(
+        &self,
+        domain: CacheDomain,
+        range: ExecutableRange,
+        guest_rip: u64,
+    ) {
+        if guest_rip < range.start || guest_rip >= range.end {
+            return;
+        }
+        let key = interior_region_key(guest_rip);
+        let page = cover_page(guest_rip);
+        let mut cover_pages = self.cover_pages.lock();
+        let records = cover_pages.entry(key).or_default();
+        if records.iter().any(|record| {
+            record.domain == domain
+                && record.start == range.start
+                && record.end == range.end
+                && record.unit_guest_start == page
+        }) {
+            return;
+        }
+        records.push(CoverRecord {
+            start: range.start,
+            end: range.end,
+            domain,
+            unit_guest_start: page,
+            primary: CompiledBlock::default(),
+        });
+    }
+
     #[cfg(test)]
     fn find_covering_record(&self, domain: CacheDomain, guest_rip: u64) -> Option<CoverRecord> {
         let cover_pages = self.cover_pages.lock();
@@ -980,6 +1037,12 @@ impl BlockCache {
 #[inline]
 const fn cover_page(guest_rip: u64) -> u64 {
     guest_rip / COVER_PAGE_SIZE
+}
+
+#[must_use]
+#[inline]
+const fn interior_region_key(guest_rip: u64) -> u64 {
+    INTERIOR_REGION_TAG | (guest_rip >> INTERIOR_REGION_SHIFT)
 }
 
 #[must_use]

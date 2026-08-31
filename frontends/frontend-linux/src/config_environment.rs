@@ -20,6 +20,9 @@ pub(crate) fn process_overrides(
                 patch.engine.block_instruction_limit = Some(parse_u16(value)?)
             }
             b"CROSS86_BLOCK_LIMIT" => patch.engine.block_limit = Some(parse_u16(value)?),
+            b"CROSS86_LARGE_EXECUTABLE_ENTRY_BUDGET" => {
+                patch.engine.large_executable_entry_budget = Some(parse_bool(value)?)
+            }
             b"CROSS86_MAX_CACHED_UNITS" => {
                 patch.engine.max_cached_units = Some(if value.eq_ignore_ascii_case(b"unlimited") {
                     CacheLimit::Unlimited
@@ -156,6 +159,7 @@ mod tests {
                 b"CROSS86_BLOCK_LIMIT=12".as_slice(),
                 b"CROSS86_MAX_CACHED_UNITS=unlimited".as_slice(),
                 b"CROSS86_SHARED_CODE_CACHE=1".as_slice(),
+                b"CROSS86_LARGE_EXECUTABLE_ENTRY_BUDGET=0".as_slice(),
             ],
         );
         let patch = match process_overrides(&environment) {
@@ -165,6 +169,7 @@ mod tests {
         assert_eq!(patch.translation.tso_mode, Some(TsoMode::Relaxed));
         assert_eq!(patch.engine.block_limit, Some(12));
         assert_eq!(patch.engine.max_cached_units, Some(CacheLimit::Unlimited));
+        assert_eq!(patch.engine.large_executable_entry_budget, Some(false));
         assert_eq!(patch.shared_code_cache, Some(true));
     }
 }

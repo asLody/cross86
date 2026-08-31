@@ -545,6 +545,13 @@ pub trait CodeSource: Sync {
 
     fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError>;
 
+    /// Contiguous executable range backed by a static image mapping.
+    /// Anonymous JIT mappings should return `None`.
+    #[inline]
+    fn static_executable_range(&self, _guest_address: u64) -> Option<ExecutableRange> {
+        None
+    }
+
     /// Stable content identity and mapping base for a cacheable executable image.
     /// Returning `None` keeps compilation process-local.
     #[inline]

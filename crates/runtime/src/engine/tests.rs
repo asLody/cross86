@@ -102,6 +102,40 @@ impl Frontend for TestFrontend {}
 
 impl FrontendThread for TestFrontend {}
 
+#[derive(Copy, Clone, Debug)]
+struct LargeRangeFrontend {
+    start: u64,
+    end: u64,
+}
+
+impl CodeSource for LargeRangeFrontend {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        if (self.start..self.end).contains(&guest_rip) {
+            Ok(ExecutableRange {
+                start: self.start,
+                end: self.end,
+            })
+        } else {
+            Err(FrontendMemoryError::Unmapped)
+        }
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        TestFrontend.read_code(guest_rip, dst)
+    }
+
+    fn static_executable_range(&self, guest_address: u64) -> Option<ExecutableRange> {
+        self.query_executable_range(guest_address).ok()
+    }
+}
+
+impl Frontend for LargeRangeFrontend {}
+
+impl FrontendThread for LargeRangeFrontend {}
+
 #[derive(Debug)]
 struct TestMappedOwner {
     words: Box<[u32]>,
@@ -2429,6 +2463,66 @@ fn interior_overlap_uses_a_bounded_compilation_budget() {
             16,
             BlockBudget::DEFAULT.instruction_limit,
         ]
+    );
+}
+
+#[test]
+fn large_executable_scattered_entries_use_a_small_budget() {
+    const REGION_SIZE: u64 = 1 << 21;
+    const PAGE_SIZE: u64 = 4096;
+
+    assert!(EngineConfig::default().large_executable_entry_budget());
+    assert!(
+        !EngineConfig::default()
+            .with_large_executable_entry_budget(false)
+            .large_executable_entry_budget()
+    );
+
+    let code = vec![0x90_u8; REGION_SIZE as usize * 2];
+    let allocation_start = code.as_ptr() as u64;
+    let region_start = allocation_start.div_ceil(REGION_SIZE) * REGION_SIZE;
+    assert!(region_start + REGION_SIZE <= allocation_start + code.len() as u64);
+    let frontend = LargeRangeFrontend {
+        start: region_start,
+        end: region_start + super::LARGE_EXECUTABLE_MIN_BYTES,
+    };
+    let engine: Engine<TierBackend, LargeRangeFrontend> = Engine::new(
+        TierBackend::new(false).with_guest_len(16),
+        frontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+
+    for index in 0..super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT {
+        let page = region_start + index as u64 * PAGE_SIZE;
+        engine
+            .resolve_block(CompileRequest::new(page))
+            .unwrap_or_else(|err| panic!("page root compile failed: {err:?}"));
+        engine
+            .resolve_block(CompileRequest::new(page + 4))
+            .unwrap_or_else(|err| panic!("interior compile failed: {err:?}"));
+    }
+    engine
+        .resolve_block(CompileRequest::new(
+            region_start + super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT as u64 * PAGE_SIZE,
+        ))
+        .unwrap_or_else(|err| panic!("region compile failed: {err:?}"));
+
+    let limits = engine.backend.limits();
+    for pair in limits[..super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT * 2].chunks_exact(2) {
+        assert_eq!(pair, [BlockBudget::DEFAULT.instruction_limit, 16]);
+    }
+    assert_eq!(limits.last(), Some(&8));
+
+    engine.invalidate_all();
+    engine
+        .resolve_block(CompileRequest::new(
+            region_start + (super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT as u64 + 1) * PAGE_SIZE,
+        ))
+        .unwrap_or_else(|err| panic!("post-invalidation compile failed: {err:?}"));
+    assert_eq!(
+        engine.backend.limits().last(),
+        Some(&BlockBudget::DEFAULT.instruction_limit)
     );
 }
 
