@@ -1585,7 +1585,6 @@ fn emit_link(
 
     Ok(PendingLink {
         site_offset: published_byte_offset(code_start, patch)?,
-        patch_offset: published_byte_offset(code_start, patch)?,
         veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
         target_rip: link_target(exit).unwrap_or_else(|| {
@@ -1953,7 +1952,6 @@ fn emit_continuation(
     let veneer = emit_link_veneer(words, code_start)?;
     Ok(PendingLink {
         site_offset: published_byte_offset(code_start, patch)?,
-        patch_offset: published_byte_offset(code_start, patch)?,
         veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
         target_rip: return_rip,

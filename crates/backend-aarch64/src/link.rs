@@ -12,7 +12,6 @@ use runtime::sync::SpinMutex;
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingLink {
     pub(crate) site_offset: u32,
-    pub(crate) patch_offset: u32,
     pub(crate) veneer_offset: u32,
     pub(crate) fallback_word: u32,
     pub(crate) target_rip: u64,
@@ -22,9 +21,7 @@ pub(crate) struct PendingLink {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct LinkSite {
-    patch_addr: HostAddr,
     veneer_addr: HostAddr,
-    veneer_target_addr: HostAddr,
     fallback_word: u32,
     target_rip: u64,
     exit_rip: u64,
@@ -105,21 +102,13 @@ impl LinkIndex {
             let Some(site_addr) = entry.checked_add(u64::from(pending.site_offset)) else {
                 continue;
             };
-            let Some(patch_addr) = entry.checked_add(u64::from(pending.patch_offset)) else {
-                continue;
-            };
             let Some(veneer_addr) = entry.checked_add(u64::from(pending.veneer_offset)) else {
-                continue;
-            };
-            let Some(veneer_target_addr) = veneer_addr.checked_add(8) else {
                 continue;
             };
             let previous = table.sites.insert(
                 HostAddr::new(site_addr),
                 LinkSite {
-                    patch_addr: HostAddr::new(patch_addr),
                     veneer_addr: HostAddr::new(veneer_addr),
-                    veneer_target_addr: HostAddr::new(veneer_target_addr),
                     fallback_word: pending.fallback_word,
                     target_rip: pending.target_rip,
                     exit_rip: pending.exit_rip,
@@ -166,10 +155,10 @@ impl LinkIndex {
         };
         let target = HostAddr::new(target);
         let call = site.exit_tag == ExitTag::Call;
-        let (word, via_veneer) = match direct_branch(site.patch_addr, target, call) {
+        let (word, via_veneer) = match direct_branch(site_addr, target, call) {
             Some(word) => (word, false),
             None => {
-                let Some(word) = direct_branch(site.patch_addr, site.veneer_addr, call) else {
+                let Some(word) = direct_branch(site_addr, site.veneer_addr, call) else {
                     return false;
                 };
                 (word, true)
@@ -180,10 +169,13 @@ impl LinkIndex {
             return true;
         }
         if site.linked_via_veneer && site.linked_target != Some(target) {
-            patch_code_word(&self.platform, site.patch_addr, site.fallback_word);
+            patch_code_word(&self.platform, site_addr, site.fallback_word);
         }
         if via_veneer {
-            patch_code_u64(&self.platform, site.veneer_target_addr, target.get());
+            let Some(target_addr) = site.veneer_addr.get().checked_add(8) else {
+                return false;
+            };
+            patch_code_u64(&self.platform, HostAddr::new(target_addr), target.get());
         }
         if let Some(previous) = site.linked_target {
             table.unlink(site_addr, previous, page_size);
@@ -194,7 +186,7 @@ impl LinkIndex {
         };
         site.linked_target = Some(target);
         site.linked_via_veneer = via_veneer;
-        patch_code_word(&self.platform, site.patch_addr, word);
+        patch_code_word(&self.platform, site_addr, word);
         true
     }
 
@@ -227,7 +219,7 @@ impl LinkIndex {
                     site.linked_via_veneer = false;
                     site.retired = true;
                     patches.push(CodePatchWord {
-                        addr: site.patch_addr,
+                        addr: site_addr,
                         word: site.fallback_word,
                     });
                 }
@@ -259,7 +251,7 @@ impl LinkIndex {
                     site.linked_target = None;
                     site.linked_via_veneer = false;
                     patches.push(CodePatchWord {
-                        addr: site.patch_addr,
+                        addr: patch,
                         word: site.fallback_word,
                     });
                 }
@@ -363,14 +355,13 @@ mod tests {
         let mut source = [fallback, 0, 0, 0];
         let mut target = [0_u32; 4];
         let source_addr = source.as_mut_ptr() as u64;
-        let record_addr = source_addr + 4;
+        let record_addr = source_addr;
         let target_block = block(&mut target);
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
             alloc::vec![PendingLink {
-                site_offset: 4,
-                patch_offset: 0,
+                site_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
@@ -427,7 +418,6 @@ mod tests {
             source_addr,
             alloc::vec![PendingLink {
                 site_offset: 0,
-                patch_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
@@ -466,7 +456,6 @@ mod tests {
             source_addr,
             alloc::vec![PendingLink {
                 site_offset: 0,
-                patch_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
@@ -512,7 +501,6 @@ mod tests {
                 source_addr,
                 alloc::vec![PendingLink {
                     site_offset: 0,
-                    patch_offset: 0,
                     veneer_offset: 0,
                     fallback_word: fallback,
                     target_rip,
@@ -560,7 +548,6 @@ mod tests {
             source_addr,
             alloc::vec![PendingLink {
                 site_offset: 0,
-                patch_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
@@ -619,14 +606,13 @@ mod tests {
             0,
         ]);
         let source_addr = source.0.as_mut_ptr() as u64;
-        let site_addr = source_addr + 4;
+        let site_addr = source_addr;
         let target = source_addr + (1_u64 << 28);
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
             alloc::vec![PendingLink {
-                site_offset: 4,
-                patch_offset: 0,
+                site_offset: 0,
                 veneer_offset: 16,
                 fallback_word: fallback,
                 target_rip: 0x2000,

@@ -3343,8 +3343,7 @@ fn static_transfers_share_link_miss_code() {
     let words = output.code_words();
     let mut miss = None;
     for link in &output.pending_links {
-        assert_eq!(link.site_offset, link.patch_offset);
-        let patch = link.patch_offset as usize / 4;
+        let patch = link.site_offset as usize / 4;
         let word = words[patch];
         assert_eq!(word & 0xfc00_0000, enc::bl(0) & 0xfc00_0000);
         let delta = ((word << 6) as i32 >> 6) as isize;
