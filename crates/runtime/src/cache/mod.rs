@@ -121,7 +121,6 @@ pub struct CachedUnit {
 struct UnitRecord {
     unit: CompiledUnit,
     domain: CacheDomain,
-    entry_keys: Box<[CacheKey]>,
     publication: u64,
 }
 
@@ -508,22 +507,6 @@ impl BlockCache {
                 retired_units.push(retired);
             }
         }
-        let entry_keys: Box<[CacheKey]> = if let Some(entry) = single_new_entry {
-            Box::new([CacheKey {
-                guest_rip: entry.guest_start,
-                domain,
-            }])
-        } else {
-            new_entries
-                .iter()
-                .map(|entry| CacheKey {
-                    guest_rip: entry.guest_start,
-                    domain,
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        };
-
         let primary = CachedEntrypoint {
             block: unit.primary_block(),
             unit_guest_start: unit.guest_start(),
@@ -548,7 +531,6 @@ impl BlockCache {
             UnitRecord {
                 unit,
                 domain,
-                entry_keys,
                 publication,
             },
         );
@@ -832,16 +814,20 @@ impl BlockCache {
     ) -> Option<CachedUnit> {
         let record = units.remove(&unit_key)?;
         self.remove_cover_records_for_unit(record.domain, &record.unit);
-        for key in &*record.entry_keys {
-            let slot = &self.shards[self.shard_index(*key)];
+        for entry in record.unit.primary_entries() {
+            let key = CacheKey {
+                guest_rip: entry.guest_start,
+                domain: record.domain,
+            };
+            let slot = &self.shards[self.shard_index(key)];
             let mut shard = slot.lock.write();
             let mut remove_key = false;
-            if let Some(entries) = shard.entries.get_mut(key) {
+            if let Some(entries) = shard.entries.get_mut(&key) {
                 entries.retain(|entry| entry.unit_guest_start != unit_key.guest_rip);
                 remove_key = entries.is_empty();
             }
             if remove_key {
-                shard.entries.remove(key);
+                shard.entries.remove(&key);
             }
             slot.version.fetch_add(1, AtomicOrdering::Release);
         }
