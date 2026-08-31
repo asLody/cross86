@@ -86,8 +86,7 @@ impl AtomicRetCacheEntry {
     }
 
     #[inline]
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> RetCacheEntry {
+    pub(crate) fn read(&self) -> RetCacheEntry {
         RetCacheEntry {
             guest_rip: self.guest_rip.load(Ordering::Acquire),
             host_chained_entry: self.host_chained_entry.load(Ordering::Relaxed),
