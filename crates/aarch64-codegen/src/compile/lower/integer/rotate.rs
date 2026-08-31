@@ -165,8 +165,6 @@ impl LowerCtx<'_, '_, '_> {
                 emit_move(&mut self.emitter.writer, Width::W32, dst, carry)?;
             }
             Count::Immediate(count) => {
-                let overflow = self.scratch.take()?;
-                self.emit_rotate_carry_overflow(overflow, input, carry, bits, width, direction)?;
                 let carry_bit = match direction {
                     RotateDirection::Left => bits - count,
                     RotateDirection::Right => count - 1,
@@ -180,6 +178,10 @@ impl LowerCtx<'_, '_, '_> {
                     )?,
                 }
                 if count == 1 {
+                    let overflow = self.scratch.take()?;
+                    self.emit_rotate_carry_overflow(
+                        overflow, input, carry, bits, width, direction,
+                    )?;
                     jit!(&mut self.emitter.writer;
                         bfi W(dst.index()), W(overflow.index()), #11, #1
                     )?;
