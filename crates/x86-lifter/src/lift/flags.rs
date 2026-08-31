@@ -1244,12 +1244,16 @@ impl FlagState {
         let reserved = block.immediate(source, Type::I64, 2)?;
         word = block.or(source, word, reserved, Type::I64)?;
 
-        for (source_bit, target_bit, invert) in [
-            (31_u8, 7_u8, false),
-            (30, 6, false),
-            (29, 0, self.cf_inverted),
-            (28, 11, false),
-        ] {
+        let nz_shift = block.immediate(source, Type::I8, 30)?;
+        let nz = block.shift_right(source, nzcv, nz_shift, Type::I32)?;
+        let nz_mask = block.immediate(source, Type::I32, 0b11)?;
+        let nz = block.and(source, nz, nz_mask, Type::I32)?;
+        let nz = block.zero_extend(source, nz, Type::I64)?;
+        let nz_target_shift = block.immediate(source, Type::I8, 6)?;
+        let nz = block.shift_left(source, nz, nz_target_shift, Type::I64)?;
+        word = block.or(source, word, nz, Type::I64)?;
+
+        for (source_bit, target_bit, invert) in [(29_u8, 0_u8, self.cf_inverted), (28, 11, false)] {
             let bit = extract_bit(block, source, nzcv, source_bit)?;
             let bit = if invert {
                 let one = block.immediate(source, Type::I32, 1)?;
