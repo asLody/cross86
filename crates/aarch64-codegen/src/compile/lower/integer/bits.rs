@@ -1,5 +1,5 @@
 use aarch64_asm::{enc, jit};
-use aarch64_ir::{AccessSize, Opcode, Type, ValueId};
+use aarch64_ir::{AccessSize, BitRange, Opcode, Type, ValueId};
 
 use crate::{
     Aarch64Features,
@@ -12,6 +12,29 @@ use super::{
 };
 
 impl LowerCtx<'_, '_, '_> {
+    pub(in crate::compile::lower) fn extract_bits(
+        &mut self,
+        result: ValueId,
+        input: ValueId,
+    ) -> Result<(), CompileError> {
+        let ty = self.value_type(result)?;
+        let width = width(ty)?;
+        let range =
+            BitRange::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let source = self.input(input, width)?;
+        let (dst, spill) = self.output(result)?;
+        emit_extract(
+            &mut self.emitter.writer,
+            dst,
+            source,
+            width,
+            range.lsb(),
+            range.bits(),
+            false,
+        )?;
+        self.finish(dst, spill)
+    }
+
     pub(in crate::compile::lower) fn crc32(
         &mut self,
         result: ValueId,

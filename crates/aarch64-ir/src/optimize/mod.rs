@@ -1,6 +1,7 @@
 mod alignment_checks;
 mod dead_flags;
 mod dead_state;
+mod extract_bits;
 mod x87_stack;
 
 use crate::{BlockId, BranchTarget, SuperBlock, TerminatorKind};
@@ -18,6 +19,7 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
     alignment_checks::eliminate(superblock, pool);
     x87_stack::forward(superblock);
     dead_flags::eliminate(superblock, pool, forward, precise_fault_flags);
+    extract_bits::combine(superblock);
     dead_state::eliminate(superblock, pool, forward);
 }
 

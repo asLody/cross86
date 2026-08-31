@@ -1,7 +1,7 @@
 use super::VerifyError;
 use super::structure::aux_id;
 use crate::{
-    AccessSize, CacheLineAccess, ElementSize, FlagMask, FpBinaryOp, FpCompareOp, FpDotOp,
+    AccessSize, BitRange, CacheLineAccess, ElementSize, FlagMask, FpBinaryOp, FpCompareOp, FpDotOp,
     FpEstimateKind, FpFmaOp, FpMaskCompareOp, FpRoundOp, FpSize, FpToIntOp, GuestMode, IntegerSize,
     MemoryId, MemoryOperand, MmxRegister, NzcvCondition, NzcvControl, Opcode, PackedStringControl,
     PrefetchKind, RotateDirection, Sha1RoundKind, Shift, ShiftFlagsControl, ShiftType, StateSlot,
@@ -535,6 +535,15 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 ty == result_types(0)
                     && ty.is_some_and(Type::is_integer)
                     && operand_types(1).is_some_and(Type::is_integer)
+            }
+            Opcode::ExtractBits => {
+                let ty = operand_types(0);
+                ty == result_types(0)
+                    && ty.is_some_and(Type::is_integer)
+                    && BitRange::decode(instruction.aux()).is_some_and(|range| {
+                        ty.and_then(Type::bit_width)
+                            .is_some_and(|bits| u16::from(range.lsb() + range.bits()) <= bits)
+                    })
             }
             Opcode::FunnelShiftLeft | Opcode::FunnelShiftRight => {
                 let ty = operand_types(0);

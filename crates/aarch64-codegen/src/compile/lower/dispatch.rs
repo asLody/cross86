@@ -360,6 +360,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
             ShiftLeft(input, count) -> (value) { ctx.shift(value, input, count) }
             ShiftRight(input, count) -> (value) { ctx.shift(value, input, count) }
             ShiftRightSigned(input, count) -> (value) { ctx.shift(value, input, count) }
+            ExtractBits(input) -> (value) { ctx.extract_bits(value, input) }
             FunnelShiftLeft(lhs, rhs, count) -> (value) {
                 ctx.funnel_shift(value, lhs, rhs, count)
             }

@@ -1535,6 +1535,47 @@ impl AuxValue for Shift {
     }
 }
 
+/// Contiguous scalar bit range encoded as a least-significant bit and width.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+#[repr(transparent)]
+pub struct BitRange(u16);
+
+impl BitRange {
+    #[must_use]
+    pub const fn new(lsb: u8, bits: u8) -> Option<Self> {
+        if bits == 0 || lsb >= 64 || (lsb as u16) + (bits as u16) > 64 {
+            return None;
+        }
+        Some(Self(u16::from_le_bytes([lsb, bits])))
+    }
+
+    #[must_use]
+    pub const fn decode(encoded: u64) -> Option<Self> {
+        if encoded > u16::MAX as u64 {
+            return None;
+        }
+        let [lsb, bits] = (encoded as u16).to_le_bytes();
+        Self::new(lsb, bits)
+    }
+
+    #[must_use]
+    pub const fn lsb(self) -> u8 {
+        self.0.to_le_bytes()[0]
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0.to_le_bytes()[1]
+    }
+}
+
+impl AuxValue for BitRange {
+    #[inline]
+    fn encode(self) -> u64 {
+        self.0.into()
+    }
+}
+
 /// Architectural flag used as an independent unsigned carry chain.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
@@ -2351,6 +2392,11 @@ aarch64_ir_macros::define_ops! {
 
     #[pure]
     ShiftRightSigned(input, count) -> (value);
+
+    #[pure]
+    #[coalesce(value: input)]
+    #[aux(range: crate::BitRange)]
+    ExtractBits(input) -> (value);
 
     #[pure]
     #[late_use(lhs, rhs, count)]

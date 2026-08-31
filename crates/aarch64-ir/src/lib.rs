@@ -27,7 +27,7 @@ pub use memory::{
     StringCompareAccess, StringRepeat, StringScanAccess, VectorElementMemory,
 };
 pub use op::{
-    AtomicCompareExchangeMemOperands, AtomicCompareExchangePairMemOperands, CarryDomain,
+    AtomicCompareExchangeMemOperands, AtomicCompareExchangePairMemOperands, BitRange, CarryDomain,
     ConditionCode, ElementSize, FlagMask, FpBinaryForm, FpBinaryKind, FpBinaryOp, FpCompareKind,
     FpCompareOp, FpDotOp, FpEstimateKind, FpFmaKind, FpFmaOp, FpMaskCompareOp, FpPredicate,
     FpRelation, FpRoundMode, FpRoundOp, FpRoundingMode, FpSize, FpToIntOp, IntegerSize,
