@@ -959,6 +959,11 @@ impl RuntimeStubs {
             words.push(enc::movz(1, TRANSFER_VALUE.into(), token as u32, 0));
             words.push(enc::b(0));
         }
+        let link_miss = words.len();
+        let link_adjust = 4_u32
+            .checked_sub(JIT_LINK_EXIT_PTR_TAG as u32)
+            .unwrap_or_else(|| unreachable!("link tag must fit below the return address"));
+        words.push(enc::sub_imm(1, TRANSFER_VALUE.into(), 30, link_adjust, 0));
         let resolver = words.len();
         for (_, veneer) in miss_veneers {
             words[veneer + 1] = enc::b(
@@ -1021,7 +1026,7 @@ impl RuntimeStubs {
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             return_miss_offset: byte_offset(miss_veneers[2].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
-            link_miss_offset: byte_offset(resolver)
+            link_miss_offset: byte_offset(link_miss)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             return_offset,
             recovery_offset,
@@ -2396,14 +2401,8 @@ fn emit_cache_transfer_patch(
         && words.push(enc::br(14)))
 }
 
-fn emit_link_miss_from_lr(words: &mut Vec<u32>) -> Result<usize, BackendError> {
+fn emit_link_miss_tail(words: &mut Vec<u32>) -> Result<usize, BackendError> {
     let miss = words.len();
-    // The fallback uses BL, so LR points one instruction past the patch.
-    // Recreate the tagged patch address consumed by the link index.
-    let adjust = 4_u32
-        .checked_sub(JIT_LINK_EXIT_PTR_TAG as u32)
-        .ok_or(BackendError::CodeTooLarge)?;
-    words.push(enc::sub_imm(1, TRANSFER_VALUE.into(), 30, adjust, 0));
     words.push(enc::ldr_uoff(
         1,
         ABI_SCRATCH.into(),
@@ -2421,7 +2420,7 @@ fn shared_link_miss(
     if let Some(miss) = *link_miss_stub {
         return Ok(miss);
     }
-    let miss = emit_link_miss_from_lr(words)?;
+    let miss = emit_link_miss_tail(words)?;
     *link_miss_stub = Some(miss);
     Ok(miss)
 }
@@ -2970,6 +2969,20 @@ mod tests {
         let leaf_return = stubs.native_leaf_return_offset as usize / 4;
         assert_eq!(stubs.words[exit], enc::brk(0));
         assert_eq!(stubs.words[leaf_return], enc::brk(0));
+    }
+
+    #[test]
+    fn shared_link_miss_tags_the_call_site_before_resolving() {
+        let stubs = RuntimeStubs::new(HostFeatures::empty());
+        let link_miss = stubs.link_miss_offset as usize / 4;
+        assert_eq!(
+            stubs.words[link_miss],
+            enc::sub_imm(1, TRANSFER_VALUE.into(), 30, 3, 0)
+        );
+        assert_eq!(
+            stubs.words[link_miss + 1],
+            enc::orr_shifted(1, 30, 31, TRANSFER_VALUE.into(), 0, 0)
+        );
     }
 
     #[test]

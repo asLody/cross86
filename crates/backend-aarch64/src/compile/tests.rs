@@ -3356,8 +3356,14 @@ fn static_transfers_share_link_miss_code() {
     let miss = miss.unwrap_or_else(|| panic!("link miss code is absent"));
     assert_eq!(
         words[miss],
-        enc::sub_imm(1, u32::from(JIT_ABI.runtime.transfer), 30, 3, 0)
+        enc::ldr_uoff(
+            1,
+            2,
+            28,
+            (GuestContextLayout::JIT_LINK_MISS_ENTRY / 8) as u32,
+        )
     );
+    assert_eq!(words[miss + 1], enc::br(2));
 }
 
 #[test]
