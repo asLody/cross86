@@ -232,7 +232,13 @@ impl LiftCtx<'_, '_> {
             BinarySem::Add | BinarySem::Adc | BinarySem::Sub | BinarySem::Sbb => {
                 if dst.is_memory() {
                     let ty = dst.ty();
-                    if matches!(op, BinarySem::Add | BinarySem::Sub)
+                    if !self.precise_faults
+                        && matches!(op, BinarySem::Add | BinarySem::Sub)
+                        && matches!(ty, Type::I32 | Type::I64)
+                    {
+                        let value = self.binary_flags(op, lhs, rhs, ty)?;
+                        dst.write(self, value)?;
+                    } else if matches!(op, BinarySem::Add | BinarySem::Sub)
                         && matches!(ty, Type::I8 | Type::I16)
                     {
                         let native_lhs = self.block.zero_extend(self.source, lhs, Type::I32)?;
