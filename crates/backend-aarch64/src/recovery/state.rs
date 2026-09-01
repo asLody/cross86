@@ -94,10 +94,11 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
                     };
                 }
                 StateSlot::YmmHigh(index) => {
-                    let Some(destination) = context.ymm_hi.get_mut(index as usize) else {
+                    let index = index as usize;
+                    if index >= context.ymm_hi.len() {
                         return Err(RecoveryError::InvalidMetadata);
-                    };
-                    *destination = self.vector(recovery.value())?;
+                    }
+                    context.set_ymm_hi_value(index, self.vector(recovery.value())?);
                 }
                 _ => return Err(RecoveryError::InvalidMetadata),
             }

@@ -380,11 +380,13 @@ fn gather_with_known_full_mask_omits_lane_tests() {
         0xc4, 0xc2, 0x65, 0x92, 0x04, 0x88, // vgatherdps ymm0,[r8+ymm1*4],ymm3
         0xc3, // ret
     ]);
+    const TBZ_OPERANDS: u32 = 0x7ffff;
+    let sign_bit_test = enc::tbz(0, 31, 0, 0) & !TBZ_OPERANDS;
     let lane_tests = |output: &super::output::Aarch64CompileOutput| {
         output
             .code_words()
             .iter()
-            .filter(|word| **word & 0x7f00_0000 == 0x3600_0000)
+            .filter(|word| **word & !TBZ_OPERANDS == sign_bit_test)
             .count()
     };
 

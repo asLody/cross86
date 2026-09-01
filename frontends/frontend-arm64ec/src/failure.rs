@@ -192,7 +192,7 @@ fn guest_report(context: &GuestContext) -> Value {
         .map(|(name, value)| ((*name).into(), Value::String(hex(value))))
         .collect::<Map<String, Value>>();
     let vectors = (0..context.guest.xmm.len())
-        .map(|index| bytes_pair(&context.guest.xmm[index], &context.guest.ymm_hi[index]))
+        .map(|index| bytes_pair(&context.guest.xmm[index], &context.ymm_hi_value(index)))
         .collect::<Vec<_>>();
     let x87 = context
         .guest

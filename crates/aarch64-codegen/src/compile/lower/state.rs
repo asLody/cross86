@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
-use aarch64_asm::{CodeWriter, jit};
-use aarch64_ir::{InstId, StateSlot, Type, ValueId};
+use aarch64_asm::{CodeWriter, encode as enc, imm, jit};
+use aarch64_ir::{InstId, Opcode, StateSlot, Type, ValueId};
 
 use crate::{Gpr, GprClass, RegisterSet, VectorClass, VectorRegister};
 
@@ -67,6 +67,7 @@ pub(super) fn write_batch<B: StateBindings>(
     writes: &[(usize, InstId)],
 ) -> Result<(), CompileError> {
     let mut vector_stores = Vec::new();
+    let mut zero_status = VectorZeroEdits::default();
     for &(position, inst) in writes {
         emitter.enter_instruction(position, inst);
         let instruction = emitter
@@ -97,8 +98,15 @@ pub(super) fn write_batch<B: StateBindings>(
                     vector::emit_move(&mut emitter.writer, destination, source)?;
                 }
                 StateBinding::Memory(offset) => {
-                    let source = resolve_vector_source(emitter, value)?;
-                    vector_stores.push(VectorStore { offset, source });
+                    queue_vector_write(
+                        emitter,
+                        bindings,
+                        slot,
+                        value,
+                        offset,
+                        &mut vector_stores,
+                        &mut zero_status,
+                    )?;
                 }
             },
             _ => {
@@ -115,6 +123,7 @@ pub(super) fn write_batch<B: StateBindings>(
         }
     }
     emit_vector_store_run(emitter, &mut vector_stores)?;
+    zero_status.emit(emitter)?;
     emitter.enter_terminator();
     Ok(())
 }
@@ -126,6 +135,7 @@ pub(super) fn write_exit_state<B: StateBindings>(
 ) -> Result<(), CompileError> {
     let superblock = emitter.superblock;
     let mut vector_stores = Vec::new();
+    let mut zero_status = VectorZeroEdits::default();
     for &write in superblock.exit_state(block) {
         let value = write.value();
         let ty = emitter
@@ -139,8 +149,15 @@ pub(super) fn write_exit_state<B: StateBindings>(
                     emit_vector_store_run(emitter, &mut vector_stores)?;
                 }
                 StateBinding::Memory(offset) => {
-                    let source = resolve_vector_source(emitter, value)?;
-                    vector_stores.push(VectorStore { offset, source });
+                    queue_vector_write(
+                        emitter,
+                        bindings,
+                        write.slot(),
+                        value,
+                        offset,
+                        &mut vector_stores,
+                        &mut zero_status,
+                    )?;
                 }
             },
             _ => {
@@ -152,6 +169,7 @@ pub(super) fn write_exit_state<B: StateBindings>(
         }
     }
     emit_vector_store_run(emitter, &mut vector_stores)?;
+    zero_status.emit(emitter)?;
 
     let mut copies = ParallelCopy::new();
     for &write in superblock.exit_state(block) {
@@ -422,11 +440,13 @@ pub(super) fn load_entry<B: StateBindings>(
             let StateBinding::Memory(offset) = vector_binding(bindings, slot, ty)? else {
                 return Err(CompileError::InvalidStateRegisters);
             };
-            load_vector(
+            load_vector_value(
                 &mut emitter.writer,
                 emitter.config.state_base,
                 offset,
                 register,
+                bindings.vector_zero_status(slot),
+                emitter.config.gprs.scratch,
             )
         }
         (Type::V128, Location::Spill(spill)) => {
@@ -437,11 +457,13 @@ pub(super) fn load_entry<B: StateBindings>(
             let register = scratch
                 .take_first()
                 .ok_or_else(CompileError::insufficient_scratch)?;
-            load_vector(
+            load_vector_value(
                 &mut emitter.writer,
                 emitter.config.state_base,
                 offset,
                 register,
+                bindings.vector_zero_status(slot),
+                emitter.config.gprs.scratch,
             )?;
             vector::emit_spill_store(
                 &mut emitter.writer,
@@ -506,7 +528,9 @@ impl LowerCtx<'_, '_, '_> {
         match ty {
             Type::V128 => match vector_binding(bindings, slot, ty)? {
                 StateBinding::Register(register) => self.copy_vector_state(result, register),
-                StateBinding::Memory(offset) => self.load_vector_state(result, offset),
+                StateBinding::Memory(offset) => {
+                    self.load_vector_state(result, offset, bindings.vector_zero_status(slot))
+                }
             },
             _ => match gpr_binding(bindings, slot, ty)? {
                 StateBinding::Register(register) => self.copy_gpr_state(result, ty, register),
@@ -533,13 +557,24 @@ impl LowerCtx<'_, '_, '_> {
                     let source = self.input_vector(value)?;
                     vector::emit_move(&mut self.emitter.writer, destination, source)
                 }
-                StateBinding::Memory(offset) => publish(
-                    self.emitter,
-                    value,
-                    ty,
-                    offset,
-                    self.emitter.config.gprs.scratch,
-                ),
+                StateBinding::Memory(offset) => {
+                    let status = bindings.vector_zero_status(slot);
+                    let zero = status.is_some() && vector_is_zero(self.emitter.superblock, value);
+                    if !zero {
+                        publish(
+                            self.emitter,
+                            value,
+                            ty,
+                            offset,
+                            self.emitter.config.gprs.scratch,
+                        )?;
+                    }
+                    let mut edits = VectorZeroEdits::default();
+                    if let Some(status) = status {
+                        edits.note(status, zero)?;
+                    }
+                    edits.emit(self.emitter)
+                }
             },
             _ => match gpr_binding(bindings, slot, ty)? {
                 StateBinding::Register(destination) => self.write_gpr_state(value, ty, destination),
@@ -659,21 +694,26 @@ impl LowerCtx<'_, '_, '_> {
         &mut self,
         result: ValueId,
         offset: StateOffset,
+        zero_status: Option<(StateOffset, u8)>,
     ) -> Result<(), CompileError> {
         match self.result_location(result) {
-            Some(Location::Vector(register)) => load_vector(
+            Some(Location::Vector(register)) => load_vector_value(
                 &mut self.emitter.writer,
                 self.emitter.config.state_base,
                 offset,
                 register,
+                zero_status,
+                self.emitter.config.gprs.scratch,
             ),
             Some(Location::Spill(slot)) => {
                 let register = self.vector_scratch.take()?;
-                load_vector(
+                load_vector_value(
                     &mut self.emitter.writer,
                     self.emitter.config.state_base,
                     offset,
                     register,
+                    zero_status,
+                    self.emitter.config.gprs.scratch,
                 )?;
                 vector::emit_spill_store(
                     &mut self.emitter.writer,
@@ -756,6 +796,128 @@ enum VectorSource {
 struct VectorStore {
     offset: StateOffset,
     source: VectorSource,
+}
+
+#[derive(Default)]
+struct VectorZeroEdits {
+    offset: Option<StateOffset>,
+    set: u32,
+    clear: u32,
+}
+
+impl VectorZeroEdits {
+    fn note(&mut self, status: (StateOffset, u8), zero: bool) -> Result<(), CompileError> {
+        let (offset, bit) = status;
+        if bit >= 16 || self.offset.is_some_and(|current| current != offset) {
+            return Err(CompileError::InvalidStateRegisters);
+        }
+        self.offset = Some(offset);
+        let bit = 1_u32 << bit;
+        if zero {
+            self.set |= bit;
+            self.clear &= !bit;
+        } else {
+            self.clear |= bit;
+            self.set &= !bit;
+        }
+        Ok(())
+    }
+
+    fn emit(&self, emitter: &mut Emitter<'_, '_>) -> Result<(), CompileError> {
+        let Some(offset) = self.offset else {
+            return Ok(());
+        };
+        let register = emitter
+            .config
+            .gprs
+            .scratch
+            .iter()
+            .next()
+            .ok_or_else(CompileError::insufficient_scratch)?;
+        if self.set == 0xffff && self.clear == 0 {
+            emit_constant(&mut emitter.writer, Width::W32, register, 0xffff)?;
+            return store_gpr(
+                &mut emitter.writer,
+                emitter.config.state_base,
+                offset,
+                Type::I32,
+                register,
+            );
+        }
+        load_gpr(
+            &mut emitter.writer,
+            emitter.config.state_base,
+            offset,
+            Type::I32,
+            register,
+        )?;
+        let keep = !self.clear;
+        if self.clear != 0 && imm::encode_logical_imm_32(keep).is_some() {
+            jit!(&mut emitter.writer; and W(register.index()), W(register.index()), #(i64::from(keep)))?;
+        } else {
+            for bit in set_bits(self.clear) {
+                let value = i64::from(1_u32 << bit);
+                jit!(&mut emitter.writer; bic W(register.index()), W(register.index()), #value)?;
+            }
+        }
+        if self.set != 0 && imm::encode_logical_imm_32(self.set).is_some() {
+            jit!(&mut emitter.writer; orr W(register.index()), W(register.index()), #(i64::from(self.set)))?;
+        } else {
+            for bit in set_bits(self.set) {
+                let value = i64::from(1_u32 << bit);
+                jit!(&mut emitter.writer; orr W(register.index()), W(register.index()), #value)?;
+            }
+        }
+        store_gpr(
+            &mut emitter.writer,
+            emitter.config.state_base,
+            offset,
+            Type::I32,
+            register,
+        )
+    }
+}
+
+fn set_bits(mut bits: u32) -> impl Iterator<Item = u32> {
+    core::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let bit = bits.trailing_zeros();
+        bits &= !(1 << bit);
+        Some(bit)
+    })
+}
+
+fn vector_is_zero(superblock: &aarch64_ir::SuperBlock, value: ValueId) -> bool {
+    let value = superblock.resolve_alias(value).unwrap_or(value);
+    let Some((inst, 0)) = superblock.defining_instruction(value) else {
+        return false;
+    };
+    superblock
+        .instruction(inst)
+        .is_some_and(|instruction| instruction.opcode() == Opcode::VectorZero)
+}
+
+fn queue_vector_write<B: StateBindings>(
+    emitter: &Emitter<'_, '_>,
+    bindings: &B,
+    slot: StateSlot,
+    value: ValueId,
+    offset: StateOffset,
+    stores: &mut Vec<VectorStore>,
+    zero_status: &mut VectorZeroEdits,
+) -> Result<(), CompileError> {
+    if let Some(status) = bindings.vector_zero_status(slot) {
+        let zero = vector_is_zero(emitter.superblock, value);
+        zero_status.note(status, zero)?;
+        if zero {
+            return Ok(());
+        }
+    }
+    let source = resolve_vector_source(emitter, value)?;
+    stores.push(VectorStore { offset, source });
+    Ok(())
 }
 
 /// Classifies the exit/batch store source without emitting any code. Spilled
@@ -1001,6 +1163,30 @@ fn store_gpr(
         8 => jit!(writer; str X(source.index()), [X(base.index()), #offset])?,
         _ => unreachable!("scalar guest state is at most eight bytes"),
     }
+    Ok(())
+}
+
+fn load_vector_value(
+    writer: &mut CodeWriter<'_>,
+    base: Gpr,
+    offset: StateOffset,
+    dst: VectorRegister,
+    zero_status: Option<(StateOffset, u8)>,
+    mut gpr_scratch: RegisterSet<GprClass>,
+) -> Result<(), CompileError> {
+    load_vector(writer, base, offset, dst)?;
+    let Some((status_offset, bit)) = zero_status else {
+        return Ok(());
+    };
+    if bit >= 16 {
+        return Err(CompileError::InvalidStateRegisters);
+    }
+    let status = gpr_scratch
+        .take_first()
+        .ok_or_else(CompileError::insufficient_scratch)?;
+    load_gpr(writer, base, status_offset, Type::I32, status)?;
+    writer.emit_word(enc::tbz(0, u32::from(bit), status.index().into(), 2))?;
+    jit!(writer; eor V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16)?;
     Ok(())
 }
 

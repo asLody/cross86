@@ -383,7 +383,7 @@ pub(super) fn write_guest_context(
     native.pc = guest.rip;
 
     native.v[..16].copy_from_slice(&guest.xmm);
-    native.v[16..].copy_from_slice(&guest.ymm_hi);
+    native.v[16..].copy_from_slice(&guest.ymm_hi_values());
     pack_x87(native, guest);
 
     let rflags = guest.reconstruct_rflags();

@@ -112,6 +112,14 @@ impl StateBindings for ContextBindings {
     }
 
     #[inline]
+    fn vector_zero_status(&self, slot: StateSlot) -> Option<(StateOffset, u8)> {
+        let StateSlot::YmmHigh(index) = slot else {
+            return None;
+        };
+        Some((state_offset(GuestContextLayout::YMM_HI_ZERO_BITS)?, index))
+    }
+
+    #[inline]
     fn vector_constant(&self, kind: VectorConstantKind) -> Option<StateOffset> {
         let offset = match kind {
             VectorConstantKind::ByteBitWeights => GuestContextLayout::BYTE_BIT_WEIGHTS,

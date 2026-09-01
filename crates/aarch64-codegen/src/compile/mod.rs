@@ -403,6 +403,10 @@ pub trait StateBindings {
 
     fn vector(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<VectorRegister>>;
 
+    fn vector_zero_status(&self, _slot: StateSlot) -> Option<(StateOffset, u8)> {
+        None
+    }
+
     fn vector_constant(&self, _kind: VectorConstantKind) -> Option<StateOffset> {
         None
     }

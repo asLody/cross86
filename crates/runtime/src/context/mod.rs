@@ -120,9 +120,11 @@ pub struct GuestState {
     pub x87_tag_abridged: u8,
     /// One bit per physical slot with a valid ext80 sidecar.
     pub x87_precise_valid: u8,
-    /// Keeps the following runtime state naturally aligned.
+    /// Keeps the following 32-bit state naturally aligned.
     pub simd_cache_pad0: u8,
-    pub simd_cache_pad1: [u8; 4],
+    /// YMM high halves represented as zero without rewriting their backing bytes.
+    /// Read and replace them through the `ymm_hi_*` methods below.
+    pub ymm_hi_zero_bits: u32,
     /// FPSR-layout image of the SSE exceptions currently UNMASKED in `mxcsr`
     /// (bit set = the matching MXCSR mask bit is clear). The JIT's deferred
     /// FPSR export model reads this on every FP op to decide whether an
@@ -212,7 +214,7 @@ impl Default for GuestState {
             x87_tag_abridged: 0,
             x87_precise_valid: 0,
             simd_cache_pad0: 0,
-            simd_cache_pad1: [0; 4],
+            ymm_hi_zero_bits: 0,
             mxcsr_unmasked_fpsr: 0,
             x87_precise_signexp: [0; X87_STACK_DEPTH],
             x87_precise_signif: [0; X87_STACK_DEPTH],
@@ -355,6 +357,35 @@ pub const fn fpsr_status_from_mxcsr(mxcsr: u32) -> u32 {
 #[inline]
 pub const fn mxcsr_status_from_fpsr(fpsr: u32) -> u32 {
     (fpsr & 1) | (((fpsr >> 1) & 0x0f) << 2) | (((fpsr >> 7) & 1) << 1)
+}
+
+impl GuestState {
+    #[must_use]
+    #[inline]
+    pub fn ymm_hi_value(&self, index: usize) -> [u8; VECTOR_REG_SIZE] {
+        if self.ymm_hi_zero_bits & (1 << index) != 0 {
+            [0; VECTOR_REG_SIZE]
+        } else {
+            self.ymm_hi[index]
+        }
+    }
+
+    #[must_use]
+    pub fn ymm_hi_values(&self) -> [[u8; VECTOR_REG_SIZE]; VECTOR_REG_COUNT] {
+        core::array::from_fn(|index| self.ymm_hi_value(index))
+    }
+
+    #[inline]
+    pub fn set_ymm_hi_value(&mut self, index: usize, value: [u8; VECTOR_REG_SIZE]) {
+        self.ymm_hi[index] = value;
+        self.ymm_hi_zero_bits &= !(1 << index);
+    }
+
+    #[inline]
+    pub fn set_ymm_hi_values(&mut self, values: [[u8; VECTOR_REG_SIZE]; VECTOR_REG_COUNT]) {
+        self.ymm_hi = values;
+        self.ymm_hi_zero_bits = 0;
+    }
 }
 
 impl GuestContext {
@@ -547,8 +578,7 @@ impl GuestContextLayout {
     pub const RNG_STATE: usize = Self::RUNTIME + offset_of!(RuntimeState, rng_state);
     pub const GPR_STRIDE: usize = size_of::<u64>();
     pub const VECTOR_STRIDE: usize = VECTOR_REG_SIZE;
-    pub const XMM_VALID_MASK: usize =
-        Self::RUNTIME_SCRATCH + offset_of!(RuntimeScratch, xmm_valid_mask);
+    pub const YMM_HI_ZERO_BITS: usize = Self::GUEST + offset_of!(GuestState, ymm_hi_zero_bits);
 
     #[must_use]
     #[inline]

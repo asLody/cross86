@@ -324,7 +324,7 @@ fn run_on_engine(
     guest.fs_base = request.fs_base;
     guest.gs_base = request.gs_base;
     guest.xmm = request.xmm;
-    guest.ymm_hi = request.ymm_hi;
+    guest.set_ymm_hi_values(request.ymm_hi);
     guest.rip = guest_rip;
     guest.runtime.cpuid_table_ptr = (&cpuid_table as *const CpuidTable) as u64;
     guest.backend.xcr0 = cpuid_table.xgetbv_xcr0();
@@ -382,7 +382,7 @@ fn run_on_engine(
     response.x87_top = guest.x87_top;
     response.x87_tag_abridged = guest.x87_tag_abridged;
     response.xmm = guest.xmm;
-    response.ymm_hi = guest.ymm_hi;
+    response.ymm_hi = guest.ymm_hi_values();
     response.final_rip = guest.rip;
     match execution {
         ExecutionOutcome::Completed => {}
@@ -2630,6 +2630,51 @@ mod tests {
                 response.gpr[0], 1,
                 "{mode:?} observed-jump fast path corrupted the live entry SF"
             );
+        }
+    }
+
+    #[test]
+    fn run_cross86_vzeroupper_survives_indirect_block_handoff() {
+        let _guard = cross86_test_guard();
+        let guest_mode = GuestMode::X86_64;
+        let base_rip = super::crosscheck_guest_rip(guest_mode);
+        let target_rip = base_rip + 17;
+
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+        code.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp qword [rip+0]
+        code.extend_from_slice(&target_rip.to_le_bytes());
+        code.extend_from_slice(&[0xC5, 0xFD, 0x6F, 0xC1]); // vmovdqa ymm0,ymm1
+        code.push(0x90); // nop
+        assert_eq!(code.len(), 22);
+
+        let mut request = TestRequest {
+            guest_mode,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(guest_mode);
+        request.xmm[1] = [0x5a; 16];
+        request.ymm_hi[1] = [0xa5; 16];
+        request.code_len = code.len() as u16;
+        request.code_bytes[..code.len()].copy_from_slice(&code);
+        for offset in [0, 3, 17, 21] {
+            request.instruction_starts[offset] = 1;
+        }
+        request.mem_base = base_rip;
+        request.mem_len = 4096;
+        request.mem_init[..code.len()].copy_from_slice(&code);
+
+        let runner = super::Cross86Runner::new(guest_mode).expect("runner");
+        for mode in [
+            super::Cross86ExecutionMode::Normal,
+            super::Cross86ExecutionMode::SingleStep,
+        ] {
+            let response = runner
+                .run_with_mode(&request, mode)
+                .unwrap_or_else(|err| panic!("{mode:?} execution failed: {err}"));
+            assert!(!response.faulted, "{mode:?} faulted");
+            assert_eq!(response.xmm[0], request.xmm[1], "{mode:?} low half");
+            assert_eq!(response.ymm_hi[0], [0; 16], "{mode:?} high half");
         }
     }
 

@@ -73,7 +73,7 @@ fn xstate_in_use(ctx: &GuestContext) -> u64 {
     if ctx.mxcsr != 0x1f80 || ctx.xmm.iter().flatten().any(|&byte| byte != 0) {
         in_use |= XSTATE_SSE;
     }
-    if ctx.ymm_hi.iter().flatten().any(|&byte| byte != 0) {
+    if (0..ctx.ymm_hi.len()).any(|index| ctx.ymm_hi_value(index).iter().any(|&byte| byte != 0)) {
         in_use |= XSTATE_AVX;
     }
     in_use
@@ -188,7 +188,8 @@ unsafe fn save_mxcsr(ctx: &GuestContext, area: *mut u8) {
 
 unsafe fn save_avx_state(ctx: &GuestContext, area: *mut u8) {
     for slot in 0..16usize {
-        unsafe { copy_16_to_ptr(area.add(XSAVE_YMM_HI_OFFSET + slot * 16), &ctx.ymm_hi[slot]) };
+        let value = ctx.ymm_hi_value(slot);
+        unsafe { copy_16_to_ptr(area.add(XSAVE_YMM_HI_OFFSET + slot * 16), &value) };
     }
 }
 
@@ -209,7 +210,7 @@ fn default_sse_state(ctx: &mut GuestContext) {
 }
 
 fn default_avx_state(ctx: &mut GuestContext) {
-    ctx.ymm_hi = [[0; 16]; 16];
+    ctx.set_ymm_hi_values([[0; 16]; 16]);
 }
 
 unsafe fn restore_x87_legacy(ctx: *mut GuestContext, area: *const u8) {
@@ -231,14 +232,11 @@ unsafe fn restore_sse_state_count(ctx: &mut GuestContext, area: *const u8, regis
 }
 
 unsafe fn restore_avx_state(ctx: &mut GuestContext, area: *const u8) {
+    let mut values = [[0; 16]; 16];
     for slot in 0..16usize {
-        unsafe {
-            copy_16_from_ptr(
-                &mut ctx.ymm_hi[slot],
-                area.add(XSAVE_YMM_HI_OFFSET + slot * 16),
-            )
-        };
+        unsafe { copy_16_from_ptr(&mut values[slot], area.add(XSAVE_YMM_HI_OFFSET + slot * 16)) };
     }
+    ctx.set_ymm_hi_values(values);
 }
 
 /// Serialize x87 state into the legacy FXSAVE area at `addr`.

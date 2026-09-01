@@ -465,7 +465,7 @@ fn build_xstate(guest: &GuestContext) -> GuestX64XState {
     xstate.fpstate.sw_reserved.xfeatures = GUEST_X64_XFEATURE_MASK;
     xstate.fpstate.sw_reserved.xstate_size = size_of::<GuestX64XState>() as u32;
     xstate.xstate_hdr.xfeatures = GUEST_X64_XFEATURE_MASK;
-    xstate.ymmh.ymmh_space = guest.ymm_hi;
+    xstate.ymmh.ymmh_space = guest.ymm_hi_values();
     xstate.magic2.magic = FP_XSTATE_MAGIC2;
     xstate
 }
@@ -484,7 +484,7 @@ fn apply_fpstate(
     guest.fp_status = xstate.fpstate.fsw;
     guest.set_mxcsr(xstate.fpstate.mxcsr);
     guest.xmm = xstate.fpstate.xmm;
-    guest.ymm_hi = xstate.ymmh.ymmh_space;
+    guest.set_ymm_hi_values(xstate.ymmh.ymmh_space);
     Ok(())
 }
 
@@ -502,7 +502,7 @@ fn same_host_state(current: &GuestContext, saved: &GuestContext) -> bool {
         && current.fp_control == saved.fp_control
         && current.mxcsr == saved.mxcsr
         && current.xmm == saved.xmm
-        && current.ymm_hi == saved.ymm_hi
+        && current.ymm_hi_values() == saved.ymm_hi_values()
 }
 
 fn reset_guest_fp_state_for_signal_handler(guest: &mut GuestContext) {
@@ -510,7 +510,7 @@ fn reset_guest_fp_state_for_signal_handler(guest: &mut GuestContext) {
     guest.fp_status = 0;
     guest.mxcsr = 0x1F80;
     guest.xmm = [[0; 16]; 16];
-    guest.ymm_hi = [[0; 16]; 16];
+    guest.set_ymm_hi_values([[0; 16]; 16]);
 }
 
 fn current_guest_signal_stack(thread: &LinuxThread, guest_rsp: u64) -> GuestX64Stack {

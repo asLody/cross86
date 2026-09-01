@@ -103,7 +103,7 @@ pub(crate) fn import_context(guest: &mut GuestContext, context: &Arm64EcContext)
         for index in 0..guest.xmm.len() {
             guest.xmm[index] = unsafe { context.read_xmm(index) };
         }
-        guest.ymm_hi.fill([0; VECTOR_REG_SIZE]);
+        guest.set_ymm_hi_values([[0; VECTOR_REG_SIZE]; VECTOR_REG_COUNT]);
     }
 
     if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
@@ -113,7 +113,7 @@ pub(crate) fn import_context(guest: &mut GuestContext, context: &Arm64EcContext)
 
 pub(crate) fn import_ymm(guest: &mut GuestContext, context: &Arm64EcContext) {
     if let Some(ymm_hi) = read_ymm(context) {
-        guest.ymm_hi = ymm_hi;
+        guest.set_ymm_hi_values(ymm_hi);
     }
 }
 

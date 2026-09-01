@@ -166,7 +166,7 @@ impl ExceptionStack {
         guest.guest = baseline;
         context_bridge::import_context(guest, context);
         if let Some(ymm_hi) = continuation.ymm_hi {
-            guest.ymm_hi = ymm_hi;
+            guest.set_ymm_hi_values(ymm_hi);
         }
         guest.rip = continuation.rip;
         if continuation.trap_flag {
