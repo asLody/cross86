@@ -2638,7 +2638,9 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[fault_preserves_coalesced_inputs]
     #[late_use(base, index)]
+    #[coalesce(value: index)]
     #[aux(address: crate::MemoryOperand)]
     LoadMem(base, index) -> (value);
 

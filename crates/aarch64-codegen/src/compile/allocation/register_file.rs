@@ -483,6 +483,8 @@ impl<C: AllocClass> RegisterFile<C> {
         let index = register.index() as usize;
         let can_replace_live_input = fault_preserving
             && self.assigned[index].is_some_and(|resident| resident.value == input)
+            && self.static_values[index].is_none_or(|value| value == input)
+            && state.next_use(input) == 0
             && !self.live_in_conflicts(register, active.value);
         let can_replace_static_input = self.assigned[index].is_none()
             && self.static_values[index] == Some(input)
