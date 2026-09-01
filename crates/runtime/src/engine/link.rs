@@ -1,4 +1,4 @@
-use crate::backend::{Backend, Frontend, FrontendThread, GuestMode};
+use crate::backend::{Backend, Frontend, FrontendThread, GuestMode, LinkPatchResult};
 use crate::block::{
     CompiledBlock, EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitRecord, ExitTag,
     JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN, JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
@@ -217,11 +217,25 @@ where
         };
         let link_site = guest_context.runtime.jit_miss_link_site;
         if link_site != 0 {
-            thread.engine.backend.patch_direct_call_site(
+            let result = thread.engine.backend.patch_direct_call_site(
                 link_site,
                 link.link_entry,
                 link.cache_entry,
+                None,
             );
+            if let LinkPatchResult::RequiresVeneer(request) = result
+                && let Some(veneer) = thread
+                    .engine
+                    .code_heap
+                    .reserve_link_veneer(link_site, request)
+            {
+                thread.engine.backend.patch_direct_call_site(
+                    link_site,
+                    link.link_entry,
+                    link.cache_entry,
+                    Some(veneer),
+                );
+            }
             guest_context.runtime.jit_miss_link_site = 0;
         }
         let _ = thread.update_fast_cache_entry(link.block);

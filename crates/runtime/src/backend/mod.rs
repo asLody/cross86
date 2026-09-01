@@ -924,6 +924,56 @@ pub trait Compiler: Sync {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LinkVeneerRequest {
+    bytes: usize,
+    alignment: usize,
+    max_distance: usize,
+}
+
+impl LinkVeneerRequest {
+    #[must_use]
+    pub const fn new(bytes: usize, alignment: usize, max_distance: usize) -> Self {
+        assert!(bytes != 0);
+        assert!(alignment.is_power_of_two());
+        assert!(max_distance != 0);
+        Self {
+            bytes,
+            alignment,
+            max_distance,
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.bytes
+    }
+
+    #[must_use]
+    pub const fn alignment(self) -> usize {
+        self.alignment
+    }
+
+    #[must_use]
+    pub const fn max_distance(self) -> usize {
+        self.max_distance
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LinkPatchResult {
+    Linked,
+    RequiresVeneer(LinkVeneerRequest),
+    Rejected,
+}
+
+impl LinkPatchResult {
+    #[must_use]
+    pub const fn is_linked(self) -> bool {
+        matches!(self, Self::Linked)
+    }
+}
+
 pub trait Backend: Compiler {
     /// Backend code shared by every compiled unit in this engine.
     #[inline]
@@ -973,8 +1023,9 @@ pub trait Backend: Compiler {
         _link_site: u64,
         _linked_target_addr: u64,
         _cache_target_addr: u64,
-    ) -> bool {
-        false
+        _veneer_addr: Option<u64>,
+    ) -> LinkPatchResult {
+        LinkPatchResult::Rejected
     }
 
     #[inline]
@@ -1125,12 +1176,14 @@ where
         link_site: u64,
         linked_target_addr: u64,
         cache_target_addr: u64,
-    ) -> bool {
+        veneer_addr: Option<u64>,
+    ) -> LinkPatchResult {
         B::patch_direct_call_site(
             self.as_ref(),
             link_site,
             linked_target_addr,
             cache_target_addr,
+            veneer_addr,
         )
     }
 

@@ -10,7 +10,7 @@ use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 use runtime::code::{CompiledBlock, MappedCode};
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
-use runtime::execution::{Backend, ExitTag, LinkExit};
+use runtime::execution::{Backend, ExitTag, LinkExit, LinkPatchResult};
 use runtime::fault::{ExceptionCause, ExecutionFault, SynchronousFault, TrapVector};
 use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
@@ -189,10 +189,14 @@ impl Backend for Aarch64Backend {
         link_site: u64,
         linked_target_addr: u64,
         cache_target_addr: u64,
-    ) -> bool {
-        self.ctx
-            .links()
-            .patch(link_site, linked_target_addr, cache_target_addr)
+        veneer_addr: Option<u64>,
+    ) -> LinkPatchResult {
+        self.ctx.links().patch(
+            link_site,
+            linked_target_addr,
+            cache_target_addr,
+            veneer_addr,
+        )
     }
 
     fn link_exit(&self, link_site: u64) -> Option<LinkExit> {

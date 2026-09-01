@@ -232,8 +232,6 @@ struct BlockEntryLayout {
     linked: Option<usize>,
 }
 
-const LINK_VENEER_WORDS: usize = 4;
-
 impl PatchWords {
     const fn new() -> Self {
         Self {
@@ -1628,11 +1626,8 @@ fn emit_link(
     let miss = shared_link_miss(words, link_miss_stub)?;
     words[patch] = enc::bl(branch_delta(patch, miss)?);
     let fallback_word = *words.get(patch).ok_or(BackendError::CodeTooLarge)?;
-    let veneer = emit_link_veneer(words, code_start)?;
-
     Ok(PendingLink {
         site_offset: published_byte_offset(code_start, patch)?,
-        veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
         target_rip: link_target(exit).unwrap_or_else(|| {
             unreachable!("only statically targeted direct and call exits are linkable")
@@ -2006,10 +2001,8 @@ fn emit_continuation(
     let miss = shared_link_miss(words, link_miss_stub)?;
     words[patch] = enc::bl(branch_delta(patch, miss)?);
     let fallback_word = words[patch];
-    let veneer = emit_link_veneer(words, code_start)?;
     Ok(PendingLink {
         site_offset: published_byte_offset(code_start, patch)?,
-        veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
         target_rip: return_rip,
         exit_rip: return_rip,
@@ -2431,22 +2424,6 @@ fn shared_link_miss(
     let miss = emit_link_miss_from_lr(words)?;
     *link_miss_stub = Some(miss);
     Ok(miss)
-}
-
-fn emit_link_veneer(words: &mut Vec<u32>, code_start: usize) -> Result<usize, BackendError> {
-    let relative = words
-        .len()
-        .checked_sub(code_start)
-        .ok_or(BackendError::CodeTooLarge)?;
-    if relative & 1 != 0 {
-        words.push(enc::nop());
-    }
-    let veneer = words.len();
-    words.reserve(LINK_VENEER_WORDS);
-    words.push(enc::ldr_literal(1, ABI_SCRATCH.into(), 2));
-    words.push(enc::br(ABI_SCRATCH.into()));
-    words.extend_from_slice(&[0, 0]);
-    Ok(veneer)
 }
 
 fn emit_shared_tail(words: &mut Vec<u32>, entry_offset: usize) -> Result<(), BackendError> {
