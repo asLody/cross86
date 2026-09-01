@@ -22,7 +22,9 @@ const COMPILE_GATE_COUNT: usize = 1024;
 const UNIT_ORDER_COMPACT_MIN: usize = 4096;
 const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
 const COVER_PAGE_SHIFT: u32 = 12;
-const INTERIOR_REGION_SHIFT: u32 = 21;
+// Keep sparse-entry pressure local to 512 KiB. Large PE images commonly mix
+// protected dispatch code and ordinary functions inside one multi-megabyte span.
+const INTERIOR_REGION_SHIFT: u32 = 19;
 const INTERIOR_REGION_TAG: u64 = 1 << 63;
 
 const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());

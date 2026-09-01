@@ -2474,7 +2474,7 @@ fn interior_overlap_uses_a_bounded_compilation_budget() {
 
 #[test]
 fn large_executable_scattered_entries_use_a_small_budget() {
-    const REGION_SIZE: u64 = 1 << 21;
+    const REGION_SIZE: u64 = 1 << 19;
     const PAGE_SIZE: u64 = 4096;
 
     assert!(EngineConfig::default().large_executable_entry_budget());
@@ -2484,7 +2484,7 @@ fn large_executable_scattered_entries_use_a_small_budget() {
             .large_executable_entry_budget()
     );
 
-    let code = vec![0x90_u8; REGION_SIZE as usize * 2];
+    let code = vec![0x90_u8; REGION_SIZE as usize * 3];
     let allocation_start = code.as_ptr() as u64;
     let region_start = allocation_start.div_ceil(REGION_SIZE) * REGION_SIZE;
     assert!(region_start + REGION_SIZE <= allocation_start + code.len() as u64);
@@ -2521,6 +2521,14 @@ fn large_executable_scattered_entries_use_a_small_budget() {
         assert_eq!(pair, [BlockBudget::DEFAULT.instruction_limit, 16]);
     }
     assert_eq!(limits.last(), Some(&8));
+
+    engine
+        .resolve_block(CompileRequest::new(region_start + REGION_SIZE))
+        .unwrap_or_else(|err| panic!("neighboring region compile failed: {err:?}"));
+    assert_eq!(
+        engine.backend.limits().last(),
+        Some(&BlockBudget::DEFAULT.instruction_limit)
+    );
 
     engine.invalidate_guest_range(region_start, region_start + PAGE_SIZE);
     engine
