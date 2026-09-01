@@ -315,7 +315,10 @@ impl<'a> ExitEmitter<'a> {
             }
             return emit_native_exit(self.words, target, self.frame, self.address_relocations);
         }
-        if exit.reason() == ExitReason::Return && self.try_emit_inline_ret(exit, branch)? {
+        if exit.reason() == ExitReason::Return
+            && exit.uses_callret_prediction()
+            && self.try_emit_inline_ret(exit, branch)?
+        {
             return Ok(());
         }
         if exit.reason() == ExitReason::Call
@@ -346,11 +349,15 @@ impl<'a> ExitEmitter<'a> {
         match exit.reason() {
             ExitReason::Call => self.emit_call(exit, None),
             ExitReason::Return => {
-                self.emit_ret(exit)?;
-                let target = cache_target(exit).ok_or(BackendError::ExitSite {
-                    word_offset: exit.word_offset(),
-                })?;
-                self.return_stubs[target.index() as usize] = Some(stub);
+                if exit.uses_callret_prediction() {
+                    self.emit_ret(exit)?;
+                    let target = cache_target(exit).ok_or(BackendError::ExitSite {
+                        word_offset: exit.word_offset(),
+                    })?;
+                    self.return_stubs[target.index() as usize] = Some(stub);
+                } else {
+                    self.emit_return_lookup(exit)?;
+                }
                 Ok(())
             }
             _ if link_target(exit).is_some() => {
@@ -390,7 +397,7 @@ impl<'a> ExitEmitter<'a> {
     }
 
     fn shared_return_stub(&self, exit: CompiledExit) -> Result<Option<usize>, BackendError> {
-        if exit.reason() != ExitReason::Return {
+        if exit.reason() != ExitReason::Return || !exit.uses_callret_prediction() {
             return Ok(None);
         }
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
@@ -489,6 +496,35 @@ impl<'a> ExitEmitter<'a> {
         self.words[empty] = enc::cbz(1, TRANSFER_VALUE.into(), branch19_delta(empty, fallback)?);
         self.words[mismatch] =
             enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, fallback)?);
+        self.words.push(enc::ldr_uoff(
+            1,
+            CALLRET_SP.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+        ));
+        emit_cache(self.words, exit, self.decoded, self.address_relocations)
+    }
+
+    fn emit_return_lookup(&mut self, exit: CompiledExit) -> Result<(), BackendError> {
+        emit_exit_prefix(self.words, self.frame);
+        let target = cache_target(exit).ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        let (source_rip, stack_increment) = return_miss_details(exit, self.decoded)?;
+        if stack_increment == 8 {
+            if target.index() != TRANSFER_VALUE {
+                self.words.push(enc::orr_shifted(
+                    1,
+                    TRANSFER_VALUE.into(),
+                    31,
+                    target.index().into(),
+                    0,
+                    0,
+                ));
+            }
+            self.address_relocations.emit(self.words, 30, source_rip)?;
+            return emit_shared_tail(self.words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY);
+        }
         self.words.push(enc::ldr_uoff(
             1,
             CALLRET_SP.into(),

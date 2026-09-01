@@ -637,6 +637,7 @@ pub struct CompiledExit {
     pub(super) reason: ExitReason,
     pub(super) target: CompiledExitTarget,
     pub(super) return_address: Option<Gpr>,
+    pub(super) callret_prediction: bool,
 }
 
 impl CompiledExit {
@@ -668,6 +669,11 @@ impl CompiledExit {
     #[must_use]
     pub const fn return_address(self) -> Option<Gpr> {
         self.return_address
+    }
+
+    #[must_use]
+    pub const fn uses_callret_prediction(self) -> bool {
+        self.callret_prediction
     }
 }
 

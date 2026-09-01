@@ -2,8 +2,8 @@ use alloc::{vec, vec::Vec};
 
 use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
 use aarch64_ir::{
-    BlockId, BranchTarget, Edge, ExitReason, ExitTarget, NzcvCondition, Opcode, Terminator,
-    TerminatorKind,
+    BlockId, BranchTarget, Edge, ExitReason, ExitTarget, MemoryOffset, MemoryOperand,
+    NzcvCondition, Opcode, Terminator, TerminatorKind,
 };
 
 use crate::{Gpr, GprClass, RegisterSet};
@@ -220,9 +220,15 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             TerminatorKind::Call {
                 target,
                 return_address,
-            } => self.emit_exit(terminator, ExitReason::Call, target, Some(return_address)),
+            } => self.emit_exit(
+                block,
+                terminator,
+                ExitReason::Call,
+                target,
+                Some(return_address),
+            ),
             TerminatorKind::Exit { reason, target } => {
-                self.emit_exit(terminator, reason, target, None)
+                self.emit_exit(block, terminator, reason, target, None)
             }
         };
         result.map_err(|error| error.at(LoweringSite::Terminator(block)))
@@ -391,7 +397,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             BranchTarget::Block(edge) => self.emit_edge(edge, next),
             BranchTarget::Exit { reason, target } => {
                 state::write_exit_state(self.emitter, self.bindings, block)?;
-                self.emit_exit(terminator, reason, target, None)
+                self.emit_exit(block, terminator, reason, target, None)
             }
         }
     }
@@ -478,7 +484,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                     let taken =
                         self.exit_label(block, true, terminator, taken_reason, taken_target, false);
                     self.reserve(branch, taken)?;
-                    return self.emit_exit(terminator, skipped_reason, skipped_target, None);
+                    return self.emit_exit(block, terminator, skipped_reason, skipped_target, None);
                 }
                 let taken = self.exit_label(
                     block,
@@ -523,7 +529,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         if terminator.exit_carry_inverted() {
             flags::emit_carry_invert(self.emitter)?;
         }
-        self.emit_exit(terminator, reason, target, None)
+        self.emit_exit(block, terminator, reason, target, None)
     }
 
     fn exit_label(
@@ -590,11 +596,14 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_exit(
         &mut self,
+        block: BlockId,
         terminator: Terminator,
         reason: aarch64_ir::ExitReason,
         target: ExitTarget,
         return_address: Option<aarch64_ir::ValueId>,
     ) -> Result<(), CompileError> {
+        let callret_prediction = reason == aarch64_ir::ExitReason::Return
+            && !self.return_target_was_exchanged(block, target);
         let mut copies = ParallelCopy::new();
         let (target, target_register) = match target {
             ExitTarget::None => (CompiledExitTarget::None, None),
@@ -628,7 +637,9 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             (aarch64_ir::ExitReason::Call, CompiledExitTarget::Register(_)) => {
                 self.emitter.config.call_exit_patch_words
             }
-            (aarch64_ir::ExitReason::Return, _) => self.emitter.config.return_exit_patch_words,
+            (aarch64_ir::ExitReason::Return, _) if callret_prediction => {
+                self.emitter.config.return_exit_patch_words
+            }
             _ => 1,
         };
         for _ in 1..patch_words {
@@ -645,8 +656,59 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             reason,
             target,
             return_address,
+            callret_prediction,
         });
         Ok(())
+    }
+
+    fn return_target_was_exchanged(&self, block: BlockId, target: ExitTarget) -> bool {
+        let ExitTarget::Value(target) = target else {
+            return false;
+        };
+        let ir = self.emitter.superblock;
+        let target = ir.resolve_alias(target).unwrap_or(target);
+        let Some((pop, result)) = ir.defining_instruction(target) else {
+            return false;
+        };
+        if result != 1
+            || ir
+                .instruction(pop)
+                .is_none_or(|inst| inst.opcode() != Opcode::Pop)
+        {
+            return false;
+        }
+        let Some([return_address]) = ir.operands(pop) else {
+            return false;
+        };
+        let return_address = ir.resolve_alias(*return_address).unwrap_or(*return_address);
+        let Some(instructions) = ir.block_instructions(block) else {
+            return false;
+        };
+        for inst in instructions {
+            if inst == pop {
+                break;
+            }
+            let Some(instruction) = ir.instruction(inst) else {
+                continue;
+            };
+            if instruction.opcode() != Opcode::AtomicExchangeMem
+                || MemoryOperand::decode(instruction.aux()).is_none_or(|memory| {
+                    !matches!(
+                        memory.offset(),
+                        MemoryOffset::Base | MemoryOffset::Scaled(0) | MemoryOffset::Unscaled(0)
+                    )
+                })
+            {
+                continue;
+            }
+            let Some([_, base, _]) = ir.operands(inst) else {
+                continue;
+            };
+            if ir.resolve_alias(*base).unwrap_or(*base) == return_address {
+                return true;
+            }
+        }
+        false
     }
 
     fn call_return_register(
@@ -722,7 +784,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             if stub.terminator.exit_carry_inverted() {
                 flags::emit_carry_invert(self.emitter)?;
             }
-            self.emit_exit(stub.terminator, stub.reason, stub.target, None)
+            self.emit_exit(stub.source, stub.terminator, stub.reason, stub.target, None)
                 .map_err(|error| error.at(LoweringSite::Terminator(stub.source)))?;
         }
         Ok(())
