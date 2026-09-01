@@ -234,6 +234,8 @@ impl OperandInfo {
                     let Some(producer_instruction) = superblock.instruction(producer) else {
                         continue;
                     };
+                    let boolean_truncate = instruction.opcode() == Opcode::Truncate
+                        && producer_instruction.opcode() == Opcode::NzcvSelect;
                     if input_inst != producer
                         || producer_instruction.result_count() != 1
                         || producer_instruction
@@ -241,7 +243,9 @@ impl OperandInfo {
                             .contains(OpProperties::MAY_FAULT)
                         || instruction.source().is_none()
                         || producer_instruction.source().is_none()
-                        || (!vector_home && instruction.source() == producer_instruction.source())
+                        || (!vector_home
+                            && instruction.source() == producer_instruction.source()
+                            && !boolean_truncate)
                         || info.preferences[input.index()]
                             .is_some_and(|register| register != preferred)
                     {

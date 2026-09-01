@@ -2415,6 +2415,7 @@ aarch64_ir_macros::define_ops! {
     SignExtend(input) -> (value);
 
     #[pure]
+    #[coalesce(value: input)]
     Truncate(input) -> (value);
 
     #[pure]
