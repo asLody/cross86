@@ -68,8 +68,9 @@ const SCRATCH_GPRS: u32 = JIT_ABI.codegen.scratch_gprs;
 // Six cache-probe instructions plus the terminal BR. Spill-frame closure
 // instructions are added separately once allocation determines the frame.
 const INLINE_CACHE_PATCH_WORDS: u8 = 7;
-// Dynamic calls add STR, LDR, ADR, STP, and BLR after the cache probe.
-const INLINE_CALL_PATCH_WORDS: u8 = 11;
+// ARM64EC keeps dynamic calls on the cold ABI path; only its redirect branch
+// occupies the body. Other targets retain room for the inline cache and call.
+const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 1 } else { 11 };
 const INLINE_RETURN_PATCH_WORDS: u8 = 5;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
