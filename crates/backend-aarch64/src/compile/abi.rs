@@ -510,28 +510,39 @@ impl<'a> ExitEmitter<'a> {
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
             word_offset: exit.word_offset(),
         })?;
-        let (source_rip, stack_increment) = return_miss_details(exit, self.decoded)?;
-        if stack_increment == 8 {
-            if target.index() != TRANSFER_VALUE {
-                self.words.push(enc::orr_shifted(
-                    1,
-                    TRANSFER_VALUE.into(),
-                    31,
-                    target.index().into(),
-                    0,
-                    0,
-                ));
-            }
-            self.address_relocations.emit(self.words, 30, source_rip)?;
-            return emit_shared_tail(self.words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY);
+        self.emit_shared_return_lookup(exit, target)
+    }
+
+    fn emit_shared_return_lookup(
+        &mut self,
+        exit: CompiledExit,
+        target: Gpr,
+    ) -> Result<(), BackendError> {
+        if target.index() != TRANSFER_VALUE {
+            self.words.push(enc::orr_shifted(
+                1,
+                TRANSFER_VALUE.into(),
+                31,
+                target.index().into(),
+                0,
+                0,
+            ));
         }
         self.words.push(enc::ldr_uoff(
             1,
-            CALLRET_SP.into(),
+            ABI_SCRATCH.into(),
             STATE_BASE.into(),
-            scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+            scaled_offset(GuestContextLayout::JIT_RETURN_LOOKUP_ENTRY, 8)?,
         ));
-        emit_cache(self.words, exit, self.decoded, self.address_relocations)
+        self.words.push(enc::blr(ABI_SCRATCH.into()));
+        emit_return_miss_record(
+            self.words,
+            exit,
+            self.decoded,
+            gpr(TRANSFER_VALUE),
+            self.address_relocations,
+        )?;
+        emit_cache_miss_tail(self.words, ExitReason::Return)
     }
 
     fn try_emit_inline_ret(
@@ -844,6 +855,7 @@ pub(crate) struct RuntimeStubs {
     native_exit_offset: u32,
     native_leaf_return_offset: u32,
     return_cache_offset: u32,
+    return_lookup_offset: u32,
     indirect_miss_offset: u32,
     call_miss_offset: u32,
     return_miss_offset: u32,
@@ -946,6 +958,10 @@ impl RuntimeStubs {
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         emit_return_cache_entry(&mut words)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
+        let return_lookup_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        emit_return_lookup_entry(&mut words)
+            .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let miss_veneers = [
             (JIT_MISS_INDIRECT_TOKEN, words.len()),
             (JIT_MISS_CALL_TOKEN, words.len() + 2),
@@ -1010,6 +1026,7 @@ impl RuntimeStubs {
             native_exit_offset,
             native_leaf_return_offset,
             return_cache_offset,
+            return_lookup_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
                 .unwrap_or_else(|_| unreachable!("shared code is small")),
             call_miss_offset: byte_offset(miss_veneers[1].1)
@@ -1047,6 +1064,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn return_cache_entry(&self, base: u64) -> u64 {
         base + self.return_cache_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn return_lookup_entry(&self, base: u64) -> u64 {
+        base + self.return_lookup_offset as u64
     }
 
     #[inline]
@@ -1750,6 +1772,18 @@ fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
     emit_old_return_rsp(words, CODEGEN_RESULT, 8);
     emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
     emit_cache_miss_tail(words, ExitReason::Return)
+}
+
+fn emit_return_lookup_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+    ));
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    words.push(enc::ret(30));
+    Ok(())
 }
 
 fn emit_cache_miss(

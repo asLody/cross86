@@ -67,6 +67,7 @@ pub struct BackendState {
     pub callback_fast_host: u64,
     pub atomic_helper_arg2: u64,
     pub jit_return_cache_entry: u64,
+    pub jit_return_lookup_entry: u64,
     pub jit_link_miss_entry: u64,
 }
 
@@ -388,6 +389,7 @@ impl GuestContext {
         self.backend.callback_fast_host = 0;
         self.backend.atomic_helper_arg2 = 0;
         self.backend.jit_return_cache_entry = 0;
+        self.backend.jit_return_lookup_entry = 0;
         self.backend.jit_link_miss_entry = 0;
     }
 
@@ -530,6 +532,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
     pub const JIT_RETURN_CACHE_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, jit_return_cache_entry);
+    pub const JIT_RETURN_LOOKUP_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, jit_return_lookup_entry);
     pub const JIT_LINK_MISS_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, jit_link_miss_entry);
     pub const CALLBACK_FAST_RIP: usize =
