@@ -164,8 +164,10 @@ impl LowerCtx<'_, '_, '_> {
         self.emit_word(enc::ldsetal(0, 31, 31, u32::from(base.index())))?;
         self.record_memory(first, MemoryAccessKind::Store, access)?;
 
-        jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
-        jit!(self.writer(); eor X(work.index()), X(base.index()), X(work.index()))?;
+        let saved_end = self.scratch.try_take();
+        let end = saved_end.unwrap_or(work);
+        jit!(self.writer(); add X(end.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        jit!(self.writer(); eor X(work.index()), X(base.index()), X(end.index()))?;
         let page_shift = self.emitter.config.host_page_size.trailing_zeros();
         let same_page = self.writer().pos();
         self.emit_word(enc::tbz(
@@ -174,11 +176,13 @@ impl LowerCtx<'_, '_, '_> {
             u32::from(work.index()),
             0,
         ))?;
-        jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        if saved_end.is_none() {
+            jit!(self.writer(); add X(work.index()), X(base.index()), i64::from(size.bytes()) - 1)?;
+        }
         let page_base_mask = !(self.emitter.config.host_page_size - 1) as i64;
-        jit!(self.writer(); and X(work.index()), X(work.index()), page_base_mask)?;
+        jit!(self.writer(); and X(end.index()), X(end.index()), page_base_mask)?;
         let second = self.position()?;
-        self.emit_word(enc::ldsetal(0, 31, 31, u32::from(work.index())))?;
+        self.emit_word(enc::ldsetal(0, 31, 31, u32::from(end.index())))?;
         self.record_memory(second, MemoryAccessKind::Store, access)?;
         let done = self.writer().pos();
         patch_relocation(self.writer(), same_page, done, BranchRelocKind::Tbz14)?;
