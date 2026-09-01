@@ -564,7 +564,6 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             (self.scratch.take()?, None)
         };
-        let input = self.preserve_atomic_input(size, input, old)?;
         let base = address.atomic_address(self, size, Some(old))?;
         let work = self.scratch.take()?;
         if self.use_atomic_helper(access) {

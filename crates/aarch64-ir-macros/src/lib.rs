@@ -406,6 +406,9 @@ fn properties(op: &Op) -> Result<proc_macro2::TokenStream> {
             "fault_early_clobber" => {
                 properties.push(quote!(OpProperties::FAULT_EARLY_CLOBBER));
             }
+            "fault_preserves_coalesced_inputs" => {
+                properties.push(quote!(OpProperties::FAULT_PRESERVES_COALESCED_INPUTS));
+            }
             "aux" | "coalesce" | "late_use" | "typevar" | "variadic" => {}
             _ => {
                 return Err(syn::Error::new_spanned(
