@@ -20,7 +20,7 @@ pub struct CodePatchWord {
 ///
 /// The order matters: link publication writes target literals before the
 /// branch that makes those literals reachable. Sorting before writing can let
-/// another thread observe a linked branch whose veneer still contains zero.
+/// another thread observe a linked branch whose side code is incomplete.
 #[inline]
 pub fn patch_code_words(platform: &CodeHeapPlatform, patches: &mut [CodePatchWord]) {
     match patches {

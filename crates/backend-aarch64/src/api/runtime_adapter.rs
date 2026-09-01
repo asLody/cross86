@@ -192,19 +192,16 @@ impl Backend for Aarch64Backend {
         }
     }
 
-    fn patch_direct_call_site(
+    fn patch_link_site(
         &self,
         link_site: u64,
-        linked_target_addr: u64,
-        cache_target_addr: u64,
-        veneer_addr: Option<u64>,
+        call_target: u64,
+        branch_target: u64,
+        slot_addr: Option<u64>,
     ) -> LinkPatchResult {
-        self.ctx.links().patch(
-            link_site,
-            linked_target_addr,
-            cache_target_addr,
-            veneer_addr,
-        )
+        self.ctx
+            .links()
+            .patch(link_site, call_target, branch_target, slot_addr)
     }
 
     fn link_exit(&self, link_site: u64) -> Option<LinkExit> {

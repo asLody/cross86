@@ -4,6 +4,7 @@ use crate::block::{
     JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN, JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
 use crate::cache::CacheKey;
+use crate::code_heap::CodeHeap;
 use crate::context::{Gpr, GuestContext};
 use crate::engine::{EngineError, EngineThread};
 use crate::fault::{ExecutionFault, SynchronousFault, TrapVector};
@@ -217,25 +218,12 @@ where
         };
         let link_site = guest_context.runtime.jit_miss_link_site;
         if link_site != 0 {
-            let result = thread.engine.backend.patch_direct_call_site(
+            patch_link(
+                &thread.engine.backend,
+                &thread.engine.code_heap,
                 link_site,
-                link.link_entry,
-                link.cache_entry,
-                None,
+                link,
             );
-            if let LinkPatchResult::RequiresVeneer(request) = result
-                && let Some(veneer) = thread
-                    .engine
-                    .code_heap
-                    .reserve_link_veneer(link_site, request)
-            {
-                thread.engine.backend.patch_direct_call_site(
-                    link_site,
-                    link.link_entry,
-                    link.cache_entry,
-                    Some(veneer),
-                );
-            }
             guest_context.runtime.jit_miss_link_site = 0;
         }
         let _ = thread.update_fast_cache_entry(link.block);
@@ -245,6 +233,18 @@ where
     })();
     thread.frontend_thread.enter_translated_code();
     resolved
+}
+
+fn patch_link<B: Backend>(backend: &B, code_heap: &CodeHeap, site: u64, target: LinkTarget) {
+    let LinkPatchResult::NeedsSlot(request) =
+        backend.patch_link_site(site, target.link_entry, target.cache_entry, None)
+    else {
+        return;
+    };
+    let Some(slot) = code_heap.reserve_link_slot(site, request) else {
+        return;
+    };
+    backend.patch_link_site(site, target.link_entry, target.cache_entry, Some(slot));
 }
 
 fn cached_transfer_exit(exit_tag: ExitTag, source_rip: u64, target_rip: u64) -> ExitRecord {
