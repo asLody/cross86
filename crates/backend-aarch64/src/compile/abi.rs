@@ -315,10 +315,7 @@ impl<'a> ExitEmitter<'a> {
             }
             return emit_native_exit(self.words, target, self.frame, self.address_relocations);
         }
-        if exit.reason() == ExitReason::Return
-            && exit.uses_callret_prediction()
-            && self.try_emit_inline_ret(exit, branch)?
-        {
+        if exit.uses_callret_stack() && self.try_emit_inline_ret(exit, branch)? {
             return Ok(());
         }
         if exit.reason() == ExitReason::Call
@@ -348,18 +345,7 @@ impl<'a> ExitEmitter<'a> {
         let stub = self.redirect(branch)?;
         match exit.reason() {
             ExitReason::Call => self.emit_call(exit, None),
-            ExitReason::Return => {
-                if exit.uses_callret_prediction() {
-                    self.emit_ret(exit)?;
-                    let target = cache_target(exit).ok_or(BackendError::ExitSite {
-                        word_offset: exit.word_offset(),
-                    })?;
-                    self.return_stubs[target.index() as usize] = Some(stub);
-                } else {
-                    self.emit_return_lookup(exit)?;
-                }
-                Ok(())
-            }
+            ExitReason::Return => self.emit_return(exit, stub),
             _ if link_target(exit).is_some() => {
                 self.pending_links.push(emit_link_exit(
                     self.words,
@@ -397,7 +383,7 @@ impl<'a> ExitEmitter<'a> {
     }
 
     fn shared_return_stub(&self, exit: CompiledExit) -> Result<Option<usize>, BackendError> {
-        if exit.reason() != ExitReason::Return || !exit.uses_callret_prediction() {
+        if !exit.uses_callret_stack() {
             return Ok(None);
         }
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
@@ -505,19 +491,23 @@ impl<'a> ExitEmitter<'a> {
         emit_cache(self.words, exit, self.decoded, self.address_relocations)
     }
 
+    fn emit_return(&mut self, exit: CompiledExit, stub: usize) -> Result<(), BackendError> {
+        if !exit.uses_callret_stack() {
+            return self.emit_return_lookup(exit);
+        }
+        self.emit_ret(exit)?;
+        let target = cache_target(exit).ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        self.return_stubs[target.index() as usize] = Some(stub);
+        Ok(())
+    }
+
     fn emit_return_lookup(&mut self, exit: CompiledExit) -> Result<(), BackendError> {
         emit_exit_prefix(self.words, self.frame);
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
             word_offset: exit.word_offset(),
         })?;
-        self.emit_shared_return_lookup(exit, target)
-    }
-
-    fn emit_shared_return_lookup(
-        &mut self,
-        exit: CompiledExit,
-        target: Gpr,
-    ) -> Result<(), BackendError> {
         if target.index() != TRANSFER_VALUE {
             self.words.push(enc::orr_shifted(
                 1,
@@ -1762,26 +1752,24 @@ fn emit_cache(
 }
 
 fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    words.push(enc::ldr_uoff(
-        1,
-        CALLRET_SP.into(),
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
-    ));
-    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_return_cache_lookup(words)?;
     emit_old_return_rsp(words, CODEGEN_RESULT, 8);
     emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
     emit_cache_miss_tail(words, ExitReason::Return)
 }
 
-fn emit_return_lookup_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_return_cache_lookup(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         1,
         CALLRET_SP.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
     ));
-    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)
+}
+
+fn emit_return_lookup_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    emit_return_cache_lookup(words)?;
     words.push(enc::ret(30));
     Ok(())
 }

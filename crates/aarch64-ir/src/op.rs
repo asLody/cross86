@@ -33,8 +33,8 @@ impl OpProperties {
     pub const IMPLICIT_NZCV_CLOBBER: Self = Self(1 << 9);
     /// Lowering may overwrite machine state before its final fault point.
     pub const FAULT_EARLY_CLOBBER: Self = Self(1 << 10);
-    /// A fault leaves every input selected for result coalescing unchanged.
-    pub const FAULT_PRESERVES_COALESCED_INPUTS: Self = Self(1 << 11);
+    /// Coalesced inputs remain recoverable if the operation faults.
+    pub const FAULT_SAFE_COALESCE: Self = Self(1 << 11);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -2638,7 +2638,7 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
-    #[fault_preserves_coalesced_inputs]
+    #[fault_safe_coalesce]
     #[late_use(base, index)]
     #[coalesce(value: index)]
     #[aux(address: crate::MemoryOperand)]
@@ -2742,7 +2742,7 @@ aarch64_ir_macros::define_ops! {
     #[writes_memory]
     #[faultable]
     #[fault_early_clobber]
-    #[fault_preserves_coalesced_inputs]
+    #[fault_safe_coalesce]
     #[late_use(value, base, index)]
     #[coalesce(previous: value)]
     #[aux(address: crate::MemoryOperand)]

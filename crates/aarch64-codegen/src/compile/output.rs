@@ -637,7 +637,7 @@ pub struct CompiledExit {
     pub(super) reason: ExitReason,
     pub(super) target: CompiledExitTarget,
     pub(super) return_address: Option<Gpr>,
-    pub(super) callret_prediction: bool,
+    pub(super) uses_callret_stack: bool,
 }
 
 impl CompiledExit {
@@ -672,8 +672,8 @@ impl CompiledExit {
     }
 
     #[must_use]
-    pub const fn uses_callret_prediction(self) -> bool {
-        self.callret_prediction
+    pub const fn uses_callret_stack(self) -> bool {
+        self.uses_callret_stack
     }
 }
 
