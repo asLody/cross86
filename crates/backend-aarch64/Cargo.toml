@@ -24,7 +24,6 @@ hashbrown = { version = "0.16.1", default-features = false, features = ["default
 iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "nasm", "no_std"] }
 runtime = { path = "../runtime" }
 serde = { workspace = true, features = ["alloc", "derive"] }
-smallvec = { version = "1.15", default-features = false }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 translation-trace = { path = "../translation-trace" }
 x86-lifter.workspace = true

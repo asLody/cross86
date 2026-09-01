@@ -233,6 +233,8 @@ struct BlockEntryLayout {
     linked: Option<usize>,
 }
 
+const LINK_VENEER_WORDS: usize = 4;
+
 impl PatchWords {
     const fn new() -> Self {
         Self {
@@ -314,7 +316,10 @@ impl<'a> ExitEmitter<'a> {
             }
             return emit_native_exit(self.words, target, self.frame, self.address_relocations);
         }
-        if exit.uses_callret_stack() && self.try_emit_inline_ret(exit, branch)? {
+        if exit.reason() == ExitReason::Return
+            && exit.uses_callret_prediction()
+            && self.try_emit_inline_ret(exit, branch)?
+        {
             return Ok(());
         }
         if exit.reason() == ExitReason::Call
@@ -344,7 +349,18 @@ impl<'a> ExitEmitter<'a> {
         let stub = self.redirect(branch)?;
         match exit.reason() {
             ExitReason::Call => self.emit_call(exit, None),
-            ExitReason::Return => self.emit_return(exit, stub),
+            ExitReason::Return => {
+                if exit.uses_callret_prediction() {
+                    self.emit_ret(exit)?;
+                    let target = cache_target(exit).ok_or(BackendError::ExitSite {
+                        word_offset: exit.word_offset(),
+                    })?;
+                    self.return_stubs[target.index() as usize] = Some(stub);
+                } else {
+                    self.emit_return_lookup(exit)?;
+                }
+                Ok(())
+            }
             _ if link_target(exit).is_some() => {
                 self.pending_links.push(emit_link_exit(
                     self.words,
@@ -382,7 +398,7 @@ impl<'a> ExitEmitter<'a> {
     }
 
     fn shared_return_stub(&self, exit: CompiledExit) -> Result<Option<usize>, BackendError> {
-        if !exit.uses_callret_stack() {
+        if exit.reason() != ExitReason::Return || !exit.uses_callret_prediction() {
             return Ok(None);
         }
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
@@ -490,23 +506,19 @@ impl<'a> ExitEmitter<'a> {
         emit_cache(self.words, exit, self.decoded, self.address_relocations)
     }
 
-    fn emit_return(&mut self, exit: CompiledExit, stub: usize) -> Result<(), BackendError> {
-        if !exit.uses_callret_stack() {
-            return self.emit_return_lookup(exit);
-        }
-        self.emit_ret(exit)?;
-        let target = cache_target(exit).ok_or(BackendError::ExitSite {
-            word_offset: exit.word_offset(),
-        })?;
-        self.return_stubs[target.index() as usize] = Some(stub);
-        Ok(())
-    }
-
     fn emit_return_lookup(&mut self, exit: CompiledExit) -> Result<(), BackendError> {
         emit_exit_prefix(self.words, self.frame);
         let target = cache_target(exit).ok_or(BackendError::ExitSite {
             word_offset: exit.word_offset(),
         })?;
+        self.emit_shared_return_lookup(exit, target)
+    }
+
+    fn emit_shared_return_lookup(
+        &mut self,
+        exit: CompiledExit,
+        target: Gpr,
+    ) -> Result<(), BackendError> {
         if target.index() != TRANSFER_VALUE {
             self.words.push(enc::orr_shifted(
                 1,
@@ -1632,8 +1644,11 @@ fn emit_link(
     let miss = shared_link_miss(words, link_miss_stub)?;
     words[patch] = enc::bl(branch_delta(patch, miss)?);
     let fallback_word = *words.get(patch).ok_or(BackendError::CodeTooLarge)?;
+    let veneer = emit_link_veneer(words, code_start)?;
+
     Ok(PendingLink {
         site_offset: published_byte_offset(code_start, patch)?,
+        veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
         target_rip: link_target(exit).unwrap_or_else(|| {
             unreachable!("only statically targeted direct and call exits are linkable")
@@ -1753,24 +1768,26 @@ fn emit_cache(
 }
 
 fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    emit_return_cache_lookup(words)?;
-    emit_old_return_rsp(words, CODEGEN_RESULT, 8);
-    emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
-    emit_cache_miss_tail(words, ExitReason::Return)
-}
-
-fn emit_return_cache_lookup(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         1,
         CALLRET_SP.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
     ));
-    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_old_return_rsp(words, CODEGEN_RESULT, 8);
+    emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
+    emit_cache_miss_tail(words, ExitReason::Return)
 }
 
 fn emit_return_lookup_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    emit_return_cache_lookup(words)?;
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
+    ));
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
     words.push(enc::ret(30));
     Ok(())
 }
@@ -2007,8 +2024,10 @@ fn emit_continuation(
     let miss = shared_link_miss(words, link_miss_stub)?;
     words[patch] = enc::bl(branch_delta(patch, miss)?);
     let fallback_word = words[patch];
+    let veneer = emit_link_veneer(words, code_start)?;
     Ok(PendingLink {
         site_offset: published_byte_offset(code_start, patch)?,
+        veneer_offset: published_byte_offset(code_start, veneer)?,
         fallback_word,
         target_rip: return_rip,
         exit_rip: return_rip,
@@ -2424,6 +2443,22 @@ fn shared_link_miss(
     let miss = emit_link_miss_tail(words)?;
     *link_miss_stub = Some(miss);
     Ok(miss)
+}
+
+fn emit_link_veneer(words: &mut Vec<u32>, code_start: usize) -> Result<usize, BackendError> {
+    let relative = words
+        .len()
+        .checked_sub(code_start)
+        .ok_or(BackendError::CodeTooLarge)?;
+    if relative & 1 != 0 {
+        words.push(enc::nop());
+    }
+    let veneer = words.len();
+    words.reserve(LINK_VENEER_WORDS);
+    words.push(enc::ldr_literal(1, ABI_SCRATCH.into(), 2));
+    words.push(enc::br(ABI_SCRATCH.into()));
+    words.extend_from_slice(&[0, 0]);
+    Ok(veneer)
 }
 
 fn emit_shared_tail(words: &mut Vec<u32>, entry_offset: usize) -> Result<(), BackendError> {

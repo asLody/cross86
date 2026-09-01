@@ -2,8 +2,8 @@ use alloc::{vec, vec::Vec};
 
 use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
 use aarch64_ir::{
-    BlockId, BranchTarget, Edge, ExitReason, ExitTarget, InstId, MemoryOffset, MemoryOperand,
-    NzcvCondition, Opcode, SuperBlock, Terminator, TerminatorKind, ValueId,
+    BlockId, BranchTarget, Edge, ExitReason, ExitTarget, MemoryOffset, MemoryOperand,
+    NzcvCondition, Opcode, Terminator, TerminatorKind,
 };
 
 use crate::{Gpr, GprClass, RegisterSet};
@@ -602,8 +602,8 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         target: ExitTarget,
         return_address: Option<aarch64_ir::ValueId>,
     ) -> Result<(), CompileError> {
-        let uses_callret_stack = reason == aarch64_ir::ExitReason::Return
-            && !self.return_stack_was_exchanged(block, target);
+        let callret_prediction = reason == aarch64_ir::ExitReason::Return
+            && !self.return_target_was_exchanged(block, target);
         let mut copies = ParallelCopy::new();
         let (target, target_register) = match target {
             ExitTarget::None => (CompiledExitTarget::None, None),
@@ -637,7 +637,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             (aarch64_ir::ExitReason::Call, CompiledExitTarget::Register(_)) => {
                 self.emitter.config.call_exit_patch_words
             }
-            (aarch64_ir::ExitReason::Return, _) if uses_callret_stack => {
+            (aarch64_ir::ExitReason::Return, _) if callret_prediction => {
                 self.emitter.config.return_exit_patch_words
             }
             _ => 1,
@@ -656,21 +656,59 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             reason,
             target,
             return_address,
-            uses_callret_stack,
+            callret_prediction,
         });
         Ok(())
     }
 
-    fn return_stack_was_exchanged(&self, block: BlockId, target: ExitTarget) -> bool {
-        let ir = self.emitter.superblock;
-        let Some((pop, return_address)) = popped_return(ir, target) else {
+    fn return_target_was_exchanged(&self, block: BlockId, target: ExitTarget) -> bool {
+        let ExitTarget::Value(target) = target else {
             return false;
         };
-        ir.block_instructions(block).is_some_and(|instructions| {
-            instructions
-                .take_while(|&inst| inst != pop)
-                .any(|inst| exchange_writes_address(ir, inst, return_address))
-        })
+        let ir = self.emitter.superblock;
+        let target = ir.resolve_alias(target).unwrap_or(target);
+        let Some((pop, result)) = ir.defining_instruction(target) else {
+            return false;
+        };
+        if result != 1
+            || ir
+                .instruction(pop)
+                .is_none_or(|inst| inst.opcode() != Opcode::Pop)
+        {
+            return false;
+        }
+        let Some([return_address]) = ir.operands(pop) else {
+            return false;
+        };
+        let return_address = ir.resolve_alias(*return_address).unwrap_or(*return_address);
+        let Some(instructions) = ir.block_instructions(block) else {
+            return false;
+        };
+        for inst in instructions {
+            if inst == pop {
+                break;
+            }
+            let Some(instruction) = ir.instruction(inst) else {
+                continue;
+            };
+            if instruction.opcode() != Opcode::AtomicExchangeMem
+                || MemoryOperand::decode(instruction.aux()).is_none_or(|memory| {
+                    !matches!(
+                        memory.offset(),
+                        MemoryOffset::Base | MemoryOffset::Scaled(0) | MemoryOffset::Unscaled(0)
+                    )
+                })
+            {
+                continue;
+            }
+            let Some([_, base, _]) = ir.operands(inst) else {
+                continue;
+            };
+            if ir.resolve_alias(*base).unwrap_or(*base) == return_address {
+                return true;
+            }
+        }
+        false
     }
 
     fn call_return_register(
@@ -844,46 +882,6 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         }
         Ok(())
     }
-}
-
-fn popped_return(ir: &SuperBlock, target: ExitTarget) -> Option<(InstId, ValueId)> {
-    let ExitTarget::Value(target) = target else {
-        return None;
-    };
-    let target = representative(ir, target);
-    let (pop, 1) = ir.defining_instruction(target)? else {
-        return None;
-    };
-    if ir.instruction(pop)?.opcode() != Opcode::Pop {
-        return None;
-    }
-    let [return_address] = ir.operands(pop)? else {
-        return None;
-    };
-    Some((pop, representative(ir, *return_address)))
-}
-
-fn exchange_writes_address(ir: &SuperBlock, inst: InstId, address: ValueId) -> bool {
-    let Some(instruction) = ir.instruction(inst) else {
-        return false;
-    };
-    if instruction.opcode() != Opcode::AtomicExchangeMem
-        || MemoryOperand::decode(instruction.aux()).is_none_or(|memory| {
-            !matches!(
-                memory.offset(),
-                MemoryOffset::Base | MemoryOffset::Scaled(0) | MemoryOffset::Unscaled(0)
-            )
-        })
-    {
-        return false;
-    }
-    ir.operands(inst)
-        .and_then(|operands| operands.get(1))
-        .is_some_and(|&base| representative(ir, base) == address)
-}
-
-fn representative(ir: &SuperBlock, value: ValueId) -> ValueId {
-    ir.resolve_alias(value).unwrap_or(value)
 }
 
 #[derive(Copy, Clone)]

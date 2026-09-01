@@ -1,21 +1,19 @@
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 
 use hashbrown::{HashMap, HashSet};
-use smallvec::SmallVec;
 
 use runtime::code::{
     CodeHeapPlatform, CodePatchWord, CompiledBlock, HostAddr, patch_code_u64, patch_code_word,
     patch_code_words,
 };
-use runtime::execution::{ExitTag, LinkExit, LinkPatchResult, LinkSlotRequest};
+use runtime::execution::{ExitTag, LinkExit};
 use runtime::sync::SpinMutex;
-
-const LINK_SCRATCH: u32 = 2;
-const LINK_SLOT_REQUEST: LinkSlotRequest = LinkSlotRequest::new(16, 16, (1 << 27) - 4);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingLink {
     pub(crate) site_offset: u32,
+    pub(crate) veneer_offset: u32,
     pub(crate) fallback_word: u32,
     pub(crate) target_rip: u64,
     pub(crate) exit_rip: u64,
@@ -24,19 +22,24 @@ pub(crate) struct PendingLink {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct LinkSite {
-    veneer_addr: Option<HostAddr>,
+    veneer_addr: HostAddr,
     fallback_word: u32,
     target_rip: u64,
     exit_rip: u64,
     exit_tag: ExitTag,
-    linked_target: Option<HostAddr>,
+    linked_target: Option<NonZeroU64>,
     retired: bool,
 }
 
 impl LinkSite {
     #[inline]
+    fn target(self) -> Option<HostAddr> {
+        self.linked_target.map(|target| HostAddr::new(target.get()))
+    }
+
+    #[inline]
     fn uses_veneer(self, site_addr: HostAddr) -> bool {
-        self.linked_target.is_some_and(|target| {
+        self.target().is_some_and(|target| {
             direct_branch(site_addr, target, self.exit_tag == ExitTag::Call).is_none()
         })
     }
@@ -51,19 +54,109 @@ pub(crate) struct LinkIndex {
 #[derive(Debug, Default)]
 struct LinkTable {
     sites: HashMap<HostAddr, LinkSite>,
-    outgoing: HashMap<HostAddr, SmallVec<[HostAddr; 1]>>,
-    incoming: HashMap<HostAddr, SmallVec<[HostAddr; 1]>>,
+    outgoing: HashMap<HostAddr, LinkAddresses>,
+    incoming: HashMap<HostAddr, LinkSources>,
     incoming_pages: HashMap<usize, HashSet<HostAddr>>,
+}
+
+#[derive(Clone, Debug)]
+enum LinkAddresses {
+    One(HostAddr),
+    Multiple(Vec<HostAddr>),
+}
+
+impl LinkAddresses {
+    fn push(addresses: &mut Option<Self>, address: HostAddr) {
+        match addresses {
+            None => *addresses = Some(Self::One(address)),
+            Some(Self::One(first)) => {
+                let first = *first;
+                let mut multiple = Vec::with_capacity(2);
+                multiple.push(first);
+                multiple.push(address);
+                *addresses = Some(Self::Multiple(multiple));
+            }
+            Some(Self::Multiple(multiple)) => multiple.push(address),
+        }
+    }
+
+    fn for_each(self, mut apply: impl FnMut(HostAddr)) {
+        match self {
+            Self::One(address) => apply(address),
+            Self::Multiple(addresses) => addresses.into_iter().for_each(apply),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LinkSources {
+    One(HostAddr),
+    Multiple(HashSet<HostAddr>),
+}
+
+impl LinkSources {
+    fn insert(&mut self, site: HostAddr) {
+        match self {
+            Self::One(first) if *first == site => {}
+            Self::One(first) => {
+                let first = *first;
+                let mut multiple = HashSet::with_capacity(2);
+                multiple.insert(first);
+                multiple.insert(site);
+                *self = Self::Multiple(multiple);
+            }
+            Self::Multiple(multiple) => {
+                multiple.insert(site);
+            }
+        }
+    }
+
+    fn remove(&mut self, site: HostAddr) -> bool {
+        match self {
+            Self::One(first) => *first == site,
+            Self::Multiple(multiple) => {
+                multiple.remove(&site);
+                if multiple.len() == 1 {
+                    let remaining = *multiple
+                        .iter()
+                        .next()
+                        .unwrap_or_else(|| unreachable!("one source remains"));
+                    *self = Self::One(remaining);
+                    return false;
+                }
+                multiple.is_empty()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Multiple(multiple) => multiple.len(),
+        }
+    }
+
+    fn for_each(self, mut apply: impl FnMut(HostAddr)) {
+        match self {
+            Self::One(site) => apply(site),
+            Self::Multiple(sites) => sites.into_iter().for_each(apply),
+        }
+    }
 }
 
 impl LinkTable {
     fn insert_incoming(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
-        let sources = self.incoming.entry(target).or_default();
-        let first = sources.is_empty();
-        if !sources.contains(&site) {
-            sources.push(site);
+        let new_target = !self.incoming.contains_key(&target);
+        match self.incoming.entry(target) {
+            hashbrown::hash_map::Entry::Occupied(mut sources) => {
+                sources.get_mut().insert(site);
+            }
+            hashbrown::hash_map::Entry::Vacant(sources) => {
+                sources.insert(LinkSources::One(site));
+            }
         }
-        if first {
+        if new_target {
             self.incoming_pages
                 .entry(target.get() as usize / page_size)
                 .or_default()
@@ -71,11 +164,7 @@ impl LinkTable {
         }
     }
 
-    fn remove_target(
-        &mut self,
-        target: HostAddr,
-        page_size: usize,
-    ) -> Option<SmallVec<[HostAddr; 1]>> {
+    fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<LinkSources> {
         let incoming = self.incoming.remove(&target)?;
         let page = target.get() as usize / page_size;
         let remove_page = self.incoming_pages.get_mut(&page).is_some_and(|targets| {
@@ -89,12 +178,10 @@ impl LinkTable {
     }
 
     fn unlink(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
-        let remove_target = self.incoming.get_mut(&target).is_some_and(|sites| {
-            if let Some(index) = sites.iter().position(|&candidate| candidate == site) {
-                sites.swap_remove(index);
-            }
-            sites.is_empty()
-        });
+        let remove_target = self
+            .incoming
+            .get_mut(&target)
+            .is_some_and(|sites| sites.remove(site));
         if remove_target {
             let _ = self.remove_target(target, page_size);
         }
@@ -109,41 +196,27 @@ impl LinkIndex {
         }
     }
 
-    pub(crate) fn publish(
-        &self,
-        entry: u64,
-        link_miss_entry: u64,
-        pending: alloc::vec::Vec<PendingLink>,
-    ) {
+    pub(crate) fn publish(&self, entry: u64, pending: alloc::vec::Vec<PendingLink>) {
         if pending.is_empty() {
             return;
         }
 
         let mut table = self.table.lock();
         let block = HostAddr::new(entry);
-        let link_miss_entry = (link_miss_entry != 0).then_some(HostAddr::new(link_miss_entry));
-        let mut outgoing = SmallVec::with_capacity(pending.len());
-        let mut patches = Vec::new();
+        let mut outgoing = None;
         table.sites.reserve(pending.len());
         for pending in pending {
             let Some(site_addr) = entry.checked_add(u64::from(pending.site_offset)) else {
                 continue;
             };
-            let site_addr = HostAddr::new(site_addr);
-            let fallback_word = link_miss_entry
-                .and_then(|target| direct_branch(site_addr, target, true))
-                .unwrap_or(pending.fallback_word);
-            if fallback_word != pending.fallback_word {
-                patches.push(CodePatchWord {
-                    addr: site_addr,
-                    word: fallback_word,
-                });
-            }
+            let Some(veneer_addr) = entry.checked_add(u64::from(pending.veneer_offset)) else {
+                continue;
+            };
             let previous = table.sites.insert(
-                site_addr,
+                HostAddr::new(site_addr),
                 LinkSite {
-                    veneer_addr: None,
-                    fallback_word,
+                    veneer_addr: HostAddr::new(veneer_addr),
+                    fallback_word: pending.fallback_word,
                     target_rip: pending.target_rip,
                     exit_rip: pending.exit_rip,
                     exit_tag: pending.exit_tag,
@@ -155,13 +228,12 @@ impl LinkIndex {
                 previous.is_none(),
                 "published code addresses must be unique"
             );
-            outgoing.push(site_addr);
+            LinkAddresses::push(&mut outgoing, HostAddr::new(site_addr));
         }
-        if !outgoing.is_empty() {
+        if let Some(outgoing) = outgoing {
             let previous = table.outgoing.insert(block, outgoing);
             debug_assert!(previous.is_none(), "published blocks must be unique");
         }
-        patch_code_words(&self.platform, &mut patches);
     }
 
     pub(crate) fn exit(&self, site_addr: u64) -> Option<LinkExit> {
@@ -174,66 +246,49 @@ impl LinkIndex {
         })
     }
 
-    pub(crate) fn patch(
-        &self,
-        site_addr: u64,
-        call_target: u64,
-        branch_target: u64,
-        slot_addr: Option<u64>,
-    ) -> LinkPatchResult {
+    pub(crate) fn patch(&self, site_addr: u64, linked_target: u64, cache_target: u64) -> bool {
         let page_size = (self.platform.page_size)().max(1);
         let site_addr = HostAddr::new(site_addr);
         let mut table = self.table.lock();
         let Some(site) = table.sites.get(&site_addr).copied() else {
-            return LinkPatchResult::Unavailable;
+            return false;
         };
         if site.retired {
-            return LinkPatchResult::Unavailable;
+            return false;
         }
         let target = if site.exit_tag == ExitTag::Call {
-            call_target
+            linked_target
         } else {
-            branch_target
+            cache_target
         };
-        if target == 0 {
-            return LinkPatchResult::Unavailable;
-        }
+        let Some(target_id) = NonZeroU64::new(target) else {
+            return false;
+        };
         let target = HostAddr::new(target);
         let call = site.exit_tag == ExitTag::Call;
-        let (word, veneer) = match direct_branch(site_addr, target, call) {
-            Some(word) => (word, None),
+        let (word, via_veneer) = match direct_branch(site_addr, target, call) {
+            Some(word) => (word, false),
             None => {
-                let veneer = site
-                    .veneer_addr
-                    .or_else(|| slot_addr.filter(|&addr| addr != 0).map(HostAddr::new));
-                let Some(veneer) = veneer else {
-                    return LinkPatchResult::NeedsSlot(LINK_SLOT_REQUEST);
+                let Some(word) = direct_branch(site_addr, site.veneer_addr, call) else {
+                    return false;
                 };
-                let Some(word) = direct_branch(site_addr, veneer, call) else {
-                    return LinkPatchResult::Unavailable;
-                };
-                (word, Some(veneer))
+                (word, true)
             }
         };
-        let via_veneer = veneer.is_some();
 
-        let previous = site.linked_target;
+        let previous = site.target();
         let previous_via_veneer = site.uses_veneer(site_addr);
         if previous == Some(target) && previous_via_veneer == via_veneer {
-            return LinkPatchResult::Complete;
+            return true;
         }
         if previous_via_veneer && previous != Some(target) {
             patch_code_word(&self.platform, site_addr, site.fallback_word);
         }
-        if let Some(veneer) = veneer {
-            if site.veneer_addr == Some(veneer) {
-                let Some(target_addr) = veneer.get().checked_add(8) else {
-                    return LinkPatchResult::Unavailable;
-                };
-                patch_code_u64(&self.platform, HostAddr::new(target_addr), target.get());
-            } else if !initialize_veneer(&self.platform, veneer, target) {
-                return LinkPatchResult::Unavailable;
-            }
+        if via_veneer {
+            let Some(target_addr) = site.veneer_addr.get().checked_add(8) else {
+                return false;
+            };
+            patch_code_u64(&self.platform, HostAddr::new(target_addr), target.get());
         }
         if let Some(previous) = previous {
             table.unlink(site_addr, previous, page_size);
@@ -242,10 +297,9 @@ impl LinkIndex {
         let Some(site) = table.sites.get_mut(&site_addr) else {
             unreachable!("link site disappeared while locked");
         };
-        site.linked_target = Some(target);
-        site.veneer_addr = site.veneer_addr.or(veneer);
+        site.linked_target = Some(target_id);
         patch_code_word(&self.platform, site_addr, word);
-        LinkPatchResult::Complete
+        true
     }
 
     pub(crate) fn invalidate(&self, block: CompiledBlock) {
@@ -260,12 +314,8 @@ impl LinkIndex {
         let mut patches = alloc::vec::Vec::new();
 
         if let Some(outgoing) = table.outgoing.get(&start).cloned() {
-            for site_addr in outgoing {
-                if let Some(target) = table
-                    .sites
-                    .get(&site_addr)
-                    .and_then(|site| site.linked_target)
-                {
+            outgoing.for_each(|site_addr| {
+                if let Some(target) = table.sites.get(&site_addr).and_then(|site| site.target()) {
                     table.unlink(site_addr, target, page_size);
                 }
                 if let Some(site) = table.sites.get_mut(&site_addr) {
@@ -280,7 +330,7 @@ impl LinkIndex {
                         word: site.fallback_word,
                     });
                 }
-            }
+            });
         }
 
         let first_page = start.get() as usize / page_size;
@@ -300,18 +350,18 @@ impl LinkIndex {
             let Some(incoming) = table.remove_target(target, page_size) else {
                 continue;
             };
-            for patch in incoming {
+            incoming.for_each(|patch| {
                 let Some(site) = table.sites.get_mut(&patch) else {
-                    continue;
+                    return;
                 };
-                if site.linked_target == Some(target) {
+                if site.target() == Some(target) {
                     site.linked_target = None;
                     patches.push(CodePatchWord {
                         addr: patch,
                         word: site.fallback_word,
                     });
                 }
-            }
+            });
         }
         patch_code_words(&self.platform, &mut patches);
     }
@@ -322,12 +372,12 @@ impl LinkIndex {
         let Some(outgoing) = table.outgoing.get(&start).cloned() else {
             return;
         };
-        for site_addr in outgoing {
+        outgoing.for_each(|site_addr| {
             if let Some(site) = table.sites.get_mut(&site_addr) {
                 debug_assert!(site.linked_target.is_none());
                 site.retired = false;
             }
-        }
+        });
     }
 }
 
@@ -345,39 +395,6 @@ fn direct_branch(source: HostAddr, target: HostAddr, call: bool) -> Option<u32> 
     } else {
         aarch64_asm::enc::b(words as i32)
     })
-}
-
-fn initialize_veneer(platform: &CodeHeapPlatform, veneer: HostAddr, target: HostAddr) -> bool {
-    let Some(second) = veneer.get().checked_add(4) else {
-        return false;
-    };
-    let Some(literal) = veneer.get().checked_add(8) else {
-        return false;
-    };
-    let Some(literal_high) = veneer.get().checked_add(12) else {
-        return false;
-    };
-    let target = target.get();
-    let mut words = [
-        CodePatchWord {
-            addr: veneer,
-            word: aarch64_asm::enc::ldr_literal(1, LINK_SCRATCH, 2),
-        },
-        CodePatchWord {
-            addr: HostAddr::new(second),
-            word: aarch64_asm::enc::br(LINK_SCRATCH),
-        },
-        CodePatchWord {
-            addr: HostAddr::new(literal),
-            word: target as u32,
-        },
-        CodePatchWord {
-            addr: HostAddr::new(literal_high),
-            word: (target >> 32) as u32,
-        },
-    ];
-    patch_code_words(platform, &mut words);
-    true
 }
 
 #[cfg(test)]
@@ -423,7 +440,10 @@ mod tests {
             table.insert_incoming(HostAddr::new(0x40_0000 + index * 4), target, 4096);
         }
 
-        assert_eq!(table.incoming.get(&target).map(SmallVec::len), Some(4096));
+        assert_eq!(
+            table.incoming.get(&target).map(LinkSources::len),
+            Some(4096)
+        );
         assert!(
             table
                 .incoming_pages
@@ -449,9 +469,9 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
+                veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
                 exit_rip: 0x1000,
@@ -467,16 +487,11 @@ mod tests {
                 exit_tag: ExitTag::Branch,
             })
         );
-        assert!(
-            index
-                .patch(
-                    record_addr,
-                    target_block.entry_addr(),
-                    target_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(index.patch(
+            record_addr,
+            target_block.entry_addr(),
+            target_block.entry_addr()
+        ));
         assert_ne!(source[0], fallback);
 
         index.invalidate(target_block);
@@ -491,47 +506,11 @@ mod tests {
                 exit_tag: ExitTag::Branch,
             })
         );
-        assert!(
-            !index
-                .patch(
-                    record_addr,
-                    target_block.entry_addr(),
-                    target_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
-    }
-
-    #[test]
-    fn publication_branches_directly_to_a_near_shared_miss() {
-        let fallback = aarch64_asm::enc::bl(1);
-        let mut source = [fallback, 0, 0, 0];
-        let source_addr = source.as_mut_ptr() as u64;
-        let shared_miss = source_addr + 12;
-        let index = LinkIndex::new(platform());
-        index.publish(
-            source_addr,
-            shared_miss,
-            alloc::vec![PendingLink {
-                site_offset: 0,
-                fallback_word: fallback,
-                target_rip: 0x2000,
-                exit_rip: 0x1000,
-                exit_tag: ExitTag::Branch,
-            }],
-        );
-
-        assert_eq!(source[0], aarch64_asm::enc::bl(3));
-        assert_eq!(
-            index
-                .table
-                .lock()
-                .sites
-                .get(&HostAddr::new(source_addr))
-                .map(|site| site.fallback_word),
-            Some(aarch64_asm::enc::bl(3))
-        );
+        assert!(!index.patch(
+            record_addr,
+            target_block.entry_addr(),
+            target_block.entry_addr()
+        ));
     }
 
     #[test]
@@ -546,9 +525,9 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
+                veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
                 exit_rip: 0x1000,
@@ -556,26 +535,16 @@ mod tests {
             }],
         );
 
-        assert!(
-            index
-                .patch(
-                    source_addr,
-                    first_block.entry_addr(),
-                    first_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
-        assert!(
-            index
-                .patch(
-                    source_addr,
-                    second_block.entry_addr(),
-                    second_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(index.patch(
+            source_addr,
+            first_block.entry_addr(),
+            first_block.entry_addr()
+        ));
+        assert!(index.patch(
+            source_addr,
+            second_block.entry_addr(),
+            second_block.entry_addr()
+        ));
         let second_branch = source[0];
 
         index.invalidate(first_block);
@@ -594,40 +563,30 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
+                veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
                 exit_rip: 0x1000,
                 exit_tag: ExitTag::Branch,
             }],
         );
-        assert!(
-            index
-                .patch(
-                    source_addr,
-                    target_block.entry_addr(),
-                    target_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(index.patch(
+            source_addr,
+            target_block.entry_addr(),
+            target_block.entry_addr()
+        ));
 
         index.invalidate(block(&mut source));
         assert!(index.table.lock().incoming.is_empty());
         assert_eq!(source[0], fallback);
         assert!(index.exit(source_addr).is_some());
-        assert!(
-            !index
-                .patch(
-                    source_addr,
-                    target_block.entry_addr(),
-                    target_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(!index.patch(
+            source_addr,
+            target_block.entry_addr(),
+            target_block.entry_addr()
+        ));
         index.invalidate(target_block);
     }
 
@@ -649,9 +608,9 @@ mod tests {
             let source_addr = source.as_mut_ptr() as u64;
             index.publish(
                 source_addr,
-                0,
                 alloc::vec![PendingLink {
                     site_offset: 0,
+                    veneer_offset: 0,
                     fallback_word: fallback,
                     target_rip,
                     exit_rip: 0x1000,
@@ -659,26 +618,12 @@ mod tests {
                 }],
             );
         }
-        assert!(
-            index
-                .patch(
-                    first_source.as_ptr() as u64,
-                    inside_target,
-                    inside_target,
-                    None,
-                )
-                .is_complete()
-        );
-        assert!(
-            index
-                .patch(
-                    second_source.as_ptr() as u64,
-                    adjacent_target,
-                    adjacent_target,
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(index.patch(first_source.as_ptr() as u64, inside_target, inside_target));
+        assert!(index.patch(
+            second_source.as_ptr() as u64,
+            adjacent_target,
+            adjacent_target
+        ));
         let adjacent_branch = second_source[0];
 
         let code_start = HostBlockId::new(
@@ -710,9 +655,9 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
+                veneer_offset: 0,
                 fallback_word: fallback,
                 target_rip: 0x2000,
                 exit_rip: 0x1000,
@@ -721,28 +666,18 @@ mod tests {
         );
 
         index.invalidate(source_block);
-        assert!(
-            !index
-                .patch(
-                    source_addr,
-                    target_block.entry_addr(),
-                    target_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(!index.patch(
+            source_addr,
+            target_block.entry_addr(),
+            target_block.entry_addr()
+        ));
 
         index.reactivate(source_block);
-        assert!(
-            index
-                .patch(
-                    source_addr,
-                    target_block.entry_addr(),
-                    target_block.entry_addr(),
-                    None,
-                )
-                .is_complete()
-        );
+        assert!(index.patch(
+            source_addr,
+            target_block.entry_addr(),
+            target_block.entry_addr()
+        ));
     }
 
     #[test]
@@ -769,16 +704,25 @@ mod tests {
         struct AlignedCode([u32; 8]);
 
         let fallback = aarch64_asm::enc::bl(1);
-        let mut source = AlignedCode([fallback, 0, 0, 0, 0, 0, 0, 0]);
+        let mut source = AlignedCode([
+            fallback,
+            0,
+            0,
+            0,
+            aarch64_asm::enc::ldr_literal(1, 2, 2),
+            aarch64_asm::enc::br(2),
+            0,
+            0,
+        ]);
         let source_addr = source.0.as_mut_ptr() as u64;
         let site_addr = source_addr;
         let target = source_addr + (1_u64 << 28);
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
+                veneer_offset: 16,
                 fallback_word: fallback,
                 target_rip: 0x2000,
                 exit_rip: 0x1000,
@@ -786,18 +730,8 @@ mod tests {
             }],
         );
 
-        assert_eq!(
-            index.patch(site_addr, target, target, None),
-            LinkPatchResult::NeedsSlot(LINK_SLOT_REQUEST)
-        );
-        assert!(
-            index
-                .patch(site_addr, target, target, Some(source_addr + 16))
-                .is_complete()
-        );
+        assert!(index.patch(site_addr, target, target));
         assert_eq!(source.0[0], aarch64_asm::enc::bl(4));
-        assert_eq!(source.0[4], aarch64_asm::enc::ldr_literal(1, 2, 2));
-        assert_eq!(source.0[5], aarch64_asm::enc::br(2));
         assert_eq!(
             u64::from(source.0[6]) | (u64::from(source.0[7]) << 32),
             target

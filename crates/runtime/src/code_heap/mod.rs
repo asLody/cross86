@@ -11,8 +11,6 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use spin::RwLock;
 
-use crate::backend::LinkSlotRequest;
-
 mod patch;
 mod region;
 
@@ -216,30 +214,6 @@ impl CodeHeap {
     #[inline]
     pub fn platform(&self) -> &CodeHeapPlatform {
         &self.platform
-    }
-
-    pub(crate) fn reserve_link_slot(&self, source: u64, request: LinkSlotRequest) -> Option<u64> {
-        let source = usize::try_from(source).ok()?;
-        let reserve = |region: &Region| -> Option<u64> {
-            let address =
-                region.reserve_link_slot(source, request.size, request.alignment, request.reach)?;
-            if !(self.platform.commit_exec_range)(address, request.size) {
-                return None;
-            }
-            u64::try_from(address).ok()
-        };
-
-        let _rotation = self.rotation_lock.read();
-        let active = self.active_region().ok()?;
-        if active.contains_code(source) {
-            return reserve(active);
-        }
-
-        let retired = self.retired.read();
-        retired
-            .iter()
-            .find(|region| region.contains_code(source))
-            .and_then(reserve)
     }
 
     #[must_use]
@@ -542,10 +516,6 @@ mod tests {
         }
     }
 
-    fn link_slot_request() -> LinkSlotRequest {
-        LinkSlotRequest::new(16, 16, (1 << 27) - 4)
-    }
-
     #[test]
     fn publish_returns_non_zero_entry_and_metadata() {
         let heap = CodeHeap::new(
@@ -565,52 +535,6 @@ mod tests {
         assert_ne!(entry.entry.get(), 0);
         assert_eq!(entry.len_bytes, 8);
         assert_eq!(entry.generation, 1);
-    }
-
-    #[test]
-    fn link_slots_use_the_source_region_side_space() {
-        let heap = CodeHeap::new(
-            CodeHeapConfig {
-                initial_capacity_bytes: 2048,
-                max_capacity_bytes: 2048,
-                entry_align_bytes: 16,
-            },
-            test_platform(),
-        );
-        let entry = heap.publish(&[0xd503_201f]).unwrap();
-        let first = heap
-            .reserve_link_slot(entry.entry.get(), link_slot_request())
-            .unwrap();
-        let second = heap
-            .reserve_link_slot(entry.entry.get(), link_slot_request())
-            .unwrap();
-
-        assert_eq!(first, entry.region_base.get() + 2048 + 16);
-        assert_eq!(second, first + 16);
-        assert!(
-            heap.reserve_link_slot(entry.entry.get(), link_slot_request())
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn retired_regions_keep_their_link_side_space() {
-        let heap = CodeHeap::new(
-            CodeHeapConfig {
-                initial_capacity_bytes: 64,
-                max_capacity_bytes: 64,
-                entry_align_bytes: 16,
-            },
-            test_platform(),
-        );
-        let first = heap.publish(&[0xd503_201f]).unwrap();
-        heap.publish(&[0xd503_201f; 16]).unwrap();
-
-        assert_eq!(heap.retired_count(), 1);
-        assert_eq!(
-            heap.reserve_link_slot(first.entry.get(), link_slot_request()),
-            Some(first.region_base.get() + 64 + 16)
-        );
     }
 
     #[test]

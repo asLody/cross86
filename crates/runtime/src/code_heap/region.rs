@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
 
 use super::CodeHeapError;
 
@@ -6,17 +6,12 @@ use super::CodeHeapError;
 /// without needing access to the full CodeHeapPlatform.
 type UnmapFn = fn(base_addr: usize, size_bytes: usize) -> bool;
 
-const LINK_SIDE_DIVISOR: usize = 64;
-
 #[derive(Debug)]
 pub(super) struct Region {
     pub(super) base_addr: usize,
     pub(super) mapped_bytes: usize,
     pub(super) usable_bytes: usize,
     pub(super) watermark: AtomicUsize,
-    side_base_addr: usize,
-    side_bytes: usize,
-    side_watermark: AtomicUsize,
     pub(super) generation: u64,
     unmap_fn: UnmapFn,
 }
@@ -39,14 +34,7 @@ impl Region {
                 requested_bytes: usable_bytes,
             });
         };
-        let side_bytes = align_up(usable_aligned.div_ceil(LINK_SIDE_DIVISOR).max(page), page)
-            .ok_or(CodeHeapError::RegionAllocFailed {
-                requested_bytes: usable_aligned,
-            })?;
-        let Some(mapped_bytes) = usable_aligned
-            .checked_add(side_bytes)
-            .and_then(|bytes| bytes.checked_add(page))
-        else {
+        let Some(mapped_bytes) = usable_aligned.checked_add(page) else {
             return Err(CodeHeapError::RegionAllocFailed {
                 requested_bytes: usable_aligned,
             });
@@ -57,9 +45,7 @@ impl Region {
             });
         };
 
-        // Preserve the faulting boundary immediately after generated code.
         let guard_addr = base_addr.saturating_add(usable_aligned);
-        let side_base_addr = guard_addr.saturating_add(page);
         (platform.protect_guard_page)(guard_addr, page);
 
         Ok(Self {
@@ -67,46 +53,9 @@ impl Region {
             mapped_bytes,
             usable_bytes: usable_aligned,
             watermark: AtomicUsize::new(0),
-            side_base_addr,
-            side_bytes,
-            side_watermark: AtomicUsize::new(0),
             generation,
             unmap_fn: platform.unmap_exec_region,
         })
-    }
-
-    pub(super) fn contains_code(&self, address: usize) -> bool {
-        (self.base_addr..self.base_addr.saturating_add(self.usable_bytes)).contains(&address)
-    }
-
-    pub(super) fn reserve_link_slot(
-        &self,
-        source: usize,
-        bytes: usize,
-        alignment: usize,
-        max_distance: usize,
-    ) -> Option<usize> {
-        let mut used = self.side_watermark.load(Ordering::Relaxed);
-        loop {
-            let start = align_up(used, alignment)?;
-            let end = start.checked_add(bytes)?;
-            if end > self.side_bytes {
-                return None;
-            }
-            let address = self.side_base_addr.checked_add(start)?;
-            if address.abs_diff(source) > max_distance {
-                return None;
-            }
-            match self.side_watermark.compare_exchange_weak(
-                used,
-                end,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(address),
-                Err(updated) => used = updated,
-            }
-        }
     }
 }
 

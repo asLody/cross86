@@ -10,7 +10,7 @@ use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 use runtime::code::{CompiledBlock, MappedCode};
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
-use runtime::execution::{Backend, ExitTag, LinkExit, LinkPatchResult};
+use runtime::execution::{Backend, ExitTag, LinkExit};
 use runtime::fault::{ExceptionCause, ExecutionFault, SynchronousFault, TrapVector};
 use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
@@ -137,18 +137,10 @@ impl Backend for Aarch64Backend {
         guest_context.backend.jit_link_miss_entry = self.stubs.link_miss_entry(shared_code_entry);
     }
 
-    fn on_code_published(
-        &self,
-        output: &mut Self::Output,
-        entry_addr: u64,
-        shared_code_entry: u64,
-    ) {
-        let link_miss_entry = (shared_code_entry != 0)
-            .then(|| self.stubs.link_miss_entry(shared_code_entry))
-            .unwrap_or(0);
+    fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
         self.ctx
             .links()
-            .publish(entry_addr, link_miss_entry, output.pending_links.clone());
+            .publish(entry_addr, output.pending_links.clone());
         if let Some(observer) = &self.observer {
             observer.published(output, entry_addr);
         }
@@ -192,16 +184,15 @@ impl Backend for Aarch64Backend {
         }
     }
 
-    fn patch_link_site(
+    fn patch_direct_call_site(
         &self,
         link_site: u64,
-        call_target: u64,
-        branch_target: u64,
-        slot_addr: Option<u64>,
-    ) -> LinkPatchResult {
+        linked_target_addr: u64,
+        cache_target_addr: u64,
+    ) -> bool {
         self.ctx
             .links()
-            .patch(link_site, call_target, branch_target, slot_addr)
+            .patch(link_site, linked_target_addr, cache_target_addr)
     }
 
     fn link_exit(&self, link_site: u64) -> Option<LinkExit> {

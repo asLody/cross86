@@ -5,16 +5,9 @@ struct ActiveValue {
     value: ValueId,
 }
 
-#[derive(Copy, Clone)]
-struct CoalescedInput {
-    value: ValueId,
-    fault_safe: bool,
-}
-
 pub(super) struct RegisterFile<C: RegisterClass> {
     fixed: RegisterSet<C>,
     allocatable: RegisterSet<C>,
-    writable_before_fault: RegisterSet<C>,
     occupied: RegisterSet<C>,
     assigned: [Option<ActiveValue>; 32],
     static_values: [Option<ValueId>; 32],
@@ -27,17 +20,11 @@ impl<C: AllocClass> RegisterFile<C> {
         Self {
             fixed,
             allocatable: C::bank(config).allocatable,
-            writable_before_fault: RegisterSet::EMPTY,
             occupied: RegisterSet::EMPTY,
             assigned: [None; 32],
             static_values: [None; 32],
             live_in: [None; 32],
         }
-    }
-
-    pub(super) fn allow_results_before_fault(mut self, registers: RegisterSet<C>) -> Self {
-        self.writable_before_fault = registers;
-        self
     }
 
     pub(super) fn occupied(&self) -> RegisterSet<C> {
@@ -235,9 +222,10 @@ impl<C: AllocClass> RegisterFile<C> {
         active: ActiveValue,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
-        let fault_requires_old_state = state.fault_requires_old_state(active.value);
-        if let Some(register) = self.preferred_register(state, active.value)
-            && (!fault_requires_old_state || self.writable_before_fault.contains(register))
+        let pending_same_source_fault = state.current_source_has_pending_fault()
+            && !state.current_result_is_static_read(active.value);
+        if !pending_same_source_fault
+            && let Some(register) = self.preferred_register(state, active.value)
         {
             if self.register_is_free_for(register, active.value) {
                 self.assign(state, active, register);
@@ -249,7 +237,8 @@ impl<C: AllocClass> RegisterFile<C> {
                 return Ok(());
             }
         }
-        if let Some(register) = self.coalesced_register(state, active, fault_requires_old_state) {
+        if !pending_same_source_fault && let Some(register) = self.coalesced_register(state, active)
+        {
             self.assign(state, active, register);
             return Ok(());
         }
@@ -292,9 +281,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         if self.assigned[index].is_none()
             && state.current_locations[resident.value.index()].get() != Some(C::location(register))
-            && self
-                .coalesced_input(state, active)
-                .is_some_and(|input| input.value == resident.value)
+            && self.coalesced_input(state, active) == Some(resident.value)
             && state.assign_input_alias(resident.value, C::location(register))
         {
             self.static_values[index] = None;
@@ -485,40 +472,18 @@ impl<C: AllocClass> RegisterFile<C> {
         &self,
         state: &AllocationState<'_>,
         active: ActiveValue,
-        fault_requires_old_state: bool,
     ) -> Option<Register<C>> {
         let input = self.coalesced_input(state, active)?;
-        if fault_requires_old_state && !input.fault_safe {
-            return None;
-        }
-        let register = state.current_locations[input.value.index()]
+        let register = state.current_locations[input.index()]
             .get()
             .and_then(C::register)?;
-        let index = register.index() as usize;
-        let can_replace_live_input = input.fault_safe
-            && self.assigned[index].is_some_and(|resident| resident.value == input.value)
-            && self.static_values[index].is_none_or(|value| value == input.value)
-            && state.next_use(input.value) == 0
-            && !self.live_in_conflicts(register, active.value);
-        let can_replace_static_input = self.assigned[index].is_none()
-            && self.static_values[index] == Some(input.value)
-            && !self.live_in_conflicts(register, active.value);
-        let usable = self.allocatable.contains(register)
-            || (self.fixed.contains(register)
-                && self.preferred_register(state, active.value) == Some(register));
-        (usable
+        (self.allocatable.contains(register)
             && !self.preferred_conflicts(state, register, active)
-            && (self.register_is_free_for(register, active.value)
-                || can_replace_live_input
-                || can_replace_static_input))
-            .then_some(register)
+            && self.register_is_free_for(register, active.value))
+        .then_some(register)
     }
 
-    fn coalesced_input(
-        &self,
-        state: &AllocationState<'_>,
-        active: ActiveValue,
-    ) -> Option<CoalescedInput> {
+    fn coalesced_input(&self, state: &AllocationState<'_>, active: ActiveValue) -> Option<ValueId> {
         let ValueDef::Instruction { inst, result } =
             state.superblock.value(active.value)?.definition()
         else {
@@ -533,18 +498,12 @@ impl<C: AllocClass> RegisterFile<C> {
             )
             .then_some(0)
         })?;
-        let fault_safe = instruction
-            .properties()
-            .contains(OpProperties::FAULT_SAFE_COALESCE);
         let input = state
             .superblock
             .operands(inst)?
             .get(operand as usize)
             .copied()?;
-        Some(CoalescedInput {
-            value: state.representatives[input.index()],
-            fault_safe,
-        })
+        Some(state.representatives[input.index()])
     }
 
     fn preferred_conflicts(

@@ -1,10 +1,9 @@
-use crate::backend::{Backend, Frontend, FrontendThread, GuestMode, LinkPatchResult};
+use crate::backend::{Backend, Frontend, FrontendThread, GuestMode};
 use crate::block::{
     CompiledBlock, EXIT_NEXT_RIP_IN_ARG0, EXIT_RECORD_VALID, ExitRecord, ExitTag,
     JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN, JIT_MISS_INDIRECT_TOKEN, JIT_MISS_RETURN_TOKEN,
 };
 use crate::cache::CacheKey;
-use crate::code_heap::CodeHeap;
 use crate::context::{Gpr, GuestContext};
 use crate::engine::{EngineError, EngineThread};
 use crate::fault::{ExecutionFault, SynchronousFault, TrapVector};
@@ -218,11 +217,10 @@ where
         };
         let link_site = guest_context.runtime.jit_miss_link_site;
         if link_site != 0 {
-            patch_link(
-                &thread.engine.backend,
-                &thread.engine.code_heap,
+            thread.engine.backend.patch_direct_call_site(
                 link_site,
-                link,
+                link.link_entry,
+                link.cache_entry,
             );
             guest_context.runtime.jit_miss_link_site = 0;
         }
@@ -233,18 +231,6 @@ where
     })();
     thread.frontend_thread.enter_translated_code();
     resolved
-}
-
-fn patch_link<B: Backend>(backend: &B, code_heap: &CodeHeap, site: u64, target: LinkTarget) {
-    let LinkPatchResult::NeedsSlot(request) =
-        backend.patch_link_site(site, target.link_entry, target.cache_entry, None)
-    else {
-        return;
-    };
-    let Some(slot) = code_heap.reserve_link_slot(site, request) else {
-        return;
-    };
-    backend.patch_link_site(site, target.link_entry, target.cache_entry, Some(slot));
 }
 
 fn cached_transfer_exit(exit_tag: ExitTag, source_rip: u64, target_rip: u64) -> ExitRecord {

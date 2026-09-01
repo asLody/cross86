@@ -924,41 +924,6 @@ pub trait Compiler: Sync {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct LinkSlotRequest {
-    pub size: usize,
-    pub alignment: usize,
-    pub reach: usize,
-}
-
-impl LinkSlotRequest {
-    #[must_use]
-    pub const fn new(size: usize, alignment: usize, reach: usize) -> Self {
-        assert!(size != 0);
-        assert!(alignment.is_power_of_two());
-        assert!(reach != 0);
-        Self {
-            size,
-            alignment,
-            reach,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum LinkPatchResult {
-    Complete,
-    NeedsSlot(LinkSlotRequest),
-    Unavailable,
-}
-
-impl LinkPatchResult {
-    #[must_use]
-    pub const fn is_complete(self) -> bool {
-        matches!(self, Self::Complete)
-    }
-}
-
 pub trait Backend: Compiler {
     /// Backend code shared by every compiled unit in this engine.
     #[inline]
@@ -969,13 +934,7 @@ pub trait Backend: Compiler {
     /// Publish metadata required to execute code safely before any cache entry
     /// or direct link can make that code visible to another thread.
     #[inline]
-    fn on_code_published(
-        &self,
-        _output: &mut Self::Output,
-        _entry_addr: u64,
-        _shared_code_entry: u64,
-    ) {
-    }
+    fn on_code_published(&self, _output: &mut Self::Output, _entry_addr: u64) {}
 
     #[inline]
     fn on_block_published(&self, _output: Self::Output, _entry_addr: u64) {}
@@ -1009,14 +968,13 @@ pub trait Backend: Compiler {
     }
 
     #[inline]
-    fn patch_link_site(
+    fn patch_direct_call_site(
         &self,
         _link_site: u64,
-        _call_target: u64,
-        _branch_target: u64,
-        _slot_addr: Option<u64>,
-    ) -> LinkPatchResult {
-        LinkPatchResult::Unavailable
+        _linked_target_addr: u64,
+        _cache_target_addr: u64,
+    ) -> bool {
+        false
     }
 
     #[inline]
@@ -1126,13 +1084,8 @@ where
     }
 
     #[inline]
-    fn on_code_published(
-        &self,
-        output: &mut Self::Output,
-        entry_addr: u64,
-        shared_code_entry: u64,
-    ) {
-        B::on_code_published(self.as_ref(), output, entry_addr, shared_code_entry);
+    fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
+        B::on_code_published(self.as_ref(), output, entry_addr);
     }
 
     #[inline]
@@ -1167,19 +1120,17 @@ where
     }
 
     #[inline]
-    fn patch_link_site(
+    fn patch_direct_call_site(
         &self,
         link_site: u64,
-        call_target: u64,
-        branch_target: u64,
-        slot_addr: Option<u64>,
-    ) -> LinkPatchResult {
-        B::patch_link_site(
+        linked_target_addr: u64,
+        cache_target_addr: u64,
+    ) -> bool {
+        B::patch_direct_call_site(
             self.as_ref(),
             link_site,
-            call_target,
-            branch_target,
-            slot_addr,
+            linked_target_addr,
+            cache_target_addr,
         )
     }
 

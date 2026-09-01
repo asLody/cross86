@@ -1067,11 +1067,8 @@ where
             cache_generation,
             |unit| self.retire_cached_unit(unit),
             |unit| {
-                self.backend.on_code_published(
-                    &mut compiled,
-                    primary_entry_addr,
-                    self.shared_code_entry,
-                );
+                self.backend
+                    .on_code_published(&mut compiled, primary_entry_addr);
                 if let Some(ref tracker) = self.smc_tracker {
                     tracker.lock().register_block(
                         &self.frontend,

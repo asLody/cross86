@@ -20,28 +20,6 @@ use analysis::InstructionOperands;
 use analysis::OperandInfo;
 use register_file::RegisterFile;
 
-#[derive(Copy, Clone)]
-struct FixedHomes {
-    gprs: RegisterSet<GprClass>,
-    vectors: RegisterSet<VectorClass>,
-    writable_before_fault: RegisterSet<GprClass>,
-}
-
-impl FixedHomes {
-    fn new<B: StateBindings>(bindings: &B, precise_fault_flags: bool) -> Self {
-        let flags = bindings.flags();
-        Self {
-            gprs: bindings.fixed_gprs().with(flags.pf()).with(flags.af()),
-            vectors: bindings.fixed_vectors(),
-            writable_before_fault: if precise_fault_flags {
-                RegisterSet::EMPTY
-            } else {
-                RegisterSet::EMPTY.with(flags.pf()).with(flags.af())
-            },
-        }
-    }
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct SpillSlot(u32);
@@ -230,7 +208,8 @@ impl OperandRole {
 pub(super) struct Allocation {
     representatives: Vec<ValueId>,
     retained_count: usize,
-    fixed_homes: FixedHomes,
+    fixed_gprs: RegisterSet<GprClass>,
+    fixed_vectors: RegisterSet<VectorClass>,
     input_ranges: Vec<IndexRange>,
     allocated_operands: Vec<AllocatedOperand>,
     result_locations: Vec<PackedLocation>,
@@ -359,7 +338,9 @@ impl Allocation {
         }
         let representatives = value_representatives(superblock, pool.take_values());
         let retained_count = layout.instruction_count();
-        let fixed_homes = FixedHomes::new(bindings, config.precise_fault_flags);
+        let flags = bindings.flags();
+        let fixed_gprs = bindings.fixed_gprs().with(flags.pf()).with(flags.af());
+        let fixed_vectors = bindings.fixed_vectors();
         let root = root.map(|value| representatives[value.index()]);
         if let Some(root) = root {
             let ty = superblock
@@ -403,7 +384,8 @@ impl Allocation {
         let mut allocation = Self {
             representatives,
             retained_count,
-            fixed_homes,
+            fixed_gprs,
+            fixed_vectors,
             input_ranges: Vec::new(),
             allocated_operands: Vec::new(),
             result_locations,
@@ -464,7 +446,56 @@ impl Allocation {
         config: CompileConfig,
         block: BlockId,
     ) -> Result<(), CompileError> {
-        BlockAllocator::new(superblock, layout, self, block, config).run()
+        let Self {
+            representatives,
+            fixed_gprs,
+            fixed_vectors,
+            input_ranges,
+            allocated_operands,
+            result_locations,
+            terminator_locations,
+            move_ranges,
+            moves,
+            available_gprs,
+            available_vectors,
+            spill_bytes,
+            input_next,
+            first_next,
+            preferences,
+            static_accesses,
+            spill_slots,
+            current_locations,
+            current_next_uses,
+            root,
+            retained_count: _,
+        } = self;
+        BlockAllocator::new(
+            superblock,
+            layout,
+            representatives,
+            *fixed_gprs,
+            *fixed_vectors,
+            input_ranges,
+            allocated_operands,
+            input_next,
+            first_next,
+            block,
+            *root,
+            config,
+            current_locations,
+            current_next_uses,
+            result_locations,
+            terminator_locations,
+            move_ranges,
+            moves,
+            available_gprs,
+            available_vectors,
+            spill_slots,
+            spill_bytes,
+            preferences,
+            static_accesses,
+        )
+        .run()
     }
 
     pub(super) fn location(
@@ -839,6 +870,18 @@ impl AllocationState<'_> {
             })
     }
 
+    fn current_result_is_static_read(&self, value: ValueId) -> bool {
+        self.current_inst
+            .and_then(|inst| self.superblock.instruction(inst))
+            .is_some_and(|instruction| instruction.opcode() == Opcode::ReadState)
+            && self
+                .static_accesses
+                .get(self.current_position)
+                .copied()
+                .flatten()
+                .is_some_and(|access| access.value == value)
+    }
+
     fn is_late_input(&self, value: ValueId) -> bool {
         self.allocated_operands[self.input_start..self.input_end]
             .iter()
@@ -887,23 +930,10 @@ impl AllocationState<'_> {
             .is_some_and(|next| next & HAS_LOWERING_USE != 0)
     }
 
-    fn fault_requires_old_state(&self, value: ValueId) -> bool {
+    fn current_source_has_pending_fault(&self) -> bool {
         // Results are speculative until every fault point belonging to the same
         // guest instruction retires. Layout precomputes this over each source run.
-        if !self.layout.source_has_pending_fault(self.current_position) {
-            return false;
-        }
-        let current_result_is_static_read = self
-            .current_inst
-            .and_then(|inst| self.superblock.instruction(inst))
-            .is_some_and(|instruction| instruction.opcode() == Opcode::ReadState)
-            && self
-                .static_accesses
-                .get(self.current_position)
-                .copied()
-                .flatten()
-                .is_some_and(|access| access.value == value);
-        !current_result_is_static_read
+        self.layout.source_has_pending_fault(self.current_position)
     }
 
     fn record_result(&mut self, result: ValueId) {
@@ -991,35 +1021,33 @@ struct BlockAllocator<'a> {
 }
 
 impl<'a> BlockAllocator<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         superblock: &'a SuperBlock,
         layout: &'a Layout,
-        allocation: &'a mut Allocation,
+        representatives: &'a [ValueId],
+        fixed_gprs: RegisterSet<GprClass>,
+        fixed_vectors: RegisterSet<VectorClass>,
+        input_ranges: &'a [IndexRange],
+        allocated_operands: &'a mut [AllocatedOperand],
+        input_next: &'a mut Vec<u32>,
+        first_next: &'a mut Vec<u32>,
         block: BlockId,
+        result: Option<ValueId>,
         config: CompileConfig,
+        current_locations: &'a mut [PackedLocation],
+        current_next_uses: &'a mut Vec<u32>,
+        result_locations: &'a mut [PackedLocation],
+        terminator_locations: &'a mut [PackedLocation],
+        move_ranges: &'a mut [IndexRange],
+        moves: &'a mut Vec<AllocationMove>,
+        available_gprs: &'a mut [u32],
+        available_vectors: &'a mut [u32],
+        spill_slots: &'a mut Vec<Option<SpillSlot>>,
+        spill_bytes: &'a mut u32,
+        preferences: &'a [Option<StaticRegister>],
+        static_accesses: &'a mut [Option<StaticAccess>],
     ) -> Self {
-        let Allocation {
-            representatives,
-            fixed_homes,
-            input_ranges,
-            allocated_operands,
-            result_locations,
-            terminator_locations,
-            move_ranges,
-            moves,
-            available_gprs,
-            available_vectors,
-            spill_bytes,
-            input_next,
-            first_next,
-            preferences,
-            static_accesses,
-            spill_slots,
-            current_locations,
-            current_next_uses,
-            root,
-            retained_count: _,
-        } = allocation;
         Self {
             superblock,
             layout,
@@ -1029,7 +1057,7 @@ impl<'a> BlockAllocator<'a> {
                 superblock,
                 layout,
                 representatives,
-                result: root.map(|value| (value, Location::Gpr(config.result))),
+                result: result.map(|value| (value, Location::Gpr(config.result))),
                 current_locations,
                 input_next,
                 first_next,
@@ -1051,9 +1079,8 @@ impl<'a> BlockAllocator<'a> {
                 preferences,
                 static_accesses,
             },
-            gprs: RegisterFile::new(fixed_homes.gprs, config)
-                .allow_results_before_fault(fixed_homes.writable_before_fault),
-            vectors: RegisterFile::new(fixed_homes.vectors, config),
+            gprs: RegisterFile::new(fixed_gprs, config),
+            vectors: RegisterFile::new(fixed_vectors, config),
             native_flags: config.flags(),
             available_gprs,
             available_vectors,
@@ -1305,27 +1332,9 @@ fn static_access<B: StateBindings>(
     let instruction = superblock
         .instruction(inst)
         .ok_or(CompileError::InvalidInstruction(inst))?;
-    if matches!(instruction.opcode(), Opcode::StorePf | Opcode::StoreAf) {
-        let input = inputs
-            .first()
-            .copied()
-            .ok_or(CompileError::InvalidInstruction(inst))?;
-        // Flag scratch homes may absorb a value only at its final use. Other
-        // flag lowerings can overwrite these registers without explicit IR.
-        if !input.kills() {
-            return Ok(None);
-        }
-        let value = representatives[input.value().index()];
-        let register = match instruction.opcode() {
-            Opcode::StorePf => bindings.flags().pf(),
-            Opcode::StoreAf => bindings.flags().af(),
-            _ => unreachable!(),
-        };
-        return Ok(Some(StaticAccess {
-            value,
-            register: StaticRegister::Gpr(register),
-        }));
-    }
+    // PF/AF are implicit flag scratch homes. Several flag-producing lowerings
+    // clobber them without explicit StorePf/StoreAf IR, so they must not become
+    // canonical SSA locations through static coalescing.
     let value = match instruction.opcode() {
         Opcode::ReadState => superblock
             .result_id(inst, 0)
@@ -1360,7 +1369,7 @@ fn static_access<B: StateBindings>(
 const fn static_access_kind(opcode: Opcode) -> Option<StaticAccessKind> {
     match opcode {
         Opcode::ReadState => Some(StaticAccessKind::Read),
-        Opcode::WriteState | Opcode::StorePf | Opcode::StoreAf => Some(StaticAccessKind::Write),
+        Opcode::WriteState => Some(StaticAccessKind::Write),
         _ => None,
     }
 }
