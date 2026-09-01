@@ -3336,6 +3336,38 @@ fn static_transfers_publish_link_metadata() {
 }
 
 #[test]
+fn static_links_embed_private_veneers() {
+    let output = compile(&[0x74, 0x7e]); // je 0x1080, otherwise fall through to 0x1002
+    assert_eq!(output.pending_links.len(), 2);
+
+    let words = output.code_words();
+    let mut offsets = Vec::new();
+    for link in &output.pending_links {
+        let offset = link.veneer_offset as usize;
+        assert_eq!(offset % 8, 0, "link veneer must be 8-byte aligned");
+        assert!(
+            offsets.iter().all(|&existing| existing != offset),
+            "static links must not share writable veneer literals"
+        );
+        offsets.push(offset);
+
+        let start = offset / 4;
+        let veneer = words
+            .get(start..start + 4)
+            .unwrap_or_else(|| panic!("link veneer must be inside its compiled unit"));
+        assert_eq!(
+            veneer,
+            [
+                enc::ldr_literal(1, JIT_ABI.runtime.resolver_scratch.into(), 2),
+                enc::br(JIT_ABI.runtime.resolver_scratch.into()),
+                0,
+                0,
+            ]
+        );
+    }
+}
+
+#[test]
 fn static_transfers_share_link_miss_code() {
     let output = compile(&[0x74, 0x7e]); // je 0x1080, otherwise fall through to 0x1002
     assert_eq!(output.pending_links.len(), 2);

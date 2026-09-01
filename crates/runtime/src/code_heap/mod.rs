@@ -424,6 +424,7 @@ mod tests {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     enum PlatformEvent {
         Commit { addr: usize, len: usize },
+        Guard { addr: usize, len: usize },
         BeginWrite,
         EndWrite,
         Sync { addr: usize, len: usize },
@@ -464,6 +465,9 @@ mod tests {
             end_write_window: || push_platform_event(PlatformEvent::EndWrite),
             sync_instruction_visibility: |addr, len| {
                 push_platform_event(PlatformEvent::Sync { addr, len });
+            },
+            protect_guard_page: |addr, len| {
+                push_platform_event(PlatformEvent::Guard { addr, len });
             },
             ..test_platform()
         }
@@ -535,6 +539,25 @@ mod tests {
         assert_ne!(entry.entry.get(), 0);
         assert_eq!(entry.len_bytes, 8);
         assert_eq!(entry.generation, 1);
+    }
+
+    #[test]
+    fn region_mapping_ends_at_guard_page() {
+        let _test_lock = lock_platform_events();
+        let platform = recording_platform();
+        let _ = take_platform_events();
+        let region = Region::new(&platform, 4096, 1)
+            .unwrap_or_else(|error| panic!("region allocation failed: {error:?}"));
+
+        let page = (platform.page_size)();
+        assert_eq!(region.mapped_bytes, region.usable_bytes + page);
+        assert_eq!(
+            take_platform_events(),
+            vec![PlatformEvent::Guard {
+                addr: region.base_addr + region.usable_bytes,
+                len: page,
+            }]
+        );
     }
 
     #[test]

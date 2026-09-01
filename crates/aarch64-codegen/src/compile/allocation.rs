@@ -1451,6 +1451,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn static_register_access_is_explicit_state_only() {
+        for &opcode in Opcode::ALL {
+            assert_eq!(
+                is_static_access(opcode),
+                matches!(opcode, Opcode::ReadState | Opcode::WriteState),
+                "{opcode:?} has an unexpected static register access classification"
+            );
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "distinct instruction inputs share")]
     fn input_verifier_rejects_register_aliases_between_distinct_values() {
         let lhs = ValueId::from_index(0).unwrap_or_else(|| unreachable!());

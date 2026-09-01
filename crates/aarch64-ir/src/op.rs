@@ -3135,6 +3135,40 @@ mod tests {
     }
 
     #[test]
+    fn atomic_memory_results_do_not_replace_fault_inputs() {
+        let atomic_memory = [
+            Opcode::AtomicAddMem,
+            Opcode::AtomicSubMem,
+            Opcode::AtomicAndMem,
+            Opcode::AtomicOrMem,
+            Opcode::AtomicXorMem,
+            Opcode::AtomicNegMem,
+            Opcode::AtomicExchangeMem,
+            Opcode::AtomicCompareExchangeMem,
+            Opcode::AtomicCompareExchangePairMem,
+        ];
+
+        for opcode in atomic_memory {
+            let properties = opcode.properties();
+            assert!(
+                properties.contains(OpProperties::MAY_FAULT),
+                "{opcode:?} must retain fault recovery metadata"
+            );
+            assert!(
+                properties.contains(OpProperties::FAULT_EARLY_CLOBBER),
+                "{opcode:?} may overwrite registers before its final fault point"
+            );
+            for result in 0..opcode.signature().results() {
+                assert_eq!(
+                    opcode.coalesced_operand(result),
+                    None,
+                    "{opcode:?} may overwrite a coalesced input before its final fault point"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn type_schemes_drive_builder_type_checks() {
         let types = Opcode::Sha1Hash
             .signature()
