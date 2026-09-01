@@ -1,4 +1,4 @@
-use aarch64_ir::{ConditionCode, Type, ValueId};
+use aarch64_ir::{ConditionCode, FlagArithmetic, Type, ValueId};
 use iced_x86::{OpKind, Register};
 
 use crate::{
@@ -236,8 +236,29 @@ impl LiftCtx<'_, '_> {
                         && matches!(op, BinarySem::Add | BinarySem::Sub)
                         && matches!(ty, Type::I32 | Type::I64)
                     {
-                        let value = self.binary_flags(op, lhs, rhs, ty)?;
+                        let operation = match op {
+                            BinarySem::Add => FlagArithmetic::Add,
+                            BinarySem::Sub => FlagArithmetic::Sub,
+                            _ => unreachable!(),
+                        };
+                        let value = match operation {
+                            FlagArithmetic::Add => {
+                                self.block.add_with_flags(self.source, lhs, rhs)?
+                            }
+                            FlagArithmetic::Sub => {
+                                self.block.sub_with_flags(self.source, lhs, rhs)?
+                            }
+                        };
                         dst.write(self, value)?;
+                        self.state.flags_mut().native_arithmetic_result(
+                            self.block,
+                            self.source,
+                            lhs,
+                            rhs,
+                            value,
+                            ty,
+                            operation,
+                        )?;
                     } else if matches!(op, BinarySem::Add | BinarySem::Sub)
                         && matches!(ty, Type::I8 | Type::I16)
                     {

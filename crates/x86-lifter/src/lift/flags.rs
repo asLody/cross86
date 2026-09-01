@@ -388,6 +388,34 @@ impl FlagState {
         self.arithmetic_result(block, source, lhs, rhs, result, ty, FlagArithmetic::Sub)
     }
 
+    pub(super) fn native_arithmetic_result(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        ty: Type,
+        operation: FlagArithmetic,
+    ) -> Result<(), LiftError> {
+        let (lhs, rhs, _) = widen(block, source, lhs, rhs, ty)?;
+        let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
+        let af = raw_byte(block, source, af, native_type(ty))?;
+        let pf = raw_byte(block, source, result, native_type(ty))?;
+        block.store_af(source, af)?;
+        block.store_pf(source, pf)?;
+        self.cf_inverted = operation == FlagArithmetic::Sub;
+        self.recovery = RecoveryFlags::Arithmetic {
+            operation,
+            result,
+            rhs,
+            bits: ty.bit_width().unwrap_or(0) as u8,
+            preserve: FlagMask::NONE,
+            native_carry_inverted: self.cf_inverted,
+        };
+        Ok(())
+    }
+
     pub(super) fn neg_result(
         &mut self,
         block: &mut BlockBuilder<'_>,
