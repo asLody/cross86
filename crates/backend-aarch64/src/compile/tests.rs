@@ -274,7 +274,7 @@ fn deferred_cache_export_keeps_published_exception_metadata() {
         .cache_artifact(image)
         .unwrap_or_else(|error| panic!("cache artifact failed: {error}"));
 
-    <Aarch64Backend as Backend>::on_code_published(&backend, &mut output, 0x10_0000);
+    <Aarch64Backend as Backend>::on_code_published(&backend, &mut output, 0x10_0000, 0);
     assert!(!output.faults.is_empty());
     let artifact =
         <Aarch64Backend as Compiler>::export_cache_artifact(&backend, &output, image, &[])
@@ -3714,7 +3714,7 @@ fn published_fault_recovers_canonical_guest_state() {
         runtime::platform::native_platform(),
     );
 
-    Backend::on_code_published(&backend, &mut output, entry);
+    Backend::on_code_published(&backend, &mut output, entry, 0);
     assert!(
         !output.faults.is_empty(),
         "publication must retain cache-export fault metadata"
@@ -3815,7 +3815,7 @@ fn x87_fault_recovery_publishes_summary_and_busy_status() {
         precise_options(),
         runtime::platform::native_platform(),
     );
-    Backend::on_code_published(&backend, &mut output, entry);
+    Backend::on_code_published(&backend, &mut output, entry, 0);
 
     let mut context = GuestContext::default();
     context.fp_status = 1;

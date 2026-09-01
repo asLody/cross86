@@ -137,10 +137,18 @@ impl Backend for Aarch64Backend {
         guest_context.backend.jit_link_miss_entry = self.stubs.link_miss_entry(shared_code_entry);
     }
 
-    fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
+    fn on_code_published(
+        &self,
+        output: &mut Self::Output,
+        entry_addr: u64,
+        shared_code_entry: u64,
+    ) {
+        let link_miss_entry = (shared_code_entry != 0)
+            .then(|| self.stubs.link_miss_entry(shared_code_entry))
+            .unwrap_or(0);
         self.ctx
             .links()
-            .publish(entry_addr, output.pending_links.clone());
+            .publish(entry_addr, link_miss_entry, output.pending_links.clone());
         if let Some(observer) = &self.observer {
             observer.published(output, entry_addr);
         }

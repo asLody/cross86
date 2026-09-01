@@ -198,24 +198,42 @@ impl LinkIndex {
         }
     }
 
-    pub(crate) fn publish(&self, entry: u64, pending: alloc::vec::Vec<PendingLink>) {
+    pub(crate) fn publish(
+        &self,
+        entry: u64,
+        link_miss_entry: u64,
+        pending: alloc::vec::Vec<PendingLink>,
+    ) {
         if pending.is_empty() {
             return;
         }
 
         let mut table = self.table.lock();
         let block = HostAddr::new(entry);
+        let link_miss_entry =
+            NonZeroU64::new(link_miss_entry).map(|addr| HostAddr::new(addr.get()));
         let mut outgoing = None;
+        let mut patches = Vec::new();
         table.sites.reserve(pending.len());
         for pending in pending {
             let Some(site_addr) = entry.checked_add(u64::from(pending.site_offset)) else {
                 continue;
             };
+            let site_addr = HostAddr::new(site_addr);
+            let fallback_word = link_miss_entry
+                .and_then(|target| direct_branch(site_addr, target, true))
+                .unwrap_or(pending.fallback_word);
+            if fallback_word != pending.fallback_word {
+                patches.push(CodePatchWord {
+                    addr: site_addr,
+                    word: fallback_word,
+                });
+            }
             let previous = table.sites.insert(
-                HostAddr::new(site_addr),
+                site_addr,
                 LinkSite {
                     veneer_addr: None,
-                    fallback_word: pending.fallback_word,
+                    fallback_word,
                     target_rip: pending.target_rip,
                     exit_rip: pending.exit_rip,
                     exit_tag: pending.exit_tag,
@@ -227,12 +245,13 @@ impl LinkIndex {
                 previous.is_none(),
                 "published code addresses must be unique"
             );
-            LinkAddresses::push(&mut outgoing, HostAddr::new(site_addr));
+            LinkAddresses::push(&mut outgoing, site_addr);
         }
         if let Some(outgoing) = outgoing {
             let previous = table.outgoing.insert(block, outgoing);
             debug_assert!(previous.is_none(), "published blocks must be unique");
         }
+        patch_code_words(&self.platform, &mut patches);
     }
 
     pub(crate) fn exit(&self, site_addr: u64) -> Option<LinkExit> {
@@ -519,6 +538,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
+            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
                 fallback_word: fallback,
@@ -573,6 +593,37 @@ mod tests {
     }
 
     #[test]
+    fn publication_branches_directly_to_a_near_shared_miss() {
+        let fallback = aarch64_asm::enc::bl(1);
+        let mut source = [fallback, 0, 0, 0];
+        let source_addr = source.as_mut_ptr() as u64;
+        let shared_miss = source_addr + 12;
+        let index = LinkIndex::new(platform());
+        index.publish(
+            source_addr,
+            shared_miss,
+            alloc::vec![PendingLink {
+                site_offset: 0,
+                fallback_word: fallback,
+                target_rip: 0x2000,
+                exit_rip: 0x1000,
+                exit_tag: ExitTag::Branch,
+            }],
+        );
+
+        assert_eq!(source[0], aarch64_asm::enc::bl(3));
+        assert_eq!(
+            index
+                .table
+                .lock()
+                .sites
+                .get(&HostAddr::new(source_addr))
+                .map(|site| site.fallback_word),
+            Some(aarch64_asm::enc::bl(3))
+        );
+    }
+
+    #[test]
     fn repatching_moves_the_reverse_link() {
         let fallback = aarch64_asm::enc::b(1);
         let mut source = [fallback, 0, 0, 0];
@@ -584,6 +635,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
+            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
                 fallback_word: fallback,
@@ -631,6 +683,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
+            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
                 fallback_word: fallback,
@@ -685,6 +738,7 @@ mod tests {
             let source_addr = source.as_mut_ptr() as u64;
             index.publish(
                 source_addr,
+                0,
                 alloc::vec![PendingLink {
                     site_offset: 0,
                     fallback_word: fallback,
@@ -745,6 +799,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
+            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
                 fallback_word: fallback,
@@ -810,6 +865,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
+            0,
             alloc::vec![PendingLink {
                 site_offset: 0,
                 fallback_word: fallback,

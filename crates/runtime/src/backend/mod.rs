@@ -984,7 +984,13 @@ pub trait Backend: Compiler {
     /// Publish metadata required to execute code safely before any cache entry
     /// or direct link can make that code visible to another thread.
     #[inline]
-    fn on_code_published(&self, _output: &mut Self::Output, _entry_addr: u64) {}
+    fn on_code_published(
+        &self,
+        _output: &mut Self::Output,
+        _entry_addr: u64,
+        _shared_code_entry: u64,
+    ) {
+    }
 
     #[inline]
     fn on_block_published(&self, _output: Self::Output, _entry_addr: u64) {}
@@ -1135,8 +1141,13 @@ where
     }
 
     #[inline]
-    fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
-        B::on_code_published(self.as_ref(), output, entry_addr);
+    fn on_code_published(
+        &self,
+        output: &mut Self::Output,
+        entry_addr: u64,
+        shared_code_entry: u64,
+    ) {
+        B::on_code_published(self.as_ref(), output, entry_addr, shared_code_entry);
     }
 
     #[inline]
