@@ -14,6 +14,7 @@ struct CoalescedInput {
 pub(super) struct RegisterFile<C: RegisterClass> {
     fixed: RegisterSet<C>,
     allocatable: RegisterSet<C>,
+    writable_before_fault: RegisterSet<C>,
     occupied: RegisterSet<C>,
     assigned: [Option<ActiveValue>; 32],
     static_values: [Option<ValueId>; 32],
@@ -26,11 +27,17 @@ impl<C: AllocClass> RegisterFile<C> {
         Self {
             fixed,
             allocatable: C::bank(config).allocatable,
+            writable_before_fault: RegisterSet::EMPTY,
             occupied: RegisterSet::EMPTY,
             assigned: [None; 32],
             static_values: [None; 32],
             live_in: [None; 32],
         }
+    }
+
+    pub(super) fn allow_results_before_fault(mut self, registers: RegisterSet<C>) -> Self {
+        self.writable_before_fault = registers;
+        self
     }
 
     pub(super) fn occupied(&self) -> RegisterSet<C> {
@@ -228,10 +235,9 @@ impl<C: AllocClass> RegisterFile<C> {
         active: ActiveValue,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
-        let pending_same_source_fault = state.current_source_has_pending_fault()
-            && !state.current_result_is_static_read(active.value);
-        if !pending_same_source_fault
-            && let Some(register) = self.preferred_register(state, active.value)
+        let fault_requires_old_state = state.fault_requires_old_state(active.value);
+        if let Some(register) = self.preferred_register(state, active.value)
+            && (!fault_requires_old_state || self.writable_before_fault.contains(register))
         {
             if self.register_is_free_for(register, active.value) {
                 self.assign(state, active, register);
@@ -243,7 +249,7 @@ impl<C: AllocClass> RegisterFile<C> {
                 return Ok(());
             }
         }
-        if let Some(register) = self.coalesced_register(state, active, pending_same_source_fault) {
+        if let Some(register) = self.coalesced_register(state, active, fault_requires_old_state) {
             self.assign(state, active, register);
             return Ok(());
         }
@@ -479,10 +485,10 @@ impl<C: AllocClass> RegisterFile<C> {
         &self,
         state: &AllocationState<'_>,
         active: ActiveValue,
-        pending_fault: bool,
+        fault_requires_old_state: bool,
     ) -> Option<Register<C>> {
         let input = self.coalesced_input(state, active)?;
-        if pending_fault && !input.fault_safe {
+        if fault_requires_old_state && !input.fault_safe {
             return None;
         }
         let register = state.current_locations[input.value.index()]
