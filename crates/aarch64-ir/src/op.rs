@@ -1805,6 +1805,12 @@ aarch64_ir_macros::define_ops! {
     Add(lhs, rhs) -> (value);
 
     #[pure]
+    #[coalesce(value: base)]
+    #[typevar(T: I8 | I16 | I32 | I64)]
+    #[aux(offset: u64)]
+    AddConstant(base: T) -> (value: T);
+
+    #[pure]
     #[coalesce(value: lhs)]
     #[aux(shift: crate::Shift)]
     AddShift(lhs, rhs) -> (value);

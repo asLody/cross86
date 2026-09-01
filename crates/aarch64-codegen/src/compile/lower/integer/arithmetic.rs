@@ -355,6 +355,47 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(dst, spill)
     }
 
+    pub(in crate::compile::lower) fn add_constant(
+        &mut self,
+        result: ValueId,
+        base: ValueId,
+    ) -> Result<(), CompileError> {
+        let ty = self.value_type(result)?;
+        let width = width(ty)?;
+        let (dst, spill) = self.output(result)?;
+        let base = self.input(base, width)?;
+        let offset = self.aux() as i64;
+        if offset == 0 {
+            emit_move(self.writer(), width, dst, base)?;
+        } else if let Some((op, offset)) = AluOp::Add.select_immediate(width, offset) {
+            emit_binary(
+                self.writer(),
+                op,
+                width,
+                dst,
+                base,
+                Operand::Immediate(offset),
+            )?;
+        } else {
+            let constant = if dst == base {
+                self.scratch.take()?
+            } else {
+                dst
+            };
+            emit_constant(self.writer(), width, constant, offset)?;
+            emit_binary(
+                self.writer(),
+                AluOp::Add,
+                width,
+                dst,
+                base,
+                Operand::Register(constant),
+            )?;
+        }
+        canonicalize(self.writer(), dst, width, ty)?;
+        self.finish(dst, spill)
+    }
+
     pub(in crate::compile::lower) fn native_binary(
         &mut self,
         op: AluOp,

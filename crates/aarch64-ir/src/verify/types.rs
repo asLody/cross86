@@ -69,6 +69,10 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 let ty = operand_types(0);
                 ty == operand_types(1) && ty == result_types(0) && ty.is_some_and(Type::is_integer)
             }
+            Opcode::AddConstant => {
+                operand_types(0) == result_types(0)
+                    && operand_types(0).is_some_and(Type::is_integer)
+            }
             Opcode::Crc32 => matches!(
                 (AccessSize::decode(instruction.aux()), operand_types(1)),
                 (Some(AccessSize::Byte), Some(Type::I8))

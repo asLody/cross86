@@ -1,4 +1,5 @@
 mod alignment_checks;
+mod constant_offsets;
 mod dead_flags;
 mod dead_state;
 mod extract_bits;
@@ -21,6 +22,7 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
     dead_flags::eliminate(superblock, pool, forward, precise_fault_flags);
     extract_bits::combine(superblock);
     dead_state::eliminate(superblock, pool, forward);
+    constant_offsets::combine(superblock);
 }
 
 fn has_only_forward_edges(superblock: &SuperBlock) -> bool {
