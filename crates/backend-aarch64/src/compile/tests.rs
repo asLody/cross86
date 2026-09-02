@@ -4051,6 +4051,32 @@ fn post_fault_flag_producers_claim_their_fixed_homes() {
     );
 }
 
+#[test]
+fn relaxed_rmw_flags_avoid_fixed_home_copies() {
+    let bytes = &[
+        0x83, 0x6f, 0x08, 0x01, // sub dword ptr [rdi+8],1
+        0x75, 0x20, // jne outside the supplied window
+    ];
+    let relaxed = compile(bytes);
+    let precise = compile_precise_fault_flags(bytes);
+    const MOV_REGISTER_MASK: u32 = 0xffe0_ffe0;
+    const MOV_W_REGISTER: u32 = 0x2a00_03e0;
+    let flag_registers = [JIT_ABI.flags.pf, JIT_ABI.flags.af];
+    let flag_home_copies = |output: &super::output::Aarch64CompileOutput| {
+        output
+            .code_words()
+            .iter()
+            .filter(|word| {
+                **word & MOV_REGISTER_MASK == MOV_W_REGISTER
+                    && flag_registers.contains(&((**word & 0x1f) as u8))
+            })
+            .count()
+    };
+
+    assert_eq!(flag_home_copies(&relaxed), 0);
+    assert_eq!(flag_home_copies(&precise), 2);
+}
+
 fn assert_live_wide_result_avoids_flag_homes(
     bytes: &[u8],
     constraints: RegisterConstraints,

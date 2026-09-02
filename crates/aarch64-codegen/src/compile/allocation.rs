@@ -763,6 +763,7 @@ struct AllocationState<'a> {
     spill_bytes: &'a mut u32,
     preferences: &'a [Option<StaticRegister>],
     static_accesses: &'a mut [Option<StaticAccess>],
+    fault_flag_gprs: RegisterSet<GprClass>,
 }
 
 const HAS_LOWERING_USE: u32 = 1 << 31;
@@ -802,6 +803,17 @@ impl AllocationState<'_> {
             _ => None,
         };
         actual == Some(expected)
+    }
+
+    fn allows_fault_flag_preference(&self, value: ValueId) -> bool {
+        self.preferences
+            .get(value.index())
+            .copied()
+            .flatten()
+            .is_some_and(|register| match register {
+                StaticRegister::Gpr(register) => self.fault_flag_gprs.contains(register),
+                StaticRegister::Vector(_) => false,
+            })
     }
 
     fn assign(&mut self, value: ValueId, location: Location) {
@@ -1078,6 +1090,13 @@ impl<'a> BlockAllocator<'a> {
                 spill_bytes,
                 preferences,
                 static_accesses,
+                fault_flag_gprs: if config.precise_fault_flags {
+                    RegisterSet::EMPTY
+                } else {
+                    RegisterSet::EMPTY
+                        .with(config.flags().pf())
+                        .with(config.flags().af())
+                },
             },
             gprs: RegisterFile::new(fixed_gprs, config),
             vectors: RegisterFile::new(fixed_vectors, config),

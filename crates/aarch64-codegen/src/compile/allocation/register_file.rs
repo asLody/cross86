@@ -223,7 +223,8 @@ impl<C: AllocClass> RegisterFile<C> {
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
         let pending_same_source_fault = state.current_source_has_pending_fault()
-            && !state.current_result_is_static_read(active.value);
+            && !state.current_result_is_static_read(active.value)
+            && !state.allows_fault_flag_preference(active.value);
         if !pending_same_source_fault
             && let Some(register) = self.preferred_register(state, active.value)
         {

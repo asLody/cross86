@@ -251,10 +251,137 @@ impl OperandInfo {
                 }
             }
         }
+        if !precise_fault_flags {
+            prefer_rmw_flag_values(
+                superblock,
+                representatives,
+                layout,
+                bindings,
+                &mut info.preferences,
+            )?;
+        }
         pool.give_positions(last_inputs);
         pool.give_positions(next_uses);
         Ok(info)
     }
+}
+
+fn prefer_rmw_flag_values<B: StateBindings>(
+    superblock: &SuperBlock,
+    representatives: &[ValueId],
+    layout: &Layout,
+    bindings: &B,
+    preferences: &mut [Option<StaticRegister>],
+) -> Result<(), CompileError> {
+    for &block in layout.blocks() {
+        let (_, instructions) = layout
+            .instruction_slice(block)
+            .ok_or(CompileError::InvalidBlock(block))?;
+        for (store_index, &store) in instructions.iter().enumerate() {
+            let Some((value, stores_af)) = nearby_rmw_flag_value(
+                superblock,
+                representatives,
+                layout,
+                block,
+                instructions,
+                store_index,
+                store,
+            ) else {
+                continue;
+            };
+            if preferences[value.index()].is_some() {
+                continue;
+            }
+            let register = if stores_af {
+                bindings.flags().af()
+            } else {
+                bindings.flags().pf()
+            };
+            preferences[value.index()] = Some(StaticRegister::Gpr(register));
+        }
+    }
+    Ok(())
+}
+
+fn nearby_rmw_flag_value(
+    superblock: &SuperBlock,
+    representatives: &[ValueId],
+    layout: &Layout,
+    block: BlockId,
+    instructions: &[aarch64_ir::InstId],
+    store_index: usize,
+    store: aarch64_ir::InstId,
+) -> Option<(ValueId, bool)> {
+    let store_record = superblock.instruction(store)?;
+    let stores_af = match store_record.opcode() {
+        Opcode::StoreAf => true,
+        Opcode::StorePf => false,
+        _ => return None,
+    };
+    let value = superblock
+        .operands(store)?
+        .first()
+        .map(|value| representatives[value.index()])?;
+    let ValueDef::Instruction {
+        inst: definition, ..
+    } = superblock.value(value)?.definition()
+    else {
+        return None;
+    };
+    let definition_index = instructions[..store_index]
+        .iter()
+        .position(|&inst| inst == definition)?;
+    if store_index - definition_index > 4 {
+        return None;
+    }
+    let definition_opcode = superblock.instruction(definition)?.opcode();
+    if (stores_af && definition_opcode != Opcode::LoadMem)
+        || (!stores_af
+            && !matches!(
+                definition_opcode,
+                Opcode::AddWithFlags | Opcode::SubWithFlags | Opcode::AndWithFlags
+            ))
+    {
+        return None;
+    }
+    let source = store_record.source()?;
+    if !instructions[definition_index..=store_index]
+        .iter()
+        .all(|&inst| {
+            superblock.instruction(inst).is_some_and(|record| {
+                record.source() == Some(source) && rmw_flag_opcode(record.opcode())
+            })
+        })
+    {
+        return None;
+    }
+    let used_later = instructions[store_index + 1..].iter().any(|&inst| {
+        layout.machine_inputs(inst).is_some_and(|inputs| {
+            inputs
+                .iter()
+                .any(|input| representatives[input.value.index()] == value)
+        })
+    }) || layout.terminator_inputs(block).is_some_and(|inputs| {
+        inputs
+            .iter()
+            .any(|input| representatives[input.index()] == value)
+    });
+    (!used_later).then_some((value, stores_af))
+}
+
+const fn rmw_flag_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Nop
+            | Opcode::Immediate
+            | Opcode::LoadMem
+            | Opcode::StoreMem
+            | Opcode::AddWithFlags
+            | Opcode::SubWithFlags
+            | Opcode::AndWithFlags
+            | Opcode::StoreAf
+            | Opcode::StorePf
+    )
 }
 
 pub(super) struct InstructionOperands<'a> {
