@@ -3023,6 +3023,28 @@ fn vex_zero_reuses_the_low_vector_for_ymm_high_publication() {
 }
 
 #[test]
+fn loop_carried_ymm_zero_avoids_context_read() {
+    let output = compile(&[
+        0xc4, 0x41, 0x01, 0xef, 0xff, // vpxor xmm15,xmm15,xmm15
+        0xc5, 0xfe, 0x6f, 0x07, // vmovdqu ymm0,[rdi]
+        0xc5, 0x85, 0x74, 0xd0, // vpcmpeqb ymm2,ymm15,ymm0
+        0x85, 0xc9, // test ecx,ecx
+        0x75, 0xf4, // jne to vmovdqu
+        0xc3, // ret
+    ]);
+    const TBZ_OPERANDS: u32 = 0x7ffff;
+    let ymm15_status_test = enc::tbz(0, 15, 0, 0) & !TBZ_OPERANDS;
+
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .all(|word| *word & !TBZ_OPERANDS != ymm15_status_test),
+        "a loop-carried YMM zero should not read its context status"
+    );
+}
+
+#[test]
 fn pshufd_half_rotation_lowers_to_one_ext() {
     let output = compile(&[
         0x66, 0x0f, 0x70, 0xc1, 0x4e, // pshufd xmm0,xmm1,0x4e

@@ -533,6 +533,14 @@ impl GuestState {
         if let Some(value) = self.ymm_high[index] {
             return Ok(value);
         }
+        if self.ymm_high_is_zero(index) {
+            let source = self
+                .source
+                .ok_or(LiftError::StateInvariant(StateSlot::YmmHigh(view.index())))?;
+            let value = self.zero_vector(block, source)?;
+            self.ymm_high[index] = Some(value);
+            return Ok(value);
+        }
         let value = self.read_state(block, StateSlot::YmmHigh(view.index()))?;
         self.ymm_high[index] = Some(value);
         Ok(value)

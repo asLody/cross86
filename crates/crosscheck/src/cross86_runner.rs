@@ -2842,6 +2842,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn loop_carried_vex_zero_matches_architectural_state() {
+        let _guard = cross86_test_guard();
+        let mem_base = crate::generate::TEST_MEM_BASE_X64;
+        let code = [
+            0xc4, 0x41, 0x01, 0xef, 0xff, // vpxor xmm15,xmm15,xmm15
+            0xc5, 0xfe, 0x6f, 0x07, // vmovdqu ymm0,[rdi]
+            0xc5, 0x85, 0x74, 0xd0, // vpcmpeqb ymm2,ymm15,ymm0
+            0x85, 0xc9, // test ecx,ecx
+            0x75, 0xf4, // jne to vmovdqu
+            0x90, // nop
+        ];
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base,
+            mem_len: 0x2000,
+            mem_layout: MemoryLayout::ReadWrite,
+            ..TestRequest::default()
+        };
+        request.gpr[4] = guest_rsp(request.guest_mode);
+        request.gpr[7] = mem_base + 0x100;
+        request.ymm_hi[15] = [0xa5; 16];
+        request.mem_init[0x100..0x120].fill(0xa5);
+        request.code_bytes[..code.len()].copy_from_slice(&code);
+        request.code_len = code.len() as u16;
+        for offset in [0, 5, 9, 13, 15, 17] {
+            request.instruction_starts[offset] = 1;
+        }
+
+        let response = run_cross86(&request).expect("cross86 execution must succeed");
+        assert!(!response.faulted);
+        assert_eq!(response.xmm[2], [0; 16]);
+        assert_eq!(response.ymm_hi[2], [0; 16]);
+    }
+
     fn assert_zero_count_double_shift_mem_cl_faults_without_modifying_memory(
         code_bytes: &[u8],
         width: usize,
