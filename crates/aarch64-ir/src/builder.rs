@@ -478,6 +478,15 @@ impl<'a> BlockBuilder<'a, Open> {
             return Ok(Some(value));
         }
 
+        if opcode == Opcode::VectorInsertElement
+            && let Some((base, input)) = binary()
+            && let Some((Opcode::VectorExtractElement, extract)) = self.defining_instruction(input)
+            && self.owner.superblock.instructions[extract].aux() == aux
+            && self.owner.superblock.operands(extract) == Some(&[base][..])
+        {
+            return Ok(Some(base));
+        }
+
         if matches!(opcode, Opcode::Add | Opcode::AddShift)
             && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
         {
@@ -1195,6 +1204,7 @@ const fn canonical_result_opcode(opcode: Opcode) -> bool {
         opcode,
         Opcode::Immediate
             | Opcode::VectorExtend
+            | Opcode::VectorInsertElement
             | Opcode::Copy
             | Opcode::ZeroExtend
             | Opcode::SignExtend
