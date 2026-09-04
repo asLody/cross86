@@ -61,13 +61,11 @@ impl LowerCtx<'_, '_, '_> {
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
         let (dst, spill) = self.output_vector(result)?;
-        let upper = self.vector_scratch.take()?;
         jit!(self.writer();
-            uabdl2 V(upper.index()).h8, V(lhs.index()).b16, V(rhs.index()).b16;
-            uabdl V(dst.index()).h8, V(lhs.index()).b8, V(rhs.index()).b8;
-            addv V(dst.index()).h[0], V(dst.index()).h8;
-            addv V(upper.index()).h[0], V(upper.index()).h8;
-            zip1 V(dst.index()).d2, V(dst.index()).d2, V(upper.index()).d2
+            uabd V(dst.index()).b16, V(lhs.index()).b16, V(rhs.index()).b16;
+            uaddlp V(dst.index()).h8, V(dst.index()).b16;
+            uaddlp V(dst.index()).s4, V(dst.index()).h8;
+            uaddlp V(dst.index()).d2, V(dst.index()).s4
         )?;
         self.finish_vector(dst, spill)
     }

@@ -1659,6 +1659,7 @@ fn emit_simd_or_fp(
         ("sshl", 3) if is_vreg(&ops[0]) => emit_vec_3same("sshl_vec", ops, w),
         ("ushl", 3) if is_vreg(&ops[0]) => emit_vec_3same("ushl_vec", ops, w),
         ("urhadd", 3) if is_vreg(&ops[0]) => emit_vec_3same("urhadd_vec", ops, w),
+        ("uabd", 3) if is_vreg(&ops[0]) => emit_vec_3same("uabd_vec", ops, w),
         ("mul", 3) if is_vreg(&ops[0]) => emit_vec_3same("mul_vec", ops, w),
 
         ("smull" | "smull2", 3) if is_vreg(&ops[0]) => emit_vec_3diff(m, ops, w),
@@ -1673,6 +1674,7 @@ fn emit_simd_or_fp(
         ("rev64", 2) if is_vreg(&ops[0]) => emit_vec_2misc("rev64_vec", ops, w),
         ("rev32", 2) if is_vreg(&ops[0]) => emit_vec_2misc("rev32_vec", ops, w),
         ("saddlp", 2) if is_vreg(&ops[0]) => emit_vec_2misc("saddlp_vec", ops, w),
+        ("uaddlp", 2) if is_vreg(&ops[0]) => emit_vec_2misc("uaddlp_vec", ops, w),
         ("sqxtn" | "sqxtn2", 2) if is_vreg(&ops[0]) => emit_vec_narrow("sqxtn_vec", m, ops, w),
         ("sqxtun" | "sqxtun2", 2) if is_vreg(&ops[0]) => emit_vec_narrow("sqxtun_vec", m, ops, w),
         ("uqxtn" | "uqxtn2", 2) if is_vreg(&ops[0]) => emit_vec_narrow("uqxtn_vec", m, ops, w),
@@ -2099,7 +2101,7 @@ fn emit_pmull(m: &str, ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
 }
 
 fn emit_vec_2misc(func: &str, ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
-    let (q, size) = if func == "saddlp_vec" {
+    let (q, size) = if matches!(func, "saddlp_vec" | "uaddlp_vec") {
         vec_q_size(&ops[1])?
     } else {
         vec_q_size(&ops[0])?

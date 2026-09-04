@@ -1286,6 +1286,11 @@ pub fn urhadd_vec(q: u32, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline(always)]
+pub fn uabd_vec(q: u32, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    simd_3same(q, 1, size, 0b01110, rm, rn, rd)
+}
+
+#[inline(always)]
 pub fn mul_vec(q: u32, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     simd_3same(q, 0, size, 0b10011, rm, rn, rd)
 }
@@ -1375,6 +1380,11 @@ pub fn rev32_vec(q: u32, size: u32, rd: u32, rn: u32) -> u32 {
 #[inline(always)]
 pub fn saddlp_vec(q: u32, size: u32, rd: u32, rn: u32) -> u32 {
     simd_2misc(q, 0, size, 0b00010, rn, rd)
+}
+
+#[inline(always)]
+pub fn uaddlp_vec(q: u32, size: u32, rd: u32, rn: u32) -> u32 {
+    simd_2misc(q, 1, size, 0b00010, rn, rd)
 }
 
 #[inline(always)]
@@ -2216,6 +2226,14 @@ mod tests {
     #[test]
     fn rev32_vec_encodes_halfword_elements_correctly() {
         assert_eq!(rev32_vec(1, 1, 0, 1), 0x6E60_0820);
+    }
+
+    #[test]
+    fn byte_sad_reduction_matches_gnu_assembler() {
+        assert_eq!(uabd_vec(1, 0, 0, 1, 2), 0x6E22_7420);
+        assert_eq!(uaddlp_vec(1, 0, 0, 0), 0x6E20_2800);
+        assert_eq!(uaddlp_vec(1, 1, 0, 0), 0x6E60_2800);
+        assert_eq!(uaddlp_vec(1, 2, 0, 0), 0x6EA0_2800);
     }
 
     #[test]
