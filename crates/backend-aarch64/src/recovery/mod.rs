@@ -14,6 +14,13 @@ use runtime::context::GuestContext;
 
 pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CallReturnSite {
+    pub transfer_word_offset: u32,
+    pub word_offset: u32,
+    pub guest_ip: u64,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryMetadata {
     pub code_len_bytes: u32,
@@ -29,6 +36,7 @@ pub(crate) struct RecoveryMetadata {
     pub flag_recipes: RecoveryList<CompiledFlags>,
     pub recovery_immediates: RecoveryList<RecoveryImmediate>,
     pub source_map: CompiledSourceMap,
+    pub call_returns: Box<[CallReturnSite]>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -51,7 +59,18 @@ impl RecoveryMetadata {
         flag_recipes: &mut alloc::vec::Vec<CompiledFlags>,
         recovery_immediates: &mut alloc::vec::Vec<RecoveryImmediate>,
         source_map: &mut CompiledSourceMap,
+        call_returns: &[CallReturnSite],
     ) -> Option<Self> {
+        if call_returns
+            .windows(2)
+            .any(|sites| sites[0].word_offset >= sites[1].transfer_word_offset)
+            || call_returns.iter().any(|site| {
+                site.transfer_word_offset > site.word_offset
+                    || u64::from(site.word_offset) * 4 >= u64::from(header.code_len_bytes)
+            })
+        {
+            return None;
+        }
         let faults = faults
             .iter()
             .copied()
@@ -73,6 +92,7 @@ impl RecoveryMetadata {
             flag_recipes: RecoveryList::from(core::mem::take(flag_recipes)),
             recovery_immediates: RecoveryList::from(core::mem::take(recovery_immediates)),
             source_map: core::mem::take(source_map),
+            call_returns: call_returns.to_vec().into_boxed_slice(),
         })
     }
 }
@@ -253,6 +273,41 @@ impl RecoveryBlock {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<SignalSite>, RecoveryError> {
+        if let Some(word) = host_pc
+            .checked_sub(self.host_start)
+            .filter(|offset| offset & 3 == 0)
+            .and_then(|offset| u32::try_from(offset / 4).ok())
+            && let Some(site) = self.metadata.call_returns.get(
+                self.metadata
+                    .call_returns
+                    .partition_point(|site| site.word_offset < word),
+            )
+            && word >= site.transfer_word_offset
+        {
+            if word != site.word_offset {
+                // ABI transfer instructions can already have closed the spill frame.
+                // Defer recovery until a guest boundary rather than reuse stale recipes.
+                return Ok(None);
+            }
+            // Callee returns arrive with static ABI state and no caller spill frame.
+            RecoveryReader {
+                machine,
+                immediates: &self.metadata.recovery_immediates,
+            }
+            .apply(
+                CompiledFlags::Native {
+                    carry_inverted: true,
+                },
+                None,
+                &[],
+                context,
+            )?;
+            context.rip = site.guest_ip;
+            return Ok(Some(SignalSite {
+                frame_bytes: 0,
+                host_return: self.host_return + u64::from(self.frame_bytes).div_ceil(4095) * 4,
+            }));
+        }
         if host_pc < self.body_start || host_pc >= self.host_return {
             return Ok(None);
         }

@@ -31,6 +31,7 @@ use runtime::ret_cache::{
 
 use crate::config::{HostFeatures, RegisterConstraints};
 use crate::link::PendingLink;
+use crate::recovery::CallReturnSite;
 use crate::shared::abi::JIT_ABI;
 use crate::shared::error::BackendError;
 
@@ -71,7 +72,7 @@ const INLINE_CACHE_PATCH_WORDS: u8 = 7;
 // ARM64EC keeps dynamic calls on the cold ABI path; only its redirect branch
 // occupies the body. Other targets retain room for the inline cache and call.
 const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 1 } else { 11 };
-const INLINE_DIRECT_CALL_PATCH_WORDS: u8 = 3;
+const INLINE_DIRECT_CALL_PATCH_WORDS: u8 = 4;
 const INLINE_RETURN_PATCH_WORDS: u8 = 5;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
@@ -130,6 +131,7 @@ struct ExitEmitter<'a> {
     code_start: usize,
     callret_stack: CallRetStackMode,
     pending_links: Vec<PendingLink>,
+    call_returns: &'a mut Vec<CallReturnSite>,
     link_miss_stub: Option<usize>,
     return_stubs: [Option<usize>; 32],
     address_relocations: &'a mut AddressRelocations,
@@ -420,6 +422,7 @@ impl<'a> ExitEmitter<'a> {
         exit: CompiledExit,
         native_target: Option<u64>,
     ) -> Result<(), BackendError> {
+        let transfer_start = self.words.len();
         emit_exit_prefix(self.words, self.frame);
         let return_address = exit.return_address().ok_or(BackendError::ExitSite {
             word_offset: exit.word_offset(),
@@ -437,23 +440,36 @@ impl<'a> ExitEmitter<'a> {
             self.callret_stack,
         )?;
 
-        if let Some(target) = native_target {
+        let landing = if let Some(target) = native_target {
             self.address_relocations
                 .emit(self.words, TRANSFER_VALUE, target)?;
             self.words.push(enc::movz(1, 30, 1, 0));
             emit_shared_tail(self.words, GuestContextLayout::JIT_NATIVE_EXIT_ENTRY)?;
+            None
         } else {
             match exit.target() {
-                CompiledExitTarget::Guest(_) => self.pending_links.push(emit_link(
-                    self.words,
-                    exit,
-                    self.decoded,
-                    None,
-                    &mut self.link_miss_stub,
-                    self.code_start,
-                )?),
+                CompiledExitTarget::Guest(_) => {
+                    let call = self.words.len();
+                    self.words.push(enc::bl(1));
+                    self.words.push(enc::b(0));
+                    self.pending_links.push(emit_link(
+                        self.words,
+                        exit,
+                        self.decoded,
+                        Some(call),
+                        &mut self.link_miss_stub,
+                        self.code_start,
+                    )?);
+                    Some(call + 1)
+                }
                 CompiledExitTarget::Register(_) => {
+                    // The lookup tail-transfers to either guest code or the
+                    // runtime, so seed the return predictor before entering it.
+                    let call = self.words.len();
+                    self.words.push(enc::bl(2));
+                    self.words.push(enc::b(0));
                     emit_cache(self.words, exit, self.decoded, self.address_relocations)?;
+                    Some(call + 1)
                 }
                 CompiledExitTarget::None => {
                     return Err(BackendError::ExitSite {
@@ -461,18 +477,53 @@ impl<'a> ExitEmitter<'a> {
                     });
                 }
             }
-        }
+        };
 
-        let continuation = continuation_target(
-            self.words,
-            &mut self.pending_links,
-            &mut self.link_miss_stub,
-            return_rip,
-            self.block_entries,
-            self.code_start,
-        )?;
+        let continuation = if let Some(landing) = landing {
+            self.patch_continuation(return_rip, transfer_start, landing)?;
+            landing
+        } else {
+            continuation_target(
+                self.words,
+                &mut self.pending_links,
+                &mut self.link_miss_stub,
+                return_rip,
+                self.block_entries,
+                self.code_start,
+            )?
+        };
         self.words[return_adr] =
             enc::adr(TRANSFER_VALUE.into(), adr_delta(return_adr, continuation)?);
+        Ok(())
+    }
+
+    fn patch_continuation(
+        &mut self,
+        return_rip: u64,
+        transfer_start: usize,
+        site: usize,
+    ) -> Result<(), BackendError> {
+        if let Some(target) = self
+            .block_entries
+            .iter()
+            .find(|entry| entry.guest_rip == return_rip)
+            .and_then(|entry| entry.linked)
+        {
+            self.words[site] = enc::b(branch_delta(site, target)?);
+        } else {
+            self.pending_links.push(emit_continuation(
+                self.words,
+                &mut self.link_miss_stub,
+                return_rip,
+                self.code_start,
+                Some(site),
+            )?);
+        }
+        self.call_returns.push(CallReturnSite {
+            transfer_word_offset: published_byte_offset(self.code_start, transfer_start)? / 4,
+            word_offset: published_byte_offset(self.code_start, site)? / 4,
+            guest_ip: return_rip,
+        });
         Ok(())
     }
 
@@ -500,7 +551,7 @@ impl<'a> ExitEmitter<'a> {
         ));
         let mismatch = self.words.len();
         self.words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
-        self.words.push(enc::br(TRANSFER_VALUE.into()));
+        self.words.push(enc::ret(TRANSFER_VALUE.into()));
         let fallback = self.words.len();
         self.words[empty] = enc::cbz(1, TRANSFER_VALUE.into(), branch19_delta(empty, fallback)?);
         self.words[mismatch] =
@@ -592,7 +643,7 @@ impl<'a> ExitEmitter<'a> {
         }
         let mismatch = hot.len;
         if !hot.push(enc::cbnz(1, ABI_SCRATCH.into(), 0))
-            || !hot.push(enc::br(TRANSFER_VALUE.into()))
+            || !hot.push(enc::ret(TRANSFER_VALUE.into()))
         {
             return Ok(false);
         }
@@ -668,31 +719,13 @@ impl<'a> ExitEmitter<'a> {
                 -CALLRET_STEP,
             ))
             || !hot.push(enc::bl(1))
+            || !hot.push(enc::b(0))
             || hot.len > patch_words
         {
             return Ok(false);
         }
-        let call = hot.len - 1;
-        let expected_continuation = self
-            .block_entries
-            .iter()
-            .find(|entry| entry.guest_rip == return_rip)
-            .and_then(|entry| entry.linked)
-            .unwrap_or(self.words.len());
-        let Ok(return_delta) = adr_delta(patch_start + return_adr, expected_continuation) else {
-            return Ok(false);
-        };
-        // Check the address range before adding cold code or changing the body.
-        let link_index = self.pending_links.len();
-        let continuation = continuation_target(
-            self.words,
-            &mut self.pending_links,
-            &mut self.link_miss_stub,
-            return_rip,
-            self.block_entries,
-            self.code_start,
-        )?;
-        debug_assert_eq!(continuation, expected_continuation);
+        let call = hot.len - 2;
+        let landing = call + 1;
         let link = emit_link(
             self.words,
             exit,
@@ -702,8 +735,16 @@ impl<'a> ExitEmitter<'a> {
             self.code_start,
         )?;
         hot.set(call, link.fallback_word);
-        self.pending_links.insert(link_index, link);
-        hot.set(return_adr, enc::adr(TRANSFER_VALUE.into(), return_delta));
+        self.pending_links.push(link);
+        self.patch_continuation(return_rip, patch_start, patch_start + landing)?;
+        hot.set(landing, self.words[patch_start + landing]);
+        hot.set(
+            return_adr,
+            enc::adr(
+                TRANSFER_VALUE.into(),
+                adr_delta(patch_start + return_adr, patch_start + landing)?,
+            ),
+        );
         install_inline_patch(self.words, patch_start, patch_end, &hot)
     }
 
@@ -744,6 +785,7 @@ impl<'a> ExitEmitter<'a> {
                 -CALLRET_STEP,
             ))
             || !hot.push(enc::blr(ABI_SCRATCH.into()))
+            || !hot.push(enc::b(0))
         {
             return Ok(false);
         }
@@ -751,14 +793,9 @@ impl<'a> ExitEmitter<'a> {
             return Ok(false);
         }
 
-        let continuation = continuation_target(
-            self.words,
-            &mut self.pending_links,
-            &mut self.link_miss_stub,
-            return_rip,
-            self.block_entries,
-            self.code_start,
-        )?;
+        let landing = hot.len - 1;
+        self.patch_continuation(return_rip, patch_start, patch_start + landing)?;
+        hot.set(landing, self.words[patch_start + landing]);
         let second = self.words.len();
         let second_miss = emit_second_cache_lookup(self.words, target)?;
         let to_call = self.words.len();
@@ -793,7 +830,7 @@ impl<'a> ExitEmitter<'a> {
             call,
             enc::adr(
                 CACHE_ADDR.into(),
-                adr_delta(patch_start + call, continuation)?,
+                adr_delta(patch_start + call, patch_start + landing)?,
             ),
         );
         install_inline_patch(self.words, patch_start, patch_end, &hot)
@@ -1386,6 +1423,7 @@ impl RuntimeAbi {
                 guest_address_slots,
             )?;
         }
+        let mut call_returns = Vec::new();
         let pending_links = ExitEmitter {
             words: &mut words,
             decoded,
@@ -1397,11 +1435,13 @@ impl RuntimeAbi {
             code_start: code_word_offset,
             callret_stack: CallRetStackMode::from_guard_pages(callret_guard_pages),
             pending_links: Vec::new(),
+            call_returns: &mut call_returns,
             link_miss_stub: None,
             return_stubs: [None; 32],
             address_relocations: &mut address_relocations,
         }
         .emit_all(&exits, request.single_instruction)?;
+        call_returns.sort_unstable_by_key(|site| site.word_offset);
         let tso_patches = emit_tso_fallbacks(
             &mut words,
             body_start,
@@ -1492,6 +1532,7 @@ impl RuntimeAbi {
             flag_recipes,
             recovery_immediates,
             source_map,
+            call_returns,
             pending_links,
             guest_address_relocations: address_relocations.entries,
             template_address_relocations: address_relocations.template_entries,
@@ -2112,9 +2153,13 @@ fn emit_continuation(
     link_miss_stub: &mut Option<usize>,
     return_rip: u64,
     code_start: usize,
+    direct_patch: Option<usize>,
 ) -> Result<PendingLink, BackendError> {
-    let patch = words.len();
-    words.push(enc::bl(1));
+    let patch = direct_patch.unwrap_or_else(|| {
+        let patch = words.len();
+        words.push(enc::bl(1));
+        patch
+    });
     let miss = shared_link_miss(words, link_miss_stub)?;
     words[patch] = enc::bl(branch_delta(patch, miss)?);
     let fallback_word = words[patch];
@@ -2152,6 +2197,7 @@ fn continuation_target(
         link_miss_stub,
         return_rip,
         code_start,
+        None,
     )?);
     Ok(target)
 }

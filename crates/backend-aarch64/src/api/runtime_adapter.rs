@@ -242,6 +242,7 @@ fn publish_exceptions(
         &mut output.flag_recipes,
         &mut output.recovery_immediates,
         &mut output.source_map,
+        &output.call_returns,
     ) else {
         return;
     };

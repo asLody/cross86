@@ -632,6 +632,7 @@ fn short_return_template_matches_full_compile_after_move() {
     assert_eq!(cached.faults, expected.faults);
     assert_eq!(cached.statepoints, expected.statepoints);
     assert_eq!(cached.source_map, expected.source_map);
+    assert_eq!(cached.call_returns, expected.call_returns);
     assert_eq!(cached.pending_links, expected.pending_links);
 }
 
@@ -1886,7 +1887,7 @@ fn return_uses_inline_shadow_stack_fast_path() {
         enc::sub_shifted(1, scratch, scratch, target, 0, 0)
     );
     assert_eq!(words[4] & 0xff00_001f, enc::cbnz(1, scratch, 0));
-    assert_eq!(words[5], enc::br(transfer));
+    assert_eq!(words[5], enc::ret(transfer));
 
     let branch_target = |site: usize, word: u32| {
         let delta = ((word as i32) << 8) >> 13;
@@ -3663,6 +3664,50 @@ fn indirect_call_publishes_its_continuation() {
 }
 
 #[test]
+fn call_return_addresses_follow_the_host_call() {
+    for guarded in [false, true] {
+        for indirect in [false, true] {
+            let bytes: &[u8] = if indirect {
+                &[0xff, 0xd0]
+            } else {
+                &[0xe8, 0x7b, 0, 0, 0]
+            };
+            let mut options = TranslationOptions::default();
+            options.runtime_capabilities.callret_guard_pages = guarded;
+            let output = compile_with(
+                bytes,
+                CompileRequest::new(0x1000),
+                HostFeatures::empty(),
+                options,
+            );
+            let continuation = output
+                .pending_links
+                .iter()
+                .find(|link| link.exit_tag == runtime::execution::ExitTag::Fallthrough)
+                .expect("external continuation must remain linkable");
+            let landing = continuation.site_offset as usize / 4;
+            let words = output.code_words();
+            assert!(
+                words[landing - 1] & 0xfc00_0000 == enc::bl(0)
+                    || words[landing - 1] == enc::blr(JIT_ABI.runtime.resolver_scratch.into())
+            );
+            let register = if indirect && guarded && !cfg!(target_arch = "arm64ec") {
+                JIT_ABI.runtime.cache_address
+            } else {
+                JIT_ABI.runtime.transfer
+            };
+            let address = (0..landing)
+                .rfind(|&index| words[index] & 0x9f00_001f == enc::adr(register.into(), 0))
+                .expect("software return address must be computed before the call");
+            assert_eq!(
+                words[address],
+                enc::adr(register.into(), ((landing - address) * 4) as i32)
+            );
+        }
+    }
+}
+
+#[test]
 fn overlapping_indirect_call_thunks_do_not_decode_misaligned_continuations() {
     let thunk = [0x41, 0xff, 0x15, 0, 0, 0, 0, 0];
     let bytes = thunk.repeat(4);
@@ -3986,6 +4031,67 @@ fn published_fault_recovers_canonical_guest_state() {
             .unwrap_or_else(|error| panic!("lookup must remain valid: {error:?}")),
         None
     );
+}
+
+#[test]
+fn call_return_signal_uses_the_callee_state() {
+    for guarded in [false, true] {
+        let mut options = precise_options();
+        options.runtime_capabilities.callret_guard_pages = guarded;
+        let mut output = compile_with(
+            &[
+                0xb8, 1, 0, 0, 0, // mov eax,1
+                0x83, 0xc0, 2, // add eax,2
+                0xe8, 0x73, 0, 0, 0, // call 0x1080
+            ],
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            options,
+        );
+        let site = output.call_returns[0];
+        let image_id = CodeImageId::new([0x35; CodeImageId::LEN]);
+        let image = CodeImage::new(image_id, 0x1000, 0x2000).unwrap();
+        let moved = CodeImage::new(image_id, 0x5000, 0x6000).unwrap();
+        let encoded = output.encode_cache_metadata(image).unwrap();
+        let decoded = super::output::Aarch64CompileOutput::decode_cache_metadata(
+            output.code_words().to_vec(),
+            &encoded,
+            moved,
+        )
+        .unwrap();
+        assert_eq!(decoded.call_returns[0].word_offset, site.word_offset);
+        assert_eq!(decoded.call_returns[0].guest_ip, 0x500d);
+        let entry = 0x20_0000;
+        let backend = Aarch64Backend::new(
+            HostFeatures::empty(),
+            options,
+            runtime::platform::native_platform(),
+        );
+        Backend::on_code_published(&backend, &mut output, entry);
+        let mut context = GuestContext::default();
+        assert!(
+            backend
+                .recover_signal(
+                    entry + u64::from(site.transfer_word_offset) * 4,
+                    &PinnedMachineState,
+                    &mut context,
+                )
+                .unwrap()
+                .is_none()
+        );
+        let restored = backend
+            .recover_signal(
+                entry + u64::from(site.word_offset) * 4,
+                &PinnedMachineState,
+                &mut context,
+            )
+            .unwrap()
+            .expect("call return must have a resumable state");
+        assert_eq!(context.rip, 0x100d);
+        assert_eq!(context.gpr[0], 7);
+        assert_eq!(context.arithmetic_flags & 1, 1);
+        assert_eq!(restored.frame_bytes, 0);
+    }
 }
 
 struct PinnedMachineState;

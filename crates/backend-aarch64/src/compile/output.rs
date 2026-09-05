@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exception::ExceptionMetadata;
 use crate::link::PendingLink;
+use crate::recovery::CallReturnSite;
 
 use super::atomic::AtomicSlowPath;
 use super::tso::TsoPatch;
@@ -43,6 +44,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) flag_recipes: Vec<CompiledFlags>,
     pub(crate) recovery_immediates: Vec<RecoveryImmediate>,
     pub(crate) source_map: CompiledSourceMap,
+    pub(crate) call_returns: Vec<CallReturnSite>,
     pub(crate) pending_links: Vec<PendingLink>,
     pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
     pub(crate) template_address_relocations: Vec<TemplateAddressRelocation>,
@@ -81,6 +83,7 @@ impl Aarch64CompileOutput {
             flag_recipes: core::mem::size_of_val(self.flag_recipes.as_slice()),
             immediates: core::mem::size_of_val(self.recovery_immediates.as_slice()),
             source_map: self.source_map_bytes(),
+            call_returns: core::mem::size_of_val(self.call_returns.as_slice()),
         }
     }
 
@@ -256,6 +259,9 @@ impl Aarch64CompileOutput {
         for entry in &self.source_map {
             validate_address(image, entry.guest_ip())?;
         }
+        for site in &self.call_returns {
+            validate_address(image, site.guest_ip)?;
+        }
         for link in &self.pending_links {
             validate_address(image, link.target_rip)?;
             validate_address(image, link.exit_rip)?;
@@ -297,6 +303,14 @@ impl Aarch64CompileOutput {
                 .statepoints
                 .iter()
                 .any(|statepoint| statepoint.word_offset() as usize >= self.code_words().len())
+            || self.call_returns.iter().any(|site| {
+                site.transfer_word_offset > site.word_offset
+                    || site.word_offset as usize >= self.code_words().len()
+            })
+            || self
+                .call_returns
+                .windows(2)
+                .any(|sites| sites[0].word_offset >= sites[1].transfer_word_offset)
         {
             return Err(CacheMetadataError::InvalidMetadata);
         }
@@ -350,6 +364,7 @@ struct CachedAarch64Output {
     flag_recipes: Vec<CompiledFlags>,
     recovery_immediates: Vec<RecoveryImmediate>,
     source_map: CompiledSourceMap,
+    call_returns: Vec<CallReturnSite>,
     pending_links: Vec<PendingLink>,
     code_version: Option<CodeVersion>,
 }
@@ -383,6 +398,7 @@ impl CachedAarch64Output {
             atomic_slow_paths: output.atomic_slow_paths.clone(),
             tso_patches: output.tso_patches.clone(),
             statepoints: output.statepoints.clone(),
+            call_returns: output.call_returns.clone(),
             recovery_values: published.map_or_else(
                 || output.recovery_values.clone(),
                 |metadata| metadata.recovery.recovery_values.to_vec(),
@@ -436,6 +452,9 @@ impl CachedAarch64Output {
             link.target_rip = rebase_address(link.target_rip, old_base, new_base)?;
             link.exit_rip = rebase_address(link.exit_rip, old_base, new_base)?;
         }
+        for site in &mut self.call_returns {
+            site.guest_ip = rebase_address(site.guest_ip, old_base, new_base)?;
+        }
         if self
             .code_version
             .as_mut()
@@ -477,6 +496,7 @@ impl CachedAarch64Output {
             flag_recipes: self.flag_recipes,
             recovery_immediates: self.recovery_immediates,
             source_map: self.source_map,
+            call_returns: self.call_returns,
             pending_links: self.pending_links,
             guest_address_relocations: Vec::new(),
             template_address_relocations: Vec::new(),
@@ -657,6 +677,7 @@ pub struct RecoveryMetadataSize {
     pub flag_recipes: usize,
     pub immediates: usize,
     pub source_map: usize,
+    pub call_returns: usize,
 }
 
 impl RecoveryMetadataSize {
@@ -670,6 +691,7 @@ impl RecoveryMetadataSize {
             .saturating_add(self.flag_recipes)
             .saturating_add(self.immediates)
             .saturating_add(self.source_map)
+            .saturating_add(self.call_returns)
     }
 }
 
