@@ -541,12 +541,17 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     && operand_types(1).is_some_and(Type::is_integer)
             }
             Opcode::ExtractBits => {
-                let ty = operand_types(0);
-                ty == result_types(0)
-                    && ty.is_some_and(Type::is_integer)
+                let input = operand_types(0);
+                let output = result_types(0);
+                input.is_some_and(Type::is_integer)
+                    && output.is_some_and(Type::is_integer)
                     && BitRange::decode(instruction.aux()).is_some_and(|range| {
-                        ty.and_then(Type::bit_width)
+                        input
+                            .and_then(Type::bit_width)
                             .is_some_and(|bits| u16::from(range.lsb() + range.bits()) <= bits)
+                            && output
+                                .and_then(Type::bit_width)
+                                .is_some_and(|bits| u16::from(range.bits()) <= bits)
                     })
             }
             Opcode::FunnelShiftLeft | Opcode::FunnelShiftRight => {

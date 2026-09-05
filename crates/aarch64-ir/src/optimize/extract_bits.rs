@@ -1,5 +1,5 @@
 use crate::op::AuxValue;
-use crate::{ArenaId, BitRange, InstId, Opcode, SuperBlock, ValueId};
+use crate::{ArenaId, BitRange, InstId, Opcode, SuperBlock, ValueDef, ValueId};
 
 pub(super) fn combine(superblock: &mut SuperBlock) {
     for index in 0..superblock.instructions.len() {
@@ -39,6 +39,7 @@ fn match_extract(
         return None;
     }
     let bits = u8::try_from(mask.count_ones()).ok()?;
+    let shifted = low_bits_input(superblock, shifted, bits)?;
     let (shift_inst, result) = superblock.defining_instruction(shifted)?;
     if result != 0 || superblock.instruction(shift_inst)?.opcode() != Opcode::ShiftRight {
         return None;
@@ -52,4 +53,89 @@ fn match_extract(
         return None;
     }
     Some((*input, BitRange::new(lsb, bits)?))
+}
+
+fn low_bits_input(superblock: &SuperBlock, mut value: ValueId, bits: u8) -> Option<ValueId> {
+    loop {
+        let record = superblock.value(value)?;
+        if u16::from(bits) > record.ty().bit_width()? {
+            return None;
+        }
+        let inst = match record.definition() {
+            ValueDef::Alias { value: input } => {
+                value = input;
+                continue;
+            }
+            ValueDef::Instruction { inst, result: 0 } => inst,
+            ValueDef::Instruction { .. } => return Some(value),
+        };
+        let instruction = superblock.instruction(inst)?;
+        let operands = superblock.operands(inst)?;
+        match instruction.opcode() {
+            Opcode::Copy | Opcode::Truncate | Opcode::ZeroExtend | Opcode::SignExtend => {
+                value = *operands.first()?;
+            }
+            Opcode::Extract if instruction.aux() == 0 => {
+                value = *operands.first()?;
+            }
+            Opcode::Insert => {
+                let [base, inserted] = operands else {
+                    return None;
+                };
+                let offset = instruction.aux().checked_mul(8)?;
+                // Follow only a single source of all bits selected by the mask.
+                if u64::from(bits) <= offset {
+                    value = *base;
+                } else if offset == 0
+                    && u16::from(bits) <= superblock.value(*inserted)?.ty().bit_width()?
+                {
+                    value = *inserted;
+                } else {
+                    return Some(value);
+                }
+            }
+            _ => return Some(value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        BitRange, ExitReason, ExitTarget, GuestMode, GuestSource, SuperBlockBuilder, Type,
+    };
+
+    #[test]
+    fn extraction_checks_source_and_destination_widths() {
+        for (input_type, output_type, lsb, bits, valid) in [
+            (Type::I8, Type::I32, 5, 2, true),
+            (Type::I16, Type::I64, 3, 5, true),
+            (Type::I64, Type::I32, 40, 16, true),
+            (Type::I32, Type::I64, 0, 32, true),
+            (Type::I64, Type::I8, 0, 16, false),
+            (Type::I8, Type::I32, 7, 2, false),
+        ] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let mut block = builder.block(builder.entry()).unwrap();
+            let input = block.immediate(source, input_type, 0).unwrap();
+            block
+                .extract_bits(
+                    source,
+                    input,
+                    output_type,
+                    BitRange::new(lsb, bits).unwrap(),
+                )
+                .unwrap();
+            let target = block.immediate(source, Type::I64, 0x2000).unwrap();
+            block
+                .exit(Some(source), ExitReason::Direct, ExitTarget::Value(target))
+                .unwrap();
+            assert_eq!(
+                builder.finish().is_ok(),
+                valid,
+                "{input_type:?} -> {output_type:?}, {lsb}:{bits}"
+            );
+        }
+    }
 }

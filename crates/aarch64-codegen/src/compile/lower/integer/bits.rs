@@ -7,8 +7,8 @@ use crate::{
 };
 
 use super::{
-    CompileError, LowerCtx, emit_extract, emit_insert, emit_move, emit_resize, has_zero_upper,
-    integer_bits, width, word_input,
+    CompileError, LowerCtx, Width, emit_extract, emit_insert, emit_move, emit_resize,
+    has_zero_upper, integer_bits, width, word_input,
 };
 
 impl LowerCtx<'_, '_, '_> {
@@ -17,8 +17,13 @@ impl LowerCtx<'_, '_, '_> {
         result: ValueId,
         input: ValueId,
     ) -> Result<(), CompileError> {
-        let ty = self.value_type(result)?;
-        let width = width(ty)?;
+        let width = match (
+            width(self.value_type(input)?)?,
+            width(self.value_type(result)?)?,
+        ) {
+            (Width::W32, Width::W32) => Width::W32,
+            _ => Width::X64,
+        };
         let range =
             BitRange::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let source = self.input(input, width)?;
