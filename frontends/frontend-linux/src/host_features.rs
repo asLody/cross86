@@ -41,7 +41,39 @@ const PR_SVE_VL_LEN_MASK: i32 = 0xffff;
 pub fn linux_host_features() -> HostFeatures {
     let hwcap = hostcalls::auxv_value(AT_HWCAP).unwrap_or(0);
     let hwcap2 = hostcalls::auxv_value(AT_HWCAP2).unwrap_or(0);
-    host_features_from_auxv(hwcap, hwcap2, sve_len_bits())
+    let features = host_features_from_auxv(hwcap, hwcap2, sve_len_bits());
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    let features = if features.contains(HostFeatures::RCPC2) {
+        features | linux_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR)
+    } else {
+        features
+    };
+    features
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn linux_cpu_tuning() -> Option<HostFeatures> {
+    let fd = hostcalls::open(
+        c"/proc/cpuinfo",
+        crate::abi::O_RDONLY | crate::abi::O_CLOEXEC,
+        0,
+    )
+    .ok()?;
+    let mut bytes = alloc::vec::Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match hostcalls::read(fd, &mut buffer) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(crate::abi::EINTR) => continue,
+            Err(_) => {
+                hostcalls::close_quietly(fd);
+                return None;
+            }
+        }
+    }
+    hostcalls::close_quietly(fd);
+    HostFeatures::cpu_tuning(core::str::from_utf8(&bytes).ok()?)
 }
 
 pub fn host_features_from_env(environment: &LinuxHostEnvironment) -> Result<HostFeatures, String> {

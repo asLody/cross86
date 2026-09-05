@@ -994,10 +994,14 @@ pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, Read
     if size > max_bytes {
         return Err(ReadFileError::TooLarge);
     }
-    let mut bytes = vec![0_u8; size];
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let length = u32::try_from(bytes.len() - offset).map_err(|_| ReadFileError::TooLarge)?;
+    // Files such as /proc/cpuinfo report size zero despite containing data.
+    let mut bytes = Vec::with_capacity(size);
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let length = max_bytes
+            .saturating_sub(bytes.len())
+            .saturating_add(1)
+            .min(buffer.len());
         let result = unsafe {
             NtReadFile(
                 handle.raw(),
@@ -1005,8 +1009,8 @@ pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, Read
                 ptr::null_mut(),
                 ptr::null_mut(),
                 &mut status,
-                bytes[offset..].as_mut_ptr().cast(),
-                length,
+                buffer.as_mut_ptr().cast(),
+                length as u32,
                 ptr::null(),
                 ptr::null(),
             )
@@ -1020,14 +1024,14 @@ pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, Read
         if status.information == 0 {
             break;
         }
-        if status.information > bytes.len() - offset {
+        if status.information > length {
             return Err(ReadFileError::NtStatus(STATUS_UNSUCCESSFUL));
         }
-        offset = offset
-            .checked_add(status.information)
-            .ok_or(ReadFileError::TooLarge)?;
+        if status.information > max_bytes - bytes.len() {
+            return Err(ReadFileError::TooLarge);
+        }
+        bytes.extend_from_slice(&buffer[..status.information]);
     }
-    bytes.truncate(offset);
     Ok(Some(bytes))
 }
 

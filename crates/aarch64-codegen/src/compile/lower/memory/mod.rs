@@ -1645,10 +1645,10 @@ impl LowerCtx<'_, '_, '_> {
         }
 
         let features = self.emitter.config.features;
-        let direct = features
-            .contains(Aarch64Features::RCPC2)
-            .then(|| address.rcpc2(size))
-            .flatten();
+        let direct = (features.contains(Aarch64Features::RCPC2)
+            && !features.contains(Aarch64Features::AVOID_LDAPUR))
+        .then(|| address.rcpc2(size))
+        .flatten();
         let fault = if let Some((base, offset)) = direct {
             let fault = self.position()?;
             size.acquire_unscaled(&mut self.emitter.writer, result, base, offset)?;

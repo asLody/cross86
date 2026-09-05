@@ -69,6 +69,7 @@ define_host_features! {
     FLOAT_EXCEPTIONS = 1 << 13;  // Host supports FP exception trapping via FPCR
     CACHE_MAINTENANCE = 1 << 17; // EL0 may execute DC CVAC/CIVAC
     NATIVE_RNG        = 1 << 18; // FEAT_RNDR code generation
+    AVOID_LDAPUR      = 1 << 36; // Acquire-load scheduling affected by Arm erratum 3877900
 
     // --- SVE features ---
     SVE128           = 1 << 14;  // FEAT_SVE2, VL >= 128
@@ -97,4 +98,91 @@ define_host_features! {
 impl HostFeatures {
     /// Features guaranteed by the minimum supported host CPU profile.
     pub const REQUIRED: Self = Self::LSE;
+
+    /// Code generation preferences for an Arm CPU implementer and part number.
+    #[must_use]
+    pub const fn for_cpu(implementer: u32, part: u32) -> Self {
+        // Arm erratum 3877900: LDAPUR uses stronger ordering on these cores.
+        // LDAPR is unaffected; RCPC2 stores can still use their immediate offset.
+        // Cortex-X3/X4/X925, Neoverse V2/V3AE/V3, and C1-Ultra/Premium.
+        if implementer == 0x41
+            && matches!(
+                part,
+                0xd4e | 0xd4f | 0xd82 | 0xd83 | 0xd84 | 0xd85 | 0xd8c | 0xd90
+            )
+        {
+            Self::AVOID_LDAPUR
+        } else {
+            Self::empty()
+        }
+    }
+
+    /// Reads CPU preferences from Linux CPU information, including mixed clusters.
+    /// Missing or incomplete CPU records return `None`, not an unaffected CPU.
+    #[must_use]
+    pub fn cpu_tuning(info: &str) -> Option<Self> {
+        let mut features = Self::empty();
+        let mut found = false;
+        for cpu in info.split("\n\n") {
+            let mut implementer = None;
+            let mut part = None;
+            let mut cpu_record = false;
+            for line in cpu.lines() {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let field = match name.trim() {
+                    "CPU implementer" => &mut implementer,
+                    "CPU part" => &mut part,
+                    "processor" => {
+                        cpu_record = true;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                cpu_record = true;
+                *field = value
+                    .trim()
+                    .strip_prefix("0x")
+                    .and_then(|value| u32::from_str_radix(value, 16).ok());
+            }
+            if cpu_record {
+                features |= Self::for_cpu(implementer?, part?);
+                found = true;
+            }
+        }
+        found.then_some(features)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostFeatures;
+
+    #[test]
+    fn cpu_tuning_checks_all_clusters_and_distinguishes_missing_data() {
+        let little = "processor : 0\nCPU implementer : 0x41\nCPU part : 0xd80\n";
+        let big = "processor : 7\nCPU implementer : 0x41\nCPU part : 0xd82\n";
+        assert_eq!(
+            HostFeatures::cpu_tuning(little),
+            Some(HostFeatures::empty())
+        );
+        assert_eq!(
+            HostFeatures::cpu_tuning(&alloc::format!("{little}\n{big}")),
+            Some(HostFeatures::AVOID_LDAPUR)
+        );
+        assert_eq!(
+            HostFeatures::cpu_tuning("CPU implementer : 0x61\nCPU part : 0xd82\n"),
+            Some(HostFeatures::empty())
+        );
+        assert_eq!(HostFeatures::cpu_tuning(""), None);
+        assert_eq!(
+            HostFeatures::cpu_tuning("CPU implementer : 0x41\nCPU part : invalid\n"),
+            None
+        );
+        assert_eq!(
+            HostFeatures::cpu_tuning(&alloc::format!("{little}\nprocessor : 7\n")),
+            None
+        );
+    }
 }

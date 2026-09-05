@@ -62,9 +62,9 @@ static PROCESS: Once<Process> = Once::new();
 
 pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
-        let features = host_features();
         let platform = ntdll::code_heap_platform();
         let is_wine = ntdll::uses_wine_synchronous_notifications();
+        let features = host_features(is_wine);
         let resolved =
             resolve_process_config(is_wine).unwrap_or_else(|error| failure::configuration(&error));
         let config = resolved.config;

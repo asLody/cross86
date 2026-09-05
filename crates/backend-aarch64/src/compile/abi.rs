@@ -1181,6 +1181,9 @@ impl RuntimeAbi {
         if features.contains(HostFeatures::RCPC2) {
             codegen_features = codegen_features.union(Aarch64Features::RCPC2);
         }
+        if features.contains(HostFeatures::AVOID_LDAPUR) {
+            codegen_features = codegen_features.union(Aarch64Features::AVOID_LDAPUR);
+        }
         if features.contains(HostFeatures::FRINTTS) {
             codegen_features = codegen_features.union(Aarch64Features::FRINTTS);
         }

@@ -157,6 +157,38 @@ fn compile_precise_fault_flags(bytes: &[u8]) -> super::output::Aarch64CompileOut
     )
 }
 
+#[test]
+fn cpu_tuning_avoids_unscaled_acquire_loads_but_keeps_release_stores() {
+    let bytes = [
+        0x48, 0x8b, 0x47, 0x08, // mov rax,[rdi+8]
+        0x48, 0x89, 0x46, 0x08, // mov [rsi+8],rax
+        0xc3,
+    ];
+    let operands = 0x3ff | (0x1ff << 12);
+    let load = enc::ldapur(3, 0, 0, 0) & !operands;
+    let store = enc::stlur(3, 0, 0, 0) & !operands;
+    for avoid in [false, true] {
+        let mut features = HostFeatures::RCPC | HostFeatures::RCPC2;
+        features.set(HostFeatures::AVOID_LDAPUR, avoid);
+        let output = compile_with(
+            &bytes,
+            CompileRequest::new(0x1000),
+            features,
+            TranslationOptions::default(),
+        );
+        let words = output.code_words();
+        assert_eq!(words.iter().any(|word| word & !operands == load), !avoid);
+        assert!(words.iter().any(|word| word & !operands == store));
+        if avoid {
+            assert!(
+                words
+                    .iter()
+                    .any(|word| word & !0x3ff == enc::ldapr(3, 0, 0))
+            );
+        }
+    }
+}
+
 fn performance_with_memory_fusion() -> TranslationOptions {
     performance_with_memory_fusion_enabled(true)
 }

@@ -130,7 +130,7 @@ impl ProcessorInfo {
     }
 }
 
-pub fn host_features() -> HostFeatures {
+pub fn host_features(is_wine: bool) -> HostFeatures {
     let mut features = windows_aarch64::host_features()
         | HostFeatures::AVX
         | HostFeatures::BMI1
@@ -140,7 +140,17 @@ pub fn host_features() -> HostFeatures {
     if unsafe { cross86_fp_exception_support() } != 0 {
         features |= HostFeatures::FLOAT_EXCEPTIONS;
     }
+    if is_wine && features.contains(HostFeatures::RCPC2) {
+        features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
+    }
     features
+}
+
+fn wine_cpu_tuning() -> Option<HostFeatures> {
+    // Wine's Unix namespace does not depend on a configured drive mapping.
+    let path: alloc::vec::Vec<u16> = r"\??\unix\proc\cpuinfo".encode_utf16().collect();
+    let bytes = crate::ntdll::read_file(&path, 1024 * 1024).ok()??;
+    HostFeatures::cpu_tuning(core::str::from_utf8(&bytes).ok()?)
 }
 
 const fn has(value: u32, bit: u32) -> bool {

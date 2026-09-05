@@ -577,6 +577,7 @@ impl Aarch64Features {
     pub const FP16: Self = Self(1 << 11);
     pub const FCMA: Self = Self(1 << 12);
     pub const WFXT: Self = Self(1 << 13);
+    pub const AVOID_LDAPUR: Self = Self(1 << 14);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
