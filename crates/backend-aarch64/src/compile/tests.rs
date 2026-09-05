@@ -2329,13 +2329,26 @@ fn performance_store_pairing_preserves_intervening_register_redefinition() {
         .expect("production compilation must succeed");
     let callback = rip + 0x410;
     let callback_words = [callback as u32, (callback >> 32) as u32];
-
-    assert!(
+    let inline_callback = (0..31).any(|register| {
+        let mut expected = [0_u32; 4];
+        let mut writer = aarch64_asm::CodeWriter::new(&mut expected);
+        writer
+            .emit_mov_imm(register, true, callback as i64)
+            .unwrap();
+        let count = writer.pos();
         output
             .code_words()
-            .windows(2)
-            .any(|words| words == callback_words),
-        "intervening RCX definition must remain in the literal pool"
+            .windows(count)
+            .any(|words| words == &expected[..count])
+    });
+
+    assert!(
+        inline_callback
+            || output
+                .code_words()
+                .windows(2)
+                .any(|words| words == callback_words),
+        "intervening RCX definition must retain its callback address"
     );
 }
 

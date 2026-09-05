@@ -248,6 +248,16 @@ impl<'a> CodeWriter<'a> {
         write_mov_imm(self, rd, sf64, immediate)
     }
 
+    /// Constructs an immediate in registers without reading the literal pool.
+    pub fn emit_mov_imm_inline(
+        &mut self,
+        rd: u8,
+        sf64: bool,
+        immediate: i64,
+    ) -> Result<(), AssembleError> {
+        write_mov_imm(self, rd, sf64, immediate)
+    }
+
     pub fn emit_mov_imm_one(
         &mut self,
         rd: u8,

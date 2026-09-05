@@ -152,12 +152,11 @@ impl LowerCtx<'_, '_, '_> {
                     guest_address: address,
                 });
         } else {
-            emit_constant(
-                &mut self.emitter.writer,
-                Width::X64,
-                register,
-                address as i64,
-            )?;
+            // Guest addresses feed memory accesses and control transfers;
+            // loading them from a pool adds a dependent data-cache access.
+            self.emitter
+                .writer
+                .emit_mov_imm_inline(register.index(), true, address as i64)?;
         }
         self.finish(register, spill)
     }
