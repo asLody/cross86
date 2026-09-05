@@ -2643,7 +2643,6 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
-    #[late_use(base, index)]
     #[aux(address: crate::MemoryOperand)]
     LoadMem(base, index) -> (value);
 
