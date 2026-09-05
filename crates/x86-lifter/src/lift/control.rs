@@ -40,6 +40,12 @@ impl LiftCtx<'_, '_> {
             let high_view = self.gpr(Register::EDX)?;
             let low = self.state.read_gpr(self.block, self.source, low_view)?;
             let high = self.state.read_gpr(self.block, self.source, high_view)?;
+            if signedness == Signedness::Unsigned && self.block.is_known_zero(high) {
+                // The quotient fits EAX when EDX is zero; division by zero
+                // remains an explicit fault check in the caller.
+                let low = self.block.truncate(self.source, low, Type::I32)?;
+                return Ok((low, None));
+            }
             let low = self.widen(low, low_view.ty(), Type::I64, Signedness::Unsigned)?;
             let dividend = self.block.insert(self.source, low, high, Type::I64, 4)?;
             return Ok((dividend, None));
@@ -211,11 +217,12 @@ impl LiftCtx<'_, '_> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return Ok(None);
         }
-        // Everything is computed in the widest type so the dividend fits.
-        let wide = Type::I64;
+        let (dividend, upper) = self.divide_dividend(bits, Type::I64, signedness)?;
+        let wide = self
+            .block
+            .value_type(dividend)
+            .ok_or(aarch64_ir::BuildError::InvalidValue(dividend))?;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
-
-        let (dividend, upper) = self.divide_dividend(bits, wide, signedness)?;
         let divisor_is_known_nonzero = self
             .block
             .immediate_value(divisor)
@@ -255,7 +262,7 @@ impl LiftCtx<'_, '_> {
                 (results[0], results[1], fault, false)
             };
 
-        if bits != 64 {
+        if bits != 64 && wide != divisor_ty {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }

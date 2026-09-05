@@ -2723,7 +2723,7 @@ fn cqo_idiv_omits_redundant_high_half_validation() {
 }
 
 #[test]
-fn zero_high_narrow_div_retains_quotient_validation() {
+fn zero_high_narrow_div_uses_word_operands() {
     let ir = lift(&[
         0x4c, 0x89, 0xd0, // mov rax,r10
         0x31, 0xd2, // xor edx,edx
@@ -2733,10 +2733,20 @@ fn zero_high_narrow_div_retains_quotient_validation() {
         .instructions()
         .filter(|(_, instruction)| instruction.opcode() == Opcode::Icmp)
         .count();
-
+    let (divide, _) = ir
+        .instructions()
+        .find(|(_, instruction)| instruction.opcode() == Opcode::UnsignedDivide)
+        .expect("unsigned division must remain");
+    for &input in ir.operands(divide).unwrap() {
+        assert_eq!(ir.value(input).unwrap().ty(), aarch64_ir::Type::I32);
+    }
+    for index in 0..2 {
+        let result = ir.result_id(divide, index).unwrap();
+        assert_eq!(ir.value(result).unwrap().ty(), aarch64_ir::Type::I32);
+    }
     assert_eq!(
-        comparisons, 2,
-        "narrow DIV retains divisor-zero and quotient-width checks"
+        comparisons, 1,
+        "a bounded quotient needs only the divisor-zero check"
     );
 }
 
