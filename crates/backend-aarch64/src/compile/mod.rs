@@ -15,7 +15,7 @@ use alloc::{vec, vec::Vec};
 use runtime::artifact_cache::{ArtifactMetrics, ArtifactRequirements};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
 
-use crate::config::TsoMode;
+use crate::config::{TsoMode, VectorTsoMode};
 use crate::context::{BackendContext, CompilationBuffers};
 use crate::shared::error::BackendError;
 
@@ -124,6 +124,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 decoded.fill_memory_orders(
                     decode_frontend,
                     self.memory_order(),
+                    self.vector_memory_order(),
                     self.volatile_memory_order(),
                     &mut buffers.instruction_memory_orders,
                 );
@@ -301,6 +302,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         decoded.fill_memory_orders(
             source,
             self.memory_order(),
+            self.vector_memory_order(),
             self.volatile_memory_order(),
             memory_orders,
         );
@@ -419,6 +421,14 @@ impl<'ctx> BlockCompiler<'ctx> {
             TsoMode::Barriered => aarch64_ir::MemoryOrder::Barriered,
             TsoMode::AcqRel => aarch64_ir::MemoryOrder::AcqRel,
             TsoMode::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
+        }
+    }
+
+    #[inline]
+    fn vector_memory_order(&self) -> aarch64_ir::MemoryOrder {
+        match self.context.translation_options().vector_tso_mode {
+            VectorTsoMode::MatchTso => self.memory_order(),
+            VectorTsoMode::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
         }
     }
 

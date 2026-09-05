@@ -61,20 +61,31 @@ impl DecodedSuperBlock {
         &self,
         source: &dyn CodeSource,
         inherited: aarch64_ir::MemoryOrder,
+        vector: aarch64_ir::MemoryOrder,
         ordered: aarch64_ir::MemoryOrder,
         orders: &mut Vec<aarch64_ir::MemoryOrder>,
     ) {
         orders.clear();
-        if !source.has_memory_order_overrides() {
+        let has_overrides = source.has_memory_order_overrides();
+        if !has_overrides && inherited == vector {
             orders.resize(self.instructions.len(), inherited);
             return;
         }
         orders.extend(self.instructions.iter().map(|instruction| {
-            resolve_memory_order(
-                source.memory_order_override(instruction.ip()),
-                inherited,
-                ordered,
-            )
+            let inherited = if inherited != vector && has_vector_operands(instruction) {
+                vector
+            } else {
+                inherited
+            };
+            if has_overrides {
+                resolve_memory_order(
+                    source.memory_order_override(instruction.ip()),
+                    inherited,
+                    ordered,
+                )
+            } else {
+                inherited
+            }
         }));
     }
 
@@ -193,6 +204,17 @@ impl DecodedSuperBlock {
             .and_then(|guest_rip| self.instruction(guest_rip))
             .map_or(FlowControl::Next, Instruction::flow_control)
     }
+}
+
+fn has_vector_operands(instruction: &Instruction) -> bool {
+    instruction.memory_index().is_vector_register()
+        || (0..instruction.op_count()).any(|operand| {
+            if instruction.op_kind(operand) != OpKind::Register {
+                return false;
+            }
+            let register = instruction.op_register(operand);
+            register.is_vector_register() || register.is_mm()
+        })
 }
 
 fn resolve_memory_order(
@@ -628,6 +650,7 @@ mod tests {
                 start: 0x1000,
                 bytes: &bytes,
             },
+            aarch64_ir::MemoryOrder::Barriered,
             aarch64_ir::MemoryOrder::Barriered,
             aarch64_ir::MemoryOrder::AcqRel,
             &mut orders,

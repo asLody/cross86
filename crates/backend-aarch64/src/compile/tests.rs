@@ -37,6 +37,7 @@ struct Code<'a> {
 struct OrderedCode<'a> {
     code: Code<'a>,
     queries: &'a AtomicUsize,
+    order: Option<MemoryOrderOverride>,
 }
 
 #[derive(Debug)]
@@ -98,12 +99,13 @@ impl CodeSource for OrderedCode<'_> {
     }
 
     fn has_memory_order_overrides(&self) -> bool {
-        true
+        self.order.is_some()
     }
 
     fn memory_order_override(&self, _guest_rip: u64) -> MemoryOrderOverride {
         self.queries.fetch_add(1, Ordering::Relaxed);
-        MemoryOrderOverride::Inherit
+        self.order
+            .expect("sources without overrides must not be queried")
     }
 }
 
@@ -155,6 +157,100 @@ fn compile_precise_fault_flags(bytes: &[u8]) -> super::output::Aarch64CompileOut
         HostFeatures::empty(),
         options,
     )
+}
+
+#[test]
+fn vector_memory_policy_respects_explicit_instruction_ordering() {
+    use crate::VectorTsoMode;
+    use aarch64_ir::MemoryOrder;
+
+    let operations: &[&[u8]] = &[
+        &[0x0f, 0x10, 0x07],       // movups xmm0,[rdi]
+        &[0xf3, 0x0f, 0x10, 0x07], // movss xmm0,[rdi]
+        &[0x66, 0x0f, 0x6e, 0x07], // movd xmm0,[rdi]
+        &[0x66, 0x0f, 0x7e, 0x07], // movd [rdi],xmm0
+        &[0x0f, 0x6f, 0x07],       // movq mm0,[rdi]
+    ];
+    for operation in operations {
+        let mut bytes = operation.to_vec();
+        bytes.extend_from_slice(&[
+            0x48, 0x8b, 0x06, // mov rax,[rsi]
+            0xf3, 0x48, 0x0f, 0xb8,
+            0x02, // popcnt rax,[rdx]; its SIMD helper is not a vector access
+            0xc3,
+        ]);
+        for mode in [VectorTsoMode::MatchTso, VectorTsoMode::Relaxed] {
+            for order in [
+                None,
+                Some(MemoryOrderOverride::Inherit),
+                Some(MemoryOrderOverride::Ordered),
+                Some(MemoryOrderOverride::Relaxed),
+            ] {
+                let queries = AtomicUsize::new(0);
+                let backend = Aarch64Backend::new(
+                    HostFeatures::REQUIRED,
+                    TranslationOptions {
+                        vector_tso_mode: mode,
+                        ..TranslationOptions::default()
+                    },
+                    runtime::platform::native_platform(),
+                );
+                let output = backend
+                    .compiler()
+                    .compile(
+                        CompileRequest::new(0x1000),
+                        &OrderedCode {
+                            code: Code {
+                                rip: 0x1000,
+                                bytes: &bytes,
+                            },
+                            queries: &queries,
+                            order,
+                        },
+                    )
+                    .unwrap();
+                let (vector, scalar) = match order {
+                    Some(MemoryOrderOverride::Ordered) => {
+                        (MemoryOrder::AcqRel, MemoryOrder::AcqRel)
+                    }
+                    Some(MemoryOrderOverride::Relaxed) => {
+                        (MemoryOrder::Relaxed, MemoryOrder::Relaxed)
+                    }
+                    _ => (
+                        if mode == VectorTsoMode::Relaxed {
+                            MemoryOrder::Relaxed
+                        } else {
+                            MemoryOrder::AcqRel
+                        },
+                        MemoryOrder::AcqRel,
+                    ),
+                };
+                for (rip, expected) in [
+                    (0x1000, vector),
+                    (0x1000 + operation.len() as u64, scalar),
+                    (0x1003 + operation.len() as u64, scalar),
+                ] {
+                    let actual = output
+                        .faults
+                        .iter()
+                        .find_map(|fault| {
+                            (fault.guest_ip() == rip).then(|| fault.memory()).flatten()
+                        })
+                        .unwrap()
+                        .1
+                        .order();
+                    assert_eq!(
+                        actual, expected,
+                        "operation={operation:x?} mode={mode:?} override={order:?}"
+                    );
+                }
+                assert_eq!(
+                    queries.load(Ordering::Relaxed),
+                    if order.is_some() { 4 } else { 0 }
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -497,6 +593,7 @@ fn short_return_template_matches_full_compile_after_move() {
                 bytes: &bytes,
             },
             queries: &order_queries,
+            order: Some(MemoryOrderOverride::Inherit),
         },
     );
     let cached = compile(
@@ -508,6 +605,7 @@ fn short_return_template_matches_full_compile_after_move() {
                 bytes: &bytes,
             },
             queries: &order_queries,
+            order: Some(MemoryOrderOverride::Inherit),
         },
     );
     assert_eq!(order_queries.load(Ordering::Relaxed), 6);
