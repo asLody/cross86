@@ -303,6 +303,10 @@ impl Aarch64CompileOutput {
                 .statepoints
                 .iter()
                 .any(|statepoint| statepoint.word_offset() as usize >= self.code_words().len())
+            || self
+                .tso_patches
+                .iter()
+                .any(|patch| !patch.is_valid(self.code_words(), self.epilogue_offset))
             || self.call_returns.iter().any(|site| {
                 site.transfer_word_offset > site.word_offset
                     || site.word_offset as usize >= self.code_words().len()

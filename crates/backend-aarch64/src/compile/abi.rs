@@ -1688,15 +1688,19 @@ fn emit_tso_fallbacks(
         match *patch {
             CompiledTsoPatch::Load {
                 fault_word_offset,
-                barrier_word_offset,
+                resume_word_offset,
                 relaxed_word,
             } => {
                 let fault = add_word_offset(body_start, fault_word_offset)?;
-                let barrier = add_word_offset(body_start, barrier_word_offset)?;
+                let resume = add_word_offset(body_start, resume_word_offset)?;
+                let fallback = words.len();
+                words.push(relaxed_word);
+                words.push(enc::dmb(0x9));
+                words.push(enc::b(branch_delta(fallback + 2, resume)?));
                 patches.push(TsoPatch::Load {
                     fault_offset: published_byte_offset(code_start, fault)?,
-                    barrier_offset: published_byte_offset(code_start, barrier)?,
-                    relaxed_word,
+                    fallback_offset: published_byte_offset(code_start, fallback)?,
+                    branch_word: enc::b(branch_delta(fault, fallback)?),
                 });
             }
             CompiledTsoPatch::Store {

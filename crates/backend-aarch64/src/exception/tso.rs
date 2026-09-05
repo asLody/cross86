@@ -27,12 +27,12 @@ impl TsoSite {
         let patch = match patch {
             TsoPatch::Load {
                 fault_offset,
-                barrier_offset,
-                relaxed_word,
+                fallback_offset,
+                branch_word,
             } => Patch::Load {
                 fault_pc: host_entry.checked_add(u64::from(fault_offset))?,
-                barrier_pc: host_entry.checked_add(u64::from(barrier_offset))?,
-                relaxed_word,
+                fallback_pc: host_entry.checked_add(u64::from(fallback_offset))?,
+                branch_word,
             },
             TsoPatch::Store {
                 fault_offset,
@@ -58,7 +58,7 @@ impl TsoSite {
 
     pub(super) const fn cold_pc(&self) -> Option<u64> {
         match self.patch {
-            Patch::Load { .. } => None,
+            Patch::Load { fallback_pc, .. } => Some(fallback_pc),
             Patch::Store { fallback_pc, .. } => Some(fallback_pc.wrapping_add(4)),
         }
     }
@@ -103,18 +103,10 @@ impl TsoSite {
         match self.patch {
             Patch::Load {
                 fault_pc,
-                barrier_pc,
-                relaxed_word,
+                branch_word,
                 ..
-            } => {
-                patch_code_word(
-                    platform,
-                    HostAddr::new(barrier_pc),
-                    aarch64_asm::enc::dmb(0x9),
-                );
-                patch_code_word(platform, HostAddr::new(fault_pc), relaxed_word);
             }
-            Patch::Store {
+            | Patch::Store {
                 fault_pc,
                 branch_word,
                 ..
@@ -123,12 +115,8 @@ impl TsoSite {
     }
 
     const fn retry(&self) -> FaultAction {
-        // A patched load can only reach this path by executing a stale acquire
-        // instruction. Retrying after exception return observes the synchronized
-        // relaxed-load/barrier pair; real address faults are recovered above.
         let host_pc = match self.patch {
-            Patch::Load { fault_pc, .. } => fault_pc,
-            Patch::Store { fallback_pc, .. } => fallback_pc,
+            Patch::Load { fallback_pc, .. } | Patch::Store { fallback_pc, .. } => fallback_pc,
         };
         FaultAction::Redirect { host_pc }
     }
@@ -138,8 +126,8 @@ impl TsoSite {
 enum Patch {
     Load {
         fault_pc: u64,
-        barrier_pc: u64,
-        relaxed_word: u32,
+        fallback_pc: u64,
+        branch_word: u32,
     },
     Store {
         fault_pc: u64,
@@ -166,16 +154,22 @@ mod tests {
     }
 
     #[test]
-    fn load_rewrites_in_place_and_retries_stale_alignment_faults() {
+    fn load_redirects_and_retries_stale_alignment_faults() {
         let relaxed = aarch64_asm::encode::ldur(1, 2, 1, 0);
-        let mut words = [0_u32; 2];
+        let branch = aarch64_asm::enc::b(1);
+        let mut words = [
+            0,
+            relaxed,
+            aarch64_asm::enc::dmb(0x9),
+            aarch64_asm::enc::b(-2),
+        ];
         let entry = words.as_mut_ptr() as u64;
         let site = TsoSite::new(
             entry,
             TsoPatch::Load {
                 fault_offset: 0,
-                barrier_offset: 4,
-                relaxed_word: relaxed,
+                fallback_offset: 4,
+                branch_word: branch,
             },
         )
         .unwrap_or_else(|| panic!("valid load fixup"));
@@ -185,17 +179,22 @@ mod tests {
             site.resolve(TsoRole::Hot, HostFaultKind::Access, &platform),
             FaultAction::Recover { state_pc: entry }
         );
-        assert_eq!(words, [0; 2]);
+        assert_eq!(words[0], 0);
         assert_eq!(
             site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
-            FaultAction::Redirect { host_pc: entry }
+            FaultAction::Redirect { host_pc: entry + 4 }
         );
-        assert_eq!(words[0], relaxed);
-        assert_eq!(words[1], aarch64_asm::enc::dmb(0x9));
-        assert_eq!(site.cold_pc(), None);
+        assert_eq!(words[0], branch);
+        assert_eq!(words[1], relaxed);
+        assert_eq!(words[2], aarch64_asm::enc::dmb(0x9));
+        assert_eq!(site.cold_pc(), Some(entry + 4));
+        assert_eq!(
+            site.resolve(TsoRole::Cold, HostFaultKind::Access, &platform),
+            FaultAction::Recover { state_pc: entry }
+        );
         assert_eq!(
             site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
-            FaultAction::Redirect { host_pc: entry }
+            FaultAction::Redirect { host_pc: entry + 4 }
         );
     }
 

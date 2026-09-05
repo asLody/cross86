@@ -1665,15 +1665,12 @@ impl LowerCtx<'_, '_, '_> {
             fault
         };
         if needs_patchable_alignment {
-            let barrier_word_offset = self.position()?;
-            let writer = &mut self.emitter.writer;
-            jit!(writer; nop)?;
             self.emitter
                 .metadata
                 .tso_patches
                 .push(CompiledTsoPatch::Load {
                     fault_word_offset: fault,
-                    barrier_word_offset,
+                    resume_word_offset: self.position()?,
                     relaxed_word: size.load(result, address),
                 });
         }

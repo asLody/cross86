@@ -3975,6 +3975,93 @@ fn acqrel_store_builds_cold_ordered_fallback() {
 }
 
 #[test]
+fn acqrel_load_has_no_hot_padding_and_keeps_cold_fault_state() {
+    let mut output = compile(&[
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0x8b, 0x11, // mov edx,[rcx]
+        0x83, 0xc2, 1, // add edx,1
+    ]);
+    let [
+        TsoPatch::Load {
+            fault_offset,
+            fallback_offset,
+            branch_word,
+        },
+    ] = output.tso_patches.as_slice()
+    else {
+        panic!("one load must publish one cold fallback");
+    };
+    let (fault_offset, fallback_offset, branch_word) =
+        (*fault_offset, *fallback_offset, *branch_word);
+    let words = output.code_words();
+    assert_ne!(words[(fault_offset / 4 + 1) as usize], enc::nop());
+    assert_ne!(words[(fault_offset / 4) as usize], branch_word);
+    assert_eq!(words[(fallback_offset / 4 + 1) as usize], enc::dmb(0x9));
+    assert!(output.tso_patches[0].is_valid(words, output.epilogue_offset));
+
+    let entry = 0x20_0000;
+    let cold_pc = entry + u64::from(fallback_offset);
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    Backend::on_code_published(&backend, &mut output, entry);
+    assert_eq!(
+        backend.resolve_fault(cold_pc, crate::HostFaultKind::Access, &PinnedMachineState),
+        crate::FaultAction::Recover {
+            state_pc: entry + u64::from(fault_offset)
+        },
+    );
+    let mut context = GuestContext::default();
+    let site = backend
+        .recover_fault(cold_pc, &PinnedMachineState, &mut context)
+        .unwrap()
+        .unwrap();
+    assert_eq!(site.guest_ip, 0x1005);
+    assert_eq!(context.rip, 0x1005);
+    assert_eq!(context.gpr[0], 7);
+    assert_eq!(
+        backend
+            .recover_signal(cold_pc + 4, &PinnedMachineState, &mut context)
+            .unwrap(),
+        None,
+    );
+}
+
+#[test]
+fn load_cache_metadata_rejects_the_old_inline_rewrite() {
+    let mut output = compile(&[0x8b, 0x11]); // mov edx,[rcx]
+    let [
+        TsoPatch::Load {
+            fault_offset,
+            fallback_offset,
+            ..
+        },
+    ] = output.tso_patches.as_slice()
+    else {
+        panic!("expected a load fallback")
+    };
+    let old = TsoPatch::Load {
+        fault_offset: *fault_offset,
+        fallback_offset: fault_offset + 4,
+        branch_word: output.code_words()[(*fallback_offset / 4) as usize],
+    };
+    assert!(!old.is_valid(output.code_words(), output.epilogue_offset));
+    output.tso_patches[0] = old;
+    let image = CodeImage::new(CodeImageId::new([0x5a; CodeImageId::LEN]), 0x1000, 0x2000).unwrap();
+    let metadata = output.encode_cache_metadata(image).unwrap();
+    assert!(matches!(
+        super::output::Aarch64CompileOutput::decode_cache_metadata(
+            output.code_words().to_vec(),
+            &metadata,
+            image,
+        ),
+        Err(super::output::CacheMetadataError::InvalidMetadata),
+    ));
+}
+
+#[test]
 fn published_fault_recovers_canonical_guest_state() {
     let mut output = compile(&[
         0xb8, 7, 0, 0, 0, // mov eax,7

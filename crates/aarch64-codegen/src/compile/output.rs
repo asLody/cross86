@@ -844,7 +844,7 @@ impl CompiledAtomicSlowPath {
 pub enum CompiledTsoPatch {
     Load {
         fault_word_offset: u32,
-        barrier_word_offset: u32,
+        resume_word_offset: u32,
         relaxed_word: u32,
     },
     Store {
