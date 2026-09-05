@@ -280,8 +280,16 @@ impl LowerCtx<'_, '_, '_> {
             Width::W32 => jit!(writer; cbz W(count_out.index()), 0_i64)?,
             Width::X64 => jit!(writer; cbz X(count_out.index()), 0_i64)?,
         }
-        let loop_start = writer.pos();
         let value = self.input(value, value_width)?;
+        let wide_done = if size == ScalarSize::Byte
+            && address_width == Width::X64
+            && !self.scratch.checkpoint().is_empty()
+        {
+            Some(self.emit_wide_byte_store(access, address_out, count_out, value, step_reg)?)
+        } else {
+            None
+        };
+        let loop_start = self.writer().pos();
         let address = HostAddress::base(address_out);
         let relaxed = size.store(value.into(), address);
         let fault = match access.order() {
@@ -319,11 +327,92 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(writer, loop_branch, loop_start, BranchRelocKind::Cbz19)?;
         let done = writer.pos();
         patch_relocation(writer, done_branch, done, BranchRelocKind::Cbz19)?;
+        if let Some(branch) = wide_done {
+            patch_relocation(writer, branch, done, BranchRelocKind::Cbz19)?;
+        }
         if access.order() == MemoryOrder::Barriered {
             jit!(writer; dmb 0xb_i64)?;
         }
         self.finish(address_out, address_spill)?;
         self.finish(count_out, count_spill)
+    }
+
+    fn emit_wide_byte_store(
+        &mut self,
+        access: MemoryAccess,
+        address: Gpr,
+        count: Gpr,
+        value: Gpr,
+        step: Gpr,
+    ) -> Result<usize, CompileError> {
+        let checkpoint = self.scratch.checkpoint();
+        let repeated = self.scratch.take()?;
+        let backward = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbnz(1, 31, u32::from(step.index()), 0))?;
+        jit!(self.writer(); and X(repeated.index()), X(address.index()), 7_i64)?;
+        let unaligned = self.writer().pos();
+        jit!(self.writer();
+            cbnz X(repeated.index()), 0_i64;
+            lsr X(repeated.index()), X(count.index()), 3_i64
+        )?;
+        let short = self.writer().pos();
+        jit!(self.writer();
+            cbz X(repeated.index()), 0_i64;
+            and X(repeated.index()), X(value.index()), 0xff_i64;
+            orr X(repeated.index()), X(repeated.index()), X(repeated.index()), lsl #8;
+            orr X(repeated.index()), X(repeated.index()), X(repeated.index()), lsl #16;
+            orr X(repeated.index()), X(repeated.index()), X(repeated.index()), lsl #32
+        )?;
+
+        // Aligned stores cannot cross a page. A fault retains the byte count
+        // and destination from before this group; guest flags are untouched.
+        let wide = MemoryAccess::temporal(
+            AccessSize::Qword,
+            Alignment::Known(3),
+            access.order(),
+            access.fault(),
+            access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        let loop_start = self.writer().pos();
+        let host_address = HostAddress::base(address);
+        let fault = match access.order() {
+            MemoryOrder::Relaxed | MemoryOrder::Barriered => {
+                self.emit_word(ScalarSize::Qword.store(repeated.into(), host_address))?
+            }
+            MemoryOrder::AcqRel => {
+                self.release_store(wide, ScalarSize::Qword, host_address, repeated.into())?
+            }
+        };
+        self.record_string_memory(
+            fault,
+            MemoryAccessKind::Store,
+            wide,
+            false,
+            None,
+            &[
+                (StateSlot::Gpr(7), address, Width::X64),
+                (StateSlot::Gpr(1), count, Width::X64),
+            ],
+        )?;
+        jit!(self.writer();
+            add X(address.index()), X(address.index()), 8_i64;
+            sub X(count.index()), X(count.index()), 8_i64;
+            lsr X(step.index()), X(count.index()), 3_i64
+        )?;
+        let more = self.writer().pos();
+        jit!(self.writer(); cbnz X(step.index()), 0_i64; mov X(step.index()), 1_i64)?;
+        patch_relocation(self.writer(), more, loop_start, BranchRelocKind::Cbz19)?;
+        let done = self.writer().pos();
+        jit!(self.writer(); cbz X(count.index()), 0_i64)?;
+        let scalar = self.writer().pos();
+        patch_relocation(self.writer(), backward, scalar, BranchRelocKind::Tbz14)?;
+        for branch in [unaligned, short] {
+            patch_relocation(self.writer(), branch, scalar, BranchRelocKind::Cbz19)?;
+        }
+        self.scratch.restore(checkpoint);
+        Ok(done)
     }
 
     pub(in crate::compile::lower) fn string_copy(
