@@ -4287,6 +4287,28 @@ fn primary_indirect_trampoline_is_cache_only() {
 }
 
 #[test]
+fn primary_memory_indirect_transfer_keeps_a_linkable_load() {
+    for bytes in [&[0xff, 0x26][..], &[0xff, 0x25, 0x20, 0, 0, 0][..]] {
+        for options in [TranslationOptions::default(), precise_options()] {
+            let output = compile_with(
+                bytes,
+                CompileRequest::new(0x1000),
+                HostFeatures::REQUIRED,
+                options,
+            );
+            assert!(output.primary_direct_link_entrypoint().is_some());
+            assert!(output.faults.iter().any(|fault| {
+                fault.guest_ip() == 0x1000
+                    && matches!(
+                        fault.memory(),
+                        Some((aarch64_codegen::MemoryAccessKind::Load, _))
+                    )
+            }));
+        }
+    }
+}
+
+#[test]
 fn primary_indirect_after_state_update_remains_direct_linkable() {
     let output = compile(&[
         0x48, 0x89, 0xde, // mov rsi, rbx

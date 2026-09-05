@@ -10,7 +10,7 @@ use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
     X87Exception, XsaveFormat as IrXsaveFormat,
 };
-use iced_x86::FlowControl;
+use iced_x86::{FlowControl, OpKind};
 use runtime::callret::CALLRET_STACK_ENTRY_SIZE;
 use runtime::code::{
     CodeRange, CodeVersion, EntrypointTemplate, JIT_LINK_EXIT_PTR_TAG, JIT_MISS_CALL_TOKEN,
@@ -1356,7 +1356,7 @@ impl RuntimeAbi {
             }
             emit_code_changed_exit(&mut words, request.guest_rip, &mut address_relocations)?;
         }
-        let primary_direct_link = primary_allows_direct_link(&exits, request.guest_rip);
+        let primary_direct_link = primary_allows_direct_link(&exits, decoded, request.guest_rip);
         let mut entrypoints = Vec::with_capacity(block_entries.len() + 1);
         entrypoints.push(EntrypointTemplate::primary(
             request.guest_rip,
@@ -1464,13 +1464,21 @@ fn emit_runtime_entry(
     ))
 }
 
-fn primary_allows_direct_link(exits: &[CompiledExit], guest_rip: u64) -> bool {
+fn primary_allows_direct_link(
+    exits: &[CompiledExit],
+    decoded: &DecodedSuperBlock,
+    guest_rip: u64,
+) -> bool {
     !matches!(
         exits,
         [exit]
             if exit.guest_ip() == Some(guest_rip)
                 && exit.reason() == ExitReason::Indirect
                 && matches!(exit.target(), CompiledExitTarget::Register(_))
+                // A memory operand also lowers to a register target. Its load
+                // must still run after linking so pointer changes stay live.
+                && decoded.instruction(guest_rip)
+                    .is_none_or(|instruction| instruction.op0_kind() == OpKind::Register)
     )
 }
 
