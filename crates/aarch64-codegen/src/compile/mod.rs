@@ -453,6 +453,7 @@ pub struct CompileConfig {
     interrupt_poll: Option<InterruptPoll>,
     block_entry_words: u8,
     indirect_exit_patch_words: u8,
+    direct_call_exit_patch_words: u8,
     call_exit_patch_words: u8,
     return_exit_patch_words: u8,
     prologue_words: Option<fn(u32) -> Option<usize>>,
@@ -620,6 +621,7 @@ impl CompileConfig {
                 interrupt_poll: None,
                 block_entry_words: 0,
                 indirect_exit_patch_words: 1,
+                direct_call_exit_patch_words: 1,
                 call_exit_patch_words: 1,
                 return_exit_patch_words: 1,
                 prologue_words: None,
@@ -815,6 +817,13 @@ impl CompileConfig {
     }
 
     #[must_use]
+    pub const fn with_direct_call_exit_patch_words(mut self, words: u8) -> Self {
+        assert!(words != 0, "a call site must contain at least one word");
+        self.direct_call_exit_patch_words = words;
+        self
+    }
+
+    #[must_use]
     pub const fn with_call_exit_patch_words(mut self, words: u8) -> Self {
         assert!(
             words != 0,
@@ -863,6 +872,7 @@ impl CompileConfig {
         let frame_words = u8::try_from(frame_words).map_err(|_| CompileError::CodeTooLarge)?;
         for words in [
             &mut self.indirect_exit_patch_words,
+            &mut self.direct_call_exit_patch_words,
             &mut self.call_exit_patch_words,
             &mut self.return_exit_patch_words,
         ] {

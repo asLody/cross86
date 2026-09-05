@@ -3624,6 +3624,27 @@ fn heap_callret_stack_push_checks_its_lower_bound() {
             .any(|words| words == check)
     );
     assert!(!guarded.code_words().contains(&base_load));
+    let call = guarded
+        .pending_links
+        .iter()
+        .find(|link| link.exit_tag == runtime::execution::ExitTag::Call)
+        .expect("direct call must retain its link record");
+    assert!(call.site_offset < guarded.epilogue_offset);
+    assert!(call.veneer_offset >= guarded.epilogue_offset);
+    let call_word = call.site_offset as usize / 4;
+    let words = guarded.code_words();
+    let transfer = u32::from(JIT_ABI.runtime.transfer);
+    assert_eq!(words[call_word - 2] & 0x9f00_001f, enc::adr(transfer, 0));
+    assert_eq!(
+        words[call_word - 1],
+        enc::stp_pre(
+            1,
+            words[call_word - 1] & 31,
+            transfer,
+            u32::from(JIT_ABI.shadow_stack),
+            -2,
+        )
+    );
 }
 
 #[test]

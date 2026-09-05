@@ -391,6 +391,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.context.host_features(),
             options.x87_precision,
             options.runtime_capabilities.interrupt_polling,
+            options.runtime_capabilities.callret_guard_pages,
             options.guest_abi.string_faults,
             self.context.register_constraints(),
         )

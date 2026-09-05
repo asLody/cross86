@@ -71,6 +71,7 @@ const INLINE_CACHE_PATCH_WORDS: u8 = 7;
 // ARM64EC keeps dynamic calls on the cold ABI path; only its redirect branch
 // occupies the body. Other targets retain room for the inline cache and call.
 const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 1 } else { 11 };
+const INLINE_DIRECT_CALL_PATCH_WORDS: u8 = 3;
 const INLINE_RETURN_PATCH_WORDS: u8 = 5;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
@@ -319,6 +320,13 @@ impl<'a> ExitEmitter<'a> {
         if exit.reason() == ExitReason::Return
             && exit.uses_callret_prediction()
             && self.try_emit_inline_ret(exit, branch)?
+        {
+            return Ok(());
+        }
+        if exit.reason() == ExitReason::Call
+            && matches!(exit.target(), CompiledExitTarget::Guest(_))
+            && self.callret_stack.supports_inline_call()
+            && self.try_emit_inline_direct_call(exit, branch)?
         {
             return Ok(());
         }
@@ -627,6 +635,75 @@ impl<'a> ExitEmitter<'a> {
                 branch19_delta(patch_start + mismatch, fallback)?,
             ),
         );
+        install_inline_patch(self.words, patch_start, patch_end, &hot)
+    }
+
+    fn try_emit_inline_direct_call(
+        &mut self,
+        exit: CompiledExit,
+        patch_start: usize,
+    ) -> Result<bool, BackendError> {
+        let Some((patch_words, patch_end)) = inline_patch_bounds(self.words, exit, patch_start)?
+        else {
+            return Ok(false);
+        };
+        let return_address = exit.return_address().ok_or(BackendError::ExitSite {
+            word_offset: exit.word_offset(),
+        })?;
+        let return_rip = self
+            .decoded
+            .next_ip(exit.guest_ip())
+            .ok_or(BackendError::EmptyBlock)?;
+        let mut hot = PatchWords::new();
+        if !emit_frame_close_patch(&mut hot, self.frame) {
+            return Ok(false);
+        }
+        let return_adr = hot.len;
+        if !hot.push(enc::adr(TRANSFER_VALUE.into(), 0))
+            || !hot.push(enc::stp_pre(
+                1,
+                return_address.index().into(),
+                TRANSFER_VALUE.into(),
+                CALLRET_SP.into(),
+                -CALLRET_STEP,
+            ))
+            || !hot.push(enc::bl(1))
+            || hot.len > patch_words
+        {
+            return Ok(false);
+        }
+        let call = hot.len - 1;
+        let expected_continuation = self
+            .block_entries
+            .iter()
+            .find(|entry| entry.guest_rip == return_rip)
+            .and_then(|entry| entry.linked)
+            .unwrap_or(self.words.len());
+        let Ok(return_delta) = adr_delta(patch_start + return_adr, expected_continuation) else {
+            return Ok(false);
+        };
+        // Check the address range before adding cold code or changing the body.
+        let link_index = self.pending_links.len();
+        let continuation = continuation_target(
+            self.words,
+            &mut self.pending_links,
+            &mut self.link_miss_stub,
+            return_rip,
+            self.block_entries,
+            self.code_start,
+        )?;
+        debug_assert_eq!(continuation, expected_continuation);
+        let link = emit_link(
+            self.words,
+            exit,
+            self.decoded,
+            Some(patch_start + call),
+            &mut self.link_miss_stub,
+            self.code_start,
+        )?;
+        hot.set(call, link.fallback_word);
+        self.pending_links.insert(link_index, link);
+        hot.set(return_adr, enc::adr(TRANSFER_VALUE.into(), return_delta));
         install_inline_patch(self.words, patch_start, patch_end, &hot)
     }
 
@@ -1148,6 +1225,7 @@ impl RuntimeAbi {
         features: HostFeatures,
         x87_precision: crate::X87Precision,
         interrupt_polling: bool,
+        callret_guard_pages: bool,
         string_fault_semantics: aarch64_codegen::StringFaultSemantics,
         constraints: RegisterConstraints,
     ) -> CompileConfig {
@@ -1221,6 +1299,11 @@ impl RuntimeAbi {
             .with_features(codegen_features)
             .with_x87_precision(x87_precision)
             .with_indirect_exit_patch_words(INLINE_CACHE_PATCH_WORDS)
+            .with_direct_call_exit_patch_words(if callret_guard_pages {
+                INLINE_DIRECT_CALL_PATCH_WORDS
+            } else {
+                1
+            })
             .with_call_exit_patch_words(INLINE_CALL_PATCH_WORDS)
             .with_return_exit_patch_words(INLINE_RETURN_PATCH_WORDS);
         if interrupt_polling {
