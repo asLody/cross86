@@ -1,7 +1,7 @@
 use aarch64_asm::jit;
 use aarch64_ir::{Opcode, Type, ValueId};
 
-use crate::compile::selection::{has_zero_upper, known_zero_bits, narrow_nzcv_input};
+use crate::compile::selection::narrow_nzcv_input;
 
 use super::super::super::condition::Cond;
 use super::{
@@ -468,10 +468,6 @@ impl LowerCtx<'_, '_, '_> {
         if size.bits() < 32 {
             let shift = i64::from(32 - size.bits());
             let same_input = lhs == rhs;
-            let sign = 1_u64 << (size.bits() - 1);
-            let sign_is_zero = same_input
-                && known_zero_bits(self.emitter.superblock, lhs)? & sign != 0
-                && has_zero_upper(self.emitter.superblock, lhs)?;
             if op == AluOp::Sub && immediate(self.emitter.superblock, lhs) == Some(0) {
                 let rhs = self.input(rhs, Width::W32)?;
                 jit!(self.writer();
@@ -482,9 +478,6 @@ impl LowerCtx<'_, '_, '_> {
             let lhs = self.input(lhs, Width::W32)?;
             let rhs = self.input(rhs, Width::W32)?;
             match op {
-                AluOp::And if sign_is_zero => {
-                    jit!(self.writer(); adds WZR, WZR, W(lhs.index()))?;
-                }
                 AluOp::And if same_input => {
                     jit!(self.writer();
                         adds WZR, WZR, W(lhs.index()), lsl #shift
