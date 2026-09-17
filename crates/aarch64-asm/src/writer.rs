@@ -181,6 +181,14 @@ impl<'a> CodeWriter<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
+    fn require_words(&self, needed: usize) -> Result<(), AssembleError> {
+        let remaining = self.remaining();
+        if needed > remaining {
+            return Err(AssembleError::BufferOverflow { needed, remaining });
+        }
+        Ok(())
+    }
+
     pub fn set_position(&mut self, position: usize) -> Result<(), AssembleError> {
         if position > self.pos {
             return Err(AssembleError::PositionOutOfBounds {
@@ -416,6 +424,7 @@ fn write_mov_imm(
         return Ok(());
     }
 
+    writer.require_words(wide_count)?;
     let use_movn = cnt_n < cnt_z;
 
     let (base_idx, base_imm, base_is_movn) = if use_movn {
@@ -459,4 +468,35 @@ pub fn mov_imm_word_count(sf64: bool, immediate: i64) -> Result<usize, AssembleE
     let mut writer = CodeWriter::new(&mut words);
     writer.emit_mov_imm(0, sf64, immediate)?;
     Ok(writer.pos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_immediates_check_capacity_before_writing() {
+        for (sf64, immediate, count) in [
+            (true, 0x1234_5678_9abc_def0, 4),
+            (false, 0x1234_5678, 2),
+            (true, -1, 1),
+            (true, 0x00ff_00ff_00ff_00ff, 1),
+        ] {
+            for capacity in 0..=count {
+                let mut storage = [0xdead_beef; 6];
+                let mut writer = CodeWriter::new(&mut storage[1..1 + capacity]);
+                let result = writer.emit_mov_imm_inline(3, sf64, immediate);
+                if capacity < count {
+                    assert!(matches!(result, Err(AssembleError::BufferOverflow { .. })));
+                    assert_eq!(writer.pos(), 0);
+                    assert_eq!(storage, [0xdead_beef; 6]);
+                } else {
+                    result.unwrap();
+                    assert_eq!(writer.pos(), count);
+                    assert_eq!(storage[0], 0xdead_beef);
+                    assert!(storage[1 + count..].iter().all(|&word| word == 0xdead_beef));
+                }
+            }
+        }
+    }
 }
