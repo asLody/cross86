@@ -212,28 +212,22 @@ fn parse_bare_reg(s: &str) -> Option<Operand> {
 }
 
 pub fn parse_sysreg(s: &str) -> Option<u32> {
-    if !s.starts_with("S") && !s.starts_with("s") {
-        return None;
+    let suffix = s.strip_prefix('S').or_else(|| s.strip_prefix('s'))?;
+    let mut parts = suffix.split('_');
+    let mut encoded = 0;
+    for (width, shift) in [(2, 14), (3, 11), (4, 7), (4, 3), (3, 0)] {
+        let part = parts.next()?;
+        let digits = part
+            .strip_prefix('C')
+            .or_else(|| part.strip_prefix('c'))
+            .unwrap_or(part);
+        let value = digits.parse::<u32>().ok()?;
+        if value >= 1 << width {
+            return None;
+        }
+        encoded |= value << shift;
     }
-    let parts: Vec<&str> = s[1..].split('_').collect();
-    if parts.len() != 5 {
-        return None;
-    }
-    let vals: Vec<u32> = parts
-        .iter()
-        .filter_map(|p| {
-            let p = p
-                .strip_prefix('C')
-                .or_else(|| p.strip_prefix('c'))
-                .unwrap_or(p);
-            p.parse().ok()
-        })
-        .collect();
-    if vals.len() != 5 {
-        return None;
-    }
-    let (op0, op1, crn, crm, op2) = (vals[0], vals[1], vals[2], vals[3], vals[4]);
-    Some((op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2)
+    parts.next().is_none().then_some(encoded)
 }
 
 pub fn parse_barrier(s: &str) -> Option<u8> {
@@ -923,6 +917,39 @@ mod tests {
         assert!(parse_block(quote!(writer; nop extra:)).is_err());
         let block = parse_block(quote!(writer; done:)).unwrap();
         assert!(matches!(&block.stmts[0], Statement::Label(name) if name == "done"));
+    }
+
+    #[test]
+    fn system_register_fields_reject_overflow() {
+        for name in [
+            "S4_0_C0_C0_0",
+            "S3_8_C0_C0_0",
+            "S3_0_C16_C0_0",
+            "S3_0_C0_C16_0",
+            "S3_0_C0_C0_8",
+            "S3_0_C0_C0_4294967295",
+        ] {
+            assert_eq!(parse_sysreg(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn system_register_fields_require_exact_count_and_numbers() {
+        for name in [
+            "",
+            "S",
+            "S3_0_C0_C0",
+            "S3_0_C0_C0_0_0",
+            "S3__C0_C0_0",
+            "S3_0_Cx_C0_0",
+            "S3_0_C0_C0_4294967296",
+        ] {
+            assert_eq!(parse_sysreg(name), None, "{name}");
+        }
+        assert_eq!(parse_sysreg("S0_0_C0_C0_0"), Some(0));
+        assert_eq!(parse_sysreg("S3_7_C15_C15_7"), Some(0xffff));
+        assert_eq!(parse_sysreg("s3_3_c4_c4_0"), Some(0xda20));
+        assert_eq!(parse_sysreg("S3_3_4_4_0"), Some(0xda20));
     }
 
     #[test]
