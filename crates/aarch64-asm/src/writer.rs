@@ -129,10 +129,30 @@ enum Literal {
 
 impl Literal {
     const fn alignment(self) -> usize {
+        self.word_count()
+    }
+
+    const fn word_count(self) -> usize {
         match self {
             Self::U64(_) => 2,
             Self::U128(_) => 4,
         }
+    }
+
+    fn write(self, writer: &mut CodeWriter<'_>) -> Result<(), AssembleError> {
+        writer.require_words(self.word_count())?;
+        match self {
+            Self::U64(value) => {
+                writer.emit_word(value as u32)?;
+                writer.emit_word((value >> 32) as u32)?;
+            }
+            Self::U128(value) => {
+                for word in value.chunks_exact(4) {
+                    writer.emit_word(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -344,10 +364,7 @@ impl<'a> CodeWriter<'a> {
                 } else {
                     let alignment = literal.value.alignment();
                     let padding = (alignment - end % alignment) % alignment;
-                    let words = match literal.value {
-                        Literal::U64(_) => 2,
-                        Literal::U128(_) => 4,
-                    };
+                    let words = literal.value.word_count();
                     let needed = padding + words;
                     if needed > self.buf.len() - end {
                         return Err(AssembleError::BufferOverflow {
@@ -375,17 +392,7 @@ impl<'a> CodeWriter<'a> {
             while self.pos < pos {
                 self.emit_word(crate::enc::nop())?;
             }
-            match value {
-                Literal::U64(value) => {
-                    self.emit_word(value as u32)?;
-                    self.emit_word((value >> 32) as u32)?;
-                }
-                Literal::U128(value) => {
-                    for word in value.chunks_exact(4) {
-                        self.emit_word(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))?;
-                    }
-                }
-            }
+            value.write(self)?;
         }
         for (at, instruction) in patches {
             self.write_u32_at(at, instruction)?;
@@ -494,6 +501,37 @@ pub fn mov_imm_word_count(sf64: bool, immediate: i64) -> Result<usize, AssembleE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_literals_preserve_alignment_sharing_and_byte_order() {
+        let mut storage = [0; 12];
+        let mut writer = CodeWriter::with_literal_pool(&mut storage);
+        let value = 0x1234_5678_9abc_def0;
+        writer.emit_mov_imm(0, true, value).unwrap();
+        writer
+            .emit_vector_literal(1, core::array::from_fn(|index| index as u8))
+            .unwrap();
+        writer.emit_mov_imm(2, true, value).unwrap();
+        assert_eq!(writer.flush_literal_pool().unwrap(), Some(3));
+        assert_eq!(writer.pos(), 12);
+        assert_eq!(
+            writer.buf,
+            &[
+                crate::enc::ldr_literal(1, 0, 4),
+                crate::enc::ldr_simd_literal(2, 1, 7),
+                crate::enc::ldr_literal(1, 2, 2),
+                crate::enc::nop(),
+                0x9abc_def0,
+                0x1234_5678,
+                crate::enc::nop(),
+                crate::enc::nop(),
+                0x0302_0100,
+                0x0706_0504,
+                0x0b0a_0908,
+                0x0f0e_0d0c,
+            ]
+        );
+    }
 
     #[test]
     fn literal_instructions_check_signed_word_offsets() {
