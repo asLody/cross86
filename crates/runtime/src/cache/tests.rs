@@ -202,10 +202,77 @@ fn cover_removal_handles_repeated_pages_and_preserves_other_domains() {
     assert!(cache.find_covering_record(other_domain, 0x1000).is_some());
     assert!(cache.find_covering_record(domain, 0x2800).is_some());
     cache.remove_cover_records_for_unit(other_domain, &unit);
-    assert!(!cache.cover_pages.lock().contains_key(&cover_page(0x1000)));
+    assert!(
+        !cache
+            .coverage
+            .lock()
+            .pages
+            .contains_key(&cover_page(0x1000))
+    );
     assert!(cache.find_covering_record(domain, 0x2800).is_some());
     cache.remove_cover_records_for_unit(domain, &survivor);
-    assert!(cache.cover_pages.lock().is_empty());
+    assert!(cache.coverage.lock().pages.is_empty());
+}
+
+#[test]
+fn interior_counts_stay_separate_from_unit_coverage() {
+    let cache = BlockCache::default();
+    let domain = sample_key(0x1000).domain;
+    let mut other_domain = domain;
+    other_domain.guest_profile += 1;
+    let range = ExecutableRange {
+        start: 1 << INTERIOR_REGION_SHIFT,
+        end: (1 << INTERIOR_REGION_SHIFT) + 0x8000,
+    };
+    assert_eq!(cover_page(0x1000), interior_region_key(range.start));
+    let _ = cache.publish_unit(domain, sample_unit(sample_block(1, 0x1000, 0x1010), &[]));
+
+    cache.record_interior_page(domain, range, range.start);
+    cache.record_interior_page(domain, range, range.start + 1);
+    cache.record_interior_page(other_domain, range, range.start + 0x1000);
+    cache.record_interior_page(
+        domain,
+        ExecutableRange {
+            start: range.start,
+            end: range.end - 1,
+        },
+        range.start + 0x2000,
+    );
+    let key = interior_region_key(range.start);
+    assert_eq!(cache.coverage.lock().interior_regions[&key].len(), 3);
+    assert_eq!(
+        cache.entry_compile_profile::<2, 2>(domain, range.start, true),
+        (EntryCompilePressure::None, false)
+    );
+    cache.record_interior_page(domain, range, range.start + 0x1000);
+    assert_eq!(
+        cache.entry_compile_profile::<2, 2>(domain, range.start, true),
+        (EntryCompilePressure::None, true)
+    );
+    assert_eq!(
+        cache.entry_compile_profile::<2, 2>(domain, range.start, false),
+        (EntryCompilePressure::None, false)
+    );
+    assert_eq!(
+        cache.entry_compile_profile::<2, 2>(other_domain, range.start, true),
+        (EntryCompilePressure::None, false)
+    );
+    assert_eq!(
+        cache.entry_compile_profile::<2, 2>(domain, 0x1000, true),
+        (EntryCompilePressure::Overlap, false)
+    );
+    assert!(
+        cache
+            .unit_keys_intersecting_ranges(&[GuestRange {
+                start: range.start,
+                end: range.end,
+            }])
+            .is_empty()
+    );
+    assert_eq!(cache.invalidate_all_with(|_| {}), 1);
+    let coverage = cache.coverage.lock();
+    assert!(coverage.pages.is_empty());
+    assert!(coverage.interior_regions.is_empty());
 }
 
 #[test]
@@ -233,19 +300,19 @@ fn interior_removal_requires_full_coverage_and_tolerates_repeated_ranges() {
         start: 0x1000,
         end: 0x2000,
     }]);
-    assert_eq!(cache.cover_pages.lock()[&key].len(), 2);
+    assert_eq!(cache.coverage.lock().interior_regions[&key].len(), 2);
     let range = GuestRange {
         start: 0x1000,
         end: 0x3000,
     };
     cache.remove_interior_records_covered_by(&[range, range]);
-    assert_eq!(cache.cover_pages.lock()[&key].len(), 1);
+    assert_eq!(cache.coverage.lock().interior_regions[&key].len(), 1);
     let range = GuestRange {
         start: 0x4000,
         end: 0x6000,
     };
     cache.remove_interior_records_covered_by(&[range, range]);
-    assert!(!cache.cover_pages.lock().contains_key(&key));
+    assert!(!cache.coverage.lock().interior_regions.contains_key(&key));
 }
 
 #[test]
