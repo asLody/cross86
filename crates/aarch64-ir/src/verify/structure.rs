@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 
 use super::{Ownership, VerifyError};
 use crate::{
-    ArenaId, BlockId, BranchCondition, BranchTarget, ExitTarget, InstId, MemoryId, OpProperties,
-    Opcode, StateSlot, SuperBlock, TerminatorKind, ValueDef, ValueId,
+    ArenaId, BlockId, InstId, MemoryId, OpProperties, Opcode, StateSlot, SuperBlock, ValueDef,
+    ValueId,
 };
 
 pub(super) fn verify(superblock: &SuperBlock) -> Result<Ownership, VerifyError> {
@@ -140,32 +140,8 @@ fn verify_use_counts(superblock: &SuperBlock) -> Result<(), VerifyError> {
         let Some(terminator) = block.terminator() else {
             continue;
         };
-        match terminator.kind() {
-            TerminatorKind::Jump(_) => {}
-            TerminatorKind::Branch {
-                condition,
-                taken,
-                skipped,
-            } => {
-                match condition {
-                    BranchCondition::Value(value) => retain(value)?,
-                    BranchCondition::Compare { lhs, rhs, .. } => {
-                        retain(lhs)?;
-                        retain(rhs)?;
-                    }
-                    BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => {}
-                }
-                retain_target(taken, &mut retain)?;
-                retain_target(skipped, &mut retain)?;
-            }
-            TerminatorKind::Call {
-                target,
-                return_address,
-            } => {
-                retain_exit(target, &mut retain)?;
-                retain(return_address)?;
-            }
-            TerminatorKind::Exit { target, .. } => retain_exit(target, &mut retain)?,
+        for value in terminator.kind().values() {
+            retain(value)?;
         }
         for write in superblock.exit_state(block_id) {
             retain(write.value())?;
@@ -182,26 +158,6 @@ fn verify_use_counts(superblock: &SuperBlock) -> Result<(), VerifyError> {
         if u32::from(record.use_count()) != uses[value.index()] {
             return Err(VerifyError::BadUseCount(value));
         }
-    }
-    Ok(())
-}
-
-fn retain_target(
-    target: BranchTarget,
-    retain: &mut impl FnMut(ValueId) -> Result<(), VerifyError>,
-) -> Result<(), VerifyError> {
-    if let BranchTarget::Exit { target, .. } = target {
-        retain_exit(target, retain)?;
-    }
-    Ok(())
-}
-
-fn retain_exit(
-    target: ExitTarget,
-    retain: &mut impl FnMut(ValueId) -> Result<(), VerifyError>,
-) -> Result<(), VerifyError> {
-    if let ExitTarget::Value(value) = target {
-        retain(value)?;
     }
     Ok(())
 }

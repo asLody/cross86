@@ -223,6 +223,42 @@ pub enum TerminatorKind {
     },
 }
 
+impl TerminatorKind {
+    /// SSA uses in condition-then-target order, including repeated values.
+    pub(crate) fn values(self) -> impl Iterator<Item = ValueId> {
+        let exit_value = |target| match target {
+            ExitTarget::Value(value) => Some(value),
+            ExitTarget::None | ExitTarget::Guest(_) => None,
+        };
+        let branch_value = |target| match target {
+            BranchTarget::Exit { target, .. } => exit_value(target),
+            BranchTarget::Block(_) => None,
+        };
+        match self {
+            Self::Jump(_) => [None; 4],
+            Self::Branch {
+                condition,
+                taken,
+                skipped,
+            } => {
+                let [lhs, rhs] = match condition {
+                    BranchCondition::Value(value) => [Some(value), None],
+                    BranchCondition::Compare { lhs, rhs, .. } => [Some(lhs), Some(rhs)],
+                    BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => [None; 2],
+                };
+                [lhs, rhs, branch_value(taken), branch_value(skipped)]
+            }
+            Self::Call {
+                target,
+                return_address,
+            } => [exit_value(target), Some(return_address), None, None],
+            Self::Exit { target, .. } => [exit_value(target), None, None, None],
+        }
+        .into_iter()
+        .flatten()
+    }
+}
+
 /// Block terminator with its precise guest source.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Terminator {
@@ -994,6 +1030,124 @@ mod tests {
     use super::*;
     use crate::SuperBlockBuilder;
     use core::mem::size_of;
+
+    #[test]
+    fn branch_values_preserve_order_and_repeated_uses() {
+        let a = ValueId::from_index(0).unwrap();
+        let b = ValueId::from_index(1).unwrap();
+        let edge = Edge::new(BlockId::from_index(0).unwrap());
+        let targets = [
+            (BranchTarget::Block(edge), None),
+            (
+                BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::None,
+                },
+                None,
+            ),
+            (
+                BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x1000),
+                },
+                None,
+            ),
+            (
+                BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Value(a),
+                },
+                Some(a),
+            ),
+            (
+                BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Value(b),
+                },
+                Some(b),
+            ),
+        ];
+        for (condition, inputs) in [
+            (BranchCondition::Constant(false), &[][..]),
+            (BranchCondition::Constant(true), &[][..]),
+            (BranchCondition::Nzcv(crate::NzcvCondition::Equal), &[][..]),
+            (BranchCondition::Value(a), &[a][..]),
+            (
+                BranchCondition::Compare {
+                    lhs: a,
+                    rhs: b,
+                    condition: crate::NzcvCondition::Equal,
+                },
+                &[a, b][..],
+            ),
+            (
+                BranchCondition::Compare {
+                    lhs: a,
+                    rhs: a,
+                    condition: crate::NzcvCondition::Equal,
+                },
+                &[a, a][..],
+            ),
+        ] {
+            for (taken, taken_value) in targets {
+                for (skipped, skipped_value) in targets {
+                    let kind = TerminatorKind::Branch {
+                        condition,
+                        taken,
+                        skipped,
+                    };
+                    let mut expected = inputs.to_vec();
+                    expected.extend(taken_value);
+                    expected.extend(skipped_value);
+                    assert_eq!(kind.values().collect::<Vec<_>>(), expected, "{kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn call_exit_and_jump_values_exclude_static_targets() {
+        let value = ValueId::from_index(0).unwrap();
+        let edge = Edge::new(BlockId::from_index(0).unwrap());
+        assert_eq!(TerminatorKind::Jump(edge).values().count(), 0);
+        for (target, inputs) in [
+            (ExitTarget::None, &[][..]),
+            (ExitTarget::Guest(0x1000), &[][..]),
+            (ExitTarget::Value(value), &[value][..]),
+        ] {
+            let exit = TerminatorKind::Exit {
+                reason: ExitReason::Direct,
+                target,
+            };
+            assert_eq!(exit.values().collect::<Vec<_>>(), inputs);
+            let call = TerminatorKind::Call {
+                target,
+                return_address: value,
+            };
+            let mut expected = inputs.to_vec();
+            expected.push(value);
+            assert_eq!(call.values().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn repeated_call_values_are_counted_and_checked() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let address = block.immediate(source, Type::I64, 0x2000).unwrap();
+        block
+            .call(Some(source), ExitTarget::Value(address), address)
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        assert_eq!(ir.values[address].use_count(), 2);
+        crate::verify(&ir).unwrap();
+        ir.values[address].retain();
+        assert_eq!(
+            crate::verify(&ir),
+            Err(crate::VerifyError::BadUseCount(address))
+        );
+    }
 
     #[test]
     fn hot_records_stay_compact() {

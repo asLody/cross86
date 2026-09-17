@@ -1164,7 +1164,9 @@ impl<'a> BlockBuilder<'a, Open> {
         {
             return Err(BuildError::InvalidSource(source));
         }
-        retain_terminator_values(&mut self.owner.superblock, kind);
+        for value in kind.values() {
+            self.owner.superblock.retain_value(value);
+        }
         self.owner.superblock.blocks[self.block].terminator = Some(Terminator::new(source, kind));
         self.owner.blocks[self.block.index()] = BlockState::Sealed;
         Ok(ClosedBlock(self.block))
@@ -1194,48 +1196,6 @@ const fn canonical_result_opcode(opcode: Opcode) -> bool {
             | Opcode::Not
             | Opcode::Neg
     )
-}
-
-fn retain_terminator_values(superblock: &mut SuperBlock, kind: TerminatorKind) {
-    match kind {
-        TerminatorKind::Jump(_) => {}
-        TerminatorKind::Branch {
-            condition,
-            taken,
-            skipped,
-        } => {
-            match condition {
-                crate::BranchCondition::Value(value) => superblock.retain_value(value),
-                crate::BranchCondition::Compare { lhs, rhs, .. } => {
-                    superblock.retain_value(lhs);
-                    superblock.retain_value(rhs);
-                }
-                crate::BranchCondition::Nzcv(_) | crate::BranchCondition::Constant(_) => {}
-            }
-            retain_target_value(superblock, taken);
-            retain_target_value(superblock, skipped);
-        }
-        TerminatorKind::Call {
-            target,
-            return_address,
-        } => {
-            retain_exit_value(superblock, target);
-            superblock.retain_value(return_address);
-        }
-        TerminatorKind::Exit { target, .. } => retain_exit_value(superblock, target),
-    }
-}
-
-fn retain_target_value(superblock: &mut SuperBlock, target: crate::BranchTarget) {
-    if let crate::BranchTarget::Exit { target, .. } = target {
-        retain_exit_value(superblock, target);
-    }
-}
-
-fn retain_exit_value(superblock: &mut SuperBlock, target: ExitTarget) {
-    if let ExitTarget::Value(value) = target {
-        superblock.retain_value(value);
-    }
 }
 
 fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
