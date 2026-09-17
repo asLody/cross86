@@ -185,28 +185,25 @@ pub fn parse_cond(s: &str) -> Option<u8> {
 }
 
 fn parse_bare_reg(s: &str) -> Option<Operand> {
-    let (prefix, num_str) = if s.len() >= 2 {
-        (s.as_bytes()[0], &s[1..])
-    } else {
-        return None;
-    };
-    let num: u8 = num_str.parse().ok()?;
+    let mut characters = s.chars();
+    let prefix = characters.next()?;
+    let num: u8 = characters.as_str().parse().ok()?;
     if num > 31 {
         return None;
     }
     let ts: TokenStream = quote::quote!(#num);
     match prefix {
-        b'x' | b'X' => Some(Operand::XReg(ts)),
-        b'w' | b'W' => Some(Operand::WReg(ts)),
-        b'v' | b'V' => Some(Operand::VReg {
+        'x' | 'X' => Some(Operand::XReg(ts)),
+        'w' | 'W' => Some(Operand::WReg(ts)),
+        'v' | 'V' => Some(Operand::VReg {
             expr: ts,
             arr: None,
             lane: None,
         }),
-        b's' => Some(Operand::SReg(ts)),
-        b'd' => Some(Operand::DReg(ts)),
-        b'q' => Some(Operand::QReg(ts)),
-        b'b' => Some(Operand::BReg(ts)),
+        's' => Some(Operand::SReg(ts)),
+        'd' => Some(Operand::DReg(ts)),
+        'q' => Some(Operand::QReg(ts)),
+        'b' => Some(Operand::BReg(ts)),
         _ => None,
     }
 }
@@ -811,6 +808,36 @@ mod tests {
     use quote::quote;
 
     use super::{Operand, Statement, parse_block, parse_sysreg};
+
+    #[test]
+    fn unicode_identifiers_remain_immediate_expressions() {
+        for name in ["\u{53d8}\u{91cf}", "\u{3b4}", "x\u{3b4}"] {
+            let identifier = syn::Ident::new(name, proc_macro2::Span::call_site());
+            let block = parse_block(quote!(writer; MOV X(0), #identifier)).unwrap();
+            let Statement::Inst(instruction) = &block.stmts[0] else {
+                panic!("expected instruction")
+            };
+            let Operand::Imm(expression) = &instruction.operands[1] else {
+                panic!("expected immediate expression")
+            };
+            assert_eq!(expression.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn bare_register_numbers_stay_within_architectural_range() {
+        for prefix in ["x", "X", "w", "W", "v", "V", "s", "d", "q", "b"] {
+            for number in [0, 31] {
+                assert!(super::parse_bare_reg(&format!("{prefix}{number}")).is_some());
+            }
+            for number in [32, 255, 256] {
+                assert!(super::parse_bare_reg(&format!("{prefix}{number}")).is_none());
+            }
+        }
+        for name in ["", "x", "value", "S0", "D0", "Q0", "B0"] {
+            assert!(super::parse_bare_reg(name).is_none());
+        }
+    }
 
     #[test]
     fn vector_aliases_share_arrangement_and_lane_parsing() {
