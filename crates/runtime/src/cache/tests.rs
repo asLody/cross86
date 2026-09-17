@@ -141,7 +141,7 @@ fn full_invalidation_clears_eviction_order() {
     );
 
     assert_eq!(cache.invalidate_all_with(|_| {}), 1);
-    assert!(cache.unit_order.lock().entries.is_empty());
+    assert!(cache.unit_order.lock().is_empty());
 }
 
 #[test]

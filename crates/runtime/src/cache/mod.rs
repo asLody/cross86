@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -14,12 +13,14 @@ use crate::block::{CompiledBlock, CompiledUnit, GuestRange};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 
 mod gate;
+mod order;
+
+use order::UnitOrder;
 
 use gate::{CacheInvalidationLock, CacheReadGuard};
 
 const DEFAULT_SHARD_COUNT: usize = 64;
 const COMPILE_GATE_COUNT: usize = 1024;
-const UNIT_ORDER_COMPACT_MIN: usize = 4096;
 const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
 const COVER_PAGE_SHIFT: u32 = 12;
 // Keep sparse-entry pressure local to 512 KiB. Large PE images commonly mix
@@ -120,12 +121,6 @@ pub struct CachedUnit {
 struct UnitRecord {
     unit: CompiledUnit,
     publication: u64,
-}
-
-#[derive(Debug, Default)]
-struct UnitOrder {
-    next_publication: u64,
-    entries: VecDeque<(CacheKey, u64)>,
 }
 
 impl UnitRecord {
@@ -572,24 +567,11 @@ impl BlockCache {
         }
 
         let mut order = self.track_unit_order.then(|| self.unit_order.lock());
-        let publication = order.as_mut().map_or(0, |order| {
-            let publication = order.next_publication;
-            order.next_publication = order.next_publication.wrapping_add(1);
-            publication
-        });
+        let publication = order.as_mut().map_or(0, |order| order.next_publication());
         let mut units = self.units.lock();
         units.insert(unit_key, UnitRecord { unit, publication });
         if let Some(order) = order.as_mut() {
-            order.entries.push_back((unit_key, publication));
-            if order.entries.len() >= UNIT_ORDER_COMPACT_MIN
-                && order.entries.len() > units.len().saturating_mul(2)
-            {
-                order.entries.retain(|(key, publication)| {
-                    units
-                        .get(key)
-                        .is_some_and(|record| record.publication == *publication)
-                });
-            }
+            order.record(unit_key, publication, &units);
         }
         let Some(record) = units.get(&unit_key) else {
             unreachable!("published unit record must exist");
@@ -674,7 +656,7 @@ impl BlockCache {
             entries.entries.clear();
             shard.version.fetch_add(1, AtomicOrdering::Release);
         }
-        self.unit_order.lock().entries.clear();
+        self.unit_order.lock().clear();
         self.cover_pages.lock().clear();
         let removed = retired_units.len();
         for unit in retired_units {
@@ -698,15 +680,9 @@ impl BlockCache {
         let mut retired_units = Vec::with_capacity(units.len().saturating_sub(target_count));
 
         while units.len() > target_count {
-            let Some((unit_key, publication)) = order.entries.pop_front() else {
+            let Some(unit_key) = order.pop_current(&units) else {
                 break;
             };
-            if !units
-                .get(&unit_key)
-                .is_some_and(|record| record.publication == publication)
-            {
-                continue;
-            }
             if let Some(unit) = self.remove_unit_locked(&mut units, unit_key) {
                 retired_units.push(unit);
             }
