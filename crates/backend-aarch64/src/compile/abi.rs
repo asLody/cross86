@@ -3092,25 +3092,26 @@ fn crc32_update(initial: u32, bytes: &[u8], polynomial: u32) -> u32 {
 }
 
 fn branch_delta(source: usize, target: usize) -> Result<i32, BackendError> {
-    relative_word_delta(source, target, 26)
+    relative_word_delta::<26>(source, target)
 }
 
 #[cfg(any(target_arch = "arm64ec", test))]
 fn branch14_delta(source: usize, target: usize) -> Result<i32, BackendError> {
-    relative_word_delta(source, target, 14)
+    relative_word_delta::<14>(source, target)
 }
 
 fn branch19_delta(source: usize, target: usize) -> Result<i32, BackendError> {
-    relative_word_delta(source, target, 19)
+    relative_word_delta::<19>(source, target)
 }
 
-fn relative_word_delta(source: usize, target: usize, bits: u8) -> Result<i32, BackendError> {
+fn relative_word_delta<const BITS: u32>(source: usize, target: usize) -> Result<i32, BackendError> {
+    const { assert!(BITS > 0 && BITS < i32::BITS) };
     let delta = isize::try_from(target)
         .ok()
         .and_then(|target| isize::try_from(source).ok().map(|source| target - source))
         .and_then(|delta| i32::try_from(delta).ok())
         .ok_or(BackendError::CodeTooLarge)?;
-    let limit = 1_i32 << (bits - 1);
+    let limit = 1_i32 << (BITS - 1);
     if !(-limit..limit).contains(&delta) {
         return Err(BackendError::CodeTooLarge);
     }
@@ -3118,7 +3119,7 @@ fn relative_word_delta(source: usize, target: usize, bits: u8) -> Result<i32, Ba
 }
 
 fn adr_delta(source: usize, target: usize) -> Result<i32, BackendError> {
-    let words = relative_word_delta(source, target, 19)?;
+    let words = branch19_delta(source, target)?;
     words.checked_mul(4).ok_or(BackendError::CodeTooLarge)
 }
 
@@ -3156,6 +3157,37 @@ fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> 
 #[cfg(all(test, not(target_arch = "arm64ec")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_offsets_preserve_signed_limits_and_adr_units() {
+        fn check<const BITS: u32>() {
+            let limit = 1_usize << (BITS - 1);
+            for base in [0, 17, 4096] {
+                assert_eq!(relative_word_delta::<BITS>(base, base).ok(), Some(0));
+                assert_eq!(
+                    relative_word_delta::<BITS>(base, base + limit - 1).ok(),
+                    Some(limit as i32 - 1)
+                );
+                assert_eq!(
+                    relative_word_delta::<BITS>(base + limit, base).ok(),
+                    Some(-(limit as i32))
+                );
+                assert!(relative_word_delta::<BITS>(base, base + limit).is_err());
+                assert!(relative_word_delta::<BITS>(base + limit + 1, base).is_err());
+            }
+            assert!(relative_word_delta::<BITS>(0, usize::MAX).is_err());
+            assert!(relative_word_delta::<BITS>(usize::MAX, 0).is_err());
+        }
+        check::<14>();
+        check::<19>();
+        check::<26>();
+        assert_eq!(adr_delta(1, 2).ok(), Some(4));
+        assert_eq!(adr_delta(2, 1).ok(), Some(-4));
+        assert_eq!(adr_delta(0, (1 << 18) - 1).ok(), Some((1 << 20) - 4));
+        assert_eq!(adr_delta(1 << 18, 0).ok(), Some(-(1 << 20)));
+        assert!(adr_delta(0, 1 << 18).is_err());
+        assert!(adr_delta((1 << 18) + 1, 0).is_err());
+    }
 
     #[test]
     fn address_emission_errors_preserve_code_and_records() {
