@@ -1294,26 +1294,99 @@ fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
             }
             _ => {}
         }
-        if bits < 32 {
-            return false;
+        return bits == 32
+            && record.ty() == Type::I32
+            && !matches!(
+                instruction.opcode(),
+                Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState
+            );
+    }
+}
+
+#[cfg(test)]
+mod zero_extension_tests {
+    use super::*;
+
+    #[test]
+    fn producer_width_and_opcode_determine_upper_bits() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        for (opcode, ty, expected) in [
+            (Opcode::Immediate, Type::I8, false),
+            (Opcode::Add, Type::I16, false),
+            (Opcode::Extract, Type::I8, true),
+            (Opcode::Truncate, Type::I16, true),
+            (Opcode::Immediate, Type::I32, true),
+            (Opcode::Add, Type::I32, true),
+            (Opcode::ReadState, Type::I32, false),
+            (Opcode::UnsignedMulWide, Type::I32, false),
+            (Opcode::SignedMulWide, Type::I32, false),
+            (Opcode::Add, Type::I64, false),
+        ] {
+            // Insert directly to test the producer without construction-time folding.
+            let value = block
+                .append_ir(opcode, None, &[], &[ty], 0)
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(block.is_zero_extended(value), expected, "{opcode:?} {ty:?}");
         }
-        if record.ty() != Type::I32 {
-            return false;
+    }
+
+    #[test]
+    fn aliases_and_copies_keep_the_requested_width() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let value = block
+            .append_ir(Opcode::Truncate, None, &[], &[Type::I16], 0)
+            .unwrap()
+            .get(0)
+            .unwrap();
+        let copied = block
+            .append_ir(Opcode::Copy, None, &[value], &[Type::I16], 0)
+            .unwrap()
+            .get(0)
+            .unwrap();
+        for (ty, expected) in [
+            (Type::I8, false),
+            (Type::I16, true),
+            (Type::I32, true),
+            (Type::I64, false),
+        ] {
+            let view = block.register_view(copied, ty).unwrap();
+            assert_eq!(block.is_zero_extended(view), expected, "{ty:?}");
         }
-        match instruction.opcode() {
-            Opcode::Copy | Opcode::Truncate if record.ty() == Type::I32 => {
-                let Some(input) = superblock
-                    .operands(inst)
-                    .and_then(|operands| operands.first())
-                    .copied()
-                else {
-                    return false;
-                };
-                value = input;
-            }
-            Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState => return false,
-            _ => return true,
+    }
+
+    #[test]
+    fn extensions_check_input_width_and_secondary_results_are_rejected() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let input = block
+            .append_ir(Opcode::ReadState, None, &[], &[Type::I16], 0)
+            .unwrap()
+            .get(0)
+            .unwrap();
+        let extended = block
+            .append_ir(Opcode::ZeroExtend, None, &[input], &[Type::I32], 0)
+            .unwrap()
+            .get(0)
+            .unwrap();
+        for (ty, expected) in [(Type::I8, false), (Type::I16, true), (Type::I32, true)] {
+            let view = block.register_view(extended, ty).unwrap();
+            assert_eq!(block.is_zero_extended(view), expected, "{ty:?}");
         }
+        let results = block
+            .append_ir(
+                Opcode::UnsignedMulWide,
+                None,
+                &[input, input],
+                &[Type::I32, Type::I32],
+                0,
+            )
+            .unwrap();
+        assert!(!block.is_zero_extended(results.get(0).unwrap()));
+        assert!(!block.is_zero_extended(results.get(1).unwrap()));
     }
 }
 
