@@ -226,6 +226,20 @@ impl Default for CacheShardSlot {
 }
 
 impl CacheShardSlot {
+    fn lookup_stamped(
+        &self,
+        key: CacheKey,
+        select: impl FnOnce(CacheKey, &[CachedEntrypoint]) -> Option<CachedEntrypoint>,
+    ) -> (Option<CachedEntrypoint>, CacheStamp) {
+        let shard = self.lock.read();
+        let entry = shard
+            .entries
+            .get(&key)
+            .and_then(|entries| select(key, entries.as_slice()));
+        let stamp = CacheStamp(self.version.load(AtomicOrdering::Relaxed));
+        (entry, stamp)
+    }
+
     fn update_entries(&self, update: impl FnOnce(&mut CacheShard)) {
         let mut shard = self.lock.write();
         update(&mut shard);
@@ -363,14 +377,7 @@ impl BlockCache {
 
     #[must_use]
     pub(crate) fn lookup_stamped(&self, key: CacheKey) -> (Option<CachedEntrypoint>, CacheStamp) {
-        let slot = &self.shards[self.shard_index(key)];
-        let shard = slot.lock.read();
-        let entry = shard
-            .entries
-            .get(&key)
-            .and_then(|entries| preferred_lookup_entry(key, entries.as_slice()));
-        let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
-        (entry, stamp)
+        self.shards[self.shard_index(key)].lookup_stamped(key, preferred_lookup_entry)
     }
 
     #[must_use]
@@ -392,14 +399,7 @@ impl BlockCache {
         &self,
         key: CacheKey,
     ) -> (Option<CachedEntrypoint>, CacheStamp) {
-        let slot = &self.shards[self.shard_index(key)];
-        let shard = slot.lock.read();
-        let entry = shard
-            .entries
-            .get(&key)
-            .and_then(|entries| preferred_direct_link_entry(key, entries.as_slice()));
-        let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
-        (entry, stamp)
+        self.shards[self.shard_index(key)].lookup_stamped(key, preferred_direct_link_entry)
     }
 
     #[must_use]

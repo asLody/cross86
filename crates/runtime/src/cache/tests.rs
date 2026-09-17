@@ -458,6 +458,51 @@ fn publish_and_lookup_round_trip() {
 }
 
 #[test]
+fn entry_selection_shares_versions_without_sharing_eligibility() {
+    let cache = BlockCache::new(CacheConfig { shard_count: 1 });
+    let key = sample_key(0x1000);
+    let short = CachedEntrypoint {
+        block: CompiledBlock {
+            direct_link_valid: true,
+            ..sample_block(1, 0x1000, 0x1010)
+        },
+        unit_guest_start: 0x1000,
+    };
+    let long = CachedEntrypoint {
+        block: sample_block(2, 0x1000, 0x1020),
+        unit_guest_start: 0x800,
+    };
+    let slot = &cache.shards[0];
+    slot.insert(key, short);
+    slot.insert(key, long);
+    let (entry, stamp) = cache.lookup_stamped(key);
+    assert_eq!(entry, Some(long));
+    assert_eq!(
+        cache.lookup_direct_link_target_stamped(key),
+        (Some(short), stamp)
+    );
+    let mut other = key;
+    other.domain.guest_profile += 1;
+    assert_eq!(cache.lookup_stamped(other), (None, stamp));
+    assert_eq!(
+        cache.lookup_direct_link_target_stamped(other),
+        (None, stamp)
+    );
+    slot.remove_unit(key, short.unit_guest_start);
+    assert!(!cache.stamp_is_current(key, stamp));
+    let (entry, stamp) = cache.lookup_stamped(key);
+    assert_eq!(entry, Some(long));
+    assert_eq!(cache.lookup_direct_link_target_stamped(key), (None, stamp));
+    slot.clear();
+    assert!(!cache.stamp_is_current(key, stamp));
+    assert_eq!(
+        cache.lookup_stamped(key),
+        cache.lookup_direct_link_target_stamped(key)
+    );
+    assert!(cache.lookup_stamped(key).0.is_none());
+}
+
+#[test]
 fn shard_stamp_tracks_entry_publication_and_removal() {
     let cache = BlockCache::default();
     let key = sample_key(0x1800);
