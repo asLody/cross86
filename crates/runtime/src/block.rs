@@ -392,6 +392,38 @@ pub struct CompiledBlock {
     pub cut_at_budget: bool,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EntryQuality {
+    guest_len: u64,
+    instruction_count: u16,
+    cut_at_budget: bool,
+}
+
+impl EntryQuality {
+    pub(crate) const fn new(
+        guest_start: u64,
+        guest_end: u64,
+        instruction_count: u16,
+        cut_at_budget: bool,
+    ) -> Self {
+        Self {
+            guest_len: guest_end.saturating_sub(guest_start),
+            instruction_count,
+            cut_at_budget,
+        }
+    }
+
+    pub(crate) const fn is_preferred_over(self, other: Self) -> bool {
+        if self.guest_len != other.guest_len {
+            return self.guest_len > other.guest_len;
+        }
+        if self.instruction_count != other.instruction_count {
+            return self.instruction_count > other.instruction_count;
+        }
+        !self.cut_at_budget && other.cut_at_budget
+    }
+}
+
 impl CompiledBlock {
     #[must_use]
     #[inline]
@@ -402,17 +434,17 @@ impl CompiledBlock {
     #[must_use]
     #[inline]
     pub const fn is_preferred_entry_over(self, other: Self) -> bool {
-        let self_len = self.guest_len();
-        let other_len = other.guest_len();
-        if self_len != other_len {
-            return self_len > other_len;
-        }
+        self.entry_quality()
+            .is_preferred_over(other.entry_quality())
+    }
 
-        if self.instruction_count != other.instruction_count {
-            return self.instruction_count > other.instruction_count;
-        }
-
-        !self.cut_at_budget && other.cut_at_budget
+    pub(crate) const fn entry_quality(self) -> EntryQuality {
+        EntryQuality::new(
+            self.guest_start,
+            self.guest_end,
+            self.instruction_count,
+            self.cut_at_budget,
+        )
     }
 
     #[must_use]

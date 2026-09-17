@@ -9,7 +9,7 @@ use hashbrown::HashMap;
 use spin::RwLock;
 
 use crate::backend::{CacheDomain, ExecutableRange};
-use crate::block::{CompiledBlock, CompiledUnit, GuestRange};
+use crate::block::{CompiledBlock, CompiledUnit, EntryQuality, GuestRange};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 
 mod gate;
@@ -439,13 +439,8 @@ impl BlockCache {
         if primary_entry_count != existing_entry_count {
             return (primary_entry_count <= existing_entry_count).then_some(existing_primary);
         }
-        (!candidate_entry_is_preferred_over(
-            guest_start,
-            guest_end,
-            instruction_count,
-            cut_at_budget,
-            existing.primary_block(),
-        ))
+        (!EntryQuality::new(guest_start, guest_end, instruction_count, cut_at_budget)
+            .is_preferred_over(existing.primary_block().entry_quality()))
         .then_some(existing_primary)
     }
 
@@ -1149,25 +1144,6 @@ fn preferred_direct_link_entry(
     entries: &[CachedEntrypoint],
 ) -> Option<CachedEntrypoint> {
     preferred_entries(key, entries).1
-}
-
-#[inline]
-fn candidate_entry_is_preferred_over(
-    guest_start: u64,
-    guest_end: u64,
-    instruction_count: u16,
-    cut_at_budget: bool,
-    existing: CompiledBlock,
-) -> bool {
-    let candidate_len = guest_end.saturating_sub(guest_start);
-    let existing_len = existing.guest_len();
-    if candidate_len != existing_len {
-        return candidate_len > existing_len;
-    }
-    if instruction_count != existing.instruction_count {
-        return instruction_count > existing.instruction_count;
-    }
-    !cut_at_budget && existing.cut_at_budget
 }
 
 impl Default for BlockCache {

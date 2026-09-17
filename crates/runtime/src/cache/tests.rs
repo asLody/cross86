@@ -281,6 +281,44 @@ fn generation_aware_publish_rechecks_after_taking_publish_lock() {
 }
 
 #[test]
+fn entry_quality_matches_candidate_and_published_comparisons() {
+    let mut blocks = Vec::new();
+    for end in [0xfff, 0x1000, 0x1004, 0x1008, u64::MAX] {
+        for instruction_count in [0, 1, 2, u16::MAX] {
+            for cut_at_budget in [false, true] {
+                let mut block = sample_block(1, 0x1000, end);
+                block.instruction_count = instruction_count;
+                block.cut_at_budget = cut_at_budget;
+                blocks.push(block);
+            }
+        }
+    }
+    for &candidate in &blocks {
+        for &existing in &blocks {
+            let rank = |block: CompiledBlock| {
+                (
+                    block.guest_len(),
+                    block.instruction_count,
+                    !block.cut_at_budget,
+                )
+            };
+            let expected = rank(candidate) > rank(existing);
+            assert_eq!(candidate.is_preferred_entry_over(existing), expected);
+            let quality = EntryQuality::new(
+                candidate.guest_start,
+                candidate.guest_end,
+                candidate.instruction_count,
+                candidate.cut_at_budget,
+            );
+            assert_eq!(
+                quality.is_preferred_over(existing.entry_quality()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn preferred_existing_candidate_skips_equivalent_publish() {
     let cache = BlockCache::default();
     let key = sample_key(0x1000);
