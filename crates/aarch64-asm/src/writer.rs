@@ -312,65 +312,79 @@ impl<'a> CodeWriter<'a> {
     /// immediates were pooled. The pool is never executed; callers should keep
     /// it out of hot-path size accounting.
     pub fn flush_literal_pool(&mut self) -> Result<Option<usize>, AssembleError> {
-        let Some(literals) = self.literals.as_mut() else {
+        let Some(pending) = self.literals.as_ref().filter(|pending| !pending.is_empty()) else {
             return Ok(None);
         };
-        if literals.is_empty() {
-            return Ok(None);
-        }
-        let pending = core::mem::take(literals);
         let pool_start = self.pos;
-        if pool_start % 2 == 1 {
-            self.emit_word(crate::enc::nop())?;
-        }
-
+        let mut end = pool_start;
         let mut entries = Vec::<(Literal, usize)>::new();
-        for literal in &pending {
-            let pool_pos = if let Some((_, pos)) = entries
-                .iter()
-                .copied()
-                .find(|(value, _)| *value == literal.value)
-            {
-                pos
-            } else {
-                while !self.pos.is_multiple_of(literal.value.alignment()) {
-                    self.emit_word(crate::enc::nop())?;
-                }
-                let pos = self.pos;
-                match literal.value {
-                    Literal::U64(value) => {
-                        self.emit_word(value as u32)?;
-                        self.emit_word((value >> 32) as u32)?;
+        let mut patches = Vec::with_capacity(pending.len());
+        for literal in pending {
+            let pool_pos =
+                if let Some((_, pos)) = entries.iter().find(|(value, _)| *value == literal.value) {
+                    *pos
+                } else {
+                    let alignment = literal.value.alignment();
+                    let padding = (alignment - end % alignment) % alignment;
+                    let words = match literal.value {
+                        Literal::U64(_) => 2,
+                        Literal::U128(_) => 4,
+                    };
+                    let needed = padding + words;
+                    if needed > self.buf.len() - end {
+                        return Err(AssembleError::BufferOverflow {
+                            needed: end - pool_start + needed,
+                            remaining: self.remaining(),
+                        });
                     }
-                    Literal::U128(value) => {
-                        for word in value.chunks_exact(4) {
-                            self.emit_word(u32::from_le_bytes([
-                                word[0], word[1], word[2], word[3],
-                            ]))?;
-                        }
-                    }
-                }
-                entries.push((literal.value, pos));
-                pos
-            };
+                    let pos = end + padding;
+                    end = pos + words;
+                    entries.push((literal.value, pos));
+                    pos
+                };
             let delta = i32::try_from(pool_pos)
                 .ok()
                 .and_then(|to| i32::try_from(literal.ldr_pos).ok().map(|from| to - from))
+                .filter(|delta| (-0x4_0000..0x4_0000).contains(delta))
                 .ok_or(AssembleError::LiteralOutOfRange {
                     from: literal.ldr_pos,
                     to: pool_pos,
                 })?;
-            if !(-0x4_0000..0x4_0000).contains(&delta) {
-                return Err(AssembleError::LiteralOutOfRange {
-                    from: literal.ldr_pos,
-                    to: pool_pos,
+            if literal.ldr_pos >= pool_start {
+                return Err(AssembleError::WriteOutOfBounds {
+                    at: literal.ldr_pos,
+                    len: pool_start,
                 });
             }
             let instruction = match literal.value {
                 Literal::U64(_) => crate::enc::ldr_literal(1, u32::from(literal.rd), delta),
                 Literal::U128(_) => crate::enc::ldr_simd_literal(2, u32::from(literal.rd), delta),
             };
-            self.write_u32_at(literal.ldr_pos, instruction)?;
+            patches.push((literal.ldr_pos, instruction));
+        }
+
+        // Commit only after every constant and instruction patch has been checked.
+        for (value, pos) in entries {
+            while self.pos < pos {
+                self.emit_word(crate::enc::nop())?;
+            }
+            match value {
+                Literal::U64(value) => {
+                    self.emit_word(value as u32)?;
+                    self.emit_word((value >> 32) as u32)?;
+                }
+                Literal::U128(value) => {
+                    for word in value.chunks_exact(4) {
+                        self.emit_word(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))?;
+                    }
+                }
+            }
+        }
+        for (at, instruction) in patches {
+            self.write_u32_at(at, instruction)?;
+        }
+        if let Some(pending) = &mut self.literals {
+            pending.clear();
         }
         Ok(Some(pool_start))
     }
@@ -473,6 +487,53 @@ pub fn mov_imm_word_count(sf64: bool, immediate: i64) -> Result<usize, AssembleE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_pool_flush_preserves_pending_values_and_code() {
+        let mut storage = [0xdead_beef; 5];
+        let mut writer = CodeWriter::with_literal_pool(&mut storage);
+        writer.emit_mov_imm(0, true, 0x1234_5678_9abc_def0).unwrap();
+        writer.emit_mov_imm(1, true, 0x1234_5678_9abc_def1).unwrap();
+        let before = writer.buf.to_vec();
+        for _ in 0..2 {
+            assert!(matches!(
+                writer.flush_literal_pool(),
+                Err(AssembleError::BufferOverflow { .. })
+            ));
+            assert_eq!(writer.pos(), 2);
+            assert_eq!(writer.buf, before.as_slice());
+            assert_eq!(writer.literals.as_ref().unwrap().len(), 2);
+        }
+        writer.set_position(1).unwrap();
+        assert_eq!(writer.flush_literal_pool().unwrap(), Some(1));
+        assert_eq!(writer.pos(), 4);
+        assert_eq!(
+            writer.read_u32_at(0).unwrap(),
+            crate::enc::ldr_literal(1, 0, 2)
+        );
+        assert_eq!(writer.read_u32_at(2).unwrap(), 0x9abc_def0);
+        assert_eq!(writer.read_u32_at(3).unwrap(), 0x1234_5678);
+        assert_eq!(writer.flush_literal_pool().unwrap(), None);
+    }
+
+    #[test]
+    fn distant_literal_failure_does_not_modify_the_pool() {
+        let mut storage = alloc::vec![0; 0x4_0004];
+        let mut writer = CodeWriter::with_literal_pool(&mut storage);
+        writer.emit_mov_imm(0, true, 0x1234_5678_9abc_def0).unwrap();
+        while writer.pos() < 0x4_0000 {
+            writer.emit_word(crate::enc::nop()).unwrap();
+        }
+        let first = writer.read_u32_at(0).unwrap();
+        assert!(matches!(
+            writer.flush_literal_pool(),
+            Err(AssembleError::LiteralOutOfRange { .. })
+        ));
+        assert_eq!(writer.pos(), 0x4_0000);
+        assert_eq!(writer.read_u32_at(0).unwrap(), first);
+        assert_eq!(writer.literals.as_ref().unwrap().len(), 1);
+        assert!(writer.buf[0x4_0000..].iter().all(|&word| word == 0));
+    }
 
     #[test]
     fn move_immediates_check_capacity_before_writing() {
