@@ -883,12 +883,7 @@ impl BlockCache {
         let cover_pages = self.cover_pages.lock();
         let mut keys = Vec::new();
         for range in ranges {
-            if range.end <= range.start {
-                continue;
-            }
-            let first_page = cover_page(range.start);
-            let last_page = cover_page(range.end.saturating_sub(1));
-            for page in first_page..=last_page {
+            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
                 let Some(records) = cover_pages.get(&page) else {
                     continue;
                 };
@@ -1014,18 +1009,13 @@ impl BlockCache {
         let unit_guest_start = unit.guest_start();
         let mut cover_pages = self.cover_pages.lock();
         for range in unit.covered_ranges() {
-            if range.end <= range.start {
-                continue;
-            }
-            let first_page = cover_page(range.start);
-            let last_page = cover_page(range.end.saturating_sub(1));
             let record = CoverRecord {
                 start: range.start,
                 end: range.end,
                 domain,
                 unit_guest_start,
             };
-            for page in first_page..=last_page {
+            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
                 cover_pages.entry(page).or_default().push(record);
             }
         }
@@ -1035,12 +1025,7 @@ impl BlockCache {
         let unit_guest_start = unit.guest_start();
         let mut cover_pages = self.cover_pages.lock();
         for range in unit.covered_ranges() {
-            if range.end <= range.start {
-                continue;
-            }
-            let first_page = cover_page(range.start);
-            let last_page = cover_page(range.end.saturating_sub(1));
-            for page in first_page..=last_page {
+            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
                 let hashbrown::hash_map::Entry::Occupied(mut entry) = cover_pages.entry(page)
                 else {
                     continue;
@@ -1059,12 +1044,7 @@ impl BlockCache {
     fn remove_interior_records_covered_by(&self, ranges: &[GuestRange]) {
         let mut cover_pages = self.cover_pages.lock();
         for range in ranges {
-            if range.end <= range.start {
-                continue;
-            }
-            let first_region = range.start >> INTERIOR_REGION_SHIFT;
-            let last_region = range.end.saturating_sub(1) >> INTERIOR_REGION_SHIFT;
-            for region in first_region..=last_region {
+            for region in covered_indices::<INTERIOR_REGION_SHIFT>(*range) {
                 let key = INTERIOR_REGION_TAG | region;
                 let hashbrown::hash_map::Entry::Occupied(mut entry) = cover_pages.entry(key) else {
                     continue;
@@ -1083,6 +1063,16 @@ impl BlockCache {
 #[inline]
 const fn cover_page(guest_rip: u64) -> u64 {
     guest_rip / COVER_PAGE_SIZE
+}
+
+#[inline]
+fn covered_indices<const SHIFT: u32>(range: GuestRange) -> core::ops::Range<u64> {
+    // A nonzero shift leaves room for the exclusive end even at u64::MAX.
+    const { assert!(SHIFT > 0 && SHIFT < u64::BITS) };
+    if range.end <= range.start {
+        return 0..0;
+    }
+    (range.start >> SHIFT)..(((range.end - 1) >> SHIFT) + 1)
 }
 
 #[must_use]

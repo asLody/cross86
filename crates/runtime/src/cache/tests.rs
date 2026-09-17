@@ -105,6 +105,35 @@ fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit
 }
 
 #[test]
+fn coverage_indices_preserve_half_open_boundaries() {
+    fn check<const SHIFT: u32>() {
+        let size = 1_u64 << SHIFT;
+        let last = u64::MAX >> SHIFT;
+        for (start, end, expected) in [
+            (0, 0, 0..0),
+            (size, size, 0..0),
+            (size, 0, 0..0),
+            (u64::MAX, u64::MAX, 0..0),
+            (u64::MAX, 0, 0..0),
+            (0, 1, 0..1),
+            (0, size, 0..1),
+            (size - 1, size, 0..1),
+            (size - 1, size + 1, 0..2),
+            (size, size + 1, 1..2),
+            (u64::MAX - 1, u64::MAX, last..last + 1),
+            (0, u64::MAX, 0..last + 1),
+        ] {
+            assert_eq!(
+                covered_indices::<SHIFT>(GuestRange { start, end }),
+                expected
+            );
+        }
+    }
+    check::<COVER_PAGE_SHIFT>();
+    check::<INTERIOR_REGION_SHIFT>();
+}
+
+#[test]
 fn cover_removal_handles_repeated_pages_and_preserves_other_domains() {
     let cache = BlockCache::default();
     let domain = sample_key(0x1000).domain;
