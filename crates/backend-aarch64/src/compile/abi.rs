@@ -2749,41 +2749,46 @@ fn emit_dispatch_fp_save(words: &mut Vec<u32>) {
     ));
 }
 
-fn emit_guest_register_pairs<const LOAD: bool>(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_register_pairs<const LOAD: bool>(words: &mut Vec<u32>) {
+    // Pair instructions use signed seven-bit offsets scaled by the register width.
+    const {
+        assert!(GuestContextLayout::GPR_BASE.is_multiple_of(8));
+        assert!(GuestContextLayout::XMM_BASE.is_multiple_of(16));
+        assert!(JIT_ABI.guest.gprs.len() >= 2 && JIT_ABI.guest.gprs.len().is_multiple_of(2));
+        assert!(JIT_ABI.guest.vectors.len() >= 2 && JIT_ABI.guest.vectors.len().is_multiple_of(2));
+        assert!(GuestContextLayout::GPR_BASE / 8 + JIT_ABI.guest.gprs.len() - 2 <= 63);
+        assert!(GuestContextLayout::XMM_BASE / 16 + JIT_ABI.guest.vectors.len() - 2 <= 63);
+    }
     let gpr_pair = if LOAD { enc::ldp_off } else { enc::stp_off };
     let vector_pair = if LOAD {
         enc::ldp_simd_off
     } else {
         enc::stp_simd_off
     };
-    let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
-        .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair transfer"));
+    let gpr_base = (GuestContextLayout::GPR_BASE / 8) as i32;
     for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
         words.push(gpr_pair(
             1,
             registers[0].into(),
             registers[1].into(),
             STATE_BASE.into(),
-            gpr_base
-                + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("guest GPR offset fits")),
+            gpr_base + (pair * 2) as i32,
         ));
     }
-    let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
-        .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair transfer"));
+    let xmm_base = (GuestContextLayout::XMM_BASE / 16) as i32;
     for (pair, registers) in JIT_ABI.guest.vectors.chunks_exact(2).enumerate() {
         words.push(vector_pair(
             2,
             registers[0].into(),
             registers[1].into(),
             STATE_BASE.into(),
-            xmm_base + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("XMM offset fits")),
+            xmm_base + (pair * 2) as i32,
         ));
     }
-    Ok(())
 }
 
 fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    emit_guest_register_pairs::<true>(words)?;
+    emit_guest_register_pairs::<true>(words);
     words.push(enc::ldr_uoff(
         1,
         CALLRET_SP.into(),
@@ -2838,7 +2843,7 @@ fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
 
 fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), enc::NZCV_SYSREG));
-    emit_guest_register_pairs::<false>(words)?;
+    emit_guest_register_pairs::<false>(words);
     words.push(enc::str_uoff(
         1,
         CALLRET_SP.into(),
@@ -3151,8 +3156,8 @@ mod tests {
     fn guest_register_loads_and_stores_share_layout() {
         let mut loads = Vec::new();
         let mut stores = Vec::new();
-        emit_guest_register_pairs::<true>(&mut loads).unwrap();
-        emit_guest_register_pairs::<false>(&mut stores).unwrap();
+        emit_guest_register_pairs::<true>(&mut loads);
+        emit_guest_register_pairs::<false>(&mut stores);
         assert_eq!(loads.len(), stores.len());
         assert_eq!(
             loads.len(),
