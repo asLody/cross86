@@ -239,6 +239,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn code_version_rebase_preserves_bytes_and_rejects_partial_updates() {
+        let original = CodeVersion::new(
+            alloc::vec![
+                CodeRange::new(0x1000, alloc::vec![1, 2].into_boxed_slice()),
+                CodeRange::new(0x1020, alloc::vec![3, 4, 5].into_boxed_slice()),
+            ]
+            .into_boxed_slice(),
+        );
+        let mut version = original.clone();
+        assert!(version.rebase_guest(0x1000, 0x8000));
+        for (range, old) in version.ranges().iter().zip(original.ranges()) {
+            assert_eq!(range.guest_start(), old.guest_start() + 0x7000);
+            assert_eq!(range.bytes(), old.bytes());
+        }
+        assert!(version.rebase_guest(0x8000, 0x1000));
+        assert_eq!(version, original);
+        // The first address fits, but the second would overflow.
+        assert!(!version.rebase_guest(0x1000, u64::MAX - 0x10));
+        assert_eq!(version, original);
+        assert!(!version.rebase_guest(0x1001, 0));
+        assert_eq!(version, original);
+        assert!(version.rebase_guest(0x1000, u64::MAX - 0x20));
+        assert_eq!(version.ranges()[1].guest_start(), u64::MAX);
+        let mut empty = CodeVersion::new(Box::default());
+        assert!(empty.rebase_guest(u64::MAX, 0));
+        assert!(empty.ranges().is_empty());
+    }
+
+    #[test]
     fn guest_range_intersection_matches_half_open_membership() {
         for a in 0..5 {
             for b in 0..5 {
@@ -378,18 +407,18 @@ impl CodeVersion {
     }
 
     pub fn rebase_guest(&mut self, old_base: u64, new_base: u64) -> bool {
-        let mut starts = Vec::with_capacity(self.ranges.len());
-        for range in &self.ranges {
-            let Some(offset) = range.guest_start.checked_sub(old_base) else {
-                return false;
-            };
-            let Some(start) = new_base.checked_add(offset) else {
-                return false;
-            };
-            starts.push(start);
+        if self.ranges.iter().any(|range| {
+            range
+                .guest_start
+                .checked_sub(old_base)
+                .and_then(|offset| new_base.checked_add(offset))
+                .is_none()
+        }) {
+            return false;
         }
-        for (range, start) in self.ranges.iter_mut().zip(starts) {
-            range.guest_start = start;
+        // Validate every address before changing any range.
+        for range in &mut self.ranges {
+            range.guest_start = new_base + (range.guest_start - old_base);
         }
         true
     }
