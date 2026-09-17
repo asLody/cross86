@@ -823,6 +823,52 @@ fn call_and_syscall_return_addresses_remain_relocatable() {
 }
 
 #[test]
+fn cache_metadata_rejects_unaligned_entry_offsets() {
+    let output = compile_cacheable(&[0x0f, 0x0b]);
+    let image = CodeImage::new(CodeImageId::new([0x3a; CodeImageId::LEN]), 0x1000, 0x2000).unwrap();
+    assert!(!output.entrypoints.is_empty());
+    let owner = Arc::new(TestMappedCode {
+        words: output.code_words().to_vec().into_boxed_slice(),
+    });
+    let ownership = MappedCodeOwnership::new(Arc::clone(&owner)).unwrap();
+    let code = MappedCode::new(owner.words.as_ref(), ownership).unwrap();
+    for field in 0..3 {
+        for offset in 1..4 {
+            let mut invalid = output.clone();
+            let entry = &mut invalid.entrypoints[0];
+            match field {
+                0 => entry.dispatcher_offset = offset,
+                1 => entry.linked_offset = offset,
+                _ => entry.cache_offset = offset,
+            }
+            let metadata = invalid.encode_cache_metadata(image).unwrap();
+            assert!(
+                matches!(
+                    super::output::Aarch64CompileOutput::decode_cache_metadata(
+                        output.code_words().to_vec(),
+                        &metadata,
+                        image,
+                    ),
+                    Err(super::output::CacheMetadataError::InvalidMetadata)
+                ),
+                "field {field}, offset {offset}"
+            );
+            assert!(
+                matches!(
+                    super::output::Aarch64CompileOutput::decode_mapped_cache_metadata(
+                        code.clone(),
+                        &metadata,
+                        image,
+                    ),
+                    Err(super::output::CacheMetadataError::InvalidMetadata)
+                ),
+                "mapped field {field}, offset {offset}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cache_metadata_round_trips_at_a_different_image_base() {
     let bytes = [
         0x48, 0x8b, 0x00, // mov rax,[rax]

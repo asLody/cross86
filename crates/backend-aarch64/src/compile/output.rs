@@ -277,37 +277,39 @@ impl Aarch64CompileOutput {
     }
 
     fn validate_code_offsets(&self) -> Result<(), CacheMetadataError> {
-        let code_bytes = self
-            .code_words()
+        let words = self.code_words();
+        let code_bytes = words
             .len()
             .checked_mul(size_of::<u32>())
             .and_then(|bytes| u32::try_from(bytes).ok())
             .ok_or(CacheMetadataError::InvalidMetadata)?;
-        if self.body_word_offset as usize > self.code_words().len()
+        let valid_entry_offset =
+            |offset: u32| offset < code_bytes && offset.is_multiple_of(size_of::<u32>() as u32);
+        if self.body_word_offset as usize > words.len()
             || self.epilogue_offset > code_bytes
             || self
                 .literal_pool_offset
                 .is_some_and(|offset| offset > code_bytes)
             || self.entrypoints.iter().any(|entry| {
-                entry.dispatcher_offset >= code_bytes
-                    || entry.linked_offset >= code_bytes
-                    || entry.cache_offset >= code_bytes
+                !valid_entry_offset(entry.dispatcher_offset)
+                    || !valid_entry_offset(entry.linked_offset)
+                    || !valid_entry_offset(entry.cache_offset)
             })
             || self
                 .faults
                 .iter()
-                .any(|fault| fault.word_offset() as usize >= self.code_words().len())
+                .any(|fault| fault.word_offset() as usize >= words.len())
             || self
                 .statepoints
                 .iter()
-                .any(|statepoint| statepoint.word_offset() as usize >= self.code_words().len())
+                .any(|statepoint| statepoint.word_offset() as usize >= words.len())
             || self
                 .tso_patches
                 .iter()
-                .any(|patch| !patch.is_valid(self.code_words(), self.epilogue_offset))
+                .any(|patch| !patch.is_valid(words, self.epilogue_offset))
             || self.call_returns.iter().any(|site| {
                 site.transfer_word_offset > site.word_offset
-                    || site.word_offset as usize >= self.code_words().len()
+                    || site.word_offset as usize >= words.len()
             })
             || self
                 .call_returns
