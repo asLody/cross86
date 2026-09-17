@@ -305,7 +305,7 @@ fn parse_statement(
 }
 
 fn parse_instruction(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<Instruction> {
     let mnem_tok = iter
         .next()
@@ -359,7 +359,9 @@ fn parse_instruction(
     })
 }
 
-fn parse_operand(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<Operand> {
+fn parse_operand(
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
+) -> Result<Operand> {
     match iter.peek() {
         Some(TokenTree::Ident(id)) => {
             let name = id.to_string();
@@ -575,11 +577,7 @@ fn parse_operand(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) 
 }
 
 fn parse_vector_list(tokens: TokenStream) -> Result<Operand> {
-    let mut iter = tokens
-        .into_iter()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .peekable();
+    let mut iter = tokens.into_iter().peekable();
     let mut registers = Vec::new();
 
     while iter.peek().is_some() {
@@ -632,7 +630,7 @@ fn parse_vector_list(tokens: TokenStream) -> Result<Operand> {
 }
 
 fn take_group(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<TokenStream> {
     match iter.next() {
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => Ok(g.stream()),
@@ -640,7 +638,7 @@ fn take_group(
     }
 }
 
-fn take_ident(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<String> {
+fn take_ident(iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>) -> Result<String> {
     match iter.next() {
         Some(TokenTree::Ident(id)) => Ok(id.to_string()),
         _ => Err(Error::new(Span::call_site(), "expected ident")),
@@ -648,22 +646,22 @@ fn take_ident(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> 
 }
 
 fn collect_expr(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<TokenStream> {
-    let mut tokens = Vec::new();
+    let mut tokens = TokenStream::new();
     while let Some(tok) = iter.peek() {
         match tok {
             TokenTree::Punct(p) if p.as_char() == ',' || p.as_char() == ';' => break,
             TokenTree::Punct(p) if p.as_char() == ']' => break,
             TokenTree::Punct(p) if p.as_char() == '!' => break,
-            _ => tokens.push(iter.next().expect("peeked")),
+            _ => tokens.extend([iter.next().expect("peeked")]),
         }
     }
-    Ok(tokens.into_iter().collect())
+    Ok(tokens)
 }
 
 fn parse_shift_amount(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<TokenStream> {
     if let Some(TokenTree::Punct(p)) = iter.peek()
         && p.as_char() == '#'
@@ -673,14 +671,14 @@ fn parse_shift_amount(
     collect_expr(iter)
 }
 
-fn parse_vreg(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<Operand> {
+fn parse_vreg(iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>) -> Result<Operand> {
     let expr = take_group(iter)?;
     parse_vector_suffix(expr, iter)
 }
 
 fn parse_vector_suffix(
     expr: TokenStream,
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<Operand> {
     let mut arr = None;
     let mut lane = None;
@@ -709,10 +707,9 @@ fn parse_vector_suffix(
 
 fn parse_mem_operand(
     inner: TokenStream,
-    outer: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    outer: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<Operand> {
-    let inner_tokens: Vec<TokenTree> = inner.into_iter().collect();
-    let mut inner_iter = inner_tokens.into_iter().peekable();
+    let mut inner_iter = inner.into_iter().peekable();
     let base = parse_operand(&mut inner_iter)?;
     let mut offset = MemOffset::None;
     if let Some(TokenTree::Punct(p)) = inner_iter.peek()
@@ -742,7 +739,7 @@ fn parse_mem_operand(
 }
 
 fn parse_mem_offset(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<MemOffset> {
     match iter.peek() {
         Some(TokenTree::Punct(p)) if p.as_char() == '#' => {
@@ -770,7 +767,7 @@ fn parse_mem_offset(
 }
 
 fn parse_mem_reg_shift(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
 ) -> Result<Option<MemRegMode>> {
     if let Some(TokenTree::Punct(p)) = iter.peek()
         && p.as_char() == ','
