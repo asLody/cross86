@@ -10,7 +10,7 @@ use expressions::IMMEDIATE_CACHE_SLOTS;
 use crate::op::AuxValue;
 use crate::pool::BufferPool;
 use crate::recovery::RecoveryRange;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
@@ -173,16 +173,16 @@ impl SuperBlockBuilder {
         })
     }
 
-    /// Finishes the superblock, verifying it when debug assertions are on.
+    /// Finishes the superblock, verifying it in debug and unit-test builds.
     ///
     /// Verification is a compiler self-check over IR the lifter just built, not
     /// a guest-correctness check: a failure means a backend bug, and nothing
     /// downstream can recover from it at runtime. Running it on every JIT
-    /// compile costs a significant share of compile time, so it is gated the
-    /// same way as the `debug_assert!(verify(..))` checks in the optimizer.
+    /// compile costs a significant share of compile time, so production release
+    /// builds omit it while unit tests retain it to exercise invalid IR.
     pub fn finish(self) -> Result<SuperBlock, BuildError> {
         let superblock = self.finish_unchecked()?;
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         verify(&superblock).map_err(BuildError::Verification)?;
         Ok(superblock)
     }
@@ -426,7 +426,7 @@ impl<'a> BlockBuilder<'a, Open> {
         aux: u64,
     ) -> Result<Results<R>, BuildError> {
         self.validate_references(Some(source), &operands)?;
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         self.validate_signature(opcode, &operands, &result_types)?;
         let aux = immediate_aux(opcode, &result_types, aux);
 
