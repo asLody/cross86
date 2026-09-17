@@ -716,6 +716,50 @@ fn compact_addresses_compile_with_dead_shift_flags() {
 }
 
 #[test]
+fn compact_fixed_load_addresses_use_the_memory_displacement() {
+    let rip = 0x5558_b5e6_1000;
+    let bytes = [0x48, 0x8b, 0x05, 0xe1, 0x31, 0, 0, 0x0f, 0x0b];
+    for precise in [false, true] {
+        let mut options = TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        };
+        options.semantics.precise_faults = precise;
+        let backend = Aarch64Backend::new(
+            HostFeatures::empty(),
+            options,
+            runtime::platform::native_platform(),
+        );
+        let source = Code { rip, bytes: &bytes };
+        let output = backend
+            .compiler()
+            .compile(CompileRequest::new(rip), &source)
+            .unwrap();
+        let body = output.body_word_offset() as usize;
+        let words = &output.code_words()[body..];
+        let base = words[0] & 31;
+        assert_eq!(words[0], enc::movz(1, base, 0xb5e6, 1));
+        assert_eq!(words[1], enc::movk(1, base, 0x5558, 2));
+        assert_eq!(words[2] & !31, enc::ldr_uoff(1, 0, base, 0x83d));
+        let cached = backend
+            .compiler()
+            .compile_cacheable_in(
+                CompileRequest::new(rip),
+                &source,
+                TranslationContext::BASELINE,
+                runtime::artifact_cache::ArtifactRequirements::ALL,
+            )
+            .unwrap();
+        assert!(
+            cached
+                .guest_address_relocations()
+                .iter()
+                .any(|slot| slot.guest_address == rip + 0x31e8)
+        );
+    }
+}
+
+#[test]
 fn compact_nearby_guest_addresses_use_adds_and_cache_slots_stay_independent() {
     let bytes = [
         0x8b, 0x05, 0x00, 0x10, 0, 0, 0x8b, 0x0d, 0x00, 0x10, 0, 0, 0x8b, 0x15, 0x00, 0x10, 0, 0,
