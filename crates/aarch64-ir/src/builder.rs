@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::marker::PhantomData;
 use core::ops::Index;
 
@@ -164,6 +164,7 @@ impl SuperBlockBuilder {
             properties: OpProperties::NONE,
             statepoint: None,
             immediate_cache: [None; IMMEDIATE_CACHE_SLOTS],
+            expressions: None,
             marker: PhantomData,
         })
     }
@@ -237,10 +238,38 @@ pub struct BlockBuilder<'a, State> {
     properties: OpProperties,
     statepoint: Option<SourceId>,
     immediate_cache: [Option<ImmediateCacheEntry>; IMMEDIATE_CACHE_SLOTS],
+    expressions: Option<BTreeMap<ExpressionKey, ValueId>>,
     marker: PhantomData<State>,
 }
 
 const IMMEDIATE_CACHE_SLOTS: usize = 8;
+const EXPRESSION_INDEX_MIN_INSTRUCTIONS: usize = 64;
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct ExpressionKey {
+    opcode: u16,
+    ty: u8,
+    aux: u64,
+    operands: [Option<ValueId>; 2],
+}
+
+impl ExpressionKey {
+    fn new(opcode: Opcode, operands: &[ValueId], ty: Type, aux: u64) -> Option<Self> {
+        if !matches!(
+            opcode,
+            Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
+        ) || operands.len() > 2
+        {
+            return None;
+        }
+        Some(Self {
+            opcode: opcode as u16,
+            ty: ty as u8,
+            aux,
+            operands: [operands.first().copied(), operands.get(1).copied()],
+        })
+    }
+}
 
 #[derive(Copy, Clone)]
 struct ImmediateCacheEntry {
@@ -662,6 +691,48 @@ impl<'a> BlockBuilder<'a, Open> {
     }
 
     fn find_expression(
+        &mut self,
+        opcode: Opcode,
+        operands: &[ValueId],
+        result_type: Type,
+        aux: u64,
+    ) -> Option<ValueId> {
+        if self.expressions.is_none()
+            && (self.owner.superblock.block(self.block)?.inst_count as usize)
+                < EXPRESSION_INDEX_MIN_INSTRUCTIONS
+        {
+            return self.find_expression_linear(opcode, operands, result_type, aux);
+        }
+        let Some(key) = ExpressionKey::new(opcode, operands, result_type, aux) else {
+            return self.find_expression_linear(opcode, operands, result_type, aux);
+        };
+        if self.expressions.is_none() {
+            let block = self.owner.superblock.block(self.block)?;
+            // Small blocks keep allocation-free lookup. Index a larger block
+            // once, then update it as instructions arrive instead of rescanning.
+            let mut expressions = BTreeMap::new();
+            for index in block.first_inst as usize..self.owner.superblock.instructions.len() {
+                let inst = InstId::from_index(index)?;
+                let instruction = self.owner.superblock.instruction(inst)?;
+                if instruction.result_count() != 1 {
+                    continue;
+                }
+                let result = self.owner.superblock.result_id(inst, 0)?;
+                if let Some(key) = ExpressionKey::new(
+                    instruction.opcode(),
+                    self.owner.superblock.operands(inst)?,
+                    self.value_type(result)?,
+                    instruction.aux(),
+                ) {
+                    expressions.insert(key, result);
+                }
+            }
+            self.expressions = Some(expressions);
+        }
+        self.expressions.as_ref()?.get(&key).copied()
+    }
+
+    fn find_expression_linear(
         &self,
         opcode: Opcode,
         operands: &[ValueId],
@@ -1139,6 +1210,14 @@ impl<'a> BlockBuilder<'a, Open> {
                 .unwrap_or_else(|| unreachable!("appended immediate must have a result"));
             self.record_immediate(value, result_types[0], aux);
         }
+        if result_count == 1
+            && let Some(expressions) = self.expressions.as_mut()
+            && let Some(key) = ExpressionKey::new(opcode, operands, result_types[0], aux)
+        {
+            let value = ValueId::from_index(result_start as usize)
+                .unwrap_or_else(|| unreachable!("appended expression must have a result"));
+            expressions.insert(key, value);
+        }
         for &value in operands {
             self.owner.superblock.retain_value(value);
         }
@@ -1614,6 +1693,131 @@ mod memory_selection_tests {
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    #[test]
+    fn expression_index_matches_reverse_search() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let lhs = block
+            .read_state(source, Type::I64, crate::StateSlot::Gpr(0))
+            .unwrap();
+        let rhs = block
+            .read_state(source, Type::I64, crate::StateSlot::Gpr(1))
+            .unwrap();
+        for index in 0..128_u64 {
+            // Raw insertion also tests that the newest equal definition wins.
+            for (opcode, inputs, ty, aux) in [
+                (Opcode::Immediate, &[][..], Type::I32, index % 37),
+                (Opcode::Immediate, &[][..], Type::I64, index % 37),
+                (Opcode::Add, &[lhs, rhs][..], Type::I64, 0),
+                (Opcode::Add, &[rhs, lhs][..], Type::I64, 0),
+                (
+                    Opcode::AddShift,
+                    &[lhs, rhs][..],
+                    Type::I64,
+                    Shift::new(ShiftType::Lsl, (index % 7) as u8)
+                        .unwrap()
+                        .encode(),
+                ),
+            ] {
+                let value = block
+                    .append_ir(opcode, Some(source), inputs, &[ty], aux)
+                    .unwrap()
+                    .get(0)
+                    .unwrap();
+                let indexed = block.find_expression(opcode, inputs, ty, aux);
+                assert_eq!(indexed, Some(value));
+                assert_eq!(
+                    indexed,
+                    block.find_expression_linear(opcode, inputs, ty, aux)
+                );
+            }
+        }
+        assert!(block.expressions.is_some());
+        assert_eq!(
+            block.find_expression(Opcode::Immediate, &[], Type::I64, 999),
+            None
+        );
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    #[test]
+    fn expression_index_is_local_and_small_blocks_do_not_allocate_it() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let next = builder.create_block().unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        block.immediate(source, Type::I64, 0x1234).unwrap();
+        assert!(block.expressions.is_none());
+        for value in 0..128 {
+            block.immediate(source, Type::I64, value).unwrap();
+        }
+        assert!(block.expressions.is_some());
+        let edge = block.edge(next).unwrap();
+        block.jump(Some(source), edge).unwrap();
+        let mut block = builder.block(next).unwrap();
+        for value in 0..128 {
+            block.immediate(source, Type::I64, value).unwrap();
+        }
+        assert!(block.expressions.is_some());
+        assert_eq!(
+            block.find_expression(Opcode::Immediate, &[], Type::I64, 0x1234),
+            None
+        );
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    #[test]
+    fn expression_index_keeps_vector_extension_parameters() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let input = block
+            .read_state(source, Type::V128, crate::StateSlot::Vector(0))
+            .unwrap();
+        for value in 0..128 {
+            block.immediate(source, Type::I64, value).unwrap();
+        }
+        let mut definitions = Vec::new();
+        for kind in [crate::VectorExtendKind::Sign, crate::VectorExtendKind::Zero] {
+            for target in [crate::ElementSize::I16, crate::ElementSize::I32] {
+                let aux = crate::VectorExtendOp::new(kind, crate::ElementSize::I8, target).encode();
+                let value = block
+                    .append_ir(
+                        Opcode::VectorExtend,
+                        Some(source),
+                        &[input],
+                        &[Type::V128],
+                        aux,
+                    )
+                    .unwrap()
+                    .get(0)
+                    .unwrap();
+                definitions.push((aux, value));
+            }
+        }
+        for (aux, value) in definitions {
+            assert_eq!(
+                block.find_expression(Opcode::VectorExtend, &[input], Type::V128, aux),
+                Some(value)
+            );
+            assert_eq!(
+                block.find_expression_linear(Opcode::VectorExtend, &[input], Type::V128, aux),
+                Some(value)
+            );
+        }
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .unwrap();
+        builder.finish().unwrap();
+    }
 
     #[test]
     fn reuses_same_typed_immediate_within_a_block() {
