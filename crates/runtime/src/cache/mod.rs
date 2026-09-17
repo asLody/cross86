@@ -12,8 +12,11 @@ use crate::backend::{CacheDomain, ExecutableRange};
 use crate::block::{CompiledBlock, CompiledUnit, EntryQuality, GuestRange};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 
+mod coverage;
 mod gate;
 mod order;
+
+use coverage::CoverageIndex;
 
 use order::UnitOrder;
 
@@ -22,11 +25,6 @@ use gate::{CacheInvalidationLock, CacheReadGuard};
 const DEFAULT_SHARD_COUNT: usize = 64;
 const MAX_SHARD_COUNT: usize = 1 << 16;
 const COMPILE_GATE_COUNT: usize = 1024;
-const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
-const COVER_PAGE_SHIFT: u32 = 12;
-// Keep sparse-entry pressure local to 512 KiB. Large PE images commonly mix
-// protected dispatch code and ordinary functions inside one multi-megabyte span.
-const INTERIOR_REGION_SHIFT: u32 = 19;
 
 const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());
 
@@ -137,33 +135,6 @@ impl UnitRecord {
             domain,
             unit: self.unit,
         }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct CoverRecord {
-    range: GuestRange,
-    domain: CacheDomain,
-    unit_guest_start: u64,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct InteriorRecord {
-    range: GuestRange,
-    domain: CacheDomain,
-    page: u64,
-}
-
-#[derive(Debug, Default)]
-struct CoverageIndex {
-    pages: HashMap<u64, Vec<CoverRecord>>,
-    interior_regions: HashMap<u64, Vec<InteriorRecord>>,
-}
-
-impl CoverageIndex {
-    fn clear(&mut self) {
-        self.pages.clear();
-        self.interior_regions.clear();
     }
 }
 
@@ -855,8 +826,9 @@ impl BlockCache {
     #[must_use]
     #[cfg(test)]
     pub fn find_covering_unit_start(&self, domain: CacheDomain, guest_rip: u64) -> Option<u64> {
-        self.find_covering_record(domain, guest_rip)
-            .map(|record| record.unit_guest_start)
+        self.coverage
+            .lock()
+            .find_covering_unit_start(domain, guest_rip)
     }
 
     #[cfg(test)]
@@ -865,9 +837,7 @@ impl BlockCache {
         domain: CacheDomain,
         guest_rip: u64,
     ) -> Option<CompiledBlock> {
-        let unit_guest_start = self
-            .find_covering_record(domain, guest_rip)?
-            .unit_guest_start;
+        let unit_guest_start = self.find_covering_unit_start(domain, guest_rip)?;
         self.units
             .lock()
             .get(&CacheKey {
@@ -898,31 +868,9 @@ impl BlockCache {
     }
 
     fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {
-        let coverage = self.coverage.lock();
-        let mut keys = Vec::new();
-        for range in ranges {
-            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
-                let Some(records) = coverage.pages.get(&page) else {
-                    continue;
-                };
-                for record in records {
-                    if !record.range.intersects(range.start, range.end) {
-                        continue;
-                    }
-                    keys.push(CacheKey {
-                        guest_rip: record.unit_guest_start,
-                        domain: record.domain,
-                    });
-                }
-            }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        keys
+        self.coverage.lock().unit_keys_intersecting_ranges(ranges)
     }
 
-    /// Classifies a miss and reports whether its large executable region has
-    /// accumulated enough independent interior pages for a smaller budget.
     #[must_use]
     pub(crate) fn entry_compile_profile<const ROOT_LIMIT: usize, const PAGE_LIMIT: usize>(
         &self,
@@ -930,55 +878,13 @@ impl BlockCache {
         guest_rip: u64,
         check_interior_region: bool,
     ) -> (EntryCompilePressure, bool) {
-        const { assert!(ROOT_LIMIT != 0) };
-        const { assert!(PAGE_LIMIT != 0) };
-        let page = cover_page(guest_rip);
-        let coverage = self.coverage.lock();
-        if check_interior_region
-            && coverage
-                .interior_regions
-                .get(&interior_region_key(guest_rip))
-                .is_some_and(|records| {
-                    let Some(first) = records
-                        .iter()
-                        .find(|record| record.domain == domain && record.range.contains(guest_rip))
-                    else {
-                        return false;
-                    };
-                    records
-                        .iter()
-                        .filter(|record| record.domain == domain && record.range == first.range)
-                        .take(PAGE_LIMIT)
-                        .count()
-                        == PAGE_LIMIT
-                })
-        {
-            return (EntryCompilePressure::None, true);
-        }
-        let Some(records) = coverage.pages.get(&page) else {
-            return (EntryCompilePressure::None, false);
-        };
-        let mut roots = [0_u64; ROOT_LIMIT];
-        let mut root_count = 0;
-        for record in records {
-            if record.domain != domain {
-                continue;
-            }
-            if record.range.contains(guest_rip) {
-                return (EntryCompilePressure::Overlap, false);
-            }
-            if cover_page(record.unit_guest_start) != page
-                || roots[..root_count].contains(&record.unit_guest_start)
-            {
-                continue;
-            }
-            roots[root_count] = record.unit_guest_start;
-            root_count += 1;
-            if root_count == ROOT_LIMIT {
-                return (EntryCompilePressure::Fragmented, false);
-            }
-        }
-        (EntryCompilePressure::None, false)
+        self.coverage
+            .lock()
+            .entry_compile_profile::<ROOT_LIMIT, PAGE_LIMIT>(
+                domain,
+                guest_rip,
+                check_interior_region,
+            )
     }
 
     pub(crate) fn record_interior_page(
@@ -994,109 +900,28 @@ impl BlockCache {
         if !range.contains(guest_rip) {
             return;
         }
-        let key = interior_region_key(guest_rip);
-        let page = cover_page(guest_rip);
-        let mut coverage = self.coverage.lock();
-        let records = coverage.interior_regions.entry(key).or_default();
-        if records
-            .iter()
-            .any(|record| record.domain == domain && record.range == range && record.page == page)
-        {
-            return;
-        }
-        records.push(InteriorRecord {
-            range,
-            domain,
-            page,
-        });
-    }
-
-    #[cfg(test)]
-    fn find_covering_record(&self, domain: CacheDomain, guest_rip: u64) -> Option<CoverRecord> {
-        let coverage = self.coverage.lock();
-        let records = coverage.pages.get(&cover_page(guest_rip))?;
-        records
-            .iter()
-            .copied()
-            .find(|record| record.domain == domain && record.range.contains(guest_rip))
+        self.coverage
+            .lock()
+            .record_interior_page(domain, range, guest_rip);
     }
 
     fn insert_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
-        let unit_guest_start = unit.guest_start();
-        let mut coverage = self.coverage.lock();
-        for range in unit.covered_ranges() {
-            let record = CoverRecord {
-                range: *range,
-                domain,
-                unit_guest_start,
-            };
-            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
-                coverage.pages.entry(page).or_default().push(record);
-            }
-        }
+        self.coverage
+            .lock()
+            .insert_cover_records_for_unit(domain, unit);
     }
 
     fn remove_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
-        let unit_guest_start = unit.guest_start();
-        let mut coverage = self.coverage.lock();
-        for range in unit.covered_ranges() {
-            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
-                let hashbrown::hash_map::Entry::Occupied(mut entry) = coverage.pages.entry(page)
-                else {
-                    continue;
-                };
-                let records = entry.get_mut();
-                records.retain(|record| {
-                    record.domain != domain || record.unit_guest_start != unit_guest_start
-                });
-                if records.is_empty() {
-                    entry.remove();
-                }
-            }
-        }
+        self.coverage
+            .lock()
+            .remove_cover_records_for_unit(domain, unit);
     }
 
     fn remove_interior_records_covered_by(&self, ranges: &[GuestRange]) {
-        let mut coverage = self.coverage.lock();
-        for range in ranges {
-            for region in covered_indices::<INTERIOR_REGION_SHIFT>(*range) {
-                let hashbrown::hash_map::Entry::Occupied(mut entry) =
-                    coverage.interior_regions.entry(region)
-                else {
-                    continue;
-                };
-                let records = entry.get_mut();
-                records.retain(|record| {
-                    range.start > record.range.start || range.end < record.range.end
-                });
-                if records.is_empty() {
-                    entry.remove();
-                }
-            }
-        }
+        self.coverage
+            .lock()
+            .remove_interior_records_covered_by(ranges);
     }
-}
-
-#[must_use]
-#[inline]
-const fn cover_page(guest_rip: u64) -> u64 {
-    guest_rip / COVER_PAGE_SIZE
-}
-
-#[inline]
-fn covered_indices<const SHIFT: u32>(range: GuestRange) -> core::ops::Range<u64> {
-    // A nonzero shift leaves room for the exclusive end even at u64::MAX.
-    const { assert!(SHIFT > 0 && SHIFT < u64::BITS) };
-    if range.is_empty() {
-        return 0..0;
-    }
-    (range.start >> SHIFT)..(((range.end - 1) >> SHIFT) + 1)
-}
-
-#[must_use]
-#[inline]
-const fn interior_region_key(guest_rip: u64) -> u64 {
-    guest_rip >> INTERIOR_REGION_SHIFT
 }
 
 #[must_use]

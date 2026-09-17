@@ -68,7 +68,7 @@ fn cache_invalidation_lock_blocks_new_readers_during_invalidation() {
     assert!(reader_entered.load(Ordering::Acquire));
 }
 
-fn sample_key(guest_rip: u64) -> CacheKey {
+pub(super) fn sample_key(guest_rip: u64) -> CacheKey {
     CacheKey {
         guest_rip,
         domain: CacheDomain::new(
@@ -80,7 +80,7 @@ fn sample_key(guest_rip: u64) -> CacheKey {
     }
 }
 
-fn sample_block(id: u64, guest_start: u64, guest_end: u64) -> CompiledBlock {
+pub(super) fn sample_block(id: u64, guest_start: u64, guest_end: u64) -> CompiledBlock {
     let non_zero = NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN);
     CompiledBlock {
         guest_start,
@@ -97,222 +97,11 @@ fn sample_block(id: u64, guest_start: u64, guest_end: u64) -> CompiledBlock {
     }
 }
 
-fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit {
+pub(super) fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit {
     let mut entries = Vec::with_capacity(1 + others.len());
     entries.push(primary);
     entries.extend_from_slice(others);
     CompiledUnit::new(primary, entries.into_boxed_slice())
-}
-
-#[test]
-fn coverage_indices_preserve_half_open_boundaries() {
-    fn check<const SHIFT: u32>() {
-        let size = 1_u64 << SHIFT;
-        let last = u64::MAX >> SHIFT;
-        for (start, end, expected) in [
-            (0, 0, 0..0),
-            (size, size, 0..0),
-            (size, 0, 0..0),
-            (u64::MAX, u64::MAX, 0..0),
-            (u64::MAX, 0, 0..0),
-            (0, 1, 0..1),
-            (0, size, 0..1),
-            (size - 1, size, 0..1),
-            (size - 1, size + 1, 0..2),
-            (size, size + 1, 1..2),
-            (u64::MAX - 1, u64::MAX, last..last + 1),
-            (0, u64::MAX, 0..last + 1),
-        ] {
-            assert_eq!(
-                covered_indices::<SHIFT>(GuestRange { start, end }),
-                expected
-            );
-        }
-    }
-    check::<COVER_PAGE_SHIFT>();
-    check::<INTERIOR_REGION_SHIFT>();
-}
-
-#[test]
-fn coverage_queries_share_half_open_boundaries() {
-    for (start, end) in [(0x1ff0, 0x2010), (u64::MAX - 16, u64::MAX)] {
-        let cache = BlockCache::default();
-        let key = sample_key(start);
-        let unit = sample_unit(sample_block(1, start, end), &[]);
-        cache.insert_cover_records_for_unit(key.domain, &unit);
-        for address in [start - 1, start, end - 1, end] {
-            let covered = address >= start && address < end;
-            assert_eq!(
-                cache.find_covering_record(key.domain, address).is_some(),
-                covered
-            );
-            assert_eq!(
-                cache
-                    .entry_compile_profile::<2, 2>(key.domain, address, false)
-                    .0,
-                if covered {
-                    EntryCompilePressure::Overlap
-                } else {
-                    EntryCompilePressure::None
-                }
-            );
-        }
-        for (a, b, intersects) in [
-            (start - 1, start, false),
-            (start, start, false),
-            (end, start, false),
-            (start, start + 1, true),
-            (end - 1, end, true),
-            (end, end, false),
-        ] {
-            let keys = cache.unit_keys_intersecting_ranges(&[GuestRange { start: a, end: b }]);
-            assert_eq!(keys, if intersects { vec![key] } else { vec![] });
-        }
-    }
-}
-
-#[test]
-fn cover_removal_handles_repeated_pages_and_preserves_other_domains() {
-    let cache = BlockCache::default();
-    let domain = sample_key(0x1000).domain;
-    let mut other_domain = domain;
-    other_domain.guest_profile += 1;
-    let primary = sample_block(1, 0x1000, 0x1010);
-    let unit = CompiledUnit::new_with_ranges(
-        primary,
-        vec![primary].into_boxed_slice(),
-        vec![
-            GuestRange {
-                start: 0x1000,
-                end: 0x2010,
-            },
-            GuestRange {
-                start: 0x1800,
-                end: 0x2020,
-            },
-        ]
-        .into_boxed_slice(),
-    );
-    let survivor = sample_unit(sample_block(2, 0x2800, 0x2810), &[]);
-    cache.insert_cover_records_for_unit(domain, &unit);
-    cache.insert_cover_records_for_unit(other_domain, &unit);
-    cache.insert_cover_records_for_unit(domain, &survivor);
-    cache.remove_cover_records_for_unit(domain, &unit);
-    assert!(cache.find_covering_record(domain, 0x1000).is_none());
-    assert!(cache.find_covering_record(other_domain, 0x1000).is_some());
-    assert!(cache.find_covering_record(domain, 0x2800).is_some());
-    cache.remove_cover_records_for_unit(other_domain, &unit);
-    assert!(
-        !cache
-            .coverage
-            .lock()
-            .pages
-            .contains_key(&cover_page(0x1000))
-    );
-    assert!(cache.find_covering_record(domain, 0x2800).is_some());
-    cache.remove_cover_records_for_unit(domain, &survivor);
-    assert!(cache.coverage.lock().pages.is_empty());
-}
-
-#[test]
-fn interior_counts_stay_separate_from_unit_coverage() {
-    let cache = BlockCache::default();
-    let domain = sample_key(0x1000).domain;
-    let mut other_domain = domain;
-    other_domain.guest_profile += 1;
-    let range = ExecutableRange {
-        start: 1 << INTERIOR_REGION_SHIFT,
-        end: (1 << INTERIOR_REGION_SHIFT) + 0x8000,
-    };
-    assert_eq!(cover_page(0x1000), interior_region_key(range.start));
-    let _ = cache.publish_unit(domain, sample_unit(sample_block(1, 0x1000, 0x1010), &[]));
-
-    cache.record_interior_page(domain, range, range.start);
-    cache.record_interior_page(domain, range, range.start + 1);
-    cache.record_interior_page(other_domain, range, range.start + 0x1000);
-    cache.record_interior_page(
-        domain,
-        ExecutableRange {
-            start: range.start,
-            end: range.end - 1,
-        },
-        range.start + 0x2000,
-    );
-    let key = interior_region_key(range.start);
-    assert_eq!(cache.coverage.lock().interior_regions[&key].len(), 3);
-    assert_eq!(
-        cache.entry_compile_profile::<2, 2>(domain, range.start, true),
-        (EntryCompilePressure::None, false)
-    );
-    cache.record_interior_page(domain, range, range.start + 0x1000);
-    assert_eq!(
-        cache.entry_compile_profile::<2, 2>(domain, range.start, true),
-        (EntryCompilePressure::None, true)
-    );
-    assert_eq!(
-        cache.entry_compile_profile::<2, 2>(domain, range.start, false),
-        (EntryCompilePressure::None, false)
-    );
-    assert_eq!(
-        cache.entry_compile_profile::<2, 2>(other_domain, range.start, true),
-        (EntryCompilePressure::None, false)
-    );
-    assert_eq!(
-        cache.entry_compile_profile::<2, 2>(domain, 0x1000, true),
-        (EntryCompilePressure::Overlap, false)
-    );
-    assert!(
-        cache
-            .unit_keys_intersecting_ranges(&[GuestRange {
-                start: range.start,
-                end: range.end,
-            }])
-            .is_empty()
-    );
-    assert_eq!(cache.invalidate_all_with(|_| {}), 1);
-    let coverage = cache.coverage.lock();
-    assert!(coverage.pages.is_empty());
-    assert!(coverage.interior_regions.is_empty());
-}
-
-#[test]
-fn interior_removal_requires_full_coverage_and_tolerates_repeated_ranges() {
-    let cache = BlockCache::default();
-    let domain = sample_key(0x1000).domain;
-    cache.record_interior_page(
-        domain,
-        ExecutableRange {
-            start: 0x1000,
-            end: 0x3000,
-        },
-        0x1800,
-    );
-    cache.record_interior_page(
-        domain,
-        ExecutableRange {
-            start: 0x4000,
-            end: 0x6000,
-        },
-        0x4800,
-    );
-    let key = interior_region_key(0x1000);
-    cache.remove_interior_records_covered_by(&[GuestRange {
-        start: 0x1000,
-        end: 0x2000,
-    }]);
-    assert_eq!(cache.coverage.lock().interior_regions[&key].len(), 2);
-    let range = GuestRange {
-        start: 0x1000,
-        end: 0x3000,
-    };
-    cache.remove_interior_records_covered_by(&[range, range]);
-    assert_eq!(cache.coverage.lock().interior_regions[&key].len(), 1);
-    let range = GuestRange {
-        start: 0x4000,
-        end: 0x6000,
-    };
-    cache.remove_interior_records_covered_by(&[range, range]);
-    assert!(!cache.coverage.lock().interior_regions.contains_key(&key));
 }
 
 #[test]
