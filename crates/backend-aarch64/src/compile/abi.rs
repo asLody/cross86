@@ -508,7 +508,11 @@ impl<'a> ExitEmitter<'a> {
             .find(|entry| entry.guest_rip == return_rip)
             .and_then(|entry| entry.linked)
         {
-            self.words[site] = enc::b(branch_delta(site, target)?);
+            self.words[site] = if target == site + 1 {
+                enc::nop()
+            } else {
+                enc::b(branch_delta(site, target)?)
+            };
         } else {
             self.pending_links.push(emit_continuation(
                 self.words,

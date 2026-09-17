@@ -2068,6 +2068,65 @@ fn call_continuation_uses_its_inline_external_entry() {
 }
 
 #[test]
+fn adjacent_call_return_skips_the_extra_branch() {
+    for precise in [false, true] {
+        let mut options = TranslationOptions::default();
+        options.runtime_capabilities.callret_guard_pages = true;
+        options.semantics.precise_faults = precise;
+        let mut output = compile_with(
+            &[
+                0x85, 0xc0, // test eax,eax
+                0x74, 0x05, // je 0x1009
+                0xe8, 0x17, 0, 0, 0,    // call 0x1020
+                0xc3, // ret
+            ],
+            CompileRequest::new(0x1000).with_budget(BlockBudget {
+                instruction_limit: 256,
+                block_limit: 64,
+            }),
+            HostFeatures::empty(),
+            options,
+        );
+        let call = output
+            .pending_links
+            .iter()
+            .find(|link| link.target_rip == 0x1020)
+            .unwrap_or_else(|| panic!("direct call must remain linkable"));
+        let landing = call.site_offset as usize / 4 + 1;
+        assert_eq!(output.code_words()[landing], enc::nop());
+        let site = output.call_returns[0];
+        assert_eq!(site.word_offset as usize, landing);
+        assert_eq!(site.guest_ip, 0x1009);
+        let target = CompileOutput::entrypoints(&output)
+            .iter()
+            .find(|entry| entry.guest_rip == 0x1009)
+            .unwrap_or_else(|| panic!("return entry must remain available"));
+        assert_eq!(target.linked_offset as usize / 4, landing + 1);
+
+        let entry = 0x20_0000;
+        let backend = Aarch64Backend::new(
+            HostFeatures::empty(),
+            options,
+            runtime::platform::native_platform(),
+        );
+        Backend::on_code_published(&backend, &mut output, entry);
+        let mut context = GuestContext::default();
+        let restored = backend
+            .recover_signal(
+                entry + u64::from(site.word_offset) * 4,
+                &PinnedMachineState,
+                &mut context,
+            )
+            .unwrap_or_else(|error| panic!("return state recovery failed: {error:?}"))
+            .unwrap_or_else(|| panic!("return NOP must have a resumable state"));
+        assert_eq!(context.rip, 0x1009);
+        assert_eq!(context.gpr[0], 7);
+        assert_eq!(context.arithmetic_flags & 1, 1);
+        assert_eq!(restored.frame_bytes, 0);
+    }
+}
+
+#[test]
 fn return_uses_inline_shadow_stack_fast_path() {
     let output = compile(&[0xc3]);
     let source = output
