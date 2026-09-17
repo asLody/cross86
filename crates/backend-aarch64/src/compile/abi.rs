@@ -2979,11 +2979,9 @@ fn append_jit(
     words: &mut Vec<u32>,
     emit: impl FnOnce(&mut CodeWriter<'_>) -> Result<(), AssembleError>,
 ) -> Result<(), BackendError> {
-    let mut buffer = [0_u32; 32];
-    let mut writer = CodeWriter::new(&mut buffer);
-    emit(&mut writer).map_err(BackendError::AbiAssembly)?;
-    let len = writer.pos();
-    words.extend_from_slice(&buffer[..len]);
+    let mut buffer = PatchWords::new();
+    buffer.emit(emit)?;
+    words.extend_from_slice(buffer.as_slice());
     Ok(())
 }
 
@@ -3151,6 +3149,42 @@ fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> 
 #[cfg(all(test, not(target_arch = "arm64ec")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_assembly_preserves_output_on_capacity_errors() {
+        let mut words = alloc::vec![enc::brk(1)];
+        let emit_count = |writer: &mut CodeWriter<'_>, count| {
+            for _ in 0..count {
+                writer.emit_word(enc::nop())?;
+            }
+            Ok(())
+        };
+        assert!(
+            append_jit(&mut words, |writer| emit_count(
+                writer,
+                MAX_INLINE_PATCH_WORDS + 1
+            ))
+            .is_err()
+        );
+        assert_eq!(words, alloc::vec![enc::brk(1)]);
+        append_jit(&mut words, |writer| {
+            emit_count(writer, MAX_INLINE_PATCH_WORDS)
+        })
+        .unwrap();
+        assert_eq!(words.len(), MAX_INLINE_PATCH_WORDS + 1);
+        assert!(words[1..].iter().all(|&word| word == enc::nop()));
+
+        let mut patch = PatchWords::new();
+        assert!(patch.push(enc::brk(1)));
+        assert!(
+            patch
+                .emit(|writer| emit_count(writer, MAX_INLINE_PATCH_WORDS))
+                .is_err()
+        );
+        assert_eq!(patch.as_slice(), &[enc::brk(1)]);
+        patch.emit(|writer| writer.emit_word(enc::brk(2))).unwrap();
+        assert_eq!(patch.as_slice(), &[enc::brk(1), enc::brk(2)]);
+    }
 
     #[test]
     fn guest_register_loads_and_stores_share_layout() {

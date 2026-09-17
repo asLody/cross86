@@ -197,26 +197,16 @@ impl<'a> CodeWriter<'a> {
 
     /// Appends one encoded instruction.
     ///
-    /// JIT callers size the temporary buffer before emission. Optimized builds
-    /// therefore write the cursor directly; debug builds retain the boundary
-    /// check so an invalid capacity estimate fails at the emitting operation.
+    /// Returns an error without advancing the cursor when the buffer is full.
     #[inline(always)]
-    #[allow(unsafe_code)]
     pub fn emit_word(&mut self, word: u32) -> Result<(), AssembleError> {
-        if cfg!(debug_assertions) && self.remaining() == 0 {
+        let Some(slot) = self.buf.get_mut(self.pos) else {
             return Err(AssembleError::BufferOverflow {
                 needed: 1,
                 remaining: 0,
             });
-        }
-
-        // SAFETY: optimized JIT callers reserve their complete output range
-        // before constructing the writer. The debug check above audits that
-        // contract during development without adding a branch to every host
-        // instruction emitted in production.
-        unsafe {
-            *self.buf.get_unchecked_mut(self.pos) = word;
-        }
+        };
+        *slot = word;
         self.pos += 1;
         Ok(())
     }
