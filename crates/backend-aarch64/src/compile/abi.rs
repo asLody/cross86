@@ -184,19 +184,26 @@ impl AddressRelocations {
         register: u8,
         guest_address: u64,
     ) -> Result<(), BackendError> {
-        let start = words.len();
-        let encoding_mask = if matches!(self.mode, AddressMode::Compact | AddressMode::Template) {
+        if self.mode == AddressMode::Compact {
+            emit_u64(words, register, guest_address);
+            return Ok(());
+        }
+        let word_offset = self.word_offset(words.len())?;
+        let encoding_mask = if self.mode == AddressMode::Template {
             emit_u64(words, register, guest_address)
         } else {
             emit_u64_fixed(words, register, guest_address);
             0xf
         };
-        if self.mode == AddressMode::Compact {
-            return Ok(());
-        }
-        let word_offset = self.word_offset(start)?;
         self.record(word_offset, register, guest_address, encoding_mask);
         Ok(())
+    }
+
+    fn body_word_offset(&self, body_start: usize, slot_offset: u32) -> Result<u32, BackendError> {
+        let absolute = body_start
+            .checked_add(slot_offset as usize)
+            .ok_or(BackendError::CodeTooLarge)?;
+        self.word_offset(absolute)
     }
 
     fn append_body_slots(
@@ -204,16 +211,17 @@ impl AddressRelocations {
         body_start: usize,
         slots: Vec<GuestAddressSlot>,
     ) -> Result<(), BackendError> {
+        // Validate the whole batch before appending any records.
+        for slot in &slots {
+            self.body_word_offset(body_start, slot.word_offset)?;
+        }
         if self.mode == AddressMode::Template {
             self.template_entries.reserve(slots.len());
         } else {
             self.entries.reserve(slots.len());
         }
         for slot in slots {
-            let absolute = body_start
-                .checked_add(slot.word_offset as usize)
-                .ok_or(BackendError::CodeTooLarge)?;
-            let word_offset = self.word_offset(absolute)?;
+            let word_offset = self.body_word_offset(body_start, slot.word_offset)?;
             self.record(word_offset, slot.register, slot.guest_address, 0xf);
         }
         Ok(())
@@ -3148,6 +3156,51 @@ fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> 
 #[cfg(all(test, not(target_arch = "arm64ec")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_emission_errors_preserve_code_and_records() {
+        for mode in [AddressMode::Template, AddressMode::Relocatable] {
+            let mut records = AddressRelocations::new(mode, 3);
+            let mut words = alloc::vec![enc::nop(); 2];
+            let before = words.clone();
+            assert!(matches!(
+                records.emit(&mut words, 3, 0x2000),
+                Err(BackendError::CodeTooLarge)
+            ));
+            assert_eq!(words, before);
+            assert!(records.entries.is_empty());
+            assert!(records.template_entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn body_address_batch_errors_preserve_existing_records() {
+        for mode in [AddressMode::Template, AddressMode::Relocatable] {
+            let mut records = AddressRelocations::new(mode, 10);
+            let mut words = alloc::vec![enc::nop(); 10];
+            records.emit(&mut words, 3, 0x2000).unwrap();
+            let entries = records.entries.clone();
+            let template_entries = records.template_entries.clone();
+            let slots = alloc::vec![
+                GuestAddressSlot {
+                    word_offset: 20,
+                    register: 4,
+                    guest_address: 0x3000
+                },
+                GuestAddressSlot {
+                    word_offset: 0,
+                    register: 5,
+                    guest_address: 0x4000
+                },
+            ];
+            assert!(matches!(
+                records.append_body_slots(0, slots),
+                Err(BackendError::CodeTooLarge)
+            ));
+            assert_eq!(records.entries, entries);
+            assert_eq!(records.template_entries, template_entries);
+        }
+    }
 
     #[test]
     fn address_records_share_the_code_base_and_mode() {
