@@ -154,6 +154,30 @@ impl AddressRelocations {
         }
     }
 
+    fn word_offset(&self, absolute: usize) -> Result<u32, BackendError> {
+        absolute
+            .checked_sub(self.code_start)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or(BackendError::CodeTooLarge)
+    }
+
+    fn record(&mut self, word_offset: u32, register: u8, guest_address: u64, encoding_mask: u8) {
+        if self.mode == AddressMode::Template {
+            self.template_entries.push(TemplateAddressRelocation {
+                word_offset,
+                register,
+                guest_address,
+                encoding_mask,
+            });
+        } else {
+            self.entries.push(GuestAddressRelocation {
+                word_offset,
+                register,
+                guest_address,
+            });
+        }
+    }
+
     fn emit(
         &mut self,
         words: &mut Vec<u32>,
@@ -161,72 +185,39 @@ impl AddressRelocations {
         guest_address: u64,
     ) -> Result<(), BackendError> {
         let start = words.len();
-        if matches!(self.mode, AddressMode::Compact | AddressMode::Template) {
-            let encoding_mask = emit_u64(words, register, guest_address);
-            if self.mode == AddressMode::Compact {
-                return Ok(());
-            }
-            let word_offset = start
-                .checked_sub(self.code_start)
-                .and_then(|offset| u32::try_from(offset).ok())
-                .ok_or(BackendError::CodeTooLarge)?;
-            self.template_entries.push(TemplateAddressRelocation {
-                word_offset,
-                register,
-                guest_address,
-                encoding_mask,
-            });
+        let encoding_mask = if matches!(self.mode, AddressMode::Compact | AddressMode::Template) {
+            emit_u64(words, register, guest_address)
+        } else {
+            emit_u64_fixed(words, register, guest_address);
+            0xf
+        };
+        if self.mode == AddressMode::Compact {
             return Ok(());
         }
-        emit_u64_fixed(words, register, guest_address);
-        let word_offset = start
-            .checked_sub(self.code_start)
-            .and_then(|offset| u32::try_from(offset).ok())
-            .ok_or(BackendError::CodeTooLarge)?;
-        self.entries.push(GuestAddressRelocation {
-            word_offset,
-            register,
-            guest_address,
-        });
+        let word_offset = self.word_offset(start)?;
+        self.record(word_offset, register, guest_address, encoding_mask);
         Ok(())
     }
-}
 
-fn append_body_address_slots(
-    relocations: &mut AddressRelocations,
-    body_start: usize,
-    code_start: usize,
-    slots: Vec<GuestAddressSlot>,
-) -> Result<(), BackendError> {
-    if relocations.mode == AddressMode::Template {
-        relocations.template_entries.reserve(slots.len());
-    } else {
-        relocations.entries.reserve(slots.len());
-    }
-    for slot in slots {
-        let word_offset = body_start
-            .checked_add(slot.word_offset as usize)
-            .and_then(|offset| offset.checked_sub(code_start))
-            .and_then(|offset| u32::try_from(offset).ok())
-            .ok_or(BackendError::CodeTooLarge)?;
-        if relocations.mode == AddressMode::Template {
-            relocations
-                .template_entries
-                .push(TemplateAddressRelocation {
-                    word_offset,
-                    register: slot.register,
-                    guest_address: slot.guest_address,
-                    encoding_mask: 0xf,
-                });
+    fn append_body_slots(
+        &mut self,
+        body_start: usize,
+        slots: Vec<GuestAddressSlot>,
+    ) -> Result<(), BackendError> {
+        if self.mode == AddressMode::Template {
+            self.template_entries.reserve(slots.len());
         } else {
-            relocations.entries.push(GuestAddressRelocation {
-                word_offset,
-                register: slot.register,
-                guest_address: slot.guest_address,
-            });
+            self.entries.reserve(slots.len());
         }
+        for slot in slots {
+            let absolute = body_start
+                .checked_add(slot.word_offset as usize)
+                .ok_or(BackendError::CodeTooLarge)?;
+            let word_offset = self.word_offset(absolute)?;
+            self.record(word_offset, slot.register, slot.guest_address, 0xf);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -1416,12 +1407,7 @@ impl RuntimeAbi {
 
         let mut address_relocations = AddressRelocations::new(address_mode, code_word_offset);
         if address_mode.records_body_addresses() {
-            append_body_address_slots(
-                &mut address_relocations,
-                body_start,
-                code_word_offset,
-                guest_address_slots,
-            )?;
+            address_relocations.append_body_slots(body_start, guest_address_slots)?;
         }
         let mut call_returns = Vec::new();
         let pending_links = ExitEmitter {
@@ -3162,6 +3148,70 @@ fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> 
 #[cfg(all(test, not(target_arch = "arm64ec")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_records_share_the_code_base_and_mode() {
+        for mode in [AddressMode::Template, AddressMode::Relocatable] {
+            let mut records = AddressRelocations::new(mode, 10);
+            records
+                .append_body_slots(
+                    20,
+                    alloc::vec![GuestAddressSlot {
+                        word_offset: 2,
+                        register: 4,
+                        guest_address: 0x3000,
+                    }],
+                )
+                .unwrap();
+            let mut words = alloc::vec![enc::nop(); 10];
+            records.emit(&mut words, 3, 0x2000).unwrap();
+            let entries: Vec<_> = if mode == AddressMode::Template {
+                assert!(records.entries.is_empty());
+                assert_eq!(records.template_entries[0].encoding_mask, 0xf);
+                assert_eq!(records.template_entries[1].encoding_mask, 1);
+                records
+                    .template_entries
+                    .iter()
+                    .map(|entry| (entry.word_offset, entry.register, entry.guest_address))
+                    .collect()
+            } else {
+                assert!(records.template_entries.is_empty());
+                records
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.word_offset, entry.register, entry.guest_address))
+                    .collect()
+            };
+            assert_eq!(entries, alloc::vec![(12, 4, 0x3000), (0, 3, 0x2000)]);
+        }
+        let mut records = AddressRelocations::new(AddressMode::Compact, 0);
+        let mut words = Vec::new();
+        records.emit(&mut words, 3, 0x2000).unwrap();
+        assert_eq!(words.len(), 1);
+        assert!(records.entries.is_empty());
+        assert!(records.template_entries.is_empty());
+    }
+
+    #[test]
+    fn body_address_offsets_reject_underflow_and_overflow() {
+        for (code_start, body_start, word_offset) in
+            [(10, 0, 2), (0, usize::MAX, 1), (0, u32::MAX as usize, 1)]
+        {
+            let mut records = AddressRelocations::new(AddressMode::Template, code_start);
+            assert!(matches!(
+                records.append_body_slots(
+                    body_start,
+                    alloc::vec![GuestAddressSlot {
+                        word_offset,
+                        register: 3,
+                        guest_address: 0x2000,
+                    }]
+                ),
+                Err(BackendError::CodeTooLarge)
+            ));
+            assert!(records.template_entries.is_empty());
+        }
+    }
 
     #[test]
     fn immediate_encodings_preserve_values_masks_and_registers() {
