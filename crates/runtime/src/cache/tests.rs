@@ -105,6 +105,83 @@ fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit
 }
 
 #[test]
+fn cover_removal_handles_repeated_pages_and_preserves_other_domains() {
+    let cache = BlockCache::default();
+    let domain = sample_key(0x1000).domain;
+    let mut other_domain = domain;
+    other_domain.guest_profile += 1;
+    let primary = sample_block(1, 0x1000, 0x1010);
+    let unit = CompiledUnit::new_with_ranges(
+        primary,
+        vec![primary].into_boxed_slice(),
+        vec![
+            GuestRange {
+                start: 0x1000,
+                end: 0x2010,
+            },
+            GuestRange {
+                start: 0x1800,
+                end: 0x2020,
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    let survivor = sample_unit(sample_block(2, 0x2800, 0x2810), &[]);
+    cache.insert_cover_records_for_unit(domain, &unit);
+    cache.insert_cover_records_for_unit(other_domain, &unit);
+    cache.insert_cover_records_for_unit(domain, &survivor);
+    cache.remove_cover_records_for_unit(domain, &unit);
+    assert!(cache.find_covering_record(domain, 0x1000).is_none());
+    assert!(cache.find_covering_record(other_domain, 0x1000).is_some());
+    assert!(cache.find_covering_record(domain, 0x2800).is_some());
+    cache.remove_cover_records_for_unit(other_domain, &unit);
+    assert!(!cache.cover_pages.lock().contains_key(&cover_page(0x1000)));
+    assert!(cache.find_covering_record(domain, 0x2800).is_some());
+    cache.remove_cover_records_for_unit(domain, &survivor);
+    assert!(cache.cover_pages.lock().is_empty());
+}
+
+#[test]
+fn interior_removal_requires_full_coverage_and_tolerates_repeated_ranges() {
+    let cache = BlockCache::default();
+    let domain = sample_key(0x1000).domain;
+    cache.record_interior_page(
+        domain,
+        ExecutableRange {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        0x1800,
+    );
+    cache.record_interior_page(
+        domain,
+        ExecutableRange {
+            start: 0x4000,
+            end: 0x6000,
+        },
+        0x4800,
+    );
+    let key = interior_region_key(0x1000);
+    cache.remove_interior_records_covered_by(&[GuestRange {
+        start: 0x1000,
+        end: 0x2000,
+    }]);
+    assert_eq!(cache.cover_pages.lock()[&key].len(), 2);
+    let range = GuestRange {
+        start: 0x1000,
+        end: 0x3000,
+    };
+    cache.remove_interior_records_covered_by(&[range, range]);
+    assert_eq!(cache.cover_pages.lock()[&key].len(), 1);
+    let range = GuestRange {
+        start: 0x4000,
+        end: 0x6000,
+    };
+    cache.remove_interior_records_covered_by(&[range, range]);
+    assert!(!cache.cover_pages.lock().contains_key(&key));
+}
+
+#[test]
 fn shard_count_rounding_respects_bounds_without_overflow() {
     for (requested, expected) in [
         (0, 1),

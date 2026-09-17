@@ -1034,7 +1034,6 @@ impl BlockCache {
     fn remove_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
         let unit_guest_start = unit.guest_start();
         let mut cover_pages = self.cover_pages.lock();
-        let mut empty_pages = Vec::new();
         for range in unit.covered_ranges() {
             if range.end <= range.start {
                 continue;
@@ -1042,27 +1041,23 @@ impl BlockCache {
             let first_page = cover_page(range.start);
             let last_page = cover_page(range.end.saturating_sub(1));
             for page in first_page..=last_page {
-                let Some(records) = cover_pages.get_mut(&page) else {
+                let hashbrown::hash_map::Entry::Occupied(mut entry) = cover_pages.entry(page)
+                else {
                     continue;
                 };
+                let records = entry.get_mut();
                 records.retain(|record| {
                     record.domain != domain || record.unit_guest_start != unit_guest_start
                 });
                 if records.is_empty() {
-                    empty_pages.push(page);
+                    entry.remove();
                 }
             }
-        }
-        empty_pages.sort_unstable();
-        empty_pages.dedup();
-        for page in empty_pages {
-            cover_pages.remove(&page);
         }
     }
 
     fn remove_interior_records_covered_by(&self, ranges: &[GuestRange]) {
         let mut cover_pages = self.cover_pages.lock();
-        let mut empty_regions = Vec::new();
         for range in ranges {
             if range.end <= range.start {
                 continue;
@@ -1071,19 +1066,15 @@ impl BlockCache {
             let last_region = range.end.saturating_sub(1) >> INTERIOR_REGION_SHIFT;
             for region in first_region..=last_region {
                 let key = INTERIOR_REGION_TAG | region;
-                let Some(records) = cover_pages.get_mut(&key) else {
+                let hashbrown::hash_map::Entry::Occupied(mut entry) = cover_pages.entry(key) else {
                     continue;
                 };
+                let records = entry.get_mut();
                 records.retain(|record| range.start > record.start || range.end < record.end);
                 if records.is_empty() {
-                    empty_regions.push(key);
+                    entry.remove();
                 }
             }
-        }
-        empty_regions.sort_unstable();
-        empty_regions.dedup();
-        for key in empty_regions {
-            cover_pages.remove(&key);
         }
     }
 }
