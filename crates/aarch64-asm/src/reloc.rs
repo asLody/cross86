@@ -11,6 +11,17 @@ pub enum BranchRelocKind {
     Adrp21,
 }
 
+impl BranchRelocKind {
+    const fn bit_width(self) -> u8 {
+        match self {
+            Self::B26 => 26,
+            Self::BCond19 | Self::Cbz19 | Self::Imm19 => 19,
+            Self::Tbz14 => 14,
+            Self::Adr21 | Self::Adrp21 => 21,
+        }
+    }
+}
+
 #[inline]
 fn field_mask(width: u8) -> u32 {
     if width >= 32 {
@@ -33,11 +44,11 @@ fn fits_signed(value: i128, bits: u8) -> bool {
 #[inline]
 fn encode_signed(
     value: i128,
-    bits: u8,
     kind: BranchRelocKind,
     from: usize,
     to: usize,
 ) -> Result<u32, AssembleError> {
+    let bits = kind.bit_width();
     if !fits_signed(value, bits) {
         return Err(AssembleError::RelocationOutOfRange {
             kind,
@@ -51,21 +62,6 @@ fn encode_signed(
     Ok((value as u32) & field_mask(bits))
 }
 
-#[inline]
-fn patch_signed(
-    word: u32,
-    value: i128,
-    bits: u8,
-    lsb: u8,
-    kind: BranchRelocKind,
-    from: usize,
-    to: usize,
-) -> Result<u32, AssembleError> {
-    let enc = encode_signed(value, bits, kind, from, to)?;
-    let m = field_mask(bits);
-    Ok((word & !(m << lsb)) | (enc << lsb))
-}
-
 pub fn patch_relocation(
     writer: &mut CodeWriter<'_>,
     from: usize,
@@ -75,32 +71,97 @@ pub fn patch_relocation(
     let old = writer.read_u32_at(from)?;
     let fw = from as i128;
     let tw = to as i128;
-    let patched = match kind {
-        BranchRelocKind::B26 => patch_signed(old, tw - fw, 26, 0, kind, from, to)?,
-        BranchRelocKind::BCond19 | BranchRelocKind::Cbz19 | BranchRelocKind::Imm19 => {
-            patch_signed(old, tw - fw, 19, 5, kind, from, to)?
-        }
-        BranchRelocKind::Tbz14 => patch_signed(old, tw - fw, 14, 5, kind, from, to)?,
+    let value = match kind {
+        BranchRelocKind::Adr21 => (tw - fw) << 2,
+        BranchRelocKind::Adrp21 => (tw >> 10) - (fw >> 10),
+        BranchRelocKind::B26
+        | BranchRelocKind::BCond19
+        | BranchRelocKind::Cbz19
+        | BranchRelocKind::Imm19
+        | BranchRelocKind::Tbz14 => tw - fw,
+    };
+    let enc = encode_signed(value, kind, from, to)?;
+    let mask = field_mask(kind.bit_width());
+    let (instruction_mask, fields) = match kind {
+        BranchRelocKind::B26 => (mask, enc),
+        BranchRelocKind::BCond19
+        | BranchRelocKind::Cbz19
+        | BranchRelocKind::Imm19
+        | BranchRelocKind::Tbz14 => (mask << 5, enc << 5),
         BranchRelocKind::Adr21 | BranchRelocKind::Adrp21 => {
-            let value = if kind == BranchRelocKind::Adr21 {
-                (tw - fw) << 2
-            } else {
-                let fp = (fw << 2) >> 12;
-                let tp = (tw << 2) >> 12;
-                tp - fp
-            };
-            let enc = encode_signed(value, 21, kind, from, to)?;
             let immlo = enc & 0b11;
-            let immhi = (enc >> 2) & field_mask(19);
-            (old & !((0b11 << 29) | (field_mask(19) << 5))) | (immlo << 29) | (immhi << 5)
+            let immhi = enc >> 2;
+            (
+                (0b11 << 29) | (field_mask(19) << 5),
+                (immlo << 29) | (immhi << 5),
+            )
         }
     };
+    let patched = (old & !instruction_mask) | fields;
     writer.write_u32_at(from, patched)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_fields_preserve_other_instruction_bits() {
+        for (kind, old, forward, backward) in [
+            (BranchRelocKind::B26, 0x17ff_ffff, 0x1400_0002, 0x17ff_ffff),
+            (
+                BranchRelocKind::BCond19,
+                0x54ff_ffe1,
+                0x5400_0041,
+                0x54ff_ffe1,
+            ),
+            (
+                BranchRelocKind::Cbz19,
+                0xb4ff_fff7,
+                0xb400_0057,
+                0xb4ff_fff7,
+            ),
+            (
+                BranchRelocKind::Imm19,
+                0x58ff_fff7,
+                0x5800_0057,
+                0x58ff_fff7,
+            ),
+            (
+                BranchRelocKind::Tbz14,
+                0x362f_fff7,
+                0x3628_0057,
+                0x362f_fff7,
+            ),
+        ] {
+            let mut words = [0; 2];
+            let mut writer = CodeWriter::new(&mut words);
+            writer.emit_word(0).unwrap();
+            writer.emit_word(old).unwrap();
+            patch_relocation(&mut writer, 1, 3, kind).unwrap();
+            assert_eq!(writer.read_u32_at(1).unwrap(), forward);
+            patch_relocation(&mut writer, 1, 0, kind).unwrap();
+            assert_eq!(writer.read_u32_at(1).unwrap(), backward);
+        }
+    }
+
+    #[test]
+    fn page_displacements_use_each_endpoints_page() {
+        for (from, to, expected) in [
+            (0x3ff, 0x400, 0xb000_0017),
+            (0x400, 0x3ff, 0xf0ff_fff7),
+            (0x400, 0x7ff, 0x9000_0017),
+        ] {
+            let mut words = alloc::vec![0; from + 1];
+            let mut writer = CodeWriter::new(&mut words);
+            for _ in 0..from {
+                writer.emit_word(0).unwrap();
+            }
+            writer.emit_word(0x9000_0017).unwrap();
+            patch_relocation(&mut writer, from, to, BranchRelocKind::Adrp21).unwrap();
+            assert_eq!(writer.read_u32_at(from).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn signed_fields_accept_only_their_exact_range() {
@@ -120,11 +181,11 @@ mod tests {
                 (0, 0),
                 (limit - 1, (1_u32 << (bits - 1)) - 1),
             ] {
-                assert_eq!(encode_signed(value, bits, kind, 3, 7), Ok(expected));
+                assert_eq!(encode_signed(value, kind, 3, 7), Ok(expected));
             }
             for value in [-limit - 1, limit, -(1_i128 << 66), 1_i128 << 66] {
                 assert_eq!(
-                    encode_signed(value, bits, kind, 3, 7),
+                    encode_signed(value, kind, 3, 7),
                     Err(AssembleError::RelocationOutOfRange {
                         kind,
                         from: 3,
