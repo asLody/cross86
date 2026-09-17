@@ -160,6 +160,9 @@ impl<'ctx> BlockCompiler<'ctx> {
             };
         let lifted_at = read_counter(timed);
         let result = (|| {
+            if address_mode == AddressMode::Compact {
+                aarch64_ir::reuse_guest_addresses(&mut ir);
+            }
             aarch64_ir::optimize_pooled(
                 &mut ir,
                 &buffers.ir,

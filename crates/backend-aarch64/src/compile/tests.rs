@@ -637,6 +637,76 @@ fn short_return_template_matches_full_compile_after_move() {
 }
 
 #[test]
+fn compact_addresses_compile_with_dead_shift_flags() {
+    let bytes = [
+        0x48, 0x8d, 0x14, 0x52, // lea rdx,[rdx+rdx*2]
+        0x48, 0xc1, 0xe2, 0x04, // shl rdx,4
+        0x48, 0x03, 0x15, 0, 0x10, 0, 0, // add rdx,[rip+0x1000]
+        0x8b, 0x02, // mov eax,[rdx]
+        0x48, 0x39, 0xc8, // cmp rax,rcx
+        0x74, 0x00, // je next
+    ];
+    let rip = 0x55fe8aa2a11e;
+    let backend = Aarch64Backend::new(
+        HostFeatures::RCPC,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let output = backend
+        .compiler()
+        .compile(CompileRequest::new(rip), &Code { rip, bytes: &bytes })
+        .unwrap();
+    assert!(output.guest_address_relocations().is_empty());
+    assert!(
+        output
+            .code_words()
+            .iter()
+            .any(|word| { word & !0x3ff == enc::ldapr(3, 0, 0) })
+    );
+}
+
+#[test]
+fn compact_nearby_guest_addresses_use_adds_and_cache_slots_stay_independent() {
+    let bytes = [
+        0x8b, 0x05, 0x00, 0x10, 0, 0, 0x8b, 0x0d, 0x00, 0x10, 0, 0, 0x8b, 0x15, 0x00, 0x10, 0, 0,
+    ];
+    let rip = 0x5562c5d00000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::RCPC,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let output = backend
+        .compiler()
+        .compile(CompileRequest::new(rip), &Code { rip, bytes: &bytes })
+        .unwrap();
+    let words = output.code_words();
+    let loads: Vec<_> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| **word & !0x3ff == enc::ldapr(2, 0, 0))
+        .collect();
+    assert_eq!(loads.len(), 3);
+    for (position, (index, word)) in loads.into_iter().enumerate().skip(1) {
+        let base = (word >> 5) & 31;
+        assert_eq!(
+            words[index - 1] & !(31 << 5),
+            enc::add_imm(1, base, 0, position as u32 * 6, 0),
+            "code={words:08x?}"
+        );
+    }
+    let cacheable = compile_cacheable(&bytes);
+    for address in [0x2006, 0x200c, 0x2012] {
+        assert!(
+            cacheable
+                .guest_address_relocations()
+                .iter()
+                .any(|slot| slot.guest_address == address)
+        );
+    }
+}
+
+#[test]
 fn rip_relative_addresses_follow_image_base() {
     let bytes = [
         0x48, 0x8d, 0x3d, 0x19, 0x01, 0x00, 0x00, // lea rdi,[rip+0x119] => 0x1120

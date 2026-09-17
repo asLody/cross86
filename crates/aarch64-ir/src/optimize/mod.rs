@@ -3,12 +3,14 @@ mod constant_offsets;
 mod dead_flags;
 mod dead_state;
 mod extract_bits;
+mod guest_addresses;
 mod vector_zero;
 mod x87_stack;
 
 use crate::{BlockId, BranchTarget, SuperBlock, TerminatorKind};
 
 use crate::pool::BufferPool;
+pub use guest_addresses::reuse_guest_addresses;
 /// Canonicalizes and removes dead operations in place.
 pub fn optimize(superblock: &mut SuperBlock, precise_fault_flags: bool) {
     optimize_pooled(superblock, &BufferPool::default(), precise_fault_flags)

@@ -43,7 +43,7 @@ pub use op::{
     X87CompareValueOp, X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp, X87PopCount,
     X87StackAction, X87StackFault, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
-pub use optimize::{optimize, optimize_pooled};
+pub use optimize::{optimize, optimize_pooled, reuse_guest_addresses};
 pub use pool::BufferPool;
 pub use printer::SuperBlockDisplay;
 pub use recovery::{FlagArithmetic, FlagRecovery, RecoveryFlags, RecoverySource, RecoveryValue};
