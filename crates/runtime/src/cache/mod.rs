@@ -143,8 +143,7 @@ impl UnitRecord {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct CoverRecord {
-    start: u64,
-    end: u64,
+    range: GuestRange,
     domain: CacheDomain,
     unit_guest_start: u64,
 }
@@ -888,7 +887,7 @@ impl BlockCache {
                     continue;
                 };
                 for record in records {
-                    if record.end <= range.start || record.start >= range.end {
+                    if !record.range.intersects(range.start, range.end) {
                         continue;
                     }
                     keys.push(CacheKey {
@@ -920,20 +919,15 @@ impl BlockCache {
             && cover_pages
                 .get(&interior_region_key(guest_rip))
                 .is_some_and(|records| {
-                    let Some(first) = records.iter().find(|record| {
-                        record.domain == domain
-                            && guest_rip >= record.start
-                            && guest_rip < record.end
-                    }) else {
+                    let Some(first) = records
+                        .iter()
+                        .find(|record| record.domain == domain && record.range.contains(guest_rip))
+                    else {
                         return false;
                     };
                     records
                         .iter()
-                        .filter(|record| {
-                            record.domain == domain
-                                && record.start == first.start
-                                && record.end == first.end
-                        })
+                        .filter(|record| record.domain == domain && record.range == first.range)
                         .take(PAGE_LIMIT)
                         .count()
                         == PAGE_LIMIT
@@ -950,7 +944,7 @@ impl BlockCache {
             if record.domain != domain {
                 continue;
             }
-            if guest_rip >= record.start && guest_rip < record.end {
+            if record.range.contains(guest_rip) {
                 return (EntryCompilePressure::Overlap, false);
             }
             if cover_page(record.unit_guest_start) != page
@@ -973,7 +967,11 @@ impl BlockCache {
         range: ExecutableRange,
         guest_rip: u64,
     ) {
-        if guest_rip < range.start || guest_rip >= range.end {
+        let range = GuestRange {
+            start: range.start,
+            end: range.end,
+        };
+        if !range.contains(guest_rip) {
             return;
         }
         let key = interior_region_key(guest_rip);
@@ -981,16 +979,12 @@ impl BlockCache {
         let mut cover_pages = self.cover_pages.lock();
         let records = cover_pages.entry(key).or_default();
         if records.iter().any(|record| {
-            record.domain == domain
-                && record.start == range.start
-                && record.end == range.end
-                && record.unit_guest_start == page
+            record.domain == domain && record.range == range && record.unit_guest_start == page
         }) {
             return;
         }
         records.push(CoverRecord {
-            start: range.start,
-            end: range.end,
+            range,
             domain,
             unit_guest_start: page,
         });
@@ -1000,9 +994,10 @@ impl BlockCache {
     fn find_covering_record(&self, domain: CacheDomain, guest_rip: u64) -> Option<CoverRecord> {
         let cover_pages = self.cover_pages.lock();
         let records = cover_pages.get(&cover_page(guest_rip))?;
-        records.iter().copied().find(|record| {
-            record.domain == domain && guest_rip >= record.start && guest_rip < record.end
-        })
+        records
+            .iter()
+            .copied()
+            .find(|record| record.domain == domain && record.range.contains(guest_rip))
     }
 
     fn insert_cover_records_for_unit(&self, domain: CacheDomain, unit: &CompiledUnit) {
@@ -1010,8 +1005,7 @@ impl BlockCache {
         let mut cover_pages = self.cover_pages.lock();
         for range in unit.covered_ranges() {
             let record = CoverRecord {
-                start: range.start,
-                end: range.end,
+                range: *range,
                 domain,
                 unit_guest_start,
             };
@@ -1050,7 +1044,9 @@ impl BlockCache {
                     continue;
                 };
                 let records = entry.get_mut();
-                records.retain(|record| range.start > record.start || range.end < record.end);
+                records.retain(|record| {
+                    range.start > record.range.start || range.end < record.range.end
+                });
                 if records.is_empty() {
                     entry.remove();
                 }

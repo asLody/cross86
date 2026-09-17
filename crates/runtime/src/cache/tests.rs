@@ -134,6 +134,44 @@ fn coverage_indices_preserve_half_open_boundaries() {
 }
 
 #[test]
+fn coverage_queries_share_half_open_boundaries() {
+    for (start, end) in [(0x1ff0, 0x2010), (u64::MAX - 16, u64::MAX)] {
+        let cache = BlockCache::default();
+        let key = sample_key(start);
+        let unit = sample_unit(sample_block(1, start, end), &[]);
+        cache.insert_cover_records_for_unit(key.domain, &unit);
+        for address in [start - 1, start, end - 1, end] {
+            let covered = address >= start && address < end;
+            assert_eq!(
+                cache.find_covering_record(key.domain, address).is_some(),
+                covered
+            );
+            assert_eq!(
+                cache
+                    .entry_compile_profile::<2, 2>(key.domain, address, false)
+                    .0,
+                if covered {
+                    EntryCompilePressure::Overlap
+                } else {
+                    EntryCompilePressure::None
+                }
+            );
+        }
+        for (a, b, intersects) in [
+            (start - 1, start, false),
+            (start, start, false),
+            (end, start, false),
+            (start, start + 1, true),
+            (end - 1, end, true),
+            (end, end, false),
+        ] {
+            let keys = cache.unit_keys_intersecting_ranges(&[GuestRange { start: a, end: b }]);
+            assert_eq!(keys, if intersects { vec![key] } else { vec![] });
+        }
+    }
+}
+
+#[test]
 fn cover_removal_handles_repeated_pages_and_preserves_other_domains() {
     let cache = BlockCache::default();
     let domain = sample_key(0x1000).domain;
