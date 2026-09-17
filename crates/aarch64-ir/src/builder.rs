@@ -16,9 +16,8 @@ use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
     GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
-    NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl, RecoverySource,
-    RecoveryValue, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef,
-    ValueId, VerifyError,
+    NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl, RecoveryValue,
+    SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef, ValueId, VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
@@ -1131,19 +1130,7 @@ impl<'a> BlockBuilder<'a, Open> {
         for &value in operands {
             self.owner.superblock.retain_value(value);
         }
-        if let Some(flags) = self.owner.superblock.recovery_flags(inst) {
-            for value in flags.values().into_iter().flatten() {
-                self.owner.superblock.retain_value(value);
-            }
-        }
-        let recovery_count = self.owner.superblock.recovery_values(inst).len();
-        for index in 0..recovery_count {
-            if let RecoverySource::Value(value) =
-                self.owner.superblock.recovery_values(inst)[index].source()
-            {
-                self.owner.superblock.retain_value(value);
-            }
-        }
+        self.owner.superblock.update_recovery_uses::<true>(inst);
         if opcode == Opcode::WriteState
             && let Some(&value) = operands.first()
         {

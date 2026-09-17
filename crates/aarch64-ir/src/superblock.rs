@@ -6,8 +6,8 @@ use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
     AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, GuestMode, GuestSource, InstId,
-    MemoryAccess, MemoryId, NzcvControl, OpProperties, Opcode, RecoverySource, RecoveryValue,
-    SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
+    MemoryAccess, MemoryId, NzcvControl, OpProperties, Opcode, RecoveryValue, SourceId, StateWrite,
+    Type, ValueId, VectorBinaryOp,
 };
 
 /// One control-flow edge.
@@ -975,6 +975,27 @@ impl SuperBlock {
         }
     }
 
+    pub(crate) fn update_recovery_uses<const RETAIN: bool>(&mut self, inst: InstId) {
+        let update = |ir: &mut Self, value| {
+            if RETAIN {
+                ir.retain_value(value);
+            } else {
+                ir.release_value(value);
+            }
+        };
+        if let Some(flags) = self.recovery_flags(inst) {
+            for value in flags.values().into_iter().flatten() {
+                update(self, value);
+            }
+        }
+        let recovery_count = self.recovery_values(inst).len();
+        for index in 0..recovery_count {
+            if let Some(value) = self.recovery_values(inst)[index].source().as_value() {
+                update(self, value);
+            }
+        }
+    }
+
     pub(crate) fn remove_instruction(&mut self, inst: InstId) {
         let Some(instruction) = self.instructions.get(inst).copied() else {
             return;
@@ -990,17 +1011,7 @@ impl SuperBlock {
             };
             self.release_value(value);
         }
-        if let Some(flags) = self.recovery_flags(inst) {
-            for value in flags.values().into_iter().flatten() {
-                self.release_value(value);
-            }
-        }
-        let recovery_count = self.recovery_values(inst).len();
-        for index in 0..recovery_count {
-            if let RecoverySource::Value(value) = self.recovery_values(inst)[index].source() {
-                self.release_value(value);
-            }
-        }
+        self.update_recovery_uses::<false>(inst);
         self.instructions[inst].remove();
     }
 
@@ -1278,6 +1289,60 @@ mod tests {
         );
         assert_eq!(ir.values[a].use_count(), 3);
         assert_eq!(ir.values[b].use_count(), 2);
+    }
+
+    #[test]
+    fn removing_shared_recovery_keeps_alias_use_counts_balanced() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let fault_source = builder.add_source(GuestSource::new(0x1004)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let value = block.immediate(source, Type::I64, 1).unwrap();
+        let alias = block.register_view(value, Type::I64).unwrap();
+        block
+            .set_statepoint(
+                fault_source,
+                FlagRecovery::new(
+                    crate::RecoveryFlags::Bzhi {
+                        result: alias,
+                        index: alias,
+                        bits: 64,
+                    },
+                    false,
+                ),
+                [
+                    RecoveryValue::new(StateSlot::Gpr(0), alias),
+                    RecoveryValue::from_state(StateSlot::Gpr(1), StateSlot::Gpr(2)),
+                ],
+            )
+            .unwrap();
+        block.interrupt_poll(fault_source).unwrap();
+        block.interrupt_poll(fault_source).unwrap();
+        block
+            .exit(
+                Some(fault_source),
+                ExitReason::Direct,
+                ExitTarget::Value(value),
+            )
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        let polls: Vec<_> = ir
+            .instructions()
+            .filter_map(|(inst, record)| (record.opcode() == Opcode::InterruptPoll).then_some(inst))
+            .collect();
+        assert_eq!(polls.len(), 2);
+        assert_eq!(ir.values[alias].use_count(), 6);
+        assert_eq!(ir.values[value].use_count(), 7);
+        for (position, inst) in polls.into_iter().enumerate() {
+            ir.remove_instruction(inst);
+            let remaining = (1 - position) as u32 * 3;
+            assert_eq!(ir.values[alias].use_count(), remaining);
+            assert_eq!(ir.values[value].use_count(), remaining + 1);
+            crate::verify(&ir).unwrap();
+            ir.remove_instruction(inst);
+            assert_eq!(ir.values[alias].use_count(), remaining);
+            assert_eq!(ir.values[value].use_count(), remaining + 1);
+        }
     }
 
     #[test]
