@@ -4,6 +4,29 @@ use syn::{Error, Result};
 
 use crate::parse::*;
 
+#[derive(Default)]
+struct Fixups {
+    entries: Vec<(String, syn::Ident, TokenStream)>,
+}
+
+impl Fixups {
+    fn register(&mut self, name: &str, kind: TokenStream) -> syn::Ident {
+        let position = format_ident!("__fix_{}", self.entries.len());
+        self.entries.push((name.to_owned(), position.clone(), kind));
+        position
+    }
+
+    fn emit(&self, writer: &syn::Ident) -> TokenStream {
+        let patches = self.entries.iter().map(|(name, from, kind)| {
+            let target = format_ident!("__lbl_pos_{name}");
+            quote! {
+                aarch64_asm::patch_relocation(&mut #writer, #from, #target, #kind)?;
+            }
+        });
+        quote!(#(#patches)*)
+    }
+}
+
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let block = parse_block(input)?;
     let (writer, bind_writer) = match &block.writer {
@@ -17,40 +40,28 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
     };
     let mut body = Vec::new();
-    let mut labels: Vec<(String, TokenStream)> = Vec::new();
-    let mut fixups: Vec<(String, TokenStream, TokenStream)> = Vec::new();
-    let mut fixup_counter = 0u32;
+    let mut fixups = Fixups::default();
 
     for stmt in &block.stmts {
         match stmt {
             Statement::Label(name) => {
-                let n = name.clone();
-                let label_var = syn::Ident::new(&format!("__lbl_pos_{n}"), Span::call_site());
+                let label_var = format_ident!("__lbl_pos_{name}");
                 body.push(quote! { let #label_var = #writer.pos(); });
-                labels.push((n, quote!(#label_var)));
             }
             Statement::Inst(inst) => {
-                let code = emit_instruction(inst, &writer, &mut fixups, &mut fixup_counter)?;
+                let code = emit_instruction(inst, &writer, &mut fixups)?;
                 body.push(code);
             }
         }
     }
 
-    let fixup_code: Vec<TokenStream> = fixups
-        .iter()
-        .map(|(name, from_pos, kind)| {
-            let label_ident = syn::Ident::new(&format!("__lbl_pos_{name}"), Span::call_site());
-            quote! {
-                aarch64_asm::patch_relocation(&mut #writer, #from_pos, #label_ident, #kind)?;
-            }
-        })
-        .collect();
+    let fixup_code = fixups.emit(&writer);
 
     Ok(quote! {{
         #bind_writer
         (|| -> Result<(), aarch64_asm::AssembleError> {
             #(#body)*
-            #(#fixup_code)*
+            #fixup_code
             Ok(())
         })()
     }})
@@ -121,8 +132,7 @@ fn cond_expr(op: &Operand) -> Result<TokenStream> {
 fn emit_instruction(
     inst: &Instruction,
     w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
+    fixups: &mut Fixups,
 ) -> Result<TokenStream> {
     let ops = &inst.operands;
     let m = inst.mnemonic.as_str();
@@ -130,7 +140,7 @@ fn emit_instruction(
     match m {
         "MOV" => return emit_mov_pseudo(ops, w),
         "b" if inst.cond.is_some() => {
-            return emit_b_cond(inst.cond.expect("checked"), ops, w, fixups, fixup_counter);
+            return emit_b_cond(inst.cond.expect("checked"), ops, w, fixups);
         }
         _ => {}
     }
@@ -230,12 +240,12 @@ fn emit_instruction(
         }
         ("rev", 2) => emit_rev(ops, w),
         ("rev16", 2) if is_gpr(&ops[0]) => emit_rev16(ops, w),
-        ("b", 1) if is_label(&ops[0]) => emit_branch("b", ops, w, fixups, fixup_counter),
+        ("b", 1) if is_label(&ops[0]) => emit_branch("b", ops, w, fixups),
         ("b", 1) if is_imm(&ops[0]) => {
             let imm = imm_expr(&ops[0])?;
             Ok(quote!(#w.emit_word(aarch64_asm::enc::b((#imm) as i32))?;))
         }
-        ("bl", 1) if is_label(&ops[0]) => emit_branch("bl", ops, w, fixups, fixup_counter),
+        ("bl", 1) if is_label(&ops[0]) => emit_branch("bl", ops, w, fixups),
         ("br", 1) => {
             let rn = reg_expr(&ops[0])?;
             Ok(quote!(#w.emit_word(aarch64_asm::enc::br(#rn))?;))
@@ -249,8 +259,8 @@ fn emit_instruction(
             let rn = reg_expr(&ops[0])?;
             Ok(quote!(#w.emit_word(aarch64_asm::enc::ret(#rn))?;))
         }
-        ("cbz", 2) => emit_cbz_cbnz("cbz", ops, w, fixups, fixup_counter),
-        ("cbnz", 2) => emit_cbz_cbnz("cbnz", ops, w, fixups, fixup_counter),
+        ("cbz", 2) => emit_cbz_cbnz("cbz", ops, w, fixups),
+        ("cbnz", 2) => emit_cbz_cbnz("cbnz", ops, w, fixups),
         ("nop", 0) => Ok(quote!(#w.emit_word(aarch64_asm::enc::nop())?;)),
         (
             "ldr" | "str" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "strb" | "strh"
@@ -301,7 +311,7 @@ fn emit_instruction(
         }
         ("bvc", 1) => match &ops[0] {
             Operand::Label(LabelRef::Forward(_) | LabelRef::Backward(_)) => {
-                emit_b_cond(7, ops, w, fixups, fixup_counter)
+                emit_b_cond(7, ops, w, fixups)
             }
             Operand::Imm(imm) => {
                 Ok(quote!(#w.emit_word(aarch64_asm::enc::b_cond(7u32, (#imm) as i32))?;))
@@ -367,7 +377,7 @@ fn emit_instruction(
         }
         ("stlur" | "stlurb" | "stlurh", 2) => emit_stlur(m, ops, w),
         // SIMD - will be handled by a catch-all for now
-        _ => emit_simd_or_fp(inst, w, fixups, fixup_counter),
+        _ => emit_simd_or_fp(inst, w, fixups),
     }
 }
 
@@ -998,19 +1008,12 @@ fn emit_b_cond(
     cond: u8,
     ops: &[Operand],
     w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
+    fixups: &mut Fixups,
 ) -> Result<TokenStream> {
     let c = cond as u32;
     match &ops[0] {
         Operand::Label(LabelRef::Forward(name) | LabelRef::Backward(name)) => {
-            let fix_var = syn::Ident::new(&format!("__fix_{}", *fixup_counter), Span::call_site());
-            *fixup_counter += 1;
-            fixups.push((
-                name.clone(),
-                quote!(#fix_var),
-                quote!(aarch64_asm::BranchRelocKind::BCond19),
-            ));
+            let fix_var = fixups.register(name, quote!(aarch64_asm::BranchRelocKind::BCond19));
             Ok(quote! {
                 let #fix_var = #w.pos();
                 #w.emit_word(aarch64_asm::enc::b_cond(#c, 0))?;
@@ -1030,18 +1033,11 @@ fn emit_branch(
     m: &str,
     ops: &[Operand],
     w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
+    fixups: &mut Fixups,
 ) -> Result<TokenStream> {
     match &ops[0] {
         Operand::Label(LabelRef::Forward(name) | LabelRef::Backward(name)) => {
-            let fix_var = syn::Ident::new(&format!("__fix_{}", *fixup_counter), Span::call_site());
-            *fixup_counter += 1;
-            fixups.push((
-                name.clone(),
-                quote!(#fix_var),
-                quote!(aarch64_asm::BranchRelocKind::B26),
-            ));
+            let fix_var = fixups.register(name, quote!(aarch64_asm::BranchRelocKind::B26));
             let f = if m == "b" {
                 quote!(aarch64_asm::enc::b)
             } else {
@@ -1060,20 +1056,13 @@ fn emit_cbz_cbnz(
     m: &str,
     ops: &[Operand],
     w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
+    fixups: &mut Fixups,
 ) -> Result<TokenStream> {
     let s = sf(&ops[0]);
     let rt = reg_expr(&ops[0])?;
     match &ops[1] {
         Operand::Label(LabelRef::Forward(name) | LabelRef::Backward(name)) => {
-            let fix_var = syn::Ident::new(&format!("__fix_{}", *fixup_counter), Span::call_site());
-            *fixup_counter += 1;
-            fixups.push((
-                name.clone(),
-                quote!(#fix_var),
-                quote!(aarch64_asm::BranchRelocKind::Cbz19),
-            ));
+            let fix_var = fixups.register(name, quote!(aarch64_asm::BranchRelocKind::Cbz19));
             let f = if m == "cbz" {
                 quote!(aarch64_asm::enc::cbz)
             } else {
@@ -1612,18 +1601,13 @@ fn emit_stlur(m: &str, ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     Ok(quote!(#w.emit_word(aarch64_asm::enc::stlur(#size, #rt, #base, #off))?;))
 }
 
-fn emit_simd_or_fp(
-    inst: &Instruction,
-    w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
-) -> Result<TokenStream> {
+fn emit_simd_or_fp(inst: &Instruction, w: &syn::Ident, fixups: &mut Fixups) -> Result<TokenStream> {
     let ops = &inst.operands;
     let m = inst.mnemonic.as_str();
 
     match (m, ops.len()) {
-        ("tbz", 3) => emit_tbz_tbnz("tbz", ops, w, fixups, fixup_counter),
-        ("tbnz", 3) => emit_tbz_tbnz("tbnz", ops, w, fixups, fixup_counter),
+        ("tbz", 3) => emit_tbz_tbnz("tbz", ops, w, fixups),
+        ("tbnz", 3) => emit_tbz_tbnz("tbnz", ops, w, fixups),
 
         ("ldr" | "str" | "ldur" | "stur", 2) if is_vreg(&ops[0]) && is_mem(&ops[1]) => {
             emit_simd_load_store(m, ops, w)
@@ -1893,7 +1877,7 @@ fn emit_simd_or_fp(
         }
 
         ("ldr" | "str", 2) if is_gpr(&ops[0]) && is_label(&ops[1]) => {
-            emit_ldr_literal(m, ops, w, fixups, fixup_counter)
+            emit_ldr_literal(m, ops, w, fixups)
         }
 
         _ => Err(Error::new(
@@ -1997,20 +1981,13 @@ fn emit_tbz_tbnz(
     m: &str,
     ops: &[Operand],
     w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
+    fixups: &mut Fixups,
 ) -> Result<TokenStream> {
     let rt = reg_expr(&ops[0])?;
     let bit = imm_expr(&ops[1])?;
     match &ops[2] {
         Operand::Label(LabelRef::Forward(name) | LabelRef::Backward(name)) => {
-            let fix_var = syn::Ident::new(&format!("__fix_{}", *fixup_counter), Span::call_site());
-            *fixup_counter += 1;
-            fixups.push((
-                name.clone(),
-                quote!(#fix_var),
-                quote!(aarch64_asm::BranchRelocKind::Tbz14),
-            ));
+            let fix_var = fixups.register(name, quote!(aarch64_asm::BranchRelocKind::Tbz14));
             let f = if m == "tbz" {
                 quote!(aarch64_asm::enc::tbz)
             } else {
@@ -2895,20 +2872,13 @@ fn emit_ldr_literal(
     _m: &str,
     ops: &[Operand],
     w: &syn::Ident,
-    fixups: &mut Vec<(String, TokenStream, TokenStream)>,
-    fixup_counter: &mut u32,
+    fixups: &mut Fixups,
 ) -> Result<TokenStream> {
     let s = sf(&ops[0]);
     let rt = reg_expr(&ops[0])?;
     match &ops[1] {
         Operand::Label(LabelRef::Forward(name) | LabelRef::Backward(name)) => {
-            let fix_var = syn::Ident::new(&format!("__fix_{}", *fixup_counter), Span::call_site());
-            *fixup_counter += 1;
-            fixups.push((
-                name.clone(),
-                quote!(#fix_var),
-                quote!(aarch64_asm::BranchRelocKind::Imm19),
-            ));
+            let fix_var = fixups.register(name, quote!(aarch64_asm::BranchRelocKind::Imm19));
             Ok(quote! {
                 let #fix_var = #w.pos();
                 let __opc = if #s != 0 { 1u32 } else { 0u32 };
@@ -2932,10 +2902,9 @@ mod tests {
             tbl V(0).b16, { V(1).b8 }, V(2).b16
         ))
         .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("table registers must use the .16B arrangement")
+        assert_eq!(
+            error.to_string(),
+            "table lookup registers must use the .16B arrangement"
         );
 
         let error = expand(quote!(

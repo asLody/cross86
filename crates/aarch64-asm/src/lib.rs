@@ -29,6 +29,46 @@ mod macro_tests {
     use super::{AssembleError, CodeWriter, jit};
 
     #[test]
+    fn jit_resolves_mixed_forward_and_backward_references() {
+        let mut words = [0; 10];
+        let mut writer = CodeWriter::new(&mut words);
+        jit!(writer
+            ; begin:
+            ; b >end
+            ; bl >end
+            ; b.eq >end
+            ; cbz X(3), >end
+            ; cbnz W(4), <begin
+            ; tbz X(5), #37, >end
+            ; tbnz W(6), #7, <begin
+            ; ldr X(7), <begin
+            ; end:
+            ; nop
+        )
+        .unwrap();
+        jit!(writer
+            ; b >end
+            ; end:
+        )
+        .unwrap();
+        assert_eq!(
+            words,
+            [
+                crate::enc::b(8),
+                crate::enc::bl(7),
+                crate::enc::b_cond(0, 6),
+                crate::enc::cbz(1, 3, 5),
+                crate::enc::cbnz(0, 4, -4),
+                crate::enc::tbz(1, 5, 5, 3),
+                crate::enc::tbnz(0, 7, 6, -6),
+                crate::enc::ldr_literal(1, 7, -7),
+                crate::enc::nop(),
+                crate::enc::b(1),
+            ]
+        );
+    }
+
+    #[test]
     fn jit_scales_gpr_unsigned_offsets() {
         let mut words = [0u32; 2];
         let mut writer = CodeWriter::new(&mut words);
