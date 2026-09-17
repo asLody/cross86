@@ -125,15 +125,8 @@ fn verify_use_counts(superblock: &SuperBlock) -> Result<(), VerifyError> {
         {
             retain(value)?;
         }
-        if let Some(flags) = superblock.recovery_flags(inst) {
-            for value in flags.values().into_iter().flatten() {
-                retain(value)?;
-            }
-        }
-        for recovery in superblock.recovery_values(inst) {
-            if let crate::RecoverySource::Value(value) = recovery.source() {
-                retain(value)?;
-            }
+        for value in superblock.recovery_inputs(inst) {
+            retain(value)?;
         }
     }
     for (block_id, block) in superblock.blocks() {

@@ -794,6 +794,17 @@ impl SuperBlock {
             .map_or(&[], |source| self.source_recovery_values(source))
     }
 
+    /// SSA inputs needed for fault recovery, flags first, preserving repeated uses.
+    pub fn recovery_inputs(&self, id: InstId) -> impl Iterator<Item = ValueId> + '_ {
+        let source = self.recovery_source(id);
+        let flags = source.and_then(|source| self.source_recovery(source));
+        let values = source.map_or(&[][..], |source| self.source_recovery_values(source));
+        flags
+            .into_iter()
+            .flat_map(|flags| flags.values().into_iter().flatten())
+            .chain(values.iter().filter_map(|value| value.source().as_value()))
+    }
+
     #[must_use]
     #[inline]
     pub(crate) fn recovery_source(&self, id: InstId) -> Option<SourceId> {
@@ -1039,7 +1050,7 @@ fn slice<T>(values: &[T], start: u32, len: u16) -> Option<&[T]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SuperBlockBuilder;
+    use crate::{StateSlot, SuperBlockBuilder};
     use core::mem::size_of;
 
     #[test]
@@ -1209,6 +1220,64 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn recovery_inputs_keep_flags_first_and_ignore_state_sources() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let fault_source = builder.add_source(GuestSource::new(0x1004)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let a = block.immediate(source, Type::I64, 1).unwrap();
+        let b = block.immediate(source, Type::I64, 2).unwrap();
+        block
+            .set_statepoint(
+                fault_source,
+                FlagRecovery::new(
+                    crate::RecoveryFlags::Shift {
+                        input: a,
+                        result: b,
+                        count: a,
+                        bits: 64,
+                        shift: crate::ShiftType::Lsl,
+                        native_carry_inverted: false,
+                    },
+                    false,
+                ),
+                [
+                    RecoveryValue::new(StateSlot::Gpr(0), b),
+                    RecoveryValue::from_state(StateSlot::Gpr(1), StateSlot::Gpr(2)),
+                    RecoveryValue::new(StateSlot::Gpr(3), a),
+                ],
+            )
+            .unwrap();
+        block.interrupt_poll(fault_source).unwrap();
+        let nonfault = block.immediate(fault_source, Type::I64, 3).unwrap();
+        block
+            .exit(
+                Some(fault_source),
+                ExitReason::Direct,
+                ExitTarget::Guest(0x2000),
+            )
+            .unwrap();
+        let ir = builder.finish().unwrap();
+        let (poll, _) = ir
+            .instructions()
+            .find(|(_, inst)| inst.opcode() == Opcode::InterruptPoll)
+            .unwrap();
+        assert_eq!(
+            ir.recovery_inputs(poll).collect::<Vec<_>>(),
+            [a, b, a, b, a]
+        );
+        let (inst, _) = ir.defining_instruction(nonfault).unwrap();
+        assert_eq!(ir.recovery_inputs(inst).count(), 0);
+        assert_eq!(
+            ir.recovery_inputs(InstId::from_index(ir.instruction_count()).unwrap())
+                .count(),
+            0
+        );
+        assert_eq!(ir.values[a].use_count(), 3);
+        assert_eq!(ir.values[b].use_count(), 2);
     }
 
     #[test]

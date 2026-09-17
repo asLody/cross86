@@ -2,8 +2,8 @@ use alloc::vec::Vec;
 
 use aarch64_ir::{
     ArenaId, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget, InstId, IntegerSize,
-    MemoryAccess, NzcvCondition, Opcode, RecoverySource, SuperBlock, TerminatorKind, Type,
-    ValueDef, ValueId, VectorLane,
+    MemoryAccess, NzcvCondition, Opcode, SuperBlock, TerminatorKind, Type, ValueDef, ValueId,
+    VectorLane,
 };
 
 use super::CompileError;
@@ -167,23 +167,12 @@ pub(super) fn visit_machine_inputs(
             role: MachineInputRole::Input { late },
         });
     })?;
-    if let Some(flags) = superblock.recovery_flags(inst) {
-        for value in flags.values().into_iter().flatten() {
-            let value = read_view(superblock, value)?;
-            visit(MachineInput {
-                value: representatives[value.index()],
-                role: MachineInputRole::Recovery,
-            });
-        }
-    }
-    for recovery in superblock.recovery_values(inst) {
-        if let RecoverySource::Value(value) = recovery.source() {
-            let value = read_view(superblock, value)?;
-            visit(MachineInput {
-                value: representatives[value.index()],
-                role: MachineInputRole::Recovery,
-            });
-        }
+    for value in superblock.recovery_inputs(inst) {
+        let value = read_view(superblock, value)?;
+        visit(MachineInput {
+            value: representatives[value.index()],
+            role: MachineInputRole::Recovery,
+        });
     }
     Ok(())
 }

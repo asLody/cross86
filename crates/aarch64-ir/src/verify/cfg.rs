@@ -31,19 +31,8 @@ pub(super) fn verify(superblock: &SuperBlock, ownership: &Ownership) -> Result<(
             {
                 check_use(superblock, ownership, block_id, operand, Some(inst))?;
             }
-            if let Some(flags) = superblock.recovery_flags(inst) {
-                let mut result = Ok(());
-                flags.visit_values(|value| {
-                    if result.is_ok() {
-                        result = check_use(superblock, ownership, block_id, value, Some(inst));
-                    }
-                });
-                result?;
-            }
-            for recovery in superblock.recovery_values(inst) {
-                if let crate::RecoverySource::Value(value) = recovery.source() {
-                    check_use(superblock, ownership, block_id, value, Some(inst))?;
-                }
+            for value in superblock.recovery_inputs(inst) {
+                check_use(superblock, ownership, block_id, value, Some(inst))?;
             }
         }
 
