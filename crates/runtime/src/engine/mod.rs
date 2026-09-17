@@ -456,8 +456,8 @@ const OVERLAPPING_ENTRY_BUDGET: BlockBudget = BlockBudget {
     block_limit: 4,
 };
 const FRAGMENTED_ENTRY_BUDGET: BlockBudget = BlockBudget {
-    instruction_limit: 64,
-    block_limit: 16,
+    instruction_limit: 256,
+    block_limit: 64,
 };
 const LARGE_EXECUTABLE_ENTRY_BUDGET: BlockBudget = BlockBudget {
     instruction_limit: 8,

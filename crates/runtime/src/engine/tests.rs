@@ -2602,29 +2602,63 @@ fn overlap_budget_never_increases_the_requested_budget() {
 }
 
 #[test]
-fn fragmented_guest_page_uses_a_moderate_budget() {
+fn fragmented_guest_page_preserves_the_regular_budget() {
     #[repr(align(4096))]
     struct GuestPage([u8; 4096]);
 
     let code = GuestPage([0x90; 4096]);
     let page = code.0.as_ptr() as u64;
-    let engine: Engine<TierBackend, TestFrontend> = Engine::new(
-        TierBackend::new(false),
-        TestFrontend,
-        EngineConfig::default(),
-        test_code_heap(),
-    );
+    for budget in [
+        BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        },
+        BlockBudget::DEFAULT,
+        BlockBudget {
+            instruction_limit: 1024,
+            block_limit: 128,
+        },
+    ] {
+        let engine: Engine<TierBackend, TestFrontend> = Engine::new(
+            TierBackend::new(false),
+            TestFrontend,
+            EngineConfig::default().with_block_budget(budget),
+            test_code_heap(),
+        );
 
-    for index in 0..=super::FRAGMENTED_PAGE_ROOT_LIMIT {
-        engine
-            .resolve_block(CompileRequest::new(page + (index * 2) as u64))
-            .unwrap_or_else(|err| panic!("fragmented-page compile failed: {err:?}"));
+        for index in 0..=super::FRAGMENTED_PAGE_ROOT_LIMIT {
+            engine
+                .resolve_block(CompileRequest::new(page + (index * 2) as u64))
+                .unwrap_or_else(|err| panic!("fragmented-page compile failed: {err:?}"));
+        }
+
+        let mut expected = vec![budget.instruction_limit; super::FRAGMENTED_PAGE_ROOT_LIMIT];
+        expected.push(budget.instruction_limit.min(256));
+        assert_eq!(engine.backend.limits(), expected);
     }
+}
 
-    let mut expected =
-        vec![BlockBudget::DEFAULT.instruction_limit; super::FRAGMENTED_PAGE_ROOT_LIMIT];
-    expected.push(super::FRAGMENTED_ENTRY_BUDGET.instruction_limit);
-    assert_eq!(engine.backend.limits(), expected);
+#[test]
+fn fragmented_page_limits_keep_both_requested_bounds() {
+    for budget in [
+        BlockBudget::SINGLE,
+        BlockBudget {
+            instruction_limit: 32,
+            block_limit: 128,
+        },
+        BlockBudget {
+            instruction_limit: 1024,
+            block_limit: 8,
+        },
+    ] {
+        assert_eq!(
+            bounded_entry_budget(budget, FRAGMENTED_ENTRY_BUDGET),
+            BlockBudget {
+                instruction_limit: budget.instruction_limit.min(256),
+                block_limit: budget.block_limit.min(64),
+            }
+        );
+    }
 }
 
 #[test]
