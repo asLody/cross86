@@ -465,6 +465,15 @@ impl Instruction {
         slice(external, self.operand_start, self.operand_count as u16)
     }
 
+    fn operands_mut<'a>(&'a mut self, external: &'a mut [ValueId]) -> Option<&'a mut [ValueId]> {
+        let count = self.operand_count as usize;
+        if self.operand_start == Self::INLINE_OPERANDS {
+            return self.inline_operands.get_mut(..count);
+        }
+        let start = self.operand_start as usize;
+        external.get_mut(start..start.checked_add(count)?)
+    }
+
     #[must_use]
     pub(crate) const fn result_start(self) -> u32 {
         self.result_start
@@ -937,11 +946,10 @@ impl SuperBlock {
             .instructions
             .get_mut(inst)
             .unwrap_or_else(|| unreachable!("validated instruction remains present"));
-        if instruction.operand_start == Instruction::INLINE_OPERANDS {
-            instruction.inline_operands[index] = replacement;
-        } else {
-            self.operands[instruction.operand_start as usize + index] = replacement;
-        }
+        instruction
+            .operands_mut(&mut self.operands)
+            .unwrap_or_else(|| unreachable!("validated operands remain present"))[index] =
+            replacement;
         true
     }
 
@@ -1004,11 +1012,9 @@ impl SuperBlock {
             return;
         }
         for index in 0..instruction.operand_count as usize {
-            let value = if instruction.operand_start == Instruction::INLINE_OPERANDS {
-                instruction.inline_operands[index]
-            } else {
-                self.operands[instruction.operand_start as usize + index]
-            };
+            let value = instruction
+                .operands(&self.operands)
+                .unwrap_or_else(|| unreachable!("removed instruction operands must exist"))[index];
             self.release_value(value);
         }
         self.update_recovery_uses::<false>(inst);

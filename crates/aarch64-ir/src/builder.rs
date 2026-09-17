@@ -1264,6 +1264,64 @@ fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
 }
 
 #[cfg(test)]
+mod operand_edit_tests {
+    use super::*;
+
+    #[test]
+    fn operand_edits_balance_aliases_in_both_storage_forms() {
+        for external in [false, true] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let mut block = builder.block(builder.entry()).unwrap();
+            let base = block
+                .read_state(source, Type::I64, crate::StateSlot::Gpr(0))
+                .unwrap();
+            let other = block
+                .read_state(source, Type::I64, crate::StateSlot::Gpr(1))
+                .unwrap();
+            let alias = block.register_view(base, Type::I64).unwrap();
+            let condition = block.immediate(source, Type::I32, 1).unwrap();
+            let operands = if external {
+                vec![condition, base, other]
+            } else {
+                vec![base, other]
+            };
+            let opcode = if external {
+                Opcode::SelectBool
+            } else {
+                Opcode::Add
+            };
+            let result = block
+                .append(opcode, Some(source), &operands, &[Type::I64], 0)
+                .unwrap()
+                .get(0)
+                .unwrap();
+            block
+                .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+                .unwrap();
+            let mut ir = builder.finish().unwrap();
+            let (inst, _) = ir.defining_instruction(result).unwrap();
+            let index = operands.len() - 1;
+            assert!(ir.replace_operand(inst, index, alias));
+            assert_eq!(ir.operands(inst).unwrap()[index], alias);
+            assert_eq!(ir.values[other].use_count(), 0);
+            assert_eq!(ir.values[alias].use_count(), 1);
+            assert_eq!(ir.values[base].use_count(), 2);
+            assert!(ir.replace_operand(inst, index, alias));
+            assert!(!ir.replace_operand(inst, operands.len(), other));
+            assert_eq!(ir.values[alias].use_count(), 1);
+            assert_eq!(ir.values[base].use_count(), 2);
+            crate::verify(&ir).unwrap();
+            ir.remove_instruction(inst);
+            assert_eq!(ir.values[base].use_count(), 0);
+            assert_eq!(ir.values[alias].use_count(), 0);
+            assert_eq!(ir.values[condition].use_count(), 0);
+            assert_eq!(ir.operands(inst), Some(&[][..]));
+        }
+    }
+}
+
+#[cfg(test)]
 mod statepoint_tests {
     use super::*;
 
