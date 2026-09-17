@@ -1,5 +1,6 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
+use std::collections::BTreeSet;
 use syn::{Error, Result};
 
 use crate::parse::*;
@@ -7,23 +8,42 @@ use crate::parse::*;
 #[derive(Default)]
 struct Fixups {
     entries: Vec<(String, syn::Ident, TokenStream)>,
+    labels: BTreeSet<String>,
 }
 
 impl Fixups {
+    fn define(&mut self, name: &str) -> Result<syn::Ident> {
+        if !self.labels.insert(name.to_owned()) {
+            return Err(Error::new(
+                Span::call_site(),
+                format!("duplicate label `{name}`"),
+            ));
+        }
+        Ok(format_ident!("__lbl_pos_{name}"))
+    }
+
     fn register(&mut self, name: &str, kind: TokenStream) -> syn::Ident {
         let position = format_ident!("__fix_{}", self.entries.len());
         self.entries.push((name.to_owned(), position.clone(), kind));
         position
     }
 
-    fn emit(&self, writer: &syn::Ident) -> TokenStream {
+    fn emit(&self, writer: &syn::Ident) -> Result<TokenStream> {
+        for (name, _, _) in &self.entries {
+            if !self.labels.contains(name) {
+                return Err(Error::new(
+                    Span::call_site(),
+                    format!("undefined label `{name}`"),
+                ));
+            }
+        }
         let patches = self.entries.iter().map(|(name, from, kind)| {
             let target = format_ident!("__lbl_pos_{name}");
             quote! {
                 aarch64_asm::patch_relocation(&mut #writer, #from, #target, #kind)?;
             }
         });
-        quote!(#(#patches)*)
+        Ok(quote!(#(#patches)*))
     }
 }
 
@@ -45,7 +65,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     for stmt in &block.stmts {
         match stmt {
             Statement::Label(name) => {
-                let label_var = format_ident!("__lbl_pos_{name}");
+                let label_var = fixups.define(name)?;
                 body.push(quote! { let #label_var = #writer.pos(); });
             }
             Statement::Inst(inst) => {
@@ -55,7 +75,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
     }
 
-    let fixup_code = fixups.emit(&writer);
+    let fixup_code = fixups.emit(&writer)?;
 
     Ok(quote! {{
         #bind_writer
@@ -2894,6 +2914,29 @@ mod tests {
     use quote::quote;
 
     use super::expand;
+
+    #[test]
+    fn duplicate_labels_are_rejected() {
+        let result = expand(quote!(writer;
+            again:; nop; b <again; again:; nop
+        ));
+        assert_eq!(result.unwrap_err().to_string(), "duplicate label `again`");
+    }
+
+    #[test]
+    fn missing_labels_are_rejected() {
+        for instruction in [
+            quote!(b > missing),
+            quote!(bl > missing),
+            quote!(b.eq > missing),
+            quote!(cbz X(0), <missing),
+            quote!(tbz X(0), #1, >missing),
+            quote!(ldr X(0), <missing),
+        ] {
+            let result = expand(quote!(writer; #instruction));
+            assert_eq!(result.unwrap_err().to_string(), "undefined label `missing`");
+        }
+    }
 
     #[test]
     fn tbl_requires_architectural_arrangements() {
