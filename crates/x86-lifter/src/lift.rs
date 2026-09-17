@@ -559,11 +559,31 @@ mod tests {
     #[test]
     fn stack_memory_policy_preserves_other_accesses() {
         for (bytes, opcode, expected) in [
-            (&[0x89, 0x44, 0x24, 0x08][..], Opcode::StoreMem, MemoryOrder::Relaxed),
-            (&[0x8b, 0x45, 0x08][..], Opcode::LoadMem, MemoryOrder::AcqRel),
-            (&[0x64, 0x8b, 0x44, 0x24, 0x08][..], Opcode::LoadMem, MemoryOrder::AcqRel),
-            (&[0x65, 0x8b, 0x44, 0x24, 0x08][..], Opcode::LoadMem, MemoryOrder::AcqRel),
-            (&[0x67, 0x8b, 0x44, 0x24, 0x08][..], Opcode::LoadMem, MemoryOrder::Relaxed),
+            (
+                &[0x89, 0x44, 0x24, 0x08][..],
+                Opcode::StoreMem,
+                MemoryOrder::Relaxed,
+            ),
+            (
+                &[0x8b, 0x45, 0x08][..],
+                Opcode::LoadMem,
+                MemoryOrder::AcqRel,
+            ),
+            (
+                &[0x64, 0x8b, 0x44, 0x24, 0x08][..],
+                Opcode::LoadMem,
+                MemoryOrder::AcqRel,
+            ),
+            (
+                &[0x65, 0x8b, 0x44, 0x24, 0x08][..],
+                Opcode::LoadMem,
+                MemoryOrder::AcqRel,
+            ),
+            (
+                &[0x67, 0x8b, 0x44, 0x24, 0x08][..],
+                Opcode::LoadMem,
+                MemoryOrder::Relaxed,
+            ),
         ] {
             let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD);
             let instructions = [decoder.decode()];
@@ -575,7 +595,9 @@ mod tests {
             assert_eq!(memory_order(&ir, opcode), expected, "{bytes:x?}");
             let orders = [MemoryOrder::Barriered];
             let blocks = [DecodedBlock::with_memory_orders(
-                &instructions, &orders, BlockEntry::Primary,
+                &instructions,
+                &orders,
+                BlockEntry::Primary,
             )];
             let ir = lift(GuestMode::X86_64, options, &blocks).expect("lift");
             assert_eq!(memory_order(&ir, opcode), MemoryOrder::Barriered);
