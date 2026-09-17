@@ -36,23 +36,25 @@ impl CoverageIndex {
         self.pages.clear();
         self.interior_regions.clear();
     }
+
+    fn intersecting_records(&self, range: GuestRange) -> impl Iterator<Item = &CoverRecord> {
+        covered_indices::<COVER_PAGE_SHIFT>(range)
+            .filter_map(|page| self.pages.get(&page))
+            .flatten()
+            .filter(move |record| record.range.intersects(range.start, range.end))
+    }
+
+    pub(super) fn intersects_range(&self, range: GuestRange) -> bool {
+        self.intersecting_records(range).next().is_some()
+    }
+
     pub(super) fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {
         let mut keys = Vec::new();
         for range in ranges {
-            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
-                let Some(records) = self.pages.get(&page) else {
-                    continue;
-                };
-                for record in records {
-                    if !record.range.intersects(range.start, range.end) {
-                        continue;
-                    }
-                    keys.push(CacheKey {
-                        guest_rip: record.unit_guest_start,
-                        domain: record.domain,
-                    });
-                }
-            }
+            keys.extend(self.intersecting_records(*range).map(|record| CacheKey {
+                guest_rip: record.unit_guest_start,
+                domain: record.domain,
+            }));
         }
         keys.sort_unstable();
         keys.dedup();
@@ -308,7 +310,52 @@ mod tests {
             ] {
                 let keys = cache.unit_keys_intersecting_ranges(&[GuestRange { start: a, end: b }]);
                 assert_eq!(keys, if intersects { vec![key] } else { vec![] });
+                assert_eq!(
+                    cache
+                        .coverage
+                        .lock()
+                        .intersects_range(GuestRange { start: a, end: b }),
+                    intersects
+                );
             }
+        }
+    }
+
+    #[test]
+    fn coverage_batch_queries_deduplicate_units_across_pages_and_ranges() {
+        let mut index = CoverageIndex::default();
+        let key = sample_key(0x1000);
+        let mut other = key;
+        other.domain.guest_profile += 1;
+        let unit = sample_unit(sample_block(1, 0x1000, 0x3010), &[]);
+        index.insert_cover_records_for_unit(key.domain, &unit);
+        index.insert_cover_records_for_unit(other.domain, &unit);
+        let ranges = [
+            GuestRange {
+                start: 0x1000,
+                end: 0x3010,
+            },
+            GuestRange {
+                start: 0x2000,
+                end: 0x2010,
+            },
+            GuestRange {
+                start: 0x1000,
+                end: 0x3010,
+            },
+        ];
+        let mut expected = vec![key, other];
+        expected.sort_unstable();
+        assert_eq!(index.unit_keys_intersecting_ranges(&ranges), expected);
+        for range in ranges {
+            assert!(index.intersects_range(range));
+        }
+        index.remove_cover_records_for_unit(key.domain, &unit);
+        assert_eq!(index.unit_keys_intersecting_ranges(&ranges), vec![other]);
+        index.remove_cover_records_for_unit(other.domain, &unit);
+        assert!(index.unit_keys_intersecting_ranges(&ranges).is_empty());
+        for range in ranges {
+            assert!(!index.intersects_range(range));
         }
     }
 

@@ -780,10 +780,7 @@ impl BlockCache {
     fn advance_generation_if_uncovered(&self, range: GuestRange) -> bool {
         let _read = self.invalidation_lock.read();
         let _publish = self.publish_lock.lock();
-        if !self
-            .unit_keys_intersecting_ranges(core::slice::from_ref(&range))
-            .is_empty()
-        {
+        if self.coverage.lock().intersects_range(range) {
             return false;
         }
 
