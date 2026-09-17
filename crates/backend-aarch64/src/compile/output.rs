@@ -337,6 +337,101 @@ pub(crate) struct TemplateAddressRelocation {
     pub(crate) encoding_mask: u8,
 }
 
+impl TemplateAddressRelocation {
+    fn write_rebased(
+        self,
+        words: &mut [u32],
+        old_base: u64,
+        new_base: u64,
+    ) -> Result<Self, CacheMetadataError> {
+        let guest_address = rebase_address(self.guest_address, old_base, new_base)?;
+        let (encoded, encoding_mask, word_count) = if self.encoding_mask == 0xf {
+            (
+                super::abi::encode_u64_fixed(self.register, guest_address),
+                0xf,
+                4,
+            )
+        } else {
+            let (encoded, encoding_mask, word_count) =
+                super::abi::encode_u64_compact(self.register, guest_address);
+            if encoding_mask != self.encoding_mask {
+                return Err(CacheMetadataError::InvalidMetadata);
+            }
+            (encoded, encoding_mask, word_count)
+        };
+        let start = self.word_offset as usize;
+        let end = start
+            .checked_add(word_count)
+            .filter(|end| *end <= words.len())
+            .ok_or(CacheMetadataError::InvalidMetadata)?;
+        words[start..end].copy_from_slice(&encoded[..word_count]);
+        Ok(Self {
+            word_offset: self.word_offset,
+            register: self.register,
+            guest_address,
+            encoding_mask,
+        })
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::*;
+
+    #[test]
+    fn relocation_writes_only_its_encoded_words() {
+        for encoding_mask in [1, 0xf] {
+            let relocation = TemplateAddressRelocation {
+                word_offset: 1,
+                register: 3,
+                guest_address: 0x1010,
+                encoding_mask,
+            };
+            let mut words = [0xdead_beef; 6];
+            let updated = relocation
+                .write_rebased(&mut words, 0x1000, 0x2000)
+                .unwrap();
+            let (expected, _, count) = if encoding_mask == 0xf {
+                (super::super::abi::encode_u64_fixed(3, 0x2010), 0xf, 4)
+            } else {
+                super::super::abi::encode_u64_compact(3, 0x2010)
+            };
+            assert_eq!(&words[1..1 + count], &expected[..count]);
+            assert_eq!(words[0], 0xdead_beef);
+            assert!(words[1 + count..].iter().all(|&word| word == 0xdead_beef));
+            assert_eq!(updated.guest_address, 0x2010);
+            assert_eq!(updated.word_offset, relocation.word_offset);
+            assert_eq!(updated.register, relocation.register);
+            assert_eq!(updated.encoding_mask, relocation.encoding_mask);
+        }
+    }
+
+    #[test]
+    fn rejected_relocations_leave_code_unchanged() {
+        for (word_offset, encoding_mask, old_base, new_base) in [
+            (1, 1, 0x1000, 0x1_0000),
+            (1, 1, 0x1001, 0x2000),
+            (1, 1, 0xfff, u64::MAX),
+            (u32::MAX, 1, 0x1000, 0x2000),
+            (2, 0xf, 0x1000, 0x2000),
+        ] {
+            let relocation = TemplateAddressRelocation {
+                word_offset,
+                register: 3,
+                guest_address: 0x1000,
+                encoding_mask,
+            };
+            let mut words = [0xdead_beef; 5];
+            assert!(
+                relocation
+                    .write_rebased(&mut words, old_base, new_base)
+                    .is_err()
+            );
+            assert_eq!(words, [0xdead_beef; 5]);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Aarch64CompileTemplate {
     code_words: Vec<u32>,
@@ -547,33 +642,7 @@ impl Aarch64CompileTemplate {
         let mut code_words = self.code_words.clone();
         let mut relocations = Vec::with_capacity(self.relocations.len());
         for relocation in &self.relocations {
-            let guest_address = rebase_address(relocation.guest_address, old_base, image.base)?;
-            let (encoded, encoding_mask, word_count) = if relocation.encoding_mask == 0xf {
-                (
-                    super::abi::encode_u64_fixed(relocation.register, guest_address),
-                    0xf,
-                    4,
-                )
-            } else {
-                let (encoded, encoding_mask, word_count) =
-                    super::abi::encode_u64_compact(relocation.register, guest_address);
-                if encoding_mask != relocation.encoding_mask {
-                    return Err(CacheMetadataError::InvalidMetadata);
-                }
-                (encoded, encoding_mask, word_count)
-            };
-            let start = relocation.word_offset as usize;
-            let end = start
-                .checked_add(word_count)
-                .filter(|end| *end <= code_words.len())
-                .ok_or(CacheMetadataError::InvalidMetadata)?;
-            code_words[start..end].copy_from_slice(&encoded[..word_count]);
-            relocations.push(TemplateAddressRelocation {
-                word_offset: relocation.word_offset,
-                register: relocation.register,
-                guest_address,
-                encoding_mask,
-            });
+            relocations.push(relocation.write_rebased(&mut code_words, old_base, image.base)?);
         }
         let metadata = self.metadata.clone().rebased(image)?;
         let code_storage = CodeBufferState::for_loaded_code(&code_words);
