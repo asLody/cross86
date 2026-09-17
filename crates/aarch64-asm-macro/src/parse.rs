@@ -719,37 +719,7 @@ fn parse_mem_operand(
         && p.as_char() == ','
     {
         inner_iter.next();
-        if let Some(TokenTree::Punct(p)) = inner_iter.peek() {
-            if p.as_char() == '#' {
-                inner_iter.next();
-                let imm = collect_expr_vec(&mut inner_iter)?;
-                offset = MemOffset::Imm(imm);
-            } else if p.as_char() == '-' {
-                inner_iter.next();
-                let imm = collect_expr_vec(&mut inner_iter)?;
-                offset = MemOffset::Imm(quote::quote!(- #imm));
-            } else {
-                let reg = parse_operand(&mut inner_iter)?;
-                offset = MemOffset::Reg(Box::new(reg), parse_mem_reg_shift(&mut inner_iter)?);
-            }
-        } else if let Some(TokenTree::Literal(_)) = inner_iter.peek() {
-            let imm = collect_expr_vec(&mut inner_iter)?;
-            offset = MemOffset::Imm(imm);
-        } else if let Some(TokenTree::Group(g)) = inner_iter.peek() {
-            if g.delimiter() == Delimiter::Parenthesis {
-                let g = inner_iter.next().expect("peeked");
-                if let TokenTree::Group(grp) = g {
-                    let inner = grp.stream();
-                    offset = MemOffset::Imm(quote::quote!((#inner)));
-                }
-            } else {
-                let reg = parse_operand(&mut inner_iter)?;
-                offset = MemOffset::Reg(Box::new(reg), parse_mem_reg_shift(&mut inner_iter)?);
-            }
-        } else {
-            let reg = parse_operand(&mut inner_iter)?;
-            offset = MemOffset::Reg(Box::new(reg), parse_mem_reg_shift(&mut inner_iter)?);
-        }
+        offset = parse_mem_offset(&mut inner_iter)?;
     }
     if inner_iter.peek().is_some() {
         return Err(Error::new(
@@ -769,6 +739,34 @@ fn parse_mem_operand(
         offset,
         mode,
     }))
+}
+
+fn parse_mem_offset(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<MemOffset> {
+    match iter.peek() {
+        Some(TokenTree::Punct(p)) if p.as_char() == '#' => {
+            iter.next();
+            Ok(MemOffset::Imm(iter.collect()))
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '-' => {
+            iter.next();
+            let expression: TokenStream = iter.collect();
+            Ok(MemOffset::Imm(quote::quote!(- #expression)))
+        }
+        Some(TokenTree::Literal(_)) => Ok(MemOffset::Imm(iter.collect())),
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+            let expression = take_group(iter)?;
+            Ok(MemOffset::Imm(quote::quote!((#expression))))
+        }
+        _ => {
+            let register = parse_operand(iter)?;
+            Ok(MemOffset::Reg(
+                Box::new(register),
+                parse_mem_reg_shift(iter)?,
+            ))
+        }
+    }
 }
 
 fn parse_mem_reg_shift(
@@ -793,21 +791,80 @@ fn parse_mem_reg_shift(
     Ok(None)
 }
 
-fn collect_expr_vec(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
-) -> Result<TokenStream> {
-    let mut tokens = Vec::new();
-    for tok in iter {
-        tokens.push(tok);
-    }
-    Ok(tokens.into_iter().collect())
-}
-
 #[cfg(test)]
 mod tests {
     use quote::quote;
 
     use super::{Operand, Statement, parse_block, parse_sysreg};
+
+    #[test]
+    fn memory_immediate_forms_preserve_expression_tokens() {
+        let hash = proc_macro2::Punct::new('#', proc_macro2::Spacing::Alone);
+        for (offset, expected) in [
+            (quote!(#hash value + 8), quote!(value + 8)),
+            (quote!(-16), quote!(-16)),
+            (quote!(24), quote!(24)),
+            (quote!((value + 8)), quote!((value + 8))),
+        ] {
+            let block = parse_block(quote!(writer; ldr X(0), [X(1), #offset])).unwrap();
+            let Statement::Inst(instruction) = &block.stmts[0] else {
+                panic!("expected instruction")
+            };
+            let Operand::Mem(memory) = &instruction.operands[1] else {
+                panic!("expected memory operand")
+            };
+            let super::MemOffset::Imm(expression) = &memory.offset else {
+                panic!("expected immediate offset")
+            };
+            assert_eq!(expression.to_string(), expected.to_string());
+        }
+    }
+
+    #[test]
+    fn memory_register_forms_keep_modifiers_and_reject_extra_tokens() {
+        for (index, offset) in [quote!(X(2)), quote!(X(2), lsl #3), quote!(W(2), uxtw)]
+            .into_iter()
+            .enumerate()
+        {
+            let block = parse_block(quote!(writer; ldr X(0), [X(1), #offset])).unwrap();
+            let Statement::Inst(instruction) = &block.stmts[0] else {
+                panic!("expected instruction")
+            };
+            let Operand::Mem(memory) = &instruction.operands[1] else {
+                panic!("expected memory operand")
+            };
+            let super::MemOffset::Reg(register, modifier) = &memory.offset else {
+                panic!("expected register offset")
+            };
+            match index {
+                0 => {
+                    assert!(matches!(register.as_ref(), Operand::XReg(_)));
+                    assert!(modifier.is_none());
+                }
+                1 => {
+                    let Some(super::MemRegMode::Shift(super::ShiftKind::Lsl, amount)) = modifier
+                    else {
+                        panic!("expected left shift")
+                    };
+                    assert_eq!(amount.to_string(), "3");
+                }
+                _ => {
+                    assert!(matches!(register.as_ref(), Operand::WReg(_)));
+                    assert!(matches!(
+                        modifier,
+                        Some(super::MemRegMode::Extend(super::ExtendKind::Uxtw))
+                    ));
+                }
+            }
+        }
+        for offset in [
+            quote!((8), X(2)),
+            quote!(X(2), uxtw, X(3)),
+            quote!(X(2), X(3)),
+        ] {
+            assert!(parse_block(quote!(writer; ldr X(0), [X(1), #offset])).is_err());
+        }
+    }
 
     #[test]
     fn unicode_identifiers_remain_immediate_expressions() {
