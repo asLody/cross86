@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -508,11 +509,12 @@ impl BlockCache {
         let new_unit_guest_start = unit.guest_start();
         let new_unit_key = primary_key;
         let unit_entries = unit.primary_entries();
-        let single_new_entry = (unit_entries.len() == 1).then_some(unit_entries[0]);
-        let new_entries = if single_new_entry.is_some() {
-            Vec::new()
+        let first_entry = unit_entries[0];
+        // Keep the entries available after the unit moves into the cache.
+        let entries = if unit_entries.len() == 1 {
+            Cow::Borrowed(core::slice::from_ref(&first_entry))
         } else {
-            unit_entries.to_vec()
+            Cow::Owned(unit_entries.to_vec())
         };
         let mut retired_starts = Vec::<CacheKey>::new();
         if units.contains_key(&new_unit_key) {
@@ -547,12 +549,8 @@ impl BlockCache {
                 }
             }
         };
-        if let Some(entry) = single_new_entry {
+        for &entry in entries.as_ref() {
             consider_new_entry(entry, &mut retired_starts);
-        } else {
-            for &entry in &new_entries {
-                consider_new_entry(entry, &mut retired_starts);
-            }
         }
 
         let mut retired_units = Vec::new();
@@ -567,7 +565,6 @@ impl BlockCache {
         };
         let unit_guest_start = unit.guest_start();
         let unit_key = primary_key;
-        let entries = new_entries;
         drop(units);
 
         before_visible(&unit);
@@ -604,12 +601,8 @@ impl BlockCache {
             shard.insert(key, cached);
             slot.version.fetch_add(1, AtomicOrdering::Release);
         };
-        if let Some(entry) = single_new_entry {
+        for &entry in entries.as_ref() {
             publish_entry(entry);
-        } else {
-            for entry in entries {
-                publish_entry(entry);
-            }
         }
         let primary_stamp = CacheStamp(
             self.shards[self.shard_index(primary_key)]

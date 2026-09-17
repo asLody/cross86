@@ -186,6 +186,47 @@ fn shard_removal_keeps_other_units_and_collapses_storage() {
 }
 
 #[test]
+fn publication_keeps_callback_order_for_single_and_multiple_entries() {
+    for additional in [vec![], vec![sample_block(3, 0x2000, 0x2010)]] {
+        let cache = BlockCache::default();
+        let key = sample_key(0x1000);
+        let old = sample_unit(sample_block(1, 0x1000, 0x1010), &[]);
+        let _ = cache.publish_unit(key.domain, old.clone());
+        let unit = sample_unit(sample_block(2, 0x1000, 0x1020), &additional);
+        let expected = unit.primary_entries().to_vec();
+        let events = core::cell::RefCell::new(Vec::new());
+        let (result, retired) = cache.publish_unit_with(
+            key.domain,
+            unit,
+            |retired| {
+                assert_eq!(retired.unit, old);
+                assert_eq!(*events.borrow(), vec![0]);
+                for entry in &expected {
+                    assert!(cache.lookup(sample_key(entry.guest_start)).is_none());
+                }
+                events.borrow_mut().push(1);
+            },
+            |pending| {
+                assert_eq!(pending.primary_entries(), expected);
+                assert!(events.borrow().is_empty());
+                for entry in &expected {
+                    assert!(cache.lookup(sample_key(entry.guest_start)).is_none());
+                }
+                events.borrow_mut().push(0);
+            },
+        );
+        assert!(result.inserted);
+        assert_eq!(*events.borrow(), vec![0, 1]);
+        assert_eq!(retired.len(), 1);
+        for entry in expected {
+            let cached = cache.lookup(sample_key(entry.guest_start)).unwrap();
+            assert_eq!(cached.block, entry);
+            assert_eq!(cached.unit_guest_start, key.guest_rip);
+        }
+    }
+}
+
+#[test]
 fn oldest_eviction_skips_stale_replacement_records() {
     let cache = BlockCache::default();
     let replaced = sample_key(0x1000);
