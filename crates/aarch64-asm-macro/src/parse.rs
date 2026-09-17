@@ -375,113 +375,31 @@ fn parse_operand(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) 
                     iter.next();
                     Ok(Operand::WReg(take_group(iter)?))
                 }
-                "B" => {
+                "B" | "H" | "S" => {
                     iter.next();
-                    if let Some(TokenTree::Group(_)) = iter.peek() {
-                        let expr = take_group(iter)?;
-                        if let Some(TokenTree::Punct(p)) = iter.peek() {
-                            if p.as_char() == '.' {
-                                iter.next();
-                                let mut arr = None;
-                                let mut lane = None;
-                                if let Some(TokenTree::Ident(id)) = iter.peek() {
-                                    let s = id.to_string();
-                                    arr = VecArr::from_str(&s);
-                                    if arr.is_some() {
-                                        iter.next();
-                                    }
-                                }
-                                if let Some(TokenTree::Group(g)) = iter.peek()
-                                    && g.delimiter() == Delimiter::Bracket
-                                {
-                                    let g = iter.next().expect("peeked");
-                                    if let TokenTree::Group(grp) = g {
-                                        lane = Some(grp.stream());
-                                    }
-                                }
-                                Ok(Operand::VReg { expr, arr, lane })
-                            } else {
-                                Ok(Operand::BReg(expr))
-                            }
-                        } else {
-                            Ok(Operand::BReg(expr))
-                        }
-                    } else {
-                        Err(Error::new(Span::call_site(), "expected (expr) after B"))
+                    if name != "S" && !matches!(iter.peek(), Some(TokenTree::Group(_))) {
+                        return Err(Error::new(
+                            Span::call_site(),
+                            format!("expected (expr) after {name}"),
+                        ));
                     }
-                }
-                "H" => {
-                    iter.next();
-                    if let Some(TokenTree::Group(_)) = iter.peek() {
-                        let expr = take_group(iter)?;
-                        if let Some(TokenTree::Punct(p)) = iter.peek()
-                            && p.as_char() == '.'
-                        {
-                            iter.next();
-                            let mut arr = None;
-                            if let Some(TokenTree::Ident(id)) = iter.peek() {
-                                let s = id.to_string();
-                                arr = VecArr::from_str(&s);
-                                if arr.is_some() {
-                                    iter.next();
-                                }
-                            }
-                            let mut lane = None;
-                            if let Some(TokenTree::Group(g)) = iter.peek()
-                                && g.delimiter() == Delimiter::Bracket
-                            {
-                                let g = iter.next().expect("peeked");
-                                if let TokenTree::Group(grp) = g {
-                                    lane = Some(grp.stream());
-                                }
-                            }
-                            return Ok(Operand::VReg { expr, arr, lane });
-                        }
-                        Ok(Operand::VReg {
+                    let expr = take_group(iter)?;
+                    if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '.') {
+                        return parse_vector_suffix(expr, iter);
+                    }
+                    Ok(match name.as_str() {
+                        "B" => Operand::BReg(expr),
+                        "S" => Operand::SReg(expr),
+                        _ => Operand::VReg {
                             expr,
                             arr: None,
                             lane: None,
-                        })
-                    } else {
-                        Err(Error::new(Span::call_site(), "expected (expr) after H"))
-                    }
+                        },
+                    })
                 }
                 "V" | "v" => {
                     iter.next();
                     parse_vreg(iter)
-                }
-                "S" => {
-                    let s = id.to_string();
-                    if let Some(sr) = parse_sysreg(&s) {
-                        iter.next();
-                        return Ok(Operand::SysReg(sr));
-                    }
-                    iter.next();
-                    let expr = take_group(iter)?;
-                    if let Some(TokenTree::Punct(p)) = iter.peek()
-                        && p.as_char() == '.'
-                    {
-                        iter.next();
-                        let mut arr = None;
-                        if let Some(TokenTree::Ident(id)) = iter.peek() {
-                            let s = id.to_string();
-                            arr = VecArr::from_str(&s);
-                            if arr.is_some() {
-                                iter.next();
-                            }
-                        }
-                        let mut lane = None;
-                        if let Some(TokenTree::Group(g)) = iter.peek()
-                            && g.delimiter() == Delimiter::Bracket
-                        {
-                            let g = iter.next().expect("peeked");
-                            if let TokenTree::Group(grp) = g {
-                                lane = Some(grp.stream());
-                            }
-                        }
-                        return Ok(Operand::VReg { expr, arr, lane });
-                    }
-                    Ok(Operand::SReg(expr))
                 }
                 "D" | "d" => {
                     iter.next();
@@ -760,6 +678,13 @@ fn parse_shift_amount(
 
 fn parse_vreg(iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Result<Operand> {
     let expr = take_group(iter)?;
+    parse_vector_suffix(expr, iter)
+}
+
+fn parse_vector_suffix(
+    expr: TokenStream,
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>,
+) -> Result<Operand> {
     let mut arr = None;
     let mut lane = None;
     if let Some(TokenTree::Punct(p)) = iter.peek()
@@ -886,6 +811,49 @@ mod tests {
     use quote::quote;
 
     use super::{Operand, Statement, parse_block, parse_sysreg};
+
+    #[test]
+    fn vector_aliases_share_arrangement_and_lane_parsing() {
+        for prefix in [quote!(B), quote!(H), quote!(S), quote!(V), quote!(v)] {
+            let block = parse_block(quote!(writer; dup #prefix(register).s4[index], X(1))).unwrap();
+            let Statement::Inst(instruction) = &block.stmts[0] else {
+                panic!("expected instruction")
+            };
+            let Operand::VReg { expr, arr, lane } = &instruction.operands[0] else {
+                panic!("expected vector register")
+            };
+            assert_eq!(expr.to_string(), "register");
+            assert_eq!(*arr, Some(super::VecArr::S4));
+            assert_eq!(lane.as_ref().unwrap().to_string(), "index");
+            assert_eq!(instruction.operands.len(), 2);
+        }
+    }
+
+    #[test]
+    fn scalar_aliases_keep_their_unsuffixed_types() {
+        let block = parse_block(quote!(writer; test B(0), H(1), S(2), V(3))).unwrap();
+        let Statement::Inst(instruction) = &block.stmts[0] else {
+            panic!("expected instruction")
+        };
+        assert!(matches!(instruction.operands[0], Operand::BReg(_)));
+        assert!(matches!(
+            instruction.operands[1],
+            Operand::VReg {
+                arr: None,
+                lane: None,
+                ..
+            }
+        ));
+        assert!(matches!(instruction.operands[2], Operand::SReg(_)));
+        assert!(matches!(
+            instruction.operands[3],
+            Operand::VReg {
+                arr: None,
+                lane: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn rejects_incomplete_or_unknown_conditions() {
