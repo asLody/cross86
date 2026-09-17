@@ -131,18 +131,8 @@ fn validate_edges(superblock: &SuperBlock) -> Result<(), VerifyError> {
         let Some(terminator) = record.terminator else {
             return Err(VerifyError::UnsealedBlock(block));
         };
-        match terminator.kind() {
-            TerminatorKind::Jump(edge) => check_edge(superblock, block, edge)?,
-            TerminatorKind::Branch { taken, skipped, .. } => {
-                if let Some(edge) = taken.edge() {
-                    check_edge(superblock, block, edge)?;
-                }
-                if let Some(edge) = skipped.edge() {
-                    check_edge(superblock, block, edge)?;
-                }
-            }
-            TerminatorKind::Call { .. } => {}
-            TerminatorKind::Exit { .. } => {}
+        for edge in terminator.kind().edges() {
+            check_edge(superblock, block, edge)?;
         }
     }
     Ok(())
@@ -159,19 +149,7 @@ fn reachable(superblock: &SuperBlock) -> Vec<bool> {
         let Some(terminator) = superblock.blocks[block].terminator else {
             continue;
         };
-        match terminator.kind() {
-            TerminatorKind::Jump(edge) => pending.push(edge.block()),
-            TerminatorKind::Branch { taken, skipped, .. } => {
-                if let Some(edge) = taken.edge() {
-                    pending.push(edge.block());
-                }
-                if let Some(edge) = skipped.edge() {
-                    pending.push(edge.block());
-                }
-            }
-            TerminatorKind::Call { .. } => {}
-            TerminatorKind::Exit { .. } => {}
-        }
+        pending.extend(terminator.kind().edges().map(|edge| edge.block()));
     }
     reachable
 }

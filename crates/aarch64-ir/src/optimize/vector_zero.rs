@@ -1,8 +1,6 @@
 use crate::pool::BufferPool;
 use crate::{ArenaId, BlockId, InstId, Opcode, StateSlot, SuperBlock};
 
-use super::visit_successors;
-
 pub(super) fn forward(superblock: &mut SuperBlock, pool: &BufferPool) {
     let block_count = superblock.blocks().count();
     if block_count == 0 {
@@ -30,9 +28,10 @@ pub(super) fn forward(superblock: &mut SuperBlock, pool: &BufferPool) {
             let Some(terminator) = data.terminator() else {
                 continue;
             };
-            visit_successors(terminator.kind(), |successor| {
+            for edge in terminator.kind().edges() {
+                let successor = edge.block();
                 if superblock.is_cfg_root(successor) {
-                    return;
+                    continue;
                 }
                 let index = successor.index();
                 let merged = entry[index] & output;
@@ -40,7 +39,7 @@ pub(super) fn forward(superblock: &mut SuperBlock, pool: &BufferPool) {
                     entry[index] = merged;
                     changed = true;
                 }
-            });
+            }
         }
         if !changed {
             break;

@@ -7,7 +7,7 @@ mod guest_addresses;
 mod vector_zero;
 mod x87_stack;
 
-use crate::{BlockId, BranchTarget, SuperBlock, TerminatorKind};
+use crate::SuperBlock;
 
 use crate::pool::BufferPool;
 pub use guest_addresses::reuse_guest_addresses;
@@ -33,25 +33,40 @@ fn has_only_forward_edges(superblock: &SuperBlock) -> bool {
     superblock.blocks().all(|(block, data)| {
         let mut forward = true;
         if let Some(terminator) = data.terminator() {
-            visit_successors(terminator.kind(), |successor| {
-                forward &= successor.index() > block.index();
-            });
+            forward = terminator
+                .kind()
+                .edges()
+                .all(|edge| edge.block().index() > block.index());
         }
         forward
     })
 }
 
-fn visit_successors(kind: TerminatorKind, mut visit: impl FnMut(BlockId)) {
-    match kind {
-        TerminatorKind::Jump(edge) => visit(edge.block()),
-        TerminatorKind::Branch { taken, skipped, .. } => {
-            if let BranchTarget::Block(edge) = taken {
-                visit(edge.block());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExitReason, ExitTarget, GuestMode, SuperBlockBuilder};
+
+    #[test]
+    fn forward_edge_check_rejects_loops() {
+        for (self_loop, back_edge) in [(false, false), (true, false), (false, true)] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let entry = builder.entry();
+            let next = builder.create_block().unwrap();
+            let mut block = builder.block(entry).unwrap();
+            let edge = block.edge(if self_loop { entry } else { next }).unwrap();
+            block.jump(None, edge).unwrap();
+            let mut block = builder.block(next).unwrap();
+            if back_edge {
+                let edge = block.edge(entry).unwrap();
+                block.jump(None, edge).unwrap();
+            } else {
+                block
+                    .exit(None, ExitReason::Direct, ExitTarget::Guest(0x1000))
+                    .unwrap();
             }
-            if let BranchTarget::Block(edge) = skipped {
-                visit(edge.block());
-            }
+            let ir = builder.finish_unchecked().unwrap();
+            assert_eq!(has_only_forward_edges(&ir), !self_loop && !back_edge);
         }
-        TerminatorKind::Call { .. } | TerminatorKind::Exit { .. } => {}
     }
 }

@@ -224,6 +224,17 @@ pub enum TerminatorKind {
 }
 
 impl TerminatorKind {
+    /// Internal CFG edges in taken-then-skipped order, without deduplication.
+    pub(crate) fn edges(self) -> impl Iterator<Item = Edge> {
+        match self {
+            Self::Jump(edge) => [Some(edge), None],
+            Self::Branch { taken, skipped, .. } => [taken.edge(), skipped.edge()],
+            Self::Call { .. } | Self::Exit { .. } => [None; 2],
+        }
+        .into_iter()
+        .flatten()
+    }
+
     /// SSA uses in condition-then-target order, including repeated values.
     pub(crate) fn values(self) -> impl Iterator<Item = ValueId> {
         let exit_value = |target| match target {
@@ -1147,6 +1158,57 @@ mod tests {
             crate::verify(&ir),
             Err(crate::VerifyError::BadUseCount(address))
         );
+    }
+
+    #[test]
+    fn terminator_edges_preserve_order_and_duplicates() {
+        let a = Edge::new(BlockId::from_index(0).unwrap());
+        let b = Edge::new(BlockId::from_index(1).unwrap());
+        let external = BranchTarget::Exit {
+            reason: ExitReason::Direct,
+            target: ExitTarget::Guest(0x1000),
+        };
+        for (taken, skipped, expected) in [
+            (BranchTarget::Block(a), BranchTarget::Block(b), &[a, b][..]),
+            (BranchTarget::Block(b), BranchTarget::Block(a), &[b, a][..]),
+            (BranchTarget::Block(a), BranchTarget::Block(a), &[a, a][..]),
+            (BranchTarget::Block(a), external, &[a][..]),
+            (external, BranchTarget::Block(b), &[b][..]),
+            (external, external, &[][..]),
+        ] {
+            let kind = TerminatorKind::Branch {
+                condition: BranchCondition::Constant(true),
+                taken,
+                skipped,
+            };
+            assert_eq!(kind.edges().collect::<Vec<_>>(), expected);
+        }
+        assert_eq!(TerminatorKind::Jump(a).edges().collect::<Vec<_>>(), &[a]);
+        let value = ValueId::from_index(0).unwrap();
+        for target in [
+            ExitTarget::None,
+            ExitTarget::Guest(0x1000),
+            ExitTarget::Value(value),
+        ] {
+            assert_eq!(
+                TerminatorKind::Exit {
+                    reason: ExitReason::Direct,
+                    target
+                }
+                .edges()
+                .count(),
+                0
+            );
+            assert_eq!(
+                TerminatorKind::Call {
+                    target,
+                    return_address: value
+                }
+                .edges()
+                .count(),
+                0
+            );
+        }
     }
 
     #[test]

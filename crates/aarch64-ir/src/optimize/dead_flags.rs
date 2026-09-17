@@ -4,8 +4,6 @@ use crate::{
     ValueId, op::AuxValue, pool::BufferPool,
 };
 
-use super::visit_successors;
-
 const NZCV: FlagMask = FlagMask::NZCV;
 
 #[derive(Copy, Clone)]
@@ -164,9 +162,9 @@ fn build_predecessors(
         let Some(terminator) = data.terminator() else {
             continue;
         };
-        visit_successors(terminator.kind(), |successor| {
-            predecessor_offsets[successor.index() + 1] += 1;
-        });
+        for edge in terminator.kind().edges() {
+            predecessor_offsets[edge.block().index() + 1] += 1;
+        }
     }
     for index in 1..predecessor_offsets.len() {
         predecessor_offsets[index] += predecessor_offsets[index - 1];
@@ -185,11 +183,11 @@ fn build_predecessors(
         let Some(terminator) = data.terminator() else {
             continue;
         };
-        visit_successors(terminator.kind(), |successor| {
-            let cursor = &mut cursors[successor.index()];
+        for edge in terminator.kind().edges() {
+            let cursor = &mut cursors[edge.block().index()];
             predecessors[*cursor as usize] = block;
             *cursor += 1;
-        });
+        }
     }
     pool.give_indices(cursors);
     (predecessor_offsets, predecessors)
