@@ -299,12 +299,14 @@ fn parse_statement(
     if tokens.is_empty() {
         return Err(Error::new(Span::call_site(), "empty statement"));
     }
-    if tokens.len() >= 2
-        && let TokenTree::Punct(p) = &tokens[tokens.len() - 1]
-        && p.as_char() == ':'
-        && let TokenTree::Ident(id) = &tokens[tokens.len() - 2]
-    {
-        return Ok(Statement::Label(id.to_string()));
+    if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+        return match tokens.as_slice() {
+            [TokenTree::Ident(id), _] => Ok(Statement::Label(id.to_string())),
+            _ => Err(Error::new(
+                Span::call_site(),
+                "expected a label name followed by ':'",
+            )),
+        };
     }
     let mut titer = tokens.into_iter().peekable();
     let inst = parse_instruction(&mut titer)?;
@@ -317,27 +319,25 @@ fn parse_instruction(
     let mnem_tok = iter
         .next()
         .ok_or_else(|| Error::new(Span::call_site(), "expected mnemonic"))?;
-    let mnem_str = match &mnem_tok {
+    let mnemonic = match &mnem_tok {
         TokenTree::Ident(id) => id.to_string(),
         _ => return Err(Error::new(Span::call_site(), "expected mnemonic ident")),
     };
     let mut cond = None;
-    let mnemonic;
-    if let Some(TokenTree::Punct(p)) = iter.peek() {
-        if p.as_char() == '.' {
-            iter.next();
-            let cond_tok = iter
-                .next()
-                .ok_or_else(|| Error::new(Span::call_site(), "expected condition"))?;
-            if let TokenTree::Ident(id) = &cond_tok {
-                cond = parse_cond(&id.to_string());
-            }
-            mnemonic = mnem_str;
-        } else {
-            mnemonic = mnem_str;
+    if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '.') {
+        iter.next();
+        if mnemonic != "b" {
+            return Err(Error::new(mnem_tok.span(), "condition suffix requires 'b'"));
         }
-    } else {
-        mnemonic = mnem_str;
+        let cond_tok = iter
+            .next()
+            .ok_or_else(|| Error::new(Span::call_site(), "expected condition"))?;
+        let value = match &cond_tok {
+            TokenTree::Ident(id) => parse_cond(&id.to_string()),
+            _ => None,
+        }
+        .ok_or_else(|| Error::new(cond_tok.span(), "unknown branch condition"))?;
+        cond = Some(value);
     }
     let mut operands = Vec::new();
     while iter.peek().is_some() {
@@ -353,6 +353,7 @@ fn parse_instruction(
     if len >= 2 {
         let is_post_index = matches!(&operands[len - 2], Operand::Mem(m) if matches!(m.mode, AddrMode::Offset) && matches!(m.offset, MemOffset::None));
         if is_post_index
+            && matches!(operands.last(), Some(Operand::Imm(_)))
             && let Operand::Imm(imm) = operands.pop().unwrap()
             && let Some(Operand::Mem(mem)) = operands.last_mut()
         {
@@ -891,6 +892,38 @@ mod tests {
     use quote::quote;
 
     use super::{Operand, Statement, parse_block, parse_sysreg};
+
+    #[test]
+    fn rejects_incomplete_or_unknown_conditions() {
+        for instruction in [
+            quote!(b.wrong > done),
+            quote!(b.7 > done),
+            quote!(b.),
+            quote!(add.eq X(0), X(1), X(2)),
+        ] {
+            assert!(parse_block(quote!(writer; #instruction; done:)).is_err());
+        }
+    }
+
+    #[test]
+    fn trailing_register_is_not_discarded_as_post_index() {
+        let block = parse_block(quote!(writer; ldr X(0), [X(1)], X(2))).unwrap();
+        let Statement::Inst(instruction) = &block.stmts[0] else {
+            panic!("expected instruction")
+        };
+        assert_eq!(instruction.operands.len(), 3);
+        assert!(matches!(
+            instruction.operands.last(),
+            Some(Operand::XReg(_))
+        ));
+    }
+
+    #[test]
+    fn label_definition_cannot_hide_other_tokens() {
+        assert!(parse_block(quote!(writer; nop extra:)).is_err());
+        let block = parse_block(quote!(writer; done:)).unwrap();
+        assert!(matches!(&block.stmts[0], Statement::Label(name) if name == "done"));
+    }
 
     #[test]
     fn parse_sysreg_packs_fields_for_mrs_msr() {
