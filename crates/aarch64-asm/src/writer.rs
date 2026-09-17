@@ -415,17 +415,13 @@ fn write_mov_imm(
         *c = ((value >> (i * 16)) & 0xffff) as u16;
     }
 
-    let mut nz = [0usize; 4];
     let mut nz_count = 0usize;
-    let mut no = [0usize; 4];
     let mut no_count = 0usize;
-    for (i, &c) in chunks.iter().enumerate().take(chunk_count) {
+    for &c in &chunks[..chunk_count] {
         if c != 0 {
-            nz[nz_count] = i;
             nz_count += 1;
         }
         if c != 0xffff {
-            no[no_count] = i;
             no_count += 1;
         }
     }
@@ -445,20 +441,18 @@ fn write_mov_imm(
     writer.require_words(wide_count)?;
     let use_movn = cnt_n < cnt_z;
 
-    let (base_idx, base_imm, base_is_movn) = if use_movn {
-        let idx = if no_count == 0 { 0 } else { no[0] };
-        (idx, !chunks[idx], true)
-    } else {
-        let idx = if nz_count == 0 { 0 } else { nz[0] };
-        (idx, chunks[idx], false)
-    };
+    let fill = if use_movn { 0xffff } else { 0 };
+    let base_idx = chunks[..chunk_count]
+        .iter()
+        .position(|&chunk| chunk != fill)
+        .unwrap_or(0);
 
     let rd = rd as u32;
     let hw = base_idx as u32;
-    let base = if base_is_movn {
-        crate::enc::movn(sf, rd, base_imm as u32, hw)
+    let base = if use_movn {
+        crate::enc::movn(sf, rd, u32::from(!chunks[base_idx]), hw)
     } else {
-        crate::enc::movz(sf, rd, base_imm as u32, hw)
+        crate::enc::movz(sf, rd, u32::from(chunks[base_idx]), hw)
     };
     writer.emit_word(base)?;
 
@@ -491,6 +485,33 @@ pub fn mov_imm_word_count(sf64: bool, immediate: i64) -> Result<usize, AssembleE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_wide_selection_preserves_first_halfword_and_order() {
+        for (value, expected) in [
+            (0_u64, alloc::vec![crate::enc::movz(1, 3, 0, 0)]),
+            (u64::MAX, alloc::vec![crate::enc::movn(1, 3, 0, 0)]),
+            (
+                0x1234_0000_5678_0000,
+                alloc::vec![
+                    crate::enc::movz(1, 3, 0x5678, 1),
+                    crate::enc::movk(1, 3, 0x1234, 3),
+                ],
+            ),
+            (
+                0x1234_ffff_5678_ffff,
+                alloc::vec![
+                    crate::enc::movn(1, 3, 0xa987, 1),
+                    crate::enc::movk(1, 3, 0x1234, 3),
+                ],
+            ),
+        ] {
+            let mut storage = [0; 4];
+            let mut writer = CodeWriter::new(&mut storage);
+            writer.emit_mov_imm_inline(3, true, value as i64).unwrap();
+            assert_eq!(&writer.buf[..writer.pos()], expected);
+        }
+    }
 
     #[test]
     fn literal_registration_requires_a_pool_and_available_code_word() {
