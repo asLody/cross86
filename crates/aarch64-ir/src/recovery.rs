@@ -213,43 +213,8 @@ impl RecoveryFlags {
         }
     }
 
-    pub fn visit_values(self, mut visit: impl FnMut(ValueId)) {
-        match self {
-            Self::Native { .. } => {}
-            Self::Arithmetic { result, rhs, .. } => {
-                visit(result);
-                visit(rhs);
-            }
-            Self::ArithmeticOperands { lhs, rhs, .. } => {
-                if let Some(value) = lhs.as_value() {
-                    visit(value);
-                }
-                if let Some(value) = rhs.as_value() {
-                    visit(value);
-                }
-            }
-            Self::Neg { result, .. } => visit(result),
-            Self::Logic { value, .. } => visit(value),
-            Self::Bzhi { result, index, .. } => {
-                visit(result);
-                visit(index);
-            }
-            Self::SignedMultiply { lhs, rhs, .. } => {
-                visit(lhs);
-                visit(rhs);
-            }
-            Self::UnsignedMultiply { high, .. } => visit(high),
-            Self::Shift {
-                input,
-                result,
-                count,
-                ..
-            } => {
-                visit(input);
-                visit(result);
-                visit(count);
-            }
-        }
+    pub fn visit_values(self, visit: impl FnMut(ValueId)) {
+        self.values().into_iter().flatten().for_each(visit);
     }
 
     #[must_use]
@@ -269,6 +234,129 @@ impl RecoveryFlags {
                 count,
                 ..
             } => [Some(input), Some(result), Some(count)],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ArenaId;
+    use alloc::vec::Vec;
+
+    fn check_values(recipe: RecoveryFlags, expected: &[ValueId]) {
+        assert_eq!(
+            recipe.values().into_iter().flatten().collect::<Vec<_>>(),
+            expected
+        );
+        let mut visited = Vec::new();
+        recipe.visit_values(|value| visited.push(value));
+        assert_eq!(visited, expected);
+        for carry_inverted in [false, true] {
+            let flags = FlagRecovery::new(recipe, carry_inverted);
+            assert_eq!(
+                flags.values().into_iter().flatten().collect::<Vec<_>>(),
+                expected
+            );
+            visited.clear();
+            flags.visit_values(|value| visited.push(value));
+            assert_eq!(visited, expected);
+        }
+    }
+
+    #[test]
+    fn flag_recipes_keep_exact_input_order_and_repeated_uses() {
+        let a = ValueId::from_index(0).unwrap();
+        let b = ValueId::from_index(1).unwrap();
+        let c = ValueId::from_index(2).unwrap();
+        for (recipe, expected) in [
+            (
+                RecoveryFlags::Native {
+                    carry_inverted: false,
+                },
+                &[][..],
+            ),
+            (
+                RecoveryFlags::Arithmetic {
+                    operation: FlagArithmetic::Add,
+                    result: a,
+                    rhs: b,
+                    bits: 64,
+                    preserve: FlagMask::NONE,
+                    native_carry_inverted: false,
+                },
+                &[a, b][..],
+            ),
+            (
+                RecoveryFlags::Neg {
+                    result: a,
+                    bits: 64,
+                },
+                &[a][..],
+            ),
+            (RecoveryFlags::Logic { value: a, bits: 64 }, &[a][..]),
+            (
+                RecoveryFlags::Bzhi {
+                    result: a,
+                    index: a,
+                    bits: 64,
+                },
+                &[a, a][..],
+            ),
+            (
+                RecoveryFlags::SignedMultiply {
+                    word: c,
+                    lhs: a,
+                    rhs: b,
+                    bits: 64,
+                },
+                &[a, b][..],
+            ),
+            (
+                RecoveryFlags::UnsignedMultiply { word: c, high: b },
+                &[b][..],
+            ),
+            (
+                RecoveryFlags::Shift {
+                    input: a,
+                    result: b,
+                    count: c,
+                    bits: 64,
+                    shift: ShiftType::Lsl,
+                    native_carry_inverted: false,
+                },
+                &[a, b, c][..],
+            ),
+        ] {
+            check_values(recipe, expected);
+        }
+    }
+
+    #[test]
+    fn arithmetic_sources_include_only_ssa_values() {
+        let a = ValueId::from_index(0).unwrap();
+        let b = ValueId::from_index(1).unwrap();
+        let sources = [
+            (RecoverySource::value(a), Some(a)),
+            (RecoverySource::value(b), Some(b)),
+            (RecoverySource::state(StateSlot::Gpr(0)), None),
+            (RecoverySource::immediate(42, Type::I64), None),
+        ];
+        for operation in [FlagArithmetic::Add, FlagArithmetic::Sub] {
+            for (lhs, left) in sources {
+                for (rhs, right) in sources {
+                    let expected: Vec<_> = [left, right].into_iter().flatten().collect();
+                    check_values(
+                        RecoveryFlags::ArithmeticOperands {
+                            operation,
+                            lhs,
+                            rhs,
+                            bits: 64,
+                        },
+                        &expected,
+                    );
+                }
+            }
         }
     }
 }
