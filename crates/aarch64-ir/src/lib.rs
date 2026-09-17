@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod arena;
 mod builder;
+mod diagnostics;
 mod id;
 mod memory;
 mod op;

@@ -8,10 +8,8 @@ mod return_templates;
 pub(crate) mod tso;
 
 use aarch64_codegen::{CompileConfig, CounterScale};
-use aarch64_ir::{
-    BlockId, BranchCondition, BranchTarget, ExitTarget, SuperBlock, TerminatorKind, ValueId,
-};
-use alloc::{vec, vec::Vec};
+use aarch64_ir::SuperBlock;
+use alloc::vec::Vec;
 use runtime::artifact_cache::{ArtifactMetrics, ArtifactRequirements};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
 
@@ -215,7 +213,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             }
             let input = recorder.map(InputRecorder::into_events);
             if let Some(observer) = self.observer {
-                let cross_block_uses = if timed { cross_block_uses(&ir) } else { 0 };
+                let cross_block_uses = if timed { ir.cross_block_use_count() } else { 0 };
                 observer.compiled(CompileRecord {
                     request,
                     context,
@@ -505,95 +503,6 @@ fn read_counter(enabled: bool) -> u64 {
         return 0;
     }
     read_host_counter()
-}
-
-fn cross_block_uses(ir: &SuperBlock) -> u64 {
-    let mut owners = vec![None; ir.instruction_count()];
-    for (block, _) in ir.blocks() {
-        let Some(instructions) = ir.block_instructions(block) else {
-            continue;
-        };
-        for inst in instructions {
-            owners[inst.index()] = Some(block);
-        }
-    }
-
-    let mut count = 0;
-    for (block, _) in ir.blocks() {
-        let Some(instructions) = ir.block_instructions(block) else {
-            continue;
-        };
-        for inst in instructions {
-            if let Some(operands) = ir.operands(inst) {
-                for &operand in operands {
-                    count += is_cross_block_use(ir, &owners, block, operand) as u64;
-                }
-            }
-            if let Some(recovery) = ir.recovery_flags(inst) {
-                recovery.visit_values(|value| {
-                    count += is_cross_block_use(ir, &owners, block, value) as u64;
-                });
-            }
-        }
-        let Some(terminator) = ir.block(block).and_then(|record| record.terminator()) else {
-            continue;
-        };
-        let mut count_value = |value| {
-            count += is_cross_block_use(ir, &owners, block, value) as u64;
-        };
-        match terminator.kind() {
-            TerminatorKind::Jump(_) => {}
-            TerminatorKind::Branch {
-                condition,
-                taken,
-                skipped,
-            } => {
-                match condition {
-                    BranchCondition::Value(value) => count_value(value),
-                    BranchCondition::Compare { lhs, rhs, .. } => {
-                        count_value(lhs);
-                        count_value(rhs);
-                    }
-                    BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => {}
-                }
-                for target in [taken, skipped] {
-                    if let BranchTarget::Exit {
-                        target: ExitTarget::Value(value),
-                        ..
-                    } = target
-                    {
-                        count_value(value);
-                    }
-                }
-            }
-            TerminatorKind::Call {
-                target,
-                return_address,
-            } => {
-                if let ExitTarget::Value(value) = target {
-                    count_value(value);
-                }
-                count_value(return_address);
-            }
-            TerminatorKind::Exit {
-                target: ExitTarget::Value(value),
-                ..
-            } => count_value(value),
-            TerminatorKind::Exit { .. } => {}
-        }
-    }
-    count
-}
-
-fn is_cross_block_use(
-    ir: &SuperBlock,
-    owners: &[Option<BlockId>],
-    block: BlockId,
-    value: ValueId,
-) -> bool {
-    ir.defining_instruction(value)
-        .and_then(|(inst, _)| owners.get(inst.index()).copied().flatten())
-        .is_some_and(|owner| owner != block)
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
