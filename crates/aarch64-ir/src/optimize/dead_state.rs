@@ -7,6 +7,49 @@ use crate::{
 
 const ALL_STATE: usize = usize::MAX >> (usize::BITS as usize - StateSlot::COUNT);
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ExitReason, ExitTarget, FlagRecovery, GuestMode, GuestSource, RecoveryFlags,
+        SuperBlockBuilder, Type,
+    };
+
+    #[test]
+    fn poll_observes_state_before_later_overwrites() {
+        for polling in [false, true] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let entry = builder.entry();
+            let mut block = builder.block(entry).unwrap();
+            if polling {
+                block
+                    .set_statepoint(
+                        source,
+                        FlagRecovery::new(
+                            RecoveryFlags::Native {
+                                carry_inverted: true,
+                            },
+                            true,
+                        ),
+                        [],
+                    )
+                    .unwrap();
+                block.interrupt_poll(source).unwrap();
+                block.clear_statepoint();
+            }
+            let value = block.immediate(source, Type::I64, 1).unwrap();
+            block.write_state(source, value, StateSlot::Gpr(0)).unwrap();
+            block
+                .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                .unwrap();
+            let ir = builder.finish().unwrap();
+            let live = scan_block(&ir, entry, &[0]);
+            assert_eq!(live & (1 << StateSlot::Gpr(0).index()) != 0, polling);
+        }
+    }
+}
+
 pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward: bool) {
     let block_count = superblock.blocks().count();
     let mut live_in = pool.take_words();
@@ -49,6 +92,11 @@ fn scan_block(superblock: &SuperBlock, block: BlockId, live_in: &[usize]) -> usi
             let Some(instruction) = superblock.instruction(inst) else {
                 continue;
             };
+            if instruction.opcode() == Opcode::InterruptPoll {
+                // A cooperative exit exposes state before later block writes.
+                live = ALL_STATE;
+                continue;
+            }
             let Some(slot) = state_slot(instruction.opcode(), instruction.aux()) else {
                 continue;
             };

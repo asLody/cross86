@@ -226,6 +226,7 @@ impl Aarch64Backend {
     }
 
     /// Reconstruct sparse guest state for a precise fault in published code.
+    /// Orders reads on the calling host thread before inspecting guest memory.
     pub fn recover_fault<S: MachineState>(
         &self,
         host_pc: u64,
@@ -236,6 +237,7 @@ impl Aarch64Backend {
     }
 
     /// Reconstruct the guest view at an asynchronous interruption in published code.
+    /// Orders reads on the calling host thread before inspecting guest memory.
     pub fn recover_signal<S: MachineState>(
         &self,
         host_pc: u64,
@@ -254,6 +256,7 @@ impl Aarch64Backend {
     }
 
     /// Classify a generated-code fault using captured machine state.
+    /// Orders reads on the calling host thread, including direct retry paths.
     pub fn resolve_fault<S: MachineState>(
         &self,
         host_pc: u64,

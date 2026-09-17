@@ -214,7 +214,10 @@ fn scan_block<const REVISIT: bool>(
             continue;
         }
 
-        if precise_fault_flags && let Some(flags) = superblock.recovery_flags(inst) {
+        // Cooperative exits observe flags even when fault recovery is relaxed.
+        if (precise_fault_flags || superblock.instructions[inst].opcode() == Opcode::InterruptPoll)
+            && let Some(flags) = superblock.recovery_flags(inst)
+        {
             required = required.union(flags.native_mask());
         }
         rewrite_narrow_zero_compare(superblock, inst, required);
@@ -859,6 +862,55 @@ mod tests {
         GuestSource, MemoryAccess, MemoryOffset, MemoryOperand, MemoryOrder, RestartMode,
         StateSlot, SuperBlockBuilder, Type, verify,
     };
+
+    #[test]
+    fn relaxed_fault_policy_keeps_flags_observed_by_a_poll() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let poll_source = builder.add_source(GuestSource::new(0x1004)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let lhs = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap();
+        let rhs = block
+            .read_state(source, Type::I64, StateSlot::Gpr(1))
+            .unwrap();
+        block.sub_nzcv(source, lhs, rhs, IntegerSize::I64).unwrap();
+        block
+            .set_statepoint(
+                poll_source,
+                FlagRecovery::new(
+                    RecoveryFlags::Native {
+                        carry_inverted: true,
+                    },
+                    true,
+                ),
+                [],
+            )
+            .unwrap();
+        block.interrupt_poll(poll_source).unwrap();
+        block.clear_statepoint();
+        block
+            .sub_nzcv(poll_source, rhs, lhs, IntegerSize::I64)
+            .unwrap();
+        block
+            .exit(Some(poll_source), ExitReason::Return, ExitTarget::None)
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        let opcode = ir
+            .instructions()
+            .find(|(_, inst)| {
+                inst.source() == Some(source) && !matches!(inst.opcode(), Opcode::ReadState)
+            })
+            .unwrap()
+            .1
+            .opcode();
+        eliminate(&mut ir, &BufferPool::default(), true, false);
+        assert!(
+            ir.instructions()
+                .any(|(_, inst)| inst.source() == Some(source) && inst.opcode() == opcode)
+        );
+    }
 
     #[test]
     fn fault_flag_precision_controls_auxiliary_flag_liveness() {

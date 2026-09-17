@@ -1226,8 +1226,13 @@ fn verify_expected_fault(
         let actual_signal = crate::linux_exception::signal(*fault).unwrap_or(0);
         if actual_signal != expected_signal {
             return Err(format!(
-                "fault signal mismatch: expected {}, got {}",
-                expected_signal, actual_signal
+                "fault signal mismatch: expected {}, got {}; actual trap={} error_code={:#x} rip={:#x} offset={:#x}",
+                expected_signal,
+                actual_signal,
+                fault.trap_number,
+                fault.error_code,
+                exit_record.rip,
+                exit_record.rip.wrapping_sub(block_guest_start)
             ));
         }
     }
@@ -1859,6 +1864,25 @@ fn require_terminal_hlt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn signal_mismatch_reports_the_actual_instruction_and_trap() {
+        let fault = SynchronousFault::exception(runtime::fault::TrapVector::Gp);
+        let exit = ExitRecord::with_tag_rip(ExitTag::Trap, 0x200005);
+        let expected = FaultExpectation {
+            signal: Some(4),
+            trap: Some(6),
+            si_code: None,
+            error_code: Some(0),
+            address: None,
+            rip: Some(0),
+        };
+        let message = verify_expected_fault(&fault, &exit, &expected, 0x200000)
+            .expect_err("a later GP must not satisfy the expected UD");
+        assert!(message.contains("expected 4, got 11"));
+        assert!(message.contains("trap=13 error_code=0x0 rip=0x200005 offset=0x5"));
+    }
 
     #[test]
     fn x86_guest_ranges_must_fit_low_4g() {

@@ -352,11 +352,8 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
     }
 
     fn edge_label(&self, block: BlockId) -> Label {
-        if self
-            .poll_offsets
-            .get(block.index())
-            .is_some_and(Option::is_some)
-        {
+        // Forward edges are resolved before the target's poll offset exists.
+        if self.has_interrupt_poll(block) {
             Label::Poll(block)
         } else {
             Label::Block(block)

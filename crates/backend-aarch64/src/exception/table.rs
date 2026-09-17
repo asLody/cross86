@@ -25,6 +25,17 @@ const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const BUCKET_COUNT: usize = 4096;
 const BUCKET_MASK: usize = BUCKET_COUNT - 1;
 
+#[inline(always)]
+fn finish_interrupted_reads() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // SAFETY: this unprivileged barrier touches no registers or stack.
+        // A later guest acquire may be skipped by recovery or a retry. Order
+        // earlier reads before either path inspects guest memory or resumes it.
+        core::arch::asm!("dmb ishld", options(nostack, preserves_flags));
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExceptionMetadata {
     pub recovery: Arc<RecoveryMetadata>,
@@ -128,6 +139,7 @@ impl ExceptionTable {
         kind: HostFaultKind,
         machine: &dyn MachineState,
     ) -> FaultAction {
+        finish_interrupted_reads();
         let Some(entry) = self.lookup(host_pc) else {
             return FaultAction::Unhandled;
         };
@@ -147,6 +159,7 @@ impl ExceptionTable {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<FaultSite>, RecoveryError> {
+        finish_interrupted_reads();
         let Some(entry) = self.lookup(host_pc) else {
             return Ok(None);
         };
@@ -167,6 +180,7 @@ impl ExceptionTable {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<crate::recovery::SignalSite>, RecoveryError> {
+        finish_interrupted_reads();
         let Some(block) = self.block(host_pc) else {
             return Ok(None);
         };
