@@ -171,15 +171,14 @@ struct PendingLiteral {
 
 impl PendingLiteral {
     fn instruction_at(&self, pool_pos: usize) -> Result<u32, AssembleError> {
-        let delta = i32::try_from(pool_pos)
-            .ok()
-            .and_then(|to| i32::try_from(self.ldr_pos).ok().map(|from| to - from))
-            .filter(|delta| (-0x4_0000..0x4_0000).contains(delta))
-            .ok_or(AssembleError::LiteralOutOfRange {
+        let delta = pool_pos as i128 - self.ldr_pos as i128;
+        if !(-0x4_0000..0x4_0000).contains(&delta) {
+            return Err(AssembleError::LiteralOutOfRange {
                 from: self.ldr_pos,
                 to: pool_pos,
-            })?;
-        Ok(self.value.load_instruction(self.rd, delta))
+            });
+        }
+        Ok(self.value.load_instruction(self.rd, delta as i32))
     }
 }
 
@@ -570,6 +569,52 @@ mod tests {
                 0x0f0e_0d0c,
             ]
         );
+    }
+
+    #[test]
+    fn literal_displacements_do_not_depend_on_absolute_position() {
+        for value in [Literal::U64(0), Literal::U128([0; 16])] {
+            for start in [0x4_0001, i32::MAX as usize + 1, usize::MAX - 0x4_0000] {
+                let pending = PendingLiteral {
+                    ldr_pos: start,
+                    rd: 11,
+                    value,
+                };
+                for delta in [-0x4_0000_i32, -1, 0, 1, 0x3_ffff] {
+                    let destination = (start as i128 + i128::from(delta)) as usize;
+                    assert_eq!(
+                        pending.instruction_at(destination),
+                        Ok(value.load_instruction(11, delta)),
+                        "start={start}, delta={delta}"
+                    );
+                }
+                assert_eq!(
+                    pending.instruction_at(start + 0x4_0000),
+                    Err(AssembleError::LiteralOutOfRange {
+                        from: start,
+                        to: start + 0x4_0000
+                    })
+                );
+                assert_eq!(
+                    pending.instruction_at(start - 0x4_0001),
+                    Err(AssembleError::LiteralOutOfRange {
+                        from: start,
+                        to: start - 0x4_0001
+                    })
+                );
+            }
+            for (from, to) in [(0, usize::MAX), (usize::MAX, 0)] {
+                let pending = PendingLiteral {
+                    ldr_pos: from,
+                    rd: 11,
+                    value,
+                };
+                assert_eq!(
+                    pending.instruction_at(to),
+                    Err(AssembleError::LiteralOutOfRange { from, to })
+                );
+            }
+        }
     }
 
     #[test]
