@@ -890,6 +890,33 @@ fn cache_metadata_round_trips_at_a_different_image_base() {
         .unwrap_or_else(|| panic!("valid owner rejected"));
     let code = MappedCode::new(owner.words.as_ref(), ownership)
         .unwrap_or_else(|| panic!("valid mapped code rejected"));
+    assert!(matches!(
+        super::output::Aarch64CompileOutput::decode_mapped_cache_metadata(
+            code.clone(),
+            &metadata,
+            wrong_size,
+        ),
+        Err(super::output::CacheMetadataError::ImageSizeMismatch)
+    ));
+    let mut invalid = output.clone();
+    invalid.body_word_offset = u32::MAX;
+    let invalid_metadata = invalid.encode_cache_metadata(original_image).unwrap();
+    assert!(matches!(
+        super::output::Aarch64CompileOutput::decode_cache_metadata(
+            output.code_words().to_vec(),
+            &invalid_metadata,
+            relocated_image,
+        ),
+        Err(super::output::CacheMetadataError::InvalidMetadata)
+    ));
+    assert!(matches!(
+        super::output::Aarch64CompileOutput::decode_mapped_cache_metadata(
+            code.clone(),
+            &invalid_metadata,
+            relocated_image,
+        ),
+        Err(super::output::CacheMetadataError::InvalidMetadata)
+    ));
     let decoded = super::output::Aarch64CompileOutput::decode_mapped_cache_metadata(
         code,
         &metadata,

@@ -169,14 +169,10 @@ impl Aarch64CompileOutput {
         if code_words.is_empty() {
             return Err(CacheMetadataError::InvalidMetadata);
         }
-        let cached: CachedAarch64Output =
-            postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
-        let cached = cached.rebased(image)?;
+        let cached = CachedAarch64Output::decode(metadata, image)?;
         let code_storage = CodeBufferState::for_loaded_code(&code_words);
         let output = cached.into_output(code_words, code_storage);
-        output.validate_code_offsets()?;
-        output.validate_image_addresses(image)?;
-        Ok(output)
+        output.checked_for_image(image)
     }
 
     pub fn decode_mapped_cache_metadata(
@@ -187,15 +183,11 @@ impl Aarch64CompileOutput {
         if code.words().is_empty() {
             return Err(CacheMetadataError::InvalidMetadata);
         }
-        let cached: CachedAarch64Output =
-            postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
-        let cached = cached.rebased(image)?;
+        let cached = CachedAarch64Output::decode(metadata, image)?;
         let code_storage = CodeBufferState::for_loaded_code(code.words());
         let mut output = cached.into_output(Vec::new(), code_storage);
         output.mapped_code = Some(code);
-        output.validate_code_offsets()?;
-        output.validate_image_addresses(image)?;
-        Ok(output)
+        output.checked_for_image(image)
     }
 
     pub fn encode_cache_artifact(&self, image: CodeImage) -> Result<Vec<u8>, CacheArtifactError> {
@@ -237,6 +229,12 @@ impl Aarch64CompileOutput {
         let artifact = Aarch64Artifact::decode(artifact)?;
         let code_words = artifact.relocate(&RelocationBases::new(image.base, 0))?;
         Self::decode_cache_metadata(code_words, &artifact.metadata, image).map_err(Into::into)
+    }
+
+    fn checked_for_image(self, image: CodeImage) -> Result<Self, CacheMetadataError> {
+        self.validate_code_offsets()?;
+        self.validate_image_addresses(image)?;
+        Ok(self)
     }
 
     fn validate_image_addresses(&self, image: CodeImage) -> Result<(), CacheMetadataError> {
@@ -424,6 +422,11 @@ impl CachedAarch64Output {
         })
     }
 
+    fn decode(metadata: &[u8], image: CodeImage) -> Result<Self, CacheMetadataError> {
+        let cached: Self = postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
+        cached.rebased(image)
+    }
+
     fn rebased(mut self, image: CodeImage) -> Result<Self, CacheMetadataError> {
         if image.end.checked_sub(image.base) != Some(self.image_len) {
             return Err(CacheMetadataError::ImageSizeMismatch);
@@ -575,9 +578,7 @@ impl Aarch64CompileTemplate {
         let mut output = metadata.into_output(code_words, code_storage);
         output.template_address_relocations = relocations;
         output.cache_exportable = false;
-        output.validate_code_offsets()?;
-        output.validate_image_addresses(image)?;
-        Ok(output)
+        output.checked_for_image(image)
     }
 }
 
