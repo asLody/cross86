@@ -973,7 +973,7 @@ fn replay_unit(
         ));
     }
     if let Some(dump) = dump {
-        dump.write_unit(path, header, unit, &captured.ir, &captured.code_words)?;
+        dump.write_unit(path, header, unit, &captured)?;
     }
     Ok(captured)
 }
@@ -1085,9 +1085,10 @@ impl Dump {
         path: &Path,
         trace_header: Option<&TraceHeader>,
         unit: &Unit,
-        ir: &[u8],
-        code_words: &[u32],
+        captured: &Captured,
     ) -> Result<(), String> {
+        let ir = &captured.ir;
+        let code_words = &captured.code_words;
         let source = source_location(unit);
         let header = format!(
             "@@ file={} pid={} program={} unit={} rip={:#x} source={} mode={} instruction_limit={} block_limit={}\n-- ir --\n",
@@ -1109,7 +1110,7 @@ impl Dump {
             body.push(b'\n');
         }
         body.extend_from_slice(b"-- code map --\n");
-        for mapping in &unit.code_map {
+        for mapping in &captured.code_map {
             writeln!(
                 body,
                 "{:#018x}: {:08x}",
@@ -1212,6 +1213,32 @@ mod tests {
             },
         ];
         unit
+    }
+
+    #[test]
+    fn dump_uses_recompiled_code_offsets() {
+        let captured = Captured {
+            ir: b"test IR\n".to_vec(),
+            code_words: vec![0xd503201f; 3],
+            code_map: vec![CodeMapping {
+                guest_rip: 0x1010,
+                host_word: 2,
+            }],
+            metrics: UnitMetrics::default(),
+            atomic_fallback_offset: None,
+            literal_pool_offset: None,
+        };
+        let path =
+            std::env::temp_dir().join(format!("cross86-code-map-{}.txt", std::process::id()));
+        let mut dump = Dump::File(fs::File::create(&path).unwrap());
+        dump.write_unit(Path::new("input.trace"), None, &unit(), &captured)
+            .unwrap();
+        drop(dump);
+        let contents = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(contents.contains("0x0000000000001010: 00000002\n"));
+        assert!(!contents.contains("0x0000000000001010: 00000004\n"));
+        assert!(contents.contains("00000002: d503201f\n"));
     }
 
     #[test]
