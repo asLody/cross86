@@ -1654,7 +1654,9 @@ impl LowerCtx<'_, '_, '_> {
             size.acquire_unscaled(&mut self.emitter.writer, result, base, offset)?;
             fault
         } else {
-            let base = address.atomic_address(self, size, Some(result))?;
+            // A load consumes its address before writing its result. Unlike
+            // read/modify/write operations, it needs no separate live base.
+            let base = address.atomic_address(self, size, None)?;
             let fault = self.position()?;
             size.acquire(
                 &mut self.emitter.writer,

@@ -254,6 +254,56 @@ fn vector_memory_policy_respects_explicit_instruction_ordering() {
 }
 
 #[test]
+fn ordered_large_frame_offset_uses_one_sub_immediate() {
+    for features in [
+        HostFeatures::empty(),
+        HostFeatures::RCPC,
+        HostFeatures::RCPC | HostFeatures::RCPC2 | HostFeatures::AVOID_LDAPUR,
+    ] {
+        for (bytes, store) in [
+            (&[0x48, 0x8b, 0x85, 0xd0, 0xfd, 0xff, 0xff][..], false),
+            (&[0x48, 0x89, 0x85, 0xd0, 0xfd, 0xff, 0xff][..], true),
+        ] {
+            let output = compile_with(
+                bytes,
+                CompileRequest::new(0x1000),
+                features,
+                TranslationOptions::default(),
+            );
+            let opcode = if store && features.contains(HostFeatures::RCPC2) {
+                enc::stlur(3, 0, 0, 0)
+            } else if store {
+                enc::stlr(3, 0, 0)
+            } else if features.contains(HostFeatures::RCPC) {
+                enc::ldapr(3, 0, 0)
+            } else {
+                enc::ldar(3, 0, 0)
+            };
+            let words = output.code_words();
+            let (index, word) = words
+                .iter()
+                .enumerate()
+                .find(|(_, word)| **word & !0x3ff == opcode)
+                .unwrap_or_else(|| panic!("features={features:?} store={store} code={words:08x?}"));
+            let address = (word >> 5) & 31;
+            let sub = words[index - 1];
+            assert_eq!(
+                sub & !(31 << 5),
+                enc::sub_imm(1, address, 0, 0x230, 0),
+                "features={features:?} store={store} code={words:08x?}"
+            );
+            assert_eq!(
+                output.faults[0].memory().unwrap().1.order(),
+                aarch64_ir::MemoryOrder::AcqRel
+            );
+            for patch in &output.tso_patches {
+                assert!(patch.is_valid(words, output.epilogue_offset));
+            }
+        }
+    }
+}
+
+#[test]
 fn cpu_tuning_avoids_unscaled_acquire_loads_but_keeps_release_stores() {
     let bytes = [
         0x48, 0x8b, 0x47, 0x08, // mov rax,[rdi+8]
@@ -4129,6 +4179,76 @@ fn load_cache_metadata_rejects_the_old_inline_rewrite() {
         ),
         Err(super::output::CacheMetadataError::InvalidMetadata),
     ));
+}
+
+#[test]
+fn acquire_load_reuses_its_base_and_recovers_both_fault_paths() {
+    for features in [HostFeatures::empty(), HostFeatures::RCPC] {
+        for (bytes, size) in [
+            (&[0x0f, 0xb6, 0x00][..], 0),
+            (&[0x0f, 0xb7, 0x00][..], 1),
+            (&[0x8b, 0x00][..], 2),
+            (&[0x48, 0x8b, 0x00][..], 3),
+        ] {
+            let backend = Aarch64Backend::new(
+                features,
+                TranslationOptions::default(),
+                runtime::platform::native_platform(),
+            );
+            let mut output = backend
+                .compiler()
+                .compile(CompileRequest::new(0x1000), &Code { rip: 0x1000, bytes })
+                .unwrap();
+            let opcode = if features.contains(HostFeatures::RCPC) {
+                enc::ldapr(size, 0, 0)
+            } else {
+                enc::ldar(size, 0, 0)
+            };
+            let (index, word) = output
+                .code_words()
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, word)| word & !0x3ff == opcode)
+                .unwrap();
+            assert_eq!(
+                word & 31,
+                (word >> 5) & 31,
+                "size={size} code={:08x?}",
+                output.code_words()
+            );
+            let entry = 0x30_0000;
+            let hot = entry + index as u64 * 4;
+            let mut sites = vec![hot];
+            for patch in &output.tso_patches {
+                let TsoPatch::Load {
+                    fault_offset,
+                    fallback_offset,
+                    ..
+                } = patch
+                else {
+                    panic!("expected a load fallback");
+                };
+                assert_eq!(u64::from(*fault_offset), hot - entry);
+                assert!(patch.is_valid(output.code_words(), output.epilogue_offset));
+                sites.push(entry + u64::from(*fallback_offset));
+            }
+            Backend::on_code_published(&backend, &mut output, entry);
+            for pc in sites {
+                assert_eq!(
+                    backend.resolve_fault(pc, crate::HostFaultKind::Access, &PinnedMachineState),
+                    crate::FaultAction::Recover { state_pc: hot },
+                );
+                let mut context = GuestContext::default();
+                let site = backend
+                    .recover_fault(pc, &PinnedMachineState, &mut context)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(site.guest_ip, 0x1000);
+                assert_eq!(context.gpr[0], 7);
+            }
+        }
+    }
 }
 
 #[test]

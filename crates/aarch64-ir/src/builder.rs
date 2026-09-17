@@ -9,7 +9,7 @@ use crate::recovery::RecoveryRange;
 use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
-    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
+    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset, MemoryOrder,
     NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl, RecoverySource,
     RecoveryValue, Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value,
     ValueDef, ValueId, VerifyError,
@@ -1398,6 +1398,16 @@ fn select_memory(
             let base = storage_value(superblock, *lhs);
             return (base, base, offset);
         }
+        let magnitude = displacement.unsigned_abs();
+        if access.order() == MemoryOrder::AcqRel
+            && access.size().bytes() <= 8
+            && shift.is_none()
+            && (magnitude <= 0xfff || magnitude & 0xfff == 0 && magnitude >> 12 <= 0xfff)
+        {
+            // Ordered scalar accesses need an address register. Keep the ADD/SUB
+            // immediate instead of loading a constant for a register offset.
+            return fallback();
+        }
         let Some(scaled) = register_offset(shift, access.size().bytes()) else {
             return fallback();
         };
@@ -1604,9 +1614,7 @@ fn all_ones(ty: Type) -> Option<u64> {
 #[cfg(test)]
 mod memory_selection_tests {
     use super::*;
-    use crate::{
-        AccessSize, Alignment, FaultMode, MemoryOperand, MemoryOrder, RestartMode, StateSlot,
-    };
+    use crate::{AccessSize, Alignment, FaultMode, MemoryOperand, RestartMode, StateSlot};
 
     #[test]
     fn large_constant_displacement_uses_register_offset() {
@@ -1641,6 +1649,50 @@ mod memory_selection_tests {
             block.select_memory(address, access),
             (base, displacement, MemoryOffset::Register { scaled: false })
         );
+    }
+
+    #[test]
+    fn ordered_scalar_displacement_keeps_encodable_address_arithmetic() {
+        for (order, size, displacement, keep_add) in [
+            (MemoryOrder::AcqRel, AccessSize::Qword, -0x230, true),
+            (MemoryOrder::AcqRel, AccessSize::Qword, -0xfff, true),
+            (MemoryOrder::AcqRel, AccessSize::Qword, -0x1000, true),
+            (MemoryOrder::AcqRel, AccessSize::Qword, 0xfff000, true),
+            (MemoryOrder::AcqRel, AccessSize::Qword, -0x1001, false),
+            (MemoryOrder::AcqRel, AccessSize::Qword, i64::MIN, false),
+            (MemoryOrder::Relaxed, AccessSize::Qword, -0x230, false),
+            (MemoryOrder::AcqRel, AccessSize::Vec128, -0x230, false),
+        ] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let entry = builder.entry();
+            let mut block = builder.block(entry).unwrap();
+            let base = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap();
+            let offset = block
+                .immediate(source, Type::I64, displacement as u64)
+                .unwrap();
+            let address = block.add(source, base, offset, Type::I64).unwrap();
+            let access = MemoryAccess::temporal(
+                size,
+                Alignment::Unknown,
+                order,
+                FaultMode::Guest,
+                RestartMode::Source,
+            )
+            .unwrap();
+            let expected = if keep_add {
+                (address, address, MemoryOffset::Base)
+            } else {
+                (base, offset, MemoryOffset::Register { scaled: false })
+            };
+            assert_eq!(
+                block.select_memory(address, access),
+                expected,
+                "order={order:?} size={size:?} displacement={displacement}"
+            );
+        }
     }
 
     #[test]
