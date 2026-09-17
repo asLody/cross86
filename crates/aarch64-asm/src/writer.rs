@@ -128,6 +128,13 @@ enum Literal {
 }
 
 impl Literal {
+    fn load_instruction(self, rd: u8, delta: i32) -> u32 {
+        match self {
+            Self::U64(_) => crate::enc::ldr_literal(1, u32::from(rd), delta),
+            Self::U128(_) => crate::enc::ldr_simd_literal(2, u32::from(rd), delta),
+        }
+    }
+
     const fn alignment(self) -> usize {
         self.word_count()
     }
@@ -172,11 +179,7 @@ impl PendingLiteral {
                 from: self.ldr_pos,
                 to: pool_pos,
             })?;
-        let instruction = match self.value {
-            Literal::U64(_) => crate::enc::ldr_literal(1, u32::from(self.rd), delta),
-            Literal::U128(_) => crate::enc::ldr_simd_literal(2, u32::from(self.rd), delta),
-        };
-        Ok(instruction)
+        Ok(self.value.load_instruction(self.rd, delta))
     }
 }
 
@@ -279,7 +282,7 @@ impl<'a> CodeWriter<'a> {
         immediate: i64,
     ) -> Result<(), AssembleError> {
         if self.literals.is_some() && sf64 && mov_imm_word_count(true, immediate)? >= 3 {
-            return self.emit_literal64(rd, immediate as u64);
+            return self.emit_literal(rd, Literal::U64(immediate as u64));
         }
         write_mov_imm(self, rd, sf64, immediate)
     }
@@ -312,15 +315,14 @@ impl<'a> CodeWriter<'a> {
         self.emit_word(word)
     }
 
-    fn emit_literal64(&mut self, rd: u8, value: u64) -> Result<(), AssembleError> {
+    fn emit_literal(&mut self, rd: u8, value: Literal) -> Result<(), AssembleError> {
+        if self.literals.is_none() {
+            return Err(AssembleError::LiteralPoolUnavailable);
+        }
         let ldr_pos = self.pos;
-        self.emit_word(crate::enc::ldr_literal(1, u32::from(rd), 0))?;
+        self.emit_word(value.load_instruction(rd, 0))?;
         if let Some(literals) = &mut self.literals {
-            literals.push(PendingLiteral {
-                ldr_pos,
-                rd,
-                value: Literal::U64(value),
-            });
+            literals.push(PendingLiteral { ldr_pos, rd, value });
         }
         Ok(())
     }
@@ -328,19 +330,7 @@ impl<'a> CodeWriter<'a> {
     /// Emits `LDR Qt, literal` and schedules one immutable 128-bit value for
     /// the cold pool. Equal values share one pool entry.
     pub fn emit_vector_literal(&mut self, rd: u8, value: [u8; 16]) -> Result<(), AssembleError> {
-        if self.literals.is_none() {
-            return Err(AssembleError::LiteralPoolUnavailable);
-        }
-        let ldr_pos = self.pos;
-        self.emit_word(crate::enc::ldr_simd_literal(2, u32::from(rd), 0))?;
-        if let Some(literals) = &mut self.literals {
-            literals.push(PendingLiteral {
-                ldr_pos,
-                rd,
-                value: Literal::U128(value),
-            });
-        }
-        Ok(())
+        self.emit_literal(rd, Literal::U128(value))
     }
 
     /// Writes pending constants after the last emitted instruction and
@@ -501,6 +491,34 @@ pub fn mov_imm_word_count(sf64: bool, immediate: i64) -> Result<usize, AssembleE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_registration_requires_a_pool_and_available_code_word() {
+        for value in [Literal::U64(0x1234), Literal::U128([0x5a; 16])] {
+            let mut storage = [0xdead_beef; 1];
+            let mut writer = CodeWriter::new(&mut storage);
+            assert!(matches!(
+                writer.emit_literal(3, value),
+                Err(AssembleError::LiteralPoolUnavailable)
+            ));
+            assert_eq!(writer.pos(), 0);
+            assert_eq!(writer.buf, &[0xdead_beef]);
+            let mut writer = CodeWriter::with_literal_pool(&mut storage);
+            writer.emit_literal(3, value).unwrap();
+            let instruction = writer.read_u32_at(0).unwrap();
+            assert!(matches!(
+                writer.emit_literal(4, value),
+                Err(AssembleError::BufferOverflow { .. })
+            ));
+            assert_eq!(writer.pos(), 1);
+            assert_eq!(writer.read_u32_at(0).unwrap(), instruction);
+            let pending = writer.literals.as_ref().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].ldr_pos, 0);
+            assert_eq!(pending[0].rd, 3);
+            assert!(pending[0].value == value);
+        }
+    }
 
     #[test]
     fn mixed_literals_preserve_alignment_sharing_and_byte_order() {
