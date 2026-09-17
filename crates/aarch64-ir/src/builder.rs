@@ -234,6 +234,27 @@ impl SuperBlockBuilder {
     pub(crate) fn value_type(&self, value: ValueId) -> Option<Type> {
         self.superblock.values.get(value).map(|value| value.ty())
     }
+
+    fn append_recovery_values(
+        &mut self,
+        values: impl IntoIterator<Item = RecoveryValue>,
+    ) -> Result<RecoveryRange, BuildError> {
+        let start = self.superblock.recovery_values.len();
+        let result = (|| {
+            for recovery in values {
+                if let Some(value) = recovery.source().as_value() {
+                    self.require_value(value)?;
+                }
+                self.superblock.recovery_values.push(recovery);
+            }
+            RecoveryRange::new(start, self.superblock.recovery_values.len() - start)
+                .ok_or(BuildError::Arena(ArenaError::CapacityExceeded))
+        })();
+        if result.is_err() {
+            self.superblock.recovery_values.truncate(start);
+        }
+        result
+    }
 }
 
 /// Builder whose type records whether a block still accepts operations.
@@ -398,16 +419,8 @@ impl<'a> BlockBuilder<'a, Open> {
                 return Err(BuildError::InvalidSource(source));
             }
         } else {
-            let start = self.owner.superblock.recovery_values.len();
-            for recovery in values {
-                if let RecoverySource::Value(value) = recovery.source() {
-                    self.owner.require_value(value)?;
-                }
-                self.owner.superblock.recovery_values.push(recovery);
-            }
-            let len = self.owner.superblock.recovery_values.len() - start;
-            self.owner.superblock.recovery_ranges[source.index()] = RecoveryRange::new(start, len)
-                .ok_or(BuildError::Arena(ArenaError::CapacityExceeded))?;
+            let range = self.owner.append_recovery_values(values)?;
+            self.owner.superblock.recovery_ranges[source.index()] = range;
             self.owner.superblock.recoveries[source.index()] = Some(flags);
         }
         self.statepoint = Some(source);
@@ -1260,6 +1273,70 @@ fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
                 instruction.opcode(),
                 Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState
             );
+    }
+}
+
+#[cfg(test)]
+mod statepoint_tests {
+    use super::*;
+
+    #[test]
+    fn failed_recovery_append_preserves_existing_state() {
+        for overflow in [false, true] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let first = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let second = builder.add_source(GuestSource::new(0x1004)).unwrap();
+            let mut block = builder.block(builder.entry()).unwrap();
+            let value = block.immediate(first, Type::I64, 1).unwrap();
+            let flags = FlagRecovery::new(
+                crate::RecoveryFlags::Native {
+                    carry_inverted: false,
+                },
+                false,
+            );
+            let recovery = RecoveryValue::new(crate::StateSlot::Gpr(0), value);
+            block.set_statepoint(first, flags, [recovery]).unwrap();
+            let result = if overflow {
+                block.set_statepoint(
+                    second,
+                    flags,
+                    core::iter::repeat_n(recovery, usize::from(u16::MAX) + 1),
+                )
+            } else {
+                let invalid = ValueId::from_index(block.owner.superblock.value_count()).unwrap();
+                block.set_statepoint(
+                    second,
+                    flags,
+                    [
+                        recovery,
+                        RecoveryValue::new(crate::StateSlot::Gpr(1), invalid),
+                    ],
+                )
+            };
+            assert!(matches!(
+                result,
+                Err(BuildError::InvalidValue(_))
+                    | Err(BuildError::Arena(ArenaError::CapacityExceeded))
+            ));
+            assert_eq!(block.statepoint, Some(first));
+            assert_eq!(block.owner.superblock.recovery_values, [recovery]);
+            assert_eq!(block.owner.superblock.source_recovery(first), Some(flags));
+            assert_eq!(
+                block.owner.superblock.source_recovery_values(first),
+                &[recovery]
+            );
+            assert_eq!(block.owner.superblock.source_recovery(second), None);
+            assert!(
+                block
+                    .owner
+                    .superblock
+                    .source_recovery_values(second)
+                    .is_empty()
+            );
+            block.set_statepoint(second, flags, [recovery]).unwrap();
+            assert_eq!(block.statepoint, Some(second));
+            assert_eq!(block.owner.superblock.recovery_values, [recovery, recovery]);
+        }
     }
 }
 
