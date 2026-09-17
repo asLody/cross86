@@ -22,6 +22,7 @@ mod config;
 mod execute;
 mod invalidation;
 mod link;
+mod reusable_code;
 
 #[cfg(test)]
 use compile::CompilationSource;
@@ -227,7 +228,7 @@ pub struct Engine<B, F> {
     frontend: F,
     config: EngineConfig,
     smc_tracker: Option<SpinMutex<SmcTracker>>,
-    reusable_code: SpinMutex<invalidation::ReusableCode>,
+    reusable_code: SpinMutex<reusable_code::ReusableCode>,
     ret_caches: SpinMutex<Vec<Weak<ReturnTargetCache>>>,
     callret_stacks: SpinMutex<Vec<CallRetStackHandle>>,
     helpers: HelperTable,
@@ -274,7 +275,7 @@ impl<B, F> Engine<B, F> {
             frontend,
             config,
             smc_tracker,
-            reusable_code: SpinMutex::new(invalidation::ReusableCode::default()),
+            reusable_code: SpinMutex::new(reusable_code::ReusableCode::default()),
             ret_caches: SpinMutex::new(Vec::new()),
             callret_stacks: SpinMutex::new(Vec::new()),
             helpers: HelperTable::default(),

@@ -2181,6 +2181,41 @@ fn reusable_range_invalidation_updates_moved_indexes() {
 }
 
 #[test]
+fn reusable_range_discard_preserves_surviving_entries() {
+    for (first, end) in [(0, 8), (1, 7), (0, 1), (7, 8), (2, 5)] {
+        let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+            MockBackend::default(),
+            TestFrontend,
+            EngineConfig::default(),
+            test_code_heap(),
+        );
+        let code = [[0x90, 0xC3]; 8];
+        let requests: Vec<_> = code.iter().map(|bytes| request_from_code(bytes)).collect();
+        for request in &requests {
+            engine.resolve_block(*request).unwrap();
+            assert_eq!(
+                engine.invalidate_guest_range_reusable(request.guest_rip, request.guest_rip + 2),
+                1
+            );
+        }
+        let start = requests[first].guest_rip;
+        let limit = requests[end - 1].guest_rip + 2;
+        engine.invalidate_guest_range(start, limit);
+        for (index, request) in requests.into_iter().enumerate().rev() {
+            let resolved = engine.resolve_block(request).unwrap();
+            assert_eq!(
+                matches!(resolved, BlockOrigin::Compiled(_)),
+                (first..end).contains(&index)
+            );
+        }
+        assert_eq!(
+            engine.backend.compile_calls.load(Ordering::Relaxed) as usize,
+            8 + end - first
+        );
+    }
+}
+
+#[test]
 fn reusable_range_invalidation_recompiles_changed_code() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),
@@ -3546,6 +3581,7 @@ fn smc_changed_code_is_recompiled() {
         .expect("tracked SMC fault should be handled");
     code[0] = 0xCC;
 
+    core::hint::black_box(&code);
     let second = engine
         .resolve_block(request)
         .unwrap_or_else(|err| panic!("resolve after changed code failed: {err:?}"));
@@ -3571,6 +3607,7 @@ fn smc_reuses_a_previous_code_version() {
         .handle_smc_fault(request.guest_rip)
         .expect("first SMC fault should be handled");
     code[0] = 0xCC;
+    core::hint::black_box(&code);
     let changed = engine
         .resolve_block(request)
         .unwrap_or_else(|err| panic!("changed resolve failed: {err:?}"));
@@ -3580,6 +3617,7 @@ fn smc_reuses_a_previous_code_version() {
         .handle_smc_fault(request.guest_rip)
         .expect("second SMC fault should be handled");
     code[0] = 0x90;
+    core::hint::black_box(&code);
     let restored = engine
         .resolve_block(request)
         .unwrap_or_else(|err| panic!("restored resolve failed: {err:?}"));
