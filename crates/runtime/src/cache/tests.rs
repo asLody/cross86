@@ -105,6 +105,44 @@ fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit
 }
 
 #[test]
+fn shard_count_rounding_respects_bounds_without_overflow() {
+    for (requested, expected) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (3, 4),
+        (63, 64),
+        (64, 64),
+        (65, 128),
+        (65_535, 65_536),
+        (65_536, 65_536),
+        (65_537, 65_536),
+        (usize::MAX / 2 + 1, 65_536),
+        (usize::MAX, 65_536),
+    ] {
+        assert_eq!(
+            CacheConfig {
+                shard_count: requested
+            }
+            .effective_shard_count(),
+            expected
+        );
+    }
+    for exponent in 1..16 {
+        let power = 1_usize << exponent;
+        for requested in [power - 1, power, power + 1] {
+            let count = CacheConfig {
+                shard_count: requested,
+            }
+            .effective_shard_count();
+            assert!(count.is_power_of_two());
+            assert!(count >= requested);
+            assert!(count / 2 < requested);
+        }
+    }
+}
+
+#[test]
 fn shard_removal_keeps_other_units_and_collapses_storage() {
     let key = sample_key(0x1000);
     let other = sample_key(0x2000);

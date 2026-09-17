@@ -20,6 +20,7 @@ use order::UnitOrder;
 use gate::{CacheInvalidationLock, CacheReadGuard};
 
 const DEFAULT_SHARD_COUNT: usize = 64;
+const MAX_SHARD_COUNT: usize = 1 << 16;
 const COMPILE_GATE_COUNT: usize = 1024;
 const COVER_PAGE_SIZE: u64 = 1_u64 << COVER_PAGE_SHIFT;
 const COVER_PAGE_SHIFT: u32 = 12;
@@ -93,7 +94,13 @@ impl CacheConfig {
     #[must_use]
     #[inline]
     pub(crate) const fn effective_shard_count(self) -> usize {
-        effective_shard_count(self.shard_count)
+        if self.shard_count <= 1 {
+            1
+        } else if self.shard_count >= MAX_SHARD_COUNT {
+            MAX_SHARD_COUNT
+        } else {
+            self.shard_count.next_power_of_two()
+        }
     }
 }
 
@@ -1168,20 +1175,6 @@ impl Default for BlockCache {
     fn default() -> Self {
         Self::new(CacheConfig::default())
     }
-}
-
-#[must_use]
-#[inline]
-const fn effective_shard_count(requested: usize) -> usize {
-    if requested <= 1 {
-        return 1;
-    }
-
-    let mut value = requested.next_power_of_two();
-    if value > (1 << 16) {
-        value = 1 << 16;
-    }
-    value
 }
 
 #[must_use]
