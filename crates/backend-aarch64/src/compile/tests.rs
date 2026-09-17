@@ -837,6 +837,15 @@ fn cache_metadata_round_trips_at_a_different_image_base() {
     let metadata = output
         .encode_cache_metadata(original_image)
         .unwrap_or_else(|error| panic!("metadata encode failed: {error}"));
+    let wrong_size = CodeImage::new(image_id, 0x5000, 0x7000).unwrap();
+    assert!(matches!(
+        super::output::Aarch64CompileOutput::decode_cache_metadata(
+            output.code_words().to_vec(),
+            &metadata,
+            wrong_size,
+        ),
+        Err(super::output::CacheMetadataError::ImageSizeMismatch)
+    ));
     assert!(matches!(
         super::output::Aarch64CompileOutput::decode_cache_metadata(
             vec![aarch64_asm::enc::nop()],
@@ -856,6 +865,15 @@ fn cache_metadata_round_trips_at_a_different_image_base() {
     assert_eq!(decoded.guest_end, output.guest_end + 0x4000);
     assert_eq!(decoded.code_words(), output.code_words());
     assert!(decoded.guest_address_relocations().is_empty());
+    let restored = super::output::Aarch64CompileOutput::decode_cache_metadata(
+        output.code_words().to_vec(),
+        &metadata,
+        original_image,
+    )
+    .unwrap();
+    assert_eq!(restored.guest_start, output.guest_start);
+    assert_eq!(restored.guest_end, output.guest_end);
+    assert_eq!(restored.faults, output.faults);
     assert_eq!(decoded.faults.len(), output.faults.len());
     for (decoded, original) in decoded.faults.iter().zip(&output.faults) {
         assert_eq!(decoded.guest_ip(), original.guest_ip() + 0x4000);

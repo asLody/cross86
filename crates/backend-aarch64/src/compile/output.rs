@@ -169,9 +169,9 @@ impl Aarch64CompileOutput {
         if code_words.is_empty() {
             return Err(CacheMetadataError::InvalidMetadata);
         }
-        let mut cached: CachedAarch64Output =
+        let cached: CachedAarch64Output =
             postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
-        cached.rebase(image)?;
+        let cached = cached.rebased(image)?;
         let code_storage = CodeBufferState::for_loaded_code(&code_words);
         let output = cached.into_output(code_words, code_storage);
         output.validate_code_offsets()?;
@@ -187,9 +187,9 @@ impl Aarch64CompileOutput {
         if code.words().is_empty() {
             return Err(CacheMetadataError::InvalidMetadata);
         }
-        let mut cached: CachedAarch64Output =
+        let cached: CachedAarch64Output =
             postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
-        cached.rebase(image)?;
+        let cached = cached.rebased(image)?;
         let code_storage = CodeBufferState::for_loaded_code(code.words());
         let mut output = cached.into_output(Vec::new(), code_storage);
         output.mapped_code = Some(code);
@@ -424,7 +424,7 @@ impl CachedAarch64Output {
         })
     }
 
-    fn rebase(&mut self, image: CodeImage) -> Result<(), CacheMetadataError> {
+    fn rebased(mut self, image: CodeImage) -> Result<Self, CacheMetadataError> {
         if image.end.checked_sub(image.base) != Some(self.image_len) {
             return Err(CacheMetadataError::ImageSizeMismatch);
         }
@@ -467,7 +467,7 @@ impl CachedAarch64Output {
             return Err(CacheMetadataError::InvalidMetadata);
         }
         self.image_base = new_base;
-        Ok(())
+        Ok(self)
     }
 
     fn into_output(
@@ -570,8 +570,7 @@ impl Aarch64CompileTemplate {
                 encoding_mask,
             });
         }
-        let mut metadata = self.metadata.clone();
-        metadata.rebase(image)?;
+        let metadata = self.metadata.clone().rebased(image)?;
         let code_storage = CodeBufferState::for_loaded_code(&code_words);
         let mut output = metadata.into_output(code_words, code_storage);
         output.template_address_relocations = relocations;
