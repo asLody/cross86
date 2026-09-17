@@ -1,6 +1,7 @@
 use alloc::{vec, vec::Vec};
 
 mod expressions;
+mod memory_selection;
 use core::marker::PhantomData;
 use core::ops::Index;
 use expressions::ExpressionCache;
@@ -14,10 +15,10 @@ use crate::recovery::RecoveryRange;
 use crate::verify;
 use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
-    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset, MemoryOrder,
+    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
     NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl, RecoverySource,
-    RecoveryValue, Shift, ShiftType, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value,
-    ValueDef, ValueId, VerifyError,
+    RecoveryValue, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef,
+    ValueId, VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
@@ -356,7 +357,7 @@ impl<'a> BlockBuilder<'a, Open> {
         address: ValueId,
         access: MemoryAccess,
     ) -> (ValueId, ValueId, MemoryOffset) {
-        select_memory(&self.owner.superblock, address, access)
+        memory_selection::select_memory(&self.owner.superblock, address, access)
     }
 
     pub fn edge(&mut self, block: BlockId) -> Result<Edge, BuildError> {
@@ -1237,152 +1238,6 @@ fn retain_exit_value(superblock: &mut SuperBlock, target: ExitTarget) {
     }
 }
 
-fn select_memory(
-    superblock: &SuperBlock,
-    address: ValueId,
-    access: MemoryAccess,
-) -> (ValueId, ValueId, MemoryOffset) {
-    let fallback = || (address, address, MemoryOffset::Base);
-    let Some(ty) = superblock.value(address).map(|value| value.ty()) else {
-        return fallback();
-    };
-    let address = storage_value(superblock, address);
-    let fallback = || (address, address, MemoryOffset::Base);
-    if superblock.is_state_bound(address) || !matches!(ty, Type::I64 | Type::Address64) {
-        return fallback();
-    }
-
-    let Some(record) = superblock.value(address) else {
-        return fallback();
-    };
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return fallback();
-    };
-    let Some(instruction) = superblock.instruction(inst) else {
-        return fallback();
-    };
-    if !matches!(
-        instruction.opcode(),
-        Opcode::Add | Opcode::AddShift | Opcode::AddressAdd
-    ) {
-        return fallback();
-    }
-    let Some([lhs, rhs]) = superblock.operands(inst) else {
-        return fallback();
-    };
-    let shift = match instruction.opcode() {
-        Opcode::Add | Opcode::AddressAdd => None,
-        Opcode::AddShift => Shift::decode(instruction.aux()),
-        _ => unreachable!(),
-    };
-
-    if let Some(mut displacement) = immediate(superblock, *rhs) {
-        if let Some(shift) = shift {
-            let amount = u32::from(shift.amount());
-            displacement = match shift.ty() {
-                ShiftType::Lsl => displacement.wrapping_shl(amount),
-                ShiftType::Lsr => ((displacement as u64) >> amount) as i64,
-                ShiftType::Asr => displacement >> amount,
-                ShiftType::Ror => (displacement as u64).rotate_right(amount) as i64,
-            };
-        }
-        if let Some(offset) = memory_offset(displacement, access.size().bytes()) {
-            let base = storage_value(superblock, *lhs);
-            return (base, base, offset);
-        }
-        let magnitude = displacement.unsigned_abs();
-        if access.order() == MemoryOrder::AcqRel
-            && access.size().bytes() <= 8
-            && shift.is_none()
-            && (magnitude <= 0xfff || magnitude & 0xfff == 0 && magnitude >> 12 <= 0xfff)
-        {
-            // Ordered scalar accesses need an address register. Keep the ADD/SUB
-            // immediate instead of loading a constant for a register offset.
-            return fallback();
-        }
-        let Some(scaled) = register_offset(shift, access.size().bytes()) else {
-            return fallback();
-        };
-        return (
-            storage_value(superblock, *lhs),
-            storage_value(superblock, *rhs),
-            MemoryOffset::Register { scaled },
-        );
-    }
-
-    let Some(scaled) = register_offset(shift, access.size().bytes()) else {
-        return fallback();
-    };
-    (
-        storage_value(superblock, *lhs),
-        storage_value(superblock, *rhs),
-        MemoryOffset::Register { scaled },
-    )
-}
-
-fn register_offset(shift: Option<Shift>, access_bytes: u16) -> Option<bool> {
-    let shift = match shift {
-        None => 0,
-        Some(shift) if shift.ty() == ShiftType::Lsl => shift.amount(),
-        Some(_) => return None,
-    };
-    let access_shift = access_bytes.trailing_zeros() as u8;
-    (shift == 0 || shift == access_shift).then_some(shift != 0)
-}
-
-fn memory_offset(displacement: i64, bytes: u16) -> Option<MemoryOffset> {
-    let bytes = i64::from(bytes);
-    if displacement >= 0 && displacement % bytes == 0 {
-        let scaled = displacement / bytes;
-        if scaled <= 4_095 {
-            return Some(MemoryOffset::Scaled(scaled as u16));
-        }
-    }
-    i16::try_from(displacement)
-        .ok()
-        .filter(|offset| (-256..=255).contains(offset))
-        .map(MemoryOffset::Unscaled)
-}
-
-fn immediate(superblock: &SuperBlock, value: ValueId) -> Option<i64> {
-    let record = superblock.value(value)?;
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return None;
-    };
-    let instruction = superblock.instruction(inst)?;
-    if instruction.opcode() != Opcode::Immediate {
-        return None;
-    }
-    let bits = record.ty().bit_width()?;
-    let mask = if bits == 64 {
-        u64::MAX
-    } else {
-        (1_u64 << bits) - 1
-    };
-    Some((instruction.aux() & mask) as i64)
-}
-
-fn storage_value(superblock: &SuperBlock, mut value: ValueId) -> ValueId {
-    while let Some(next) = storage_alias(superblock, value) {
-        value = next;
-    }
-    value
-}
-
-fn storage_alias(superblock: &SuperBlock, value: ValueId) -> Option<ValueId> {
-    let record = superblock.value(value)?;
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return None;
-    };
-    let instruction = superblock.instruction(inst)?;
-    let input = superblock.operands(inst)?.first().copied()?;
-    match instruction.opcode() {
-        Opcode::Copy | Opcode::IntToAddress | Opcode::AddressToInt => Some(input),
-        Opcode::Truncate if record.ty() == Type::I32 => Some(input),
-        _ => None,
-    }
-}
-
 fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
     let Some(bits) = superblock
         .value(value)
@@ -1506,7 +1361,40 @@ fn all_ones(ty: Type) -> Option<u64> {
 #[cfg(test)]
 mod memory_selection_tests {
     use super::*;
-    use crate::{AccessSize, Alignment, FaultMode, MemoryOperand, RestartMode, StateSlot};
+    use crate::{
+        AccessSize, Alignment, FaultMode, MemoryOperand, MemoryOrder, RestartMode, StateSlot,
+    };
+
+    #[test]
+    fn variable_offsets_respect_state_bound_addresses() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let base = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap();
+        let offset = block
+            .read_state(source, Type::I64, StateSlot::Gpr(1))
+            .unwrap();
+        let address = block.add(source, base, offset, Type::I64).unwrap();
+        let access = MemoryAccess::temporal(
+            AccessSize::Qword,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .unwrap();
+        assert_eq!(
+            block.select_memory(address, access),
+            (base, offset, MemoryOffset::Register { scaled: false })
+        );
+        block.mark_state_bound(address).unwrap();
+        assert_eq!(
+            block.select_memory(address, access),
+            (address, address, MemoryOffset::Base)
+        );
+    }
 
     #[test]
     fn large_constant_displacement_uses_register_offset() {
@@ -1637,6 +1525,7 @@ mod memory_selection_tests {
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+    use crate::{Shift, ShiftType};
 
     #[test]
     fn expression_index_matches_reverse_search() {
