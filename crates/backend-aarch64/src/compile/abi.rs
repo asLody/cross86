@@ -2749,11 +2749,17 @@ fn emit_dispatch_fp_save(words: &mut Vec<u32>) {
     ));
 }
 
-fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_register_pairs<const LOAD: bool>(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    let gpr_pair = if LOAD { enc::ldp_off } else { enc::stp_off };
+    let vector_pair = if LOAD {
+        enc::ldp_simd_off
+    } else {
+        enc::stp_simd_off
+    };
     let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
-        .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair load"));
+        .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair transfer"));
     for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
-        words.push(enc::ldp_off(
+        words.push(gpr_pair(
             1,
             registers[0].into(),
             registers[1].into(),
@@ -2763,9 +2769,9 @@ fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
         ));
     }
     let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
-        .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair load"));
+        .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair transfer"));
     for (pair, registers) in JIT_ABI.guest.vectors.chunks_exact(2).enumerate() {
-        words.push(enc::ldp_simd_off(
+        words.push(vector_pair(
             2,
             registers[0].into(),
             registers[1].into(),
@@ -2773,6 +2779,11 @@ fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
             xmm_base + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("XMM offset fits")),
         ));
     }
+    Ok(())
+}
+
+fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    emit_guest_register_pairs::<true>(words)?;
     words.push(enc::ldr_uoff(
         1,
         CALLRET_SP.into(),
@@ -2827,29 +2838,7 @@ fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
 
 fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), enc::NZCV_SYSREG));
-    let gpr_base = i32::try_from(scaled_offset(GuestContextLayout::GPR_BASE, 8)?)
-        .unwrap_or_else(|_| unreachable!("guest GPR base fits an AArch64 pair store"));
-    for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
-        words.push(enc::stp_off(
-            1,
-            registers[0].into(),
-            registers[1].into(),
-            STATE_BASE.into(),
-            gpr_base
-                + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("guest GPR offset fits")),
-        ));
-    }
-    let xmm_base = i32::try_from(GuestContextLayout::XMM_BASE / 16)
-        .unwrap_or_else(|_| unreachable!("guest XMM base fits an AArch64 pair store"));
-    for (pair, registers) in JIT_ABI.guest.vectors.chunks_exact(2).enumerate() {
-        words.push(enc::stp_simd_off(
-            2,
-            registers[0].into(),
-            registers[1].into(),
-            STATE_BASE.into(),
-            xmm_base + i32::try_from(pair * 2).unwrap_or_else(|_| unreachable!("XMM offset fits")),
-        ));
-    }
+    emit_guest_register_pairs::<false>(words)?;
     words.push(enc::str_uoff(
         1,
         CALLRET_SP.into(),
@@ -3157,6 +3146,44 @@ fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> 
 #[cfg(all(test, not(target_arch = "arm64ec")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_register_loads_and_stores_share_layout() {
+        let mut loads = Vec::new();
+        let mut stores = Vec::new();
+        emit_guest_register_pairs::<true>(&mut loads).unwrap();
+        emit_guest_register_pairs::<false>(&mut stores).unwrap();
+        assert_eq!(loads.len(), stores.len());
+        assert_eq!(
+            loads.len(),
+            (JIT_ABI.guest.gprs.len() + JIT_ABI.guest.vectors.len()) / 2
+        );
+        for (&load, &store) in loads.iter().zip(&stores) {
+            assert_eq!(load ^ store, 1 << 22);
+            assert_eq!((load >> 5) & 31, u32::from(STATE_BASE));
+        }
+        let mut index = 0;
+        for (registers, base, scale) in [
+            (
+                JIT_ABI.guest.gprs.as_slice(),
+                GuestContextLayout::GPR_BASE,
+                8,
+            ),
+            (
+                JIT_ABI.guest.vectors.as_slice(),
+                GuestContextLayout::XMM_BASE,
+                16,
+            ),
+        ] {
+            for (pair, registers) in registers.chunks_exact(2).enumerate() {
+                let word = loads[index];
+                assert_eq!(word & 31, u32::from(registers[0]));
+                assert_eq!((word >> 10) & 31, u32::from(registers[1]));
+                assert_eq!(((word >> 15) & 127) as usize, base / scale + pair * 2);
+                index += 1;
+            }
+        }
+    }
 
     #[test]
     fn relative_offsets_preserve_signed_limits_and_adr_units() {
