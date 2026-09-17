@@ -993,7 +993,7 @@ impl AllocationState<'_> {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn verify_input_registers(inputs: &[AllocatedOperand], representatives: &[ValueId]) {
     for (index, lhs) in inputs.iter().copied().enumerate() {
         if lhs.is_recovery() {
