@@ -212,6 +212,13 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     stop = Some(DecodeStop::Boundary);
                     break;
                 }
+                if !validate_code
+                    && instructions.len() != instruction_start
+                    && self.source.reuse_translation_at(decoder.ip())
+                {
+                    stop = Some(DecodeStop::ExternalFallthrough);
+                    break;
+                }
 
                 let instruction_offset = decoder.position();
                 let candidate = decode_instruction(&mut decoder, bytes, self.bitness);
@@ -338,6 +345,10 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
 
     pub(super) fn is_translated_target(&self, target: u64) -> bool {
         self.source.classify_static_target(target) == runtime::compile::StaticTarget::Translated
+    }
+
+    pub(super) fn reuse_translation_at(&self, target: u64) -> bool {
+        self.source.reuse_translation_at(target)
     }
 
     fn fill_window(

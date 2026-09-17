@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use iced_x86::{FlowControl, Instruction, OpKind};
+use iced_x86::{EncodingKind, FlowControl, Instruction, OpKind};
 use runtime::code::{CodeRange, CodeVersion};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, MemoryOrderOverride};
 use runtime::frontend::GuestMode;
@@ -311,6 +311,13 @@ impl<'source, 'buffer, 'instructions, 'code>
             if self.has_block(guest_rip) || self.rejected.contains(guest_rip) {
                 continue;
             }
+            if guest_rip != self.request.guest_rip
+                && self.request.code_validation == CodeValidation::None
+                && self.block_decoder.reuse_translation_at(guest_rip)
+            {
+                self.reject(guest_rip);
+                continue;
+            }
             if self.split_block(guest_rip) {
                 continue;
             }
@@ -373,6 +380,25 @@ impl<'source, 'buffer, 'instructions, 'code>
             self.cut_at_budget = true;
         }
         self.blocks.sort_unstable_by_key(DecodedBlock::start);
+        if self.request.code_validation == CodeValidation::None {
+            for block in &self.blocks {
+                let Some(last) = block.instructions(&self.instructions).last() else {
+                    continue;
+                };
+                let target = last.near_branch_target();
+                if last.flow_control() == FlowControl::ConditionalBranch
+                    && target < last.next_ip()
+                    && self.blocks.iter().any(|block| block.start() == target)
+                    && !self.instructions.iter().any(|instruction| {
+                        instruction.ip() < target && instruction.encoding() != EncodingKind::Legacy
+                    })
+                {
+                    // A separate entry must not discard a preceding VEX value's
+                    // known high-half state on the original loop path.
+                    self.entrypoints.insert(target);
+                }
+            }
+        }
         let covered_ranges = covered_ranges(&self.blocks);
         if !self
             .blocks
@@ -661,6 +687,72 @@ mod tests {
         );
     }
 
+    struct ReusableCode<'a> {
+        code: Code<'a>,
+        target: u64,
+    }
+
+    impl CodeSource for ReusableCode<'_> {
+        fn query_executable_range(&self, rip: u64) -> Result<ExecutableRange, FrontendMemoryError> {
+            self.code.query_executable_range(rip)
+        }
+
+        fn read_code(&self, rip: u64, bytes: &mut [u8]) -> Result<(), FrontendMemoryError> {
+            self.code.read_code(rip, bytes)
+        }
+
+        fn reuse_translation_at(&self, rip: u64) -> bool {
+            rip == self.target
+        }
+    }
+
+    #[test]
+    fn reusable_entry_ends_fallthrough_but_not_primary_or_checked_code() {
+        let bytes = [0xb8, 1, 0, 0, 0, 0x90, 0xc3];
+        for (target, validation, expected_end) in [
+            (0x1005, CodeValidation::None, 0x1005),
+            (0x1000, CodeValidation::None, 0x1007),
+            (0x1005, CodeValidation::Entry, 0x1007),
+        ] {
+            let source = ReusableCode {
+                code: Code {
+                    start: 0x1000,
+                    bytes: &bytes,
+                },
+                target,
+            };
+            let decoded = decode(
+                CompileRequest::new(0x1000).with_code_validation(validation),
+                &source,
+                &mut Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(decoded.guest_end(), expected_end);
+        }
+    }
+
+    #[test]
+    fn reusable_branch_target_is_not_decoded_again() {
+        let bytes = [0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3];
+        let source = ReusableCode {
+            code: Code {
+                start: 0x1000,
+                bytes: &bytes,
+            },
+            target: 0x1008,
+        };
+        let decoded = decode(
+            CompileRequest::new(0x1000),
+            &source,
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(decoded.blocks.iter().all(|block| block.start() != 0x1008));
+        assert_eq!(decoded.guest_end(), 0x1008);
+    }
+
     #[test]
     fn short_straight_return_exposes_its_range() {
         let bytes = [0x48, 0x83, 0xc4, 0x28, 0xc3];
@@ -937,7 +1029,31 @@ mod tests {
         assert_eq!(decoded.guest_end(), 0x1008);
         assert_eq!(decoded.blocks.len(), 3);
         assert!(decoded.entrypoints.contains(0x1002));
-        assert!(!decoded.entrypoints.contains(0x1000));
+        assert!(decoded.entrypoints.contains(0x1000));
+    }
+
+    #[test]
+    fn checked_code_does_not_publish_a_loop_entry() {
+        let bytes = &[
+            0x31, 0xc0, // xor eax,eax
+            0xff, 0xc0, // inc eax
+            0x83, 0xf8, 0x0a, // cmp eax,10
+            0x75, 0xf9, // jne 0x1002
+            0xc3, // ret
+        ];
+        let decoded = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &Code {
+                start: 0x1000,
+                bytes,
+            },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert!(decoded.entrypoints.contains(0x1000));
+        assert!(!decoded.entrypoints.contains(0x1002));
     }
 
     #[test]

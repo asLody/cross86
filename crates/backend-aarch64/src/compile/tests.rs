@@ -3590,6 +3590,20 @@ fn multiblock_compilation_has_one_runtime_entry() {
 }
 
 #[test]
+fn backward_loop_target_has_a_reusable_runtime_entry() {
+    let output = compile_multiblock(&[
+        0x31, 0xc0, // xor eax,eax
+        0xff, 0xc0, // inc eax
+        0x83, 0xf8, 0x0a, // cmp eax,10
+        0x75, 0xf9, // jne 0x1002
+        0xc3, // ret
+    ]);
+    let entries = CompileOutput::entrypoints(&output);
+    let loop_entry = entries.iter().find(|entry| entry.guest_rip == 0x1002);
+    assert!(loop_entry.is_some_and(|entry| entry.allow_direct_link()));
+}
+
+#[test]
 fn unproven_call_continuation_remains_external() {
     let output = compile_multiblock(&[
         0xe8, 0x7b, 0, 0, 0, // call 0x1080

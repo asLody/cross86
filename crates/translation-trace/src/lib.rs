@@ -143,6 +143,10 @@ impl MemoryOrderOverride {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FrontendEvent {
+    ReuseTranslation {
+        guest_rip: u64,
+        reusable: bool,
+    },
     ExecutableRange {
         guest_rip: u64,
         result: Result<AddressRange, MemoryError>,
@@ -622,6 +626,14 @@ fn encode_event(output: &mut Vec<u8>, event: &FrontendEvent) -> Result<(), Encod
             put_u64(output, *guest_rip);
             output.push(*order as u8);
         }
+        FrontendEvent::ReuseTranslation {
+            guest_rip,
+            reusable,
+        } => {
+            output.push(4);
+            put_u64(output, *guest_rip);
+            output.push(u8::from(*reusable));
+        }
     }
     Ok(())
 }
@@ -653,6 +665,14 @@ fn decode_event(input: &mut Reader<'_>) -> Result<FrontendEvent, DecodeError> {
         3 => Ok(FrontendEvent::MemoryOrder {
             guest_rip,
             order: MemoryOrderOverride::decode(result)?,
+        }),
+        4 => Ok(FrontendEvent::ReuseTranslation {
+            guest_rip,
+            reusable: match result {
+                0 => false,
+                1 => true,
+                value => return Err(DecodeError::InvalidBoolean(value)),
+            },
         }),
         _ => Err(DecodeError::UnknownEvent(kind)),
     }
@@ -855,6 +875,14 @@ mod tests {
                 host_word: 3,
             }],
             events: vec![
+                FrontendEvent::ReuseTranslation {
+                    guest_rip: 0x4000,
+                    reusable: false,
+                },
+                FrontendEvent::ReuseTranslation {
+                    guest_rip: 0x4001,
+                    reusable: true,
+                },
                 FrontendEvent::ExecutableRange {
                     guest_rip: 0x4000,
                     result: Ok(AddressRange {

@@ -260,6 +260,28 @@ impl ReplayFrontend {
 }
 
 impl CodeSource for ReplayFrontend {
+    fn reuse_translation_at(&self, guest_rip: u64) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(FrontendEvent::ReuseTranslation {
+            guest_rip: expected,
+            reusable,
+        }) = state.events.get(state.cursor).cloned()
+        else {
+            // Older traces did not consult reusable entries.
+            return false;
+        };
+        state.cursor += 1;
+        if expected != guest_rip {
+            state.error.get_or_insert_with(|| {
+                format!("expected reuse query at {guest_rip:#x}, got {expected:#x}")
+            });
+            return false;
+        }
+        reusable
+    }
+
     fn query_executable_range(
         &self,
         guest_rip: u64,
@@ -1148,6 +1170,32 @@ fn dummy_code_heap_platform() -> CodeHeapPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_queries_consume_recorded_answers_and_accept_older_traces() {
+        let frontend = ReplayFrontend::new(vec![
+            FrontendEvent::ReuseTranslation {
+                guest_rip: 0x1000,
+                reusable: false,
+            },
+            FrontendEvent::ReuseTranslation {
+                guest_rip: 0x1001,
+                reusable: true,
+            },
+        ]);
+        assert!(!frontend.reuse_translation_at(0x1000));
+        assert!(frontend.reuse_translation_at(0x1001));
+        assert!(frontend.finish().is_ok());
+        let older = ReplayFrontend::new(Vec::new());
+        assert!(!older.reuse_translation_at(0x1000));
+        assert!(older.finish().is_ok());
+        let mismatch = ReplayFrontend::new(vec![FrontendEvent::ReuseTranslation {
+            guest_rip: 0x1000,
+            reusable: true,
+        }]);
+        assert!(!mismatch.reuse_translation_at(0x1001));
+        assert!(mismatch.finish().is_err());
+    }
 
     fn unit() -> Unit {
         let mut unit = Unit::default();

@@ -2723,9 +2723,42 @@ fn direct_primary_entry_is_an_exact_and_direct_link_target() {
 }
 
 #[test]
+fn reusable_translation_hints_follow_domain_and_invalidation() {
+    let code = [0x90_u8; 32];
+    let primary_rip = code.as_ptr() as u64;
+    let entry_rip = primary_rip + 4;
+    let engine: Engine<CacheOnlyAliasBackend, TestFrontend> = Engine::new(
+        CacheOnlyAliasBackend::new_linkable(primary_rip, entry_rip),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    engine
+        .resolve_block(CompileRequest::new(primary_rip))
+        .unwrap();
+    let mut source = CompilationSource {
+        reusable_entries: Some((&engine.cache, engine.config.domain)),
+        inner: &engine.frontend,
+        executable_range_cache: crate::sync::SpinMutex::new(None),
+        smc_tracker: None,
+        protect_code_reads: false,
+    };
+    assert!(source.reuse_translation_at(entry_rip));
+    assert!(!source.reuse_translation_at(entry_rip + 1));
+    let mut other_domain = engine.config.domain;
+    other_domain.guest_profile ^= 1;
+    source.reusable_entries = Some((&engine.cache, other_domain));
+    assert!(!source.reuse_translation_at(entry_rip));
+    source.reusable_entries = Some((&engine.cache, engine.config.domain));
+    engine.cache.invalidate_all_with(|_| {});
+    assert!(!source.reuse_translation_at(entry_rip));
+}
+
+#[test]
 fn compile_frontend_caches_recent_executable_range() {
     let frontend = CountingRangeFrontend::default();
     let reuse = CompilationSource {
+        reusable_entries: None,
         inner: &frontend,
         executable_range_cache: crate::sync::SpinMutex::new(None),
         smc_tracker: None,
@@ -3480,8 +3513,9 @@ fn smc_fault_invalidates_the_open_page() {
         Err(err) => panic!("resolve_block failed: {err:?}"),
     };
 
+    // Flip an offset bit to stay on the tracked page at any stack placement.
     let invalidated = engine
-        .handle_smc_fault(guest_rip + 0x80)
+        .handle_smc_fault(guest_rip ^ 0x80)
         .expect("tracked SMC fault should be handled");
     assert!(invalidated.invalidated() >= 1);
 

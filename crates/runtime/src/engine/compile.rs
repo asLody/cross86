@@ -15,7 +15,7 @@ use crate::backend::{
     ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
 use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId};
-use crate::cache::{CacheKey, CacheStamp};
+use crate::cache::{BlockCache, CacheKey, CacheStamp};
 use crate::code_owner::{MappedCode, MappedCodeOwnership};
 use crate::engine::{BlockOrigin, Engine, EngineError};
 use crate::smc::SmcTracker;
@@ -62,6 +62,7 @@ impl Drop for PendingArtifact {
 /// under the engine's compilation guard, so repeated block discovery can
 /// reuse the most recent mapping without consulting the code cache.
 pub(super) struct CompilationSource<'a, F> {
+    pub(super) reusable_entries: Option<(&'a BlockCache, CacheDomain)>,
     pub(super) inner: &'a F,
     pub(super) executable_range_cache: SpinMutex<Option<ExecutableRange>>,
     pub(super) smc_tracker: Option<&'a SpinMutex<SmcTracker>>,
@@ -69,6 +70,14 @@ pub(super) struct CompilationSource<'a, F> {
 }
 
 impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
+    fn reuse_translation_at(&self, guest_rip: u64) -> bool {
+        self.reusable_entries.is_some_and(|(cache, domain)| {
+            cache
+                .lookup_direct_link_target(CacheKey { guest_rip, domain })
+                .is_some()
+        })
+    }
+
     #[inline]
     fn query_executable_range(
         &self,
@@ -898,6 +907,7 @@ where
                 .with_guest_mode(guest_mode)
                 .with_code_validation(code_validation);
             let source = CompilationSource {
+                reusable_entries: None,
                 inner: &self.frontend,
                 executable_range_cache: SpinMutex::new(None),
                 smc_tracker: self.smc_tracker.as_ref(),
@@ -966,6 +976,7 @@ where
             .with_single_instruction()
             .with_guest_mode(guest_mode);
         let source = CompilationSource {
+            reusable_entries: None,
             inner: &self.frontend,
             executable_range_cache: SpinMutex::new(None),
             smc_tracker: self.smc_tracker.as_ref(),
@@ -1028,6 +1039,7 @@ where
             budget,
         );
         let source = CompilationSource {
+            reusable_entries: Some((&self.cache, domain)),
             inner: &self.frontend,
             executable_range_cache: SpinMutex::new(None),
             smc_tracker: self.smc_tracker.as_ref(),

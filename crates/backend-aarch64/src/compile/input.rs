@@ -24,6 +24,15 @@ impl<'a> InputRecorder<'a> {
 }
 
 impl CodeSource for InputRecorder<'_> {
+    fn reuse_translation_at(&self, guest_rip: u64) -> bool {
+        let reusable = self.source.reuse_translation_at(guest_rip);
+        self.events.lock().push(FrontendEvent::ReuseTranslation {
+            guest_rip,
+            reusable,
+        });
+        reusable
+    }
+
     fn query_executable_range(
         &self,
         guest_rip: u64,

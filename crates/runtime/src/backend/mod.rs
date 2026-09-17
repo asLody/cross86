@@ -538,6 +538,12 @@ pub struct SmcWriteAlias {
 /// debugging, or self-modifying-code policy. Frontends expose those services
 /// separately through [`Frontend`].
 pub trait CodeSource: Sync {
+    /// Prefer an external guest branch at an existing reusable entry.
+    /// This is a compile-time hint, not a promise that the target stays cached.
+    fn reuse_translation_at(&self, _guest_rip: u64) -> bool {
+        false
+    }
+
     fn query_executable_range(
         &self,
         guest_rip: u64,
