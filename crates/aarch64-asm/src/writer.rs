@@ -142,6 +142,24 @@ struct PendingLiteral {
     value: Literal,
 }
 
+impl PendingLiteral {
+    fn instruction_at(&self, pool_pos: usize) -> Result<u32, AssembleError> {
+        let delta = i32::try_from(pool_pos)
+            .ok()
+            .and_then(|to| i32::try_from(self.ldr_pos).ok().map(|from| to - from))
+            .filter(|delta| (-0x4_0000..0x4_0000).contains(delta))
+            .ok_or(AssembleError::LiteralOutOfRange {
+                from: self.ldr_pos,
+                to: pool_pos,
+            })?;
+        let instruction = match self.value {
+            Literal::U64(_) => crate::enc::ldr_literal(1, u32::from(self.rd), delta),
+            Literal::U128(_) => crate::enc::ldr_simd_literal(2, u32::from(self.rd), delta),
+        };
+        Ok(instruction)
+    }
+}
+
 pub struct CodeWriter<'a> {
     buf: &'a mut [u32],
     pos: usize,
@@ -342,24 +360,13 @@ impl<'a> CodeWriter<'a> {
                     entries.push((literal.value, pos));
                     pos
                 };
-            let delta = i32::try_from(pool_pos)
-                .ok()
-                .and_then(|to| i32::try_from(literal.ldr_pos).ok().map(|from| to - from))
-                .filter(|delta| (-0x4_0000..0x4_0000).contains(delta))
-                .ok_or(AssembleError::LiteralOutOfRange {
-                    from: literal.ldr_pos,
-                    to: pool_pos,
-                })?;
+            let instruction = literal.instruction_at(pool_pos)?;
             if literal.ldr_pos >= pool_start {
                 return Err(AssembleError::WriteOutOfBounds {
                     at: literal.ldr_pos,
                     len: pool_start,
                 });
             }
-            let instruction = match literal.value {
-                Literal::U64(_) => crate::enc::ldr_literal(1, u32::from(literal.rd), delta),
-                Literal::U128(_) => crate::enc::ldr_simd_literal(2, u32::from(literal.rd), delta),
-            };
             patches.push((literal.ldr_pos, instruction));
         }
 
@@ -487,6 +494,36 @@ pub fn mov_imm_word_count(sf64: bool, immediate: i64) -> Result<usize, AssembleE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_instructions_check_signed_word_offsets() {
+        for value in [Literal::U64(0), Literal::U128([0; 16])] {
+            let pending = PendingLiteral {
+                ldr_pos: 0x4_0000,
+                rd: 7,
+                value,
+            };
+            for (destination, delta) in [(0, -0x4_0000), (0x4_0000, 0), (0x7_ffff, 0x3_ffff)] {
+                let instruction = pending.instruction_at(destination).unwrap();
+                assert_eq!(instruction & 31, 7);
+                assert_eq!(((instruction >> 5) & 0x7_ffff) as i32, delta & 0x7_ffff);
+                assert_eq!(
+                    instruction >> 24,
+                    match value {
+                        Literal::U64(_) => 0x58,
+                        Literal::U128(_) => 0x9c,
+                    }
+                );
+            }
+            assert!(pending.instruction_at(0x8_0000).is_err());
+            assert!(pending.instruction_at(usize::MAX).is_err());
+            let pending = PendingLiteral {
+                ldr_pos: 0x4_0001,
+                ..pending
+            };
+            assert!(pending.instruction_at(0).is_err());
+        }
+    }
 
     #[test]
     fn failed_pool_flush_preserves_pending_values_and_code() {
