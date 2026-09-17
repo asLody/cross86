@@ -726,10 +726,19 @@ impl LiftCtx<'_, '_> {
         let Some((ty, size)) = self.memory_type_and_size() else {
             return self.unsupported_operand(operand);
         };
+        let order = if self.relax_stack_memory
+            && self.order == MemoryOrder::AcqRel
+            && matches!(self.inst.memory_segment(), Register::None | Register::SS)
+            && matches!(self.inst.memory_base(), Register::RSP | Register::ESP)
+        {
+            MemoryOrder::Relaxed
+        } else {
+            self.order
+        };
         let access = MemoryAccess::temporal(
             size,
             Alignment::Unknown,
-            self.order,
+            order,
             FaultMode::Guest,
             RestartMode::Source,
         )?;

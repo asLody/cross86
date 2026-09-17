@@ -739,6 +739,7 @@ mod tests {
             mode,
             LiftOptions {
                 memory_order: MemoryOrder::Relaxed,
+                relax_stack_memory: false,
                 processor_id: 0,
                 precise_faults: false,
                 reproduce_imul_parity: false,

@@ -34,6 +34,7 @@ pub enum SoftwareInterruptAbi {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LiftOptions {
     pub memory_order: MemoryOrder,
+    pub relax_stack_memory: bool,
     pub processor_id: u32,
     pub precise_faults: bool,
     pub reproduce_imul_parity: bool,
@@ -483,6 +484,7 @@ mod tests {
     fn options() -> LiftOptions {
         LiftOptions {
             memory_order: MemoryOrder::Barriered,
+            relax_stack_memory: false,
             processor_id: 0,
             precise_faults: false,
             reproduce_imul_parity: false,
@@ -527,6 +529,57 @@ mod tests {
 
         assert_eq!(memory_order(&ir, Opcode::LoadMem), MemoryOrder::Relaxed);
         assert_eq!(memory_order(&ir, Opcode::StoreMem), MemoryOrder::AcqRel);
+    }
+
+    #[test]
+    fn performance_relaxes_only_default_rsp_memory_loads() {
+        let bytes = [0x8b, 0x44, 0x24, 0x08];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let instruction = decoder.decode();
+        assert_eq!(instruction.memory_base(), iced_x86::Register::RSP);
+        let instructions = [instruction];
+        let blocks = [DecodedBlock::new(&instructions, BlockEntry::Primary)];
+        let mut options = options();
+        options.memory_order = MemoryOrder::AcqRel;
+        options.relax_stack_memory = true;
+
+        let ir = lift(GuestMode::X86_64, options, &blocks).expect("lift");
+        assert_eq!(
+            memory_order(&ir, Opcode::LoadMem),
+            MemoryOrder::Relaxed,
+            "{}",
+            ir.display()
+        );
+
+        options.relax_stack_memory = false;
+        let ir = lift(GuestMode::X86_64, options, &blocks).expect("lift");
+        assert_eq!(memory_order(&ir, Opcode::LoadMem), MemoryOrder::AcqRel);
+    }
+
+    #[test]
+    fn stack_memory_policy_preserves_other_accesses() {
+        for (bytes, opcode, expected) in [
+            (&[0x89, 0x44, 0x24, 0x08][..], Opcode::StoreMem, MemoryOrder::Relaxed),
+            (&[0x8b, 0x45, 0x08][..], Opcode::LoadMem, MemoryOrder::AcqRel),
+            (&[0x64, 0x8b, 0x44, 0x24, 0x08][..], Opcode::LoadMem, MemoryOrder::AcqRel),
+            (&[0x65, 0x8b, 0x44, 0x24, 0x08][..], Opcode::LoadMem, MemoryOrder::AcqRel),
+            (&[0x67, 0x8b, 0x44, 0x24, 0x08][..], Opcode::LoadMem, MemoryOrder::Relaxed),
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD);
+            let instructions = [decoder.decode()];
+            let blocks = [DecodedBlock::new(&instructions, BlockEntry::Primary)];
+            let mut options = options();
+            options.relax_stack_memory = true;
+            options.memory_order = MemoryOrder::AcqRel;
+            let ir = lift(GuestMode::X86_64, options, &blocks).expect("lift");
+            assert_eq!(memory_order(&ir, opcode), expected, "{bytes:x?}");
+            let orders = [MemoryOrder::Barriered];
+            let blocks = [DecodedBlock::with_memory_orders(
+                &instructions, &orders, BlockEntry::Primary,
+            )];
+            let ir = lift(GuestMode::X86_64, options, &blocks).expect("lift");
+            assert_eq!(memory_order(&ir, opcode), MemoryOrder::Barriered);
+        }
     }
 
     fn memory_order(ir: &aarch64_ir::SuperBlock, opcode: Opcode) -> MemoryOrder {

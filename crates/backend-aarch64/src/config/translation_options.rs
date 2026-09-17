@@ -249,6 +249,14 @@ impl SemanticPolicy {
             x87_exceptions: X87ExceptionMode::Ignore,
         }
     }
+
+    #[must_use]
+    #[inline]
+    pub const fn relaxes_stack_memory(self) -> bool {
+        !self.precise_faults
+            && !self.reproduce_imul_parity
+            && matches!(self.x87_exceptions, X87ExceptionMode::Ignore)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

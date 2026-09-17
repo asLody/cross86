@@ -312,6 +312,7 @@ impl<'ctx> BlockCompiler<'ctx> {
             guest_mode(request.guest_mode),
             x86_lifter::LiftOptions {
                 memory_order: self.memory_order(),
+                relax_stack_memory: options.semantics.relaxes_stack_memory(),
                 processor_id: options.tsc.aux,
                 precise_faults: options.semantics.precise_faults,
                 reproduce_imul_parity: options.semantics.reproduce_imul_parity,
