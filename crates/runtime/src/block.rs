@@ -239,6 +239,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guest_range_intersection_matches_half_open_membership() {
+        for a in 0..5 {
+            for b in 0..5 {
+                let left = GuestRange { start: a, end: b };
+                for c in 0..5 {
+                    for d in 0..5 {
+                        let right = GuestRange { start: c, end: d };
+                        let expected =
+                            (0..5).any(|address| left.contains(address) && right.contains(address));
+                        assert_eq!(left.intersects(c, d), expected, "{left:?} {right:?}");
+                        assert_eq!(right.intersects(a, b), expected);
+                    }
+                }
+            }
+        }
+        let high = GuestRange {
+            start: u64::MAX - 2,
+            end: u64::MAX,
+        };
+        assert!(high.intersects(u64::MAX - 1, u64::MAX));
+        assert!(!high.intersects(u64::MAX, u64::MAX));
+        assert!(!high.intersects(0, u64::MAX - 2));
+    }
+
+    #[test]
     fn integer_divide_descriptor_rejects_unknown_bits_and_widths() {
         for bytes in [1, 2, 4, 8] {
             for signed in [false, true] {
@@ -292,6 +317,13 @@ pub struct GuestRange {
 }
 
 impl GuestRange {
+    /// Empty and reversed ranges contain no guest addresses.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.end <= self.start
+    }
+
     #[must_use]
     #[inline]
     pub const fn contains(self, guest_rip: u64) -> bool {
@@ -301,7 +333,7 @@ impl GuestRange {
     #[must_use]
     #[inline]
     pub const fn intersects(self, start: u64, end: u64) -> bool {
-        start < self.end && self.start < end
+        !self.is_empty() && start < end && start < self.end && self.start < end
     }
 }
 

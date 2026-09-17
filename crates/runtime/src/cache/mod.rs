@@ -1069,7 +1069,7 @@ const fn cover_page(guest_rip: u64) -> u64 {
 fn covered_indices<const SHIFT: u32>(range: GuestRange) -> core::ops::Range<u64> {
     // A nonzero shift leaves room for the exclusive end even at u64::MAX.
     const { assert!(SHIFT > 0 && SHIFT < u64::BITS) };
-    if range.end <= range.start {
+    if range.is_empty() {
         return 0..0;
     }
     (range.start >> SHIFT)..(((range.end - 1) >> SHIFT) + 1)
