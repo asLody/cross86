@@ -334,10 +334,12 @@ fn parse_instruction(
     while iter.peek().is_some() {
         let op = parse_operand(iter)?;
         operands.push(op);
-        if let Some(TokenTree::Punct(p)) = iter.peek()
-            && p.as_char() == ','
-        {
-            iter.next();
+        match iter.next() {
+            None => break,
+            Some(TokenTree::Punct(p)) if p.as_char() == ',' => {}
+            Some(token) => {
+                return Err(Error::new(token.span(), "expected comma between operands"));
+            }
         }
     }
     let len = operands.len();
@@ -793,6 +795,24 @@ mod tests {
     use quote::quote;
 
     use super::{Operand, Statement, parse_block, parse_sysreg};
+
+    #[test]
+    fn instruction_operands_require_separators() {
+        for instruction in [
+            quote!(add X(0) X(1), X(2)),
+            quote!(add X(0), X(1) X(2)),
+            quote!(ldr X(0) [X(1)]),
+        ] {
+            assert_eq!(
+                parse_block(quote!(writer; #instruction))
+                    .err()
+                    .expect("missing separator must fail")
+                    .to_string(),
+                "expected comma between operands"
+            );
+        }
+        assert!(parse_block(quote!(writer; add X(0), X(1), X(2),)).is_ok());
+    }
 
     #[test]
     fn memory_immediate_forms_preserve_expression_tokens() {

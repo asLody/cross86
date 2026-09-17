@@ -160,6 +160,12 @@ fn emit_instruction(
     match m {
         "MOV" => return emit_mov_pseudo(ops, w),
         "b" if inst.cond.is_some() => {
+            if ops.len() != 1 {
+                return Err(Error::new(
+                    Span::call_site(),
+                    "conditional branch requires one operand",
+                ));
+            }
             return emit_b_cond(inst.cond.expect("checked"), ops, w, fixups);
         }
         _ => {}
@@ -2914,6 +2920,18 @@ mod tests {
     use quote::quote;
 
     use super::expand;
+
+    #[test]
+    fn conditional_branch_checks_operand_count() {
+        for instruction in [quote!(b.eq), quote!(b.ne > end, X(0))] {
+            assert_eq!(
+                expand(quote!(writer; #instruction; end:))
+                    .unwrap_err()
+                    .to_string(),
+                "conditional branch requires one operand"
+            );
+        }
+    }
 
     #[test]
     fn duplicate_labels_are_rejected() {
