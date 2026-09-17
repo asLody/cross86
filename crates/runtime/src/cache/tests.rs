@@ -186,6 +186,33 @@ fn shard_removal_keeps_other_units_and_collapses_storage() {
 }
 
 #[test]
+fn shard_writes_advance_versions_including_empty_operations_and_wraparound() {
+    let slot = CacheShardSlot::default();
+    let key = sample_key(0x1000);
+    let entry = CachedEntrypoint {
+        block: sample_block(1, 0x1000, 0x1010),
+        unit_guest_start: 0x1000,
+    };
+    slot.insert(key, entry);
+    assert_eq!(slot.version.load(AtomicOrdering::Acquire), 1);
+    assert_eq!(slot.lock.read().entries[&key].as_slice(), &[entry]);
+    slot.remove_unit(key, 0x2000);
+    assert_eq!(slot.version.load(AtomicOrdering::Acquire), 2);
+    assert_eq!(slot.lock.read().entries[&key].as_slice(), &[entry]);
+    slot.remove_unit(key, 0x1000);
+    assert_eq!(slot.version.load(AtomicOrdering::Acquire), 3);
+    assert!(slot.lock.read().entries.is_empty());
+    slot.clear();
+    assert_eq!(slot.version.load(AtomicOrdering::Acquire), 4);
+    slot.version.store(usize::MAX, AtomicOrdering::Relaxed);
+    slot.insert(key, entry);
+    assert_eq!(slot.version.load(AtomicOrdering::Acquire), 0);
+    slot.clear();
+    assert_eq!(slot.version.load(AtomicOrdering::Acquire), 1);
+    assert!(slot.lock.read().entries.is_empty());
+}
+
+#[test]
 fn publication_keeps_callback_order_for_single_and_multiple_entries() {
     for additional in [vec![], vec![sample_block(3, 0x2000, 0x2010)]] {
         let cache = BlockCache::default();

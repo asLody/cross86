@@ -225,6 +225,26 @@ impl Default for CacheShardSlot {
     }
 }
 
+impl CacheShardSlot {
+    fn update_entries(&self, update: impl FnOnce(&mut CacheShard)) {
+        let mut shard = self.lock.write();
+        update(&mut shard);
+        self.version.fetch_add(1, AtomicOrdering::Release);
+    }
+
+    fn insert(&self, key: CacheKey, entry: CachedEntrypoint) {
+        self.update_entries(|shard| shard.insert(key, entry));
+    }
+
+    fn remove_unit(&self, key: CacheKey, unit_guest_start: u64) {
+        self.update_entries(|shard| shard.remove_unit(key, unit_guest_start));
+    }
+
+    fn clear(&self) {
+        self.update_entries(|shard| shard.entries.clear());
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PublishUnitResult {
     pub primary: CachedEntrypoint,
@@ -593,13 +613,11 @@ impl BlockCache {
                 domain,
             };
             let slot = &self.shards[self.shard_index(key)];
-            let mut shard = slot.lock.write();
             let cached = CachedEntrypoint {
                 block: entry,
                 unit_guest_start,
             };
-            shard.insert(key, cached);
-            slot.version.fetch_add(1, AtomicOrdering::Release);
+            slot.insert(key, cached);
         };
         for &entry in entries.as_ref() {
             publish_entry(entry);
@@ -648,9 +666,7 @@ impl BlockCache {
         };
 
         for shard in &self.shards {
-            let mut entries = shard.lock.write();
-            entries.entries.clear();
-            shard.version.fetch_add(1, AtomicOrdering::Release);
+            shard.clear();
         }
         self.unit_order.lock().clear();
         self.coverage.lock().clear();
@@ -850,9 +866,7 @@ impl BlockCache {
                 domain: unit_key.domain,
             };
             let slot = &self.shards[self.shard_index(key)];
-            let mut shard = slot.lock.write();
-            shard.remove_unit(key, unit_key.guest_rip);
-            slot.version.fetch_add(1, AtomicOrdering::Release);
+            slot.remove_unit(key, unit_key.guest_rip);
         }
         Some(record.into_cached(unit_key.domain))
     }
