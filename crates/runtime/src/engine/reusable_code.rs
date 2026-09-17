@@ -22,13 +22,11 @@ impl UnitIndex {
     }
 
     fn remove(&mut self, key: CacheKey, index: usize) {
-        let mut remove_key = false;
-        if let Some(indices) = self.entries.get_mut(&key) {
-            indices.retain(|&candidate| candidate != index);
-            remove_key = indices.is_empty();
-        }
-        if remove_key {
-            self.entries.remove(&key);
+        if let hashbrown::hash_map::Entry::Occupied(mut entry) = self.entries.entry(key) {
+            entry.get_mut().retain(|&candidate| candidate != index);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
         }
     }
 
@@ -84,6 +82,26 @@ mod index_tests {
         index.clear();
         assert!(index.matching(key).is_empty());
         assert!(index.entries.is_empty());
+    }
+
+    #[test]
+    fn duplicate_positions_move_one_at_a_time_and_remove_together() {
+        let key = CacheKey::default();
+        let mut index = UnitIndex::default();
+        for position in [1, 4, 2, 4] {
+            index.insert(key, position);
+        }
+        index.move_position(key, 4, 0);
+        assert_eq!(index.matching(key), &[1, 0, 2, 4]);
+        index.move_position(key, 4, 0);
+        assert_eq!(index.matching(key), &[1, 0, 2, 0]);
+        index.remove(key, 0);
+        assert_eq!(index.matching(key), &[1, 2]);
+        index.remove(key, 4);
+        assert_eq!(index.matching(key), &[1, 2]);
+        index.remove(key, 1);
+        index.remove(key, 2);
+        assert!(!index.entries.contains_key(&key));
     }
 
     #[test]
