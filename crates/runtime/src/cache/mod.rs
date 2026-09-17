@@ -147,6 +147,25 @@ struct CacheShard {
     entries: HashMap<CacheKey, CachedEntries>,
 }
 
+impl CacheShard {
+    fn insert(&mut self, key: CacheKey, entry: CachedEntrypoint) {
+        match self.entries.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(mut entries) => entries.get_mut().push(entry),
+            hashbrown::hash_map::Entry::Vacant(entries) => {
+                entries.insert(CachedEntries::One(entry));
+            }
+        }
+    }
+
+    fn remove_unit(&mut self, key: CacheKey, unit_guest_start: u64) {
+        if let hashbrown::hash_map::Entry::Occupied(mut entries) = self.entries.entry(key)
+            && entries.get_mut().remove_unit(unit_guest_start)
+        {
+            entries.remove();
+        }
+    }
+}
+
 #[derive(Debug)]
 enum CachedEntries {
     One(CachedEntrypoint),
@@ -591,14 +610,7 @@ impl BlockCache {
                 block: entry,
                 unit_guest_start,
             };
-            match shard.entries.entry(key) {
-                hashbrown::hash_map::Entry::Occupied(mut entries) => {
-                    entries.get_mut().push(cached);
-                }
-                hashbrown::hash_map::Entry::Vacant(entries) => {
-                    entries.insert(CachedEntries::One(cached));
-                }
-            }
+            shard.insert(key, cached);
             slot.version.fetch_add(1, AtomicOrdering::Release);
         };
         if let Some(entry) = single_new_entry {
@@ -859,13 +871,7 @@ impl BlockCache {
             };
             let slot = &self.shards[self.shard_index(key)];
             let mut shard = slot.lock.write();
-            let remove_key = shard
-                .entries
-                .get_mut(&key)
-                .is_some_and(|entries| entries.remove_unit(unit_key.guest_rip));
-            if remove_key {
-                shard.entries.remove(&key);
-            }
+            shard.remove_unit(key, unit_key.guest_rip);
             slot.version.fetch_add(1, AtomicOrdering::Release);
         }
         Some(record.into_cached(unit_key.domain))

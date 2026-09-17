@@ -105,6 +105,49 @@ fn sample_unit(primary: CompiledBlock, others: &[CompiledBlock]) -> CompiledUnit
 }
 
 #[test]
+fn shard_removal_keeps_other_units_and_collapses_storage() {
+    let key = sample_key(0x1000);
+    let other = sample_key(0x2000);
+    let entry = |unit_guest_start| CachedEntrypoint {
+        block: sample_block(1, key.guest_rip, key.guest_rip + 4),
+        unit_guest_start,
+    };
+    let mut shard = CacheShard::default();
+    shard.insert(key, entry(0x800));
+    shard.insert(key, entry(0x900));
+    shard.insert(key, entry(0x800));
+    shard.insert(
+        other,
+        CachedEntrypoint {
+            block: sample_block(2, other.guest_rip, other.guest_rip + 4),
+            unit_guest_start: other.guest_rip,
+        },
+    );
+    shard.remove_unit(key, 0x700);
+    assert_eq!(
+        shard.entries[&key].as_slice(),
+        &[entry(0x800), entry(0x900), entry(0x800)]
+    );
+    shard.remove_unit(key, 0x800);
+    assert!(matches!(shard.entries[&key], CachedEntries::One(_)));
+    assert_eq!(shard.entries[&key].as_slice(), &[entry(0x900)]);
+    shard.remove_unit(key, 0x800);
+    assert_eq!(shard.entries[&key].as_slice(), &[entry(0x900)]);
+    shard.remove_unit(key, 0x900);
+    assert!(!shard.entries.contains_key(&key));
+    shard.remove_unit(key, 0x900);
+    assert_eq!(shard.entries.len(), 1);
+    assert_eq!(
+        shard.entries[&other].as_slice()[0].unit_guest_start,
+        other.guest_rip
+    );
+    shard.insert(key, entry(0x800));
+    shard.insert(key, entry(0x800));
+    shard.remove_unit(key, 0x800);
+    assert!(!shard.entries.contains_key(&key));
+}
+
+#[test]
 fn oldest_eviction_skips_stale_replacement_records() {
     let cache = BlockCache::default();
     let replaced = sample_key(0x1000);
