@@ -3016,12 +3016,28 @@ fn emit_sp_adjust(words: &mut Vec<u32>, mut bytes: u32, add: bool) {
 }
 
 fn emit_u64(words: &mut Vec<u32>, register: u8, value: u64) -> u8 {
-    let (encoded, mask, len) = encode_u64_compact(register, value);
-    words.extend_from_slice(&encoded[..len]);
-    mask
+    let encoded = encode_u64_compact(register, value);
+    words.extend_from_slice(encoded.words());
+    encoded.mask()
 }
 
-pub(super) fn encode_u64_compact(register: u8, value: u64) -> ([u32; 4], u8, usize) {
+pub(super) struct EncodedU64 {
+    words: [u32; 4],
+    mask: u8,
+    len: usize,
+}
+
+impl EncodedU64 {
+    pub(super) fn words(&self) -> &[u32] {
+        &self.words[..self.len]
+    }
+
+    pub(super) fn mask(&self) -> u8 {
+        self.mask
+    }
+}
+
+pub(super) fn encode_u64_compact(register: u8, value: u64) -> EncodedU64 {
     let mut words = [0; 4];
     let mut mask = 0_u8;
     let mut len = 0;
@@ -3040,15 +3056,15 @@ pub(super) fn encode_u64_compact(register: u8, value: u64) -> ([u32; 4], u8, usi
         mask |= 1 << shift;
         len += 1;
     }
-    (words, mask, len)
+    EncodedU64 { words, mask, len }
 }
 
 fn emit_u64_fixed(words: &mut Vec<u32>, register: u8, value: u64) {
-    words.extend_from_slice(&encode_u64_fixed(register, value));
+    words.extend_from_slice(encode_u64_fixed(register, value).words());
 }
 
-pub(super) fn encode_u64_fixed(register: u8, value: u64) -> [u32; 4] {
-    core::array::from_fn(|index| {
+pub(super) fn encode_u64_fixed(register: u8, value: u64) -> EncodedU64 {
+    let words = core::array::from_fn(|index| {
         let shift = index as u32;
         let half = ((value >> (shift * 16)) & 0xffff) as u32;
         if shift == 0 {
@@ -3056,7 +3072,12 @@ pub(super) fn encode_u64_fixed(register: u8, value: u64) -> [u32; 4] {
         } else {
             enc::movk(1, register.into(), half, shift)
         }
-    })
+    });
+    EncodedU64 {
+        words,
+        mask: 0xf,
+        len: 4,
+    }
 }
 
 fn align_frame(bytes: u32) -> Result<u32, BackendError> {
@@ -3141,6 +3162,43 @@ fn register_set<C: aarch64_codegen::RegisterClass>(bits: u32) -> RegisterSet<C> 
 #[cfg(all(test, not(target_arch = "arm64ec")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_encodings_preserve_values_masks_and_registers() {
+        for mask in 0_u8..16 {
+            let value = (0..4).fold(0_u64, |value, lane| {
+                if mask & (1 << lane) != 0 {
+                    value | ((0x1234 + lane as u64) << (lane * 16))
+                } else {
+                    value
+                }
+            });
+            for register in [0, 3, 30] {
+                for (encoded, expected_mask) in [
+                    (encode_u64_compact(register, value), mask.max(1)),
+                    (encode_u64_fixed(register, value), 0xf),
+                ] {
+                    assert_eq!(encoded.mask(), expected_mask);
+                    assert_eq!(encoded.words().len(), expected_mask.count_ones() as usize);
+                    let mut decoded = 0_u64;
+                    let mut seen = 0_u8;
+                    for (index, &word) in encoded.words().iter().enumerate() {
+                        assert_eq!(word & 31, u32::from(register));
+                        assert_eq!(
+                            word & 0xff80_0000,
+                            if index == 0 { 0xd280_0000 } else { 0xf280_0000 }
+                        );
+                        let lane = (word >> 21) & 3;
+                        assert_eq!(seen & (1 << lane), 0);
+                        seen |= 1 << lane;
+                        decoded |= u64::from((word >> 5) & 0xffff) << (lane * 16);
+                    }
+                    assert_eq!(seen, expected_mask);
+                    assert_eq!(decoded, value);
+                }
+            }
+        }
+    }
 
     #[test]
     fn non_ec_native_entries_trap_without_touching_the_host_frame() {

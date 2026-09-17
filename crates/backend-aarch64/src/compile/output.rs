@@ -345,31 +345,25 @@ impl TemplateAddressRelocation {
         new_base: u64,
     ) -> Result<Self, CacheMetadataError> {
         let guest_address = rebase_address(self.guest_address, old_base, new_base)?;
-        let (encoded, encoding_mask, word_count) = if self.encoding_mask == 0xf {
-            (
-                super::abi::encode_u64_fixed(self.register, guest_address),
-                0xf,
-                4,
-            )
+        let encoded = if self.encoding_mask == 0xf {
+            super::abi::encode_u64_fixed(self.register, guest_address)
         } else {
-            let (encoded, encoding_mask, word_count) =
-                super::abi::encode_u64_compact(self.register, guest_address);
-            if encoding_mask != self.encoding_mask {
-                return Err(CacheMetadataError::InvalidMetadata);
-            }
-            (encoded, encoding_mask, word_count)
+            super::abi::encode_u64_compact(self.register, guest_address)
         };
+        if encoded.mask() != self.encoding_mask {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
         let start = self.word_offset as usize;
         let end = start
-            .checked_add(word_count)
+            .checked_add(encoded.words().len())
             .filter(|end| *end <= words.len())
             .ok_or(CacheMetadataError::InvalidMetadata)?;
-        words[start..end].copy_from_slice(&encoded[..word_count]);
+        words[start..end].copy_from_slice(encoded.words());
         Ok(Self {
             word_offset: self.word_offset,
             register: self.register,
             guest_address,
-            encoding_mask,
+            encoding_mask: encoded.mask(),
         })
     }
 }
@@ -391,12 +385,13 @@ mod relocation_tests {
             let updated = relocation
                 .write_rebased(&mut words, 0x1000, 0x2000)
                 .unwrap();
-            let (expected, _, count) = if encoding_mask == 0xf {
-                (super::super::abi::encode_u64_fixed(3, 0x2010), 0xf, 4)
+            let expected = if encoding_mask == 0xf {
+                super::super::abi::encode_u64_fixed(3, 0x2010)
             } else {
                 super::super::abi::encode_u64_compact(3, 0x2010)
             };
-            assert_eq!(&words[1..1 + count], &expected[..count]);
+            let count = expected.words().len();
+            assert_eq!(&words[1..1 + count], expected.words());
             assert_eq!(words[0], 0xdead_beef);
             assert!(words[1 + count..].iter().all(|&word| word == 0xdead_beef));
             assert_eq!(updated.guest_address, 0x2010);
