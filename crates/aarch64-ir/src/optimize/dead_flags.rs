@@ -219,6 +219,7 @@ fn scan_block<const REVISIT: bool>(
             required = required.union(flags.native_mask());
         }
         rewrite_narrow_zero_compare(superblock, inst, required);
+        widen_unsigned_compare(superblock, inst, required);
         let instruction = superblock.instructions[inst];
         let effects = classify(instruction.opcode(), instruction.aux());
         let removable_value = instruction.properties().contains(crate::OpProperties::PURE)
@@ -343,6 +344,46 @@ fn rewrite_narrow_zero_compare(superblock: &mut SuperBlock, inst: InstId, requir
         return;
     }
     superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
+}
+
+fn widen_unsigned_compare(superblock: &mut SuperBlock, inst: InstId, required: FlagMask) {
+    let instruction = superblock.instructions[inst];
+    if instruction.opcode() != Opcode::SubNzcv
+        || !required
+            .intersect(FlagMask::SF.union(FlagMask::OF))
+            .is_empty()
+    {
+        return;
+    }
+    let Some(size) = IntegerSize::decode(instruction.aux()).filter(|size| size.bits() < 32) else {
+        return;
+    };
+    let Some(operands) = superblock.operands(inst) else {
+        return;
+    };
+    // Widen only values already represented without a separate zero extension.
+    // Unsigned subtraction preserves C/Z, but not the narrow signed flags.
+    if operands.iter().all(|&value| {
+        let Some(value) = superblock.resolve_alias(value) else {
+            return false;
+        };
+        let Some((definition, 0)) = superblock.defining_instruction(value) else {
+            return false;
+        };
+        let Some(producer) = superblock.instruction(definition) else {
+            return false;
+        };
+        match producer.opcode() {
+            Opcode::Immediate => producer.aux() < (1_u64 << size.bits()),
+            Opcode::LoadMem | Opcode::Extract | Opcode::Truncate => superblock
+                .value(value)
+                .and_then(|record| record.ty().bit_width())
+                .is_some_and(|bits| bits <= u16::from(size.bits())),
+            _ => false,
+        }
+    }) {
+        superblock.instructions[inst].replace_opcode(Opcode::SubNzcv, IntegerSize::I32.encode());
+    }
 }
 
 fn discard_flag_result(superblock: &mut SuperBlock, inst: InstId, instruction: crate::Instruction) {
@@ -1183,6 +1224,45 @@ mod tests {
                 .instructions()
                 .all(|(_, instruction)| instruction.opcode() != Opcode::AddWithFlags)
         );
+    }
+
+    #[test]
+    fn unsigned_compare_widening_requires_bounded_operands_and_dead_signed_flags() {
+        for size in [IntegerSize::I8, IntegerSize::I16] {
+            let limit = 1_u64 << size.bits();
+            for (lhs, rhs, required, widened) in [
+                (limit - 1, 1, FlagMask::ZF, true),
+                (1, limit - 1, FlagMask::CF, true),
+                (limit / 2, 1, FlagMask::CF.union(FlagMask::ZF), true),
+                (limit, 1, FlagMask::ZF, false),
+                (1, limit, FlagMask::CF, false),
+                (limit / 2, 1, FlagMask::SF, false),
+                (limit / 2, 1, FlagMask::OF, false),
+                (limit / 2, 1, FlagMask::ARITHMETIC, false),
+            ] {
+                let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+                let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+                let mut block = builder.block(builder.entry()).unwrap();
+                let lhs = block.immediate(source, Type::I32, lhs).unwrap();
+                let rhs = block.immediate(source, Type::I32, rhs).unwrap();
+                block.sub_nzcv(source, lhs, rhs, size).unwrap();
+                block
+                    .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                    .unwrap();
+                let mut ir = builder.finish().unwrap();
+                let inst = ir
+                    .instructions()
+                    .find(|(_, instruction)| instruction.opcode() == Opcode::SubNzcv)
+                    .unwrap()
+                    .0;
+                widen_unsigned_compare(&mut ir, inst, required);
+                assert_eq!(
+                    IntegerSize::decode(ir.instructions[inst].aux()),
+                    Some(if widened { IntegerSize::I32 } else { size })
+                );
+                verify(&ir).unwrap();
+            }
+        }
     }
 
     #[test]

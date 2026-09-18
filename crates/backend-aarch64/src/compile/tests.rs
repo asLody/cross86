@@ -4140,6 +4140,43 @@ fn compiles_libgcc_boolean_normalization_block() {
 }
 
 #[test]
+fn loaded_unsigned_comparisons_widen_only_unobserved_signed_flags() {
+    for (size, load, comparison) in [
+        (IntegerSize::I8, 0xb6, &[0x38, 0xc8][..]),
+        (IntegerSize::I16, 0xb7, &[0x66, 0x39, 0xc8][..]),
+    ] {
+        for (condition, unsigned) in [
+            (0x92, true),  // setb dl
+            (0x93, true),  // setae dl
+            (0x94, true),  // sete dl
+            (0x95, true),  // setne dl
+            (0x96, true),  // setbe dl
+            (0x97, true),  // seta dl
+            (0x98, false), // sets dl
+            (0x90, false), // seto dl
+            (0x9c, false), // setl dl
+        ] {
+            let mut bytes = vec![0x0f, load, 0x07, 0x0f, load, 0x0e];
+            bytes.extend_from_slice(comparison);
+            bytes.extend_from_slice(&[0x0f, condition, 0xc2, 0x01, 0xc8, 0xc3]);
+            let mut ir = lift(&bytes);
+            aarch64_ir::optimize(&mut ir, false);
+            let comparison = ir
+                .instructions()
+                .find(|(_, instruction)| instruction.opcode() == Opcode::SubNzcv)
+                .expect("the condition needs comparison flags")
+                .1;
+            assert_eq!(
+                IntegerSize::decode(comparison.aux()),
+                Some(if unsigned { IntegerSize::I32 } else { size }),
+                "{size:?}, condition {condition:x}"
+            );
+            compile(&bytes);
+        }
+    }
+}
+
+#[test]
 fn narrow_immediate_compare_used_only_for_zf_keeps_its_width() {
     let ir = lift(&[
         0x31, 0xc0, // xor eax,eax
