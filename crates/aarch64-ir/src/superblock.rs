@@ -591,6 +591,15 @@ impl Value {
         self.metadata |= Self::STATE_BOUND;
     }
 
+    pub(crate) fn set_type(&mut self, ty: Type) {
+        self.metadata = (self.metadata & !Self::TYPE_MASK) | ((ty as u16) << Self::TYPE_SHIFT);
+    }
+
+    pub(crate) fn set_alias(&mut self, value: ValueId) {
+        self.owner = value.raw();
+        self.metadata = (self.metadata & !Self::RESULT_MASK) | Self::ALIAS;
+    }
+
     #[must_use]
     pub const fn use_count(self) -> u32 {
         self.uses

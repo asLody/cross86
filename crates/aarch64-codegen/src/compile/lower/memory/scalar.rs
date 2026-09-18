@@ -832,6 +832,14 @@ impl ScalarSize {
         }
     }
 
+    pub(super) fn load_signed(self, dst: Gpr, address: HostAddress, width: Width) -> u32 {
+        debug_assert!(self != Self::Qword && (self != Self::Dword || width == Width::X64));
+        // All scalar addressing forms use opc=01 for zero extension,
+        // opc=10 for sign extension to X, and opc=11 for sign extension to W.
+        let opc = if width == Width::X64 { 2 } else { 3 };
+        (self.load(dst, address) & !(3 << 22)) | (opc << 22)
+    }
+
     pub(super) fn store(self, value: StoreOperand, address: HostAddress) -> u32 {
         match address.mode {
             HostAddressMode::Base(base) => self.store_scaled(value, base, 0),

@@ -4,6 +4,7 @@ mod dead_flags;
 mod dead_state;
 mod extract_bits;
 mod guest_addresses;
+mod signed_loads;
 mod vector_zero;
 mod x87_stack;
 
@@ -27,6 +28,7 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
     extract_bits::combine(superblock);
     dead_state::eliminate(superblock, pool, forward);
     constant_offsets::combine(superblock);
+    signed_loads::combine(superblock);
 }
 
 fn has_only_forward_edges(superblock: &SuperBlock) -> bool {

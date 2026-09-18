@@ -3050,6 +3050,12 @@ aarch64_ir_macros::define_ops! {
     #[aux(element: crate::ElementSize)]
     VectorBroadcastLane(input: V128) -> (value: V128);
 
+    // A relaxed scalar load sign-extended to the result's register width.
+    #[reads_memory]
+    #[faultable]
+    #[aux(address: crate::MemoryOperand)]
+    LoadSignedMem(base, index) -> (value);
+
 }
 
 #[cfg(test)]

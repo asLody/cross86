@@ -3080,6 +3080,54 @@ fn memory_divisor_is_loaded_once() {
 }
 
 #[test]
+fn relaxed_signed_memory_moves_use_extending_loads() {
+    for (bytes, expected) in [
+        (&[0x0f, 0xbe, 0x07][..], enc::ldrsb_uoff(0, 0, 0, 0)),
+        (&[0x48, 0x0f, 0xbe, 0x07][..], enc::ldrsb_uoff(1, 0, 0, 0)),
+        (&[0x0f, 0xbf, 0x07][..], enc::ldrsh_uoff(0, 0, 0, 0)),
+        (&[0x48, 0x0f, 0xbf, 0x07][..], enc::ldrsh_uoff(1, 0, 0, 0)),
+        (&[0x48, 0x63, 0x07][..], enc::ldrsw_uoff(0, 0, 0)),
+    ] {
+        let output = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            TranslationOptions {
+                tso_mode: TsoMode::Relaxed,
+                ..TranslationOptions::default()
+            },
+        );
+        assert!(
+            output
+                .code_words()
+                .iter()
+                .any(|word| word & !0x3ff == expected),
+            "missing extending load for {bytes:x?}: {:x?}",
+            output.code_words()
+        );
+    }
+}
+
+#[test]
+fn signed_load_remains_available_after_store_and_at_branch() {
+    compile_with(
+        &[
+            0x0f, 0xbf, 0x07, // movsx eax,word [rdi]
+            0x89, 0x06, // mov [rsi],eax
+            0x3d, 0x0c, 0x7b, 0x00, 0x00, // cmp eax,0x7b0c
+            0x7f, 0x01, // jg past nop
+            0x90,
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            tso_mode: TsoMode::Relaxed,
+            ..TranslationOptions::default()
+        },
+    );
+}
+
+#[test]
 fn imprecise_faults_commit_divide_results_without_guards() {
     let bytes = &[
         0x4c, 0x89, 0xd0, // mov rax,r10

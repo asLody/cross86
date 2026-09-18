@@ -1123,6 +1123,29 @@ impl LowerCtx<'_, '_, '_> {
         self.load_selected(result, selected)
     }
 
+    pub(super) fn load_signed_mem(
+        &mut self,
+        result: ValueId,
+        base: ValueId,
+        index: ValueId,
+    ) -> Result<(), CompileError> {
+        let selected = self.selected_memory_operand(base, index)?;
+        let ty = self.value_type(result)?;
+        let access = selected.access();
+        let size =
+            ScalarSize::from_access(access.size()).ok_or(CompileError::UnsupportedType(ty))?;
+        let address = HostAddress::resolve(self, selected.address())?;
+        let (dst, spill) = if self.needed(result) {
+            self.output(result)?
+        } else {
+            (self.scratch.take()?, None)
+        };
+        let word = size.load_signed(dst, address, width(ty)?);
+        let fault = self.emit_word(word)?;
+        self.record_memory(fault, MemoryAccessKind::Load, access)?;
+        self.finish(dst, spill)
+    }
+
     pub(super) fn load_mem_if(
         &mut self,
         result: ValueId,

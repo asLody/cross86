@@ -482,6 +482,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
                 ctx.load_segment_limit(bindings, limit, success, selector)
             }
             LoadMem(base, index) -> (value) { ctx.load_mem(value, base, index) }
+            LoadSignedMem(base, index) -> (value) { ctx.load_signed_mem(value, base, index) }
             LoadMemIf(condition, fallback, base, index) -> (value) {
                 ctx.load_mem_if(value, condition, fallback, base, index)
             }

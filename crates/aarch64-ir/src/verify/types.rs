@@ -701,6 +701,22 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 operand_types(1),
                 result_types(0),
             ),
+            Opcode::LoadSignedMem => {
+                memory_address(operand_types(0))
+                    && memory_address(operand_types(1))
+                    && MemoryOperand::decode(instruction.aux())
+                        .and_then(|operand| superblock.memory.get(operand.access()))
+                        .is_some_and(|access| {
+                            access.order() == crate::MemoryOrder::Relaxed
+                                && matches!(
+                                    (access.size(), result_types(0)),
+                                    (
+                                        AccessSize::Byte | AccessSize::Word,
+                                        Some(Type::I32 | Type::I64)
+                                    ) | (AccessSize::Dword, Some(Type::I64))
+                                )
+                        })
+            }
             Opcode::LoadMemIf => {
                 operand_types(0) == Some(Type::I32)
                     && operand_types(1) == result_types(0)
