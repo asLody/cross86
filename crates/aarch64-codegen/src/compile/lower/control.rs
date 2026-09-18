@@ -394,6 +394,9 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             BranchTarget::Block(edge) => self.emit_edge(edge, next),
             BranchTarget::Exit { reason, target } => {
                 state::write_exit_state(self.emitter, self.bindings, block)?;
+                if terminator.exit_carry_inverted() {
+                    flags::emit_carry_invert(self.emitter)?;
+                }
                 self.emit_exit(block, terminator, reason, target, None)
             }
         }
@@ -481,6 +484,9 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                     let taken =
                         self.exit_label(block, true, terminator, taken_reason, taken_target, false);
                     self.reserve(branch, taken)?;
+                    if terminator.exit_carry_inverted() {
+                        flags::emit_carry_invert(self.emitter)?;
+                    }
                     return self.emit_exit(block, terminator, skipped_reason, skipped_target, None);
                 }
                 let taken = self.exit_label(

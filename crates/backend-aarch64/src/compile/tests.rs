@@ -5075,6 +5075,34 @@ fn shift_fault_recipe_uses_raw_cl() {
 }
 
 #[test]
+fn both_external_branch_edges_restore_carry() {
+    let bytes = [
+        0x48, 0x85, 0xc8, // test rax, rcx
+        0x75, 0x10, // jne outside the supplied window
+    ];
+    for options in [TranslationOptions::default(), precise_options()] {
+        let output = compile_with(
+            &bytes,
+            CompileRequest::new(0x1000).with_budget(BlockBudget {
+                instruction_limit: 256,
+                block_limit: 1,
+            }),
+            HostFeatures::FLAGM,
+            options,
+        );
+        assert_eq!(
+            output
+                .code_words()
+                .iter()
+                .filter(|word| **word == enc::cfinv())
+                .count(),
+            2,
+            "both the inline exit and the out-of-line exit must restore CF"
+        );
+    }
+}
+
+#[test]
 fn compiles_constant_carry_merged_with_deferred_flags() {
     let output = compile(&[
         0x48, 0x31, 0xc0, // xor rax, rax

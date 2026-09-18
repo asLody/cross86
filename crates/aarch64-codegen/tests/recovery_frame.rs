@@ -13,6 +13,65 @@ use aarch64_ir::{
 
 struct MemoryBindings;
 
+#[test]
+fn inline_branch_exits_restore_carry() {
+    use aarch64_codegen::Aarch64Features;
+    use aarch64_ir::{BranchCondition, BranchTarget, NzcvCondition};
+
+    for variant in 0..5 {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let lhs = block.immediate(source, Type::I32, 0).unwrap();
+        let rhs = block.immediate(source, Type::I32, 1).unwrap();
+        block.carry_invert(source).unwrap();
+        let condition = match variant {
+            0 | 1 => BranchCondition::Constant(variant == 1),
+            2 | 3 => BranchCondition::Compare {
+                lhs,
+                rhs,
+                condition: if variant == 2 {
+                    NzcvCondition::Equal
+                } else {
+                    NzcvCondition::NotEqual
+                },
+            },
+            _ => BranchCondition::Nzcv(NzcvCondition::Equal),
+        };
+        block
+            .branch_targets(
+                Some(source),
+                condition,
+                BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x2000),
+                },
+                BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x3000),
+                },
+            )
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        optimize(&mut ir, true);
+        let output = compile(
+            &ir,
+            &MemoryBindings,
+            config().with_features(Aarch64Features::FLAGM),
+        )
+        .unwrap();
+        assert_eq!(
+            output
+                .words()
+                .iter()
+                .filter(|word| **word == aarch64_asm::enc::cfinv())
+                .count(),
+            if variant < 4 { 1 } else { 2 },
+            "variant {variant}"
+        );
+    }
+}
+
 impl StateBindings for MemoryBindings {
     fn fixed_gprs(&self) -> RegisterSet<GprClass> {
         RegisterSet::EMPTY
