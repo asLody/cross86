@@ -76,7 +76,7 @@ mkdir -p "$out"
   "$kernel32_import" \
   "$builtins"
 
-printf 'Wine builtin DLL\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0' \
+printf 'Wine builtin DLL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' \
   | dd bs=32 count=1 seek=2 conv=notrunc of="$out/xtajit64se.dll" status=none
 cp "$out/xtajit64se.dll" "$out/libarm64ecfex.dll"
 cp "$service_out" "$out/cross86-cache-service.exe"
