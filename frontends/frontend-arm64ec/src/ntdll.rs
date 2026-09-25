@@ -78,6 +78,14 @@ const MEMORY_WINE_UNIX_FUNCS: u32 = 1000;
 // Indices into `__wine_unix_call_funcs` in `unixlib-darwin.c`.
 const UNIX_CALL_JIT_WRITE_BEGIN: u32 = 0;
 const UNIX_CALL_JIT_WRITE_END: u32 = 1;
+const UNIX_CALL_SYNC_INSTRUCTION_CACHE: u32 = 2;
+
+/// Layout must match `struct sync_icache_args` in `unixlib-darwin.c`.
+#[repr(C)]
+struct SyncInstructionCacheArgs {
+    address: u64,
+    size: u64,
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum MemoryNotificationModel {
@@ -1370,13 +1378,16 @@ fn load_wine_unix_lib(module: *mut c_void, exports: &ExportDirectory) {
     WINE_UNIX_LIB.store(handle, Ordering::Release);
 }
 
-fn wine_unix_call(code: u32) {
+/// Returns false when no unix library is loaded and the call did not run.
+fn wine_unix_call(code: u32, args: *mut c_void) -> bool {
     let handle = WINE_UNIX_LIB.load(Ordering::Acquire);
-    if handle != 0 {
-        unsafe {
-            cross86_wine_unix_call(handle, code, ptr::null_mut());
-        }
+    if handle == 0 {
+        return false;
     }
+    unsafe {
+        cross86_wine_unix_call(handle, code, args);
+    }
+    true
 }
 
 pub fn handle_has_access(handle: *mut c_void, required: u32) -> bool {
@@ -1852,8 +1863,12 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
         protect_guard_page: |address, size| {
             let _ = protect(address as *mut c_void, size, PAGE_NOACCESS);
         },
-        begin_write_window: || wine_unix_call(UNIX_CALL_JIT_WRITE_BEGIN),
-        end_write_window: || wine_unix_call(UNIX_CALL_JIT_WRITE_END),
+        begin_write_window: || {
+            wine_unix_call(UNIX_CALL_JIT_WRITE_BEGIN, ptr::null_mut());
+        },
+        end_write_window: || {
+            wine_unix_call(UNIX_CALL_JIT_WRITE_END, ptr::null_mut());
+        },
         sync_instruction_visibility: flush_instruction_cache,
     }
 }
@@ -1861,8 +1876,15 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
 pub(crate) fn flush_instruction_cache(address: usize, size: usize) {
     let _notifications = memory_events::suppress();
     if memory_notification_model() == MemoryNotificationModel::WineSynchronous {
-        unsafe {
-            cross86_sync_instruction_visibility(address, size);
+        let mut args = SyncInstructionCacheArgs {
+            address: address as u64,
+            size: size as u64,
+        };
+        let args = ptr::addr_of_mut!(args).cast();
+        if !wine_unix_call(UNIX_CALL_SYNC_INSTRUCTION_CACHE, args) {
+            unsafe {
+                cross86_sync_instruction_visibility(address, size);
+            }
         }
     } else {
         let target = NT_FLUSH_INSTRUCTION_CACHE.load(Ordering::Acquire);
