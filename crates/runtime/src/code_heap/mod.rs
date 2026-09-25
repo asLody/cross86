@@ -254,15 +254,13 @@ impl CodeHeap {
     ) -> Result<CodeHeapEntry, CodeHeapError> {
         let dest = region.base_addr.saturating_add(offset_bytes);
         let page = (self.platform.page_size)().max(1);
-        let commit_start = dest & !(page - 1);
         let Some(commit_end_unaligned) = dest.checked_add(code_bytes) else {
             return Err(self.block_too_large(code_bytes));
         };
         let Some(commit_end) = align_up(commit_end_unaligned, page) else {
             return Err(self.block_too_large(code_bytes));
         };
-        let commit_bytes = commit_end.saturating_sub(commit_start);
-        if !(self.platform.commit_exec_range)(commit_start, commit_bytes) {
+        if let Err(commit_bytes) = self.commit_through(region, commit_end) {
             let _ = region.watermark.compare_exchange(
                 reserved_end,
                 offset_bytes,
@@ -295,6 +293,26 @@ impl CodeHeap {
             region_base,
             region_offset: offset_bytes as u32,
         })
+    }
+
+    /// Extend the region's committed prefix to `commit_end`, committing only
+    /// pages that are not committed yet. Returns the requested byte count on
+    /// failure.
+    fn commit_through(&self, region: &Region, commit_end: usize) -> Result<(), usize> {
+        if commit_end <= region.committed_end.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _commit = region.commit_lock.write();
+        let committed_end = region.committed_end.load(Ordering::Acquire);
+        if commit_end <= committed_end {
+            return Ok(());
+        }
+        let commit_bytes = commit_end - committed_end;
+        if !(self.platform.commit_exec_range)(committed_end, commit_bytes) {
+            return Err(commit_bytes);
+        }
+        region.committed_end.store(commit_end, Ordering::Release);
+        Ok(())
     }
 
     fn ensure_space(&self, min_bytes: usize) -> Result<(), CodeHeapError> {
@@ -613,6 +631,54 @@ mod tests {
                     len: 8,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn publish_commits_each_page_once() {
+        let _test_lock = lock_platform_events();
+        let heap = CodeHeap::new(
+            CodeHeapConfig {
+                initial_capacity_bytes: 4096,
+                max_capacity_bytes: 4096,
+                entry_align_bytes: 8,
+            },
+            recording_platform(),
+        );
+        let _ = take_platform_events();
+        let commits = |events: Vec<PlatformEvent>| {
+            events
+                .into_iter()
+                .filter(|event| matches!(event, PlatformEvent::Commit { .. }))
+                .collect::<Vec<_>>()
+        };
+
+        let first = heap
+            .publish(&[0xD503_201F, 0xD65F_03C0])
+            .unwrap_or_else(|err| panic!("publish failed: {err:?}"));
+        let base = first.entry.get() as usize;
+        assert_eq!(
+            commits(take_platform_events()),
+            vec![PlatformEvent::Commit {
+                addr: base,
+                len: 16
+            }]
+        );
+
+        // The second block ends inside the already committed page.
+        heap.publish(&[0xD65F_03C0])
+            .unwrap_or_else(|err| panic!("publish failed: {err:?}"));
+        assert!(commits(take_platform_events()).is_empty());
+
+        // The third block crosses into the next page; only that page commits.
+        heap.publish(&[0xD503_201F, 0xD65F_03C0])
+            .unwrap_or_else(|err| panic!("publish failed: {err:?}"));
+        assert_eq!(
+            commits(take_platform_events()),
+            vec![PlatformEvent::Commit {
+                addr: base + 16,
+                len: 16
+            }]
         );
     }
 
