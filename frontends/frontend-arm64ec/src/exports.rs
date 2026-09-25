@@ -71,6 +71,11 @@ pub extern "system" fn ThreadInit() -> i32 {
     let Ok(info) = ntdll::current_thread_info() else {
         return STATUS_UNSUCCESSFUL;
     };
+    // Process init enabled TSO only on its own thread; Darwin does not carry
+    // it to new threads. Barrier-free code must never run without it.
+    if process.hardware_tso && !ntdll::enable_hardware_tso() {
+        return STATUS_UNSUCCESSFUL;
+    }
 
     let Ok(stack) = ntdll::allocate(EMULATOR_STACK_SIZE, ntdll::PAGE_READWRITE) else {
         return STATUS_UNSUCCESSFUL;

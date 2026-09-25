@@ -40,6 +40,9 @@ pub struct Process {
     pub processor_info: ProcessorInfo,
     pub exception_dispatcher: usize,
     pub telemetry_enabled: bool,
+    /// Translated code omits ordering barriers and relies on hardware TSO.
+    /// Darwin enables TSO per thread, so every guest thread must enable it.
+    pub hardware_tso: bool,
     continue_handler: AtomicUsize,
     pending_invalidations: PendingInvalidations,
     terminating: AtomicBool,
@@ -106,6 +109,7 @@ pub fn initialize() -> &'static Process {
             processor_info,
             exception_dispatcher,
             telemetry_enabled: config.diagnostics.telemetry,
+            hardware_tso: options.use_hardware_tso,
             continue_handler: AtomicUsize::new(continue_handler),
             pending_invalidations: PendingInvalidations::new(),
             terminating: AtomicBool::new(false),
