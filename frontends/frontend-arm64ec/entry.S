@@ -672,6 +672,14 @@ native_func \name
 wine_syscall NtAllocateVirtualMemoryExWine, WineNtAllocateVirtualMemoryExSyscallId
 wine_syscall NtFreeVirtualMemoryWine, WineNtFreeVirtualMemorySyscallId
 
+// Tail-call Wine's unix-call dispatcher with the arguments unchanged. An
+// indirect call from ARM64EC code would enter cross86's own call checker.
+native_func cross86_wine_unix_call
+  adrp x16, WineUnixCallDispatcher
+  add x16, x16, :lo12:WineUnixCallDispatcher
+  ldar x16, [x16]
+  br x16
+
 .global CheckCall
 CheckCall:
   adrp x17, NtDllRedirectionLUTSize

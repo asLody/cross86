@@ -81,4 +81,17 @@ printf 'Wine builtin DLL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' \
 cp "$out/xtajit64se.dll" "$out/libarm64ecfex.dll"
 cp "$service_out" "$out/cross86-cache-service.exe"
 
+# Wine on Darwin loads aarch64-unix/libarm64ecfex.so next to the builtin DLL.
+if [[ "$(uname -s)" == Darwin ]]; then
+  unixlib="$out/libarm64ecfex.so"
+  xcrun clang -arch arm64 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET:-12.0}" \
+    -O2 -Wall -Werror -dynamiclib -install_name @rpath/libarm64ecfex.so \
+    -o "$unixlib" "$root/frontends/frontend-arm64ec/unixlib-darwin.c"
+  nm -gU "$unixlib" | grep -q '___wine_unix_call_funcs' || {
+    echo "Darwin unix library does not export __wine_unix_call_funcs: $unixlib" >&2
+    exit 1
+  }
+  echo "$unixlib"
+fi
+
 echo "$out/xtajit64se.dll"

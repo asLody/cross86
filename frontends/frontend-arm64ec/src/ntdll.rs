@@ -68,6 +68,17 @@ static NT_FLUSH_INSTRUCTION_CACHE: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static WineSyscallDispatcher: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
+/// Wine's `__wine_unix_call_dispatcher`, read by `cross86_wine_unix_call`.
+#[unsafe(no_mangle)]
+pub static WineUnixCallDispatcher: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// Handle of this module's Wine unix library, or zero when none is loaded.
+static WINE_UNIX_LIB: AtomicU64 = AtomicU64::new(0);
+
+const MEMORY_WINE_UNIX_FUNCS: u32 = 1000;
+// Indices into `__wine_unix_call_funcs` in `unixlib-darwin.c`.
+const UNIX_CALL_JIT_WRITE_BEGIN: u32 = 0;
+const UNIX_CALL_JIT_WRITE_END: u32 = 1;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum MemoryNotificationModel {
     WindowsKernel,
@@ -1323,7 +1334,49 @@ pub fn initialize(module: *mut c_void) -> bool {
     WineNtQueryVirtualMemorySyscallId.store(query_id as u64, Ordering::Relaxed);
     NT_FLUSH_INSTRUCTION_CACHE.store(flush as usize, Ordering::Release);
     WineSyscallDispatcher.store(dispatcher, Ordering::Release);
+    if !dispatcher.is_null() {
+        load_wine_unix_lib(module, exports);
+    }
     true
+}
+
+/// Wine on Darwin maps ARM64EC code with MAP_JIT. Those pages are writable
+/// only while the writing thread has disabled JIT write protection, which the
+/// module's unix library toggles. Windows and other Wine hosts have none.
+fn load_wine_unix_lib(module: *mut c_void, exports: &ExportDirectory) {
+    let Some(address) = export_address(module, exports, b"__wine_unix_call_dispatcher") else {
+        return;
+    };
+    let unix_call = unsafe { address.cast::<*mut c_void>().read() };
+    if unix_call.is_null() {
+        return;
+    }
+    let mut handle = 0_u64;
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            CURRENT_PROCESS,
+            ptr::addr_of!(__ImageBase).cast(),
+            MEMORY_WINE_UNIX_FUNCS,
+            ptr::addr_of_mut!(handle).cast(),
+            size_of::<u64>(),
+            ptr::null_mut(),
+        )
+    };
+    if status < 0 || handle == 0 {
+        debug_print("no Wine unix library; JIT code writes rely on RWX pages");
+        return;
+    }
+    WineUnixCallDispatcher.store(unix_call, Ordering::Release);
+    WINE_UNIX_LIB.store(handle, Ordering::Release);
+}
+
+fn wine_unix_call(code: u32) {
+    let handle = WINE_UNIX_LIB.load(Ordering::Acquire);
+    if handle != 0 {
+        unsafe {
+            cross86_wine_unix_call(handle, code, ptr::null_mut());
+        }
+    }
 }
 
 pub fn handle_has_access(handle: *mut c_void, required: u32) -> bool {
@@ -1799,8 +1852,8 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
         protect_guard_page: |address, size| {
             let _ = protect(address as *mut c_void, size, PAGE_NOACCESS);
         },
-        begin_write_window: || {},
-        end_write_window: || {},
+        begin_write_window: || wine_unix_call(UNIX_CALL_JIT_WRITE_BEGIN),
+        end_write_window: || wine_unix_call(UNIX_CALL_JIT_WRITE_END),
         sync_instruction_visibility: flush_instruction_cache,
     }
 }
@@ -2214,6 +2267,8 @@ unsafe extern "C" {
         old_protection: *mut u32,
     ) -> i32;
     fn cross86_sync_instruction_visibility(address: usize, size: usize);
+    fn cross86_wine_unix_call(handle: u64, code: u32, args: *mut c_void) -> i32;
+    static __ImageBase: u8;
     fn NtAllocateVirtualMemoryExWine(
         process: *mut c_void,
         address: *mut *mut c_void,
