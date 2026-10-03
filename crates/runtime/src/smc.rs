@@ -503,6 +503,31 @@ impl SmcTracker {
 
     fn tracked_pages_for_code_range(&self, guest_start: u64, guest_end: u64) -> Vec<u64> {
         let mut pages = Vec::new();
+        if guest_start >= guest_end {
+            return pages;
+        }
+        // A range with more pages than the tracker has entries, such as a
+        // released reservation, walks the entries instead of every page.
+        let page_mask = !(self.page_size() - 1);
+        let first_page = guest_start & page_mask;
+        let last_page = (guest_end - 1) & page_mask;
+        let range_pages = ((last_page - first_page) >> self.page_shift) + 1;
+        if range_pages > (self.pages.len() + self.tracked_pages_by_code_page.len()) as u64 {
+            let in_range = |page: &u64| (first_page..=last_page).contains(page);
+            pages.extend(self.pages.keys().copied().filter(in_range));
+            for (_, indexed) in self
+                .tracked_pages_by_code_page
+                .iter()
+                .filter(|(code_page, _)| in_range(code_page))
+            {
+                for &tracked_page in indexed {
+                    if self.pages.contains_key(&tracked_page) {
+                        push_unique(&mut pages, tracked_page);
+                    }
+                }
+            }
+            return pages;
+        }
         for code_page in self.page_range(guest_start, guest_end) {
             if self.pages.contains_key(&code_page) {
                 push_unique(&mut pages, code_page);
@@ -1566,6 +1591,38 @@ mod tests {
         tracker.unregister_block(0x4000);
 
         assert_eq!(tracker.forget_code_range(0x4000, 0x4010), 1);
+        assert!(!tracker.tracks_write(0x9008));
+    }
+
+    #[test]
+    fn range_invalidation_larger_than_the_tracker_walks_its_entries() {
+        let retired_alias = || {
+            let mut tracker = SmcTracker::new(mock_platform());
+            tracker.register_block(
+                &AliasFrontend,
+                0x4000,
+                &[GuestRange {
+                    start: 0x4000,
+                    end: 0x4010,
+                }],
+            );
+            assert!(matches!(
+                tracker.handle_write_fault(0x9008),
+                SmcFaultResult::Handled { .. }
+            ));
+            tracker.unregister_block(0x4000);
+            tracker
+        };
+
+        // Each range spans far more pages than the tracker has entries.
+        let mut tracker = retired_alias();
+        assert_eq!(tracker.forget_code_range(0xa000, 1 << 40), 0);
+        assert!(tracker.tracks_write(0x9008));
+        assert_eq!(tracker.forget_code_range(0x1000, 0x5000), 1);
+        assert!(!tracker.tracks_write(0x9008));
+
+        let mut tracker = retired_alias();
+        assert_eq!(tracker.forget_code_range(0x5000, 1 << 40), 1);
         assert!(!tracker.tracks_write(0x9008));
     }
 
