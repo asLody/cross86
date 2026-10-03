@@ -8,11 +8,17 @@ pub const RET_CACHE_WAYS: usize = 2;
 pub const RET_CACHE_BUCKET_SHIFT: u32 = core::mem::size_of::<RetCacheBucket>().trailing_zeros();
 pub const RET_CACHE_GUEST_SHIFT: u32 = 3;
 pub const RET_CACHE_NATIVE_TARGET_TAG: u64 = 1;
+/// Set with `RET_CACHE_NATIVE_TARGET_TAG` when the native target is not a pure
+/// integer leaf, so a call to it must leave through the full native exit.
+pub const RET_CACHE_NATIVE_EXIT_TAG: u64 = 2;
 
 const _: () = {
     assert!(RET_CACHE_SIZE.is_power_of_two());
     assert!(core::mem::size_of::<RetCacheBucket>().is_power_of_two());
     assert!(RET_CACHE_GUEST_SHIFT <= RET_CACHE_BUCKET_SHIFT);
+    // Native entries carry their tags in the low bits of a 4-byte aligned
+    // ARM64EC address.
+    assert!((RET_CACHE_NATIVE_TARGET_TAG | RET_CACHE_NATIVE_EXIT_TAG) < 4);
 };
 
 #[derive(Copy, Clone, Default)]

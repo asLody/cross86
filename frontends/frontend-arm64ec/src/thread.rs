@@ -10,7 +10,7 @@ use runtime::execution::{ExitRecord, ExitTag, IntegerDivide};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, NativeTransfer};
 use runtime::helpers::integer_divide;
-use runtime::ret_cache::RET_CACHE_NATIVE_TARGET_TAG;
+use runtime::ret_cache::{RET_CACHE_NATIVE_EXIT_TAG, RET_CACHE_NATIVE_TARGET_TAG};
 use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
@@ -80,9 +80,14 @@ impl FrontendThread for Arm64EcThread {
     }
 
     fn resolve_native_transfer(&self, guest_rip: u64, direct_call: bool) -> Option<NativeTransfer> {
-        let body = crate::memory::resolve_native_leaf_ffs(guest_rip)?;
+        let (body, leaf) = crate::memory::resolve_native_ffs(guest_rip)?;
+        let tag = if leaf {
+            RET_CACHE_NATIVE_TARGET_TAG
+        } else {
+            RET_CACHE_NATIVE_TARGET_TAG | RET_CACHE_NATIVE_EXIT_TAG
+        };
         Some(NativeTransfer {
-            cache_entry: body | RET_CACHE_NATIVE_TARGET_TAG,
+            cache_entry: body | tag,
             resume_entry: crate::abi::cross86_arm64ec_cached_native_resume as *const () as u64,
             resume_value: body | u64::from(direct_call),
         })

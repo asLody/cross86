@@ -26,7 +26,8 @@ use runtime::execution::{
 };
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::ret_cache::{
-    RET_CACHE_BUCKET_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_NATIVE_TARGET_TAG,
+    RET_CACHE_BUCKET_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_NATIVE_EXIT_TAG,
+    RET_CACHE_NATIVE_TARGET_TAG,
 };
 
 use crate::config::{HostFeatures, RegisterConstraints};
@@ -2534,33 +2535,61 @@ fn emit_cache_transfer_patch(
         return Ok(false);
     }
     words.emit(|writer| jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64))?;
-    if direct_call {
-        let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
-        if !words.push(enc::add_imm(1, guest_rsp.into(), guest_rsp.into(), 8, 0)) {
-            return Ok(false);
-        }
-        words.emit(|writer| {
-            // The guest RSP now points at the x64 shadow space. ARM64EC
-            // passes the following four stack arguments in x4..x7.
-            jit!(writer;
-                ldp X(4), X(5), [X(guest_rsp), #32];
-                ldp X(6), X(7), [X(guest_rsp), #48]
-            )
-        })?;
-        return Ok(words.push(enc::ldr_uoff(
-            1,
-            30,
-            STATE_BASE.into(),
-            scaled_offset(GuestContextLayout::JIT_NATIVE_LEAF_RETURN_ENTRY, 8)?,
-        )) && words.push(enc::br(TRANSFER_VALUE.into())));
+    // Every native transfer leaves through the full native exit, except a call
+    // to a pure integer leaf, which branches past the exit to call the leaf
+    // directly. Bit 0 of x30 asks the exit to continue after a call, as the
+    // first linked call through the runtime does.
+    let to_leaf = words.len;
+    if direct_call
+        && !words.push(enc::tbz(
+            0,
+            RET_CACHE_NATIVE_EXIT_TAG.trailing_zeros(),
+            ABI_SCRATCH.into(),
+            0,
+        ))
+    {
+        return Ok(false);
     }
-    Ok(words.push(enc::ldr_uoff(
+    if !words.push(enc::ldr_uoff(
         1,
         14,
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
-    )) && words.push(enc::movz(1, 30, 2, 0))
-        && words.push(enc::br(14)))
+    )) || !words.push(enc::movz(1, 30, 2 | u32::from(direct_call), 0))
+        || !words.push(enc::br(14))
+    {
+        return Ok(false);
+    }
+    if !direct_call {
+        return Ok(true);
+    }
+    words.set(
+        to_leaf,
+        enc::tbz(
+            0,
+            RET_CACHE_NATIVE_EXIT_TAG.trailing_zeros(),
+            ABI_SCRATCH.into(),
+            branch14_delta(to_leaf, words.len)?,
+        ),
+    );
+    let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
+    if !words.push(enc::add_imm(1, guest_rsp.into(), guest_rsp.into(), 8, 0)) {
+        return Ok(false);
+    }
+    words.emit(|writer| {
+        // The guest RSP now points at the x64 shadow space. ARM64EC passes
+        // the following four stack arguments in x4..x7.
+        jit!(writer;
+            ldp X(4), X(5), [X(guest_rsp), #32];
+            ldp X(6), X(7), [X(guest_rsp), #48]
+        )
+    })?;
+    Ok(words.push(enc::ldr_uoff(
+        1,
+        30,
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::JIT_NATIVE_LEAF_RETURN_ENTRY, 8)?,
+    )) && words.push(enc::br(TRANSFER_VALUE.into())))
 }
 
 fn emit_link_miss_tail(words: &mut Vec<u32>) -> Result<usize, BackendError> {
@@ -3091,7 +3120,6 @@ fn branch_delta(source: usize, target: usize) -> Result<i32, BackendError> {
     relative_word_delta::<26>(source, target)
 }
 
-#[cfg(any(target_arch = "arm64ec", test))]
 fn branch14_delta(source: usize, target: usize) -> Result<i32, BackendError> {
     relative_word_delta::<14>(source, target)
 }

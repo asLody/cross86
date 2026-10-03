@@ -283,7 +283,9 @@ impl Frontend for Arm64EcFrontend {
     }
 }
 
-pub(crate) fn resolve_native_leaf_ffs(address: u64) -> Option<u64> {
+/// Resolves an x64 fast-forward-sequence export thunk to its ARM64EC body and
+/// whether the body is a pure integer leaf.
+pub(crate) fn resolve_native_ffs(address: u64) -> Option<(u64, bool)> {
     let mut thunk = [0; 14];
     read_process_memory(address, &mut thunk).ok()?;
     if thunk[..FAST_FORWARD_SEQUENCE.len()] != FAST_FORWARD_SEQUENCE {
@@ -298,7 +300,7 @@ pub(crate) fn resolve_native_leaf_ffs(address: u64) -> Option<u64> {
     {
         return None;
     }
-    pure_integer_leaf(body).then_some(body)
+    Some((body, pure_integer_leaf(body)))
 }
 
 fn pure_integer_leaf(mut address: u64) -> bool {

@@ -193,7 +193,7 @@ where
             && let Some(native) = thread
                 .frontend_thread
                 .resolve_native_transfer(target_rip, exit_tag == ExitTag::Call)
-            && native.cache_entry & 3 == RET_CACHE_NATIVE_TARGET_TAG
+            && native.cache_entry & RET_CACHE_NATIVE_TARGET_TAG != 0
             && native.resume_entry != 0
         {
             thread.ret_cache.update(target_rip, native.cache_entry);

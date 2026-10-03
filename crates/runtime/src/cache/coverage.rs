@@ -38,8 +38,24 @@ impl CoverageIndex {
     }
 
     fn intersecting_records(&self, range: GuestRange) -> impl Iterator<Item = &CoverRecord> {
-        covered_indices::<COVER_PAGE_SHIFT>(range)
-            .filter_map(|page| self.pages.get(&page))
+        // Released reservations can span gigabytes without any code. Walk the
+        // index instead of every page once the range has more pages than the
+        // index has entries, so the cost follows the code that is present.
+        let pages = covered_indices::<COVER_PAGE_SHIFT>(range);
+        let (by_page, by_entry) = if pages.end - pages.start > self.pages.len() as u64 {
+            let entries = self
+                .pages
+                .iter()
+                .filter(move |(page, _)| pages.contains(page))
+                .map(|(_, records)| records);
+            (None, Some(entries))
+        } else {
+            (Some(pages.filter_map(|page| self.pages.get(&page))), None)
+        };
+        by_page
+            .into_iter()
+            .flatten()
+            .chain(by_entry.into_iter().flatten())
             .flatten()
             .filter(move |record| record.range.intersects(range.start, range.end))
     }
@@ -197,17 +213,25 @@ impl CoverageIndex {
 
     pub(super) fn remove_interior_records_covered_by(&mut self, ranges: &[GuestRange]) {
         for range in ranges {
-            for region in covered_indices::<INTERIOR_REGION_SHIFT>(*range) {
+            let keep_uncovered = |records: &mut Vec<InteriorRecord>| {
+                records.retain(|record| {
+                    range.start > record.range.start || range.end < record.range.end
+                });
+                !records.is_empty()
+            };
+            let regions = covered_indices::<INTERIOR_REGION_SHIFT>(*range);
+            if regions.end - regions.start > self.interior_regions.len() as u64 {
+                self.interior_regions
+                    .retain(|region, records| !regions.contains(region) || keep_uncovered(records));
+                continue;
+            }
+            for region in regions {
                 let hashbrown::hash_map::Entry::Occupied(mut entry) =
                     self.interior_regions.entry(region)
                 else {
                     continue;
                 };
-                let records = entry.get_mut();
-                records.retain(|record| {
-                    range.start > record.range.start || range.end < record.range.end
-                });
-                if records.is_empty() {
+                if !keep_uncovered(entry.get_mut()) {
                     entry.remove();
                 }
             }
@@ -357,6 +381,75 @@ mod tests {
         for range in ranges {
             assert!(!index.intersects_range(range));
         }
+    }
+
+    #[test]
+    fn range_queries_larger_than_the_index_walk_its_entries() {
+        let mut index = CoverageIndex::default();
+        let low = sample_key(0x1000);
+        let high = sample_key(0x40_0000_0000);
+        index.insert_cover_records_for_unit(
+            low.domain,
+            &sample_unit(sample_block(1, 0x1000, 0x1010), &[]),
+        );
+        index.insert_cover_records_for_unit(
+            high.domain,
+            &sample_unit(sample_block(2, 0x40_0000_0000, 0x40_0000_0010), &[]),
+        );
+
+        // Both ranges span far more pages than the two indexed ones.
+        let between = GuestRange {
+            start: 0x1010,
+            end: 0x40_0000_0000,
+        };
+        assert!(!index.intersects_range(between));
+        assert!(index.unit_keys_intersecting_ranges(&[between]).is_empty());
+        let both = GuestRange {
+            start: 0x100f,
+            end: 0x40_0000_0001,
+        };
+        assert!(index.intersects_range(both));
+        let mut expected = vec![low, high];
+        expected.sort_unstable();
+        assert_eq!(index.unit_keys_intersecting_ranges(&[both]), expected);
+    }
+
+    #[test]
+    fn interior_removal_larger_than_the_index_walks_its_regions() {
+        let cache = BlockCache::default();
+        let domain = sample_key(0x1000).domain;
+        cache.record_interior_page(
+            domain,
+            ExecutableRange {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            0x1800,
+        );
+        cache.record_interior_page(
+            domain,
+            ExecutableRange {
+                start: 0x40_0000_0000,
+                end: 0x40_0000_2000,
+            },
+            0x40_0000_0800,
+        );
+
+        // Covers the first record only, across far more regions than are indexed.
+        cache.remove_interior_records_covered_by(&[GuestRange {
+            start: 0,
+            end: 0x3f_0000_0000,
+        }]);
+        let coverage = cache.coverage.lock();
+        assert!(
+            !coverage
+                .interior_regions
+                .contains_key(&interior_region_key(0x1000))
+        );
+        assert_eq!(
+            coverage.interior_regions[&interior_region_key(0x40_0000_0000)].len(),
+            1
+        );
     }
 
     #[test]
