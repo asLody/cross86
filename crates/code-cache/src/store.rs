@@ -570,7 +570,7 @@ impl ArtifactStore {
 
     #[cfg(any(test, windows))]
     pub(crate) fn track_shared_image(&self, path: &Path) -> Result<(), StoreError> {
-        let bytes = fs::metadata(path)?.len();
+        let bytes = stored_bytes(path, &fs::metadata(path)?);
         self.touch(path, bytes);
         self.enforce_limit();
         Ok(())
@@ -671,7 +671,8 @@ impl StoreIndex {
                     .ok()
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |duration| duration.as_nanos() as u64);
-                index.insert_at(path, metadata.len(), age);
+                let bytes = stored_bytes(&path, &metadata);
+                index.insert_at(path, bytes, age);
             }
         }
         Ok(index)
@@ -725,6 +726,57 @@ impl StoreIndex {
         self.next_age = self.next_age.wrapping_add(1).max(1);
         age
     }
+}
+
+/// Bytes a stored file takes on disk. Shared images are created at their full
+/// capacity and filled in place, so they count by allocated size: under Wine on
+/// macOS they are sparse files.
+fn stored_bytes(path: &Path, metadata: &fs::Metadata) -> u64 {
+    let shared_image = path
+        .extension()
+        .is_some_and(|extension| extension == "c86s");
+    shared_image
+        .then(|| allocated_bytes(path, metadata))
+        .flatten()
+        .unwrap_or(metadata.len())
+}
+
+#[cfg(unix)]
+fn allocated_bytes(_path: &Path, metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Some(metadata.blocks().saturating_mul(512))
+}
+
+#[cfg(windows)]
+fn allocated_bytes(path: &Path, _metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+
+    let file = File::open(path).ok()?;
+    let mut info = core::mem::MaybeUninit::<FILE_STANDARD_INFO>::uninit();
+    // SAFETY: the buffer is a FILE_STANDARD_INFO of the size passed.
+    let succeeded = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if succeeded == 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so it filled the structure.
+    u64::try_from(unsafe { info.assume_init() }.AllocationSize).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn allocated_bytes(_path: &Path, _metadata: &fs::Metadata) -> Option<u64> {
+    None
 }
 
 #[derive(Copy, Clone)]
@@ -1043,9 +1095,17 @@ mod tests {
 
     #[test]
     fn shared_images_use_stable_paths_and_store_capacity() {
+        let probe_root = test_root("shared-image-probe");
+        fs::create_dir_all(&probe_root).unwrap();
+        let probe = probe_root.join("probe.c86s");
+        fs::write(&probe, [0; 40]).unwrap();
+        let image_bytes = stored_bytes(&probe, &fs::metadata(&probe).unwrap());
+        assert!(image_bytes > 0);
+        let _ = fs::remove_dir_all(probe_root);
+
         let root = test_root("shared-images");
         let mut config = StoreConfig::new(&root);
-        config.max_total_bytes = 80;
+        config.max_total_bytes = image_bytes * 2;
         let store = ArtifactStore::new(config.clone()).unwrap();
         let namespace = Digest::hash(b"namespace");
         let image = Digest::hash(b"image");
@@ -1072,10 +1132,37 @@ mod tests {
         assert!(third.exists());
 
         drop(store);
-        config.max_total_bytes = 20;
+        config.max_total_bytes = image_bytes / 2;
         ArtifactStore::new(config).unwrap();
         assert!(!first.exists());
         assert!(!third.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_shared_images_count_by_allocated_size() {
+        let root = test_root("sparse-shared-image");
+        let mut config = StoreConfig::new(&root);
+        config.max_total_bytes = 1024 * 1024;
+        let store = ArtifactStore::new(config.clone()).unwrap();
+        let path = store.shared_image_path(
+            Digest::hash(b"namespace"),
+            Digest::hash(b"image"),
+            Digest::hash(b"binding"),
+            0,
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(&path).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap();
+        file.write_all(&[1; 4096]).unwrap();
+        drop(file);
+
+        store.track_shared_image(&path).unwrap();
+        assert!(path.exists());
+        drop(store);
+        ArtifactStore::new(config).unwrap();
+        assert!(path.exists());
         let _ = fs::remove_dir_all(root);
     }
 }
