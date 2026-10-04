@@ -1576,10 +1576,90 @@ fn interrupt_poll_is_emitted_at_the_primary_entry() {
     );
     let body = output.body_word_offset() as usize;
     let words = output.code_words();
+    let trap = poll_trap_target(words, body + 1)
+        .unwrap_or_else(|| panic!("the entry poll must branch to its trap"));
 
-    assert_eq!(words[body + 2], aarch64_asm::enc::brk(0xcafe));
+    assert_eq!(words[trap], aarch64_asm::enc::brk(0xcafe));
     assert_eq!(output.statepoints()[0].word_offset(), 0);
     assert_eq!(output.statepoints()[0].guest_ip(), 0x1000);
+    assert!(output.statepoints().iter().any(|point| {
+        point.word_offset() as usize == trap - body && point.guest_ip() == 0x1000
+    }));
+}
+
+/// Returns the word a poll's `cbnz` at `branch` jumps to.
+fn poll_trap_target(words: &[u32], branch: usize) -> Option<usize> {
+    let word = *words.get(branch)?;
+    if word & 0xff00_0000 != 0x3500_0000 {
+        return None;
+    }
+    let offset = (((word >> 5) & 0x7_ffff) << 13) as i32 >> 13;
+    branch.checked_add_signed(offset as isize)
+}
+
+#[test]
+fn interrupt_poll_keeps_its_trap_off_the_loop_path() {
+    let bytes = [
+        0xb8, 0x00, 0x00, 0x00, 0x00, // mov eax,0
+        0x83, 0xc0, 0x01, // loop: add eax,1
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf9, // jnz loop
+        0xc3, // ret
+    ];
+    let options = TranslationOptions {
+        runtime_capabilities: crate::RuntimeCapabilities {
+            interrupt_polling: true,
+            ..crate::RuntimeCapabilities::default()
+        },
+        ..TranslationOptions::default()
+    };
+    let mut output = compile_with(
+        &bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    let words = output.code_words().to_vec();
+    let trap = aarch64_asm::enc::brk(0xcafe);
+    let traps = (0..words.len())
+        .filter(|&index| words[index] == trap)
+        .collect::<Vec<_>>();
+    assert_eq!(traps.len(), 2, "the entry and the loop header poll");
+    for &index in &traps {
+        let previous = words[index - 1] & 0x7f00_0000;
+        assert!(
+            previous != 0x3400_0000 && previous != 0x3500_0000,
+            "a poll must not branch around an inline trap"
+        );
+        assert_eq!(
+            (0..words.len())
+                .filter(|&branch| poll_trap_target(&words, branch) == Some(index))
+                .count(),
+            1,
+            "each trap is reached only from its poll"
+        );
+    }
+
+    let entry = 0x20_0000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        options,
+        runtime::platform::native_platform(),
+    );
+    Backend::on_code_published(&backend, &mut output, entry);
+    let mut resumed = traps
+        .iter()
+        .map(|&index| {
+            let mut context = GuestContext::default();
+            backend
+                .recover_signal(entry + index as u64 * 4, &PinnedMachineState, &mut context)
+                .unwrap_or_else(|error| panic!("poll recovery failed: {error:?}"))
+                .unwrap_or_else(|| panic!("a poll trap must have a resumable state"));
+            context.rip
+        })
+        .collect::<Vec<_>>();
+    resumed.sort_unstable();
+    assert_eq!(resumed, [0x1000, 0x1005]);
 }
 
 #[test]

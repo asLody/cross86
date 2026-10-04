@@ -5,6 +5,7 @@ mod dispatch;
 mod flags;
 mod integer;
 mod memory;
+mod poll;
 mod recovery;
 mod state;
 mod system;
@@ -226,6 +227,7 @@ pub(super) struct Emitter<'a, 'code> {
     writer: CodeWriter<'code>,
     metadata: EmissionMetadata,
     atomic_fallbacks: Vec<memory::AtomicFallback>,
+    poll_traps: Vec<poll::PollTrap>,
     point: EmissionPoint,
     allocation_mode: AllocationMode,
 }
@@ -247,6 +249,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             writer: CodeWriter::with_literal_pool(code),
             metadata: EmissionMetadata::new(superblock),
             atomic_fallbacks: Vec::new(),
+            poll_traps: Vec::new(),
             point: EmissionPoint::None,
             allocation_mode,
         }
@@ -273,6 +276,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
         bindings: &B,
     ) -> Result<Emission, CompileError> {
         let control = control::emit(&mut self, bindings)?;
+        self.emit_poll_traps()?;
         self.emit_atomic_fallbacks()?;
         let literal_pool_offset = self.flush_literal_pool()?;
         Ok(self.finish(control.exits, control.block_entries, literal_pool_offset))

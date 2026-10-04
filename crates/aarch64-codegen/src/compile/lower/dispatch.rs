@@ -89,23 +89,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
             WaitForEventTimeout(deadline) -> () {
                 ctx.wait_for_event_timeout(deadline)
             }
-            InterruptPoll() -> () {
-                let poll = ctx
-                    .emitter
-                    .config
-                    .interrupt_poll
-                    .ok_or(CompileError::InvalidInstruction(ctx.inst))?;
-                let scratch = ctx.scratch.take()?.index();
-                let state = ctx.emitter.config.state_base.index();
-                let doorbell = i64::from(poll.doorbell().get());
-                let trap = i64::from(poll.trap());
-                jit!(ctx.writer();
-                    ldr W(scratch), [X(state), #doorbell];
-                    cbz W(scratch), 2_i64;
-                    brk trap
-                )?;
-                Ok(())
-            }
+            InterruptPoll() -> () { ctx.interrupt_poll() }
             Immediate() -> (value) { ctx.define_immediate(value) }
             GuestAddress() -> (value) { ctx.define_guest_address(value) }
             Copy(_input) -> (_value) { Ok(()) }
