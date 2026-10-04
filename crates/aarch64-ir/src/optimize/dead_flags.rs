@@ -212,10 +212,9 @@ fn scan_block<const REVISIT: bool>(
             continue;
         }
 
-        // Cooperative exits observe flags even when fault recovery is relaxed.
-        if (precise_fault_flags || superblock.instructions[inst].opcode() == Opcode::InterruptPoll)
-            && let Some(flags) = superblock.recovery_flags(inst)
-        {
+        // Faults and cooperative exits observe dead flags only under the
+        // precise policy; flags a later instruction reads stay live anyway.
+        if precise_fault_flags && let Some(flags) = superblock.recovery_flags(inst) {
             required = required.union(flags.native_mask());
         }
         rewrite_narrow_zero_compare(superblock, inst, required);
@@ -902,8 +901,8 @@ mod tests {
         StateSlot, SuperBlockBuilder, Type, verify,
     };
 
-    #[test]
-    fn relaxed_fault_policy_keeps_flags_observed_by_a_poll() {
+    /// Whether a flag write that only a poll observes survives elimination.
+    fn poll_keeps_dead_flag_write(precise_fault_flags: bool) -> bool {
         let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
         let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
         let poll_source = builder.add_source(GuestSource::new(0x1004)).unwrap();
@@ -944,11 +943,19 @@ mod tests {
             .unwrap()
             .1
             .opcode();
-        eliminate(&mut ir, &BufferPool::default(), true, false);
-        assert!(
-            ir.instructions()
-                .any(|(_, inst)| inst.source() == Some(source) && inst.opcode() == opcode)
-        );
+        eliminate(&mut ir, &BufferPool::default(), true, precise_fault_flags);
+        ir.instructions()
+            .any(|(_, inst)| inst.source() == Some(source) && inst.opcode() == opcode)
+    }
+
+    #[test]
+    fn precise_fault_policy_keeps_flags_observed_by_a_poll() {
+        assert!(poll_keeps_dead_flag_write(true));
+    }
+
+    #[test]
+    fn relaxed_fault_policy_lets_a_poll_drop_dead_flags() {
+        assert!(!poll_keeps_dead_flag_write(false));
     }
 
     #[test]

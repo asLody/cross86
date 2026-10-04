@@ -369,16 +369,17 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             .is_some_and(|instruction| instruction.opcode() == Opcode::InterruptPoll)
     }
 
+    /// A fallthrough runs a target's poll, which starts where the previous
+    /// block ends; only a patchable external entry prefix needs a branch.
     fn requires_entry_branch(&self, block: BlockId) -> bool {
-        self.has_interrupt_poll(block)
-            || (self.emitter.config.block_entry_words() != 0
-                && block != self.emitter.superblock.primary_block()
-                && self
-                    .emitter
-                    .superblock
-                    .block(block)
-                    .and_then(aarch64_ir::Block::entry_source)
-                    .is_some())
+        self.emitter.config.block_entry_words() != 0
+            && block != self.emitter.superblock.primary_block()
+            && self
+                .emitter
+                .superblock
+                .block(block)
+                .and_then(aarch64_ir::Block::entry_source)
+                .is_some()
     }
 
     fn emit_constant_target(

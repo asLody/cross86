@@ -1700,6 +1700,48 @@ fn interrupt_poll_is_emitted_at_an_internal_backedge_target() {
 }
 
 #[test]
+fn interrupt_polls_add_only_their_own_words_to_a_loop() {
+    let bytes = [
+        0xb8, 0x00, 0x00, 0x00, 0x00, // mov eax,0
+        0x0f, 0xb6, 0x13, // loop: movzx edx, byte [rbx]
+        0x01, 0xd0, // add eax,edx
+        0x48, 0xff, 0xc3, // inc rbx
+        0x49, 0x83, 0xe8, 0x01, // sub r8,1
+        0x75, 0xf2, // jne loop
+        0xc3, // ret
+    ];
+    let compile_loop = |interrupt_polling| {
+        compile_with(
+            &bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            TranslationOptions {
+                runtime_capabilities: crate::RuntimeCapabilities {
+                    interrupt_polling,
+                    ..crate::RuntimeCapabilities::default()
+                },
+                ..TranslationOptions::default()
+            },
+        )
+    };
+    let polled = compile_loop(true);
+    let plain = compile_loop(false);
+    let polls = polled
+        .code_words()
+        .iter()
+        .filter(|&&word| word == aarch64_asm::enc::brk(0xcafe))
+        .count();
+
+    assert_eq!(polls, 2, "the entry and the loop header poll");
+    // A doorbell load, an untaken branch and an out-of-line trap per poll:
+    // polls must not force flag materialization into the loop.
+    assert_eq!(
+        polled.code_words().len() - plain.code_words().len(),
+        polls * 3
+    );
+}
+
+#[test]
 fn reports_instruction_fetch_at_executable_boundary() {
     for bytes in [
         &[0x48, 0xb8][..], // mov rax, imm64
