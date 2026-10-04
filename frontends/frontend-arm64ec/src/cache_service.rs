@@ -94,16 +94,74 @@ struct WindowsArchiveEntry {
 
 #[derive(Debug)]
 struct WindowsSharedOwner {
-    _writable: ntdll::MappedSection,
+    writable: ntdll::MappedSection,
     executable: ntdll::MappedSection,
     image: SharedImage,
     code: Range<usize>,
     execute_in_place: bool,
+    executable_sync: SpinMutex<()>,
+}
+
+impl WindowsSharedOwner {
+    /// The view that entry code is read from: the executable view when entries
+    /// run in place, otherwise the writable view.
+    ///
+    /// TODO(shared-cache): Temporary workaround, remove with the proper fix.
+    /// Wine on macOS maps the PAGE_EXECUTE_WRITECOPY view as a private mapping
+    /// that keeps the section's content from mapping time, so entries written
+    /// later through the writable view read as zeros there. Wine also ignores
+    /// the EC code attribute for section views, so entries never run in place
+    /// and the engine copies their code from the writable view. Entries that
+    /// run in place are first copied into the executable view
+    /// (synchronize_executable): on Windows a page privatized by an in-place
+    /// link patch would miss later entries the same way. Those copies make the
+    /// pages private to the process and give up sharing them. The proper fix
+    /// maps the executable view read-only and shared and keeps per-process
+    /// link patches out of shared code (or gives Wine Windows write-copy
+    /// semantics and EC code section views).
+    fn code_view(&self) -> &ntdll::MappedSection {
+        if self.execute_in_place {
+            &self.executable
+        } else {
+            &self.writable
+        }
+    }
+
+    /// Makes the executable view hold an entry's code before it runs in place.
+    /// Part of the code_view workaround.
+    fn synchronize_executable(&self, code: Range<usize>) {
+        let source = &self.writable.bytes()[code.clone()];
+        let (prefix, words, suffix) = unsafe { source.align_to::<u32>() };
+        if !prefix.is_empty() || !suffix.is_empty() {
+            unreachable!("shared code is aligned");
+        }
+        let target = (self.executable.address() + code.start) as *mut u32;
+        // SAFETY: the range holds one published entry, which is immutable in the
+        // writable view, and lies inside the executable view.
+        let stale = words
+            .iter()
+            .enumerate()
+            .any(|(index, &word)| unsafe { target.add(index).read_volatile() } != word);
+        if stale {
+            let _sync = self.executable_sync.lock();
+            for (index, &word) in words.iter().enumerate() {
+                // SAFETY: executable_sync serializes writes through this view, and
+                // whole-word writes keep concurrently executed instructions intact.
+                unsafe {
+                    let slot = target.add(index);
+                    if slot.read_volatile() != word {
+                        slot.write_volatile(word);
+                    }
+                }
+            }
+        }
+        ntdll::flush_instruction_cache(self.executable.address() + code.start, code.len());
+    }
 }
 
 unsafe impl MappedCodeOwner for WindowsSharedOwner {
     fn base(&self) -> NonZeroU64 {
-        NonZeroU64::new((self.executable.address() + self.code.start) as u64)
+        NonZeroU64::new((self.code_view().address() + self.code.start) as u64)
             .unwrap_or_else(|| unreachable!("shared code address is non-zero"))
     }
 
@@ -127,12 +185,12 @@ impl MappedArtifact for WindowsSharedArtifact {
     }
 
     fn code_start(&self) -> NonZeroU64 {
-        NonZeroU64::new((self.owner.executable.address() + self.code.start) as u64)
+        NonZeroU64::new((self.owner.code_view().address() + self.code.start) as u64)
             .unwrap_or_else(|| unreachable!("shared entry address is non-zero"))
     }
 
     fn code_words(&self) -> &[u32] {
-        let code = &self.owner.executable.bytes()[self.code.clone()];
+        let code = &self.owner.code_view().bytes()[self.code.clone()];
         let (prefix, words, suffix) = unsafe { code.align_to::<u32>() };
         if !prefix.is_empty() || !suffix.is_empty() {
             unreachable!("shared code is aligned");
@@ -387,11 +445,12 @@ impl NamedPipeConnector {
         };
         let code = image.data_range();
         let owner = Arc::new(WindowsSharedOwner {
-            _writable: writable,
+            writable,
             execute_in_place: ntdll::is_ec_code(executable.address() + code.start),
             executable,
             image,
             code,
+            executable_sync: SpinMutex::new(()),
         });
         let owners = {
             let mut images = self.shared_images.lock();
@@ -490,10 +549,7 @@ fn shared_entry(
                 SharedFind::Hit(entry) => {
                     let code = entry.code_range().ok()?;
                     if owner.execute_in_place {
-                        ntdll::flush_instruction_cache(
-                            owner.executable.address() + code.start,
-                            code.len(),
-                        );
+                        owner.synchronize_executable(code.clone());
                     }
                     let execute_in_place = owner.execute_in_place;
                     let owner = Arc::clone(owner);

@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction};
 use runtime::compile::{CodeImage, MemoryOrderOverride};
-use spin::RwLock;
+use spin::{Once, RwLock};
 
 use crate::{memory, ntdll};
 
@@ -58,6 +58,7 @@ struct ModuleMetadata {
     mapping: AddressRange,
     accesses: Box<[u64]>,
     coverage: MetadataCoverage,
+    guest_profile: Once<u64>,
 }
 
 enum MetadataCoverage {
@@ -66,6 +67,15 @@ enum MetadataCoverage {
 }
 
 impl ModuleMetadata {
+    fn new(mapping: AddressRange, accesses: Box<[u64]>, coverage: MetadataCoverage) -> Self {
+        Self {
+            mapping,
+            accesses,
+            coverage,
+            guest_profile: Once::new(),
+        }
+    }
+
     fn order(&self, address: u64) -> MemoryOrderOverride {
         let MetadataCoverage::ValidRanges(valid_ranges) = &self.coverage else {
             return if self.accesses.binary_search(&address).is_ok() {
@@ -101,13 +111,26 @@ impl ModuleMetadata {
             }
     }
 
+    /// The artifact cache asks for this several times per translation in the
+    /// module, so the digest is computed once.
     fn cache_guest_profile(&self) -> u64 {
+        *self.guest_profile.call_once(|| self.hash_guest_profile())
+    }
+
+    fn hash_guest_profile(&self) -> u64 {
+        const CHUNK_ACCESSES: usize = 512;
+
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"cross86-arm64ec-memory-order-v1\0");
         hasher.update(&(self.mapping.end - self.mapping.start).to_le_bytes());
         hasher.update(&(self.accesses.len() as u64).to_le_bytes());
-        for &address in &self.accesses {
-            hasher.update(&(address - self.mapping.start).to_le_bytes());
+        // The same bytes as one update per offset, in fewer calls.
+        let mut offsets = [0_u8; CHUNK_ACCESSES * 8];
+        for chunk in self.accesses.chunks(CHUNK_ACCESSES) {
+            for (bytes, &address) in offsets.chunks_exact_mut(8).zip(chunk) {
+                bytes.copy_from_slice(&(address - self.mapping.start).to_le_bytes());
+            }
+            hasher.update(&offsets[..chunk.len() * 8]);
         }
         match &self.coverage {
             MetadataCoverage::Sparse => {
@@ -323,11 +346,11 @@ fn parse_module(mapping: AddressRange) -> ModuleMetadata {
 }
 
 fn empty_metadata(mapping: AddressRange) -> ModuleMetadata {
-    ModuleMetadata {
+    ModuleMetadata::new(
         mapping,
-        accesses: Box::default(),
-        coverage: MetadataCoverage::ValidRanges(Box::default()),
-    }
+        Box::default(),
+        MetadataCoverage::ValidRanges(Box::default()),
+    )
 }
 
 fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
@@ -432,11 +455,11 @@ fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
     }
     let valid_ranges = exclude_writable_ranges(&valid_ranges);
 
-    PeMetadata::Present(ModuleMetadata {
+    PeMetadata::Present(ModuleMetadata::new(
         mapping,
-        accesses: accesses.into_boxed_slice(),
-        coverage: MetadataCoverage::ValidRanges(valid_ranges.into_boxed_slice()),
-    })
+        accesses.into_boxed_slice(),
+        MetadataCoverage::ValidRanges(valid_ranges.into_boxed_slice()),
+    ))
 }
 
 fn synthetic_unity_metadata(mapping: AddressRange) -> ModuleMetadata {
@@ -445,11 +468,11 @@ fn synthetic_unity_metadata(mapping: AddressRange) -> ModuleMetadata {
 }
 
 fn sparse_ordered_metadata(mapping: AddressRange, accesses: Vec<u64>) -> ModuleMetadata {
-    ModuleMetadata {
+    ModuleMetadata::new(
         mapping,
-        accesses: accesses.into_boxed_slice(),
-        coverage: MetadataCoverage::Sparse,
-    }
+        accesses.into_boxed_slice(),
+        MetadataCoverage::Sparse,
+    )
 }
 
 fn unity_ordered_accesses(mapping: AddressRange) -> Option<Vec<u64>> {
@@ -798,20 +821,20 @@ mod tests {
 
     #[test]
     fn valid_ranges_relax_only_unlisted_instructions() {
-        let module = ModuleMetadata {
-            mapping: AddressRange {
+        let module = ModuleMetadata::new(
+            AddressRange {
                 start: 0x1000,
                 end: 0x3000,
             },
-            accesses: [0x1810, 0x1900].into(),
-            coverage: MetadataCoverage::ValidRanges(
+            [0x1810, 0x1900].into(),
+            MetadataCoverage::ValidRanges(
                 [AddressRange {
                     start: 0x1800,
                     end: 0x1a00,
                 }]
                 .into(),
             ),
-        };
+        );
         assert_eq!(module.order(0x17ff), MemoryOrderOverride::Inherit);
         assert_eq!(module.order(0x1800), MemoryOrderOverride::Relaxed);
         assert_eq!(module.order(0x1810), MemoryOrderOverride::Ordered);
@@ -839,11 +862,8 @@ mod tests {
             start: 0x1000,
             end: 0x3000,
         };
-        let empty = ModuleMetadata {
-            mapping,
-            accesses: [].into(),
-            coverage: MetadataCoverage::ValidRanges([].into()),
-        };
+        let empty =
+            ModuleMetadata::new(mapping, [].into(), MetadataCoverage::ValidRanges([].into()));
         assert!(empty.retry_without_cache(true, false));
         assert!(!empty.retry_without_cache(true, true));
         assert!(!empty.retry_without_cache(false, false));
@@ -882,6 +902,42 @@ mod tests {
 
         assert_eq!(first.cache_guest_profile(), rebased.cache_guest_profile());
         assert_ne!(first.cache_guest_profile(), changed.cache_guest_profile());
+    }
+
+    #[test]
+    fn cache_guest_profile_keeps_the_per_offset_digest() {
+        let mapping = AddressRange {
+            start: 0x10_0000,
+            end: 0x90_0000,
+        };
+        let accesses = (0..1500)
+            .map(|index| 0x10_1000 + index * 12)
+            .collect::<Vec<u64>>();
+        let module = ModuleMetadata::new(
+            mapping,
+            accesses.clone().into(),
+            MetadataCoverage::ValidRanges([mapping].into()),
+        );
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cross86-arm64ec-memory-order-v1\0");
+        hasher.update(&(mapping.end - mapping.start).to_le_bytes());
+        hasher.update(&(accesses.len() as u64).to_le_bytes());
+        for address in accesses {
+            hasher.update(&(address - mapping.start).to_le_bytes());
+        }
+        hasher.update(&[1]);
+        hasher.update(&1_u64.to_le_bytes());
+        hasher.update(&0_u64.to_le_bytes());
+        hasher.update(&(mapping.end - mapping.start).to_le_bytes());
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+
+        assert_eq!(
+            module.cache_guest_profile(),
+            u64::from_le_bytes(bytes).max(1)
+        );
+        assert_eq!(module.cache_guest_profile(), module.hash_guest_profile());
     }
 
     #[test]
@@ -924,11 +980,11 @@ mod tests {
             end: 0x3000,
         };
         let mut cache = MetadataCache::new();
-        cache.insert(ModuleMetadata {
+        cache.insert(ModuleMetadata::new(
             mapping,
-            accesses: [].into(),
-            coverage: MetadataCoverage::ValidRanges([mapping].into()),
-        });
+            [].into(),
+            MetadataCoverage::ValidRanges([mapping].into()),
+        ));
         cache.poison(AddressRange {
             start: 0x1800,
             end: 0x1900,
