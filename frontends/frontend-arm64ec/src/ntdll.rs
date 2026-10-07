@@ -2,6 +2,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
+#[cfg(not(test))]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use code_cache::SharedWriter;
@@ -442,6 +444,25 @@ pub(crate) fn delay(milliseconds: u32) {
     unsafe {
         NtDelayExecution(0, &interval);
     }
+}
+
+/// Sleeps while `value` still holds `current`. Returns early on a wake or
+/// spuriously, so callers re-check their condition in a loop.
+#[cfg(not(test))]
+pub(crate) fn wait_on_byte(value: &AtomicU8, current: u8) {
+    unsafe {
+        RtlWaitOnAddress(
+            value.as_ptr().cast_const().cast(),
+            ptr::from_ref(&current).cast(),
+            size_of::<u8>(),
+            ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn wake_all_on_byte(value: &AtomicU8) {
+    unsafe { RtlWakeAddressAll(value.as_ptr().cast_const().cast()) }
 }
 
 pub(crate) fn spawn_thread(
@@ -2074,6 +2095,15 @@ unsafe extern "system" {
     fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
     #[cfg(not(test))]
     fn RtlFreeHeap(heap: *mut c_void, flags: u32, memory: *mut c_void) -> u8;
+    #[cfg(not(test))]
+    fn RtlWaitOnAddress(
+        address: *const c_void,
+        compare: *const c_void,
+        size: usize,
+        timeout: *const i64,
+    ) -> i32;
+    #[cfg(not(test))]
+    fn RtlWakeAddressAll(address: *const c_void);
     fn RtlCreateProcessParametersEx(
         parameters: *mut *mut c_void,
         image_path: *const UnicodeString,
