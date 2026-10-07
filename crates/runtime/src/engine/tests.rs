@@ -2216,6 +2216,55 @@ fn reusable_range_discard_preserves_surviving_entries() {
 }
 
 #[test]
+fn reusable_range_discard_skips_pages_without_reusable_code() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let code = [0x90, 0xC3];
+    let request = request_from_code(&code);
+    engine.resolve_block(request).unwrap();
+    assert_eq!(
+        engine.invalidate_guest_range_reusable(request.guest_rip, request.guest_rip + 2),
+        1
+    );
+
+    // Whole pages on either side of the retained unit, and an empty range.
+    let page = request.guest_rip & !0xfff;
+    engine.invalidate_guest_range(page - 0x10_0000, page);
+    engine.invalidate_guest_range(page + 0x1000, page + 0x10_0000);
+    engine.invalidate_guest_range(request.guest_rip, request.guest_rip);
+    assert!(matches!(
+        engine.resolve_block(request).unwrap(),
+        BlockOrigin::Cached(_)
+    ));
+
+    // The same page outside the unit's bytes keeps it, too.
+    assert_eq!(
+        engine.invalidate_guest_range_reusable(request.guest_rip, request.guest_rip + 2),
+        1
+    );
+    engine.invalidate_guest_range(request.guest_rip + 2, request.guest_rip + 3);
+    assert!(matches!(
+        engine.resolve_block(request).unwrap(),
+        BlockOrigin::Cached(_)
+    ));
+
+    assert_eq!(
+        engine.invalidate_guest_range_reusable(request.guest_rip, request.guest_rip + 2),
+        1
+    );
+    engine.invalidate_guest_range(request.guest_rip + 1, request.guest_rip + 2);
+    assert!(matches!(
+        engine.resolve_block(request).unwrap(),
+        BlockOrigin::Compiled(_)
+    ));
+    assert_eq!(engine.backend.compile_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn reusable_range_invalidation_recompiles_changed_code() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),
