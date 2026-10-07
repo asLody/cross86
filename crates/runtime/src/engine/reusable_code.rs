@@ -1,10 +1,63 @@
 use crate::backend::{CodeValidation, Frontend};
 use crate::block::{CodeVersion, CompiledUnit, GuestRange};
 use crate::cache::{CacheKey, CachedUnit};
+use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::{boxed::Box, vec, vec::Vec};
+use core::ops::RangeInclusive;
 use hashbrown::HashMap;
 
 const REUSABLE_CODE_WAYS: usize = 4;
+const PAGE_SHIFT: u32 = 12;
+
+/// Number of covered ranges per guest page across the retained units.
+///
+/// Most invalidated ranges hold no reusable code (data releases, for one), and
+/// a discard runs under the reusable code lock for every invalidated range.
+/// The index answers those without visiting every retained unit.
+#[derive(Debug, Default)]
+struct PageIndex {
+    pages: BTreeMap<u64, usize>,
+}
+
+impl PageIndex {
+    fn pages(range: GuestRange) -> Option<RangeInclusive<u64>> {
+        if range.start >= range.end {
+            return None;
+        }
+        Some((range.start >> PAGE_SHIFT)..=((range.end - 1) >> PAGE_SHIFT))
+    }
+
+    fn unit_pages(unit: &CompiledUnit) -> impl Iterator<Item = u64> + '_ {
+        let ranges = unit.covered_ranges().iter().copied();
+        ranges.filter_map(Self::pages).flatten()
+    }
+
+    fn insert(&mut self, unit: &CompiledUnit) {
+        for page in Self::unit_pages(unit) {
+            *self.pages.entry(page).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, unit: &CompiledUnit) {
+        for page in Self::unit_pages(unit) {
+            let Entry::Occupied(mut count) = self.pages.entry(page) else {
+                unreachable!("retained unit pages must be indexed");
+            };
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+
+    fn intersects(&self, range: GuestRange) -> bool {
+        Self::pages(range).is_some_and(|pages| self.pages.range(pages).next().is_some())
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+    }
+}
 
 /// Unit positions grouped by guest entry, in insertion order.
 #[derive(Debug, Default)]
@@ -183,6 +236,7 @@ pub(super) struct ReusableCode {
     units: Vec<ReusableUnit>,
     primary_starts: UnitIndex,
     primary_entries: UnitIndex,
+    pages: PageIndex,
     scratch: Vec<u8>,
 }
 
@@ -208,6 +262,7 @@ impl ReusableCode {
     fn remove(&mut self, index: usize) -> ReusableUnit {
         let last = self.units.len() - 1;
         let removed = self.units.swap_remove(index);
+        self.pages.remove(&removed.cached.unit);
         self.primary_starts.remove(Self::start_key(&removed), index);
         for key in Self::primary_entry_keys(&removed) {
             self.primary_entries.remove(key, index);
@@ -224,6 +279,9 @@ impl ReusableCode {
     }
 
     pub(super) fn discard(&mut self, ranges: &[GuestRange]) {
+        if !ranges.iter().any(|&range| self.pages.intersects(range)) {
+            return;
+        }
         // A swapped-in tail has already been checked when walking backward.
         for index in (0..self.units.len()).rev() {
             if ranges.iter().any(|range| {
@@ -259,6 +317,8 @@ impl ReusableCode {
                 for key in Self::primary_entry_keys(&replacement) {
                     self.primary_entries.insert(key, index);
                 }
+                self.pages.remove(&self.units[index].cached.unit);
+                self.pages.insert(&replacement.cached.unit);
                 self.units[index] = replacement;
             }
             return;
@@ -268,6 +328,7 @@ impl ReusableCode {
             self.remove(index);
         }
         let index = self.units.len();
+        self.pages.insert(&cached.unit);
         self.units.push(ReusableUnit { cached, image });
         self.primary_starts.insert(key, index);
         for key in Self::primary_entry_keys(&self.units[index]) {
@@ -305,6 +366,7 @@ impl ReusableCode {
         self.units.clear();
         self.primary_starts.clear();
         self.primary_entries.clear();
+        self.pages.clear();
         self.scratch.clear();
     }
 }

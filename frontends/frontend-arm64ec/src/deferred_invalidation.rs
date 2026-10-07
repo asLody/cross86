@@ -2,13 +2,29 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crossbeam_queue::ArrayQueue;
-use spin::Mutex;
+
+#[cfg(not(test))]
+use crate::ntdll::{wait_on_byte, wake_all_on_byte};
+
+#[cfg(test)]
+fn wait_on_byte(_value: &AtomicU8, _current: u8) {
+    extern crate std;
+    std::thread::yield_now();
+}
+
+#[cfg(test)]
+fn wake_all_on_byte(_value: &AtomicU8) {}
 
 const MAX_PENDING_RANGES: usize = 4096;
 const DRAIN_IN_PROGRESS: u8 = 1 << 0;
 const INVALIDATE_ALL: u8 = 1 << 1;
 const REMOVE_ALL_METADATA: u8 = 1 << 2;
 const POISON_ALL_METADATA: u8 = 1 << 3;
+/// Set only while `DRAIN_IN_PROGRESS` is set, by dispatchers sleeping on it.
+const DRAIN_WAITERS: u8 = 1 << 4;
+/// Spin iterations before a waiting dispatcher sleeps. Most drains finish
+/// within this window; past it, sleeping hands the core to the draining thread.
+const DRAIN_SPIN_LIMIT: u32 = 1 << 10;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum InvalidationKind {
@@ -114,22 +130,30 @@ pub(super) struct PendingInvalidations {
     state: AtomicU8,
     ranges: ArrayQueue<PendingRange>,
     metadata: ArrayQueue<PendingMetadataUpdate>,
-    drain_lock: Mutex<()>,
 }
 
 struct DrainInProgress<'a>(&'a AtomicU8);
 
 impl DrainInProgress<'_> {
-    fn begin(state: &AtomicU8) -> DrainInProgress<'_> {
+    fn try_begin(state: &AtomicU8) -> Option<DrainInProgress<'_>> {
         let previous = state.fetch_or(DRAIN_IN_PROGRESS, Ordering::AcqRel);
-        debug_assert_eq!(previous & DRAIN_IN_PROGRESS, 0);
-        DrainInProgress(state)
+        // Construct the guard only on success: dropping it ends the drain.
+        if previous & DRAIN_IN_PROGRESS == 0 {
+            Some(DrainInProgress(state))
+        } else {
+            None
+        }
     }
 }
 
 impl Drop for DrainInProgress<'_> {
     fn drop(&mut self) {
-        self.0.fetch_and(!DRAIN_IN_PROGRESS, Ordering::Release);
+        let previous = self
+            .0
+            .fetch_and(!(DRAIN_IN_PROGRESS | DRAIN_WAITERS), Ordering::Release);
+        if previous & DRAIN_WAITERS != 0 {
+            wake_all_on_byte(self.0);
+        }
     }
 }
 
@@ -139,7 +163,6 @@ impl PendingInvalidations {
             state: AtomicU8::new(0),
             ranges: ArrayQueue::new(MAX_PENDING_RANGES),
             metadata: ArrayQueue::new(MAX_PENDING_RANGES),
-            drain_lock: Mutex::new(()),
         }
     }
 
@@ -186,27 +209,56 @@ impl PendingInvalidations {
     }
 
     pub(super) fn drain(&self, mut apply: impl FnMut(PendingInvalidationAction)) {
-        if !self.needs_drain() {
-            return;
+        // Only dispatcher threads drain. Wine notification callbacks remain
+        // lock-free, while no dispatcher can enter translated code after
+        // observing an emptied queue but before another dispatcher applies it:
+        // `DRAIN_IN_PROGRESS` keeps `needs_drain` true until the drain ends.
+        while self.needs_drain() {
+            let Some(_in_progress) = DrainInProgress::try_begin(&self.state) else {
+                self.wait_for_drain();
+                continue;
+            };
+            loop {
+                let invalidation = self.take();
+                let metadata = self.take_metadata();
+                if invalidation.is_none() && metadata.is_none() {
+                    return;
+                }
+                if let Some(action) = invalidation {
+                    apply(action);
+                }
+                if let Some(action) = metadata {
+                    apply(action);
+                }
+            }
         }
+    }
 
-        // Only dispatcher threads take this lock. Wine notification callbacks
-        // remain lock-free, while no dispatcher can enter translated code after
-        // observing an emptied queue but before another dispatcher applies it.
-        let _drain = self.drain_lock.lock();
-        let _in_progress = DrainInProgress::begin(&self.state);
+    /// Waits until the current drain ends. A pure spin here starves the
+    /// draining thread once the waiters outnumber the cores, so it sleeps
+    /// after a short spin.
+    fn wait_for_drain(&self) {
+        let mut spins = 0;
         loop {
-            let invalidation = self.take();
-            let metadata = self.take_metadata();
-            if invalidation.is_none() && metadata.is_none() {
-                break;
+            let state = self.state.load(Ordering::Acquire);
+            if state & DRAIN_IN_PROGRESS == 0 {
+                return;
             }
-            if let Some(action) = invalidation {
-                apply(action);
+            if spins < DRAIN_SPIN_LIMIT {
+                spins += 1;
+                core::hint::spin_loop();
+                continue;
             }
-            if let Some(action) = metadata {
-                apply(action);
+            let waiting = state | DRAIN_WAITERS;
+            if state != waiting
+                && self
+                    .state
+                    .compare_exchange_weak(state, waiting, Ordering::Acquire, Ordering::Acquire)
+                    .is_err()
+            {
+                continue;
             }
+            wait_on_byte(&self.state, waiting);
         }
     }
 
@@ -448,6 +500,99 @@ mod tests {
             assert!(pending.needs_drain());
         });
 
+        assert!(!pending.needs_drain());
+    }
+
+    #[test]
+    fn waiting_dispatchers_return_only_after_the_drain_applies() {
+        const WAITERS: usize = 8;
+
+        let pending = Arc::new(PendingInvalidations::new());
+        let applied = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        pending.record_range(0x1000, 0x2000, InvalidationKind::Code);
+
+        let drainer = {
+            let pending = Arc::clone(&pending);
+            let applied = Arc::clone(&applied);
+            let started = Arc::clone(&started);
+            thread::spawn(move || {
+                pending.drain(|_| {
+                    started.store(1, Ordering::Release);
+                    // Hold the drain past the spin window so waiters sleep.
+                    while started.load(Ordering::Acquire) != WAITERS + 1 {
+                        thread::yield_now();
+                    }
+                    applied.fetch_add(1, Ordering::Release);
+                });
+            })
+        };
+        while started.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+
+        let mut waiters = Vec::new();
+        for _ in 0..WAITERS {
+            let pending = Arc::clone(&pending);
+            let applied = Arc::clone(&applied);
+            let started = Arc::clone(&started);
+            waiters.push(thread::spawn(move || {
+                assert!(pending.needs_drain());
+                started.fetch_add(1, Ordering::AcqRel);
+                pending.drain(|_| panic!("the drain in progress owns the queued range"));
+                assert_eq!(applied.load(Ordering::Acquire), 1);
+            }));
+        }
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        drainer.join().unwrap();
+        assert!(!pending.needs_drain());
+    }
+
+    #[test]
+    fn a_waiter_drains_ranges_recorded_during_another_drain() {
+        let pending = Arc::new(PendingInvalidations::new());
+        let stage = Arc::new(AtomicUsize::new(0));
+        let applied = Arc::new(AtomicUsize::new(0));
+        pending.record_range(0x1000, 0x2000, InvalidationKind::Code);
+
+        let drainer = {
+            let pending = Arc::clone(&pending);
+            let stage = Arc::clone(&stage);
+            let applied = Arc::clone(&applied);
+            thread::spawn(move || {
+                pending.drain(|_| {
+                    if applied.fetch_add(1, Ordering::AcqRel) == 0 {
+                        stage.store(1, Ordering::Release);
+                        while stage.load(Ordering::Acquire) != 2 {
+                            thread::yield_now();
+                        }
+                    }
+                });
+            })
+        };
+        while stage.load(Ordering::Acquire) != 1 {
+            thread::yield_now();
+        }
+        let waiter = {
+            let pending = Arc::clone(&pending);
+            let stage = Arc::clone(&stage);
+            let applied = Arc::clone(&applied);
+            thread::spawn(move || {
+                pending.record_range(0x3000, 0x4000, InvalidationKind::Code);
+                stage.store(2, Ordering::Release);
+                pending.drain(|_| {
+                    applied.fetch_add(1, Ordering::AcqRel);
+                });
+                // Whichever thread applied the late range did so before this
+                // drain returned.
+                assert_eq!(applied.load(Ordering::Acquire), 2);
+            })
+        };
+        waiter.join().unwrap();
+        drainer.join().unwrap();
+        assert_eq!(applied.load(Ordering::Acquire), 2);
         assert!(!pending.needs_drain());
     }
 
