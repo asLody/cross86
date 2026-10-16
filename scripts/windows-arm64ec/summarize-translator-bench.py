@@ -13,30 +13,36 @@ def percentile(values: list[float], fraction: float) -> float:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Summarize xtajit/cross86 JSONL benchmark results")
-    parser.add_argument("results", type=Path)
+    parser = argparse.ArgumentParser(description="Summarize translator benchmark JSONL results")
+    parser.add_argument("results", type=Path, nargs="+")
+    parser.add_argument("--baseline", default="xtajit", help="engine the others are divided by")
     args = parser.parse_args()
 
     samples: dict[tuple[str, str], list[float]] = defaultdict(list)
-    with args.results.open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            samples[(row["scenario"], row["engine"])].append(float(row["ns_per_op"]))
+    for path in args.results:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row.get("calibration"):
+                    continue
+                samples[(row["scenario"], row["engine"])].append(float(row["ns_per_op"]))
 
-    print(f"{'scenario':<14} {'xtajit median':>14} {'cross86 median':>15} {'cross86/xtajit':>16} {'cross86 p95':>13}")
-    scenarios = sorted({scenario for scenario, _ in samples})
-    for scenario in scenarios:
-        xtajit = samples.get((scenario, "xtajit"), [])
-        cross86 = samples.get((scenario, "cross86"), [])
-        if not xtajit or not cross86:
-            continue
-        xtajit_median = statistics.median(xtajit)
-        cross86_median = statistics.median(cross86)
-        ratio = cross86_median / xtajit_median if xtajit_median else float("inf")
-        print(
-            f"{scenario:<14} {xtajit_median:14.3f} {cross86_median:15.3f} "
-            f"{ratio:16.3f} {percentile(cross86, 0.95):13.3f}"
+    engines = sorted({engine for _, engine in samples}, key=lambda e: (e != args.baseline, e))
+    header = f"{'scenario':<22}" + "".join(f"{e + ' ns':>18}" for e in engines)
+    header += "".join(f"{e + '/' + args.baseline:>22}" for e in engines if e != args.baseline)
+    print(header)
+    for scenario in sorted({scenario for scenario, _ in samples}):
+        medians = {e: statistics.median(samples[(scenario, e)]) for e in engines if samples.get((scenario, e))}
+        line = f"{scenario:<22}" + "".join(
+            f"{medians[e]:18.3f}" if e in medians else f"{'-':>18}" for e in engines
         )
+        base = medians.get(args.baseline)
+        for e in engines:
+            if e == args.baseline:
+                continue
+            ratio = medians[e] / base if base and e in medians else None
+            line += f"{ratio:22.2f}" if ratio is not None else f"{'-':>22}"
+        print(line)
     return 0
 
 

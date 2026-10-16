@@ -1,6 +1,8 @@
 #include <stdint.h>
 
-#if !defined(_M_ARM64EC) && !defined(__arm64ec__)
+// An x64 build (BENCH_NATIVE_X64_BASELINE) measures the same calls without a
+// translator boundary, for example under Rosetta.
+#if !defined(_M_ARM64EC) && !defined(__arm64ec__) && !defined(BENCH_NATIVE_X64_BASELINE)
 #error translator-bench-native must be built as ARM64EC
 #endif
 
@@ -20,6 +22,16 @@ EXPORT NOINLINE uint64_t cross86_bench_native_leaf(uint64_t value) {
 
 EXPORT NOINLINE uint64_t cross86_bench_native_leaf_alt(uint64_t value) {
     return (value ^ 0xa0761d6478bd642fULL) * 0xe7037ed1a0b428dbULL;
+}
+
+static NOINLINE uint64_t native_mix(uint64_t value) {
+    return (value >> 29) ^ (value << 7);
+}
+
+// Not a pure integer leaf (it calls another function and keeps a frame), so a
+// translator cannot call it without the full native exit.
+EXPORT NOINLINE uint64_t cross86_bench_native_exit(uint64_t value) {
+    return native_mix(value * 0xbf58476d1ce4e5b9ULL) + 0x94d049bb133111ebULL;
 }
 
 EXPORT NOINLINE uint64_t cross86_bench_native_args(
