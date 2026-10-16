@@ -4,6 +4,9 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicUsize;
 
 use runtime::context::GuestContextLayout;
+use runtime::ret_cache::{
+    RET_CACHE_BUCKET_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_WAYS, RetCacheBucket, RetCacheEntry,
+};
 
 use crate::ntdll;
 
@@ -36,6 +39,12 @@ const _: () = {
     assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
     assert!(GuestContextLayout::CALLBACK_FAST_RIP == 0x508);
     assert!(GuestContextLayout::CALLBACK_FAST_HOST == 0x510);
+    // entry.S indexes the return target cache with RET_CACHE_INDEX_SHIFT and
+    // probes RET_CACHE_WAYS entries of RET_CACHE_ENTRY_SIZE bytes.
+    assert!(RET_CACHE_BUCKET_SHIFT - RET_CACHE_GUEST_SHIFT == 2);
+    assert!(RET_CACHE_WAYS == 2);
+    assert!(size_of::<RetCacheEntry>() == 16);
+    assert!(size_of::<RetCacheBucket>() == 2 * 16);
 };
 
 pub const CONTEXT_FLAGS: usize = 0x30;

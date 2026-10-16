@@ -29,10 +29,11 @@ samples="${CROSS86_BENCH_SAMPLES:-7}"
 warmups="${CROSS86_BENCH_WARMUPS:-2}"
 threads="${CROSS86_BENCH_THREADS:-4}"
 scenarios=(
-  noop integer division callret indirect branch memory vector
+  noop integer division callret indirect branch memory vector avx2-int avx-fma
   x87-arithmetic x87-stack x87-transcendental string atomic threads
   tsc cpuid winapi winapi-qpc winapi-threadid coldcode dispatch-wide
-  native-leaf native-indirect native-fp-control native-fp-status native-threaded
+  native-leaf native-indirect native-exit native-stub-leaf native-stub-exit
+  native-fp-control native-fp-status native-threaded
   native-args native-roundtrip native-callback-loop
   readfile readfile-code flush-data protect map smc
 )

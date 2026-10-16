@@ -91,6 +91,13 @@ impl AtomicRetCacheEntry {
         self.guest_rip.store(0, Ordering::Release);
     }
 
+    /// Replaces the tag only, so a concurrent reader sees either the old tag
+    /// with its target or `tag`, never the old tag with a changed target.
+    #[inline]
+    pub(crate) fn retag(&self, tag: u64) {
+        self.guest_rip.store(tag, Ordering::Release);
+    }
+
     #[inline]
     pub(crate) fn read(&self) -> RetCacheEntry {
         RetCacheEntry {

@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <emmintrin.h>
+#include <immintrin.h>
 #include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +41,12 @@ static native_leaf_fn g_native_leaf_alt;
 static native_args_fn g_native_args;
 static native_roundtrip_fn g_native_roundtrip;
 static native_callback_loop_fn g_native_callback_loop;
+static native_leaf_fn g_native_exit;
+// Jump targets of the import-style stubs in translator-bench-x64.S.
+native_leaf_fn g_native_stub_leaf_target;
+native_leaf_fn g_native_stub_exit_target;
+uint64_t bench_native_stub_leaf(uint64_t value);
+uint64_t bench_native_stub_exit(uint64_t value);
 
 static int load_native_helper(void) {
     HMODULE module = LoadLibraryW(L"translator-bench-native.dll");
@@ -55,8 +62,11 @@ static int load_native_helper(void) {
     g_native_callback_loop = (native_callback_loop_fn)GetProcAddress(
         module, "cross86_bench_native_callback_loop"
     );
+    g_native_exit = (native_leaf_fn)GetProcAddress(module, "cross86_bench_native_exit");
+    g_native_stub_leaf_target = g_native_leaf;
+    g_native_stub_exit_target = g_native_exit;
     return g_native_leaf && g_native_leaf_alt && g_native_args && g_native_roundtrip &&
-           g_native_callback_loop;
+           g_native_callback_loop && g_native_exit;
 }
 
 static uint64_t qpc_ns(LARGE_INTEGER ticks, LARGE_INTEGER frequency) {
@@ -205,6 +215,49 @@ static NOINLINE uint64_t bench_memory(uint64_t iterations) {
     }
     g_sink = value;
     return value;
+}
+
+// 256-bit work for engines that report AVX2; games pick AVX2 kernels from
+// CPUID, so a slow AVX path costs them even when SSE2 code is fast. The
+// functions alone are built for AVX2 so the rest of the image stays SSE2.
+__attribute__((target("avx2"))) static NOINLINE uint64_t bench_avx2_int(uint64_t iterations) {
+    __m256i a = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+    __m256i b = _mm256_set_epi32(9, 10, 11, 12, 13, 14, 15, 16);
+    for (uint64_t i = 0; i < iterations; ++i) {
+        a = _mm256_add_epi32(a, b);
+        b = _mm256_xor_si256(_mm256_slli_epi32(b, 3), a);
+        a = _mm256_add_epi64(a, _mm256_set1_epi64x((long long)i));
+    }
+    uint64_t result[4];
+    _mm256_storeu_si256((__m256i *)result, _mm256_xor_si256(a, b));
+    g_sink = result[0] ^ result[1] ^ result[2] ^ result[3];
+    return g_sink;
+}
+
+__attribute__((target("avx2,fma"))) static NOINLINE uint64_t bench_avx_fma(uint64_t iterations) {
+    __m256 a = _mm256_set1_ps(1.0001f);
+    __m256 b = _mm256_set1_ps(0.9999f);
+    __m256 c = _mm256_set1_ps(0.5f);
+    for (uint64_t i = 0; i < iterations; ++i) {
+        a = _mm256_fmadd_ps(a, b, c);
+        c = _mm256_mul_ps(c, b);
+    }
+    float result[8];
+    _mm256_storeu_ps(result, _mm256_add_ps(a, c));
+    uint32_t bits;
+    memcpy(&bits, &result[0], sizeof(bits));
+    g_sink = bits;
+    return bits;
+}
+
+static int engine_has_avx2(void) {
+    int leaf1[4];
+    int leaf7[4];
+    __cpuid(leaf1, 1);
+    __cpuidex(leaf7, 7, 0);
+    const int osxsave_avx = (1 << 27) | (1 << 28);
+    return (leaf1[2] & osxsave_avx) == osxsave_avx && (leaf7[1] & (1 << 5)) &&
+           (leaf1[2] & (1 << 12));
 }
 
 static NOINLINE uint64_t bench_vector(uint64_t iterations) {
@@ -357,6 +410,38 @@ static NOINLINE uint64_t bench_native_leaf(uint64_t iterations) {
     uint64_t value = g_sink;
     for (uint64_t i = 0; i < iterations; ++i) {
         value = g_native_leaf(value ^ i);
+    }
+    g_sink = value;
+    return value;
+}
+
+// A native target that is not a pure integer leaf, so every call leaves
+// through the full native exit.
+static NOINLINE uint64_t bench_native_exit_call(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = g_native_exit(value ^ i);
+    }
+    g_sink = value;
+    return value;
+}
+
+// Calls through import stubs (`call stub` then `jmp [target]`), the shape of
+// import calls in many shipped games: the native transfer is an indirect
+// jump, and the return comes back to the call site of the stub.
+static NOINLINE uint64_t bench_native_stub_leaf_call(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = bench_native_stub_leaf(value ^ i);
+    }
+    g_sink = value;
+    return value;
+}
+
+static NOINLINE uint64_t bench_native_stub_exit_call(uint64_t iterations) {
+    uint64_t value = g_sink;
+    for (uint64_t i = 0; i < iterations; ++i) {
+        value = bench_native_stub_exit(value ^ i);
     }
     g_sink = value;
     return value;
@@ -743,6 +828,8 @@ static const Scenario g_scenarios[] = {
     {"branch", bench_branch, 1024},
     {"memory", bench_memory, 1024},
     {"vector", bench_vector, 1024},
+    {"avx2-int", bench_avx2_int, 1024},
+    {"avx-fma", bench_avx_fma, 1024},
     {"x87-arithmetic", bench_x87_arithmetic, 1024},
     {"x87-stack", bench_x87_stack, 1024},
     {"x87-transcendental", bench_x87_transcendental, 64},
@@ -756,6 +843,9 @@ static const Scenario g_scenarios[] = {
     {"winapi-threadid", bench_winapi_threadid, 64},
     {"native-leaf", bench_native_leaf, 64},
     {"native-indirect", bench_native_indirect, 64},
+    {"native-exit", bench_native_exit_call, 64},
+    {"native-stub-leaf", bench_native_stub_leaf_call, 64},
+    {"native-stub-exit", bench_native_stub_exit_call, 64},
     {"native-fp-control", bench_native_fp_control, 64},
     {"native-fp-status", bench_native_fp_status, 64},
     {"native-threaded", bench_native_threaded, 1024 * 1024},
@@ -782,7 +872,8 @@ static const Scenario *find_scenario(const char *name) {
 }
 
 static void usage(const char *program) {
-    fprintf(stderr, "usage: %s --scenario NAME [--duration-ms N] [--iterations N] [--engine NAME] [--threads N]\n", program);
+    fprintf(stderr, "usage: %s --scenario NAME [--duration-ms N] [--iterations N] [--engine NAME] [--threads N] [--output FILE]\n"
+                    "       %s --features [--engine NAME] [--output FILE]\n", program, program);
     fprintf(stderr, "scenarios:");
     for (size_t i = 0; i < sizeof(g_scenarios) / sizeof(g_scenarios[0]); ++i) {
         fprintf(stderr, " %s", g_scenarios[i].name);
@@ -794,6 +885,8 @@ int main(int argc, char **argv) {
     const char *scenario_name = NULL;
     uint64_t requested_iterations = 0;
     uint64_t duration_ms = 1000;
+    const char *output_path = NULL;
+    int features = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--scenario") == 0 && i + 1 < argc) {
             scenario_name = argv[++i];
@@ -805,15 +898,44 @@ int main(int argc, char **argv) {
             g_engine = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             g_threads = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+            output_path = argv[++i];
+        } else if (strcmp(argv[i], "--features") == 0) {
+            features = 1;
         } else {
             usage(argv[0]);
             return 2;
         }
     }
+    if (features) {
+        // The CPUID image the engine shows guests decides which code paths
+        // (SSE2, AVX, AVX2, ...) a program runs.
+        int leaf1[4];
+        int leaf7[4];
+        __cpuid(leaf1, 1);
+        __cpuidex(leaf7, 7, 0);
+        FILE *output = output_path ? fopen(output_path, "a") : stdout;
+        if (!output) {
+            return 4;
+        }
+        fprintf(output, "{\"schema\":1,\"engine\":\"%s\",\"features\":true,"
+                "\"cpuid1_ecx\":\"%08x\",\"cpuid1_edx\":\"%08x\","
+                "\"cpuid7_ebx\":\"%08x\",\"cpuid7_ecx\":\"%08x\",\"avx2\":%d}\n",
+                g_engine, (unsigned)leaf1[2], (unsigned)leaf1[3], (unsigned)leaf7[1],
+                (unsigned)leaf7[2], engine_has_avx2());
+        if (output != stdout) {
+            fclose(output);
+        }
+        return 0;
+    }
     const Scenario *scenario = find_scenario(scenario_name ? scenario_name : "");
     if (!scenario || g_threads == 0 || g_threads > MAXIMUM_WAIT_OBJECTS) {
         usage(argv[0]);
         return 2;
+    }
+    if (strncmp(scenario->name, "avx", 3) == 0 && !engine_has_avx2()) {
+        fprintf(stderr, "%s needs AVX2 and FMA, which this engine does not report\n", scenario->name);
+        return 5;
     }
     if (strncmp(scenario->name, "native-", 7) == 0 && !load_native_helper()) {
         fprintf(stderr, "failed to load translator-bench-native.dll: %lu\n", GetLastError());
@@ -859,11 +981,21 @@ int main(int argc, char **argv) {
     uint64_t cpu_100ns = filetime_100ns(kernel_after) + filetime_100ns(user_after)
                        - filetime_100ns(kernel_before) - filetime_100ns(user_before);
     double ns_per_op = iterations ? (double)elapsed_ns / (double)iterations : 0.0;
-    printf("{\"schema\":1,\"engine\":\"%s\",\"scenario\":\"%s\",\"threads\":%u,"
+    // Append to a file when asked: some Wine builds do not pass a console
+    // program's stdout through to a redirected Unix descriptor.
+    FILE *output = stdout;
+    if (output_path && !(output = fopen(output_path, "a"))) {
+        fprintf(stderr, "cannot open %s\n", output_path);
+        return 4;
+    }
+    fprintf(output, "{\"schema\":1,\"engine\":\"%s\",\"scenario\":\"%s\",\"threads\":%u,"
            "\"iterations\":%llu,\"elapsed_ns\":%llu,\"cpu_100ns\":%llu,"
            "\"ns_per_op\":%.3f,\"checksum\":\"%016llx\"}\n",
            g_engine, scenario->name, g_threads,
            (unsigned long long)iterations, (unsigned long long)elapsed_ns,
            (unsigned long long)cpu_100ns, ns_per_op, (unsigned long long)checksum);
+    if (output != stdout) {
+        fclose(output);
+    }
     return checksum == UINT64_MAX ? 1 : 0;
 }

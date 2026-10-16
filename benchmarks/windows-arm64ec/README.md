@@ -43,6 +43,12 @@ for every measured sample. Calibration rows are retained separately.
   the same ARM64EC helper DLL under both translators, covering fixed transition
   cost, alternating native targets, x64 stack argument marshalling, and an
   ARM64EC-to-x64 callback round trip.
+- `native-exit`: calls a native function that is not a pure integer leaf, so
+  every call takes the full native exit and native return.
+- `native-stub-leaf`, `native-stub-exit`: the same leaf and non-leaf calls made
+  through import stubs (`call stub` then `jmp [target]`), as many shipped games
+  call their imports. The native transfer is an indirect jump and the return
+  reaches the stub's call site through the return target cache.
 - `native-fp-control`, `native-fp-status`: preserve MXCSR nonvolatile control
   bits and track sticky status across native boundaries.
 - `native-threaded`: drives the native boundary concurrently from the configured
@@ -57,6 +63,28 @@ for every measured sample. Calibration rows are retained separately.
 
 Compare medians and tail latency from multiple process samples. Do not compare a
 warm cross86 run with a cold xtajit run, or change VM CPU count between engines.
+
+## Running Under Wine
+
+`scripts/windows-arm64ec/benchmark-translators-wine.sh` runs the same payload
+under Wine, one engine per invocation, so FEX, cross86 builds and Rosetta (an
+x86_64 Wine with the x64 build of the native helper) can be compared on one
+Mac. The caller selects the engine with `WINEPREFIX`, `WINE` and the
+translator's `WINEDLLPATH`:
+
+```sh
+WINEPREFIX=... WINE=.../bin/wine WINEDLLPATH=.../cross86/wine \
+  scripts/windows-arm64ec/benchmark-translators-wine.sh run cross86
+CROSS86_BENCH_NATIVE=x64 WINEPREFIX=... WINE=.../x86_64-wine/bin/wine \
+  scripts/windows-arm64ec/benchmark-translators-wine.sh run rosetta
+scripts/windows-arm64ec/summarize-translator-bench.py --baseline rosetta \
+  target/benchmarks/wine/{cross86,rosetta}.jsonl
+```
+
+Results are written with `translator-bench.exe --output FILE`, because some
+Wine builds do not pass a console program's stdout to a redirected Unix
+descriptor. Interleave engines per scenario when comparing them, so heat
+affects every engine alike.
 
 ## Code Cache Timing
 

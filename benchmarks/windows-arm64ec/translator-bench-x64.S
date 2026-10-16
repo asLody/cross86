@@ -1,6 +1,18 @@
 .intel_syntax noprefix
 .text
 
+// Import-style stubs: a direct call reaches one of these, which jumps through
+// a pointer, as `call stub; stub: jmp [__imp_X]` does in shipped games.
+.p2align 4
+.globl bench_native_stub_leaf
+bench_native_stub_leaf:
+    jmp qword ptr [rip + g_native_stub_leaf_target]
+
+.p2align 4
+.globl bench_native_stub_exit
+bench_native_stub_exit:
+    jmp qword ptr [rip + g_native_stub_exit_target]
+
 .p2align 4
 .globl bench_x87_arithmetic
 bench_x87_arithmetic:
