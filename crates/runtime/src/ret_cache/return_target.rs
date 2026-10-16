@@ -162,11 +162,6 @@ impl ReturnTargetCache {
         (self.active().mask() as u64) << RET_CACHE_BUCKET_SHIFT
     }
 
-    #[inline]
-    pub(crate) fn reclaim_retired(&self) {
-        self.retired.lock().clear();
-    }
-
     /// Observe one generated-cache miss and grow when conflicts dominate a sample.
     #[inline]
     pub(crate) fn note_miss(&self, guest_rip: u64) {
@@ -226,8 +221,17 @@ impl ReturnTargetCache {
             // SAFETY: the pointer came from Box::into_raw and is no longer active.
             Box::from_raw(previous)
         };
-        // Generated code can retain the old entries pointer until the miss
-        // resolver publishes the new pointer in its guest context.
+        // Every thread keeps the entries pointer in its guest context until it
+        // next passes through the runtime, which may be much later. Keep the
+        // old table allocated until the cache is dropped (the tables double,
+        // so all retired ones together are smaller than the active one) and
+        // make every lookup in it miss, so such a thread falls back to the
+        // runtime and picks up the new pointer instead of using stale targets.
+        for bucket in previous.buckets.iter() {
+            for way in bucket.ways() {
+                way.retag(RET_CACHE_ZERO_MISS_TAG);
+            }
+        }
         self.retired.lock().push(previous);
         self.mark_zero_miss();
     }
@@ -346,6 +350,14 @@ mod tests {
         assert_ne!(cache.scaled_mask(), initial_mask);
         assert_eq!(cache.active().buckets.len(), RET_CACHE_SIZE * 2);
         assert_eq!(cache.retired.lock().len(), 1);
+        let retired = cache.retired.lock();
+        assert!(retired[0].buckets.iter().all(|bucket| {
+            bucket
+                .ways()
+                .iter()
+                .all(|way| way.tag() == RET_CACHE_ZERO_MISS_TAG)
+        }));
+        drop(retired);
         assert_eq!(cache.entry_at(first).host_chained_entry, 0x1234);
         assert_eq!(cache.entry_at(second).host_chained_entry, 0x5678);
         cache.update(conflict, 0x5678);
