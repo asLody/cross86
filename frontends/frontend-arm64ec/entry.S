@@ -10,6 +10,8 @@
 .equ GUEST_XMM, 0x2f0
 .equ RET_CACHE_PTR, 0x00
 .equ RET_CACHE_MASK, 0x08
+.equ RET_CACHE_INDEX_SHIFT, 2
+.equ RET_CACHE_ENTRY_SIZE, 16
 .equ EXIT_ARG1, 0x28
 .equ CALLRET_STACK_PTR, 0xf0
 .equ JIT_NATIVE_EXIT_ENTRY, 0x148
@@ -199,14 +201,20 @@ cross86_shadow_candidate:
 cross86_cached_candidate:
   ldr x28, [x15, #0x30]
   ldp x10, x11, [x28, #RET_CACHE_PTR]
-  and x11, x11, x9, lsl #4
+  and x11, x11, x9, lsl #RET_CACHE_INDEX_SHIFT
   add x10, x10, x11
   // The runtime publishes the target before the tag with release ordering.
   // Acquire the tag before reading the target so a matching tag cannot pair
-  // with a stale target from an older cache occupant.
+  // with a stale target from an older cache occupant. Probe both ways of the
+  // bucket, as generated code does.
+  ldar x11, [x10]
+  cmp x11, x9
+  b.eq 1f
+  add x10, x10, #RET_CACHE_ENTRY_SIZE
   ldar x11, [x10]
   cmp x11, x9
   b.ne cross86_cached_miss
+1:
   ldr x13, [x10, #8]
   cbz x13, cross86_cached_miss
   tbnz x13, #0, cross86_cached_miss
