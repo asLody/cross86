@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const TELEMETRY_VERSION: u64 = 7;
+pub const TELEMETRY_VERSION: u64 = 8;
 
 macro_rules! define_telemetry {
     ($($field:ident),+ $(,)?) => {
@@ -78,6 +78,9 @@ define_telemetry! {
     artifact_image_scans,
     artifact_image_unavailable,
     artifact_image_bytes_hashed,
+    dispatch_slow_entries,
+    dispatch_slow_return_sites,
+    dispatch_slow_function_entries,
 }
 
 impl Telemetry {

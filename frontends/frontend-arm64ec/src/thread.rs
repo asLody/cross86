@@ -1,6 +1,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ops::ControlFlow;
+use core::sync::atomic::Ordering;
 
 use alloc::boxed::Box;
 use backend_aarch64::NativeExclusiveState;
@@ -11,6 +12,7 @@ use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, NativeTransfer};
 use runtime::helpers::integer_divide;
 use runtime::ret_cache::{RET_CACHE_NATIVE_EXIT_TAG, RET_CACHE_NATIVE_TARGET_TAG};
+use runtime::telemetry::Cross86Telemetry;
 use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
@@ -210,6 +212,9 @@ impl ThreadState {
             process_native_work();
         }
         self.context.rip = target;
+        if Cross86Telemetry.is_enabled() {
+            record_slow_entry(target, self.context.gpr[4]);
+        }
         let result = self.prepare_dispatch(frame);
         self.publish_callback_fast_entry(target);
         result
@@ -671,6 +676,50 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context_begin(
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
     state.begin_context(context, frame)
+}
+
+/// Counts an entry from native code that missed the native-return fast paths
+/// and classifies its target: a return site follows an x64 call instruction
+/// (a native call returned without its cookie), anything else is taken as a
+/// function entry (a callback). Every 4096th entry is also written to the
+/// transfer log with the guest stack top.
+fn record_slow_entry(target: u64, rsp: u64) {
+    let telemetry = &Cross86Telemetry;
+    let count = telemetry
+        .dispatch_slow_entries
+        .fetch_add(1, Ordering::Relaxed);
+    // Read only bytes on the target's own page, which is mapped.
+    let return_site = target & 0xfff >= 6 && {
+        let bytes = unsafe { core::ptr::read_unaligned((target - 6) as *const [u8; 6]) };
+        follows_call(&bytes)
+    };
+    if return_site {
+        telemetry
+            .dispatch_slow_return_sites
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        telemetry
+            .dispatch_slow_function_entries
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if count % 4096 == 0 {
+        let stack_top = unsafe { core::ptr::read_unaligned(rsp as *const u64) };
+        crate::perf_map::log_transfer_event(
+            b"slow_entry",
+            &[target, stack_top, u64::from(return_site)],
+        );
+    }
+}
+
+/// Whether the six bytes before an address end with a common x64 call:
+/// `call rel32`, `call [rip+disp32]`, `call [reg+disp32]`, `call [reg+disp8]`,
+/// `call reg` (with or without REX.B) or `call [reg]`.
+fn follows_call(bytes: &[u8; 6]) -> bool {
+    bytes[1] == 0xe8
+        || (bytes[0] == 0xff && (bytes[1] == 0x15 || (0x90..=0x97).contains(&bytes[1])))
+        || (bytes[3] == 0xff && (0x50..=0x57).contains(&bytes[4]))
+        || (bytes[4] == 0xff
+            && ((0xd0..=0xd7).contains(&bytes[5]) || (0x10..=0x17).contains(&bytes[5])))
 }
 
 pub fn into_raw(state: ThreadState) -> *mut c_void {
