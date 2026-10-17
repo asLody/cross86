@@ -1,6 +1,5 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
-use alloc::sync::Arc;
 use code_cache::{GuestCodeRange, PortableArtifact};
 use core::mem;
 use runtime::artifact_cache::ArtifactRequirements;
@@ -17,7 +16,7 @@ use runtime::memory::FrontendMemoryError;
 
 use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
-use crate::exception::ExceptionMetadata;
+
 use crate::recovery::{RecoveryHeader, RecoveryMetadata};
 
 impl Compiler for Aarch64Backend {
@@ -246,13 +245,11 @@ fn publish_exceptions(
     ) else {
         return;
     };
-    let metadata = ExceptionMetadata {
-        recovery: Arc::new(recovery),
-    };
-    output.published_exceptions = Some(metadata.clone());
-    backend.ctx.exceptions().publish(
+    recovery.record_telemetry(output.atomic_slow_paths.len() + output.tso_patches.len());
+    // The table keeps a contiguous copy; `recovery` and its sections go.
+    output.published_exceptions = backend.ctx.exceptions().publish(
         entry_addr,
-        metadata,
+        &recovery,
         &output.atomic_slow_paths,
         &output.tso_patches,
     );

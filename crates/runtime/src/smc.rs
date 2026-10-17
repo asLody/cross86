@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashMap;
 
@@ -49,7 +49,9 @@ struct PageRecord {
     state: CodePageState,
     perms: MemoryPerms,
     coarse_invalidate: Option<GuestRange>,
-    blocks: HashMap<u64, Vec<PageWatch>>,
+    // One entry per block and invalidated range; flat because a page is
+    // watched by few blocks and a map per page costs more than it saves.
+    blocks: Vec<BlockWatch>,
     dirty_ranges: Vec<GuestRange>,
     write_faults: u16,
 }
@@ -62,15 +64,43 @@ enum CodePageState {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct PageWatch {
+struct BlockWatch {
+    block: u64,
     invalidate: GuestRange,
+}
+
+/// The guest pages a block watches. Most blocks span one or two, kept inline.
+#[derive(Debug)]
+enum BlockPages {
+    One(u64),
+    Two([u64; 2]),
+    Many(Box<[u64]>),
+}
+
+impl BlockPages {
+    fn new(pages: Vec<u64>) -> Option<Self> {
+        match *pages.as_slice() {
+            [] => None,
+            [page] => Some(Self::One(page)),
+            [first, second] => Some(Self::Two([first, second])),
+            _ => Some(Self::Many(pages.into_boxed_slice())),
+        }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::One(page) => core::slice::from_ref(page),
+            Self::Two(pages) => pages,
+            Self::Many(pages) => pages,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct SmcTracker {
     page_shift: u32,
     pages: HashMap<u64, PageRecord>,
-    block_pages: HashMap<u64, Vec<u64>>,
+    block_pages: HashMap<u64, BlockPages>,
     tracked_pages_by_code_page: HashMap<u64, Vec<u64>>,
     platform: SmcPlatform,
 }
@@ -158,8 +188,8 @@ impl SmcTracker {
                 }
             }
         }
-        if !covered.is_empty() {
-            self.block_pages.insert(block_id, covered);
+        if let Some(pages) = BlockPages::new(covered) {
+            self.block_pages.insert(block_id, pages);
         }
     }
 
@@ -197,7 +227,7 @@ impl SmcTracker {
                 state: initial_state,
                 perms,
                 coarse_invalidate,
-                blocks: HashMap::new(),
+                blocks: Vec::new(),
                 dirty_ranges: Vec::new(),
                 write_faults: 0,
             }),
@@ -207,10 +237,12 @@ impl SmcTracker {
             rec.coarse_invalidate = Some(invalidate);
             return false;
         }
-        let ranges = rec.blocks.entry(block_id).or_default();
-        let watch = PageWatch { invalidate };
-        if !ranges.contains(&watch) {
-            ranges.push(watch);
+        let watch = BlockWatch {
+            block: block_id,
+            invalidate,
+        };
+        if !rec.blocks.contains(&watch) {
+            rec.blocks.push(watch);
         }
         if rec.perms.contains(MemoryPerms::WRITE)
             && rec.state == CodePageState::Writing
@@ -241,7 +273,7 @@ impl SmcTracker {
                         start: page,
                         end: page.saturating_add(page_size),
                     }),
-                    blocks: HashMap::new(),
+                    blocks: Vec::new(),
                     dirty_ranges: Vec::new(),
                     write_faults: 0,
                 },
@@ -254,12 +286,12 @@ impl SmcTracker {
         let Some(covered) = self.block_pages.remove(&block_id) else {
             return;
         };
-        for page in covered {
+        for &page in covered.as_slice() {
             let should_forget = {
                 let Some(rec) = self.pages.get_mut(&page) else {
                     continue;
                 };
-                rec.blocks.remove(&block_id);
+                rec.blocks.retain(|watch| watch.block != block_id);
                 rec.blocks.is_empty()
                     && !matches!(rec.state, CodePageState::Writing | CodePageState::Guarded)
             };
@@ -625,7 +657,10 @@ impl PageRecord {
     #[must_use]
     #[cfg(test)]
     fn block_count(&self) -> usize {
-        self.blocks.len()
+        let mut blocks: Vec<u64> = self.blocks.iter().map(|watch| watch.block).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks.len()
     }
 
     fn invalidate_ranges(&self) -> Vec<GuestRange> {
@@ -633,11 +668,9 @@ impl PageRecord {
         if let Some(range) = self.coarse_invalidate {
             out.push(range);
         }
-        for watches in self.blocks.values() {
-            for watch in watches {
-                if !out.contains(&watch.invalidate) {
-                    out.push(watch.invalidate);
-                }
+        for watch in &self.blocks {
+            if !out.contains(&watch.invalidate) {
+                out.push(watch.invalidate);
             }
         }
         out.sort_unstable_by_key(|range| (range.start, range.end));

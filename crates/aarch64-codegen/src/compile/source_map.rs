@@ -104,6 +104,103 @@ impl CompiledSourceMap {
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<CompiledSourceMapEntry> {
+        self.view().get(index)
+    }
+
+    #[must_use]
+    pub fn iter(&self) -> SourceMapIter<'_> {
+        SourceMapIter {
+            map: self.view(),
+            index: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn lookup(&self, word_offset: u32) -> Option<CompiledSourceMapEntry> {
+        self.view().lookup(word_offset)
+    }
+
+    pub fn shift_words(&mut self, words: u32) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let Some(offset) = self.first_word.checked_add(words) else {
+            return false;
+        };
+        self.first_word = offset;
+        true
+    }
+
+    /// The fields besides the entries, for storing the map elsewhere.
+    #[must_use]
+    pub const fn header(&self) -> SourceMapHeader {
+        SourceMapHeader {
+            mode: self.mode,
+            wide: self.wide,
+            first_word: self.first_word,
+            count: self.count,
+            first_guest: self.first_guest,
+        }
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[u32] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn view(&self) -> SourceMapView<'_> {
+        SourceMapView::new(self.header(), &self.entries)
+    }
+}
+
+/// The fields of a source map besides its entries.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SourceMapHeader {
+    mode: GuestMode,
+    wide: bool,
+    first_word: u32,
+    count: u32,
+    first_guest: u64,
+}
+
+/// A source map whose entries are stored elsewhere, read like the owned map.
+#[derive(Copy, Clone, Debug)]
+pub struct SourceMapView<'a> {
+    header: SourceMapHeader,
+    entries: &'a [u32],
+}
+
+impl<'a> SourceMapView<'a> {
+    #[must_use]
+    pub const fn new(header: SourceMapHeader, entries: &'a [u32]) -> Self {
+        Self { header, entries }
+    }
+
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.header.count as usize
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.header.count == 0
+    }
+
+    #[must_use]
+    pub const fn first(self) -> Option<CompiledSourceMapEntry> {
+        if self.header.count == 0 {
+            None
+        } else {
+            Some(CompiledSourceMapEntry::new(
+                self.header.first_word,
+                self.header.first_guest,
+            ))
+        }
+    }
+
+    #[must_use]
+    pub fn get(self, index: usize) -> Option<CompiledSourceMapEntry> {
         if index == 0 {
             return self.first();
         }
@@ -112,20 +209,12 @@ impl CompiledSourceMap {
     }
 
     #[must_use]
-    pub fn iter(&self) -> SourceMapIter<'_> {
-        SourceMapIter {
-            map: self,
-            index: 0,
-        }
-    }
-
-    #[must_use]
-    pub fn lookup(&self, word_offset: u32) -> Option<CompiledSourceMapEntry> {
-        if self.is_empty() || word_offset < self.first_word {
+    pub fn lookup(self, word_offset: u32) -> Option<CompiledSourceMapEntry> {
+        if self.is_empty() || word_offset < self.header.first_word {
             return None;
         }
-        let relative = word_offset - self.first_word;
-        let index = if self.wide {
+        let relative = word_offset - self.header.first_word;
+        let index = if self.header.wide {
             let mut start = 0;
             let mut end = self.entries.len() / 2;
             while start < end {
@@ -149,19 +238,21 @@ impl CompiledSourceMap {
         }
     }
 
-    pub fn shift_words(&mut self, words: u32) -> bool {
-        if self.is_empty() {
-            return true;
+    /// An owned copy, for exporting the map.
+    #[must_use]
+    pub fn to_owned_map(self) -> CompiledSourceMap {
+        CompiledSourceMap {
+            mode: self.header.mode,
+            wide: self.header.wide,
+            first_word: self.header.first_word,
+            count: self.header.count,
+            first_guest: self.header.first_guest,
+            entries: self.entries.into(),
         }
-        let Some(offset) = self.first_word.checked_add(words) else {
-            return false;
-        };
-        self.first_word = offset;
-        true
     }
 
-    fn entry_delta(&self, index: usize) -> Option<(u32, i32)> {
-        if self.wide {
+    fn entry_delta(self, index: usize) -> Option<(u32, i32)> {
+        if self.header.wide {
             let start = index.checked_mul(2)?;
             Some((
                 *self.entries.get(start)?,
@@ -173,13 +264,18 @@ impl CompiledSourceMap {
         }
     }
 
-    fn resolve(&self, word: u32, guest: i32) -> Option<CompiledSourceMapEntry> {
-        let guest_ip = match self.mode {
-            GuestMode::X86 => u64::from((self.first_guest as u32).wrapping_add(guest as u32)),
-            GuestMode::X86_64 => self.first_guest.checked_add_signed(i64::from(guest))?,
+    fn resolve(self, word: u32, guest: i32) -> Option<CompiledSourceMapEntry> {
+        let guest_ip = match self.header.mode {
+            GuestMode::X86 => {
+                u64::from((self.header.first_guest as u32).wrapping_add(guest as u32))
+            }
+            GuestMode::X86_64 => self
+                .header
+                .first_guest
+                .checked_add_signed(i64::from(guest))?,
         };
         Some(CompiledSourceMapEntry::new(
-            self.first_word.checked_add(word)?,
+            self.header.first_word.checked_add(word)?,
             guest_ip,
         ))
     }
@@ -195,7 +291,7 @@ impl<'a> IntoIterator for &'a CompiledSourceMap {
 }
 
 pub struct SourceMapIter<'a> {
-    map: &'a CompiledSourceMap,
+    map: SourceMapView<'a>,
     index: usize,
 }
 

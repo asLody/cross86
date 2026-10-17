@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -11,7 +11,7 @@ use crate::compile::atomic::AtomicSlowPath;
 use crate::compile::tso::TsoPatch;
 use crate::recovery::{
     FaultSite, MachineState, RecoveryBlock, RecoveryError, RecoveryFault, RecoveryMetadata,
-    RecoveryStatepoint,
+    RecoveryStatepoint, RecoveryTail, TailArena,
 };
 
 use super::atomic::AtomicSite;
@@ -36,9 +36,10 @@ fn finish_interrupted_reads() {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A published unit's recovery metadata, stored in its exception table.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExceptionMetadata {
-    pub recovery: Arc<RecoveryMetadata>,
+    pub recovery: RecoveryTail,
 }
 
 #[derive(Debug)]
@@ -59,15 +60,20 @@ impl ExceptionTable {
         }
     }
 
+    /// Stores `metadata` in this table and publishes it for the unit at
+    /// `host_entry`; the stored copy, also when the unit has nothing to publish.
     pub(crate) fn publish(
         &self,
         host_entry: u64,
-        metadata: ExceptionMetadata,
+        metadata: &RecoveryMetadata,
         atomic_slow_paths: &[AtomicSlowPath],
         tso_patches: &[TsoPatch],
-    ) {
-        let Some(recovery) = RecoveryBlock::new(host_entry, Arc::clone(&metadata.recovery)) else {
-            return;
+    ) -> Option<ExceptionMetadata> {
+        let mut owned = self.owned.lock();
+        let tail = RecoveryTail::write(metadata, &mut owned.tails)?;
+        let published = ExceptionMetadata { recovery: tail };
+        let Some(recovery) = RecoveryBlock::new(host_entry, tail) else {
+            return Some(published);
         };
         let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
         for patch in tso_patches.iter().cloned() {
@@ -101,7 +107,7 @@ impl ExceptionTable {
         let last_page = recovery.host_end().saturating_sub(1) >> PAGE_SHIFT;
         let page_count = usize::try_from(last_page - first_page + 1).unwrap_or(0);
         if page_count == 0 {
-            return;
+            return Some(published);
         }
 
         let block = PublishedBlock {
@@ -109,7 +115,6 @@ impl ExceptionTable {
             sites: sites.into_boxed_slice(),
         };
 
-        let mut owned = self.owned.lock();
         let block_ptr = {
             let block = owned.blocks.push(block);
             NonZeroUsize::new(block as *const PublishedBlock as usize)
@@ -131,6 +136,7 @@ impl ExceptionTable {
                 }
             }
         }
+        Some(published)
     }
 
     pub(crate) fn action(
@@ -380,6 +386,8 @@ struct OwnedTable {
     // Page entries retain pointers to slab-backed blocks; both arenas are append-only.
     blocks: StableArena<PublishedBlock, 64>,
     pages: StableArena<PageEntry, 256>,
+    // Recovery metadata of the published blocks, append-only like them.
+    tails: TailArena,
 }
 
 #[cfg(test)]

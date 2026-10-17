@@ -81,6 +81,20 @@ define_telemetry! {
     dispatch_slow_entries,
     dispatch_slow_return_sites,
     dispatch_slow_function_entries,
+    recovery_units,
+    recovery_faults,
+    recovery_fault_bytes,
+    recovery_statepoint_bytes,
+    recovery_values,
+    recovery_value_bytes,
+    recovery_flag_recipes,
+    recovery_flag_bytes,
+    recovery_immediates,
+    recovery_immediate_bytes,
+    recovery_call_returns,
+    recovery_call_return_bytes,
+    recovery_source_map_bytes,
+    recovery_sites,
 }
 
 impl Telemetry {
@@ -150,6 +164,8 @@ mod tests {
         assert_eq!(offset_of!(Telemetry, artifact_repair_leases), 48 * 8);
         assert_eq!(offset_of!(Telemetry, artifact_image_cache_hits), 49 * 8);
         assert_eq!(offset_of!(Telemetry, artifact_image_bytes_hashed), 52 * 8);
+        assert_eq!(offset_of!(Telemetry, recovery_units), 56 * 8);
+        assert_eq!(offset_of!(Telemetry, recovery_sites), 69 * 8);
     }
 
     #[test]
