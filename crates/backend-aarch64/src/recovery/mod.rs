@@ -97,6 +97,44 @@ impl RecoveryMetadata {
     }
 }
 
+impl RecoveryMetadata {
+    /// Counts this unit's sections in the exported telemetry: entries and the
+    /// bytes their in-memory representation occupies, `sites` exception sites.
+    pub(crate) fn record_telemetry(&self, sites: usize) {
+        use core::mem::size_of_val;
+        use runtime::telemetry::Cross86Telemetry as T;
+        if !T.is_enabled() {
+            return;
+        }
+        T.increment(&T.recovery_units);
+        T.add(&T.recovery_faults, self.faults.len());
+        T.add(&T.recovery_fault_bytes, size_of_val(&*self.faults));
+        T.add(
+            &T.recovery_statepoint_bytes,
+            size_of_val(&*self.statepoints.0),
+        );
+        T.add(&T.recovery_values, self.recovery_values.len());
+        T.add(&T.recovery_value_bytes, size_of_val(&*self.recovery_values));
+        T.add(&T.recovery_flag_recipes, self.flag_recipes.len());
+        T.add(&T.recovery_flag_bytes, size_of_val(&*self.flag_recipes));
+        T.add(&T.recovery_immediates, self.recovery_immediates.len());
+        T.add(
+            &T.recovery_immediate_bytes,
+            size_of_val(&*self.recovery_immediates),
+        );
+        T.add(&T.recovery_call_returns, self.call_returns.len());
+        T.add(
+            &T.recovery_call_return_bytes,
+            size_of_val(&*self.call_returns),
+        );
+        T.add(
+            &T.recovery_source_map_bytes,
+            self.source_map.encoded_bytes(),
+        );
+        T.add(&T.recovery_sites, sites);
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum RecoveryList<T> {
     Empty,

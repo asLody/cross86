@@ -246,6 +246,7 @@ fn publish_exceptions(
     ) else {
         return;
     };
+    recovery.record_telemetry(output.atomic_slow_paths.len() + output.tso_patches.len());
     let metadata = ExceptionMetadata {
         recovery: Arc::new(recovery),
     };
