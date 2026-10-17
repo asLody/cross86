@@ -14,7 +14,10 @@ use super::{
 #[cfg(test)]
 use super::{AtomicRetCacheEntry, RetCacheEntry};
 
-pub const RET_CACHE_SIZE: usize = 65_536;
+// Initial buckets per cache. Every guest thread owns one, and most game
+// threads rarely run translated returns: start small and let conflict
+// sampling grow the caches of the threads that need more.
+pub const RET_CACHE_SIZE: usize = 4_096;
 const RET_CACHE_MAX_SIZE: usize = 1_048_576;
 const SAMPLE_MISSES: u32 = 4_096;
 const CONFLICT_RATIO: u32 = 4;
