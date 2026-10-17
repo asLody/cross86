@@ -2,8 +2,9 @@
 
 mod flags;
 mod state;
+mod tail;
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::ops::Deref;
 
 use aarch64_codegen::{
@@ -13,6 +14,7 @@ use aarch64_codegen::{
 use runtime::context::GuestContext;
 
 pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
+pub(crate) use self::tail::{RecoveryTail, TailArena};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CallReturnSite {
@@ -182,31 +184,30 @@ pub(crate) struct RecoveryBlock {
     guest_start: u64,
     guest_end: u64,
     instruction_count: u16,
-    metadata: Arc<RecoveryMetadata>,
+    tail: RecoveryTail,
 }
 
 impl RecoveryBlock {
-    pub(crate) fn new(entry: u64, metadata: Arc<RecoveryMetadata>) -> Option<Self> {
-        if metadata.source_map.is_empty() || metadata.code_len_bytes == 0 {
+    pub(crate) fn new(entry: u64, tail: RecoveryTail) -> Option<Self> {
+        if tail.source_map().is_empty() || tail.code_len_bytes() == 0 {
             return None;
         }
-        let host_end = entry.checked_add(u64::from(metadata.code_len_bytes))?;
-        let body_start = entry.checked_add(u64::from(metadata.body_word_offset) * 4)?;
-        let host_return = entry.checked_add(u64::from(metadata.return_byte_offset))?;
+        let host_end = entry.checked_add(u64::from(tail.code_len_bytes()))?;
+        let body_start = entry.checked_add(u64::from(tail.body_word_offset()) * 4)?;
+        let host_return = entry.checked_add(u64::from(tail.return_byte_offset()))?;
         if body_start >= host_end || host_return < body_start || host_return >= host_end {
             return None;
         }
-        let guest_start = metadata.guest_start;
         Some(Self {
             host_start: entry,
             host_end,
             body_start,
-            frame_bytes: metadata.frame_bytes,
+            frame_bytes: tail.frame_bytes(),
             host_return,
-            guest_start,
-            guest_end: metadata.guest_end,
-            instruction_count: metadata.instruction_count,
-            metadata,
+            guest_start: tail.guest_start(),
+            guest_end: tail.guest_end(),
+            instruction_count: tail.instruction_count(),
+            tail,
         })
     }
 
@@ -229,32 +230,29 @@ impl RecoveryBlock {
         }
         let word_offset = u32::try_from(byte_offset / 4).ok()?;
         let index = self
-            .metadata
-            .faults
+            .tail
+            .faults()
             .partition_point(|fault| fault.word_offset() < word_offset);
-        let fault = *self.metadata.faults.get(index)?;
+        let fault = *self.tail.faults().get(index)?;
         (fault.word_offset() == word_offset)
             .then(|| self.statepoint(fault).map(|point| (fault, point)))?
     }
 
     pub(crate) fn statepoint(&self, fault: RecoveryFault) -> Option<RecoveryStatepoint> {
-        let point = self
-            .metadata
-            .statepoints
-            .at_or_before(fault.word_offset())?;
+        let point = statepoint_at_or_before(self.tail.statepoints(), fault.word_offset())?;
         (point.guest_ip(self.guest_start) == fault.guest_ip(self.guest_start)).then_some(point)
     }
 
     fn recovery_values(&self, point: RecoveryStatepoint) -> &[CompiledRecoveryValue] {
         let start = self
-            .metadata
-            .recovery_values
+            .tail
+            .recovery_values()
             .partition_point(|value| value.word_offset() < point.word_offset());
         let end = self
-            .metadata
-            .recovery_values
+            .tail
+            .recovery_values()
             .partition_point(|value| value.word_offset() <= point.word_offset());
-        &self.metadata.recovery_values[start..end]
+        &self.tail.recovery_values()[start..end]
     }
 
     pub(crate) fn recover<S: MachineState>(
@@ -265,11 +263,11 @@ impl RecoveryBlock {
         context: &mut GuestContext,
     ) -> Result<FaultSite, RecoveryError> {
         let flags = point
-            .flags(&self.metadata.flag_recipes)
+            .flags(self.tail.flag_recipes())
             .ok_or(RecoveryError::InvalidMetadata)?;
         RecoveryReader {
             machine,
-            immediates: &self.metadata.recovery_immediates,
+            immediates: self.tail.recovery_immediates(),
         }
         .apply(
             flags,
@@ -315,9 +313,9 @@ impl RecoveryBlock {
             .checked_sub(self.host_start)
             .filter(|offset| offset & 3 == 0)
             .and_then(|offset| u32::try_from(offset / 4).ok())
-            && let Some(site) = self.metadata.call_returns.get(
-                self.metadata
-                    .call_returns
+            && let Some(site) = self.tail.call_returns().get(
+                self.tail
+                    .call_returns()
                     .partition_point(|site| site.word_offset < word),
             )
             && word >= site.transfer_word_offset
@@ -330,7 +328,7 @@ impl RecoveryBlock {
             // Callee returns arrive with static ABI state and no caller spill frame.
             RecoveryReader {
                 machine,
-                immediates: &self.metadata.recovery_immediates,
+                immediates: self.tail.recovery_immediates(),
             }
             .apply(
                 CompiledFlags::Native {
@@ -357,7 +355,7 @@ impl RecoveryBlock {
         }
         let word_offset =
             u32::try_from(byte_offset / 4).map_err(|_| RecoveryError::InvalidMetadata)?;
-        let Some(source) = self.metadata.source_map.lookup(word_offset) else {
+        let Some(source) = self.tail.source_map().lookup(word_offset) else {
             return Ok(None);
         };
         let body_word_offset = u32::try_from(
@@ -368,16 +366,16 @@ impl RecoveryBlock {
         )
         .map_err(|_| RecoveryError::InvalidMetadata)?;
         let body_offset = word_offset.saturating_sub(body_word_offset);
-        let point = self.metadata.statepoints.at_or_before(body_offset);
+        let point = statepoint_at_or_before(self.tail.statepoints(), body_offset);
         let flags = point
-            .and_then(|point| point.flags(&self.metadata.flag_recipes))
+            .and_then(|point| point.flags(self.tail.flag_recipes()))
             .unwrap_or(CompiledFlags::Native {
                 carry_inverted: false,
             });
         let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
         RecoveryReader {
             machine,
-            immediates: &self.metadata.recovery_immediates,
+            immediates: self.tail.recovery_immediates(),
         }
         .apply(flags, None, recovery_values, context)?;
         context.rip = source.guest_ip();
@@ -626,31 +624,33 @@ impl RecoveryStatepoints {
             entries.push((u64::from(guest) << 32) | u64::from(word));
         }
     }
+}
 
-    fn at_or_before(&self, word_offset: u32) -> Option<RecoveryStatepoint> {
-        let mut index = 0;
-        let mut found = None;
-        while let Some(&header) = self.0.get(index) {
-            let flags = CompiledFlagRef::from_raw((header >> 32) as u32)?;
-            let position = header as u32;
-            let (word, guest, step) = if position == Self::WIDE {
-                let value = *self.0.get(index + 1)?;
-                (value as u32, (value >> 32) as u32, 2)
-            } else {
-                (position & 0xffff, position >> 16, 1)
-            };
-            if word > word_offset {
-                break;
-            }
-            found = Some(RecoveryStatepoint {
-                word_offset: word,
-                guest: GuestOffset(guest),
-                flags,
-            });
-            index += step;
+/// The last statepoint at or before `word_offset` in a packed statepoint
+/// stream (`RecoveryStatepoints`).
+fn statepoint_at_or_before(entries: &[u64], word_offset: u32) -> Option<RecoveryStatepoint> {
+    let mut index = 0;
+    let mut found = None;
+    while let Some(&header) = entries.get(index) {
+        let flags = CompiledFlagRef::from_raw((header >> 32) as u32)?;
+        let position = header as u32;
+        let (word, guest, step) = if position == RecoveryStatepoints::WIDE {
+            let value = *entries.get(index + 1)?;
+            (value as u32, (value >> 32) as u32, 2)
+        } else {
+            (position & 0xffff, position >> 16, 1)
+        };
+        if word > word_offset {
+            break;
         }
-        found
+        found = Some(RecoveryStatepoint {
+            word_offset: word,
+            guest: GuestOffset(guest),
+            flags,
+        });
+        index += step;
     }
+    found
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -792,8 +792,18 @@ mod tests {
         let points = RecoveryStatepoints(entries.into_boxed_slice());
 
         assert_eq!(points.0.len(), 3);
-        assert_eq!(points.at_or_before(3), None);
-        assert_eq!(points.at_or_before(69_999).unwrap().word_offset(), 4);
-        assert_eq!(points.at_or_before(70_000).unwrap().word_offset(), 70_000);
+        assert_eq!(statepoint_at_or_before(&points.0, 3), None);
+        assert_eq!(
+            statepoint_at_or_before(&points.0, 69_999)
+                .unwrap()
+                .word_offset(),
+            4
+        );
+        assert_eq!(
+            statepoint_at_or_before(&points.0, 70_000)
+                .unwrap()
+                .word_offset(),
+            70_000
+        );
     }
 }

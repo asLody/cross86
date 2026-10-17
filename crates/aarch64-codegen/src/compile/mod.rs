@@ -26,7 +26,9 @@ pub use self::output::{
     CompiledStatepoint, CompiledTsoPatch, GuestAddressSlot, MemoryAccessKind, RecoveryImmediate,
     RecoveryScalar,
 };
-pub use self::source_map::{CompiledSourceMap, CompiledSourceMapEntry};
+pub use self::source_map::{
+    CompiledSourceMap, CompiledSourceMapEntry, SourceMapHeader, SourceMapView,
+};
 
 pub use self::allocation::{AllocationError, SpillSlot};
 pub use self::scratch::BufferPool;

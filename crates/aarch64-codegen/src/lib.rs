@@ -15,8 +15,9 @@ pub use compile::{
     CompiledSourceMap, CompiledSourceMapEntry, CompiledStatepoint, CompiledTsoPatch, CounterScale,
     GuestAddressSlot, HelperBinding, InterruptPoll, MemoryAccessKind, NativeFlags,
     RandomFallbackBinding, RecoveryImmediate, RecoveryScalar, RegisterBank, RuntimeCallBinding,
-    StateBinding, StateBindings, StateOffset, StringFaultSemantics, X87Helper, X87Precision,
-    X87StateBinding, compile, compile_value, compile_with, emit_preserving_call_stub,
+    SourceMapHeader, SourceMapView, StateBinding, StateBindings, StateOffset, StringFaultSemantics,
+    X87Helper, X87Precision, X87StateBinding, compile, compile_value, compile_with,
+    emit_preserving_call_stub,
 };
 pub use register::{
     Gpr, GprClass, Register, RegisterClass, RegisterSet, VectorClass, VectorRegister,

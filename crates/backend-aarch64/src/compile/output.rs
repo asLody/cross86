@@ -495,19 +495,19 @@ impl CachedAarch64Output {
             call_returns: output.call_returns.clone(),
             recovery_values: published.map_or_else(
                 || output.recovery_values.clone(),
-                |metadata| metadata.recovery.recovery_values.to_vec(),
+                |metadata| metadata.recovery.recovery_values().to_vec(),
             ),
             flag_recipes: published.map_or_else(
                 || output.flag_recipes.clone(),
-                |metadata| metadata.recovery.flag_recipes.to_vec(),
+                |metadata| metadata.recovery.flag_recipes().to_vec(),
             ),
             recovery_immediates: published.map_or_else(
                 || output.recovery_immediates.clone(),
-                |metadata| metadata.recovery.recovery_immediates.to_vec(),
+                |metadata| metadata.recovery.recovery_immediates().to_vec(),
             ),
             source_map: published.map_or_else(
                 || output.source_map.clone(),
-                |metadata| metadata.recovery.source_map.clone(),
+                |metadata| metadata.recovery.source_map().to_owned_map(),
             ),
             pending_links: output.pending_links.clone(),
             code_version: output.code_version.clone(),

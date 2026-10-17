@@ -4667,6 +4667,40 @@ fn acquire_load_reuses_its_base_and_recovers_both_fault_paths() {
 }
 
 #[test]
+fn published_recovery_tail_keeps_every_section() {
+    let mut output = compile(&[
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0x8b, 0x11, // mov edx,[rcx]
+        0x01, 0x02, // add [rdx],eax
+        0x8b, 0x41, 0x08, // mov eax,[rcx+8]
+    ]);
+    let values = output.recovery_values.clone();
+    let flags = output.flag_recipes.clone();
+    let immediates = output.recovery_immediates.clone();
+    let source_map = output.source_map.clone();
+    let faults = output.faults.clone();
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+
+    Backend::on_code_published(&backend, &mut output, 0x20_0000);
+    let tail = output
+        .published_exceptions
+        .unwrap_or_else(|| panic!("publication must store a recovery tail"))
+        .recovery;
+    assert_eq!(tail.recovery_values(), values.as_slice());
+    assert_eq!(tail.flag_recipes(), flags.as_slice());
+    assert_eq!(tail.recovery_immediates(), immediates.as_slice());
+    assert_eq!(tail.source_map().to_owned_map(), source_map);
+    assert_eq!(tail.faults().len(), faults.len());
+    assert!(!faults.is_empty() && !tail.statepoints().is_empty());
+    assert_eq!(tail.guest_start(), output.guest_base);
+    assert_eq!(tail.guest_end(), output.guest_end);
+}
+
+#[test]
 fn published_fault_recovers_canonical_guest_state() {
     let mut output = compile(&[
         0xb8, 7, 0, 0, 0, // mov eax,7
