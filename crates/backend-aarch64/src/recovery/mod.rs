@@ -229,13 +229,8 @@ impl RecoveryBlock {
             return None;
         }
         let word_offset = u32::try_from(byte_offset / 4).ok()?;
-        let index = self
-            .tail
-            .faults()
-            .partition_point(|fault| fault.word_offset() < word_offset);
-        let fault = *self.tail.faults().get(index)?;
-        (fault.word_offset() == word_offset)
-            .then(|| self.statepoint(fault).map(|point| (fault, point)))?
+        let fault = self.tail.find_fault(word_offset)?;
+        self.statepoint(fault).map(|point| (fault, point))
     }
 
     pub(crate) fn statepoint(&self, fault: RecoveryFault) -> Option<RecoveryStatepoint> {
@@ -263,7 +258,7 @@ impl RecoveryBlock {
         context: &mut GuestContext,
     ) -> Result<FaultSite, RecoveryError> {
         let flags = point
-            .flags(self.tail.flag_recipes())
+            .flags(&self.tail)
             .ok_or(RecoveryError::InvalidMetadata)?;
         RecoveryReader {
             machine,
@@ -367,11 +362,12 @@ impl RecoveryBlock {
         .map_err(|_| RecoveryError::InvalidMetadata)?;
         let body_offset = word_offset.saturating_sub(body_word_offset);
         let point = statepoint_at_or_before(self.tail.statepoints(), body_offset);
-        let flags = point
-            .and_then(|point| point.flags(self.tail.flag_recipes()))
-            .unwrap_or(CompiledFlags::Native {
-                carry_inverted: false,
-            });
+        let flags =
+            point
+                .and_then(|point| point.flags(&self.tail))
+                .unwrap_or(CompiledFlags::Native {
+                    carry_inverted: false,
+                });
         let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
         RecoveryReader {
             machine,
@@ -589,8 +585,8 @@ impl RecoveryStatepoint {
         self.guest.resolve(guest_start)
     }
 
-    fn flags(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
-        self.flags.resolve(recipes)
+    fn flags(self, tail: &RecoveryTail) -> Option<CompiledFlags> {
+        self.flags.resolve_with(|index| tail.flag_recipe(index))
     }
 }
 

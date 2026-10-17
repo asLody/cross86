@@ -417,6 +417,14 @@ impl CompiledFlagRef {
     }
 
     pub fn resolve(self, recipes: &[CompiledFlags]) -> Option<CompiledFlags> {
+        self.resolve_with(|index| recipes.get(index).copied())
+    }
+
+    /// Like `resolve`, taking the unit's recipe at an index from `recipe`.
+    pub fn resolve_with(
+        self,
+        recipe: impl FnOnce(usize) -> Option<CompiledFlags>,
+    ) -> Option<CompiledFlags> {
         if self.0 & Self::NATIVE != 0 {
             let carry_inverted = self.0 & Self::CARRY_INVERTED != 0;
             return Some(if self.0 & Self::NZCV_ONLY != 0 {
@@ -425,12 +433,12 @@ impl CompiledFlagRef {
                 CompiledFlags::Native { carry_inverted }
             });
         }
-        recipes.get((self.0 & Self::RECIPE_MASK) as usize).copied()
+        recipe((self.0 & Self::RECIPE_MASK) as usize)
     }
 }
 
 /// Scalar source read from a signal frame or the compiled spill area.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct RecoveryScalar(u64);
 
@@ -555,7 +563,7 @@ impl RecoveryScalar {
 }
 
 /// Cold-path arithmetic flag computation for one precise statepoint.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum CompiledFlags {
     Native {
         carry_inverted: bool,

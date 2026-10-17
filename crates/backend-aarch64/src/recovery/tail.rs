@@ -1,19 +1,23 @@
 //! A published unit's recovery metadata in one contiguous allocation of an
 //! append-only arena (doc/recovery-metadata-tail.md).
 //!
-//! Each section keeps the element layout `RecoveryMetadata` builds, so the
-//! readers keep their searches; the tail only replaces the `Arc`, the boxed
-//! sections and their process-heap allocations.
+//! Most sections keep the element layout `RecoveryMetadata` builds, so the
+//! readers keep their searches. Faults take 8 instead of 12 bytes when the
+//! unit's offsets fit 16 bits, and flag recipes, which mostly recur across
+//! units, are stored once in a process-wide pool that tails index.
 
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::mem::{align_of, size_of};
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use aarch64_codegen::{
     CompiledFlags, CompiledRecoveryValue, RecoveryImmediate, SourceMapHeader, SourceMapView,
 };
+use hashbrown::HashMap;
+use runtime::sync::SpinMutex;
 
-use super::{CallReturnSite, RecoveryFault, RecoveryMetadata};
+use super::{CallReturnSite, GuestOffset, RecoveryFault, RecoveryFaultKind, RecoveryMetadata};
 
 const FAULTS: usize = 0;
 const STATEPOINTS: usize = 1;
@@ -24,15 +28,18 @@ const CALL_RETURNS: usize = 5;
 const SOURCE_MAP: usize = 6;
 const SECTION_COUNT: usize = 7;
 
+const NARROW_FAULTS: u8 = 1;
+
 // Sections start 8-byte aligned, which every element type accepts.
 const SECTION_ALIGN: usize = 8;
 const _: () = {
     assert!(align_of::<RecoveryFault>() <= SECTION_ALIGN);
+    assert!(align_of::<NarrowFault>() <= SECTION_ALIGN);
     assert!(align_of::<CompiledRecoveryValue>() <= SECTION_ALIGN);
-    assert!(align_of::<CompiledFlags>() <= SECTION_ALIGN);
     assert!(align_of::<RecoveryImmediate>() <= SECTION_ALIGN);
     assert!(align_of::<CallReturnSite>() <= SECTION_ALIGN);
     assert!(align_of::<TailHeader>() <= SECTION_ALIGN);
+    assert!(size_of::<NarrowFault>() == 8);
 };
 
 #[derive(Copy, Clone, Default)]
@@ -51,8 +58,36 @@ struct TailHeader {
     frame_bytes: u32,
     return_byte_offset: u32,
     instruction_count: u16,
+    flags: u8,
     source_map: SourceMapHeader,
     sections: [Section; SECTION_COUNT],
+}
+
+/// A fault whose word and guest offsets fit 16 bits.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct NarrowFault {
+    word_offset: u16,
+    guest: u16,
+    kind: u32,
+}
+
+impl NarrowFault {
+    fn new(fault: RecoveryFault) -> Option<Self> {
+        Some(Self {
+            word_offset: u16::try_from(fault.word_offset).ok()?,
+            guest: u16::try_from(fault.guest.0).ok()?,
+            kind: fault.kind.0,
+        })
+    }
+
+    fn widen(self) -> RecoveryFault {
+        RecoveryFault {
+            word_offset: u32::from(self.word_offset),
+            guest: GuestOffset(u32::from(self.guest)),
+            kind: RecoveryFaultKind(self.kind),
+        }
+    }
 }
 
 /// A published tail. It stays valid while the arena that holds it lives:
@@ -122,8 +157,23 @@ impl RecoveryTail {
         self.header().instruction_count
     }
 
-    pub(crate) fn faults(&self) -> &[RecoveryFault] {
-        self.section(FAULTS)
+    #[cfg(test)]
+    pub(crate) fn fault_count(&self) -> usize {
+        self.header().sections[FAULTS].len as usize
+    }
+
+    /// The fault recorded at exactly `word_offset`.
+    pub(crate) fn find_fault(&self, word_offset: u32) -> Option<RecoveryFault> {
+        let fault = if self.header().flags & NARROW_FAULTS != 0 {
+            let faults = self.section::<NarrowFault>(FAULTS);
+            let index = faults.partition_point(|fault| u32::from(fault.word_offset) < word_offset);
+            faults.get(index)?.widen()
+        } else {
+            let faults = self.section::<RecoveryFault>(FAULTS);
+            let index = faults.partition_point(|fault| fault.word_offset() < word_offset);
+            *faults.get(index)?
+        };
+        (fault.word_offset() == word_offset).then_some(fault)
     }
 
     pub(crate) fn statepoints(&self) -> &[u64] {
@@ -134,8 +184,13 @@ impl RecoveryTail {
         self.section(VALUES)
     }
 
-    pub(crate) fn flag_recipes(&self) -> &[CompiledFlags] {
-        self.section(FLAGS)
+    pub(crate) fn flag_recipe_count(&self) -> usize {
+        self.header().sections[FLAGS].len as usize
+    }
+
+    /// The unit's flag recipe at `index`.
+    pub(crate) fn flag_recipe(&self, index: usize) -> Option<CompiledFlags> {
+        FLAG_RECIPES.get(*self.section::<u32>(FLAGS).get(index)?)
     }
 
     pub(crate) fn recovery_immediates(&self) -> &[RecoveryImmediate] {
@@ -152,6 +207,13 @@ impl RecoveryTail {
 
     /// Copies `metadata` into `arena`.
     pub(crate) fn write(metadata: &RecoveryMetadata, arena: &mut TailArena) -> Option<Self> {
+        let narrow_faults = metadata
+            .faults
+            .iter()
+            .map(|fault| NarrowFault::new(*fault))
+            .collect::<Option<Vec<_>>>();
+        let flag_ids = FLAG_RECIPES.intern(&metadata.flag_recipes)?;
+
         let mut sections = [Section::default(); SECTION_COUNT];
         let mut end = size_of::<TailHeader>();
         let mut place = |index: usize, bytes: usize, len: usize| -> Option<()> {
@@ -163,11 +225,14 @@ impl RecoveryTail {
             end = end.checked_add(bytes)?;
             Some(())
         };
-        place(
-            FAULTS,
-            size_of_val(&*metadata.faults),
-            metadata.faults.len(),
-        )?;
+        match &narrow_faults {
+            Some(faults) => place(FAULTS, size_of_val(faults.as_slice()), faults.len())?,
+            None => place(
+                FAULTS,
+                size_of_val(&*metadata.faults),
+                metadata.faults.len(),
+            )?,
+        }
         place(
             STATEPOINTS,
             size_of_val(&*metadata.statepoints.0),
@@ -178,11 +243,7 @@ impl RecoveryTail {
             size_of_val(&*metadata.recovery_values),
             metadata.recovery_values.len(),
         )?;
-        place(
-            FLAGS,
-            size_of_val(&*metadata.flag_recipes),
-            metadata.flag_recipes.len(),
-        )?;
+        place(FLAGS, size_of_val(flag_ids.as_slice()), flag_ids.len())?;
         place(
             IMMEDIATES,
             size_of_val(&*metadata.recovery_immediates),
@@ -208,13 +269,21 @@ impl RecoveryTail {
                 frame_bytes: metadata.frame_bytes,
                 return_byte_offset: metadata.return_byte_offset,
                 instruction_count: metadata.instruction_count,
+                flags: if narrow_faults.is_some() {
+                    NARROW_FAULTS
+                } else {
+                    0
+                },
                 source_map: metadata.source_map.header(),
                 sections,
             });
-            copy(base, sections[FAULTS], &metadata.faults);
+            match &narrow_faults {
+                Some(faults) => copy(base, sections[FAULTS], faults),
+                None => copy(base, sections[FAULTS], &metadata.faults),
+            }
             copy(base, sections[STATEPOINTS], &metadata.statepoints.0);
             copy(base, sections[VALUES], &metadata.recovery_values);
-            copy(base, sections[FLAGS], &metadata.flag_recipes);
+            copy(base, sections[FLAGS], &flag_ids);
             copy(base, sections[IMMEDIATES], &metadata.recovery_immediates);
             copy(base, sections[CALL_RETURNS], &metadata.call_returns);
             copy(base, sections[SOURCE_MAP], entries);
@@ -236,6 +305,74 @@ unsafe fn copy<T: Copy>(base: NonNull<u8>, section: Section, values: &[T]) {
             base.as_ptr().add(section.offset as usize).cast::<T>(),
             values.len(),
         );
+    }
+}
+
+const POOL_CHUNK_LEN: usize = 4096;
+const POOL_CHUNKS: usize = 4096;
+
+/// Distinct flag recipes of every published unit in the process. Readers
+/// index fixed chunks without locking; a recipe is written before any tail
+/// that names it is published, and never changes or goes away.
+struct FlagRecipePool {
+    chunks: [AtomicPtr<CompiledFlags>; POOL_CHUNKS],
+    writer: SpinMutex<PoolWriter>,
+}
+
+struct PoolWriter {
+    ids: Option<HashMap<CompiledFlags, u32>>,
+    len: u32,
+}
+
+static FLAG_RECIPES: FlagRecipePool = FlagRecipePool {
+    chunks: [const { AtomicPtr::new(ptr::null_mut()) }; POOL_CHUNKS],
+    writer: SpinMutex::new(PoolWriter { ids: None, len: 0 }),
+};
+
+impl FlagRecipePool {
+    fn get(&self, id: u32) -> Option<CompiledFlags> {
+        let id = id as usize;
+        let chunk = self
+            .chunks
+            .get(id / POOL_CHUNK_LEN)?
+            .load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        // SAFETY: `intern` wrote this slot before publishing `id`, and the
+        // chunk lives for the process.
+        Some(unsafe { chunk.add(id % POOL_CHUNK_LEN).read() })
+    }
+
+    /// The pool ids of `recipes`, adding the ones not stored yet.
+    fn intern(&self, recipes: &[CompiledFlags]) -> Option<Vec<u32>> {
+        let mut writer = self.writer.lock();
+        let writer = &mut *writer;
+        let ids = writer.ids.get_or_insert_with(HashMap::new);
+        let mut result = Vec::with_capacity(recipes.len());
+        for recipe in recipes {
+            if let Some(&id) = ids.get(recipe) {
+                result.push(id);
+                continue;
+            }
+            let id = writer.len;
+            let index = id as usize;
+            let slot = self.chunks.get(index / POOL_CHUNK_LEN)?;
+            let mut chunk = slot.load(Ordering::Relaxed);
+            if chunk.is_null() {
+                let storage: Box<[CompiledFlags]> =
+                    vec![*recipe; POOL_CHUNK_LEN].into_boxed_slice();
+                chunk = Box::into_raw(storage).cast::<CompiledFlags>();
+                slot.store(chunk, Ordering::Release);
+            }
+            // SAFETY: the writer lock serializes slot writes; no reader knows
+            // `id` before this returns.
+            unsafe { chunk.add(index % POOL_CHUNK_LEN).write(*recipe) };
+            writer.len = id.checked_add(1)?;
+            ids.insert(*recipe, id);
+            result.push(id);
+        }
+        Some(result)
     }
 }
 

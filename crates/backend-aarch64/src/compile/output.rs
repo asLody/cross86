@@ -499,7 +499,12 @@ impl CachedAarch64Output {
             ),
             flag_recipes: published.map_or_else(
                 || output.flag_recipes.clone(),
-                |metadata| metadata.recovery.flag_recipes().to_vec(),
+                |metadata| {
+                    let tail = metadata.recovery;
+                    (0..tail.flag_recipe_count())
+                        .filter_map(|index| tail.flag_recipe(index))
+                        .collect()
+                },
             ),
             recovery_immediates: published.map_or_else(
                 || output.recovery_immediates.clone(),
