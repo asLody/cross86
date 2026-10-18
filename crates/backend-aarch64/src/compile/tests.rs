@@ -3488,6 +3488,22 @@ fn rdtsc_high_half_does_not_retruncate() {
 }
 
 #[test]
+fn back_to_back_rdtsc_compiles_the_overwritten_read() {
+    let output = compile(&[
+        0x0f, 0x31, // rdtsc
+        0x0f, 0x31, // rdtsc
+        0xc3, // ret
+    ]);
+    let counter_reads = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !0x1f == 0xd53b_e040)
+        .count();
+
+    assert_eq!(counter_reads, 1, "only the surviving timestamp reads the counter");
+}
+
+#[test]
 fn raw_counter_rdtsc_omits_frequency_scaling() {
     let bytes = &[0x0f, 0x31, 0xc3]; // rdtsc; ret
     let compile_tsc = |guest_hz| {
