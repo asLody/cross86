@@ -5,6 +5,10 @@ use core::ptr;
 
 use crate::ntdll;
 
+// Large translation tables should not compete with 32-bit guest allocations.
+const NATIVE_MAPPING_THRESHOLD: usize = 1024 * 1024;
+const NATIVE_MAPPING_TAG: usize = 1;
+
 struct ProcessHeap;
 
 #[global_allocator]
@@ -22,14 +26,27 @@ unsafe impl GlobalAlloc for ProcessHeap {
         else {
             return ptr::null_mut();
         };
-        let raw = ntdll::heap_alloc(size).cast::<u8>();
+        let native_mapping = size >= NATIVE_MAPPING_THRESHOLD;
+        let raw = if native_mapping {
+            ntdll::allocate(size, ntdll::PAGE_READWRITE)
+                .map_or(ptr::null_mut(), |address| address as *mut u8)
+        } else {
+            ntdll::heap_alloc(size)
+        };
         if raw.is_null() {
             return raw;
         }
         let start = unsafe { raw.add(header) };
         let result = ptr::with_exposed_provenance_mut::<u8>(start.addr().next_multiple_of(align));
         unsafe {
-            result.sub(header).cast::<usize>().write(raw.addr());
+            result.sub(header).cast::<usize>().write(
+                raw.addr()
+                    | if native_mapping {
+                        NATIVE_MAPPING_TAG
+                    } else {
+                        0
+                    },
+            );
         }
         result
     }
@@ -39,7 +56,11 @@ unsafe impl GlobalAlloc for ProcessHeap {
             return;
         }
         let raw = unsafe { pointer.sub(size_of::<usize>()).cast::<usize>().read() };
-        unsafe { ntdll::heap_free(ptr::with_exposed_provenance_mut(raw)) }
+        if raw & NATIVE_MAPPING_TAG != 0 {
+            ntdll::free(raw & !NATIVE_MAPPING_TAG);
+        } else {
+            unsafe { ntdll::heap_free(ptr::with_exposed_provenance_mut(raw)) }
+        }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {

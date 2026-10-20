@@ -11,6 +11,7 @@ use crate::abi::{Handle, MemoryBasicInformation, NativeContext, NtStatus, Wow64C
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_RELEASE: u32 = 0x8000;
+const MEM_TOP_DOWN: u32 = 0x10_0000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_READWRITE: u32 = 0x04;
@@ -114,11 +115,19 @@ pub fn allocate(size: usize, protection: u32) -> Option<usize> {
             &mut address,
             0,
             &mut region_size,
-            MEM_RESERVE | MEM_COMMIT,
+            MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
             protection,
         )
     };
-    (status >= 0).then_some(address as usize)
+    if status < 0 {
+        return None;
+    }
+    // Native translation memory must not consume the guest's 32-bit address space.
+    if address as usize <= u32::MAX as usize {
+        free(address as usize);
+        return None;
+    }
+    Some(address as usize)
 }
 
 pub fn allocate_bop() -> Option<usize> {
