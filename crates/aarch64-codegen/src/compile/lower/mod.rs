@@ -141,13 +141,8 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         Opcode::X87Push | Opcode::X87PushConstant | Opcode::X87LoadInteger => 48,
         Opcode::X87CopyPush => 52,
         Opcode::X87BinaryValue | Opcode::X87BinaryInteger | Opcode::X87StoreStack => 64,
-        Opcode::X87CompareStack
-        | Opcode::X87CompareValue
-        | Opcode::X87CompareInteger
-        | Opcode::X87StoreMemory
-        | Opcode::X87StoreInteger
-        | Opcode::X87Unary
-        | Opcode::X87Test => 48,
+        Opcode::X87CompareStack | Opcode::X87CompareValue | Opcode::X87CompareInteger => 56,
+        Opcode::X87StoreMemory | Opcode::X87StoreInteger | Opcode::X87Unary | Opcode::X87Test => 48,
         Opcode::X87ConditionalMove => 64,
         Opcode::X87Stack
             if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {

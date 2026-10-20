@@ -732,10 +732,20 @@ impl LowerCtx<'_, '_, '_> {
             }
             jit!(writer;
                 eor W(work.index()), W(work.index()), #1;
-                mrs X(metadata.index()), S3_3_C4_C4_1;
-                mov W(invalid.index()), #0;
-                msr S3_3_C4_C4_1, X(invalid.index())
+                mrs X(metadata.index()), S3_3_C4_C4_1
             )?;
+            // FCMPE reports unordered for every NaN, so its condition flags
+            // identify invalid without clearing the guest SSE sticky IOC bit.
+            // Quiet comparisons still need the newly raised IOC indication.
+            if kind == FpCompareKind::Quiet {
+                let cleared = writer.pos();
+                writer.emit_word(enc::tbz(0, 0, u32::from(metadata.index()), 0))?;
+                jit!(writer;
+                    bic W(invalid.index()), W(metadata.index()), #1;
+                    msr S3_3_C4_C4_1, X(invalid.index())
+                )?;
+                patch_relocation(writer, cleared, writer.pos(), BranchRelocKind::Tbz14)?;
+            }
             match kind {
                 FpCompareKind::Quiet => jit!(writer; fcmp D(lhs.index()), D(rhs.index()))?,
                 FpCompareKind::Signaling => jit!(writer; fcmpe D(lhs.index()), D(rhs.index()))?,
@@ -743,8 +753,19 @@ impl LowerCtx<'_, '_, '_> {
 
             jit!(writer;
                 mrs X(invalid.index()), S3_3_C4_C4_1;
-                msr S3_3_C4_C4_1, X(metadata.index());
-                ubfx W(invalid.index()), W(invalid.index()), #0, #1;
+                eor X(conditions.index()), X(invalid.index()), X(metadata.index())
+            )?;
+            let restored = writer.pos();
+            writer.emit_word(enc::cbz(1, u32::from(conditions.index()), 0))?;
+            jit!(writer; msr S3_3_C4_C4_1, X(metadata.index()))?;
+            patch_relocation(writer, restored, writer.pos(), BranchRelocKind::Cbz19)?;
+            // EOR and CBZ preserve the comparison flags consumed by CSET below.
+            if kind == FpCompareKind::Signaling {
+                jit!(writer; cset W(invalid.index()), vs)?;
+            } else {
+                jit!(writer; ubfx W(invalid.index()), W(invalid.index()), #0, #1)?;
+            }
+            jit!(writer;
                 cset W(conditions.index()), lt;
                 cset W(metadata.index()), vs;
                 orr W(conditions.index()), W(conditions.index()), W(metadata.index()), lsl #2;
