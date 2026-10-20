@@ -163,32 +163,34 @@ impl ThreadState {
 
     pub fn load(&mut self, source: &Wow64Context) {
         let flags = source.context_flags;
-        if flags & WOW64_CONTEXT_INTEGER != 0 {
+        if flags & WOW64_CONTEXT_INTEGER == WOW64_CONTEXT_INTEGER {
             self.context.gpr[Gpr::Rax.index()] = u64::from(source.eax);
             self.context.gpr[Gpr::Rbx.index()] = u64::from(source.ebx);
             self.context.gpr[Gpr::Rcx.index()] = u64::from(source.ecx);
             self.context.gpr[Gpr::Rdx.index()] = u64::from(source.edx);
             self.context.gpr[Gpr::Rsi.index()] = u64::from(source.esi);
             self.context.gpr[Gpr::Rdi.index()] = u64::from(source.edi);
-            self.context.gpr[Gpr::Rbp.index()] = u64::from(source.ebp);
         }
-        if flags & WOW64_CONTEXT_CONTROL != 0 {
+        if flags & WOW64_CONTEXT_CONTROL == WOW64_CONTEXT_CONTROL {
+            self.context.gpr[Gpr::Rbp.index()] = u64::from(source.ebp);
+            self.context.cs = source.seg_cs as u16;
+            self.context.ss = source.seg_ss as u16;
             self.context.gpr[Gpr::Rsp.index()] = u64::from(source.esp);
             self.context.rip = u64::from(source.eip);
             self.context.set_rflags(u64::from(source.eflags));
         }
-        if flags & WOW64_CONTEXT_SEGMENTS != 0 {
+        if flags & WOW64_CONTEXT_SEGMENTS == WOW64_CONTEXT_SEGMENTS {
             self.context.gs = source.seg_gs as u16;
             self.context.fs = source.seg_fs as u16;
             self.context.es = source.seg_es as u16;
             self.context.ds = source.seg_ds as u16;
-            self.context.cs = source.seg_cs as u16;
-            self.context.ss = source.seg_ss as u16;
             self.context.fs_base = ntdll::wow_teb();
             self.context.gs_base = 0;
             self.context.segment_base_dirty = 0;
         }
-        if flags & (WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS) != 0 {
+        if flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT
+            || flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS
+        {
             unsafe {
                 restore_legacy_state(
                     &mut *self.context,
@@ -203,29 +205,31 @@ impl ThreadState {
 
     pub fn store(&mut self, target: &mut Wow64Context) {
         let flags = target.context_flags;
-        if flags & WOW64_CONTEXT_INTEGER != 0 {
+        if flags & WOW64_CONTEXT_INTEGER == WOW64_CONTEXT_INTEGER {
             target.eax = self.context.gpr[Gpr::Rax.index()] as u32;
             target.ebx = self.context.gpr[Gpr::Rbx.index()] as u32;
             target.ecx = self.context.gpr[Gpr::Rcx.index()] as u32;
             target.edx = self.context.gpr[Gpr::Rdx.index()] as u32;
             target.esi = self.context.gpr[Gpr::Rsi.index()] as u32;
             target.edi = self.context.gpr[Gpr::Rdi.index()] as u32;
-            target.ebp = self.context.gpr[Gpr::Rbp.index()] as u32;
         }
-        if flags & WOW64_CONTEXT_CONTROL != 0 {
+        if flags & WOW64_CONTEXT_CONTROL == WOW64_CONTEXT_CONTROL {
+            target.ebp = self.context.gpr[Gpr::Rbp.index()] as u32;
+            target.seg_cs = u32::from(self.context.cs);
+            target.seg_ss = u32::from(self.context.ss);
             target.esp = self.context.gpr[Gpr::Rsp.index()] as u32;
             target.eip = self.context.rip as u32;
             target.eflags = self.context.reconstruct_rflags() as u32;
         }
-        if flags & WOW64_CONTEXT_SEGMENTS != 0 {
+        if flags & WOW64_CONTEXT_SEGMENTS == WOW64_CONTEXT_SEGMENTS {
             target.seg_gs = u32::from(self.context.gs);
             target.seg_fs = u32::from(self.context.fs);
             target.seg_es = u32::from(self.context.es);
             target.seg_ds = u32::from(self.context.ds);
-            target.seg_cs = u32::from(self.context.cs);
-            target.seg_ss = u32::from(self.context.ss);
         }
-        if flags & (WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS) != 0 {
+        if flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT
+            || flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS
+        {
             unsafe {
                 save_legacy_state(
                     &mut *self.context,
