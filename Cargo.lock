@@ -797,6 +797,7 @@ name = "windows-aarch64"
 version = "0.1.0"
 dependencies = [
  "backend-aarch64",
+ "translator-config",
 ]
 
 [[package]]

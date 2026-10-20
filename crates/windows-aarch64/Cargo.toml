@@ -9,5 +9,7 @@ publish.workspace = true
 [dependencies]
 backend-aarch64 = { path = "../backend-aarch64" }
 
+translator-config = { path = "../translator-config" }
+
 [lints]
 workspace = true

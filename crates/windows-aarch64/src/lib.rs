@@ -1,6 +1,10 @@
 #![no_std]
 
-//! Native AArch64 capability discovery shared by Windows frontends.
+//! Native AArch64 capability discovery and configuration I/O for Windows frontends.
+
+extern crate alloc;
+
+pub mod config;
 
 use core::ffi::c_void;
 use core::ptr;
