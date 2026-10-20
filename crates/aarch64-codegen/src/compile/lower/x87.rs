@@ -1,16 +1,17 @@
 use aarch64_asm::{BranchRelocKind, CodeWriter, enc, jit, patch_relocation};
 use aarch64_ir::{
-    AccessSize, FpCompareKind, MmxRegister, Type, ValueId, X87BinaryKind, X87BinaryOp,
-    X87CompareOp, X87CompareValueOp, X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp,
-    X87PopCount, X87StackAction, X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
+    AccessSize, Alignment, FaultMode, FpCompareKind, MemoryAccess, MemoryOrder, MmxRegister,
+    RestartMode, Type, ValueId, X87BinaryKind, X87BinaryOp, X87CompareOp, X87CompareValueOp,
+    X87ComplexOp, X87Constant, X87FloatStoreOp, X87IntegerStoreOp, X87PopCount, X87StackAction,
+    X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 
 use super::call::{ContextHelperArgument as HelperArgument, emit_context_helper};
 use super::integer::{Width, emit_constant};
 use super::{CompileError, Emitter, LowerCtx, Scratch};
 use crate::{
-    CallClobbers, CompiledFault, CompiledFaultKind, Gpr, GprClass, HelperBinding, RegisterSet,
-    StateBinding, StateBindings, VectorRegister, X87Helper, X87StateBinding,
+    CallClobbers, CompiledFault, CompiledFaultKind, Gpr, GprClass, HelperBinding, MemoryAccessKind,
+    RegisterSet, StateBinding, StateBindings, VectorRegister, X87Helper, X87StateBinding,
 };
 
 #[derive(Copy, Clone)]
@@ -971,6 +972,174 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
+    fn try_x87_store_f32_native(
+        &mut self,
+        layout: X87StateBinding,
+        helper: HelperBinding,
+        address: Gpr,
+        pop_count: X87PopCount,
+    ) -> Result<bool, CompileError> {
+        let [
+            Some(metadata),
+            Some(index),
+            Some(work),
+            Some(flags),
+            Some(fpsr),
+        ] = core::array::from_fn(|_| self.scratch.try_take())
+        else {
+            return Ok(false);
+        };
+        let [Some(value), Some(converted)] =
+            core::array::from_fn(|_| self.vector_scratch.try_take())
+        else {
+            return Ok(false);
+        };
+        let state = self.emitter.config.state_base;
+        let call_clobbers = self.emitter.config.call_clobbers();
+        let metadata_offset = i64::from(layout.metadata().get());
+        let stack_offset = i64::from(layout.stack().get());
+        let control_offset = i64::from(layout.control().get());
+        let status_offset = i64::from(layout.status().get());
+        let writer = &mut self.emitter.writer;
+        jit!(writer;
+            mrs X(flags.index()), S3_3_C4_C2_0;
+            ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+            and W(index.index()), W(metadata.index()), #7;
+            lsr W(work.index()), W(metadata.index()), W(index.index())
+        )?;
+        let empty = writer.pos();
+        writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
+        let precise = writer.pos();
+        writer.emit_word(enc::tbnz(0, 16, u32::from(work.index()), 0))?;
+        // Other rounding modes, unmasked exceptions and precise sidecars retain
+        // the software path. The common case must produce the same status bits.
+        jit!(writer;
+            ldrh W(work.index()), [X(state.index()), #control_offset];
+            mov W(fpsr.index()), #0xc3f;
+            and W(work.index()), W(work.index()), W(fpsr.index());
+            cmp W(work.index()), #0x3f
+        )?;
+        let fcw = writer.pos();
+        jit!(writer; b.ne 0_i64)?;
+        jit!(writer;
+            add X(work.index()), X(state.index()), #stack_offset;
+            ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
+            fmov X(work.index()), D(value.index());
+            lsl X(work.index()), X(work.index()), #1
+        )?;
+        let zero = writer.pos();
+        writer.emit_word(enc::cbz(1, u32::from(work.index()), 0))?;
+        // Keep both the input and output normal, independent of flush-to-zero
+        // and alternative NaN handling in the guest's SSE control register.
+        jit!(writer;
+            lsr X(work.index()), X(work.index()), #53;
+            sub W(work.index()), W(work.index()), #0x381;
+            cmp W(work.index()), #0xfc
+        )?;
+        let range = writer.pos();
+        jit!(writer; b.hi 0_i64)?;
+        patch_relocation(writer, zero, writer.pos(), BranchRelocKind::Cbz19)?;
+        jit!(writer;
+            fmov X(work.index()), D(value.index());
+            and W(fpsr.index()), W(work.index()), #0x1fffffff
+        )?;
+        let exact = writer.pos();
+        writer.emit_word(enc::cbz(0, u32::from(fpsr.index()), 0))?;
+        // Rebias the truncated binary64 bits, then round its discarded 29 bits
+        // to nearest-even. Keeping inexact conversions in integer registers
+        // leaves the SSE FPSR untouched, independent of the host rounding mode.
+        jit!(writer; lsr X(index.index()), X(work.index()), #29)?;
+        emit_constant(writer, Width::W32, fpsr, 0x40000000)?;
+        jit!(writer;
+            add W(index.index()), W(index.index()), W(fpsr.index());
+            lsr X(fpsr.index()), X(work.index()), #63;
+            bfi W(index.index()), W(fpsr.index()), #31, #1;
+            and W(fpsr.index()), W(work.index()), #0x1fffffff;
+            and W(work.index()), W(index.index()), #1;
+            add W(work.index()), W(work.index()), W(fpsr.index())
+        )?;
+        emit_constant(writer, Width::W32, fpsr, 0x0fffffff)?;
+        jit!(writer;
+            add W(work.index()), W(work.index()), W(fpsr.index());
+            lsr W(work.index()), W(work.index()), #29;
+            add W(index.index()), W(index.index()), W(work.index());
+            lsl W(work.index()), W(work.index()), #9;
+            orr W(work.index()), W(work.index()), #0x20
+        )?;
+        let converted_value = writer.pos();
+        writer.emit_word(enc::b(0))?;
+        patch_relocation(writer, exact, writer.pos(), BranchRelocKind::Cbz19)?;
+        // Exact finite conversions, including signed zero, cannot raise an
+        // exception or depend on FPCR rounding, so need no FPSR transaction.
+        jit!(writer;
+            fcvt S(converted.index()), D(value.index());
+            fmov W(index.index()), S(converted.index());
+            mov W(work.index()), #0
+        )?;
+        patch_relocation(writer, converted_value, writer.pos(), BranchRelocKind::B26)?;
+        jit!(writer;
+            msr S3_3_C4_C2_0, X(flags.index());
+            dmb #0xb
+        )?;
+        let fault = u32::try_from(writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
+        jit!(writer; str W(index.index()), [X(address.index())])?;
+        let access = MemoryAccess::temporal(
+            AccessSize::Dword,
+            Alignment::Unknown,
+            MemoryOrder::Barriered,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        // Publish a recoverable store before committing TOP or x87 status.
+        self.record_memory(fault, MemoryAccessKind::Store, access)?;
+        let writer = &mut self.emitter.writer;
+        jit!(writer;
+            ldrh W(index.index()), [X(state.index()), #status_offset];
+            mov W(fpsr.index()), #0x8280;
+            bic W(index.index()), W(index.index()), W(fpsr.index());
+            bic W(index.index()), W(index.index()), #0x3800;
+            and W(fpsr.index()), W(metadata.index()), #7;
+            lsl W(fpsr.index()), W(fpsr.index()), #11;
+            orr W(index.index()), W(index.index()), W(fpsr.index());
+            orr W(index.index()), W(index.index()), W(work.index());
+            strh W(index.index()), [X(state.index()), #status_offset]
+        )?;
+        if pop_count != X87PopCount::None {
+            emit_pop(
+                writer,
+                state,
+                layout,
+                pop_count,
+                PopRegisters {
+                    metadata,
+                    work: index,
+                },
+            )?;
+        }
+        let done = writer.pos();
+        writer.emit_word(enc::b(0))?;
+        let cold = writer.pos();
+        for (branch, kind) in [
+            (empty, BranchRelocKind::Tbz14),
+            (precise, BranchRelocKind::Tbz14),
+            (fcw, BranchRelocKind::BCond19),
+            (range, BranchRelocKind::BCond19),
+        ] {
+            patch_relocation(writer, branch, cold, kind)?;
+        }
+        jit!(writer; msr S3_3_C4_C2_0, X(flags.index()))?;
+        emit_x87_helper(
+            writer,
+            call_clobbers,
+            state,
+            helper,
+            [Some(HelperArgument::Register(address)), None],
+        )?;
+        patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
+        Ok(true)
+    }
+
     pub(super) fn x87_store_memory<B: StateBindings>(
         &mut self,
         bindings: &B,
@@ -994,6 +1163,11 @@ impl LowerCtx<'_, '_, '_> {
         };
         let address = self.input(address, width)?;
         if operation.size() == AccessSize::Dword {
+            if !self.emitter.config.preserves_extended_x87()
+                && self.try_x87_store_f32_native(layout, helper, address, pop_count)?
+            {
+                return Ok(());
+            }
             let state = self.emitter.config.state_base;
             return emit_x87_helper(
                 self.writer(),

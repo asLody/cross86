@@ -1561,6 +1561,34 @@ fn double_precision_x87_omits_extended_sidecars() {
 }
 
 #[test]
+fn double_precision_f32_store_has_a_recoverable_native_store() {
+    let bytes = &[0xd9, 0xe8, 0xd9, 0x18, 0xc3]; // fld1; fstp dword [rax]; ret
+    let extended = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    let double = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        TranslationOptions {
+            x87_precision: X87Precision::Double,
+            ..TranslationOptions::default()
+        },
+    );
+    let memory_faults = |output: &super::output::Aarch64CompileOutput| {
+        output
+            .faults
+            .iter()
+            .filter(|fault| matches!(fault.kind(), CompiledFaultKind::Memory(_)))
+            .count()
+    };
+    assert_eq!(memory_faults(&double), memory_faults(&extended) + 1);
+}
+
+#[test]
 fn interrupt_poll_is_emitted_at_the_primary_entry() {
     let output = compile_with(
         &[0x90, 0xc3],
