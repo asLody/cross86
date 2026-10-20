@@ -128,7 +128,7 @@ impl Process {
 fn translation_options() -> TranslationOptions {
     let options = TranslationOptions {
         runtime_capabilities: backend_aarch64::RuntimeCapabilities {
-            dynamic_unaligned_tso_patches: false,
+            dynamic_unaligned_tso_patches: true,
             interrupt_polling: true,
             ..backend_aarch64::RuntimeCapabilities::default()
         },
