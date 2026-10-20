@@ -30,5 +30,32 @@ int main(void)
         return 3;
 
     VirtualFree(code, 0, MEM_RELEASE);
+
+    /* Executable copy-on-write views must remain valid code and write targets. */
+    {
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL,
+                                            PAGE_EXECUTE_READWRITE, 0, 4096, NULL);
+        MEMORY_BASIC_INFORMATION info;
+
+        if (!mapping)
+            return 4;
+        code = MapViewOfFile(mapping, FILE_MAP_COPY | FILE_MAP_EXECUTE, 0, 0, 4096);
+        if (!code)
+            return 5;
+        if (!VirtualQuery(code, &info, sizeof(info)) ||
+            (info.Protect & 0xff) != PAGE_EXECUTE_WRITECOPY)
+            return 6;
+        operation = (int (*)(void))code;
+        write_return(code, 33);
+        FlushInstructionCache(GetCurrentProcess(), code, 6);
+        if (operation() != 33)
+            return 7;
+        write_return(code, 44);
+        FlushInstructionCache(GetCurrentProcess(), code, 6);
+        if (operation() != 44)
+            return 8;
+        UnmapViewOfFile(code);
+        CloseHandle(mapping);
+    }
     return 73;
 }

@@ -14,13 +14,17 @@ pub const MEM_RELEASE: u32 = 0x8000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_WRITECOPY: u32 = 0x08;
 pub const PAGE_EXECUTE: u32 = 0x10;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_GUARD: u32 = 0x100;
 
 const CURRENT_PROCESS: Handle = usize::MAX as Handle;
 const CURRENT_THREAD: Handle = (usize::MAX - 1) as Handle;
 const MEMORY_BASIC_INFORMATION: u32 = 0;
+const STATUS_INVALID_PAGE_PROTECTION: NtStatus = 0xc000_0045_u32 as i32;
 const PROCESS_FEX_HARDWARE_TSO: u32 = 2000;
 
 type UnixCallDispatcher = unsafe extern "C" fn(u64, u32, *mut c_void) -> u64;
@@ -337,7 +341,19 @@ pub fn smc_platform() -> SmcPlatform {
             } else {
                 PAGE_READWRITE
             };
-            protect(address, size, protection).is_ok()
+            let result = protect(address, size, protection).or_else(|status| {
+                if status != STATUS_INVALID_PAGE_PROTECTION {
+                    return Err(status);
+                }
+                // Copy-on-write section views reject a shared-writable protection.
+                let copy = if perms.contains(MemoryPerms::EXEC) {
+                    PAGE_EXECUTE_WRITECOPY
+                } else {
+                    PAGE_WRITECOPY
+                };
+                protect(address, size, copy)
+            });
+            result.is_ok()
         },
     }
 }

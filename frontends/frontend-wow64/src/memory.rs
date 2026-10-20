@@ -9,7 +9,6 @@ use runtime::memory::{
 use crate::ntdll;
 
 const MEM_COMMIT: u32 = 0x1000;
-const PAGE_GUARD: u32 = 0x100;
 const PAGE_NOCACHE: u32 = 0x200;
 const PAGE_WRITECOMBINE: u32 = 0x400;
 
@@ -74,6 +73,9 @@ impl Frontend for Wow64Frontend {
         if info.state != MEM_COMMIT {
             return Err(FrontendMemoryError::Unmapped);
         }
+        if info.protect & ntdll::PAGE_GUARD != 0 {
+            return Ok(MemoryPerms::empty());
+        }
         Ok(memory_perms(info.protect))
     }
 
@@ -103,13 +105,15 @@ impl Frontend for Wow64Frontend {
 }
 
 pub fn memory_perms(protection: u32) -> MemoryPerms {
-    let protection = protection & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    let protection = protection & !(ntdll::PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
     match protection {
         ntdll::PAGE_READONLY => MemoryPerms::READ,
-        ntdll::PAGE_READWRITE => MemoryPerms::READ | MemoryPerms::WRITE,
+        ntdll::PAGE_READWRITE | ntdll::PAGE_WRITECOPY => MemoryPerms::READ | MemoryPerms::WRITE,
         ntdll::PAGE_EXECUTE => MemoryPerms::EXEC,
         ntdll::PAGE_EXECUTE_READ => MemoryPerms::READ | MemoryPerms::EXEC,
-        ntdll::PAGE_EXECUTE_READWRITE => MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC,
+        ntdll::PAGE_EXECUTE_READWRITE | ntdll::PAGE_EXECUTE_WRITECOPY => {
+            MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC
+        }
         _ => MemoryPerms::default(),
     }
 }
