@@ -270,7 +270,8 @@ static inline uint32_t cross86_shiftRightJam32(uint32_t value, uint_fast16_t dis
 }
 
 static inline uint32_t cross86_roundPackToF32_bits(
-    struct softfloat_state *state, bool sign, int_fast16_t exp, uint_fast32_t sig) {
+    struct softfloat_state *state, bool sign, int_fast16_t exp, uint_fast32_t sig,
+    uint8_t *c1) {
     uint_fast8_t roundingMode = state->roundingMode;
     bool roundNearEven = roundingMode == softfloat_round_near_even;
     uint_fast8_t roundIncrement = 0x40;
@@ -293,15 +294,19 @@ static inline uint32_t cross86_roundPackToF32_bits(
             }
         } else if ((0xFD < exp) || (UINT32_C(0x80000000) <= sig + roundIncrement)) {
             softfloat_raiseFlags(state, softfloat_flag_overflow | softfloat_flag_inexact);
+            *c1 = roundIncrement != 0;
             return packToF32UI(sign, 0xFF, 0) - !roundIncrement;
         }
     }
 
+    uint_fast32_t truncated = sig >> 7;
     sig = (sig + roundIncrement) >> 7;
     if (roundBits) {
         state->exceptionFlags |= softfloat_flag_inexact;
     }
     sig &= ~(uint_fast32_t)(!(roundBits ^ 0x40) & roundNearEven);
+    // C1 records an increase in magnitude, including ties-to-even and subnormals.
+    *c1 = roundBits && sig > truncated;
     if (!sig) {
         exp = 0;
     }
@@ -309,7 +314,7 @@ static inline uint32_t cross86_roundPackToF32_bits(
 }
 
 static inline uint32_t cross86_f32_bits_from_ext80_with_state(
-    extFloat80_t value, struct softfloat_state *state) {
+    extFloat80_t value, struct softfloat_state *state, uint8_t *c1) {
     union { struct extFloat80M s; extFloat80_t f; } uA;
     uint_fast16_t uiA64;
     uint_fast64_t uiA0;
@@ -343,33 +348,15 @@ static inline uint32_t cross86_f32_bits_from_ext80_with_state(
     if (sizeof(int_fast16_t) < sizeof(int_fast32_t) && exp < -0x1000) {
         exp = -0x1000;
     }
-    return cross86_roundPackToF32_bits(state, sign, exp, sig32);
-}
-
-static uint8_t cross86_c1_from_f32_bounds(extFloat80_t value, uint16_t fcw, uint32_t actual_bits) {
-    struct softfloat_state low_state = cross86_state_from_fcw(fcw, false);
-    low_state.roundingMode = softfloat_round_min;
-    uint32_t low = cross86_f32_bits_from_ext80_with_state(value, &low_state);
-
-    struct softfloat_state high_state = cross86_state_from_fcw(fcw, false);
-    high_state.roundingMode = softfloat_round_max;
-    uint32_t high = cross86_f32_bits_from_ext80_with_state(value, &high_state);
-
-    bool sign = value.signExp >> 15;
-    uint32_t away = sign ? low : high;
-    return (low != high && actual_bits == away) ? 1 : 0;
+    return cross86_roundPackToF32_bits(state, sign, exp, sig32, c1);
 }
 
 static inline uint32_t cross86_f32_bits_from_ext80(
     extFloat80_t value, uint16_t fcw, uint8_t *exception_flags, uint8_t *c1) {
     struct softfloat_state state = cross86_state_from_fcw(fcw, false);
-    uint32_t out = cross86_f32_bits_from_ext80_with_state(value, &state);
-    *exception_flags = state.exceptionFlags;
     *c1 = 0;
-    if ((state.exceptionFlags & softfloat_flag_inexact) &&
-        !(state.exceptionFlags & softfloat_flag_invalid)) {
-        *c1 = cross86_c1_from_f32_bounds(value, fcw, out);
-    }
+    uint32_t out = cross86_f32_bits_from_ext80_with_state(value, &state, c1);
+    *exception_flags = state.exceptionFlags;
     return out;
 }
 
