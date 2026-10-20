@@ -49,7 +49,7 @@ impl CallFrame {
             _ => unreachable!("native helpers return at most two GPR values"),
         };
 
-        15 + paired_transfer_words(clobbers.gprs.len())
+        21 + paired_transfer_words(clobbers.gprs.len())
             + paired_transfer_words(clobbers.vectors.len())
             + result_moves
     }
@@ -91,7 +91,7 @@ impl CallFrame {
 
     pub(super) fn invoke(
         self,
-        writer: &mut CodeWriter<'_>,
+        mut writer: &mut CodeWriter<'_>,
         target: u8,
         results: &[CallResult],
     ) -> Result<(), CompileError> {
@@ -112,23 +112,49 @@ impl CallFrame {
             1,
             u32::from(work.index()),
             31,
-            self.nzcv_offset / 8,
-        ))?;
-        writer.emit_word(enc::msr(NZCV, u32::from(work.index())))?;
-        writer.emit_word(enc::ldr_uoff(
-            1,
-            u32::from(work.index()),
-            31,
             self.fpcr_offset / 8,
         ))?;
-        writer.emit_word(enc::msr(FPCR, u32::from(work.index())))?;
+        // Rewriting FPCR can serialize execution even when the value is unchanged.
+        // Compare before restoring NZCV so the helper cannot change guest flags.
+        let current =
+            self.clobbers.gprs.iter().find(|register| {
+                *register != work && result_registers & (1 << register.index()) == 0
+            });
+        if let Some(current) = current {
+            jit!(writer;
+                mrs X(current.index()), S3_3_C4_C4_0;
+                cmp X(current.index()), X(work.index());
+                b.eq >restored;
+                msr S3_3_C4_C4_0, X(work.index());
+                restored:
+            )?;
+        } else {
+            writer.emit_word(enc::msr(FPCR, u32::from(work.index())))?;
+        }
         writer.emit_word(enc::ldr_uoff(
             1,
             u32::from(work.index()),
             31,
             self.fpsr_offset / 8,
         ))?;
-        writer.emit_word(enc::msr(FPSR, u32::from(work.index())))?;
+        if let Some(current) = current {
+            jit!(writer;
+                mrs X(current.index()), S3_3_C4_C4_1;
+                cmp X(current.index()), X(work.index());
+                b.eq >restored;
+                msr S3_3_C4_C4_1, X(work.index());
+                restored:
+            )?;
+        } else {
+            writer.emit_word(enc::msr(FPSR, u32::from(work.index())))?;
+        }
+        writer.emit_word(enc::ldr_uoff(
+            1,
+            u32::from(work.index()),
+            31,
+            self.nzcv_offset / 8,
+        ))?;
+        writer.emit_word(enc::msr(NZCV, u32::from(work.index())))?;
 
         restore_vectors(writer, self.clobbers.vectors, self.vector_offset)?;
         restore_gprs(writer, self.clobbers.gprs, result_registers)?;
