@@ -64,14 +64,14 @@ pub extern "C" fn __wine_get_unix_opcode() -> *mut c_void {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_wow64_simulate(entry_context: *mut NativeContext) {
-    thread::set_entry_context(entry_context);
+    let _entry_context = thread::enter_context(entry_context);
     let Some(state) = thread::current() else {
         return;
     };
     let Some(cpu_area) = ntdll::current_cpu_area() else {
         return;
     };
-    state.simulate(cpu_area);
+    state.simulate(cpu_area, entry_context);
 }
 
 #[unsafe(no_mangle)]

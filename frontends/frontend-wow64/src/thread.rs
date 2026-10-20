@@ -244,7 +244,7 @@ impl ThreadState {
         }
     }
 
-    pub fn simulate(&mut self, cpu_area: &mut Wow64Context) {
+    pub fn simulate(&mut self, cpu_area: &mut Wow64Context, entry: *mut NativeContext) {
         self.load(cpu_area);
         unsafe {
             write_tls(
@@ -253,6 +253,9 @@ impl ThreadState {
             );
         }
         loop {
+            // Native SEH can unwind a nested callback without running its Rust
+            // guard. Rebind the still-active frame before translated execution.
+            set_entry_context(entry);
             let code_write_retry = self.runner.code_write_retry_pending();
             let trap_flag_single_step = self.context.rflags_system & RFLAGS_TF != 0;
             let execution = if code_write_retry {
@@ -272,6 +275,7 @@ impl ThreadState {
                 break;
             }
         }
+        set_entry_context(entry);
         cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
         self.store(cpu_area);
         if self.context.runtime.fault.is_generated() {
@@ -345,10 +349,14 @@ impl ThreadState {
                     return false;
                 };
                 self.context.rip = exit.rip;
+                // The engine consumes the exit record before returning. Exception
+                // delivery still needs its fault address and trap arguments.
+                self.context.runtime.exit = exit;
                 self.context.runtime.fault = fault;
                 false
             }
             Some(ExitTag::WriteFault) => {
+                self.context.runtime.exit = exit;
                 if self.runner.handle_smc_fault(exit.arg0) {
                     self.context.runtime.fault = Default::default();
                     true
@@ -502,6 +510,24 @@ pub fn suspend(target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtSta
             status
         })
         .unwrap_or_else(|| ntdll::suspend_thread(target, count))
+}
+
+pub struct EntryContextGuard {
+    previous: *mut NativeContext,
+}
+
+impl Drop for EntryContextGuard {
+    fn drop(&mut self) {
+        set_entry_context(self.previous);
+    }
+}
+
+/// Keep the enclosing simulation frame across reentrant Wine callbacks.
+#[must_use]
+pub fn enter_context(context: *mut NativeContext) -> EntryContextGuard {
+    let previous = entry_context();
+    set_entry_context(context);
+    EntryContextGuard { previous }
 }
 
 pub fn set_entry_context(context: *mut NativeContext) {
