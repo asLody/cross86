@@ -363,6 +363,7 @@ dependencies = [
  "backend-aarch64",
  "runtime",
  "spin 0.10.0",
+ "translator-config",
  "windows-aarch64",
 ]
 

@@ -106,6 +106,35 @@ pub fn terminate_process(status: u32) -> ! {
     }
 }
 
+pub fn debug_print(message: &str) {
+    let module = ntdll_module();
+    let output = if module.is_null() {
+        ptr::null_mut()
+    } else {
+        unsafe { RtlFindExportedRoutineByName(module, c"__wine_dbg_output".as_ptr()) }
+    };
+    if !output.is_null() {
+        let output: unsafe extern "C" fn(*const u8) -> i32 =
+            unsafe { core::mem::transmute(output) };
+        let mut line = alloc::format!("cross86: {message}\n").into_bytes();
+        // Keep the native output call terminated even if an error contains NUL.
+        for byte in &mut line {
+            if *byte == 0 {
+                *byte = b'?';
+            }
+        }
+        line.push(0);
+        unsafe {
+            output(line.as_ptr());
+        }
+    } else {
+        let length = message.len().min(i32::MAX as usize) as i32;
+        unsafe {
+            DbgPrint(c"cross86: %.*s\n".as_ptr(), length, message.as_ptr());
+        }
+    }
+}
+
 pub fn allocate(size: usize, protection: u32) -> Option<usize> {
     let mut address = ptr::null_mut();
     let mut region_size = size;
@@ -420,6 +449,7 @@ fn unicode_name_eq(name: &UnicodeString, expected: &[u8]) -> bool {
 }
 
 unsafe extern "system" {
+    fn DbgPrint(format: *const c_char, ...) -> i32;
     fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
     fn RtlFreeHeap(heap: *mut c_void, flags: u32, address: *mut c_void) -> u8;
     fn NtTerminateProcess(process: Handle, status: NtStatus) -> NtStatus;

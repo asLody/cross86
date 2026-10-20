@@ -13,6 +13,7 @@ if [[ ! -x "$cc" ]]; then
 fi
 
 mkdir -p "$out"
+"$cc" "$guest/config.c" -O2 -o "$out/config.exe"
 "$cc" "$guest/hello.c" -O2 -o "$out/hello.exe"
 "$cc" "$guest/thread-context.c" -O2 -o "$out/thread-context.exe"
 "$cc" "$guest/exception.c" "$guest/exception.S" -O2 -o "$out/exception.exe"

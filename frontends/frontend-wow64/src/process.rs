@@ -2,11 +2,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use backend_aarch64::Aarch64Backend;
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
-use backend_aarch64::{Aarch64Backend, SoftwareInterruptAbi, TranslationOptions, TscClock};
-use runtime::code::{CodeHeap, CodeHeapConfig};
+use runtime::Engine;
+use runtime::code::CodeHeap;
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
-use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 
 use crate::cpu::{ProcessorInfo, host_features};
@@ -40,16 +40,19 @@ pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
         let features = host_features();
         let platform = ntdll::code_heap_platform();
-        let options = translation_options();
+        let resolved = crate::config::resolve().unwrap_or_else(|error| {
+            ntdll::debug_print(&alloc::format!("WOW64 configuration error: {error}"));
+            ntdll::terminate_process(0xe086_0001)
+        });
+        let config = resolved.config;
+        let options = config.translation;
         let backend = Arc::new(Aarch64Backend::new(features, options, platform));
-        let code_heap = CodeHeap::new(CodeHeapConfig::default(), platform);
+        let code_heap = CodeHeap::new(config.code_heap, platform);
         let domain = CacheDomain::new(EnvironmentId::from_tag(*b"WOW4"), GuestMode::X86, 0, 0);
         let mut engine = Engine::new(
             Arc::clone(&backend),
             Wow64Frontend,
-            EngineConfig::default()
-                .with_domain(domain)
-                .with_smc_platform(ntdll::smc_platform()),
+            config.engine.with_domain(domain),
             code_heap,
         );
         engine.set_cpuid_helper(cross86_cpuid_helper);
@@ -61,7 +64,7 @@ pub fn initialize() -> &'static Process {
         }
         ntdll::flush_instruction_cache(bop, 4);
 
-        let cpuid = CpuidTable::new(features, 1, TscClock::raw());
+        let cpuid = CpuidTable::new(features, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         Process {
             backend,
@@ -123,21 +126,4 @@ impl Process {
     pub fn accepting_threads(&self) -> bool {
         !self.terminating.load(Ordering::Acquire)
     }
-}
-
-fn translation_options() -> TranslationOptions {
-    let options = TranslationOptions {
-        runtime_capabilities: backend_aarch64::RuntimeCapabilities {
-            dynamic_unaligned_tso_patches: true,
-            interrupt_polling: true,
-            ..backend_aarch64::RuntimeCapabilities::default()
-        },
-        guest_abi: backend_aarch64::GuestAbiOptions {
-            software_interrupt: SoftwareInterruptAbi::Windows,
-            ..backend_aarch64::GuestAbiOptions::default()
-        },
-        ..TranslationOptions::default()
-    };
-    let hardware_tso = options.use_hardware_tso && ntdll::enable_hardware_tso();
-    options.with_hardware_tso_enabled(hardware_tso)
 }
