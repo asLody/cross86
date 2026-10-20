@@ -23,7 +23,7 @@ if [[ ! -d "$prefix/drive_c" ]]; then
 fi
 
 failed=0
-for item in hello:42 thread-context:71 exception:72 smc:73 processor:74 features:75 tf:76; do
+for item in hello:42 thread-context:71 exception:72 smc:73 smc-race:77 processor:74 features:75 tf:76; do
   name="${item%%:*}"
   expected="${item##*:}"
   set +e

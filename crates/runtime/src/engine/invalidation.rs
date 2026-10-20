@@ -109,6 +109,19 @@ where
         removed
     }
 
+    /// Query guest permissions without exposing temporary SMC write guards.
+    pub fn query_memory_perms(
+        &self,
+        guest_addr: u64,
+    ) -> Result<crate::backend::MemoryPerms, crate::backend::FrontendMemoryError> {
+        if let Some(tracker) = &self.smc_tracker {
+            return tracker
+                .lock()
+                .guest_memory_perms(&self.frontend, guest_addr);
+        }
+        self.frontend.query_memory_perms(guest_addr)
+    }
+
     pub fn handle_smc_fault(&self, fault_addr: u64) -> Option<SmcFaultResult> {
         let tracker = self.smc_tracker.as_ref()?;
         self.invalidate_smc_fault_and_then(

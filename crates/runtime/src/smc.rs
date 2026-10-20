@@ -2,7 +2,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashMap;
 
-use crate::backend::{Frontend, MemoryPerms};
+use crate::backend::{Frontend, FrontendMemoryError, MemoryPerms};
 use crate::block::GuestRange;
 
 const GUARDED_WRITE_FAULTS: u16 = 16;
@@ -345,6 +345,26 @@ impl SmcTracker {
         self.pages
             .get(&page)
             .is_some_and(|rec| rec.perms.contains(MemoryPerms::WRITE))
+    }
+
+    /// Recover guest permissions hidden by this tracker's temporary write guard.
+    /// The caller keeps the tracker locked across the host permission query so
+    /// re-protection and retirement cannot split the two observations.
+    pub(crate) fn guest_memory_perms(
+        &self,
+        frontend: &dyn Frontend,
+        guest_addr: u64,
+    ) -> Result<MemoryPerms, FrontendMemoryError> {
+        let current = frontend.query_memory_perms(guest_addr)?;
+        let page = guest_addr & !(self.page_size() - 1);
+        if let Some(record) = self.pages.get(&page)
+            && record.state == CodePageState::Stable
+            && record.perms.contains(MemoryPerms::WRITE)
+            && current == (record.perms & (MemoryPerms::READ | MemoryPerms::EXEC))
+        {
+            return Ok(record.perms);
+        }
+        Ok(current)
     }
 
     pub fn write_fault_ranges(&self, fault_addr: u64) -> Vec<GuestRange> {
@@ -718,6 +738,58 @@ mod tests {
             protect_page: mock_protect,
             restore_page: mock_restore,
         }
+    }
+
+    #[test]
+    fn permission_query_keeps_a_reprotected_page_writable_to_the_guest() {
+        let writable = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC,
+        };
+        let readonly = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::EXEC,
+        };
+        let guarded = TestFrontend {
+            perms: MemoryPerms::empty(),
+        };
+        let mut tracker = SmcTracker::new(mock_platform());
+        let address = 0x1080;
+        let range = GuestRange {
+            start: 0x1000,
+            end: 0x1100,
+        };
+
+        // A writer can observe an untracked page before another thread
+        // compiles it and installs a new write guard.
+        assert_eq!(
+            tracker.handle_write_fault(address),
+            SmcFaultResult::NotTracked
+        );
+        tracker.register_block(&writable, 0x1000, &[range]);
+        assert!(tracker.pages[&0x1000].is_write_protected());
+        assert_eq!(
+            tracker.guest_memory_perms(&readonly, address),
+            Ok(writable.perms)
+        );
+        assert_eq!(
+            tracker.guest_memory_perms(&guarded, address),
+            Ok(guarded.perms)
+        );
+
+        // Real read-only pages, and pages no longer protected by us, retain
+        // the frontend's permissions rather than gaining WRITE.
+        assert_eq!(
+            tracker.guest_memory_perms(&readonly, 0x2080),
+            Ok(readonly.perms)
+        );
+        tracker.clear();
+        assert_eq!(
+            tracker.guest_memory_perms(&readonly, address),
+            Ok(readonly.perms)
+        );
+        assert_eq!(
+            tracker.guest_memory_perms(&writable, address),
+            Ok(writable.perms)
+        );
     }
 
     #[test]

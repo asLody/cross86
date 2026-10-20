@@ -361,6 +361,18 @@ impl ThreadState {
                     self.context.runtime.fault = Default::default();
                     true
                 } else {
+                    // Another thread may have opened this page and retired its
+                    // SMC record after the host fault was raised. Retry while
+                    // the guest still permits the write; never relax permissions.
+                    let writable = process()
+                        .engine
+                        .query_memory_perms(exit.arg0)
+                        .is_ok_and(|perms| perms.contains(runtime::memory::MemoryPerms::WRITE));
+                    if writable {
+                        self.runner.pending_code_write().request_instruction_retry();
+                        self.context.runtime.fault = Default::default();
+                        return true;
+                    }
                     false
                 }
             }
