@@ -93,14 +93,18 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     pub(super) fn read_timestamp(&mut self, result: ValueId) -> Result<(), CompileError> {
-        let (dst, spill) = self.output(result)?;
         let order = TimestampOrder::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        let writer = &mut self.emitter.writer;
         if order == TimestampOrder::PriorLoads {
-            jit!(writer; isb sy)?;
+            jit!(self.writer(); isb sy)?;
         }
-        jit!(writer; mrs X(dst.index()), S3_3_C14_C0_2)?;
+        // A later timestamp read can leave this one without uses after
+        // register-write elimination; it stays scheduled only for ordering.
+        if !self.needed(result) {
+            return Ok(());
+        }
+        let (dst, spill) = self.output(result)?;
+        jit!(self.writer(); mrs X(dst.index()), S3_3_C14_C0_2)?;
         let scale = self.emitter.config.counter_scale;
         self.scale_counter(dst, scale)?;
         self.finish(dst, spill)

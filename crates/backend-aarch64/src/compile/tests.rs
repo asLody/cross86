@@ -1786,6 +1786,111 @@ fn reports_instruction_fetch_at_executable_boundary() {
     }
 }
 
+/// Code split into two executable ranges at `split`, with `tail` reported
+/// for addresses from `split` on.
+struct SplitCode<'a> {
+    code: Code<'a>,
+    split: u64,
+    tail: Result<(), FrontendMemoryError>,
+}
+
+impl CodeSource for SplitCode<'_> {
+    fn query_executable_range(
+        &self,
+        guest_rip: u64,
+    ) -> Result<ExecutableRange, FrontendMemoryError> {
+        let range = self.code.query_executable_range(guest_rip)?;
+        if guest_rip < self.split {
+            Ok(ExecutableRange {
+                start: range.start,
+                end: self.split,
+            })
+        } else {
+            self.tail.map(|()| ExecutableRange {
+                start: self.split,
+                end: range.end,
+            })
+        }
+    }
+
+    fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+        self.code.read_code(guest_rip, dst)
+    }
+}
+
+fn compile_split(
+    bytes: &[u8],
+    split: usize,
+    tail: Result<(), FrontendMemoryError>,
+    request: CompileRequest,
+) -> Result<super::output::Aarch64CompileOutput, crate::BackendError> {
+    let rip = 0x1000;
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    backend.compiler().compile(
+        request,
+        &SplitCode {
+            code: Code { rip, bytes },
+            split: rip + split as u64,
+            tail,
+        },
+    )
+}
+
+#[test]
+fn decodes_instruction_spanning_adjacent_executable_ranges() {
+    let bytes = [
+        0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8,    // mov rax, imm64
+        0xc3, // ret
+    ];
+    for split in [1, 2, 9] {
+        let output = compile_split(&bytes, split, Ok(()), CompileRequest::new(0x1000))
+            .unwrap_or_else(|error| panic!("split at {split} failed: {error}"));
+
+        assert_eq!(output.instruction_count, 1, "split at {split}");
+        assert_eq!(output.guest_end(), 0x100a, "split at {split}");
+    }
+
+    let output = compile_split(
+        &bytes,
+        2,
+        Ok(()),
+        CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+    )
+    .unwrap_or_else(|error| panic!("guarded split failed: {error}"));
+    let version = output
+        .code_version()
+        .unwrap_or_else(|| panic!("guarded compilation must retain its source version"));
+
+    assert_eq!(version.ranges().len(), 1);
+    assert_eq!(version.ranges()[0].guest_start(), 0x1000);
+    assert_eq!(version.ranges()[0].bytes(), &bytes[..10]);
+}
+
+#[test]
+fn reports_instruction_fetch_into_non_executable_range() {
+    let bytes = [0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0xc3];
+    let error = compile_split(
+        &bytes,
+        2,
+        Err(FrontendMemoryError::NotExecutable),
+        CompileRequest::new(0x1000),
+    )
+    .expect_err("an instruction must not run into a non-executable range");
+
+    assert!(matches!(
+        error,
+        crate::BackendError::InstructionFetch {
+            rip: 0x1000,
+            fault_address: 0x1002,
+            error: FrontendMemoryError::NotExecutable,
+        }
+    ));
+}
+
 #[test]
 fn guarded_decode_stops_after_first_memory_write() {
     let bytes = [
@@ -3408,6 +3513,22 @@ fn rdtsc_high_half_does_not_retruncate() {
         .count();
 
     assert_eq!(truncations, 1, "only EAX needs an explicit low-32 extract");
+}
+
+#[test]
+fn back_to_back_rdtsc_compiles_the_overwritten_read() {
+    let output = compile(&[
+        0x0f, 0x31, // rdtsc
+        0x0f, 0x31, // rdtsc
+        0xc3, // ret
+    ]);
+    let counter_reads = output
+        .code_words()
+        .iter()
+        .filter(|word| **word & !0x1f == 0xd53b_e040)
+        .count();
+
+    assert_eq!(counter_reads, 1, "only the surviving timestamp reads the counter");
 }
 
 #[test]

@@ -231,23 +231,18 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     stop = Some(DecodeStop::ExternalFallthrough);
                     break;
                 }
-                let instruction = match candidate {
+                // Only a block's first instruction reaches here truncated: a
+                // later one ends the block above as unsupported.
+                let (instruction, spanning) = match candidate {
                     Err(BackendError::Decode {
                         rip,
                         error: DecoderError::NoMoreBytes,
                     }) => {
-                        let error = self
-                            .source
-                            .query_executable_range(range.end)
-                            .err()
-                            .unwrap_or(FrontendMemoryError::Fault);
-                        return Err(BackendError::InstructionFetch {
-                            rip,
-                            fault_address: range.end,
-                            error,
-                        });
+                        let (instruction, bytes) =
+                            self.decode_spanning_instruction(rip, range.end)?;
+                        (instruction, Some(bytes))
                     }
-                    candidate => candidate?,
+                    candidate => (candidate?, None),
                 };
                 if instruction.next_ip() > next_boundary {
                     stop = Some(DecodeStop::Boundary);
@@ -264,7 +259,10 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     && !x86_lifter::is_next_ip_branch(&instruction);
                 let semantic = x86_lifter::ends_block(&instruction);
                 if code_start.is_some() {
-                    code.extend_from_slice(&bytes[instruction_offset..decoder.position()]);
+                    code.extend_from_slice(match &spanning {
+                        Some(bytes) => &bytes[..instruction.len()],
+                        None => &bytes[instruction_offset..decoder.position()],
+                    });
                 }
                 let writes_memory = validate_code && writes_memory(&instruction);
                 instructions.push(instruction);
@@ -274,6 +272,11 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     } else {
                         DecodeStop::ExternalFallthrough
                     });
+                    break;
+                }
+                if spanning.is_some() {
+                    // The next instruction starts in the adjacent range.
+                    stop = Some(DecodeStop::EndOfRange);
                     break;
                 }
             }
@@ -349,6 +352,51 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
 
     pub(super) fn reuse_translation_at(&self, target: u64) -> bool {
         self.source.reuse_translation_at(target)
+    }
+
+    /// Decodes an instruction whose bytes continue past `range_end`. Separate
+    /// allocations or protection regions may split one instruction; it executes
+    /// as long as every byte it spans is executable.
+    fn decode_spanning_instruction(
+        &self,
+        rip: u64,
+        range_end: u64,
+    ) -> Result<(Instruction, [u8; MAX_INSTRUCTION_BYTES]), BackendError> {
+        let limit = rip.saturating_add(MAX_INSTRUCTION_BYTES as u64);
+        let mut fetch_end = range_end;
+        let mut bytes = [0_u8; MAX_INSTRUCTION_BYTES];
+        loop {
+            let fetch_error = |error| BackendError::InstructionFetch {
+                rip,
+                fault_address: fetch_end,
+                error,
+            };
+            let next = self
+                .source
+                .query_executable_range(fetch_end)
+                .map_err(fetch_error)?;
+            if !next.contains(fetch_end) {
+                return Err(fetch_error(FrontendMemoryError::Fault));
+            }
+            fetch_end = next.end.min(limit);
+            let len = usize::try_from(fetch_end - rip).map_err(|_| BackendError::CodeTooLarge)?;
+            let fetched = &mut bytes[..len];
+            self.source
+                .read_code(rip, fetched)
+                .map_err(|error| BackendError::ReadCode {
+                    rip,
+                    bytes: len,
+                    error,
+                })?;
+            let mut decoder = Decoder::with_ip(self.bitness, fetched, rip, DecoderOptions::AMD);
+            match decode_instruction(&mut decoder, fetched, self.bitness) {
+                Err(BackendError::Decode {
+                    error: DecoderError::NoMoreBytes,
+                    ..
+                }) if fetch_end < limit => {}
+                result => return result.map(|instruction| (instruction, bytes)),
+            }
+        }
     }
 
     fn fill_window(
