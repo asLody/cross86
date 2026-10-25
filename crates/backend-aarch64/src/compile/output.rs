@@ -45,6 +45,9 @@ pub struct Aarch64CompileOutput {
     pub(crate) recovery_immediates: Vec<RecoveryImmediate>,
     pub(crate) source_map: CompiledSourceMap,
     pub(crate) call_returns: Vec<CallReturnSite>,
+    /// Whether a call of this unit pushes a host return address into its code
+    /// onto the call/return stack.
+    pub(crate) pushes_callret: bool,
     pub(crate) pending_links: Vec<PendingLink>,
     pub(crate) guest_address_relocations: Vec<GuestAddressRelocation>,
     pub(crate) template_address_relocations: Vec<TemplateAddressRelocation>,
@@ -601,6 +604,8 @@ impl CachedAarch64Output {
             recovery_immediates: self.recovery_immediates,
             source_map: self.source_map,
             call_returns: self.call_returns,
+            // A cached artifact does not record its pushes; assume it has some.
+            pushes_callret: true,
             pending_links: self.pending_links,
             guest_address_relocations: Vec::new(),
             template_address_relocations: Vec::new(),
@@ -814,6 +819,11 @@ impl CompileOutput for Aarch64CompileOutput {
     #[inline]
     fn covered_ranges(&self) -> &[GuestRange] {
         &self.covered_ranges
+    }
+
+    #[inline]
+    fn pushes_callret(&self) -> bool {
+        self.pushes_callret
     }
 
     #[inline]

@@ -778,6 +778,14 @@ pub trait CompileOutput {
         true
     }
 
+    /// Whether a call of this unit pushes a host return address into its own
+    /// code onto the call/return stack. Retiring a unit that pushes none
+    /// cannot leave a stale return target there. Unknown means it may.
+    #[inline]
+    fn pushes_callret(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn code_version(&self) -> Option<&CodeVersion> {
         None

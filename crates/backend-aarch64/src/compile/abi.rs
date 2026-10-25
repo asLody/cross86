@@ -133,6 +133,9 @@ struct ExitEmitter<'a> {
     callret_stack: CallRetStackMode,
     pending_links: Vec<PendingLink>,
     call_returns: &'a mut Vec<CallReturnSite>,
+    /// Set when a call pushes a host return address into this unit's code
+    /// onto the call/return stack.
+    pushes_callret: &'a mut bool,
     link_miss_stub: Option<usize>,
     return_stubs: [Option<usize>; 32],
     address_relocations: &'a mut AddressRelocations,
@@ -433,6 +436,7 @@ impl<'a> ExitEmitter<'a> {
             .ok_or(BackendError::EmptyBlock)?;
         let return_adr = self.words.len();
         self.words.push(enc::adr(TRANSFER_VALUE.into(), 0));
+        *self.pushes_callret = true;
         emit_callret_push(
             self.words,
             return_address.index(),
@@ -1423,6 +1427,7 @@ impl RuntimeAbi {
             address_relocations.append_body_slots(body_start, guest_address_slots)?;
         }
         let mut call_returns = Vec::new();
+        let mut pushes_callret = false;
         let pending_links = ExitEmitter {
             words: &mut words,
             decoded,
@@ -1435,6 +1440,7 @@ impl RuntimeAbi {
             callret_stack: CallRetStackMode::from_guard_pages(callret_guard_pages),
             pending_links: Vec::new(),
             call_returns: &mut call_returns,
+            pushes_callret: &mut pushes_callret,
             link_miss_stub: None,
             return_stubs: [None; 32],
             address_relocations: &mut address_relocations,
@@ -1507,6 +1513,7 @@ impl RuntimeAbi {
             })
             .transpose()?;
         Ok(Aarch64CompileOutput {
+            pushes_callret,
             code_words: words,
             mapped_code: None,
             code_storage: storage,

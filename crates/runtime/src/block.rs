@@ -564,6 +564,9 @@ pub struct CompiledUnit {
     covered_ranges: CoveredRanges,
     code_version: Option<CodeVersion>,
     mapped_code: Option<MappedCodeOwnership>,
+    /// Whether the unit's calls push host return addresses into its code onto
+    /// the call/return stack; true unless the backend reported none.
+    pushes_callret: bool,
 }
 
 impl CompiledUnit {
@@ -577,6 +580,7 @@ impl CompiledUnit {
             covered_ranges: CoveredRanges::primary(primary),
             code_version: None,
             mapped_code: None,
+            pushes_callret: true,
         }
     }
 
@@ -594,6 +598,7 @@ impl CompiledUnit {
             covered_ranges: CoveredRanges::from_box(primary, covered_ranges),
             code_version: None,
             mapped_code: None,
+            pushes_callret: true,
         }
     }
 
@@ -616,7 +621,22 @@ impl CompiledUnit {
             covered_ranges: CoveredRanges::from_slice(primary, covered_ranges),
             code_version,
             mapped_code: None,
+            pushes_callret: true,
         }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_callret_pushes(mut self, pushes: bool) -> Self {
+        self.pushes_callret = pushes;
+        self
+    }
+
+    /// Whether the call/return stacks may hold a return target in this unit.
+    #[must_use]
+    #[inline]
+    pub const fn pushes_callret(&self) -> bool {
+        self.pushes_callret
     }
 
     #[must_use]

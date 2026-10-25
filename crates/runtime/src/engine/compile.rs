@@ -808,7 +808,8 @@ where
             entries,
             output.covered_ranges(),
             output.code_version().cloned(),
-        );
+        )
+        .with_callret_pushes(output.pushes_callret());
         if let Some(owner) = owner {
             unit = unit
                 .with_mapped_code(owner)

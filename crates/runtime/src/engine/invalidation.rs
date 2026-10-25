@@ -87,7 +87,9 @@ where
                     .iter()
                     .map(|unit| CodeImage::read(&self.frontend, &unit.unit))
                     .collect::<Vec<_>>();
-                if !units.is_empty() {
+                // Call/return stacks hold host return targets only inside units
+                // whose calls push them.
+                if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
                 images
@@ -160,7 +162,9 @@ where
                             .or_else(|| CodeImage::read(&self.frontend, &unit.unit))
                     })
                     .collect::<Vec<_>>();
-                if !units.is_empty() {
+                // Call/return stacks hold host return targets only inside units
+                // whose calls push them.
+                if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
                 (transition(ranges), images)
@@ -221,7 +225,9 @@ where
             || ranges,
             |unit| self.detach_cached_unit(unit),
             |_, units| {
-                if !units.is_empty() {
+                // Call/return stacks hold host return targets only inside units
+                // whose calls push them.
+                if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
             },
