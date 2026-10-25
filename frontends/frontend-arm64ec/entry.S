@@ -380,6 +380,10 @@ cross86_arm64ec_native_exit:
   ldr w17, [x17]
   mov x16, x23
   mov x9, x13
+  // A suspension resumes at cross86_no_suspend, which takes a nonzero x6 as
+  // a native dispatch target. This exit enters ARM64EC code, so x6 must not
+  // carry what the translated code left in it (the guest flags).
+  mov x6, xzr
   cbnz w17, ExitFunctionSuspendPoint
   mov sp, x16
   b cross86_exit_to_ec
