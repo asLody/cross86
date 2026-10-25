@@ -1789,6 +1789,10 @@ pub(crate) fn write_memory_raw(address: u64, source: &[u8]) -> Result<(), i32> {
     }
 }
 
+pub(crate) fn is_writable_memory(address: u64) -> bool {
+    require_writable_memory(address, 1).is_ok()
+}
+
 fn require_writable_memory(address: u64, length: usize) -> Result<(), i32> {
     let length = u64::try_from(length).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     let end = address.checked_add(length).ok_or(STATUS_ACCESS_VIOLATION)?;

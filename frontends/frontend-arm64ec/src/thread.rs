@@ -28,6 +28,10 @@ use crate::memory_events::ThreadEvents;
 use crate::ntdll;
 use crate::process::{self, Backend};
 
+/// Yields a write fault waits for a concurrent SMC transition before the
+/// guest sees it.
+const STALE_WRITE_FAULT_RETRIES: u32 = 64;
+
 #[derive(Debug)]
 pub struct Arm64EcThread {
     entry_targets: EntryTargetCache,
@@ -360,6 +364,19 @@ impl ThreadState {
             .import_redirected_continue(&mut self.context)
     }
 
+    /// Another thread can hold a guest-writable page read-only for a moment
+    /// while it changes the page's SMC state. Wait for that to settle before
+    /// treating the fault as the guest's.
+    fn settle_write_fault(&self, fault_addr: u64) -> bool {
+        for _ in 0..STALE_WRITE_FAULT_RETRIES {
+            ntdll::delay(0);
+            if self.runner.handle_smc_fault(fault_addr) || ntdll::is_writable_memory(fault_addr) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn break_to_native(&self, target: u64) -> ControlFlow<DispatchTarget> {
         crate::perf_map::log_execution_break(target, &self.context);
         ControlFlow::Break(DispatchTarget::native(target))
@@ -500,7 +517,11 @@ impl ThreadState {
             Some(ExitTag::WriteFault) => {
                 let handled = {
                     let _callbacks = unsafe { CallbackGuard::enter() };
+                    // Retiring a page's last block restores write access and
+                    // can win the race with this fault, which is then stale.
                     self.runner.handle_smc_fault(result.exit_record.arg0)
+                        || ntdll::is_writable_memory(result.exit_record.arg0)
+                        || self.settle_write_fault(result.exit_record.arg0)
                 };
                 if handled {
                     self.context.runtime.fault = runtime::fault::SynchronousFault::default();
@@ -513,8 +534,10 @@ impl ThreadState {
                         .shared()
                         .guard_code_write_fault(result.exit_record.arg0);
                 }
-                self.context.runtime.exit =
-                    ExitRecord::with_tag_rip(ExitTag::Trap, result.exit_record.rip);
+                // The guest record reports the faulting address from arg0.
+                let mut exit = ExitRecord::with_tag_rip(ExitTag::Trap, result.exit_record.rip);
+                exit.arg0 = result.exit_record.arg0;
+                self.context.runtime.exit = exit;
                 let fault = self.context.runtime.fault;
                 let target = exception::prepare_guest_fault(self, fault);
                 return self.break_to_native(target);
