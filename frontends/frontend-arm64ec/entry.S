@@ -473,6 +473,9 @@ cross86_native_return:
   br x17
 
 cross86_misaligned_return:
+  // The return address stays on the stack to keep SP aligned; the entry thunk
+  // still reads x64 stack arguments from x4, just past it.
+  add x4, x4, #8
   adrp lr, X64ReturnInstr
   add lr, lr, :lo12:X64ReturnInstr
   ldar lr, [lr]
