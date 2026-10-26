@@ -35,6 +35,9 @@ struct ScannedImage {
 
 struct ImageCache {
     entries: Vec<CacheEntry>,
+    // Allocations whose image cannot be identified, until an invalidation of
+    // the allocation; without them every compile in the image rescans it.
+    unavailable: Vec<(u64, u64)>,
     clock: u64,
 }
 
@@ -42,8 +45,22 @@ impl ImageCache {
     const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            unavailable: Vec::new(),
             clock: 0,
         }
+    }
+
+    fn is_unavailable(&self, address: u64) -> bool {
+        self.unavailable
+            .iter()
+            .any(|&(start, end)| start <= address && address < end)
+    }
+
+    fn mark_unavailable(&mut self, start: u64, end: u64) {
+        if self.unavailable.len() == IMAGE_CACHE_CAPACITY {
+            self.unavailable.remove(0);
+        }
+        self.unavailable.push((start, end));
     }
 
     fn find(&mut self, address: u64) -> Option<CodeImage> {
@@ -109,6 +126,12 @@ impl ImageCache {
                 !ranges_overlap(start, end, entry.image.base, entry.image.end)
             })
         });
+        self.unavailable
+            .retain(|&(unavailable_start, unavailable_end)| {
+                range.is_some_and(|(start, end)| {
+                    !ranges_overlap(start, end, unavailable_start, unavailable_end)
+                })
+            });
     }
 
     fn next_stamp(&mut self) -> u64 {
@@ -151,15 +174,22 @@ static SCAN_GATES: [Mutex<()>; IMAGE_SCAN_GATE_COUNT] =
 pub fn query(address: u64) -> Option<CodeImage> {
     for _ in 0..2 {
         let sequence = mapping_sequence();
-        if let Some(image) = CACHE.write().find(address) {
-            if mapping_sequence() == sequence {
-                Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
-                return Some(image);
+        {
+            let mut cache = CACHE.write();
+            if let Some(image) = cache.find(address) {
+                if mapping_sequence() == sequence {
+                    Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
+                    return Some(image);
+                }
+                continue;
             }
-            continue;
+            if cache.is_unavailable(address) && mapping_sequence() == sequence {
+                return None;
+            }
         }
 
         let base = mapped_image_base(address)?;
+        let allocation = ntdll::allocation_range(usize::try_from(base).ok()?)?;
         if mapping_sequence() != sequence {
             continue;
         }
@@ -179,6 +209,10 @@ pub fn query(address: u64) -> Option<CodeImage> {
         Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_scans);
         let Some((scanned, hashed_bytes)) = scan_image(base) else {
             Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_unavailable);
+            let mut cache = CACHE.write();
+            if mapping_sequence() == sequence {
+                cache.mark_unavailable(allocation.0, allocation.1);
+            }
             return None;
         };
         Cross86Telemetry.add(&Cross86Telemetry.artifact_image_bytes_hashed, hashed_bytes);
@@ -237,20 +271,9 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
     ) {
         return None;
     }
-    let relocations = read_base_relocations(base, &layout)?;
-    let relocation_delta = base.wrapping_sub(layout.preferred_base);
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cross86-pe-image-v2\0");
-    hasher.update(&layout.header);
-    for relocation in &relocations {
-        hasher.update(&relocation.virtual_address.to_le_bytes());
-        hasher.update(&[relocation.width]);
-    }
-    let mut buffer = vec![0; HASH_CHUNK_BYTES];
-    let mut executable_sections = 0_u32;
-    let mut executable_relocations = Vec::new();
-    let mut hashed_bytes = 0_usize;
+    // An image with a writable executable section has no stable identity;
+    // find it before reading relocations or hashing any section.
+    let mut executable = Vec::new();
     for section in layout
         .sections
         .iter()
@@ -264,6 +287,25 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
         {
             return None;
         }
+        executable.push((section, section_end));
+    }
+    if executable.is_empty() {
+        return None;
+    }
+    let relocations = read_base_relocations(base, &layout)?;
+    let relocation_delta = base.wrapping_sub(layout.preferred_base);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cross86-pe-image-v2\0");
+    hasher.update(&layout.header);
+    for relocation in &relocations {
+        hasher.update(&relocation.virtual_address.to_le_bytes());
+        hasher.update(&[relocation.width]);
+    }
+    let mut buffer = vec![0; HASH_CHUNK_BYTES];
+    let mut executable_relocations = Vec::new();
+    let mut hashed_bytes = 0_usize;
+    for (section, section_end) in executable {
         let section_rva_end = section_end.checked_sub(base)?;
         executable_relocations.extend(relocations.iter().copied().filter(|site| {
             relocation_overlaps_range(*site, u64::from(section.virtual_address), section_rva_end)
@@ -279,10 +321,6 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
             &relocations,
             relocation_delta,
         )?)?;
-        executable_sections = executable_sections.checked_add(1)?;
-    }
-    if executable_sections == 0 {
-        return None;
     }
     let image = CodeImage::new(CodeImageId::new(*hasher.finalize().as_bytes()), base, end)?;
     executable_relocations.sort_unstable_by_key(|site| site.virtual_address);
@@ -617,6 +655,21 @@ mod tests {
         assert_eq!(cache.find(0x4800), Some(second));
         cache.invalidate(None);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn unavailable_images_stay_unavailable_until_their_allocation_changes() {
+        let mut cache = ImageCache::new();
+        cache.mark_unavailable(0x1000, 0x3000);
+        cache.mark_unavailable(0x4000, 0x5000);
+        assert!(cache.is_unavailable(0x2000));
+        cache.invalidate(Some((0x8000, 0x9000)));
+        assert!(cache.is_unavailable(0x2000));
+        cache.invalidate(Some((0x2800, 0x2900)));
+        assert!(!cache.is_unavailable(0x2000));
+        assert!(cache.is_unavailable(0x4800));
+        cache.invalidate(None);
+        assert!(!cache.is_unavailable(0x4800));
     }
 
     #[test]
