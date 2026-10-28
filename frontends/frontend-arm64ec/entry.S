@@ -188,7 +188,7 @@ cross86_shadow_candidate:
   b.ne cross86_shadow_rip_miss
   add JIT_CALLRET_SP, JIT_CALLRET_SP, #16
   str JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
-  mov x8, x0
+  // The entry thunk has already restored guest RAX in x8.
   str xzr, [x15, #0x50]
   mov w16, #1
   strh w16, [x15]

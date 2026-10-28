@@ -63,6 +63,9 @@ install -m 0644 \
   -Wl,--disable-dynamicbase -o "$out/callback-alias.exe"
 "$cc" "$guest/misaligned-call.c" "$guest/misaligned-call.S" -O2 -o "$out/misaligned-call.exe"
 "$cc" "$guest/native-unaligned-critical.c" -O2 -o "$out/native-unaligned-critical.exe"
+"$ec_cc" "$guest/native-ffs-sret-dll.c" -shared -O2 -o "$out/native-ffs-sret-dll.dll"
+"$cc" "$guest/native-ffs-sret.c" "$guest/native-ffs-sret.S" -O2 \
+  -o "$out/native-ffs-sret.exe"
 "$ec_cc" "$guest/native-exit-suspend-dll.c" -shared -O2 \
   -o "$out/native-exit-suspend-dll.dll"
 "$cc" "$guest/native-exit-suspend.c" "$guest/native-exit-suspend.S" -O2 \
@@ -154,6 +157,7 @@ for item in \
   callback-alias:55 \
   misaligned-call:56 \
   native-unaligned-critical:83 \
+  native-ffs-sret:94 \
   native-exit-suspend:95 \
   xstate:48 \
   xsave-fault:90 \
