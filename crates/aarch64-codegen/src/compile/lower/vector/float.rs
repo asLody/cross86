@@ -1262,8 +1262,6 @@ impl LowerCtx<'_, '_, '_> {
             FpCompareKind::Quiet => {
                 let bits = self.vector_scratch.take()?;
                 let current = self.vector_scratch.take()?;
-                let found = self.vector_scratch.take()?;
-                let mask = self.vector_scratch.take()?;
                 let constant = self.scratch.take()?;
                 let active = self.scratch.take()?;
                 let status = self.scratch.take()?;
@@ -1272,7 +1270,7 @@ impl LowerCtx<'_, '_, '_> {
                     operation.size(),
                     matches!(predicate.relation(), FpRelation::False | FpRelation::True),
                     [lhs, rhs],
-                    [bits, current, found, mask],
+                    [bits, current],
                     [constant, active, status],
                 )?;
             }
@@ -2072,32 +2070,33 @@ fn emit_signaling_nan_status(
     Ok(())
 }
 
+// Raises the invalid-operation status when an operand lane is a signaling NaN.
+// Each operand is reduced into `active` on its own, so the sequence needs two
+// vector scratch registers, the ARM64EC budget.
 fn emit_quiet_nan_status(
     writer: &mut CodeWriter<'_>,
     size: FpSize,
     observe_denormals: bool,
     operands: [VectorRegister; 2],
-    vectors: [VectorRegister; 4],
+    vectors: [VectorRegister; 2],
     gprs: [Gpr; 3],
 ) -> Result<(), CompileError> {
-    let [bits, current, found, mask] = vectors;
+    let [bits, current] = vectors;
     let [constant, active, status] = gprs;
-    jit!(writer; movi V(found.index()).b16, #0)?;
+    emit_constant(writer, Width::W32, active, 0)?;
     for operand in operands {
+        // A lane is a NaN when its shifted magnitude exceeds the infinity
+        // pattern, and signaling when its quiet bit, moved to the sign, is
+        // clear.
         match size {
             FpSize::F32 => {
                 emit_constant(writer, Width::W32, constant, 0xff00_0000_u32 as i32 as i64)?;
                 jit!(writer;
-                    dup V(mask.index()).s4, W(constant.index());
+                    dup V(current.index()).s4, W(constant.index());
                     shl V(bits.index()).s4, V(operand.index()).s4, #1;
-                    cmhi V(current.index()).s4, V(bits.index()).s4, V(mask.index()).s4
-                )?;
-                emit_constant(writer, Width::W32, constant, 0x0080_0000)?;
-                jit!(writer;
-                    dup V(mask.index()).s4, W(constant.index());
-                    and V(bits.index()).b16, V(bits.index()).b16, V(mask.index()).b16;
-                    movi V(mask.index()).b16, #0;
-                    cmeq V(bits.index()).s4, V(bits.index()).s4, V(mask.index()).s4
+                    cmhi V(current.index()).s4, V(bits.index()).s4, V(current.index()).s4;
+                    shl V(bits.index()).s4, V(operand.index()).s4, #9;
+                    sshr V(bits.index()).s4, V(bits.index()).s4, #31
                 )?;
             }
             FpSize::F64 => {
@@ -2108,22 +2107,19 @@ fn emit_quiet_nan_status(
                     0xffe0_0000_0000_0000_u64 as i64,
                 )?;
                 jit!(writer;
-                    dup V(mask.index()).d2, X(constant.index());
+                    dup V(current.index()).d2, X(constant.index());
                     shl V(bits.index()).d2, V(operand.index()).d2, #1;
-                    cmhi V(current.index()).d2, V(bits.index()).d2, V(mask.index()).d2
-                )?;
-                emit_constant(writer, Width::X64, constant, 0x0010_0000_0000_0000)?;
-                jit!(writer;
-                    dup V(mask.index()).d2, X(constant.index());
-                    and V(bits.index()).b16, V(bits.index()).b16, V(mask.index()).b16;
-                    movi V(mask.index()).b16, #0;
-                    cmeq V(bits.index()).d2, V(bits.index()).d2, V(mask.index()).d2
+                    cmhi V(current.index()).d2, V(bits.index()).d2, V(current.index()).d2;
+                    shl V(bits.index()).d2, V(operand.index()).d2, #12;
+                    sshr V(bits.index()).d2, V(bits.index()).d2, #63
                 )?;
             }
         }
         jit!(writer;
-            and V(current.index()).b16, V(current.index()).b16, V(bits.index()).b16;
-            orr V(found.index()).b16, V(found.index()).b16, V(current.index()).b16
+            bic V(current.index()).b16, V(current.index()).b16, V(bits.index()).b16;
+            umaxv V(current.index()).b[0], V(current.index()).b16;
+            umov W(status.index()), V(current.index()).b[0];
+            orr W(active.index()), W(active.index()), W(status.index())
         )?;
     }
     if observe_denormals {
@@ -2139,8 +2135,6 @@ fn emit_quiet_nan_status(
         }
     }
     jit!(writer;
-        umaxv V(found.index()).b[0], V(found.index()).b16;
-        umov W(active.index()), V(found.index()).b[0];
         and W(active.index()), W(active.index()), #1;
         mrs X(status.index()), S3_3_C4_C4_1;
         orr W(status.index()), W(status.index()), W(active.index());

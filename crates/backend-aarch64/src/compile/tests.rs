@@ -5730,3 +5730,20 @@ unsafe extern "C" {
     fn pthread_jit_write_protect_np(enabled: libc::c_int);
     fn sys_icache_invalidate(start: *const libc::c_void, len: usize);
 }
+
+#[test]
+fn quiet_vector_mask_compares_fit_the_arm64ec_vector_scratch_budget() {
+    // Hogwarts Legacy compiles a quiet packed compare while every allocatable
+    // vector is live, leaving only the two ARM64EC vector scratch registers.
+    let constraints = (5..14).fold(RegisterConstraints::ARM64EC_SCRATCH_BUDGET, |c, v| {
+        c.reserve_vector(v)
+    });
+    for bytes in [
+        &[0x0f, 0xc2, 0xc1, 0x00][..],       // cmpeqps xmm0,xmm1
+        &[0x66, 0x0f, 0xc2, 0xc1, 0x04][..], // cmpneqpd xmm0,xmm1
+        &[0xc5, 0xfc, 0xc2, 0xc1, 0x00][..], // vcmpeqps ymm0,ymm0,ymm1
+    ] {
+        let output = compile_with_constraints(bytes, TranslationOptions::default(), constraints);
+        assert!(!output.code_words().is_empty());
+    }
+}
