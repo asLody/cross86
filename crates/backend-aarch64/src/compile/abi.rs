@@ -1065,6 +1065,13 @@ impl RuntimeStubs {
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         #[cfg(target_arch = "arm64ec")]
         {
+            words.push(enc::ldr_uoff(
+                1,
+                CALLRET_SP.into(),
+                STATE_BASE.into(),
+                scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)
+                    .unwrap_or_else(|_| unreachable!("guest context offsets are encodable")),
+            ));
             words.push(enc::ldp_post(
                 1,
                 ABI_SCRATCH.into(),
@@ -1951,7 +1958,27 @@ fn emit_native_jump(words: &mut Vec<u32>, native_exit_offset: u32) -> Result<(),
             ldp X(6), X(7), [X(guest_rsp), #48]
         )
     })?;
+    words.push(enc::str_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
+    for (index, register) in [0, 1, 2, TRANSFER_VALUE].into_iter().enumerate() {
+        words.push(enc::str_uoff(
+            1,
+            register.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::NATIVE_LEAF_ARGS + index * 8, 8)?,
+        ));
+    }
     words.push(enc::blr(TRANSFER_VALUE.into()));
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
     append_jit(
         words,
         |writer| jit!(writer; ldur X(CODEGEN_RESULT), [X(guest_rsp), #-8]),
@@ -2680,8 +2707,25 @@ fn emit_cache_transfer_patch(
         )
     })?;
     // BLR keeps the leaf's RET on the return predictor's stack, whose next entry
-    // is the guest call's own.
-    Ok(words.push(enc::blr(TRANSFER_VALUE.into()))
+    // is the guest call's own. The leaf may use x17, and its fault path needs what
+    // it calls it with.
+    let leaf_slot =
+        |index: usize| scaled_offset(GuestContextLayout::NATIVE_LEAF_ARGS + index * 8, 8);
+    Ok(words.push(enc::str_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    )) && words.push(enc::str_uoff(1, 0, STATE_BASE.into(), leaf_slot(0)?))
+        && words.push(enc::str_uoff(1, 1, STATE_BASE.into(), leaf_slot(1)?))
+        && words.push(enc::str_uoff(1, 2, STATE_BASE.into(), leaf_slot(2)?))
+        && words.push(enc::str_uoff(
+            1,
+            TRANSFER_VALUE.into(),
+            STATE_BASE.into(),
+            leaf_slot(3)?,
+        ))
+        && words.push(enc::blr(TRANSFER_VALUE.into()))
         && words.push(enc::ldr_uoff(
             1,
             ABI_SCRATCH.into(),

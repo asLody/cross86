@@ -352,8 +352,10 @@ code pays the materialization cost once, when it first needs the guest state.
 This rules out an unsafe shortcut in cross86: removing its FPCR save/restore from
 the native exit without tracking the active hardware state would corrupt MXCSR
 control. FPSR is different: MXCSR status is volatile across x64 calls, so the
-native exit neither saves nor restores it. A pure integer leaf, which only computes
-and reads the TEB, skips the exit on calls and on the jumps of import thunks. Alignment requires a per-thread lazy state plus compile-time
+native exit neither saves nor restores it. A native leaf, an export of known signature
+that only computes in volatile registers and accesses memory, skips the exit on
+calls and on the jumps of import thunks. A fault in one calls it again through the
+exit, where it faults again in the state of a native call. Alignment requires a per-thread lazy state plus compile-time
 knowledge of which continuation blocks need guest FP. All externally observable
 slow exits must first synchronize the lazy state into `GuestContext`.
 

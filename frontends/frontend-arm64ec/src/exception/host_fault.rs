@@ -22,6 +22,10 @@ use crate::{ntdll, process};
 
 const STATUS_SUCCESS: i32 = 0;
 const SUSPEND_TRAP: u32 = 0xd439_5fc0;
+const BLR_X13: u32 = 0xd63f_01a0;
+const CALLRET_SP_REGISTER: usize = 17;
+const GUEST_RSP_REGISTER: usize = 23;
+const NATIVE_JUMP_STUB_BYTES: u64 = 128;
 
 struct NativeMachineState<'a> {
     context: &'a Arm64Context,
@@ -196,7 +200,39 @@ unsafe fn reset_inner(
     if let Some(state_pc) = state_pc {
         return recover_compiled_fault(exception, native, state, process, state_pc);
     }
+    if recover_native_leaf_fault(native, area, state) {
+        return ResetAction::Continue;
+    }
     recover_runtime_signal(exception, native, area, state, process)
+}
+
+/// A native leaf runs with the guest's state in registers and the emulator stack
+/// current, which is no state to deliver an exception from. A fault in one calls
+/// the leaf again through the full native exit, where it faults again with the
+/// frames a native call has. What the leaf did so far it does again: its exports
+/// only read, fill, or copy, and copying overlapping memory cannot fault in practice.
+fn recover_native_leaf_fault(
+    native: &mut Arm64Context,
+    area: &CpuArea,
+    state: &ThreadState,
+) -> bool {
+    if area.in_simulation == 0
+        || crate::abi::classify_code_target(native.pc) != crate::abi::CodeTarget::Arm64Ec(native.pc)
+        || read_host_instruction(native.x[30].wrapping_sub(4)) != Some(BLR_X13)
+    {
+        return false;
+    }
+    let backend = &state.context.backend;
+    let from_jump = (backend.native_jump_entry..backend.native_jump_entry + NATIVE_JUMP_STUB_BYTES)
+        .contains(&native.x[30]);
+    native.x[..3].copy_from_slice(&backend.native_leaf_args[..3]);
+    native.x[13] = backend.native_leaf_args[3];
+    native.x[CALLRET_SP_REGISTER] = state.context.runtime.callret_stack_ptr;
+    native.x[GUEST_RSP_REGISTER] = native.x[GUEST_RSP_REGISTER].wrapping_sub(8);
+    // As the cache transfer asks the exit: bit 0 continues after a call.
+    native.x[30] = 2 | u64::from(!from_jump);
+    native.pc = state.context.runtime.jit_native_exit_entry;
+    true
 }
 
 fn read_host_instruction(address: u64) -> Option<u32> {
