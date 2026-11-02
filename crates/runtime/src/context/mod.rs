@@ -69,6 +69,7 @@ pub struct BackendState {
     pub jit_return_cache_entry: u64,
     pub jit_return_lookup_entry: u64,
     pub jit_link_miss_entry: u64,
+    pub native_jump_entry: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -561,6 +562,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, helper_call_entry);
     pub const JIT_NATIVE_LEAF_RETURN_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
+    pub const JIT_NATIVE_JUMP_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, native_jump_entry);
     pub const JIT_RETURN_CACHE_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, jit_return_cache_entry);
     pub const JIT_RETURN_LOOKUP_ENTRY: usize =

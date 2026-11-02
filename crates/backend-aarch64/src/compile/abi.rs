@@ -977,6 +977,7 @@ pub(crate) struct RuntimeStubs {
     dispatch_offset: u32,
     native_exit_offset: u32,
     native_leaf_return_offset: u32,
+    native_jump_offset: u32,
     return_cache_offset: u32,
     return_lookup_offset: u32,
     indirect_miss_offset: u32,
@@ -1073,8 +1074,15 @@ impl RuntimeStubs {
             ));
             let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
             words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
-            words.push(enc::br(TRANSFER_VALUE.into()));
+            words.push(enc::ret(TRANSFER_VALUE.into()));
         }
+        #[cfg(not(target_arch = "arm64ec"))]
+        words.push(enc::brk(0));
+        let native_jump_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        #[cfg(target_arch = "arm64ec")]
+        emit_native_jump(&mut words, native_exit_offset)
+            .unwrap_or_else(|_| unreachable!("shared code is small"));
         #[cfg(not(target_arch = "arm64ec"))]
         words.push(enc::brk(0));
         let return_cache_offset =
@@ -1153,6 +1161,7 @@ impl RuntimeStubs {
             dispatch_offset,
             native_exit_offset,
             native_leaf_return_offset,
+            native_jump_offset,
             return_cache_offset,
             return_lookup_offset,
             indirect_miss_offset: byte_offset(miss_veneers[0].1)
@@ -1190,6 +1199,11 @@ impl RuntimeStubs {
     }
 
     #[inline]
+    pub(crate) const fn native_jump_entry(&self, base: u64) -> u64 {
+        base + self.native_jump_offset as u64
+    }
+
+    #[must_use]
     pub(crate) const fn return_cache_entry(&self, base: u64) -> u64 {
         base + self.return_cache_offset as u64
     }
@@ -1912,6 +1926,72 @@ fn emit_cache(
     emit_cache_miss(words, exit, decoded, address_relocations)
 }
 
+/// A jump to native code from generated code: import thunks reach most of the
+/// Windows API this way. The guest stack holds the return address, as at the
+/// entry of the callee. A leaf returns through the call/return stack when its top
+/// entry matches the guest's return address, as a guest RET does.
+#[cfg(target_arch = "arm64ec")]
+fn emit_native_jump(words: &mut Vec<u32>, native_exit_offset: u32) -> Result<(), BackendError> {
+    let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
+    let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
+    let to_exit = words.len();
+    words.push(enc::tbz(
+        0,
+        RET_CACHE_NATIVE_EXIT_TAG.trailing_zeros(),
+        ABI_SCRATCH.into(),
+        2,
+    ));
+    let exit = (native_exit_offset / 4) as usize;
+    words.push(enc::b(branch_delta(to_exit + 1, exit)?));
+    words.push(enc::add_imm(1, guest_rsp.into(), guest_rsp.into(), 8, 0));
+    append_jit(words, |writer| {
+        // The guest RSP now points at the x64 shadow space, as in a direct call.
+        jit!(writer;
+            ldp X(4), X(5), [X(guest_rsp), #32];
+            ldp X(6), X(7), [X(guest_rsp), #48]
+        )
+    })?;
+    words.push(enc::blr(TRANSFER_VALUE.into()));
+    append_jit(
+        words,
+        |writer| jit!(writer; ldur X(CODEGEN_RESULT), [X(guest_rsp), #-8]),
+    )?;
+    words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
+    words.push(enc::ldp_post(
+        1,
+        ABI_SCRATCH.into(),
+        TRANSFER_VALUE.into(),
+        CALLRET_SP.into(),
+        CALLRET_STEP,
+    ));
+    let empty = words.len();
+    words.push(enc::cbz(1, TRANSFER_VALUE.into(), 0));
+    words.push(enc::sub_shifted(
+        1,
+        ABI_SCRATCH.into(),
+        ABI_SCRATCH.into(),
+        CODEGEN_RESULT.into(),
+        0,
+        0,
+    ));
+    let mismatch = words.len();
+    words.push(enc::cbnz(1, ABI_SCRATCH.into(), 0));
+    words.push(enc::ret(TRANSFER_VALUE.into()));
+    let miss = words.len();
+    words[empty] = enc::cbz(1, TRANSFER_VALUE.into(), branch19_delta(empty, miss)?);
+    words[mismatch] = enc::cbnz(1, ABI_SCRATCH.into(), branch19_delta(mismatch, miss)?);
+    words.push(enc::orr_shifted(
+        1,
+        TRANSFER_VALUE.into(),
+        31,
+        CODEGEN_RESULT.into(),
+        0,
+        0,
+    ));
+    words.push(enc::orr_shifted(1, 30, 31, CODEGEN_RESULT.into(), 0, 0));
+    emit_shared_tail(words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY)
+}
+
 fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         1,
@@ -2542,10 +2622,11 @@ fn emit_cache_transfer_patch(
         return Ok(false);
     }
     words.emit(|writer| jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64))?;
-    // Every native transfer leaves through the full native exit, except a call
-    // to a pure integer leaf, which branches past the exit to call the leaf
-    // directly. Bit 0 of x30 asks the exit to continue after a call, as the
-    // first linked call through the runtime does.
+    // Every native transfer leaves through the full native exit, except a
+    // transfer to a pure integer leaf. A call branches past the exit to call the
+    // leaf directly, and a jump, which import thunks make, reaches it through the
+    // native jump stub. Bit 0 of x30 asks the exit to continue after a call, as
+    // the first linked call through the runtime does.
     let to_leaf = words.len;
     if direct_call
         && !words.push(enc::tbz(
@@ -2561,7 +2642,14 @@ fn emit_cache_transfer_patch(
         1,
         14,
         STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::JIT_NATIVE_EXIT_ENTRY, 8)?,
+        scaled_offset(
+            if direct_call {
+                GuestContextLayout::JIT_NATIVE_EXIT_ENTRY
+            } else {
+                GuestContextLayout::JIT_NATIVE_JUMP_ENTRY
+            },
+            8,
+        )?,
     )) || !words.push(enc::movz(1, 30, 2 | u32::from(direct_call), 0))
         || !words.push(enc::br(14))
     {
@@ -2591,12 +2679,16 @@ fn emit_cache_transfer_patch(
             ldp X(6), X(7), [X(guest_rsp), #48]
         )
     })?;
-    Ok(words.push(enc::ldr_uoff(
-        1,
-        30,
-        STATE_BASE.into(),
-        scaled_offset(GuestContextLayout::JIT_NATIVE_LEAF_RETURN_ENTRY, 8)?,
-    )) && words.push(enc::br(TRANSFER_VALUE.into())))
+    // BLR keeps the leaf's RET on the return predictor's stack, whose next entry
+    // is the guest call's own.
+    Ok(words.push(enc::blr(TRANSFER_VALUE.into()))
+        && words.push(enc::ldr_uoff(
+            1,
+            ABI_SCRATCH.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::JIT_NATIVE_LEAF_RETURN_ENTRY, 8)?,
+        ))
+        && words.push(enc::br(ABI_SCRATCH.into())))
 }
 
 fn emit_link_miss_tail(words: &mut Vec<u32>) -> Result<usize, BackendError> {
@@ -3444,8 +3536,10 @@ mod tests {
         let stubs = RuntimeStubs::new(HostFeatures::empty());
         let exit = stubs.native_exit_offset as usize / 4;
         let leaf_return = stubs.native_leaf_return_offset as usize / 4;
+        let jump = stubs.native_jump_offset as usize / 4;
         assert_eq!(stubs.words[exit], enc::brk(0));
         assert_eq!(stubs.words[leaf_return], enc::brk(0));
+        assert_eq!(stubs.words[jump], enc::brk(0));
     }
 
     #[test]

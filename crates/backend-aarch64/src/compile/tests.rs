@@ -3528,7 +3528,10 @@ fn back_to_back_rdtsc_compiles_the_overwritten_read() {
         .filter(|word| **word & !0x1f == 0xd53b_e040)
         .count();
 
-    assert_eq!(counter_reads, 1, "only the surviving timestamp reads the counter");
+    assert_eq!(
+        counter_reads, 1,
+        "only the surviving timestamp reads the counter"
+    );
 }
 
 #[test]
@@ -5698,6 +5701,7 @@ fn production_entry_executes_runtime_abi() {
     context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
     context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
     context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
+    context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
     context.runtime.jit_return_entry = stubs.return_entry(stub_base);
     let result = unsafe {
         // SAFETY: the generated block receives a valid mutable guest context.
