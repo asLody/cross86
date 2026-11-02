@@ -1,6 +1,6 @@
 //! Cooperative interrupt polls.
 //!
-//! A poll runs at every entry and loop backedge. Its hot path is a doorbell
+//! A poll runs where a loop can go backward. Its hot path is a doorbell
 //! load and an untaken `cbnz`; the trap lives out of line after the block body
 //! so a loop does not take a branch around it on every iteration.
 

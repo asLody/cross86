@@ -109,15 +109,7 @@ pub fn lift_pooled_timed(
     let mut interrupt_blocks = pool.take_flags();
     interrupt_blocks.resize(blocks.len(), false);
     if options.interrupt_polling {
-        if let Some(primary) = interrupt_blocks.get_mut(primary_index) {
-            *primary = true;
-        }
-        for (index, block) in blocks.iter().enumerate() {
-            if block.is_entrypoint() {
-                interrupt_blocks[index] = true;
-            }
-        }
-        cfg.mark_backedge_targets(&mut interrupt_blocks);
+        cfg.mark_loop_polls(&mut interrupt_blocks);
     }
     let cfg_at = read_counter(timer);
     let mut predecessor_counts = pool.take_shorts();
