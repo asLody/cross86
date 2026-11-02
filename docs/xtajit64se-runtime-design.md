@@ -349,9 +349,10 @@ xtajit can cross an arbitrary number of integer-only translated blocks and
 native leaf calls while FP state remains native-compatible. FP-using generated
 code pays the materialization cost once, when it first needs the guest state.
 
-This rules out an unsafe shortcut in cross86: removing its FP save/restore from
+This rules out an unsafe shortcut in cross86: removing its FPCR save/restore from
 the native exit without tracking the active hardware state would corrupt MXCSR
-control/status. Alignment requires a per-thread lazy state plus compile-time
+control. FPSR is different: MXCSR status is volatile across x64 calls, so the
+native exit neither saves nor restores it. Alignment requires a per-thread lazy state plus compile-time
 knowledge of which continuation blocks need guest FP. All externally observable
 slow exits must first synchronize the lazy state into `GuestContext`.
 

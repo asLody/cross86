@@ -2994,23 +2994,22 @@ fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
 }
 
 fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    // FPCR is all that native code depends on. MXCSR status is volatile across
+    // x64 calls, and reading or writing FPSR waits for the out-of-order window
+    // to drain, which games pay on every native call.
     let fpcr = CODEGEN_RESULT;
-    let fpsr = CACHE_ADDR;
     if cfg!(target_arch = "arm64ec") {
         append_jit(words, |writer| {
             jit!(writer;
-                mrs X(fpsr), S3_3_C4_C4_1;
                 mrs X(fpcr), S3_3_C4_C4_0;
-                bfi X(fpsr), X(fpcr), #32, #32;
-                str X(fpsr), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]
+                str X(fpcr), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]
             )
         })?;
     }
     append_jit(words, |writer| {
         jit!(writer;
-            ldp X(fpcr), X(fpsr), [sp, #HOST_FP_SAVE_OFFSET];
-            msr S3_3_C4_C4_0, X(fpcr);
-            msr S3_3_C4_C4_1, X(fpsr)
+            ldr X(fpcr), [sp, #HOST_FP_SAVE_OFFSET];
+            msr S3_3_C4_C4_0, X(fpcr)
         )
     })
 }
