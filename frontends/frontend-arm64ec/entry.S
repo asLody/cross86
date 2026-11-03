@@ -230,9 +230,7 @@ cross86_cached_candidate:
   msr nzcv, x6
   ldp x9, x24, [sp, #TAIL_FLAGS]
   ldr x10, [sp, #TAIL_FP_STATE]
-  lsr x11, x10, #32
-  msr fpcr, x11
-  msr fpsr, x10
+  msr fpcr, x10
   br x13
 
 cross86_cached_miss:

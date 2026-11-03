@@ -129,6 +129,7 @@ impl Backend for Aarch64Backend {
         guest_context.backend.helper_call_entry = self.stubs.helper_call_entry(shared_code_entry);
         guest_context.backend.native_leaf_return_entry =
             self.stubs.native_leaf_return_entry(shared_code_entry);
+        guest_context.backend.native_jump_entry = self.stubs.native_jump_entry(shared_code_entry);
         guest_context.backend.jit_return_cache_entry =
             self.stubs.return_cache_entry(shared_code_entry);
         guest_context.backend.jit_return_lookup_entry =

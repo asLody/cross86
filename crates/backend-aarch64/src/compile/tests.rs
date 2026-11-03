@@ -1588,10 +1588,9 @@ fn double_precision_f32_store_has_a_recoverable_native_store() {
     assert_eq!(memory_faults(&double), memory_faults(&extended) + 1);
 }
 
-#[test]
-fn interrupt_poll_is_emitted_at_the_primary_entry() {
-    let output = compile_with(
-        &[0x90, 0xc3],
+fn compile_polled(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    compile_with(
+        bytes,
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
         TranslationOptions {
@@ -1601,18 +1600,47 @@ fn interrupt_poll_is_emitted_at_the_primary_entry() {
             },
             ..TranslationOptions::default()
         },
-    );
+    )
+}
+
+fn poll_count(output: &super::output::Aarch64CompileOutput) -> usize {
+    output
+        .code_words()
+        .iter()
+        .filter(|&&word| word == aarch64_asm::enc::brk(0xcafe))
+        .count()
+}
+
+#[test]
+fn interrupt_polls_leave_code_without_loops_alone() {
+    // nop; ret
+    assert_eq!(poll_count(&compile_polled(&[0x90, 0xc3])), 0);
+    // call +0; ret
+    assert_eq!(poll_count(&compile_polled(&[0xe8, 0, 0, 0, 0, 0xc3])), 0);
+    // jmp +0x100
+    assert_eq!(poll_count(&compile_polled(&[0xe9, 0, 1, 0, 0])), 0);
+}
+
+#[test]
+fn interrupt_polls_cover_what_can_leave_a_loop() {
+    // An indirect jump can go backward.
+    let output = compile_polled(&[0xff, 0xe0]); // jmp rax
+    assert_eq!(poll_count(&output), 1);
     let body = output.body_word_offset() as usize;
     let words = output.code_words();
     let trap = poll_trap_target(words, body + 1)
-        .unwrap_or_else(|| panic!("the entry poll must branch to its trap"));
-
+        .unwrap_or_else(|| panic!("the poll must branch to its trap"));
     assert_eq!(words[trap], aarch64_asm::enc::brk(0xcafe));
     assert_eq!(output.statepoints()[0].word_offset(), 0);
     assert_eq!(output.statepoints()[0].guest_ip(), 0x1000);
     assert!(output.statepoints().iter().any(|point| {
         point.word_offset() as usize == trap - body && point.guest_ip() == 0x1000
     }));
+    // So can a direct jump out of the superblock to a lower address.
+    assert_eq!(
+        poll_count(&compile_polled(&[0xe9, 0x00, 0xff, 0xff, 0xff])),
+        1
+    );
 }
 
 /// Returns the word a poll's `cbnz` at `branch` jumps to.
@@ -1652,7 +1680,7 @@ fn interrupt_poll_keeps_its_trap_off_the_loop_path() {
     let traps = (0..words.len())
         .filter(|&index| words[index] == trap)
         .collect::<Vec<_>>();
-    assert_eq!(traps.len(), 2, "the entry and the loop header poll");
+    assert_eq!(traps.len(), 1, "the loop header polls");
     for &index in &traps {
         let previous = words[index - 1] & 0x7f00_0000;
         assert!(
@@ -1687,7 +1715,7 @@ fn interrupt_poll_keeps_its_trap_off_the_loop_path() {
         })
         .collect::<Vec<_>>();
     resumed.sort_unstable();
-    assert_eq!(resumed, [0x1000, 0x1005]);
+    assert_eq!(resumed, [0x1005]);
 }
 
 #[test]
@@ -1724,7 +1752,7 @@ fn interrupt_poll_is_emitted_at_an_internal_backedge_target() {
         .filter(|&&word| word == aarch64_asm::enc::brk(0xcafe))
         .count();
 
-    assert_eq!(polls, 2);
+    assert_eq!(polls, 1);
 }
 
 #[test]
@@ -1760,7 +1788,7 @@ fn interrupt_polls_add_only_their_own_words_to_a_loop() {
         .filter(|&&word| word == aarch64_asm::enc::brk(0xcafe))
         .count();
 
-    assert_eq!(polls, 2, "the entry and the loop header poll");
+    assert_eq!(polls, 1, "the loop header polls");
     // A doorbell load, an untaken branch and an out-of-line trap per poll:
     // polls must not force flag materialization into the loop.
     assert_eq!(
@@ -3528,7 +3556,10 @@ fn back_to_back_rdtsc_compiles_the_overwritten_read() {
         .filter(|word| **word & !0x1f == 0xd53b_e040)
         .count();
 
-    assert_eq!(counter_reads, 1, "only the surviving timestamp reads the counter");
+    assert_eq!(
+        counter_reads, 1,
+        "only the surviving timestamp reads the counter"
+    );
 }
 
 #[test]
@@ -5698,6 +5729,7 @@ fn production_entry_executes_runtime_abi() {
     context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
     context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
     context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
+    context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
     context.runtime.jit_return_entry = stubs.return_entry(stub_base);
     let result = unsafe {
         // SAFETY: the generated block receives a valid mutable guest context.

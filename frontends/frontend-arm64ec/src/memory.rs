@@ -23,7 +23,10 @@ const CODE_RANGE_CACHE_SIZE: usize = 256;
 const PERMISSION_CACHE_SIZE: usize = 256;
 const FAST_FORWARD_SEQUENCE: [u8; 10] =
     [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9];
-const NATIVE_LEAF_LIMIT: usize = 32;
+const NATIVE_LEAF_WORDS: usize = 1024;
+const NATIVE_LEAF_PATHS: usize = 64;
+const NATIVE_LEAF_TRAMPOLINES: usize = 4;
+const TEB_REGISTER: u32 = 18;
 
 #[derive(Copy, Clone)]
 struct CodeRangeCacheEntry {
@@ -284,7 +287,7 @@ impl Frontend for Arm64EcFrontend {
 }
 
 /// Resolves an x64 fast-forward-sequence export thunk to its ARM64EC body and
-/// whether the body is a pure integer leaf.
+/// whether the body is a leaf that needs no native exit.
 pub(crate) fn resolve_native_ffs(address: u64) -> Option<(u64, bool)> {
     let mut thunk = [0; 14];
     read_process_memory(address, &mut thunk).ok()?;
@@ -300,57 +303,339 @@ pub(crate) fn resolve_native_ffs(address: u64) -> Option<(u64, bool)> {
     {
         return None;
     }
-    Some((body, pure_integer_leaf(body)))
+    Some((body, native_leaf(body) && is_leaf_export(address)))
 }
 
-fn pure_integer_leaf(mut address: u64) -> bool {
-    for _ in 0..NATIVE_LEAF_LIMIT {
+/// Exports a leaf call can stand in for. An ARM64EC body has the AArch64 calling
+/// convention, and only its entry thunk maps a signature with floating-point,
+/// large structure or hidden result arguments from the x64 one, which code cannot
+/// show. These take at most three integer arguments, or one double in xmm0, and
+/// return one integer: the fault path in `exception::host_fault` restores three.
+const LEAF_EXPORTS: &[&[u8]] = &[
+    b"GetCurrentProcess",
+    b"GetCurrentProcessId",
+    b"GetCurrentThread",
+    b"GetCurrentThreadId",
+    b"GetLastError",
+    b"SetLastError",
+    b"TlsGetValue",
+    b"_finite",
+    b"_isnan",
+    b"memchr",
+    b"memcmp",
+    b"memcpy",
+    b"memmove",
+    b"memset",
+    b"strchr",
+    b"strcmp",
+    b"strlen",
+    b"strncmp",
+    b"wcschr",
+    b"wcscmp",
+    b"wcslen",
+    b"wcsncmp",
+];
+
+/// Whether `address` is the export of its image under a name in `LEAF_EXPORTS`.
+fn is_leaf_export(address: u64) -> bool {
+    leaf_export_name_matches(address).unwrap_or(false)
+}
+
+fn leaf_export_name_matches(address: u64) -> Option<bool> {
+    let image = query(address).ok()?.allocation_base as u64;
+    let target = u32::try_from(address.checked_sub(image)?).ok()?;
+    let read_u32 = |rva: u64| {
         let mut bytes = [0; 4];
-        if read_process_memory(address, &mut bytes).is_err() {
-            return false;
-        }
-        let word = u32::from_le_bytes(bytes);
-        if word == 0xd65f_03c0 {
-            return true;
-        }
-        if !pure_integer_word(word) {
-            return false;
-        }
-        address = address.saturating_add(4);
+        read_process_memory(image.checked_add(rva)?, &mut bytes).ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let headers = u64::from(read_u32(0x3c)?);
+    // The export directory is the first data directory of a PE32+ optional header.
+    let directory = u64::from(read_u32(headers + 24 + 112)?);
+    if directory == 0 {
+        return Some(false);
     }
-    false
+    let field = |offset: u64| read_u32(directory + offset).map(u64::from);
+    let (functions, names) = (field(20)?, field(24)?);
+    let (function_table, name_table, ordinal_table) = (field(28)?, field(32)?, field(36)?);
+    let mut table = alloc::vec![0_u8; usize::try_from(functions).ok()? * 4];
+    read_process_memory(image + function_table, &mut table).ok()?;
+    let ordinal = table
+        .chunks_exact(4)
+        .position(|rva| rva == target.to_le_bytes())?;
+    let mut table = alloc::vec![0_u8; usize::try_from(names).ok()? * 2];
+    read_process_memory(image + ordinal_table, &mut table).ok()?;
+    let name_index = table
+        .chunks_exact(2)
+        .position(|value| usize::from(u16::from_le_bytes([value[0], value[1]])) == ordinal)?;
+    let name_rva = read_u32(name_table + name_index as u64 * 4)?;
+    let mut name = [0_u8; 32];
+    read_process_memory(image + u64::from(name_rva), &mut name).ok()?;
+    Some(
+        LEAF_EXPORTS
+            .iter()
+            .any(|leaf| name.get(..leaf.len()) == Some(*leaf) && name.get(leaf.len()) == Some(&0)),
+    )
 }
 
-fn pure_integer_word(word: u32) -> bool {
+fn read_leaf_word(address: u64) -> Option<u32> {
+    let mut bytes = [0; 4];
+    read_process_memory(address, &mut bytes)
+        .ok()
+        .map(|()| u32::from_le_bytes(bytes))
+}
+
+fn native_leaf(entry: u64) -> bool {
+    native_leaf_in(entry, &read_leaf_word)
+}
+
+/// Whether `pc` is an instruction of the native leaf at `entry`.
+pub(crate) fn native_leaf_holds(entry: u64, pc: u64) -> bool {
+    leaf_holds_in(entry, pc, &read_leaf_word)
+}
+
+fn leaf_holds_in(entry: u64, pc: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
+    let mut held = false;
+    walk_native_leaf(entry, read, &mut |address| held |= address == pc) && held
+}
+
+fn native_leaf_in(entry: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
+    walk_native_leaf(entry, read, &mut |_| {})
+}
+
+/// Walks every path of a native body up to its returns. A leaf runs on the JIT
+/// stack with the guest's FPCR and with the guest's state still in registers, so
+/// it may only compute in volatile registers and access memory, whose faults
+/// call it again through the full native exit. The flags it clobbers are volatile
+/// across x64 calls, as on that exit.
+fn walk_native_leaf(
+    mut entry: u64,
+    read: &impl Fn(u64) -> Option<u32>,
+    visit: &mut impl FnMut(u64),
+) -> bool {
+    // A trampoline, such as memcpy to memmove, does not count as the body.
+    for _ in 0..NATIVE_LEAF_TRAMPOLINES {
+        match read(entry).map(leaf_step) {
+            Some(LeafStep::Branch(delta)) => entry = entry.saturating_add_signed(delta),
+            Some(_) => break,
+            None => return false,
+        }
+    }
+    let mut visited = [0_u64; NATIVE_LEAF_WORDS / 64];
+    let mut pending = [0_i64; NATIVE_LEAF_PATHS];
+    let mut paths = 1;
+    while paths > 0 {
+        paths -= 1;
+        let mut offset = pending[paths];
+        loop {
+            let index = offset / 4;
+            if !(0..NATIVE_LEAF_WORDS as i64).contains(&index) {
+                return false;
+            }
+            let (word, bit) = (index as usize / 64, 1_u64 << (index % 64));
+            if visited[word] & bit != 0 {
+                break;
+            }
+            visited[word] |= bit;
+            let address = entry.saturating_add_signed(offset);
+            visit(address);
+            let Some(instruction) = read(address) else {
+                return false;
+            };
+            match leaf_step(instruction) {
+                LeafStep::Return => break,
+                LeafStep::Next => offset += 4,
+                LeafStep::Branch(delta) => offset += delta,
+                LeafStep::Fork(delta) => {
+                    if paths == pending.len() {
+                        return false;
+                    }
+                    pending[paths] = offset + delta;
+                    paths += 1;
+                    offset += 4;
+                }
+                LeafStep::Reject => return false,
+            }
+        }
+    }
+    true
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum LeafStep {
+    Return,
+    Next,
+    Branch(i64),
+    Fork(i64),
+    Reject,
+}
+
+const fn sign_extended(value: u32, bits: u32) -> i64 {
+    ((value as i64) << (64 - bits)) >> (64 - bits)
+}
+
+const fn leaf_if(allowed: bool, step: LeafStep) -> LeafStep {
+    if allowed { step } else { LeafStep::Reject }
+}
+
+fn leaf_step(word: u32) -> LeafStep {
+    let rd = word & 31;
+    let rn = (word >> 5) & 31;
+    let rm = (word >> 16) & 31;
+    let ra = (word >> 10) & 31;
+    let next = |registers: &[u32]| {
+        leaf_if(
+            registers.iter().copied().all(allowed_leaf_register),
+            LeafStep::Next,
+        )
+    };
+    // RET, and hints and barriers.
+    if word == 0xd65f_03c0 {
+        return LeafStep::Return;
+    }
+    if word & 0xffff_f01f == 0xd503_201f || word & 0xffff_f09f == 0xd503_309f {
+        return LeafStep::Next;
+    }
+    if word & 0xfc00_0000 == 0x1400_0000 {
+        return LeafStep::Branch(sign_extended(word & 0x03ff_ffff, 26) * 4);
+    }
+    if word & 0xff00_0010 == 0x5400_0000 {
+        return LeafStep::Fork(sign_extended((word >> 5) & 0x7_ffff, 19) * 4);
+    }
+    if word & 0x7e00_0000 == 0x3400_0000 {
+        return leaf_if(
+            allowed_leaf_register(rd),
+            LeafStep::Fork(sign_extended((word >> 5) & 0x7_ffff, 19) * 4),
+        );
+    }
+    if word & 0x7e00_0000 == 0x3600_0000 {
+        return leaf_if(
+            allowed_leaf_register(rd),
+            LeafStep::Fork(sign_extended((word >> 5) & 0x3fff, 14) * 4),
+        );
+    }
+    // FMOV from a vector register reads it and depends on no FPCR state.
+    if word & 0xffff_fc00 == 0x1e26_0000 || word & 0xffff_fc00 == 0x9e66_0000 {
+        return next(&[rd]);
+    }
+    // DUP from a general register, which memset fills with.
+    if word & 0xbfe0_fc00 == 0x0e00_0c00 {
+        return leaf_if(
+            allowed_leaf_vector(rd) && allowed_leaf_register(rn),
+            LeafStep::Next,
+        );
+    }
+    // ADR and ADRP.
+    if word & 0x1f00_0000 == 0x1000_0000 {
+        return next(&[rd]);
+    }
+    if let Some(step) = leaf_memory(word) {
+        return step;
+    }
+    // Add and subtract: an immediate or extended form reads SP as register 31,
+    // and writes it unless it sets flags. Only addressing reads the TEB register.
+    let flag_setting = word & 0x2000_0000 != 0;
+    let immediate = word & 0x1f00_0000 == 0x1100_0000;
+    let extended = word & 0x1fe0_0000 == 0x0b20_0000;
+    if immediate || extended {
+        if rn == 31 || (rd == 31 && !flag_setting) {
+            return LeafStep::Reject;
+        }
+        let base = if rn == TEB_REGISTER { 0 } else { rn };
+        return if immediate {
+            next(&[rd, base])
+        } else {
+            next(&[rd, base, rm])
+        };
+    }
+    if word & 0x1f20_0000 == 0x0b00_0000 {
+        return next(&[rd, rn, rm]);
+    }
+    // Move wide.
     if word & 0x1f80_0000 == 0x1280_0000 {
-        return allowed_leaf_register(word & 31);
+        return next(&[rd]);
     }
-    if word & 0x1f00_0000 == 0x0a00_0000 {
-        return [word & 31, (word >> 5) & 31, (word >> 16) & 31]
-            .into_iter()
-            .all(allowed_leaf_register);
+    // Logical immediate: register 31 is SP as a result unless flags are set.
+    if word & 0x1f80_0000 == 0x1200_0000 {
+        return leaf_if(
+            rd != 31 || word & 0x6000_0000 == 0x6000_0000,
+            next(&[rd, rn]),
+        );
     }
-    // ADD/SUB (shifted register), excluding flag-setting and extended forms.
-    if word & 0x3f20_0000 == 0x0b00_0000 {
-        return [word & 31, (word >> 5) & 31, (word >> 16) & 31]
-            .into_iter()
-            .all(allowed_leaf_register);
+    // Logical shifted register, extract, conditional select, two sources.
+    if word & 0x1f00_0000 == 0x0a00_0000
+        || word & 0x1f80_0000 == 0x1380_0000
+        || word & 0x1fe0_0000 == 0x1a80_0000
+        || word & 0x5fe0_0000 == 0x1ac0_0000
+    {
+        return next(&[rd, rn, rm]);
     }
+    // Bitfield, and one source: bit and byte reversal, count leading.
+    if word & 0x1f80_0000 == 0x1300_0000 || word & 0x5fff_0000 == 0x5ac0_0000 {
+        return next(&[rd, rn]);
+    }
+    // Three sources: multiply.
     if word & 0x1f00_0000 == 0x1b00_0000 {
-        return [
-            word & 31,
-            (word >> 5) & 31,
-            (word >> 10) & 31,
-            (word >> 16) & 31,
-        ]
-        .into_iter()
-        .all(allowed_leaf_register);
+        return next(&[rd, rn, rm, ra]);
     }
-    false
+    LeafStep::Reject
 }
 
+/// Loads and stores, which take any base but SP. A base is written back only in
+/// a volatile register. FPCR does not affect what they do to vector registers.
+fn leaf_memory(word: u32) -> Option<LeafStep> {
+    let rt = word & 31;
+    let rn = (word >> 5) & 31;
+    let rm = (word >> 16) & 31;
+    let rt2 = (word >> 10) & 31;
+    let vector = word & (1 << 26) != 0;
+    let base_and_data = |write_back: bool, data: &[u32]| {
+        let base = rn != 31 && (allowed_leaf_register(rn) || (rn == TEB_REGISTER && !write_back));
+        let data = data.iter().copied().all(|register| {
+            if vector {
+                allowed_leaf_vector(register)
+            } else {
+                allowed_leaf_register(register)
+            }
+        });
+        leaf_if(base && data, LeafStep::Next)
+    };
+    // Unsigned immediate.
+    if word & 0x3b00_0000 == 0x3900_0000 {
+        return Some(base_and_data(false, &[rt]));
+    }
+    // Register offset.
+    if word & 0x3b20_0c00 == 0x3820_0800 {
+        return Some(leaf_if(
+            allowed_leaf_register(rm),
+            base_and_data(false, &[rt]),
+        ));
+    }
+    // Unscaled, post-indexed and pre-indexed; the remaining form is unprivileged.
+    if word & 0x3b20_0000 == 0x3800_0000 {
+        return Some(match (word >> 10) & 3 {
+            0 => base_and_data(false, &[rt]),
+            1 | 3 => base_and_data(true, &[rt]),
+            _ => LeafStep::Reject,
+        });
+    }
+    // Pairs: no-allocate and signed offset, post-indexed and pre-indexed.
+    if word & 0x3a00_0000 == 0x2800_0000 {
+        let write_back = (word >> 23) & 1 != 0;
+        return Some(base_and_data(write_back, &[rt, rt2]));
+    }
+    None
+}
+
+/// The call/return stack pointer in x17 is saved around a leaf.
 const fn allowed_leaf_register(register: u32) -> bool {
-    matches!(register, 0..=16 | 31)
+    matches!(register, 0..=17 | 31)
+}
+
+/// Vector registers a leaf may write: xmm0 to xmm5, volatile across x64 calls,
+/// and the ones above the guest's.
+const fn allowed_leaf_vector(register: u32) -> bool {
+    matches!(register, 0..=5 | 16..=31)
 }
 
 fn executable_allocation_range(first: MemoryBasicInformation) -> (u64, u64) {
@@ -647,9 +932,9 @@ fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeRangeCache, CodeRangeCacheEntry, MemoryPerms, PAGE_EXECUTE_READ, PAGE_NOACCESS,
-        PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
-        allows_x64_translation, pure_integer_word,
+        CodeRangeCache, CodeRangeCacheEntry, LeafStep, MemoryPerms, PAGE_EXECUTE_READ,
+        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
+        allows_x64_translation, leaf_holds_in, leaf_step, native_leaf_in,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -736,11 +1021,132 @@ mod tests {
         assert_eq!(cache.len, 0);
     }
 
+    fn is_leaf(words: &[u32]) -> bool {
+        native_leaf_in(0x1000, &|address| {
+            words
+                .get(usize::try_from(address.checked_sub(0x1000)? / 4).ok()?)
+                .copied()
+        })
+    }
+
     #[test]
-    fn native_leaf_accepts_non_flag_setting_register_adds() {
-        assert!(pure_integer_word(0x8b09_0149));
-        assert!(pure_integer_word(0xca00_0089));
-        assert!(!pure_integer_word(0xab09_0149));
+    fn native_leaf_accepts_integer_computation_and_flag_setting() {
+        assert_eq!(leaf_step(0x8b09_0149), LeafStep::Next);
+        assert_eq!(leaf_step(0xca00_0089), LeafStep::Next);
+        assert_eq!(leaf_step(0xab09_0149), LeafStep::Next);
+    }
+
+    #[test]
+    fn native_leaf_accepts_ucrtbase_finite() {
+        // fmov x8, d0; ubfx x8, x8, #52, #11; cmp x8, #0x7ff; cset w0, lo; ret
+        assert!(is_leaf(&[
+            0x9e66_0008,
+            0xd374_f908,
+            0xf11f_fd1f,
+            0x1a9f_27e0,
+            0xd65f_03c0
+        ]));
+    }
+
+    #[test]
+    fn native_leaf_accepts_teb_accessors() {
+        // ldr w0, [x18, #0x48]; ret
+        assert!(is_leaf(&[0xb940_4a40, 0xd65f_03c0]));
+        // str wzr, [x18, #0x68]; add x8, x18, w0, uxtw #3; ldr x0, [x8, #0x1480]; ret
+        assert!(is_leaf(&[
+            0xb900_6a5f,
+            0x8b20_4e48,
+            0xf94a_4100,
+            0xd65f_03c0
+        ]));
+    }
+
+    #[test]
+    fn native_leaf_accepts_memory_copies() {
+        // cbz x2, ret; ldrb w8, [x1], #1; strb w8, [x0], #1; sub x2, x2, #1;
+        // cbnz x2, -12; ret
+        assert!(is_leaf(&[
+            0xb400_00a2,
+            0x3840_1428,
+            0x3800_1408,
+            0xd100_0442,
+            0xb5ff_ff82,
+            0xd65f_03c0
+        ]));
+        // ldp x8, x9, [x1]; stp x8, x9, [x0]; ret
+        assert!(is_leaf(&[0xa940_2428, 0xa900_2408, 0xd65f_03c0]));
+        // dup v0.2d, x8; stp q0, q0, [x0]; ldr x17, [x8, #8]; ret
+        assert!(is_leaf(&[
+            0x4e08_0d00,
+            0xad00_0000,
+            0xf940_0511,
+            0xd65f_03c0
+        ]));
+    }
+
+    #[test]
+    fn native_leaf_holds_only_the_instructions_of_its_paths() {
+        // b.ne +8; ret; ldr w0, [x18, #0x48]; ret; udf
+        let words = [
+            0x5400_0041_u32,
+            0xd65f_03c0,
+            0xb940_4a40,
+            0xd65f_03c0,
+            0x0000_0000,
+        ];
+        let read = |address: u64| {
+            words
+                .get(usize::try_from(address.checked_sub(0x1000)? / 4).ok()?)
+                .copied()
+        };
+        assert!(leaf_holds_in(0x1000, 0x1008, &read));
+        assert!(!leaf_holds_in(0x1000, 0x1010, &read));
+        assert!(!leaf_holds_in(0x2000, 0x2000, &read));
+    }
+
+    #[test]
+    fn native_leaf_follows_a_trampoline_to_its_body() {
+        // b +8; udf; ret
+        assert!(is_leaf(&[0x1400_0002, 0x0000_0000, 0xd65f_03c0]));
+    }
+
+    #[test]
+    fn native_leaf_rejects_what_it_cannot_run() {
+        for word in [
+            0xf81f_0ffe_u32, // str x30, [sp, #-16]!
+            0xa9bf_7bfd,     // stp x29, x30, [sp, #-16]!
+            0xf940_03e0,     // ldr x0, [sp]
+            0xd100_43ff,     // sub sp, sp, #0x10
+            0xf900_0113,     // str x19, [x8]: a preserved guest register
+            0xf840_0652,     // ldr x18, [x18], #0: the TEB register
+            0xd63f_0100,     // blr x8
+            0x9400_0000,     // bl
+            0xd61f_0100,     // br x8
+            0x1e22_0000,     // scvtf s0, w0: depends on FPCR
+            0x1e62_0000,     // scvtf d0, w0
+            0x1e62_2820,     // fadd d0, d1, d2
+            0xfd00_0106,     // str d6, [x8]: xmm6 is preserved
+            0x4e08_0d06,     // dup v6.2d, x8
+            0xd51b_4400,     // msr fpcr, x0
+            0xd400_0001,     // svc
+            0xaa00_03f3,     // mov x19, x0
+        ] {
+            assert_eq!(leaf_step(word), LeafStep::Reject, "{word:08x}");
+        }
+    }
+
+    #[test]
+    fn native_leaf_rejects_paths_that_leave_it() {
+        // No return.
+        assert!(!is_leaf(&[0xd503_201f]));
+        // A reject on the branch taken only.
+        assert!(!is_leaf(&[0x5400_0048, 0xd65f_03c0, 0xd63f_0100]));
+    }
+
+    #[test]
+    fn native_leaf_terminates_on_loops() {
+        // b.ne -0; ret
+        assert!(is_leaf(&[0x5400_0001, 0xd65f_03c0]));
     }
 
     #[test]

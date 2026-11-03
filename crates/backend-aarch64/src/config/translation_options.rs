@@ -281,7 +281,7 @@ pub struct RuntimeCapabilities {
     pub callret_guard_pages: bool,
     /// Generated AcqRel accesses may patch alignment faults into cold fallbacks.
     pub dynamic_unaligned_tso_patches: bool,
-    /// The runtime consumes cooperative interrupt polls at entries and backedges.
+    /// The runtime consumes cooperative interrupt polls at what closes a loop.
     pub interrupt_polling: bool,
 }
 

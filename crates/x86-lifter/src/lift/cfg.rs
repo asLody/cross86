@@ -58,15 +58,40 @@ impl<'a> Cfg<'a> {
         &self.flows
     }
 
-    pub(super) fn mark_backedge_targets(&self, targets: &mut [bool]) {
+    /// Marks the blocks a poll must start so that every loop polls. A loop goes
+    /// backward by a branch or an indirect jump: within this superblock, the target
+    /// polls, and leaving it, the source does. Calls grow the stack and returns
+    /// come back to where a call went forward from, so neither makes a loop alone.
+    pub(super) fn mark_loop_polls(&self, polls: &mut [bool]) {
         for (source, flow) in self.flows.iter().copied().enumerate() {
             match flow {
-                Flow::Jump { target, .. } => mark_backedge(source, target, targets),
+                Flow::Jump { target, .. } => self.mark_loop_poll(source, target, polls),
                 Flow::Branch { taken, skipped } => {
-                    mark_backedge(source, taken, targets);
-                    mark_backedge(source, skipped, targets);
+                    self.mark_loop_poll(source, taken, polls);
+                    self.mark_loop_poll(source, skipped, polls);
                 }
             }
+        }
+    }
+
+    fn mark_loop_poll(&self, source: usize, target: Target, polls: &mut [bool]) {
+        let poll = match target {
+            Target::Block(target) => (target <= source).then_some(target),
+            Target::Exit {
+                reason: ExitReason::Direct,
+                value: ExitValue::Guest(rip),
+            } => self.blocks[source]
+                .start()
+                .is_some_and(|start| rip <= start)
+                .then_some(source),
+            Target::Exit {
+                reason: ExitReason::Indirect,
+                ..
+            } => Some(source),
+            Target::Exit { .. } => None,
+        };
+        if let Some(marked) = poll.and_then(|block| polls.get_mut(block)) {
+            *marked = true;
         }
     }
 
@@ -124,15 +149,6 @@ pub(super) enum ExitValue {
     Guest(u64),
     Dynamic,
     Address,
-}
-
-fn mark_backedge(source: usize, target: Target, targets: &mut [bool]) {
-    if let Target::Block(target) = target
-        && target <= source
-        && let Some(marked) = targets.get_mut(target)
-    {
-        *marked = true;
-    }
 }
 
 fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Flow, LiftError> {
