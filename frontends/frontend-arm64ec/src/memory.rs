@@ -378,13 +378,29 @@ fn leaf_export_name_matches(address: u64) -> Option<bool> {
     )
 }
 
+fn read_leaf_word(address: u64) -> Option<u32> {
+    let mut bytes = [0; 4];
+    read_process_memory(address, &mut bytes)
+        .ok()
+        .map(|()| u32::from_le_bytes(bytes))
+}
+
 fn native_leaf(entry: u64) -> bool {
-    native_leaf_in(entry, &|address| {
-        let mut bytes = [0; 4];
-        read_process_memory(address, &mut bytes)
-            .ok()
-            .map(|()| u32::from_le_bytes(bytes))
-    })
+    native_leaf_in(entry, &read_leaf_word)
+}
+
+/// Whether `pc` is an instruction of the native leaf at `entry`.
+pub(crate) fn native_leaf_holds(entry: u64, pc: u64) -> bool {
+    leaf_holds_in(entry, pc, &read_leaf_word)
+}
+
+fn leaf_holds_in(entry: u64, pc: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
+    let mut held = false;
+    walk_native_leaf(entry, read, &mut |address| held |= address == pc) && held
+}
+
+fn native_leaf_in(entry: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
+    walk_native_leaf(entry, read, &mut |_| {})
 }
 
 /// Walks every path of a native body up to its returns. A leaf runs on the JIT
@@ -392,7 +408,11 @@ fn native_leaf(entry: u64) -> bool {
 /// it may only compute in volatile registers and access memory, whose faults
 /// call it again through the full native exit. The flags it clobbers are volatile
 /// across x64 calls, as on that exit.
-fn native_leaf_in(mut entry: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
+fn walk_native_leaf(
+    mut entry: u64,
+    read: &impl Fn(u64) -> Option<u32>,
+    visit: &mut impl FnMut(u64),
+) -> bool {
     // A trampoline, such as memcpy to memmove, does not count as the body.
     for _ in 0..NATIVE_LEAF_TRAMPOLINES {
         match read(entry).map(leaf_step) {
@@ -417,7 +437,9 @@ fn native_leaf_in(mut entry: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
                 break;
             }
             visited[word] |= bit;
-            let Some(instruction) = read(entry.saturating_add_signed(offset)) else {
+            let address = entry.saturating_add_signed(offset);
+            visit(address);
+            let Some(instruction) = read(address) else {
                 return false;
             };
             match leaf_step(instruction) {
@@ -912,7 +934,7 @@ mod tests {
     use super::{
         CodeRangeCache, CodeRangeCacheEntry, LeafStep, MemoryPerms, PAGE_EXECUTE_READ,
         PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
-        allows_x64_translation, leaf_step, native_leaf_in,
+        allows_x64_translation, leaf_holds_in, leaf_step, native_leaf_in,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -1060,6 +1082,26 @@ mod tests {
             0xf940_0511,
             0xd65f_03c0
         ]));
+    }
+
+    #[test]
+    fn native_leaf_holds_only_the_instructions_of_its_paths() {
+        // b.ne +8; ret; ldr w0, [x18, #0x48]; ret; udf
+        let words = [
+            0x5400_0041_u32,
+            0xd65f_03c0,
+            0xb940_4a40,
+            0xd65f_03c0,
+            0x0000_0000,
+        ];
+        let read = |address: u64| {
+            words
+                .get(usize::try_from(address.checked_sub(0x1000)? / 4).ok()?)
+                .copied()
+        };
+        assert!(leaf_holds_in(0x1000, 0x1008, &read));
+        assert!(!leaf_holds_in(0x1000, 0x1010, &read));
+        assert!(!leaf_holds_in(0x2000, 0x2000, &read));
     }
 
     #[test]

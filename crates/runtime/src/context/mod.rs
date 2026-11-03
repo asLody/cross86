@@ -567,6 +567,9 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
     pub const JIT_NATIVE_JUMP_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, native_jump_entry);
+    /// The size the native jump stub keeps within, which tells a leaf it called
+    /// from one a generated call made.
+    pub const NATIVE_JUMP_STUB_BYTES: u64 = 128;
     pub const NATIVE_LEAF_ARGS: usize = Self::BACKEND + offset_of!(BackendState, native_leaf_args);
     pub const JIT_RETURN_CACHE_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, jit_return_cache_entry);

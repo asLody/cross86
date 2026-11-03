@@ -1094,6 +1094,10 @@ impl RuntimeStubs {
         words.push(enc::brk(0));
         let return_cache_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        assert!(
+            u64::from(return_cache_offset - native_jump_offset)
+                <= GuestContextLayout::NATIVE_JUMP_STUB_BYTES
+        );
         emit_return_cache_entry(&mut words)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let return_lookup_offset =
