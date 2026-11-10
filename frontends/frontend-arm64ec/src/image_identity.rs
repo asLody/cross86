@@ -25,12 +25,16 @@ const IMAGE_REL_BASED_DIR64: u16 = 10;
 struct CacheEntry {
     image: CodeImage,
     executable_relocations: Vec<RelocationSite>,
+    stable_ranges: Vec<(u64, u64)>,
+    identity_ranges: Vec<(u64, u64)>,
     stamp: u64,
 }
 
 struct ScannedImage {
     image: CodeImage,
     executable_relocations: Vec<RelocationSite>,
+    stable_ranges: Vec<(u64, u64)>,
+    identity_ranges: Vec<(u64, u64)>,
 }
 
 struct ImageCache {
@@ -89,6 +93,8 @@ impl ImageCache {
         self.entries.push(CacheEntry {
             image: scanned.image,
             executable_relocations: scanned.executable_relocations,
+            stable_ranges: scanned.stable_ranges,
+            identity_ranges: scanned.identity_ranges,
             stamp,
         });
     }
@@ -107,7 +113,13 @@ impl ImageCache {
             let Some(end) = range.end.checked_sub(image.base) else {
                 return false;
             };
-            if start >= end || end > image_len {
+            if start >= end
+                || end > image_len
+                || !entry
+                    .stable_ranges
+                    .iter()
+                    .any(|&(lo, hi)| lo <= range.start && range.end <= hi)
+            {
                 return false;
             }
             let first = entry.executable_relocations.partition_point(|site| {
@@ -123,7 +135,10 @@ impl ImageCache {
     fn invalidate(&mut self, range: Option<(u64, u64)>) {
         self.entries.retain(|entry| {
             range.is_some_and(|(start, end)| {
-                !ranges_overlap(start, end, entry.image.base, entry.image.end)
+                !entry
+                    .identity_ranges
+                    .iter()
+                    .any(|&(lo, hi)| ranges_overlap(start, end, lo, hi))
             })
         });
         self.unavailable
@@ -172,6 +187,20 @@ static SCAN_GATES: [Mutex<()>; IMAGE_SCAN_GATE_COUNT] =
     [const { Mutex::new(()) }; IMAGE_SCAN_GATE_COUNT];
 
 pub fn query(address: u64) -> Option<CodeImage> {
+    let sequence = mapping_sequence();
+    let image = query_image(address)?;
+    let end = address.checked_add(1)?;
+    (CACHE.read().ranges_are_portable(
+        image,
+        &[GuestRange {
+            start: address,
+            end,
+        }],
+    ) && mapping_sequence() == sequence)
+        .then_some(image)
+}
+
+fn query_image(address: u64) -> Option<CodeImage> {
     for _ in 0..2 {
         let sequence = mapping_sequence();
         {
@@ -271,8 +300,8 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
     ) {
         return None;
     }
-    // An image with a writable executable section has no stable identity;
-    // find it before reading relocations or hashing any section.
+    // Only immutable executable sections contribute to the image identity.
+    // Other sections must never be used by a portable artifact.
     let mut executable = Vec::new();
     for section in layout
         .sections
@@ -283,9 +312,11 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
         let section_end = section_start
             .checked_add(u64::from(section.mapped_size))?
             .min(end);
-        if section_start >= section_end || executable_range_is_writable(section_start, section_end)
-        {
+        if section_start >= section_end {
             return None;
+        }
+        if executable_range_is_writable(section_start, section_end) {
+            continue;
         }
         executable.push((section, section_end));
     }
@@ -296,7 +327,7 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
     let relocation_delta = base.wrapping_sub(layout.preferred_base);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cross86-pe-image-v2\0");
+    hasher.update(b"cross86-pe-image-v3-stable-sections\0");
     hasher.update(&layout.header);
     for relocation in &relocations {
         hasher.update(&relocation.virtual_address.to_le_bytes());
@@ -304,8 +335,13 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
     }
     let mut buffer = vec![0; HASH_CHUNK_BYTES];
     let mut executable_relocations = Vec::new();
+    let mut stable_ranges = Vec::new();
     let mut hashed_bytes = 0_usize;
     for (section, section_end) in executable {
+        stable_ranges.push((
+            base.checked_add(u64::from(section.virtual_address))?,
+            section_end,
+        ));
         let section_rva_end = section_end.checked_sub(base)?;
         executable_relocations.extend(relocations.iter().copied().filter(|site| {
             relocation_overlaps_range(*site, u64::from(section.virtual_address), section_rva_end)
@@ -322,12 +358,22 @@ fn scan_image(base: u64) -> Option<(ScannedImage, usize)> {
             relocation_delta,
         )?)?;
     }
+    // Changes outside these inputs cannot change the image digest. In particular,
+    // writes to an excluded executable section must not force a full rehash.
+    let mut identity_ranges = stable_ranges.clone();
+    identity_ranges.push((base, base.checked_add(layout.header.len() as u64)?));
+    if let Some(directory) = layout.relocations {
+        let start = base.checked_add(u64::from(directory.virtual_address))?;
+        identity_ranges.push((start, start.checked_add(u64::from(directory.size))?));
+    }
     let image = CodeImage::new(CodeImageId::new(*hasher.finalize().as_bytes()), base, end)?;
     executable_relocations.sort_unstable_by_key(|site| site.virtual_address);
     Some((
         ScannedImage {
             image,
             executable_relocations,
+            stable_ranges,
+            identity_ranges,
         },
         hashed_bytes,
     ))
@@ -644,10 +690,14 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         cache.insert(ScannedImage {
             image: first,
+            stable_ranges: vec![(first.base, first.end)],
+            identity_ranges: vec![(first.base, first.end)],
             executable_relocations: Vec::new(),
         });
         cache.insert(ScannedImage {
             image: second,
+            stable_ranges: vec![(second.base, second.end)],
+            identity_ranges: vec![(second.base, second.end)],
             executable_relocations: Vec::new(),
         });
         cache.invalidate(Some((0x2000, 0x2800)));
@@ -655,6 +705,41 @@ mod tests {
         assert_eq!(cache.find(0x4800), Some(second));
         cache.invalidate(None);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn image_identity_survives_changes_outside_its_hash_inputs() {
+        let image = CodeImage::new(CodeImageId::new([5; 32]), 0x1000, 0x8000)
+            .unwrap_or_else(|| unreachable!());
+        let mut cache = ImageCache::new();
+        for changed in [(0x1000, 0x1100), (0x2100, 0x2200), (0x7000, 0x7100)] {
+            cache.insert(ScannedImage {
+                image,
+                stable_ranges: vec![(0x2000, 0x3000)],
+                identity_ranges: vec![(0x1000, 0x1400), (0x2000, 0x3000), (0x7000, 0x7200)],
+                executable_relocations: Vec::new(),
+            });
+            // Excluded code and writable data do not contribute to the digest.
+            cache.invalidate(Some((0x4000, 0x6000)));
+            assert_eq!(cache.find(0x2100), Some(image));
+            assert!(!cache.ranges_are_portable(
+                image,
+                &[GuestRange {
+                    start: 0x4000,
+                    end: 0x4100
+                }]
+            ));
+            cache.invalidate(Some(changed));
+            assert!(cache.find(0x2100).is_none());
+        }
+        cache.insert(ScannedImage {
+            image,
+            stable_ranges: vec![(0x2000, 0x3000)],
+            identity_ranges: vec![(0x1000, 0x1400), (0x2000, 0x3000)],
+            executable_relocations: Vec::new(),
+        });
+        cache.invalidate(Some((image.base, image.end)));
+        assert!(cache.find(0x2100).is_none());
     }
 
     #[test]
@@ -670,6 +755,61 @@ mod tests {
         assert!(cache.is_unavailable(0x4800));
         cache.invalidate(None);
         assert!(!cache.is_unavailable(0x4800));
+    }
+
+    #[test]
+    fn mixed_image_only_allows_artifacts_inside_stable_sections() {
+        let mut cache = ImageCache::new();
+        let image = CodeImage::new(CodeImageId::new([4; 32]), 0x1000, 0x6000)
+            .unwrap_or_else(|| unreachable!());
+        cache.insert(ScannedImage {
+            image,
+            stable_ranges: vec![(0x2000, 0x3000), (0x4000, 0x5000)],
+            identity_ranges: vec![(0x1000, 0x1100), (0x2000, 0x3000), (0x4000, 0x5000)],
+            executable_relocations: Vec::new(),
+        });
+        assert!(cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: 0x2000,
+                end: 0x3000
+            }]
+        ));
+        assert!(!cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: 0x3000,
+                end: 0x3100
+            }]
+        ));
+        assert!(!cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: 0x2800,
+                end: 0x4100
+            }]
+        ));
+        assert!(!cache.ranges_are_portable(
+            image,
+            &[
+                GuestRange {
+                    start: 0x2000,
+                    end: 0x2100
+                },
+                GuestRange {
+                    start: 0x5000,
+                    end: 0x5100
+                },
+            ]
+        ));
+        cache.invalidate(Some((0x2000, 0x2100)));
+        assert!(!cache.ranges_are_portable(
+            image,
+            &[GuestRange {
+                start: 0x2000,
+                end: 0x2100
+            }]
+        ));
     }
 
     #[test]
@@ -794,6 +934,8 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         cache.insert(ScannedImage {
             image,
+            stable_ranges: vec![(image.base, image.end)],
+            identity_ranges: vec![(image.base, image.end)],
             executable_relocations: vec![RelocationSite {
                 virtual_address: 0x1120,
                 width: 8,
