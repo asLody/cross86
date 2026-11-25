@@ -73,7 +73,11 @@ pub(super) fn emit_instruction<B: StateBindings>(
     };
     let result = {
         let mut ctx = LowerCtx::new(emitter, position, inst, instruction, scratch);
-        if let Some(flags) = ctx.emitter.superblock.recovery_flags(inst) {
+        if instruction
+            .properties()
+            .contains(aarch64_ir::OpProperties::MAY_FAULT)
+            && let Some(flags) = ctx.emitter.superblock.recovery_flags(inst)
+        {
             recovery::record(&mut ctx, flags)?;
             ctx.rewind_inputs();
         }

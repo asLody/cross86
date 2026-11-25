@@ -697,6 +697,12 @@ impl SuperBlock {
         self.hints & mask != 0
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn has_aux_flag_store(&self) -> bool {
+        self.has_hint(hints::AUX_FLAG_STORE)
+    }
+
     pub fn recycle(self, pool: &crate::BufferPool) {
         pool.give_ir_blocks(self.blocks.into_buffer());
         pool.give_ir_instructions(self.instructions.into_buffer());

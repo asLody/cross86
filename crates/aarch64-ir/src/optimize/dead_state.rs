@@ -48,9 +48,51 @@ mod tests {
             assert_eq!(live & (1 << StateSlot::Gpr(0).index()) != 0, polling);
         }
     }
+
+    #[test]
+    fn summarize_block_matches_scan_block_across_read_write_and_poll() {
+        for polling in [false, true] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let entry = builder.entry();
+            let mut block = builder.block(entry).unwrap();
+            let v0 = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap();
+            block.write_state(source, v0, StateSlot::Gpr(1)).unwrap();
+            if polling {
+                block
+                    .set_statepoint(
+                        source,
+                        FlagRecovery::new(
+                            RecoveryFlags::Native {
+                                carry_inverted: true,
+                            },
+                            true,
+                        ),
+                        [],
+                    )
+                    .unwrap();
+                block.interrupt_poll(source).unwrap();
+                block.clear_statepoint();
+            }
+            let v2 = block.immediate(source, Type::I64, 5).unwrap();
+            block.write_state(source, v2, StateSlot::Gpr(2)).unwrap();
+            block
+                .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                .unwrap();
+            let ir = builder.finish().unwrap();
+            let (gen_mask, kill_mask) = summarize_block(&ir, entry);
+            let out = live_out(&ir, entry, &[0]);
+            assert_eq!(gen_mask | (out & !kill_mask), scan_block(&ir, entry, &[0]));
+        }
+    }
 }
 
 pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward: bool) {
+    if !has_sinkable_branch_exit(superblock) {
+        return;
+    }
     let block_count = superblock.blocks().count();
     let mut live_in = pool.take_words();
     live_in.resize(block_count, 0);
@@ -62,12 +104,24 @@ pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward:
             live_in[index] = scan_block(superblock, block, &live_in);
         }
     } else {
+        let mut gen_masks = pool.take_words();
+        gen_masks.resize(block_count, 0);
+        let mut kill_masks = pool.take_words();
+        kill_masks.resize(block_count, 0);
+        for index in 0..block_count {
+            let block = BlockId::from_index(index)
+                .unwrap_or_else(|| unreachable!("block indices are representable"));
+            let (gen_mask, kill_mask) = summarize_block(superblock, block);
+            gen_masks[index] = gen_mask;
+            kill_masks[index] = kill_mask;
+        }
         loop {
             let mut changed = false;
             for index in (0..block_count).rev() {
                 let block = BlockId::from_index(index)
                     .unwrap_or_else(|| unreachable!("block indices are representable"));
-                let live = scan_block(superblock, block, &live_in);
+                let out = live_out(superblock, block, &live_in);
+                let live = gen_masks[index] | (out & !kill_masks[index]);
                 if live != live_in[index] {
                     live_in[index] = live;
                     changed = true;
@@ -77,10 +131,68 @@ pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward:
                 break;
             }
         }
+        pool.give_words(gen_masks);
+        pool.give_words(kill_masks);
     }
 
     sink_exit_writes(superblock, &live_in);
     pool.give_words(live_in);
+}
+
+fn has_sinkable_branch_exit(superblock: &SuperBlock) -> bool {
+    for (block, data) in superblock.blocks() {
+        let Some(terminator) = data.terminator() else {
+            continue;
+        };
+        let TerminatorKind::Branch { taken, skipped, .. } = terminator.kind() else {
+            continue;
+        };
+        if !matches!(taken, BranchTarget::Exit { .. })
+            && !matches!(skipped, BranchTarget::Exit { .. })
+        {
+            continue;
+        }
+        let Some((_, instructions)) = superblock.block_instruction_slice(block) else {
+            continue;
+        };
+        for instruction in instructions.iter().rev() {
+            match instruction.opcode() {
+                Opcode::Nop => continue,
+                Opcode::WriteState => return true,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+fn summarize_block(superblock: &SuperBlock, block: BlockId) -> (usize, usize) {
+    let mut gen_mask = 0_usize;
+    let mut kill_mask = 0_usize;
+    if let Some((_, instructions)) = superblock.block_instruction_slice(block) {
+        for instruction in instructions.iter().rev() {
+            match instruction.opcode() {
+                Opcode::ReadState => {
+                    if let Some(slot) = StateSlot::decode(instruction.aux()) {
+                        gen_mask |= 1_usize << slot.index();
+                    }
+                }
+                Opcode::WriteState => {
+                    if let Some(slot) = StateSlot::decode(instruction.aux()) {
+                        let bit = 1_usize << slot.index();
+                        gen_mask &= !bit;
+                        kill_mask |= bit;
+                    }
+                }
+                Opcode::InterruptPoll => {
+                    gen_mask = ALL_STATE;
+                    kill_mask = ALL_STATE;
+                }
+                _ => {}
+            }
+        }
+    }
+    (gen_mask, kill_mask)
 }
 
 fn scan_block(superblock: &SuperBlock, block: BlockId, live_in: &[usize]) -> usize {

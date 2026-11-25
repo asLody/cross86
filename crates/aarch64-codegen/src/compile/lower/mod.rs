@@ -459,28 +459,29 @@ fn emit_block_instructions<B: StateBindings>(
     block: BlockId,
     skip: usize,
 ) -> Result<(), CompileError> {
-    let block_instructions = emitter
+    let (block_start, insts) = emitter
         .layout
-        .instructions(block)
+        .instruction_slice(block)
         .ok_or(CompileError::InvalidBlock(block))?;
-    let mut instructions = block_instructions
-        .skip(skip)
-        .map(|(position, inst)| {
-            let instruction = *emitter
-                .superblock
-                .instruction(inst)
-                .unwrap_or_else(|| unreachable!("layout instructions must exist"));
-            (position, inst, instruction)
-        })
-        .peekable();
+    let fuse_memory = emitter.config.fuse_memory_across_instructions;
     let mut nzcv = None;
+    let mut idx = skip;
 
-    while let Some((position, inst, instruction)) = instructions.next() {
+    while idx < insts.len() {
+        let position = block_start + idx;
+        let inst = insts[idx];
+        let instruction = *emitter
+            .superblock
+            .instruction(inst)
+            .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+        idx += 1;
+
         if emitter.allocation.is_redundant_state_access(position) {
             emitter.emit_allocation_moves(position)?;
             continue;
         }
-        if let Some(pair) = detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
+        if instruction.opcode() == Opcode::X87CopyPush
+            && let Some(pair) = detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
             && emit_x87_copy_pop_pair(emitter, bindings, &pair).map_err(|error| {
                 error.at(LoweringSite::Instruction {
                     inst,
@@ -488,21 +489,25 @@ fn emit_block_instructions<B: StateBindings>(
                 })
             })?
         {
-            for _ in 0..pair.instructions.len() - 1 {
-                let _ = instructions.next();
-            }
+            idx += pair.instructions.len() - 1;
             continue;
         }
-        let next_pair = (emitter.config.fuse_memory_across_instructions
+        let next_pair = (fuse_memory
             && matches!(
                 instruction.opcode(),
                 Opcode::LoadMem | Opcode::Pop | Opcode::Push | Opcode::StoreMem
             ))
         .then(|| {
-            let mut lookahead = instructions.clone();
+            let mut look_idx = idx;
             let mut skipped = 0;
-            loop {
-                let (next_position, next_inst, next_instruction) = lookahead.next()?;
+            while look_idx < insts.len() {
+                let next_position = block_start + look_idx;
+                let next_inst = insts[look_idx];
+                let next_instruction = *emitter
+                    .superblock
+                    .instruction(next_inst)
+                    .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+                look_idx += 1;
                 let next = (next_position, next_inst, next_instruction);
                 let unused_noop =
                     matches!(instruction.opcode(), Opcode::LoadMem | Opcode::StoreMem)
@@ -534,6 +539,7 @@ fn emit_block_instructions<B: StateBindings>(
                 }
                 skipped += 1;
             }
+            None
         })
         .flatten();
         if let Some((skipped, (next_position, next_inst, next_instruction))) = next_pair
@@ -571,9 +577,7 @@ fn emit_block_instructions<B: StateBindings>(
                 })
             })?
         {
-            for _ in 0..=skipped {
-                let _ = instructions.next();
-            }
+            idx += skipped + 1;
             continue;
         }
         let start_nzcv = nzcv.is_none();
@@ -589,17 +593,20 @@ fn emit_block_instructions<B: StateBindings>(
         }
         let grouped = matches!(instruction.opcode(), Opcode::ReadState | Opcode::WriteState)
             && !emitter.allocation.has_moves_before(position)
-            && instructions
-                .peek()
-                .is_some_and(|&(next_position, _, next_instruction)| {
-                    if emitter.allocation.has_moves_before(next_position)
-                        || emitter.allocation.is_redundant_state_access(next_position)
-                    {
-                        return false;
-                    }
-                    next_instruction.opcode() == instruction.opcode()
-                        && next_instruction.source() == instruction.source()
-                });
+            && insts.get(idx).is_some_and(|&next_inst| {
+                let next_position = block_start + idx;
+                if emitter.allocation.has_moves_before(next_position)
+                    || emitter.allocation.is_redundant_state_access(next_position)
+                {
+                    return false;
+                }
+                let next_instruction = *emitter
+                    .superblock
+                    .instruction(next_inst)
+                    .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+                next_instruction.opcode() == instruction.opcode()
+                    && next_instruction.source() == instruction.source()
+            });
         if !grouped {
             emit_instruction(
                 emitter,
@@ -621,30 +628,47 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
 
-        let mut writes = Vec::with_capacity(4);
-        writes.push((position, inst));
-        while instructions
-            .peek()
-            .is_some_and(|&(next_position, _, next_instruction)| {
-                if emitter.allocation.has_moves_before(next_position)
-                    || emitter.allocation.is_redundant_state_access(next_position)
-                {
-                    return false;
-                }
-                next_instruction.opcode() == instruction.opcode()
-                    && next_instruction.source() == instruction.source()
-            })
-        {
-            let Some((next_position, next, _)) = instructions.next() else {
-                unreachable!("peeked instruction must be present");
-            };
-            writes.push((next_position, next));
+        let mut stack_writes = [(position, inst); 32];
+        let mut stack_len = 1_usize;
+        let mut overflow_writes: Option<Vec<(usize, InstId)>> = None;
+        while idx < insts.len() {
+            let next_position = block_start + idx;
+            let next_inst = insts[idx];
+            if emitter.allocation.has_moves_before(next_position)
+                || emitter.allocation.is_redundant_state_access(next_position)
+            {
+                break;
+            }
+            let next_instruction = *emitter
+                .superblock
+                .instruction(next_inst)
+                .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+            if next_instruction.opcode() != instruction.opcode()
+                || next_instruction.source() != instruction.source()
+            {
+                break;
+            }
+            idx += 1;
+            if let Some(vec) = overflow_writes.as_mut() {
+                vec.push((next_position, next_inst));
+            } else if stack_len < stack_writes.len() {
+                stack_writes[stack_len] = (next_position, next_inst);
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(stack_writes.len() * 2);
+                vec.extend_from_slice(&stack_writes);
+                vec.push((next_position, next_inst));
+                overflow_writes = Some(vec);
+            }
         }
         emitter.mark_source(instruction.source())?;
+        let slice = overflow_writes
+            .as_deref()
+            .unwrap_or(&stack_writes[..stack_len]);
         if instruction.opcode() == Opcode::ReadState {
-            state::read_batch(emitter, bindings, &writes)?;
+            state::read_batch(emitter, bindings, slice)?;
         } else {
-            state::write_batch(emitter, bindings, &writes)?;
+            state::write_batch(emitter, bindings, slice)?;
         }
     }
     debug_assert!(nzcv.is_none());
@@ -949,8 +973,9 @@ impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
         self.input_cursor = 0;
     }
 
+    #[inline]
     fn result_location(&self, value: ValueId) -> Option<super::allocation::Location> {
-        self.emitter.location(value)
+        self.emitter.allocation.result_location(value)
     }
 
     pub(super) fn needed(&self, value: ValueId) -> bool {

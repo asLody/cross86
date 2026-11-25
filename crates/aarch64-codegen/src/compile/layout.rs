@@ -77,6 +77,7 @@ impl Layout {
         let mut machine_input_ranges = pool.take_block_ranges();
         machine_input_ranges.resize(superblock.instruction_count(), (0, 0));
         let mut machine_inputs = pool.take_machine_inputs();
+        machine_inputs.reserve(superblock.instruction_count().saturating_mul(2));
         let mut lowering_word_overhead = 0_usize;
         for (inst, instruction) in superblock.instructions() {
             let opcode = instruction.opcode();
@@ -109,6 +110,7 @@ impl Layout {
         blocks.extend(superblock.blocks().map(|(block, _)| block));
         rotate_entry_loop(superblock, &mut blocks);
         let mut instructions = pool.take_insts();
+        instructions.reserve(superblock.instruction_count());
         let mut block_ranges = pool.take_block_ranges();
         block_ranges.resize(block_count, (0, 0));
         let mut block_has_fault = pool.take_bytes();
@@ -222,6 +224,10 @@ impl Layout {
     pub(super) fn machine_inputs(&self, inst: InstId) -> Option<&[MachineInput]> {
         let &(start, end) = self.machine_input_ranges.get(inst.index())?;
         self.machine_inputs.get(start as usize..end as usize)
+    }
+
+    pub(super) fn machine_inputs_len(&self) -> usize {
+        self.machine_inputs.len()
     }
 
     pub(super) fn terminator_inputs(&self, block: BlockId) -> Option<&[ValueId]> {

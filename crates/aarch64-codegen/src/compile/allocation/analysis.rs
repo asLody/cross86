@@ -28,41 +28,50 @@ impl OperandInfo {
             preferences: pool.take_static_registers(),
             static_accesses: pool.take_static_accesses(),
         };
+        let machine_inputs_len = layout.machine_inputs_len();
         info.ranges
             .resize(layout.instruction_count(), IndexRange::EMPTY);
         info.static_accesses
             .resize(layout.instruction_count(), None);
+        info.allocations.reserve(machine_inputs_len);
         info.next.clear();
+        info.next.resize(machine_inputs_len, 0);
         info.first_next.clear();
         info.first_next.resize(superblock.value_count(), 0);
         info.preferences.resize(superblock.value_count(), None);
 
         let root_block = root.and_then(|_| layout.blocks().last().copied());
-        let mut last_inputs = pool.take_positions();
-        last_inputs.clear();
-        last_inputs.resize(superblock.value_count(), 0);
-        let mut next_uses = pool.take_positions();
-        next_uses.clear();
-        next_uses.resize(superblock.value_count(), 0);
+        let mut value_state = pool.take_block_ranges();
+        value_state.resize(superblock.value_count(), (0, 0));
+        let mut next_gpr = [None; 32];
+        let mut next_vector = [None; 32];
+        let mut dirty_gpr = 0_u32;
+        let mut dirty_vector = 0_u32;
         for &block in layout.blocks() {
-            let mut next_gpr = [None; 32];
-            let mut next_vector = [None; 32];
+            while dirty_gpr != 0 {
+                let index = dirty_gpr.trailing_zeros() as usize;
+                dirty_gpr &= dirty_gpr - 1;
+                next_gpr[index] = None;
+            }
+            while dirty_vector != 0 {
+                let index = dirty_vector.trailing_zeros() as usize;
+                dirty_vector &= dirty_vector - 1;
+                next_vector[index] = None;
+            }
             for &value in layout
                 .terminator_inputs(block)
                 .ok_or(CompileError::InvalidBlock(block))?
             {
-                let slot = last_inputs
+                let slot = value_state
                     .get_mut(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
-                *slot = TERMINATOR_USE;
-                next_uses[value.index()] = 1 | HAS_LOWERING_USE;
+                *slot = (TERMINATOR_USE, 1 | HAS_LOWERING_USE);
             }
             if root_block == Some(block)
                 && let Some(root) = root
             {
                 let root = representatives[root.index()];
-                last_inputs[root.index()] = TERMINATOR_USE;
-                next_uses[root.index()] = 1 | HAS_LOWERING_USE;
+                value_state[root.index()] = (TERMINATOR_USE, 1 | HAS_LOWERING_USE);
             }
             let (block_start, instructions) = layout
                 .instruction_slice(block)
@@ -77,15 +86,16 @@ impl OperandInfo {
                 let instruction = superblock
                     .instruction(inst)
                     .ok_or(CompileError::InvalidInstruction(inst))?;
-                for result in 0..instruction.result_count() {
+                let result_count = instruction.result_count();
+                for result in 0..result_count {
                     let value = superblock
                         .result_id(inst, u16::from(result))
                         .ok_or(CompileError::InvalidInstruction(inst))?;
                     let value = representatives[value.index()];
-                    info.first_next[value.index()] = next_uses[value.index()];
+                    info.first_next[value.index()] = value_state[value.index()].1;
                 }
                 let mut operands =
-                    InstructionOperands::new(&mut info.allocations, &mut last_inputs);
+                    InstructionOperands::new(&mut info.allocations, &mut value_state);
                 let props = instruction.properties();
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
@@ -123,25 +133,26 @@ impl OperandInfo {
                 {
                     let role = match input.role {
                         MachineInputRole::Input { late } => OperandRole::input(late),
-                        // Recovery metadata can read a spill slot, so its extra
-                        // operand never needs to reserve a register.
                         MachineInputRole::Recovery => OperandRole::recovery(recovery_early_clobber),
                     };
                     operands.push(input.value, role);
                 }
                 let (input_start, input_end) = operands.finish();
-                info.next.resize(input_end, 0);
+                if input_end > info.next.len() {
+                    info.next.resize(input_end, 0);
+                }
                 for input in (input_start..input_end).rev() {
                     let operand = info.allocations[input];
                     let value = operand.value();
-                    info.next[input] = next_uses[value.index()];
-                    let lowering = next_uses[value.index()] & HAS_LOWERING_USE
+                    let next_use = &mut value_state[value.index()].1;
+                    info.next[input] = *next_use;
+                    let lowering = (*next_use & HAS_LOWERING_USE)
                         | if operand.is_recovery() {
                             0
                         } else {
                             HAS_LOWERING_USE
                         };
-                    next_uses[value.index()] = next_position | lowering;
+                    *next_use = next_position | lowering;
                 }
                 next_position = next_position.saturating_add(1);
                 info.ranges[position] = IndexRange::new(input_start, input_end)?;
@@ -156,9 +167,20 @@ impl OperandInfo {
                 }
                 if let Some(access) = info.static_accesses[position] {
                     info.preferences[access.value.index()] = Some(access.register);
-                    set_next_static(&mut next_gpr, &mut next_vector, access);
+                    match access.register {
+                        StaticRegister::Gpr(register) => {
+                            let idx = register.index();
+                            next_gpr[idx as usize] = Some(access.value);
+                            dirty_gpr |= 1_u32 << idx;
+                        }
+                        StaticRegister::Vector(register) => {
+                            let idx = register.index();
+                            next_vector[idx as usize] = Some(access.value);
+                            dirty_vector |= 1_u32 << idx;
+                        }
+                    }
                 }
-                for result in 0..instruction.result_count() {
+                for result in 0..result_count {
                     let value = superblock
                         .result_id(inst, u16::from(result))
                         .ok_or(CompileError::InvalidInstruction(inst))?;
@@ -251,41 +273,58 @@ impl OperandInfo {
                 }
             }
         }
-        if !precise_fault_flags {
+        info.next.truncate(info.allocations.len());
+        if !precise_fault_flags && superblock.has_aux_flag_store() {
             prefer_rmw_flag_values(
                 superblock,
                 representatives,
                 layout,
                 bindings,
+                root,
+                root_block,
+                &info.ranges,
+                &info.allocations,
+                &info.next,
                 &mut info.preferences,
             )?;
         }
-        pool.give_positions(last_inputs);
-        pool.give_positions(next_uses);
+        pool.give_block_ranges(value_state);
         Ok(info)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prefer_rmw_flag_values<B: StateBindings>(
     superblock: &SuperBlock,
     representatives: &[ValueId],
     layout: &Layout,
     bindings: &B,
+    root: Option<ValueId>,
+    root_block: Option<BlockId>,
+    ranges: &[IndexRange],
+    allocations: &[AllocatedOperand],
+    next: &[u32],
     preferences: &mut [Option<StaticRegister>],
 ) -> Result<(), CompileError> {
     for &block in layout.blocks() {
-        let (_, instructions) = layout
+        let (block_start, instructions) = layout
             .instruction_slice(block)
             .ok_or(CompileError::InvalidBlock(block))?;
+        let block_root = (root_block == Some(block)).then_some(root).flatten();
         for (store_index, &store) in instructions.iter().enumerate() {
             let Some((value, stores_af)) = nearby_rmw_flag_value(
                 superblock,
                 representatives,
                 layout,
                 block,
+                block_start,
                 instructions,
                 store_index,
                 store,
+                block_root,
+                ranges,
+                allocations,
+                next,
             ) else {
                 continue;
             };
@@ -303,14 +342,20 @@ fn prefer_rmw_flag_values<B: StateBindings>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nearby_rmw_flag_value(
     superblock: &SuperBlock,
     representatives: &[ValueId],
     layout: &Layout,
     block: BlockId,
+    block_start: usize,
     instructions: &[aarch64_ir::InstId],
     store_index: usize,
     store: aarch64_ir::InstId,
+    block_root: Option<ValueId>,
+    ranges: &[IndexRange],
+    allocations: &[AllocatedOperand],
+    next: &[u32],
 ) -> Option<(ValueId, bool)> {
     let store_record = superblock.instruction(store)?;
     let stores_af = match store_record.opcode() {
@@ -328,12 +373,11 @@ fn nearby_rmw_flag_value(
     else {
         return None;
     };
-    let definition_index = instructions[..store_index]
-        .iter()
-        .position(|&inst| inst == definition)?;
-    if store_index - definition_index > 4 {
-        return None;
-    }
+    let window_start = store_index.saturating_sub(4);
+    let definition_index = window_start
+        + instructions[window_start..store_index]
+            .iter()
+            .position(|&inst| inst == definition)?;
     let definition_opcode = superblock.instruction(definition)?.opcode();
     if (stores_af && definition_opcode != Opcode::LoadMem)
         || (!stores_af
@@ -355,17 +399,25 @@ fn nearby_rmw_flag_value(
     {
         return None;
     }
-    let used_later = instructions[store_index + 1..].iter().any(|&inst| {
-        layout.machine_inputs(inst).is_some_and(|inputs| {
+    let used_later = if block_root == Some(value) {
+        instructions[store_index + 1..].iter().any(|&inst| {
+            layout.machine_inputs(inst).is_some_and(|inputs| {
+                inputs
+                    .iter()
+                    .any(|input| representatives[input.value.index()] == value)
+            })
+        }) || layout.terminator_inputs(block).is_some_and(|inputs| {
             inputs
                 .iter()
-                .any(|input| representatives[input.value.index()] == value)
+                .any(|input| representatives[input.index()] == value)
         })
-    }) || layout.terminator_inputs(block).is_some_and(|inputs| {
-        inputs
+    } else {
+        let (input_start, input_end) = ranges[block_start + store_index].indices();
+        allocations[input_start..input_end]
             .iter()
-            .any(|input| representatives[input.index()] == value)
-    });
+            .enumerate()
+            .any(|(offset, operand)| operand.value() == value && next[input_start + offset] != 0)
+    };
     (!used_later).then_some((value, stores_af))
 }
 
@@ -386,19 +438,19 @@ const fn rmw_flag_opcode(opcode: Opcode) -> bool {
 
 pub(super) struct InstructionOperands<'a> {
     allocations: &'a mut Vec<AllocatedOperand>,
-    last_inputs: &'a mut [u32],
+    value_state: &'a mut [(u32, u32)],
     start: usize,
 }
 
 impl<'a> InstructionOperands<'a> {
     pub(super) fn new(
         allocations: &'a mut Vec<AllocatedOperand>,
-        last_inputs: &'a mut [u32],
+        value_state: &'a mut [(u32, u32)],
     ) -> Self {
         let start = allocations.len();
         Self {
             allocations,
-            last_inputs,
+            value_state,
             start,
         }
     }
@@ -417,7 +469,7 @@ impl<'a> InstructionOperands<'a> {
         }
 
         let index = self.allocations.len();
-        let last = self.last_inputs[value.index()];
+        let last = self.value_state[value.index()].0;
         let mut operand = AllocatedOperand::pending(value, role);
         if last == 0 {
             operand.mark_kill();
@@ -425,9 +477,6 @@ impl<'a> InstructionOperands<'a> {
             && last as usize > self.start
             && self.allocations[last as usize - 1].kills()
         {
-            // Keep late-use lifetime on the surviving kill. Recovery metadata
-            // is appended after normal inputs; transferring the kill without
-            // the late bit would free the register before the real use.
             let previous_late = self.allocations[last as usize - 1].is_late();
             self.allocations[last as usize - 1].clear_kill();
             operand.mark_kill();
@@ -436,7 +485,7 @@ impl<'a> InstructionOperands<'a> {
             }
         }
         self.allocations.push(operand);
-        self.last_inputs[value.index()] = u32::try_from(index + 1)
+        self.value_state[value.index()].0 = u32::try_from(index + 1)
             .unwrap_or_else(|_| unreachable!("operand index is representable"));
     }
 

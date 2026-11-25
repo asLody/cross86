@@ -400,14 +400,34 @@ fn visit_selected_inputs(
 /// source.
 #[inline]
 pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<ValueId, CompileError> {
-    let ty = superblock
+    let record = superblock
         .value(value)
-        .map(|record| record.ty())
         .ok_or(CompileError::InvalidValue(value))?;
-    if !matches!(ty, Type::I32 | Type::Address32) {
+    if !matches!(record.ty(), Type::I32 | Type::Address32) {
         return Ok(value);
     }
-    let slice = BitSlice::direct(superblock, value)?.resolve_views(superblock, false)?;
+    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        return Ok(value);
+    };
+    let instruction = superblock
+        .instruction(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    if !matches!(
+        instruction.opcode(),
+        Opcode::Copy
+            | Opcode::Truncate
+            | Opcode::Extract
+            | Opcode::ZeroExtend
+            | Opcode::SignExtend
+    ) {
+        return Ok(value);
+    }
+    let slice = BitSlice {
+        value,
+        lsb: 0,
+        bits: 32,
+    }
+    .resolve_views(superblock, false)?;
     Ok(if slice.lsb() == 0 && slice.bits() == 32 {
         slice.value()
     } else {
@@ -893,12 +913,48 @@ pub(super) fn word_input(
     low_input(superblock, input, 32)
 }
 
+#[inline]
 pub(super) fn low_input(
     superblock: &SuperBlock,
     input: ValueId,
     bits: u8,
 ) -> Result<ValueId, CompileError> {
-    let slice = BitSlice::direct(superblock, input)?.resolve_views(superblock, true)?;
+    let record = superblock
+        .value(input)
+        .ok_or(CompileError::InvalidValue(input))?;
+    let ty = record.ty();
+    if !ty.is_integer() && !ty.is_address() {
+        return Err(CompileError::UnsupportedType(ty));
+    }
+    let input_bits = ty
+        .bit_width()
+        .and_then(|width| u8::try_from(width).ok())
+        .ok_or(CompileError::UnsupportedType(ty))?;
+    match record.definition() {
+        ValueDef::Instruction { inst, result: 0 } => {
+            let instruction = superblock
+                .instruction(inst)
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            if !matches!(
+                instruction.opcode(),
+                Opcode::Copy
+                    | Opcode::Truncate
+                    | Opcode::Extract
+                    | Opcode::ZeroExtend
+                    | Opcode::SignExtend
+            ) {
+                return Ok(input);
+            }
+        }
+        ValueDef::Instruction { .. } => return Ok(input),
+        ValueDef::Alias { .. } => {}
+    }
+    let slice = BitSlice {
+        value: input,
+        lsb: 0,
+        bits: input_bits,
+    }
+    .resolve_views(superblock, true)?;
     Ok(if slice.lsb() == 0 && slice.bits() == bits {
         slice.value()
     } else {
