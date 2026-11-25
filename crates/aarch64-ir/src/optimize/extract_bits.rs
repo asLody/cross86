@@ -3,15 +3,13 @@ use crate::{ArenaId, BitRange, InstId, Opcode, SuperBlock, ValueDef, ValueId};
 
 pub(super) fn combine(superblock: &mut SuperBlock) {
     for index in 0..superblock.instructions.len() {
-        let Some(inst) = InstId::from_index(index) else {
-            continue;
-        };
-        let Some(instruction) = superblock.instruction(inst).copied() else {
-            continue;
-        };
+        let instruction = superblock.instructions.as_slice()[index];
         if instruction.opcode() != Opcode::And || instruction.result_count() != 1 {
             continue;
         }
+        let Some(inst) = InstId::from_index(index) else {
+            continue;
+        };
         let Some([lhs, rhs]) = superblock.operands(inst) else {
             continue;
         };

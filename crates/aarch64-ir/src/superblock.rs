@@ -10,6 +10,51 @@ use crate::{
     Type, ValueId, VectorBinaryOp,
 };
 
+pub(crate) mod hints {
+    use crate::Opcode;
+
+    pub(crate) const ALIGNMENT_CHECK: u32 = 1 << 0;
+    pub(crate) const X87: u32 = 1 << 1;
+    pub(crate) const YMM_HIGH: u32 = 1 << 2;
+    pub(crate) const GUEST_ADDRESS: u32 = 1 << 3;
+    pub(crate) const AND: u32 = 1 << 4;
+    pub(crate) const ADD_SUB: u32 = 1 << 5;
+    pub(crate) const SIGN_EXTEND: u32 = 1 << 6;
+    pub(crate) const MULTIPLY_RECOVERY: u32 = 1 << 7;
+    pub(crate) const BRANCH: u32 = 1 << 8;
+    pub(crate) const BRANCH_EXIT: u32 = 1 << 9;
+    pub(crate) const CARRY_INVERT: u32 = 1 << 10;
+    pub(crate) const AUX_FLAG_STORE: u32 = 1 << 11;
+
+    pub(crate) const OPCODE_HINTS: [u32; Opcode::COUNT] = {
+        let mut table = [0_u32; Opcode::COUNT];
+        let mut index = 0;
+        while index < Opcode::COUNT {
+            let opcode = Opcode::ALL[index];
+            table[opcode as usize] = match opcode {
+                Opcode::AlignmentCheck => ALIGNMENT_CHECK,
+                Opcode::X87ReadStack | Opcode::X87BinaryValue => X87,
+                Opcode::GuestAddress => GUEST_ADDRESS,
+                Opcode::And | Opcode::AndWithFlags => AND,
+                Opcode::Add | Opcode::Sub | Opcode::AddWithFlags | Opcode::SubWithFlags => ADD_SUB,
+                Opcode::SignExtend => SIGN_EXTEND,
+                Opcode::CarryInvert => CARRY_INVERT,
+                Opcode::StorePf | Opcode::StoreAf => AUX_FLAG_STORE,
+                _ => 0,
+            };
+            index += 1;
+        }
+        table
+    };
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BlockBuildState {
+    Fresh,
+    Open,
+    Sealed,
+}
+
 /// One control-flow edge.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Edge {
@@ -324,6 +369,7 @@ pub struct Block {
     pub(crate) taken_af: Option<FlagValue>,
     pub(crate) skipped_pf: Option<FlagValue>,
     pub(crate) skipped_af: Option<FlagValue>,
+    pub(crate) build_state: BlockBuildState,
 }
 
 impl Block {
@@ -338,6 +384,7 @@ impl Block {
             taken_af: None,
             skipped_pf: None,
             skipped_af: None,
+            build_state: BlockBuildState::Fresh,
         }
     }
 
@@ -457,7 +504,8 @@ impl Instruction {
     }
 
     #[must_use]
-    fn operands<'a>(&'a self, external: &'a [ValueId]) -> Option<&'a [ValueId]> {
+    #[inline]
+    pub(crate) fn operands<'a>(&'a self, external: &'a [ValueId]) -> Option<&'a [ValueId]> {
         let count = self.operand_count as usize;
         if self.operand_start == Self::INLINE_OPERANDS {
             return self.inline_operands.get(..count);
@@ -637,10 +685,15 @@ pub struct SuperBlock {
     pub(crate) operands: Vec<ValueId>,
     pub(crate) entry: BlockId,
     pub(crate) primary: BlockId,
+    pub(crate) hints: u32,
 }
 
 impl SuperBlock {
-    /// Hands every arena buffer back for the next compilation to reuse.
+    #[inline]
+    pub(crate) const fn has_hint(&self, mask: u32) -> bool {
+        self.hints & mask != 0
+    }
+
     pub fn recycle(self, pool: &crate::BufferPool) {
         pool.give_ir_blocks(self.blocks.into_buffer());
         pool.give_ir_instructions(self.instructions.into_buffer());
@@ -1026,7 +1079,9 @@ impl SuperBlock {
                 .unwrap_or_else(|| unreachable!("removed instruction operands must exist"))[index];
             self.release_value(value);
         }
-        self.update_recovery_uses::<false>(inst);
+        if instruction.properties().contains(OpProperties::MAY_FAULT) {
+            self.update_recovery_uses::<false>(inst);
+        }
         self.instructions[inst].remove();
     }
 

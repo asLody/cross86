@@ -1,4 +1,6 @@
-use alloc::{vec, vec::Vec};
+#[cfg(test)]
+use alloc::vec;
+use alloc::vec::Vec;
 
 mod expressions;
 mod memory_selection;
@@ -11,29 +13,23 @@ use expressions::IMMEDIATE_CACHE_SLOTS;
 use crate::op::AuxValue;
 use crate::pool::BufferPool;
 use crate::recovery::RecoveryRange;
+use crate::superblock::{BlockBuildState, hints};
 #[cfg(any(debug_assertions, test))]
 use crate::verify;
 use crate::{
-    Arena, ArenaError, ArenaId, Block, BlockId, Edge, ExitReason, ExitTarget, FlagRecovery,
-    GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId, MemoryOffset,
-    NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl, RecoveryValue,
-    SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value, ValueDef, ValueId, VerifyError,
+    Arena, ArenaError, ArenaId, Block, BlockId, BranchTarget, Edge, ExitReason, ExitTarget,
+    FlagRecovery, GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId,
+    MemoryOffset, NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl,
+    RecoveryFlags, RecoveryValue, SourceId, StateSlot, SuperBlock, Terminator, TerminatorKind,
+    Type, Value, ValueDef, ValueId, VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
 pub struct Open;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum BlockState {
-    Fresh,
-    Open,
-    Sealed,
-}
-
 /// Superblock construction entry point.
 pub struct SuperBlockBuilder {
     superblock: SuperBlock,
-    blocks: Vec<BlockState>,
 }
 
 impl SuperBlockBuilder {
@@ -119,8 +115,8 @@ impl SuperBlockBuilder {
                 operands,
                 entry,
                 primary: entry,
+                hints: 0,
             },
-            blocks: vec![BlockState::Fresh],
         })
     }
 
@@ -138,7 +134,6 @@ impl SuperBlockBuilder {
     pub fn create_block(&mut self) -> Result<BlockId, BuildError> {
         let block = self.superblock.blocks.push(Block::new())?;
         self.superblock.exit_state_ranges.push(Default::default());
-        self.blocks.push(BlockState::Fresh);
         Ok(block)
     }
 
@@ -155,13 +150,11 @@ impl SuperBlockBuilder {
 
     pub fn block(&mut self, block: BlockId) -> Result<BlockBuilder<'_, Open>, BuildError> {
         self.require_block(block)?;
-        let state = &mut self.blocks[block.index()];
-        if *state != BlockState::Fresh {
+        let record = &mut self.superblock.blocks[block];
+        if record.build_state != BlockBuildState::Fresh {
             return Err(BuildError::BlockAlreadyOpened(block));
         }
-        *state = BlockState::Open;
-
-        let record = &mut self.superblock.blocks[block];
+        record.build_state = BlockBuildState::Open;
         record.first_inst = list_start(self.superblock.instructions.len())?;
         Ok(BlockBuilder {
             owner: self,
@@ -189,9 +182,11 @@ impl SuperBlockBuilder {
 
     pub(crate) fn finish_unchecked(self) -> Result<SuperBlock, BuildError> {
         if let Some(index) = self
+            .superblock
             .blocks
+            .as_slice()
             .iter()
-            .position(|state| *state != BlockState::Sealed)
+            .position(|record| record.build_state != BlockBuildState::Sealed)
         {
             let Some(block) = BlockId::from_index(index) else {
                 unreachable!("builder block indices are representable");
@@ -421,6 +416,12 @@ impl<'a> BlockBuilder<'a, Open> {
             let range = self.owner.append_recovery_values(values)?;
             self.owner.superblock.recovery_ranges[source.index()] = range;
             self.owner.superblock.recoveries[source.index()] = Some(flags);
+            if matches!(
+                flags.recipe(),
+                RecoveryFlags::SignedMultiply { .. } | RecoveryFlags::UnsignedMultiply { .. }
+            ) {
+                self.owner.superblock.hints |= hints::MULTIPLY_RECOVERY;
+            }
         }
         self.statepoint = Some(source);
         Ok(())
@@ -1081,7 +1082,9 @@ impl<'a> BlockBuilder<'a, Open> {
             .instructions
             .next_id()
             .ok_or(BuildError::Arena(ArenaError::CapacityExceeded))?;
-        if opcode.properties().intersects(OpProperties::MAY_FAULT) {
+        let properties = opcode.properties();
+        let may_fault = properties.intersects(OpProperties::MAY_FAULT);
+        if may_fault {
             let Some(statepoint_source) = self.statepoint else {
                 return Err(BuildError::MissingStatepoint(inst));
             };
@@ -1130,19 +1133,30 @@ impl<'a> BlockBuilder<'a, Open> {
         for &value in operands {
             self.owner.superblock.retain_value(value);
         }
-        self.owner.superblock.update_recovery_uses::<true>(inst);
-        if opcode == Opcode::WriteState
-            && let Some(&value) = operands.first()
-        {
-            self.owner
-                .superblock
-                .values
-                .get_mut(value)
-                .unwrap_or_else(|| unreachable!("operands were validated above"))
-                .mark_state_bound();
+        if may_fault {
+            self.owner.superblock.update_recovery_uses::<true>(inst);
         }
+        let mut hint = hints::OPCODE_HINTS[opcode as usize];
+        if opcode == Opcode::WriteState {
+            if let Some(&value) = operands.first() {
+                self.owner
+                    .superblock
+                    .values
+                    .get_mut(value)
+                    .unwrap_or_else(|| unreachable!("operands were validated above"))
+                    .mark_state_bound();
+            }
+            if matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_))) {
+                hint |= hints::YMM_HIGH;
+            }
+        } else if opcode == Opcode::ReadState
+            && matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_)))
+        {
+            hint |= hints::YMM_HIGH;
+        }
+        self.owner.superblock.hints |= hint;
         self.owner.superblock.blocks[self.block].inst_count += 1;
-        self.properties = self.properties.union(opcode.properties());
+        self.properties = self.properties.union(properties);
 
         Ok(AppendedValues {
             first: if result_count == 0 {
@@ -1167,8 +1181,18 @@ impl<'a> BlockBuilder<'a, Open> {
         for value in kind.values() {
             self.owner.superblock.retain_value(value);
         }
-        self.owner.superblock.blocks[self.block].terminator = Some(Terminator::new(source, kind));
-        self.owner.blocks[self.block.index()] = BlockState::Sealed;
+        if let TerminatorKind::Branch { taken, skipped, .. } = kind {
+            let mut branch_hint = hints::BRANCH;
+            if matches!(taken, BranchTarget::Exit { .. })
+                || matches!(skipped, BranchTarget::Exit { .. })
+            {
+                branch_hint |= hints::BRANCH_EXIT;
+            }
+            self.owner.superblock.hints |= branch_hint;
+        }
+        let block = &mut self.owner.superblock.blocks[self.block];
+        block.terminator = Some(Terminator::new(source, kind));
+        block.build_state = BlockBuildState::Sealed;
         Ok(ClosedBlock(self.block))
     }
 }

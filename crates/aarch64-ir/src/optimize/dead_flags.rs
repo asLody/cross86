@@ -1,3 +1,4 @@
+use crate::superblock::hints;
 use crate::{
     ArenaId, BlockId, BranchTarget, FlagMask, FlagRecovery, FlagValue, InstId, IntegerSize,
     NzcvCondition, Opcode, ParityControl, RecoveryFlags, RmifControl, SuperBlock, TerminatorKind,
@@ -132,15 +133,23 @@ pub(super) fn eliminate(
         removed = Some(dead);
     }
 
-    sink_exit_carry_inverts(superblock, &live_in);
-    use_native_multiply_recovery(superblock);
-    fold_branches(superblock, &live_in);
+    if superblock.has_hint(hints::BRANCH_EXIT) && superblock.has_hint(hints::CARRY_INVERT) {
+        sink_exit_carry_inverts(superblock, &live_in);
+    }
+    if superblock.has_hint(hints::MULTIPLY_RECOVERY) {
+        use_native_multiply_recovery(superblock);
+    }
+    if superblock.has_hint(hints::BRANCH) {
+        fold_branches(superblock, &live_in);
+    }
     if has_parity {
         let (predecessor_offsets, predecessors) =
             predecessor_graph.get_or_insert_with(|| build_predecessors(superblock, pool));
         optimize_parity(superblock, predecessor_offsets, predecessors, pool);
     }
-    sink_path_flag_stores(superblock, &live_in);
+    if superblock.has_hint(hints::BRANCH) && superblock.has_hint(hints::AUX_FLAG_STORE) {
+        sink_path_flag_stores(superblock, &live_in);
+    }
     if let Some(dead) = removed {
         pool.give_flags(dead);
     }
@@ -212,14 +221,15 @@ fn scan_block<const REVISIT: bool>(
             continue;
         }
 
-        // Faults and cooperative exits observe dead flags only under the
-        // precise policy; flags a later instruction reads stay live anyway.
         if precise_fault_flags && let Some(flags) = superblock.recovery_flags(inst) {
             required = required.union(flags.native_mask());
         }
-        rewrite_narrow_zero_compare(superblock, inst, required);
-        widen_unsigned_compare(superblock, inst, required);
-        let instruction = superblock.instructions[inst];
+        let mut instruction = superblock.instructions[inst];
+        if instruction.opcode() == Opcode::SubNzcv {
+            rewrite_narrow_zero_compare(superblock, inst, required);
+            widen_unsigned_compare(superblock, inst, required);
+            instruction = superblock.instructions[inst];
+        }
         let effects = classify(instruction.opcode(), instruction.aux());
         let removable_value = instruction.properties().contains(crate::OpProperties::PURE)
             || instruction.opcode() == Opcode::ReadState;

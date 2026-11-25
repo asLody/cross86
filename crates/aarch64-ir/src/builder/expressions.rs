@@ -2,13 +2,24 @@ use alloc::collections::BTreeMap;
 
 use crate::{ArenaId, BlockId, InstId, Opcode, SuperBlock, Type, ValueId};
 
-pub(super) const IMMEDIATE_CACHE_SLOTS: usize = 8;
+pub(super) const IMMEDIATE_CACHE_SLOTS: usize = 16;
 const INDEX_MIN_INSTRUCTIONS: usize = 64;
 
 #[derive(Default)]
 pub(super) struct ExpressionCache {
     immediates: [Option<ImmediateEntry>; IMMEDIATE_CACHE_SLOTS],
+    recorded_mask: u8,
     index: Option<BTreeMap<ExpressionKey, ValueId>>,
+}
+
+const fn opcode_mask_bit(opcode: Opcode) -> u8 {
+    match opcode {
+        Opcode::Immediate => 1 << 0,
+        Opcode::Add => 1 << 1,
+        Opcode::AddShift => 1 << 2,
+        Opcode::VectorExtend => 1 << 3,
+        _ => 1 << 4,
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -59,6 +70,9 @@ impl ExpressionCache {
         ty: Type,
         aux: u64,
     ) -> Option<ValueId> {
+        if self.recorded_mask & opcode_mask_bit(opcode) == 0 {
+            return None;
+        }
         if self.index.is_none() && (ir.block(block)?.inst_count as usize) < INDEX_MIN_INSTRUCTIONS {
             return Self::find_linear(ir, block, opcode, operands, ty, aux);
         }
@@ -67,16 +81,24 @@ impl ExpressionCache {
         };
         if self.index.is_none() {
             let mut index = BTreeMap::new();
-            // Insert oldest to newest so duplicates match reverse lookup.
-            for position in ir.block(block)?.first_inst as usize..ir.instructions.len() {
-                let inst = InstId::from_index(position)?;
-                let instruction = ir.instruction(inst)?;
+            let first = ir.block(block)?.first_inst as usize;
+            let instructions = ir.instructions.as_slice();
+            for position in first..instructions.len() {
+                let instruction = &instructions[position];
                 if instruction.result_count() != 1 {
                     continue;
                 }
+                let inst_opcode = instruction.opcode();
+                if !matches!(
+                    inst_opcode,
+                    Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
+                ) {
+                    continue;
+                }
+                let inst = InstId::from_index(position)?;
                 let value = ir.result_id(inst, 0)?;
                 if let Some(key) = ExpressionKey::new(
-                    instruction.opcode(),
+                    inst_opcode,
                     ir.operands(inst)?,
                     ir.values.get(value)?.ty(),
                     instruction.aux(),
@@ -97,19 +119,24 @@ impl ExpressionCache {
         ty: Type,
         aux: u64,
     ) -> Option<ValueId> {
-        for position in (ir.block(block)?.first_inst as usize..ir.instructions.len()).rev() {
-            let inst = InstId::from_index(position)?;
-            let instruction = ir.instruction(inst)?;
+        let first = ir.block(block)?.first_inst as usize;
+        let instructions = ir.instructions.as_slice();
+        let all_operands = &ir.operands;
+        let values = ir.values.as_slice();
+        for position in (first..instructions.len()).rev() {
+            let instruction = &instructions[position];
             if instruction.opcode() != opcode
                 || instruction.aux() != aux
                 || instruction.result_count() != 1
-                || ir.operands(inst)? != operands
             {
                 continue;
             }
-            let value = ir.result_id(inst, 0)?;
-            if ir.values.get(value).map(|value| value.ty()) == Some(ty) {
-                return Some(value);
+            if instruction.operands(all_operands)? != operands {
+                continue;
+            }
+            let result_index = instruction.result_start() as usize;
+            if values.get(result_index).map(|value| value.ty()) == Some(ty) {
+                return ValueId::from_index(result_index);
             }
         }
         None
@@ -122,6 +149,9 @@ impl ExpressionCache {
         ty: Type,
         bits: u64,
     ) -> Option<ValueId> {
+        if self.recorded_mask & opcode_mask_bit(Opcode::Immediate) == 0 {
+            return None;
+        }
         let slot = immediate_slot(ty, bits);
         if let Some(entry) = self.immediates[slot]
             && entry.ty == ty
@@ -142,6 +172,7 @@ impl ExpressionCache {
         aux: u64,
         value: ValueId,
     ) {
+        self.recorded_mask |= opcode_mask_bit(opcode);
         if opcode == Opcode::Immediate {
             self.immediates[immediate_slot(ty, aux)] = Some(ImmediateEntry {
                 value,

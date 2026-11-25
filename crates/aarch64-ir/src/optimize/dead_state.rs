@@ -85,26 +85,23 @@ pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward:
 
 fn scan_block(superblock: &SuperBlock, block: BlockId, live_in: &[usize]) -> usize {
     let mut live = live_out(superblock, block, live_in);
-    if let Some(range) = superblock.block_instruction_range(block) {
-        for index in range.rev() {
-            let inst = InstId::from_index(index)
-                .unwrap_or_else(|| unreachable!("instruction indices are representable"));
-            let Some(instruction) = superblock.instruction(inst) else {
-                continue;
-            };
-            if instruction.opcode() == Opcode::InterruptPoll {
-                // A cooperative exit exposes state before later block writes.
-                live = ALL_STATE;
-                continue;
-            }
-            let Some(slot) = state_slot(instruction.opcode(), instruction.aux()) else {
-                continue;
-            };
-            let bit = 1_usize << slot.index();
+    if let Some((_, instructions)) = superblock.block_instruction_slice(block) {
+        for instruction in instructions.iter().rev() {
             match instruction.opcode() {
-                Opcode::ReadState => live |= bit,
-                Opcode::WriteState => live &= !bit,
-                _ => unreachable!("state_slot only classifies state operations"),
+                Opcode::ReadState => {
+                    if let Some(slot) = StateSlot::decode(instruction.aux()) {
+                        live |= 1_usize << slot.index();
+                    }
+                }
+                Opcode::WriteState => {
+                    if let Some(slot) = StateSlot::decode(instruction.aux()) {
+                        live &= !(1_usize << slot.index());
+                    }
+                }
+                Opcode::InterruptPoll => {
+                    live = ALL_STATE;
+                }
+                _ => {}
             }
         }
     }
@@ -199,10 +196,4 @@ fn internal_state(target: BranchTarget, live_in: &[usize]) -> usize {
         BranchTarget::Block(edge) => live_in[edge.block().index()],
         BranchTarget::Exit { .. } => 0,
     }
-}
-
-fn state_slot(opcode: Opcode, aux: u64) -> Option<StateSlot> {
-    matches!(opcode, Opcode::ReadState | Opcode::WriteState)
-        .then(|| StateSlot::decode(aux))
-        .flatten()
 }

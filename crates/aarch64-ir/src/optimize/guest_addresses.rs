@@ -1,5 +1,6 @@
 use aarch64_asm::mov_imm_word_count;
 
+use crate::superblock::hints;
 use crate::{
     ArenaId, BlockId, CachePolicy, InstId, Instruction, MemoryOffset, MemoryOperand, MemoryOrder,
     Opcode, SuperBlock,
@@ -10,7 +11,14 @@ use crate::{
 /// Call only for code that will not be relocated to another guest image base.
 /// Run before dead-operation removal, while the input verifier applies.
 pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
+    if !superblock.has_hint(hints::GUEST_ADDRESS) {
+        return;
+    }
     for index in 0..superblock.instruction_count() {
+        let opcode = superblock.instructions.as_slice()[index].opcode();
+        if !matches!(opcode, Opcode::LoadMem | Opcode::StoreMem) {
+            continue;
+        }
         if let Some(inst) = InstId::from_index(index) {
             fold_memory_offset(superblock, inst);
         }
@@ -24,15 +32,13 @@ pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
         };
         let mut anchor = None;
         for index in range {
+            if superblock.instructions.as_slice()[index].opcode() != Opcode::GuestAddress {
+                continue;
+            }
             let Some(inst) = InstId::from_index(index) else {
                 continue;
             };
-            let Some(instruction) = superblock.instruction(inst).copied() else {
-                continue;
-            };
-            if instruction.opcode() != Opcode::GuestAddress {
-                continue;
-            }
+            let instruction = superblock.instructions[inst];
             let Some(result) = superblock.result_id(inst, 0) else {
                 continue;
             };

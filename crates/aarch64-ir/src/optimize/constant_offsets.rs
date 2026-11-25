@@ -9,6 +9,10 @@ pub(super) fn combine(superblock: &mut SuperBlock) {
             continue;
         };
         for index in range.clone() {
+            let opcode = superblock.instructions.as_slice()[index].opcode();
+            if !matches!(opcode, Opcode::Add | Opcode::Sub) {
+                continue;
+            }
             let Some(inst) = InstId::from_index(index) else {
                 continue;
             };

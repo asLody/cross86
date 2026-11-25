@@ -2,12 +2,12 @@ use crate::{ArenaId, InstId, MemoryOperand, MemoryOrder, Opcode, SuperBlock, Typ
 
 pub(super) fn combine(superblock: &mut SuperBlock) {
     for index in 0..superblock.instruction_count() {
+        if superblock.instructions.as_slice()[index].opcode() != Opcode::SignExtend {
+            continue;
+        }
         let Some(inst) = InstId::from_index(index) else {
             continue;
         };
-        if superblock.instructions[inst].opcode() != Opcode::SignExtend {
-            continue;
-        }
         let Some(&input) = superblock.operands(inst).and_then(|values| values.first()) else {
             continue;
         };
