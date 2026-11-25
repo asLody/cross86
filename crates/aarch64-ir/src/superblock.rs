@@ -473,6 +473,9 @@ impl Instruction {
         {
             return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
         }
+        if matches!(self.opcode, Opcode::UnsignedDivideWide) && (self.aux & 1) != 0 {
+            return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
+        }
         if matches!(self.opcode, Opcode::VectorBinary) {
             if let Some(operation) = VectorBinaryOp::decode(self.aux) {
                 if operation.kind().is_commutative() {

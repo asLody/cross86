@@ -241,6 +241,7 @@ fn verify_aux(superblock: &SuperBlock, inst: InstId) -> Result<(), VerifyError> 
             crate::Alignment::decode(instruction.aux()),
             Some(crate::Alignment::Known(_))
         ),
+        Opcode::UnsignedDivideWide => instruction.aux() <= 3,
         _ => true,
     };
     if valid {

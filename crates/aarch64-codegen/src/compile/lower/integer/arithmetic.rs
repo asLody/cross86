@@ -110,17 +110,29 @@ impl LowerCtx<'_, '_, '_> {
         let (quotient, quotient_spill) = self.output(quotient)?;
         let (remainder, remainder_spill) = self.output(remainder)?;
         let (runtime, runtime_spill) = self.output(runtime)?;
+        let high_is_zero = (self.aux() & 2) != 0;
         let writer = self.writer();
 
-        jit!(writer;
-            cmp X(high.index()), #0;
-            ccmp X(divisor.index()), #0, eq, #4;
-            cset W(runtime.index()), eq;
-            udiv X(quotient.index()), X(low.index()), X(divisor.index());
-            msub X(remainder.index()), X(quotient.index()), X(divisor.index()), X(low.index());
-            csel X(quotient.index()), X(quotient.index()), X(low.index()), ne;
-            csel X(remainder.index()), X(remainder.index()), X(high.index()), ne
-        )?;
+        if high_is_zero {
+            jit!(writer;
+                cmp X(divisor.index()), #0;
+                cset W(runtime.index()), eq;
+                udiv X(quotient.index()), X(low.index()), X(divisor.index());
+                msub X(remainder.index()), X(quotient.index()), X(divisor.index()), X(low.index());
+                csel X(quotient.index()), X(quotient.index()), X(low.index()), ne;
+                csel X(remainder.index()), X(remainder.index()), X(high.index()), ne
+            )?;
+        } else {
+            jit!(writer;
+                cmp X(high.index()), #0;
+                ccmp X(divisor.index()), #0, eq, #4;
+                cset W(runtime.index()), eq;
+                udiv X(quotient.index()), X(low.index()), X(divisor.index());
+                msub X(remainder.index()), X(quotient.index()), X(divisor.index()), X(low.index());
+                csel X(quotient.index()), X(quotient.index()), X(low.index()), ne;
+                csel X(remainder.index()), X(remainder.index()), X(high.index()), ne
+            )?;
+        }
 
         self.finish(quotient, quotient_spill)?;
         self.finish(remainder, remainder_spill)?;

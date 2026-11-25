@@ -134,7 +134,7 @@ pub(super) fn eliminate(
     }
 
     if superblock.has_hint(hints::BRANCH_EXIT) && superblock.has_hint(hints::CARRY_INVERT) {
-        sink_exit_carry_inverts(superblock, &live_in);
+        sink_exit_carry_inverts(superblock, &live_in, precise_fault_flags);
     }
     if superblock.has_hint(hints::MULTIPLY_RECOVERY) {
         use_native_multiply_recovery(superblock);
@@ -226,7 +226,7 @@ fn scan_block<const REVISIT: bool>(
         }
         let mut instruction = superblock.instructions[inst];
         if instruction.opcode() == Opcode::SubNzcv {
-            rewrite_narrow_zero_compare(superblock, inst, required);
+            rewrite_narrow_zero_compare(superblock, &range, index, inst, required);
             widen_unsigned_compare(superblock, inst, required);
             instruction = superblock.instructions[inst];
         }
@@ -255,9 +255,14 @@ fn scan_block<const REVISIT: bool>(
                 }
                 continue;
             } else if let Some(replacement) = effects.replacement {
-                if precise_fault_flags
-                    || !rewrite_zero_adc_increment(superblock, &range, index, inst, instruction)
-                {
+                if !rewrite_carry_increment(
+                    superblock,
+                    &range,
+                    index,
+                    inst,
+                    instruction,
+                    precise_fault_flags,
+                ) {
                     superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
                 }
             }
@@ -266,13 +271,13 @@ fn scan_block<const REVISIT: bool>(
         }
 
         let current = superblock.instructions[inst];
-        if current.opcode() == Opcode::TestNz
-            && IntegerSize::decode(current.aux()).is_some_and(|size| size.bits() < 32)
+        if (current.opcode() == Opcode::TestNz
             && required
                 .intersect(FlagMask::SF.union(FlagMask::CF))
-                .is_empty()
+                .is_empty())
+            || (REVISIT && current.opcode() == Opcode::TestZ)
         {
-            superblock.instructions[inst].replace_opcode(Opcode::TestZ, current.aux());
+            rewrite_narrow_test(superblock, &range, index, inst, current);
         }
 
         let current = superblock.instructions[inst];
@@ -286,50 +291,195 @@ fn scan_block<const REVISIT: bool>(
         {
             superblock.instructions[inst]
                 .replace_opcode(current.opcode(), control.discard_nzcv().encode());
+        } else if current.opcode() == Opcode::UnsignedDivideWide {
+            optimize_unsigned_divide_wide(superblock, inst, current, required);
         }
 
-        required = required.without(effects.write).union(effects.read);
+        let definite_write = if current.opcode() == Opcode::WriteRflags {
+            write_rflags_definite_write(superblock, inst, effects.write)
+        } else {
+            effects.write
+        };
+        required = required.without(definite_write).union(effects.read);
     }
     required
 }
 
-fn rewrite_zero_adc_increment(
+#[inline(never)]
+fn rewrite_narrow_test(
+    superblock: &mut SuperBlock,
+    range: &core::ops::Range<usize>,
+    index: usize,
+    inst: InstId,
+    current: crate::Instruction,
+) {
+    let Some(size) = IntegerSize::decode(current.aux()) else {
+        return;
+    };
+    if size.bits() >= 32 {
+        return;
+    }
+    if let Some([lhs, rhs]) = superblock
+        .operands(inst)
+        .and_then(|operands| <&[ValueId; 2]>::try_from(operands).ok())
+        .copied()
+        && let Some(resolved_lhs) = resolve_unwidened_alias(superblock, lhs, size.bits())
+        && resolve_unwidened_alias(superblock, rhs, size.bits()) == Some(resolved_lhs)
+        && let Some((and_lhs, and_rhs)) =
+            match_single_use_narrow_and_imm(superblock, range, index, lhs, size.bits(), 2)
+        && superblock.replace_operand(inst, 0, and_lhs)
+        && !superblock.replace_operand(inst, 1, and_rhs)
+    {
+        let _ = superblock.replace_operand(inst, 0, lhs);
+    }
+    if current.opcode() == Opcode::TestNz {
+        superblock.instructions[inst].replace_opcode(Opcode::TestZ, current.aux());
+    }
+}
+
+#[inline(never)]
+fn optimize_unsigned_divide_wide(
+    superblock: &mut SuperBlock,
+    inst: InstId,
+    current: crate::Instruction,
+    required: FlagMask,
+) {
+    let mut aux = current.aux();
+    if required.intersect(NZCV).is_empty() {
+        aux |= 1;
+    }
+    if superblock
+        .operands(inst)
+        .and_then(|ops| ops.get(1))
+        .copied()
+        .is_some_and(|high| is_known_zero_value(superblock, high))
+    {
+        aux |= 2;
+    }
+    if aux != current.aux() {
+        superblock.instructions[inst].replace_opcode(Opcode::UnsignedDivideWide, aux);
+    }
+}
+
+#[inline(never)]
+fn write_rflags_definite_write(
+    superblock: &SuperBlock,
+    inst: InstId,
+    write: FlagMask,
+) -> FlagMask {
+    let unconditional = superblock
+        .operands(inst)
+        .and_then(|ops| ops.get(1))
+        .copied()
+        .and_then(|condition| superblock.immediate_value(condition))
+        .is_some_and(|value| value != 0);
+    if unconditional {
+        write
+    } else {
+        FlagMask::NONE
+    }
+}
+
+fn is_known_zero_value(superblock: &SuperBlock, mut value: ValueId) -> bool {
+    for _ in 0..8 {
+        let Some(resolved) = superblock.resolve_alias(value) else {
+            return false;
+        };
+        let Some((inst, 0)) = superblock.defining_instruction(resolved) else {
+            return false;
+        };
+        let Some(instruction) = superblock.instruction(inst) else {
+            return false;
+        };
+        match instruction.opcode() {
+            Opcode::Immediate => return instruction.aux() == 0,
+            Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Truncate | Opcode::Copy => {
+                let Some(&next) = superblock.operands(inst).and_then(|ops| ops.first()) else {
+                    return false;
+                };
+                value = next;
+            }
+            Opcode::Sub | Opcode::SubWithFlags | Opcode::Xor => {
+                let Some([lhs, rhs]) = superblock.operands(inst) else {
+                    return false;
+                };
+                return superblock.resolve_alias(*lhs) == superblock.resolve_alias(*rhs);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn rewrite_carry_increment(
     superblock: &mut SuperBlock,
     range: &core::ops::Range<usize>,
     index: usize,
     inst: InstId,
     instruction: crate::Instruction,
+    precise_fault_flags: bool,
 ) -> bool {
-    if instruction.opcode() != Opcode::AdcWithFlags {
-        return false;
-    }
-    let Some([_, rhs]) = superblock.operands(inst) else {
+    let matches_rhs = match instruction.opcode() {
+        Opcode::AdcWithFlags => false,
+        Opcode::SbbWithFlags => true,
+        _ => return false,
+    };
+    let Some([lhs, rhs]) = superblock.operands(inst) else {
         return false;
     };
-    if superblock.immediate_value(*rhs) != Some(0) {
-        return false;
-    }
-    let Some(previous_index) = index.checked_sub(1).filter(|index| range.contains(index)) else {
-        return false;
-    };
-    let Some(previous) = InstId::from_index(previous_index) else {
+    let Some(bits) = superblock
+        .value(*lhs)
+        .and_then(|value| value.ty().bit_width())
+    else {
         return false;
     };
-    if superblock
-        .instruction(previous)
-        .is_none_or(|instruction| instruction.opcode() != Opcode::CarryInvert)
-    {
+    if !matches!(bits, 32 | 64) {
         return false;
     }
-    superblock.remove_instruction(previous);
+    let mask = if bits == 64 { u64::MAX } else { u32::MAX as u64 };
+    let Some(imm) = superblock.immediate_value(*rhs) else {
+        return false;
+    };
+    let expected = if matches_rhs { mask } else { 0 };
+    if (imm & mask) != expected {
+        return false;
+    }
+    let previous = index
+        .checked_sub(1)
+        .filter(|index| range.contains(index))
+        .and_then(InstId::from_index)
+        .filter(|&prev| {
+            superblock
+                .instruction(prev)
+                .is_some_and(|instruction| instruction.opcode() == Opcode::CarryInvert)
+        });
+    if let Some(previous) = previous {
+        if precise_fault_flags {
+            return false;
+        }
+        superblock.remove_instruction(previous);
+        superblock.instructions[inst].replace_opcode(
+            Opcode::ConditionalIncrement,
+            NzcvCondition::CarryClear.encode(),
+        );
+        return true;
+    }
     superblock.instructions[inst].replace_opcode(
         Opcode::ConditionalIncrement,
-        NzcvCondition::CarryClear.encode(),
+        NzcvCondition::CarrySet.encode(),
     );
     true
 }
 
-fn rewrite_narrow_zero_compare(superblock: &mut SuperBlock, inst: InstId, required: FlagMask) {
+#[inline(never)]
+fn rewrite_narrow_zero_compare(
+    superblock: &mut SuperBlock,
+    range: &core::ops::Range<usize>,
+    index: usize,
+    inst: InstId,
+    required: FlagMask,
+) {
     let Some(instruction) = superblock.instruction(inst).copied() else {
         return;
     };
@@ -349,10 +499,98 @@ fn rewrite_narrow_zero_compare(superblock: &mut SuperBlock, inst: InstId, requir
     else {
         return;
     };
-    if superblock.immediate_value(rhs) != Some(0) || !superblock.replace_operand(inst, 1, lhs) {
+    if superblock.immediate_value(rhs) != Some(0) {
+        return;
+    }
+    if let Some((and_lhs, and_rhs)) =
+        match_single_use_narrow_and_imm(superblock, range, index, lhs, size.bits(), 1)
+    {
+        if superblock.replace_operand(inst, 0, and_lhs)
+            && superblock.replace_operand(inst, 1, and_rhs)
+        {
+            superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
+            return;
+        }
+    }
+    if !superblock.replace_operand(inst, 1, lhs) {
         return;
     }
     superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
+}
+
+fn resolve_unwidened_alias(
+    superblock: &SuperBlock,
+    mut value: ValueId,
+    min_bits: u8,
+) -> Option<ValueId> {
+    let min_bits = u16::from(min_bits);
+    for _ in 0..16 {
+        let record = superblock.value(value)?;
+        if record.ty().bit_width()? < min_bits {
+            return None;
+        }
+        match record.definition() {
+            crate::ValueDef::Alias { value: next } => value = next,
+            crate::ValueDef::Instruction { .. } => return Some(value),
+        }
+    }
+    None
+}
+
+fn match_single_use_narrow_and_imm(
+    superblock: &SuperBlock,
+    range: &core::ops::Range<usize>,
+    index: usize,
+    value: ValueId,
+    bits: u8,
+    expected_uses: u32,
+) -> Option<(ValueId, ValueId)> {
+    let mut cur = resolve_unwidened_alias(superblock, value, bits)?;
+    if superblock.use_count(cur) != Some(expected_uses) {
+        return None;
+    }
+    let (mut def_inst, 0) = superblock.defining_instruction(cur)? else {
+        return None;
+    };
+    if !range.contains(&def_inst.index()) || def_inst.index() >= index {
+        return None;
+    }
+    if superblock.instruction(def_inst)?.opcode() == Opcode::ZeroExtend {
+        let [inner] = superblock.operands(def_inst)? else {
+            return None;
+        };
+        if superblock.value(*inner)?.ty().bit_width()? != u16::from(bits) {
+            return None;
+        }
+        cur = resolve_unwidened_alias(superblock, *inner, bits)?;
+        if superblock.use_count(cur) != Some(1) {
+            return None;
+        }
+        let (and_inst, 0) = superblock.defining_instruction(cur)? else {
+            return None;
+        };
+        def_inst = and_inst;
+        if !range.contains(&def_inst.index()) || def_inst.index() >= index {
+            return None;
+        }
+    }
+    if superblock.instruction(def_inst)?.opcode() != Opcode::And {
+        return None;
+    }
+    if superblock.value(cur)?.ty().bit_width()? != u16::from(bits) {
+        return None;
+    }
+    let [a, b] = superblock.operands(def_inst)? else {
+        return None;
+    };
+    let (a, b) = (*a, *b);
+    if superblock.immediate_value(b).is_some() {
+        Some((a, b))
+    } else if superblock.immediate_value(a).is_some() {
+        Some((b, a))
+    } else {
+        None
+    }
 }
 
 fn widen_unsigned_compare(superblock: &mut SuperBlock, inst: InstId, required: FlagMask) {
@@ -420,7 +658,11 @@ fn discard_flag_result(superblock: &mut SuperBlock, inst: InstId, instruction: c
     superblock.instructions[inst].discard_results(opcode, size.encode());
 }
 
-fn sink_exit_carry_inverts(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+fn sink_exit_carry_inverts(
+    superblock: &mut SuperBlock,
+    live_in: &[FlagMask],
+    precise_fault_flags: bool,
+) {
     for index in 0..superblock.blocks().count() {
         let block = BlockId::from_index(index)
             .unwrap_or_else(|| unreachable!("block indices are representable"));
@@ -435,21 +677,28 @@ fn sink_exit_carry_inverts(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
         else {
             continue;
         };
-        if !matches!(taken, BranchTarget::Exit { .. })
-            && !matches!(skipped, BranchTarget::Exit { .. })
-        {
-            continue;
-        }
-        let internal_flags =
-            internal_target_flags(taken, live_in).union(internal_target_flags(skipped, live_in));
-        if internal_flags.contains(FlagMask::CF)
-            || matches!(
-                condition,
-                crate::BranchCondition::Nzcv(condition)
-                    if condition.flag_mask().contains(FlagMask::CF)
-            )
-        {
-            continue;
+        if let crate::BranchCondition::Constant(value) = condition {
+            let active = if value { taken } else { skipped };
+            if !matches!(active, BranchTarget::Exit { .. }) {
+                continue;
+            }
+        } else {
+            if !matches!(taken, BranchTarget::Exit { .. })
+                && !matches!(skipped, BranchTarget::Exit { .. })
+            {
+                continue;
+            }
+            let internal_flags =
+                internal_target_flags(taken, live_in).union(internal_target_flags(skipped, live_in));
+            if internal_flags.contains(FlagMask::CF)
+                || matches!(
+                    condition,
+                    crate::BranchCondition::Nzcv(condition)
+                        if condition.flag_mask().contains(FlagMask::CF)
+                )
+            {
+                continue;
+            }
         }
 
         let Some(range) = superblock.block_instruction_range(block) else {
@@ -458,6 +707,13 @@ fn sink_exit_carry_inverts(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
         let candidate = range.rev().find_map(|index| {
             let inst = InstId::from_index(index)?;
             let instruction = superblock.instruction(inst)?;
+            if precise_fault_flags
+                && superblock
+                    .recovery_flags(inst)
+                    .is_some_and(|flags| flags.native_mask().contains(FlagMask::CF))
+            {
+                return Some((inst, instruction.opcode()));
+            }
             let effects = classify(instruction.opcode(), instruction.aux());
             (!effects
                 .read
@@ -874,15 +1130,17 @@ fn live_out(superblock: &SuperBlock, block: BlockId, live_in: &[FlagMask]) -> Fl
             condition,
             taken,
             skipped,
-        } => {
-            let required = target_flags(taken, live_in).union(target_flags(skipped, live_in));
-            match condition {
-                crate::BranchCondition::Nzcv(condition) => required.union(condition.flag_mask()),
-                crate::BranchCondition::Value(_)
-                | crate::BranchCondition::Compare { .. }
-                | crate::BranchCondition::Constant(_) => required,
+        } => match condition {
+            crate::BranchCondition::Constant(value) => {
+                target_flags(if value { taken } else { skipped }, live_in)
             }
-        }
+            crate::BranchCondition::Nzcv(condition) => target_flags(taken, live_in)
+                .union(target_flags(skipped, live_in))
+                .union(condition.flag_mask()),
+            crate::BranchCondition::Value(_) | crate::BranchCondition::Compare { .. } => {
+                target_flags(taken, live_in).union(target_flags(skipped, live_in))
+            }
+        },
         TerminatorKind::Call { .. } | TerminatorKind::Exit { .. } => FlagMask::ARITHMETIC,
     }
 }
@@ -1510,6 +1768,379 @@ mod tests {
                 (FlagMask::AF, FlagValue::Xor { lhs, rhs },),
             ]
         );
+    }
+
+    #[test]
+    fn narrow_test_nz_folds_single_use_and_immediate() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1300))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let wide_input = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("input must build: {error:?}"));
+        let input = block
+            .register_view(wide_input, Type::I8)
+            .unwrap_or_else(|error| panic!("view must build: {error:?}"));
+        let mask = block
+            .immediate(source, Type::I8, 3)
+            .unwrap_or_else(|error| panic!("mask must build: {error:?}"));
+        let masked = block
+            .and(source, input, mask, Type::I8)
+            .unwrap_or_else(|error| panic!("and must build: {error:?}"));
+        block
+            .test_nz(source, masked, masked, IntegerSize::I8)
+            .unwrap_or_else(|error| panic!("test_nz must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+
+        let mut has_parity = false;
+        scan_block::<false>(
+            &mut superblock,
+            entry,
+            FlagMask::ZF,
+            &mut [],
+            &mut has_parity,
+            false,
+        );
+
+        assert!(
+            superblock
+                .instructions()
+                .all(|(_, instruction)| instruction.opcode() != Opcode::And)
+        );
+        let (inst, _) = superblock
+            .instructions()
+            .find(|(_, instruction)| instruction.opcode() == Opcode::TestZ)
+            .unwrap_or_else(|| panic!("narrow test_nz should become TestZ"));
+        assert_eq!(superblock.operands(inst), Some([input, mask].as_slice()));
+    }
+
+    #[test]
+    fn sbb_minus_one_rewrites_to_conditional_increment() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1400))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let lhs = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("lhs must build: {error:?}"));
+        let neg1 = block
+            .immediate(source, Type::I64, u64::MAX)
+            .unwrap_or_else(|error| panic!("neg1 must build: {error:?}"));
+        block
+            .carry_invert(source)
+            .unwrap_or_else(|error| panic!("carry_invert must build: {error:?}"));
+        let res = block
+            .sbb_with_flags(source, lhs, neg1)
+            .unwrap_or_else(|error| panic!("sbb_with_flags must build: {error:?}"));
+        block
+            .write_state(source, res, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("write_state must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+
+        let mut has_parity = false;
+        scan_block::<false>(
+            &mut superblock,
+            entry,
+            FlagMask::NONE,
+            &mut [],
+            &mut has_parity,
+            false,
+        );
+
+        assert!(
+            superblock
+                .instructions()
+                .any(|(_, instruction)| instruction.opcode() == Opcode::ConditionalIncrement)
+        );
+        assert!(superblock.instructions().all(|(_, instruction)| !matches!(
+            instruction.opcode(),
+            Opcode::SbbWithFlags | Opcode::Sbb | Opcode::CarryInvert
+        )));
+    }
+
+    #[test]
+    fn constant_branch_ignores_unreachable_exit_flags() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let next = builder
+            .create_block()
+            .unwrap_or_else(|error| panic!("next block must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1500))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        {
+            let mut block = builder
+                .block(entry)
+                .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+            let a = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap_or_else(|error| panic!("a must build: {error:?}"));
+            let zero = block
+                .immediate(source, Type::I64, 0)
+                .unwrap_or_else(|error| panic!("zero must build: {error:?}"));
+            let sub = block
+                .sub_with_flags(source, a, zero)
+                .unwrap_or_else(|error| panic!("sub_with_flags must build: {error:?}"));
+            block
+                .store_pf(source, sub)
+                .unwrap_or_else(|error| panic!("store_pf must build: {error:?}"));
+            block
+                .store_af(source, sub)
+                .unwrap_or_else(|error| panic!("store_af must build: {error:?}"));
+            let edge = block
+                .edge(next)
+                .unwrap_or_else(|error| panic!("edge must build: {error:?}"));
+            block
+                .branch_targets(
+                    Some(source),
+                    zero,
+                    BranchTarget::Exit {
+                        reason: ExitReason::Direct,
+                        target: ExitTarget::Guest(0x2000),
+                    },
+                    BranchTarget::Block(edge),
+                )
+                .unwrap_or_else(|error| panic!("branch must build: {error:?}"));
+        }
+        {
+            let mut block = builder
+                .block(next)
+                .unwrap_or_else(|error| panic!("next block must open: {error:?}"));
+            let a = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap_or_else(|error| panic!("a must build: {error:?}"));
+            let b = block
+                .immediate(source, Type::I64, 1)
+                .unwrap_or_else(|error| panic!("b must build: {error:?}"));
+            let s = block
+                .sub_with_flags(source, a, b)
+                .unwrap_or_else(|error| panic!("sub must build: {error:?}"));
+            block
+                .store_pf(source, s)
+                .unwrap_or_else(|error| panic!("pf must build: {error:?}"));
+            block
+                .store_af(source, s)
+                .unwrap_or_else(|error| panic!("af must build: {error:?}"));
+            block
+                .write_state(source, s, StateSlot::Gpr(0))
+                .unwrap_or_else(|error| panic!("write must build: {error:?}"));
+            block
+                .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        }
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+        eliminate(&mut superblock, &BufferPool::default(), true, false);
+
+        let entry_range = superblock
+            .block_instruction_range(entry)
+            .unwrap_or_else(|| panic!("entry range must exist"));
+        for idx in entry_range {
+            let inst = InstId::from_index(idx).unwrap_or_else(|| panic!("valid inst"));
+            let op = superblock.instructions[inst].opcode();
+            assert!(!matches!(
+                op,
+                Opcode::SubWithFlags | Opcode::StorePf | Opcode::StoreAf
+            ));
+        }
+    }
+
+    #[test]
+    fn unsigned_divide_wide_sets_discard_nzcv_and_high_zero_aux() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1600))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let lo = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("lo must build: {error:?}"));
+        let hi = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("hi must build: {error:?}"));
+        let div = block
+            .read_state(source, Type::I64, StateSlot::Gpr(1))
+            .unwrap_or_else(|error| panic!("div must build: {error:?}"));
+        let results = block
+            .unsigned_divide_wide(source, lo, hi, div)
+            .unwrap_or_else(|error| panic!("div must build: {error:?}"));
+        let (q, r) = (results[0], results[1]);
+        block
+            .write_state(source, q, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("write q must build: {error:?}"));
+        block
+            .write_state(source, r, StateSlot::Gpr(2))
+            .unwrap_or_else(|error| panic!("write r must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+
+        let mut has_parity = false;
+        scan_block::<false>(
+            &mut superblock,
+            entry,
+            FlagMask::NONE,
+            &mut [],
+            &mut has_parity,
+            false,
+        );
+
+        let (_, inst) = superblock
+            .instructions()
+            .find(|(_, instruction)| instruction.opcode() == Opcode::UnsignedDivideWide)
+            .unwrap_or_else(|| panic!("divide must remain"));
+        assert_eq!(inst.aux(), 3);
+    }
+
+    #[test]
+    fn narrow_and_fold_rejects_narrower_view_before_zero_extend() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1700))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let wide = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("wide must build: {error:?}"));
+        let i16_in = block
+            .register_view(wide, Type::I16)
+            .unwrap_or_else(|error| panic!("i16 view must build: {error:?}"));
+        let mask = block
+            .immediate(source, Type::I16, 0x100)
+            .unwrap_or_else(|error| panic!("mask must build: {error:?}"));
+        let masked = block
+            .and(source, i16_in, mask, Type::I16)
+            .unwrap_or_else(|error| panic!("and must build: {error:?}"));
+        let i8_view = block
+            .register_view(masked, Type::I8)
+            .unwrap_or_else(|error| panic!("i8 view must build: {error:?}"));
+        let zext = block
+            .zero_extend(source, i8_view, Type::I32)
+            .unwrap_or_else(|error| panic!("zext must build: {error:?}"));
+        let zero = block
+            .immediate(source, Type::I32, 0)
+            .unwrap_or_else(|error| panic!("zero must build: {error:?}"));
+        block
+            .sub_nzcv(source, zext, zero, IntegerSize::I16)
+            .unwrap_or_else(|error| panic!("sub_nzcv must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+
+        let mut has_parity = false;
+        scan_block::<false>(
+            &mut superblock,
+            entry,
+            FlagMask::ZF,
+            &mut [],
+            &mut has_parity,
+            false,
+        );
+
+        let (inst, _) = superblock
+            .instructions()
+            .find(|(_, instruction)| instruction.opcode() == Opcode::TestZ)
+            .unwrap_or_else(|| panic!("compare-zero should become TestZ"));
+        assert_eq!(superblock.operands(inst), Some([zext, zext].as_slice()));
+    }
+
+    #[test]
+    fn predicated_write_rflags_does_not_discard_preceding_divide_nzcv() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1800))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry block must open: {error:?}"));
+        let lo = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("lo must build: {error:?}"));
+        let hi = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("hi must build: {error:?}"));
+        let div = block
+            .read_state(source, Type::I64, StateSlot::Gpr(1))
+            .unwrap_or_else(|error| panic!("div must build: {error:?}"));
+        let results = block
+            .unsigned_divide_wide(source, lo, hi, div)
+            .unwrap_or_else(|error| panic!("div must build: {error:?}"));
+        let pred = block
+            .register_view(div, Type::I32)
+            .unwrap_or_else(|error| panic!("pred must build: {error:?}"));
+        let val = block
+            .register_view(lo, Type::I32)
+            .unwrap_or_else(|error| panic!("val must build: {error:?}"));
+        block
+            .write_rflags(source, val, pred, FlagMask::ARITHMETIC)
+            .unwrap_or_else(|error| panic!("write_rflags must build: {error:?}"));
+        block
+            .write_state(source, results[0], StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("write q must build: {error:?}"));
+        block
+            .write_state(source, results[1], StateSlot::Gpr(2))
+            .unwrap_or_else(|error| panic!("write r must build: {error:?}"));
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap_or_else(|error| panic!("exit must build: {error:?}"));
+        let mut superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("input IR must verify: {error:?}"));
+
+        let mut has_parity = false;
+        scan_block::<false>(
+            &mut superblock,
+            entry,
+            FlagMask::ARITHMETIC,
+            &mut [],
+            &mut has_parity,
+            false,
+        );
+
+        let (_, inst) = superblock
+            .instructions()
+            .find(|(_, instruction)| instruction.opcode() == Opcode::UnsignedDivideWide)
+            .unwrap_or_else(|| panic!("divide must remain"));
+        assert_eq!(inst.aux(), 2);
     }
 }
 

@@ -223,50 +223,52 @@ impl LiftCtx<'_, '_> {
             .value_type(dividend)
             .ok_or(aarch64_ir::BuildError::InvalidValue(dividend))?;
         let divisor = self.widen(divisor_narrow, divisor_ty, wide, signedness)?;
-        let divisor_is_known_nonzero = self
-            .block
-            .immediate_value(divisor)
-            .is_some_and(|value| value != 0);
-        let (quotient, remainder, mut fault, results_are_guarded) =
-            if bits == 64 && signedness == Signedness::Unsigned {
-                let upper = upper.ok_or(LiftError::UnsupportedInstruction {
-                    ip: self.inst.ip(),
-                    code: self.inst.code(),
-                })?;
-                let results =
+        let divisor_is_known_nonzero = self.block.is_known_nonzero(divisor);
+        let upper_is_zero = upper.is_some_and(|u| self.block.is_known_zero(u));
+        let use_wide_unsigned = bits == 64
+            && signedness == Signedness::Unsigned
+            && !(upper_is_zero && divisor_is_known_nonzero);
+        let (quotient, remainder, mut fault, results_are_guarded) = if use_wide_unsigned {
+            let upper = upper.ok_or(LiftError::UnsupportedInstruction {
+                ip: self.inst.ip(),
+                code: self.inst.code(),
+            })?;
+            let results =
+                self.block
+                    .unsigned_divide_wide(self.source, dividend, upper, divisor)?;
+            (results[0], results[1], results[2], true)
+        } else {
+            let results = match signedness {
+                Signedness::Unsigned => {
                     self.block
-                        .unsigned_divide_wide(self.source, dividend, upper, divisor)?;
-                (results[0], results[1], results[2], true)
-            } else {
-                let results = match signedness {
-                    Signedness::Unsigned => {
-                        self.block
-                            .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
-                    }
-                    Signedness::Signed => {
-                        self.block
-                            .signed_divide(self.source, dividend, divisor, [wide, wide])?
-                    }
-                };
-                let mut fault = if divisor_is_known_nonzero {
-                    self.block.immediate(self.source, Type::I32, 0)?
-                } else {
-                    self.is_zero(divisor, wide)?
-                };
-                if let Some(upper) = upper {
-                    debug_assert_eq!(bits, 64);
-                    debug_assert_eq!(signedness, Signedness::Signed);
-                    let runtime = self.signed_wide_runtime_condition(dividend, upper, divisor)?;
-                    fault = self.any(fault, runtime)?;
+                        .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
                 }
-                (results[0], results[1], fault, false)
+                Signedness::Signed => {
+                    self.block
+                        .signed_divide(self.source, dividend, divisor, [wide, wide])?
+                }
             };
+            let mut fault = if divisor_is_known_nonzero {
+                self.block.immediate(self.source, Type::I32, 0)?
+            } else {
+                self.is_zero(divisor, wide)?
+            };
+            if signedness == Signedness::Signed
+                && let Some(upper) = upper
+            {
+                debug_assert_eq!(bits, 64);
+                let runtime = self.signed_wide_runtime_condition(dividend, upper, divisor)?;
+                fault = self.any(fault, runtime)?;
+            }
+            (results[0], results[1], fault, false)
+        };
 
         if bits != 64 && wide != divisor_ty {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }
-        let guard = if results_are_guarded || !self.precise_faults {
+        let fault_is_impossible = self.block.is_known_zero(fault);
+        let guard = if results_are_guarded || fault_is_impossible || !self.precise_faults {
             None
         } else {
             Some(self.is_zero(fault, Type::I32)?)

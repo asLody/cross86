@@ -707,32 +707,124 @@ impl<'a> BlockBuilder<'a, Open> {
     }
 
     #[must_use]
-    pub fn is_known_zero(&self, value: ValueId) -> bool {
-        let Some(value) = self.owner.superblock.resolve_alias(value) else {
-            return false;
-        };
-        let Some((inst, result)) = self.owner.superblock.defining_instruction(value) else {
-            return false;
-        };
-        if result != 0 {
-            return false;
+    pub fn is_known_zero(&self, mut value: ValueId) -> bool {
+        for _ in 0..8 {
+            let Some(resolved) = self.owner.superblock.resolve_alias(value) else {
+                return false;
+            };
+            let Some((inst, 0)) = self.owner.superblock.defining_instruction(resolved) else {
+                return false;
+            };
+            let Some(instruction) = self.owner.superblock.instruction(inst) else {
+                return false;
+            };
+            match instruction.opcode() {
+                Opcode::Immediate => return instruction.aux() == 0,
+                Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Truncate | Opcode::Copy => {
+                    let Some(&next) = self
+                        .owner
+                        .superblock
+                        .operands(inst)
+                        .and_then(|ops| ops.first())
+                    else {
+                        return false;
+                    };
+                    value = next;
+                }
+                Opcode::Sub | Opcode::SubWithFlags | Opcode::Xor => {
+                    let Some([lhs, rhs]) = self.owner.superblock.operands(inst) else {
+                        return false;
+                    };
+                    return self.owner.superblock.resolve_alias(*lhs)
+                        == self.owner.superblock.resolve_alias(*rhs);
+                }
+                _ => return false,
+            }
         }
-        let Some(instruction) = self.owner.superblock.instruction(inst) else {
+        false
+    }
+
+    #[must_use]
+    pub fn is_known_nonzero(&self, value: ValueId) -> bool {
+        let Some(bits) = self
+            .owner
+            .superblock
+            .value(value)
+            .and_then(|record| record.ty().bit_width())
+        else {
             return false;
         };
-        if instruction.opcode() == Opcode::Immediate {
-            return instruction.aux() == 0;
+        self.is_known_nonzero_depth(value, bits, 4)
+    }
+
+    fn is_known_nonzero_depth(&self, mut value: ValueId, mut min_bits: u16, depth: u8) -> bool {
+        for _ in 0..8 {
+            let Some(record) = self.owner.superblock.value(value) else {
+                return false;
+            };
+            let Some(bits) = record.ty().bit_width() else {
+                return false;
+            };
+            min_bits = min_bits.min(bits);
+            let inst = match record.definition() {
+                ValueDef::Alias { value: next } => {
+                    value = next;
+                    continue;
+                }
+                ValueDef::Instruction { inst, result: 0 } => inst,
+                ValueDef::Instruction { .. } => return false,
+            };
+            let Some(instruction) = self.owner.superblock.instruction(inst) else {
+                return false;
+            };
+            let mask = if min_bits >= 64 {
+                u64::MAX
+            } else {
+                (1_u64 << min_bits) - 1
+            };
+            match instruction.opcode() {
+                Opcode::Immediate => return (instruction.aux() & mask) != 0,
+                Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Copy => {
+                    let Some(&next) = self
+                        .owner
+                        .superblock
+                        .operands(inst)
+                        .and_then(|ops| ops.first())
+                    else {
+                        return false;
+                    };
+                    value = next;
+                }
+                Opcode::Or if depth > 0 => {
+                    let Some([lhs, rhs]) = self.owner.superblock.operands(inst) else {
+                        return false;
+                    };
+                    return self.is_known_nonzero_depth(*lhs, min_bits, depth - 1)
+                        || self.is_known_nonzero_depth(*rhs, min_bits, depth - 1);
+                }
+                _ => return false,
+            }
         }
-        if !matches!(
-            instruction.opcode(),
-            Opcode::Sub | Opcode::SubWithFlags | Opcode::Xor
-        ) {
-            return false;
-        }
-        let Some([lhs, rhs]) = self.owner.superblock.operands(inst) else {
+        false
+    }
+
+    #[must_use]
+    pub fn is_known_all_ones(&self, value: ValueId) -> bool {
+        let Some(bits) = self
+            .owner
+            .superblock
+            .value(value)
+            .and_then(|record| record.ty().bit_width())
+        else {
             return false;
         };
-        self.owner.superblock.resolve_alias(*lhs) == self.owner.superblock.resolve_alias(*rhs)
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << bits) - 1
+        };
+        self.immediate_value(value)
+            .is_some_and(|imm| (imm & mask) == mask)
     }
 
     #[must_use]
@@ -812,6 +904,9 @@ impl<'a> BlockBuilder<'a, Open> {
                 let Some((lhs, rhs, control)) = self.canonical_compare(value) else {
                     return crate::BranchCondition::Value(value);
                 };
+                if control.preserve_nzcv() {
+                    return crate::BranchCondition::Value(value);
+                }
                 crate::BranchCondition::Compare {
                     lhs,
                     rhs,
@@ -1980,6 +2075,90 @@ mod immediate_tests {
             block.copy(source, unknown, Type::I64),
             Err(BuildError::InvalidValue(unknown))
         );
+    }
+
+    #[test]
+    fn is_known_nonzero_respects_narrow_view_width() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let high_only = block
+            .immediate(source, Type::I64, 1_u64 << 32)
+            .unwrap_or_else(|error| panic!("high_only must build: {error:?}"));
+        let low_view = block
+            .register_view(high_only, Type::I32)
+            .unwrap_or_else(|error| panic!("low_view must build: {error:?}"));
+        assert!(block.is_known_nonzero(high_only));
+        assert!(!block.is_known_nonzero(low_view));
+
+        let low_bit = block
+            .immediate(source, Type::I64, 1)
+            .unwrap_or_else(|error| panic!("low_bit must build: {error:?}"));
+        let low_bit_view = block
+            .register_view(low_bit, Type::I32)
+            .unwrap_or_else(|error| panic!("low_bit_view must build: {error:?}"));
+        assert!(block.is_known_nonzero(low_bit_view));
+
+        let gpr = block
+            .read_state(source, Type::I64, crate::StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("gpr must build: {error:?}"));
+        let ored = block
+            .or(source, gpr, low_bit, Type::I64)
+            .unwrap_or_else(|error| panic!("or must build: {error:?}"));
+        assert!(block.is_known_nonzero(ored));
+    }
+
+    #[test]
+    fn preserve_nzcv_icmp_does_not_fold_into_compare_branch() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must build: {error:?}"));
+        let entry = builder.entry();
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let lhs = block
+            .read_state(source, Type::I64, crate::StateSlot::Gpr(0))
+            .unwrap_or_else(|error| panic!("lhs must build: {error:?}"));
+        let rhs = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("rhs must build: {error:?}"));
+        let cmp = block
+            .icmp(source, lhs, rhs, NzcvControl::new(NzcvCondition::NotEqual))
+            .unwrap_or_else(|error| panic!("icmp must build: {error:?}"));
+        block
+            .branch_targets(
+                Some(source),
+                cmp,
+                crate::BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x2000),
+                },
+                crate::BranchTarget::Exit {
+                    reason: ExitReason::Direct,
+                    target: ExitTarget::Guest(0x3000),
+                },
+            )
+            .unwrap_or_else(|error| panic!("branch must build: {error:?}"));
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+        let condition = superblock
+            .block(entry)
+            .and_then(|block| block.terminator())
+            .and_then(|terminator| match terminator.kind() {
+                TerminatorKind::Branch { condition, .. } => Some(condition),
+                _ => None,
+            });
+        assert_eq!(condition, Some(crate::BranchCondition::Value(cmp)));
     }
 }
 

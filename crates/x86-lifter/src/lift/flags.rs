@@ -791,10 +791,28 @@ impl FlagState {
         let ty = block
             .value_type(lhs)
             .ok_or(LiftError::StateInvariant(aarch64_ir::StateSlot::Flags))?;
-        if !subtract && self.cf_inverted && block.is_known_zero(rhs) {
-            return block
-                .conditional_increment(source, lhs, rhs, ty, NzcvCondition::CarryClear)
-                .map_err(Into::into);
+        if matches!(ty, Type::I32 | Type::I64) {
+            if !subtract && block.is_known_zero(rhs) {
+                let cond = if self.cf_inverted {
+                    NzcvCondition::CarryClear
+                } else {
+                    NzcvCondition::CarrySet
+                };
+                let zero = block.immediate(source, ty, 0)?;
+                return block
+                    .conditional_increment(source, lhs, zero, ty, cond)
+                    .map_err(Into::into);
+            }
+            if subtract && block.is_known_all_ones(rhs) {
+                let cond = if self.cf_inverted {
+                    NzcvCondition::CarrySet
+                } else {
+                    NzcvCondition::CarryClear
+                };
+                return block
+                    .conditional_increment(source, lhs, rhs, ty, cond)
+                    .map_err(Into::into);
+            }
         }
         if self.cf_inverted == subtract {
             return if subtract {

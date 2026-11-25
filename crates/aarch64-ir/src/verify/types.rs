@@ -681,13 +681,25 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
             }
             Opcode::ConditionalIncrement => {
                 let result = result_types(0);
+                let mask = result.and_then(Type::bit_width).map(|bits| {
+                    if bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1_u64 << bits) - 1
+                    }
+                });
                 operand_types(0) == result
                     && operand_types(1) == result
                     && result.is_some_and(Type::is_integer)
-                    && operands
-                        .get(1)
-                        .and_then(|&value| superblock.immediate_value(value))
-                        == Some(0)
+                    && mask.is_some_and(|mask| {
+                        operands
+                            .get(1)
+                            .and_then(|&value| superblock.immediate_value(value))
+                            .is_some_and(|imm| {
+                                let masked = imm & mask;
+                                masked == 0 || masked == mask
+                            })
+                    })
                     && NzcvCondition::decode(instruction.aux()).is_some()
             }
             Opcode::IntToAddress => int_to_address(operand_types(0), result_types(0)),
