@@ -1,7 +1,7 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 #[cfg(test)]
 extern crate std;
@@ -26,8 +26,117 @@ use gate::{CacheInvalidationLock, CacheReadGuard};
 const DEFAULT_SHARD_COUNT: usize = 64;
 const MAX_SHARD_COUNT: usize = 1 << 16;
 const COMPILE_GATE_COUNT: usize = 1024;
+const DIRECT_LINK_LINE_SHIFT: u32 = 6;
+const DIRECT_LINK_LINE_WORDS: usize = 1024;
+const DIRECT_LINK_LINE_BITS: usize = DIRECT_LINK_LINE_WORDS * 64;
+const DIRECT_LINK_LINE_MAX_SPAN: u64 = 8;
+const DIRECT_LINK_KEY_WORDS: usize = 2048;
+const DIRECT_LINK_KEY_BITS: usize = DIRECT_LINK_KEY_WORDS * 64;
 
 const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());
+const _: () = assert!(DIRECT_LINK_LINE_BITS.is_power_of_two());
+const _: () = assert!(DIRECT_LINK_KEY_BITS.is_power_of_two());
+
+#[derive(Debug)]
+struct DirectLinkFilter {
+    line_bits: Box<[AtomicU64]>,
+    key_bits: Box<[AtomicU64]>,
+}
+
+impl Default for DirectLinkFilter {
+    fn default() -> Self {
+        Self {
+            line_bits: (0..DIRECT_LINK_LINE_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            key_bits: (0..DIRECT_LINK_KEY_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+}
+
+impl DirectLinkFilter {
+    #[inline]
+    const fn domain_hash(domain: CacheDomain) -> u64 {
+        let mut h = domain.backend_profile.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= domain.guest_profile.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= ((domain.environment.value() as u64)
+            | ((domain.guest_mode as u64) << 16)
+            | ((domain.extent as u64) << 24))
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 30)
+    }
+
+    #[inline]
+    const fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    const fn line_slot(domain_hash: u64, line: u64) -> (usize, u64) {
+        let idx = (Self::mix(domain_hash ^ line) as usize) & (DIRECT_LINK_LINE_BITS - 1);
+        (idx >> 6, 1_u64 << (idx & 63))
+    }
+
+    #[inline]
+    const fn key_slot(domain_hash: u64, guest_rip: u64) -> (usize, u64) {
+        let idx = (Self::mix(domain_hash ^ guest_rip) as usize) & (DIRECT_LINK_KEY_BITS - 1);
+        (idx >> 6, 1_u64 << (idx & 63))
+    }
+
+    #[inline]
+    fn insert(&self, key: CacheKey) {
+        let dh = Self::domain_hash(key.domain);
+        let (lw, lb) = Self::line_slot(dh, key.guest_rip >> DIRECT_LINK_LINE_SHIFT);
+        let (kw, kb) = Self::key_slot(dh, key.guest_rip);
+        self.line_bits[lw].fetch_or(lb, AtomicOrdering::Release);
+        self.key_bits[kw].fetch_or(kb, AtomicOrdering::Release);
+    }
+
+    fn clear(&self) {
+        for word in &self.line_bits {
+            word.store(0, AtomicOrdering::Release);
+        }
+        for word in &self.key_bits {
+            word.store(0, AtomicOrdering::Release);
+        }
+    }
+
+    #[inline]
+    fn may_contain_key(&self, key: CacheKey) -> bool {
+        let (kw, kb) = Self::key_slot(Self::domain_hash(key.domain), key.guest_rip);
+        self.key_bits[kw].load(AtomicOrdering::Acquire) & kb != 0
+    }
+
+    #[inline]
+    fn may_contain_range(&self, domain: CacheDomain, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let first_line = start >> DIRECT_LINK_LINE_SHIFT;
+        let last_line = (end - 1) >> DIRECT_LINK_LINE_SHIFT;
+        if last_line - first_line >= DIRECT_LINK_LINE_MAX_SPAN {
+            return true;
+        }
+        let dh = Self::domain_hash(domain);
+        let mut line = first_line;
+        loop {
+            let (lw, lb) = Self::line_slot(dh, line);
+            if self.line_bits[lw].load(AtomicOrdering::Acquire) & lb != 0 {
+                return true;
+            }
+            if line == last_line {
+                return false;
+            }
+            line += 1;
+        }
+    }
+}
 
 #[derive(Debug)]
 #[repr(align(64))]
@@ -273,6 +382,7 @@ pub struct BlockCache {
     compile_gates: Box<[CompileGate]>,
     shards: Vec<CacheShardSlot>,
     shard_mask: usize,
+    direct_link_filter: DirectLinkFilter,
     track_unit_order: bool,
     units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
     unit_order: SpinMutex<UnitOrder>,
@@ -315,6 +425,7 @@ impl BlockCache {
             compile_gates,
             shards,
             shard_mask: shard_count - 1,
+            direct_link_filter: DirectLinkFilter::default(),
             track_unit_order,
             units: SpinMutex::new(HashMap::new()),
             unit_order: SpinMutex::new(UnitOrder::default()),
@@ -392,6 +503,31 @@ impl BlockCache {
     #[must_use]
     pub fn lookup_direct_link_target(&self, key: CacheKey) -> Option<CachedEntrypoint> {
         self.lookup_direct_link_target_stamped(key).0
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn may_have_direct_link_in_range(
+        &self,
+        domain: CacheDomain,
+        start: u64,
+        end: u64,
+    ) -> bool {
+        self.direct_link_filter
+            .may_contain_range(domain, start, end)
+    }
+
+    #[must_use]
+    pub(crate) fn has_direct_link_target_hint(&self, key: CacheKey) -> bool {
+        if !self.direct_link_filter.may_contain_key(key) {
+            return false;
+        }
+        let shard = self.shards[self.shard_index(key)].lock.read();
+        shard.entries.get(&key).is_some_and(|entries| {
+            entries.as_slice().iter().any(|entry| {
+                entry.block.guest_start == key.guest_rip && entry.block.is_direct_link_target()
+            })
+        })
     }
 
     #[must_use]
@@ -612,6 +748,9 @@ impl BlockCache {
                 guest_rip: entry.guest_start,
                 domain,
             };
+            if entry.is_direct_link_target() {
+                self.direct_link_filter.insert(key);
+            }
             let slot = &self.shards[self.shard_index(key)];
             let cached = CachedEntrypoint {
                 block: entry,
@@ -668,6 +807,7 @@ impl BlockCache {
         for shard in &self.shards {
             shard.clear();
         }
+        self.direct_link_filter.clear();
         self.unit_order.lock().clear();
         self.coverage.lock().clear();
         let removed = retired_units.len();

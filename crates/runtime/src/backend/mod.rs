@@ -540,6 +540,11 @@ pub struct SmcWriteAlias {
 pub trait CodeSource: Sync {
     /// Prefer an external guest branch at an existing reusable entry.
     /// This is a compile-time hint, not a promise that the target stays cached.
+    #[inline]
+    fn may_reuse_translation_in(&self, _start: u64, _end: u64) -> bool {
+        true
+    }
+
     fn reuse_translation_at(&self, _guest_rip: u64) -> bool {
         false
     }

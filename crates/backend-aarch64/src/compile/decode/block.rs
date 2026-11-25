@@ -203,6 +203,15 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
             let bytes = &self.window[offset..offset + byte_count];
             let mut decoder =
                 Decoder::with_ip(self.bitness, bytes, decode_rip, DecoderOptions::AMD);
+            let reuse_start = if instructions.len() == instruction_start {
+                decode_rip.saturating_add(1)
+            } else {
+                decode_rip
+            };
+            let check_reuse = !validate_code
+                && self
+                    .source
+                    .may_reuse_translation_in(reuse_start, decode_rip.saturating_add(budget as u64));
 
             while decoder.can_decode()
                 && decoder.position() < budget
@@ -212,7 +221,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     stop = Some(DecodeStop::Boundary);
                     break;
                 }
-                if !validate_code
+                if check_reuse
                     && instructions.len() != instruction_start
                     && self.source.reuse_translation_at(decoder.ip())
                 {

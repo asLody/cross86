@@ -2861,14 +2861,18 @@ fn reusable_translation_hints_follow_domain_and_invalidation() {
         smc_tracker: None,
         protect_code_reads: false,
     };
+    assert!(source.may_reuse_translation_in(entry_rip, entry_rip + 16));
+    assert!(!source.may_reuse_translation_in(entry_rip + 128, entry_rip + 192));
     assert!(source.reuse_translation_at(entry_rip));
     assert!(!source.reuse_translation_at(entry_rip + 1));
     let mut other_domain = engine.config.domain;
     other_domain.guest_profile ^= 1;
     source.reusable_entries = Some((&engine.cache, other_domain));
+    assert!(!source.may_reuse_translation_in(entry_rip, entry_rip + 16));
     assert!(!source.reuse_translation_at(entry_rip));
     source.reusable_entries = Some((&engine.cache, engine.config.domain));
     engine.cache.invalidate_all_with(|_| {});
+    assert!(!source.may_reuse_translation_in(entry_rip, entry_rip + 16));
     assert!(!source.reuse_translation_at(entry_rip));
 }
 

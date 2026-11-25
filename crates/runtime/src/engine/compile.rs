@@ -70,11 +70,15 @@ pub(super) struct CompilationSource<'a, F> {
 }
 
 impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
+    #[inline]
+    fn may_reuse_translation_in(&self, start: u64, end: u64) -> bool {
+        self.reusable_entries
+            .is_some_and(|(cache, domain)| cache.may_have_direct_link_in_range(domain, start, end))
+    }
+
     fn reuse_translation_at(&self, guest_rip: u64) -> bool {
         self.reusable_entries.is_some_and(|(cache, domain)| {
-            cache
-                .lookup_direct_link_target(CacheKey { guest_rip, domain })
-                .is_some()
+            cache.has_direct_link_target_hint(CacheKey { guest_rip, domain })
         })
     }
 
