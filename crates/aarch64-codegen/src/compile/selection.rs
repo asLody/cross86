@@ -55,20 +55,41 @@ pub(super) fn visit_inputs(
     superblock: &SuperBlock,
     representatives: &[ValueId],
     inst: InstId,
+    instruction: aarch64_ir::Instruction,
     mut visit: impl FnMut(ValueId, bool),
 ) -> Result<(), CompileError> {
-    let instruction = superblock
-        .instruction(inst)
-        .ok_or(CompileError::InvalidInstruction(inst))?;
     let operands = superblock
         .operands(inst)
         .ok_or(CompileError::InvalidInstruction(inst))?;
-    let late_uses = instruction.opcode().late_uses();
-    if !needs_operand_selection(instruction.opcode()) {
-        for (index, &value) in operands.iter().enumerate() {
-            let value = read_view(superblock, value)?;
-            let late = index < 16 && late_uses & (1_u16 << index) != 0;
-            visit(representatives[value.index()], late);
+    let opcode = instruction.opcode();
+    let late_uses = opcode.late_uses();
+    if !needs_operand_selection(opcode) {
+        let values = superblock.value_slice();
+        if late_uses == 0 {
+            for &value in operands {
+                let record = values
+                    .get(value.index())
+                    .ok_or(CompileError::InvalidValue(value))?;
+                let value = if matches!(record.ty(), Type::I32 | Type::Address32) {
+                    read_view(superblock, value)?
+                } else {
+                    value
+                };
+                visit(representatives[value.index()], false);
+            }
+        } else {
+            for (index, &value) in operands.iter().enumerate() {
+                let record = values
+                    .get(value.index())
+                    .ok_or(CompileError::InvalidValue(value))?;
+                let value = if matches!(record.ty(), Type::I32 | Type::Address32) {
+                    read_view(superblock, value)?
+                } else {
+                    value
+                };
+                let late = index < 16 && late_uses & (1_u16 << index) != 0;
+                visit(representatives[value.index()], late);
+            }
         }
         return Ok(());
     }
@@ -77,7 +98,7 @@ pub(super) fn visit_inputs(
         superblock,
         representatives,
         inst,
-        *instruction,
+        instruction,
         operands,
         late_uses,
         visit,
@@ -159,13 +180,11 @@ pub(super) fn visit_machine_inputs(
     superblock: &SuperBlock,
     representatives: &[ValueId],
     inst: InstId,
+    instruction: aarch64_ir::Instruction,
     mut visit: impl FnMut(MachineInput),
 ) -> Result<(), CompileError> {
-    let instruction = superblock
-        .instruction(inst)
-        .ok_or(CompileError::InvalidInstruction(inst))?;
     if instruction.operand_count() != 0 {
-        visit_inputs(superblock, representatives, inst, |value, late| {
+        visit_inputs(superblock, representatives, inst, instruction, |value, late| {
             visit(MachineInput {
                 value,
                 role: MachineInputRole::Input { late },

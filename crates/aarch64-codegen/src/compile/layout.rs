@@ -79,6 +79,9 @@ impl Layout {
         let mut machine_inputs = pool.take_machine_inputs();
         machine_inputs.reserve(superblock.instruction_count().saturating_mul(2));
         let mut lowering_word_overhead = 0_usize;
+        let mut load_idx_bloom = 0_u64;
+        let mut store_idx_bloom = 0_u64;
+        let mut has_signed_mul_rflags = false;
         for (inst, instruction) in superblock.instructions() {
             let opcode = instruction.opcode();
             if is_tombstone(opcode) {
@@ -87,6 +90,23 @@ impl Layout {
             let overhead = super::lower::word_overhead(*instruction, call_clobbers);
             if overhead != 0 {
                 lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
+            }
+            if opcode == Opcode::LoadMem {
+                if let Some(&operand) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.get(1))
+                {
+                    load_idx_bloom |= 1_u64 << (operand.index() & 63);
+                }
+            } else if opcode == Opcode::StoreMem {
+                if let Some(&operand) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.get(2))
+                {
+                    store_idx_bloom |= 1_u64 << (operand.index() & 63);
+                }
+            } else if opcode == Opcode::SignedMulRflags {
+                has_signed_mul_rflags = true;
             }
             let props = instruction.properties();
             if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {
@@ -97,7 +117,7 @@ impl Layout {
             }
             let start =
                 u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
-            visit_machine_inputs(superblock, &representatives, inst, |input| {
+            visit_machine_inputs(superblock, &representatives, inst, *instruction, |input| {
                 uses[input.value.index()] = uses[input.value.index()].saturating_add(1);
                 machine_inputs.push(input);
             })?;
@@ -105,6 +125,7 @@ impl Layout {
                 u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
             machine_input_ranges[inst.index()] = (start, end);
         }
+        let mem_idx_bloom = load_idx_bloom & store_idx_bloom;
         let mut blocks = pool.take_blocks();
         blocks.reserve(block_count);
         blocks.extend(superblock.blocks().map(|(block, _)| block));
@@ -123,25 +144,26 @@ impl Layout {
                 .ok_or(CompileError::InvalidBlock(block))?;
             let mut has_fault = false;
             for (offset, instruction) in block_instructions.iter().enumerate() {
+                let inst =
+                    InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                 let keep = match instruction.opcode() {
                     opcode if is_tombstone(opcode) => false,
-                    Opcode::Immediate => {
-                        let inst =
-                            InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
-                        reusable_immediate(superblock, block, inst, instruction)
-                    }
-                    _ if instruction.properties().contains(OpProperties::PURE) => {
-                        let inst =
-                            InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
-                        superblock.result_ids(inst).is_some_and(|mut results| {
+                    Opcode::Immediate => reusable_immediate(
+                        superblock,
+                        block,
+                        inst,
+                        instruction,
+                        mem_idx_bloom,
+                        has_signed_mul_rflags,
+                    ),
+                    _ if instruction.properties().contains(OpProperties::PURE) => superblock
+                        .result_ids(inst)
+                        .is_some_and(|mut results| {
                             results.any(|value| uses[representatives[value.index()].index()] != 0)
-                        })
-                    }
+                        }),
                     _ => true,
                 };
                 if keep {
-                    let inst =
-                        InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                     instructions.push(inst);
                     has_fault |= instruction.properties().contains(OpProperties::MAY_FAULT);
                 }
@@ -308,6 +330,8 @@ fn reusable_immediate(
     block: BlockId,
     inst: InstId,
     instruction: &aarch64_ir::Instruction,
+    mem_idx_bloom: u64,
+    has_signed_mul_rflags: bool,
 ) -> bool {
     let Some(result) = superblock.result_id(inst, 0) else {
         return false;
@@ -332,10 +356,15 @@ fn reusable_immediate(
     let Ok(words) = mov_imm_word_count(bits == 64, value as i64) else {
         return false;
     };
-    words >= 2
-        || (words == 1
-            && (reused_memory_index(superblock, block, result)
-                || reused_multiply_input(superblock, block, result)))
+    if words >= 2 {
+        return true;
+    }
+    if words != 1 {
+        return false;
+    }
+    let check_mem = (mem_idx_bloom & (1_u64 << (result.index() & 63))) != 0;
+    (check_mem && reused_memory_index(superblock, block, result))
+        || (has_signed_mul_rflags && reused_multiply_input(superblock, block, result))
 }
 
 fn reused_memory_index(superblock: &SuperBlock, block: BlockId, value: ValueId) -> bool {
