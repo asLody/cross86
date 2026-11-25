@@ -1,8 +1,10 @@
 use aarch64_ir::{GuestSource, SourceId};
 use iced_x86::{Code, FlowControl, Instruction};
 
-use crate::LiftError;
-use crate::support::{is_next_ip_branch, supports_instruction};
+use crate::support::{
+    instruction_class, is_next_ip_branch, static_trap, supports_instruction_with_class,
+};
+use crate::{InstClass, LiftError};
 
 use super::BlockBuilder;
 
@@ -12,7 +14,7 @@ pub(super) fn add(
     index: usize,
     count: usize,
     expected_ip: &mut u64,
-) -> Result<SourceId, LiftError> {
+) -> Result<(SourceId, InstClass, bool), LiftError> {
     if instruction.code() == Code::INVALID || instruction.len() == 0 {
         return Err(LiftError::InvalidInstruction {
             ip: instruction.ip(),
@@ -33,7 +35,9 @@ pub(super) fn add(
             code: instruction.code(),
         });
     }
-    if !supports_instruction(instruction) {
+    let class = instruction_class(instruction.code());
+    let has_static_trap = static_trap(instruction).is_some();
+    if !supports_instruction_with_class(instruction, class, has_static_trap) {
         return Err(LiftError::UnsupportedInstruction {
             ip: instruction.ip(),
             code: instruction.code(),
@@ -42,5 +46,5 @@ pub(super) fn add(
 
     let source = block.add_source(GuestSource::new(instruction.ip()))?;
     *expected_ip = instruction.next_ip();
-    Ok(source)
+    Ok((source, class, has_static_trap))
 }

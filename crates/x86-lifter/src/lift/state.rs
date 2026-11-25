@@ -210,10 +210,15 @@ impl GuestState {
         block: &mut BlockBuilder<'_>,
         source: SourceId,
     ) -> Result<(), LiftError> {
+        let mut dirty = self.dirty;
+        if dirty == 0 {
+            let flags = self.flags.recovery();
+            block.set_statepoint(source, flags, core::iter::empty())?;
+            return Ok(());
+        }
         let mut gpr_aliases = [None; 16];
         let mut ymm_highs = [None; 16];
         let mut has_recovery = false;
-        let mut dirty = self.dirty;
         while dirty != 0 {
             let index = dirty.trailing_zeros() as usize;
             let bit = 1_u64 << index;

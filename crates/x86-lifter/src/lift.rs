@@ -15,7 +15,7 @@ use aarch64_ir::BufferPool;
 use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuilder};
 
 use crate::LiftError;
-use crate::support::{is_terminator, requires_statepoint};
+use crate::support::{is_terminator, requires_statepoint_with_class};
 
 use cfg::{Cfg, ExitValue, Flow, Target, Transfer};
 use context::LiftCtx;
@@ -156,7 +156,7 @@ pub fn lift_pooled_timed(
         let mut last_source = None;
         for inst_index in 0..body_len {
             let instruction = &instructions[inst_index];
-            let source = source::add(
+            let (source, class, has_static_trap) = source::add(
                 &mut block,
                 instruction,
                 inst_index,
@@ -172,7 +172,12 @@ pub fn lift_pooled_timed(
                 &mut state,
                 source,
                 inst_index == 0 && interrupt_blocks[block_index],
-                requires_statepoint(instruction, options.deliver_pending_x87_exceptions),
+                requires_statepoint_with_class(
+                    instruction,
+                    class,
+                    has_static_trap,
+                    options.deliver_pending_x87_exceptions,
+                ),
             )?;
             let instruction_options =
                 options.with_memory_order(input.memory_order(inst_index, options.memory_order));
@@ -188,10 +193,13 @@ pub fn lift_pooled_timed(
             block.clear_statepoint();
         }
 
-        let source = if body_len == instructions.len() {
-            last_source.unwrap_or_else(|| unreachable!("decoded blocks are non-empty"))
+        let (source, last_statepoint) = if body_len == instructions.len() {
+            (
+                last_source.unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
+                false,
+            )
         } else {
-            let source = source::add(
+            let (source, class, has_static_trap) = source::add(
                 &mut block,
                 last,
                 instructions.len() - 1,
@@ -201,15 +209,20 @@ pub fn lift_pooled_timed(
             if body_len == 0 && input.is_entrypoint() {
                 block.set_entry_source(source)?;
             }
-            source
+            let sp = requires_statepoint_with_class(
+                last,
+                class,
+                has_static_trap,
+                options.deliver_pending_x87_exceptions,
+            );
+            (source, sp)
         };
         prepare_instruction(
             &mut block,
             &mut state,
             source,
             body_len == 0 && interrupt_blocks[block_index],
-            is_terminator(last)
-                && requires_statepoint(last, options.deliver_pending_x87_exceptions),
+            last_statepoint,
         )?;
         if is_terminator(last)
             && options.deliver_pending_x87_exceptions

@@ -30,6 +30,7 @@ pub struct Open;
 /// Superblock construction entry point.
 pub struct SuperBlockBuilder {
     superblock: SuperBlock,
+    expressions: ExpressionCache,
 }
 
 impl SuperBlockBuilder {
@@ -117,6 +118,7 @@ impl SuperBlockBuilder {
                 primary: entry,
                 hints: 0,
             },
+            expressions: ExpressionCache::default(),
         })
     }
 
@@ -156,12 +158,12 @@ impl SuperBlockBuilder {
         }
         record.build_state = BlockBuildState::Open;
         record.first_inst = list_start(self.superblock.instructions.len())?;
+        self.expressions.reset();
         Ok(BlockBuilder {
             owner: self,
             block,
             properties: OpProperties::NONE,
             statepoint: None,
-            expressions: ExpressionCache::default(),
             marker: PhantomData,
         })
     }
@@ -257,7 +259,6 @@ pub struct BlockBuilder<'a, State> {
     pub(crate) block: BlockId,
     properties: OpProperties,
     statepoint: Option<SourceId>,
-    expressions: ExpressionCache,
     marker: PhantomData<State>,
 }
 
@@ -678,7 +679,7 @@ impl<'a> BlockBuilder<'a, Open> {
         result_type: Type,
         aux: u64,
     ) -> Option<ValueId> {
-        self.expressions.find(
+        self.owner.expressions.find(
             &self.owner.superblock,
             self.block,
             opcode,
@@ -689,7 +690,8 @@ impl<'a> BlockBuilder<'a, Open> {
     }
 
     fn cached_immediate(&mut self, ty: Type, bits: u64) -> Option<ValueId> {
-        self.expressions
+        self.owner
+            .expressions
             .immediate(&self.owner.superblock, self.block, ty, bits)
     }
 
@@ -1219,17 +1221,25 @@ impl<'a> BlockBuilder<'a, Open> {
                 .values
                 .push(Value::instruction(inst, index as u16, ty))?;
         }
-        if result_count == 1 {
+        if result_count == 1
+            && matches!(
+                opcode,
+                Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
+            )
+        {
             let value = ValueId::from_index(result_start as usize)
                 .unwrap_or_else(|| unreachable!("appended expression must have a result"));
-            self.expressions
+            self.owner
+                .expressions
                 .record(opcode, operands, result_types[0], aux, value);
         }
         for &value in operands {
             self.owner.superblock.retain_value(value);
         }
-        if may_fault {
-            self.owner.superblock.update_recovery_uses::<true>(inst);
+        if may_fault && let Some(source) = source {
+            self.owner
+                .superblock
+                .update_source_recovery_uses::<true>(source);
         }
         let mut hint = hints::OPCODE_HINTS[opcode as usize];
         if opcode == Opcode::WriteState {
@@ -1848,7 +1858,7 @@ mod immediate_tests {
                 );
             }
         }
-        assert!(block.expressions.is_indexed());
+        assert!(block.owner.expressions.is_indexed());
         assert_eq!(
             block.find_expression(Opcode::Immediate, &[], Type::I64, 999),
             None
@@ -1866,18 +1876,18 @@ mod immediate_tests {
         let next = builder.create_block().unwrap();
         let mut block = builder.block(builder.entry()).unwrap();
         block.immediate(source, Type::I64, 0x1234).unwrap();
-        assert!(!block.expressions.is_indexed());
+        assert!(!block.owner.expressions.is_indexed());
         for value in 0..128 {
             block.immediate(source, Type::I64, value).unwrap();
         }
-        assert!(block.expressions.is_indexed());
+        assert!(block.owner.expressions.is_indexed());
         let edge = block.edge(next).unwrap();
         block.jump(Some(source), edge).unwrap();
         let mut block = builder.block(next).unwrap();
         for value in 0..128 {
             block.immediate(source, Type::I64, value).unwrap();
         }
-        assert!(block.expressions.is_indexed());
+        assert!(block.owner.expressions.is_indexed());
         assert_eq!(
             block.find_expression(Opcode::Immediate, &[], Type::I64, 0x1234),
             None

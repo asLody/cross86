@@ -7,16 +7,29 @@ use aarch64_ir::GuestMode;
 use crate::{BinarySem, BitTestSem, CODE_CLASSES, InstClass};
 
 #[must_use]
-pub(crate) fn requires_statepoint(
+#[inline]
+pub(crate) fn requires_statepoint_with_class(
     inst: &Instruction,
+    class: InstClass,
+    has_static_trap: bool,
     deliver_pending_x87_exceptions: bool,
 ) -> bool {
-    let class = instruction_class(inst.code());
-    static_trap(inst).is_some()
+    if has_static_trap
         || (class.is_control() && !is_next_ip_branch(inst))
         || class.requires_statepoint()
         || (deliver_pending_x87_exceptions && delivers_pending_x87(inst))
-        || inst.op_kinds().any(is_memory_operand)
+    {
+        return true;
+    }
+    let count = inst.op_count();
+    let mut index = 0;
+    while index < count {
+        if is_memory_operand(inst.op_kind(index)) {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 #[must_use]
@@ -98,17 +111,31 @@ pub const fn supports_code(code: Code) -> bool {
 }
 
 #[must_use]
-pub fn supports_instruction(inst: &Instruction) -> bool {
-    if static_trap(inst).is_some() {
+#[inline]
+pub(crate) fn supports_instruction_with_class(
+    inst: &Instruction,
+    class: InstClass,
+    has_static_trap: bool,
+) -> bool {
+    if has_static_trap {
         return true;
     }
-    if matches!(instruction_class(inst.code()), InstClass::EnvironmentCall) {
+    if matches!(class, InstClass::EnvironmentCall) {
         return inst.len() == 3 && inst.immediate8() != 0;
     }
     if !inst.has_lock_prefix() {
-        return supports_code(inst.code());
+        return !matches!(class, InstClass::Unsupported);
     }
     supports_lock(inst)
+}
+
+#[must_use]
+pub fn supports_instruction(inst: &Instruction) -> bool {
+    supports_instruction_with_class(
+        inst,
+        instruction_class(inst.code()),
+        static_trap(inst).is_some(),
+    )
 }
 
 #[must_use]

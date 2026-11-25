@@ -8,6 +8,7 @@ const INDEX_MIN_INSTRUCTIONS: usize = 64;
 #[derive(Default)]
 pub(super) struct ExpressionCache {
     immediates: [Option<ImmediateEntry>; IMMEDIATE_CACHE_SLOTS],
+    immediate_valid: u16,
     recorded_mask: u8,
     index: Option<BTreeMap<ExpressionKey, ValueId>>,
 }
@@ -56,6 +57,20 @@ impl ExpressionKey {
 }
 
 impl ExpressionCache {
+    pub(super) fn reset(&mut self) {
+        let mut valid = self.immediate_valid;
+        while valid != 0 {
+            let slot = valid.trailing_zeros() as usize;
+            valid &= valid - 1;
+            self.immediates[slot] = None;
+        }
+        self.immediate_valid = 0;
+        self.recorded_mask = 0;
+        if self.index.is_some() {
+            self.index = None;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn is_indexed(&self) -> bool {
         self.index.is_some()
@@ -153,7 +168,8 @@ impl ExpressionCache {
             return None;
         }
         let slot = immediate_slot(ty, bits);
-        if let Some(entry) = self.immediates[slot]
+        if self.immediate_valid & (1_u16 << slot) != 0
+            && let Some(entry) = self.immediates[slot]
             && entry.ty == ty
             && entry.bits == bits
         {
@@ -161,6 +177,7 @@ impl ExpressionCache {
         }
         let value = self.find(ir, block, Opcode::Immediate, &[], ty, bits)?;
         self.immediates[slot] = Some(ImmediateEntry { value, ty, bits });
+        self.immediate_valid |= 1_u16 << slot;
         Some(value)
     }
 
@@ -174,11 +191,13 @@ impl ExpressionCache {
     ) {
         self.recorded_mask |= opcode_mask_bit(opcode);
         if opcode == Opcode::Immediate {
-            self.immediates[immediate_slot(ty, aux)] = Some(ImmediateEntry {
+            let slot = immediate_slot(ty, aux);
+            self.immediates[slot] = Some(ImmediateEntry {
                 value,
                 ty,
                 bits: aux,
             });
+            self.immediate_valid |= 1_u16 << slot;
         }
         if let Some(index) = self.index.as_mut()
             && let Some(key) = ExpressionKey::new(opcode, operands, ty, aux)

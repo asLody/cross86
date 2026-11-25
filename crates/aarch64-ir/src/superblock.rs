@@ -1024,8 +1024,20 @@ impl SuperBlock {
         true
     }
 
+    #[inline]
     pub(crate) fn retain_value(&mut self, value: ValueId) {
-        let mut value = value;
+        let record = self
+            .values
+            .get_mut(value)
+            .unwrap_or_else(|| panic!("retained SSA value must exist"));
+        record.retain();
+        if let ValueDef::Alias { value: source } = record.definition() {
+            self.retain_alias_chain(source);
+        }
+    }
+
+    #[inline(never)]
+    fn retain_alias_chain(&mut self, mut value: ValueId) {
         loop {
             let record = self
                 .values
@@ -1039,8 +1051,20 @@ impl SuperBlock {
         }
     }
 
+    #[inline]
     pub(crate) fn release_value(&mut self, value: ValueId) {
-        let mut value = value;
+        let record = self
+            .values
+            .get_mut(value)
+            .unwrap_or_else(|| panic!("released SSA value must exist"));
+        record.release();
+        if let ValueDef::Alias { value: source } = record.definition() {
+            self.release_alias_chain(source);
+        }
+    }
+
+    #[inline(never)]
+    fn release_alias_chain(&mut self, mut value: ValueId) {
         loop {
             let record = self
                 .values
@@ -1054,24 +1078,40 @@ impl SuperBlock {
         }
     }
 
-    pub(crate) fn update_recovery_uses<const RETAIN: bool>(&mut self, inst: InstId) {
-        let update = |ir: &mut Self, value| {
-            if RETAIN {
-                ir.retain_value(value);
-            } else {
-                ir.release_value(value);
-            }
-        };
-        if let Some(flags) = self.recovery_flags(inst) {
+    #[inline]
+    pub(crate) fn update_source_recovery_uses<const RETAIN: bool>(&mut self, source: SourceId) {
+        let source_index = source.index();
+        if let Some(flags) = self.recoveries.get(source_index).copied().flatten() {
             for value in flags.values().into_iter().flatten() {
-                update(self, value);
+                if RETAIN {
+                    self.retain_value(value);
+                } else {
+                    self.release_value(value);
+                }
             }
         }
-        let recovery_count = self.recovery_values(inst).len();
-        for index in 0..recovery_count {
-            if let Some(value) = self.recovery_values(inst)[index].source().as_value() {
-                update(self, value);
+        if let Some((start, end)) = self
+            .recovery_ranges
+            .get(source_index)
+            .copied()
+            .and_then(RecoveryRange::indices)
+            && end <= self.recovery_values.len()
+        {
+            for index in start..end {
+                if let Some(value) = self.recovery_values[index].source().as_value() {
+                    if RETAIN {
+                        self.retain_value(value);
+                    } else {
+                        self.release_value(value);
+                    }
+                }
             }
+        }
+    }
+
+    pub(crate) fn update_recovery_uses<const RETAIN: bool>(&mut self, inst: InstId) {
+        if let Some(source) = self.recovery_source(inst) {
+            self.update_source_recovery_uses::<RETAIN>(source);
         }
     }
 
