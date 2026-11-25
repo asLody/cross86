@@ -9,9 +9,9 @@ pub(super) struct RegisterFile<C: RegisterClass> {
     fixed: RegisterSet<C>,
     allocatable: RegisterSet<C>,
     occupied: RegisterSet<C>,
+    static_occupied: RegisterSet<C>,
     assigned: [Option<ActiveValue>; 32],
     static_values: [Option<ValueId>; 32],
-    // Fixed homes read before their first block-local definition.
     live_in: [Option<ValueId>; 32],
 }
 
@@ -21,6 +21,7 @@ impl<C: AllocClass> RegisterFile<C> {
             fixed,
             allocatable: C::bank(config).allocatable,
             occupied: RegisterSet::EMPTY,
+            static_occupied: RegisterSet::EMPTY,
             assigned: [None; 32],
             static_values: [None; 32],
             live_in: [None; 32],
@@ -64,6 +65,7 @@ impl<C: AllocClass> RegisterFile<C> {
             return;
         };
         self.static_values[register.index() as usize] = Some(access.value);
+        self.static_occupied.insert(register);
         self.live_in[register.index() as usize] = None;
         self.refresh_occupied(register);
     }
@@ -87,13 +89,12 @@ impl<C: AllocClass> RegisterFile<C> {
                 .get()
                 .and_then(C::register)
             {
-                // Moving the canonical SSA location must not invalidate an
-                // older fixed state home that still holds guest-visible state.
                 self.unassign(old, access.value);
             }
             state.relocate(access.value, location);
         }
         self.static_values[register.index() as usize] = Some(access.value);
+        self.static_occupied.insert(register);
         self.live_in[register.index() as usize] = None;
         self.refresh_occupied(register);
         Ok(())
@@ -286,6 +287,7 @@ impl<C: AllocClass> RegisterFile<C> {
             && state.assign_input_alias(resident.value, C::location(register))
         {
             self.static_values[index] = None;
+            self.static_occupied = self.static_occupied.without(register);
             self.assign(state, active, register);
             return Ok(true);
         }
@@ -304,6 +306,7 @@ impl<C: AllocClass> RegisterFile<C> {
     ) -> Result<(), CompileError> {
         self.unassign(register, resident.value);
         self.static_values[register.index() as usize] = None;
+        self.static_occupied = self.static_occupied.without(register);
         if state.current_locations[resident.value.index()].get() != Some(C::location(register)) {
             return Ok(());
         }
@@ -464,9 +467,31 @@ impl<C: AllocClass> RegisterFile<C> {
         state: &AllocationState<'_>,
         active: ActiveValue,
     ) -> Option<Register<C>> {
-        self.allocatable.iter().find(|&register| {
-            !self.preferred_conflicts(state, register, active) && self.register_is_free(register)
-        })
+        let mut disallowed = self
+            .occupied
+            .union(self.static_occupied)
+            .union(C::protected_set(state));
+        if let Some((value, preferred)) = state.result
+            && value != active.value
+            && let Some(register) = C::register(preferred)
+        {
+            disallowed = disallowed.with(register);
+        }
+        let fixed = match self.preferred_register(state, active.value) {
+            Some(preferred) => self.fixed.without(preferred),
+            None => self.fixed,
+        };
+        disallowed = disallowed.union(fixed);
+        let candidate = self.allocatable.difference(disallowed).first();
+        #[cfg(debug_assertions)]
+        {
+            let expected = self.allocatable.iter().find(|&register| {
+                !self.preferred_conflicts(state, register, active)
+                    && self.register_is_free(register)
+            });
+            debug_assert_eq!(candidate, expected);
+        }
+        candidate
     }
 
     fn coalesced_register(
@@ -545,6 +570,15 @@ impl<C: AllocClass> RegisterFile<C> {
 
     #[cfg(debug_assertions)]
     pub(super) fn verify(&self, state: &AllocationState<'_>) {
+        let mut expected_static = RegisterSet::EMPTY;
+        for (index, slot) in self.static_values.iter().enumerate() {
+            if slot.is_some()
+                && let Some(register) = Register::new(index as u8)
+            {
+                expected_static.insert(register);
+            }
+        }
+        debug_assert_eq!(self.static_occupied, expected_static);
         for (index, resident) in self.assigned.iter().enumerate() {
             let Some(resident) = resident else {
                 continue;
@@ -574,6 +608,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         if self.fixed.contains(register) {
             self.static_values[index] = Some(active.value);
+            self.static_occupied.insert(register);
         }
         self.refresh_occupied(register);
     }

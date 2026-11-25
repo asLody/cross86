@@ -16,6 +16,7 @@ use super::{CallClobbers, CompileError};
 /// Emission order and compact instruction ranges for one superblock.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Layout {
+    representatives: Vec<ValueId>,
     blocks: Vec<BlockId>,
     instructions: Vec<InstId>,
     block_ranges: Vec<(u32, u32)>,
@@ -24,13 +25,13 @@ pub(super) struct Layout {
     terminator_inputs: Vec<ValueId>,
     machine_input_ranges: Vec<(u32, u32)>,
     machine_inputs: Vec<MachineInput>,
-    pending_source_faults: Vec<u32>,
+    pending_source_faults: Vec<u8>,
     lowering_word_overhead: usize,
 }
 
 impl Layout {
-    /// Returns this layout's block order to the pool.
     pub(super) fn recycle(self, pool: &BufferPool) {
+        pool.give_values(self.representatives);
         pool.give_blocks(self.blocks);
         pool.give_insts(self.instructions);
         pool.give_block_ranges(self.block_ranges);
@@ -39,7 +40,7 @@ impl Layout {
         pool.give_values(self.terminator_inputs);
         pool.give_block_ranges(self.machine_input_ranges);
         pool.give_machine_inputs(self.machine_inputs);
-        pool.give_positions(self.pending_source_faults);
+        pool.give_bytes(self.pending_source_faults);
     }
 
     #[inline(never)]
@@ -78,12 +79,19 @@ impl Layout {
         let mut machine_inputs = pool.take_machine_inputs();
         let mut lowering_word_overhead = 0_usize;
         for (inst, instruction) in superblock.instructions() {
-            lowering_word_overhead = lowering_word_overhead
-                .saturating_add(super::lower::word_overhead(*instruction, call_clobbers));
-            if is_tombstone(instruction.opcode())
-                || (instruction.properties().contains(OpProperties::PURE)
-                    && superblock.result_ids(inst).is_none())
-            {
+            let opcode = instruction.opcode();
+            if is_tombstone(opcode) {
+                continue;
+            }
+            let overhead = super::lower::word_overhead(*instruction, call_clobbers);
+            if overhead != 0 {
+                lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
+            }
+            let props = instruction.properties();
+            if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {
+                continue;
+            }
+            if instruction.operand_count() == 0 && !props.contains(OpProperties::MAY_FAULT) {
                 continue;
             }
             let start =
@@ -103,12 +111,15 @@ impl Layout {
         let mut instructions = pool.take_insts();
         let mut block_ranges = pool.take_block_ranges();
         block_ranges.resize(block_count, (0, 0));
+        let mut block_has_fault = pool.take_bytes();
+        block_has_fault.resize(block_count, 0);
         for &block in &blocks {
             let start =
                 u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
             let (first, block_instructions) = superblock
                 .block_instruction_slice(block)
                 .ok_or(CompileError::InvalidBlock(block))?;
+            let mut has_fault = false;
             for (offset, instruction) in block_instructions.iter().enumerate() {
                 let keep = match instruction.opcode() {
                     opcode if is_tombstone(opcode) => false,
@@ -130,15 +141,20 @@ impl Layout {
                     let inst =
                         InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                     instructions.push(inst);
+                    has_fault |= instruction.properties().contains(OpProperties::MAY_FAULT);
                 }
             }
             let end = u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
             block_ranges[block.index()] = (start, end);
+            block_has_fault[block.index()] = u8::from(has_fault);
         }
 
-        let mut pending_source_faults = pool.take_positions();
+        let mut pending_source_faults = pool.take_bytes();
         pending_source_faults.resize(instructions.len(), 0);
         for &block in &blocks {
+            if block_has_fault[block.index()] == 0 {
+                continue;
+            }
             let &(start, end) = block_ranges
                 .get(block.index())
                 .ok_or(CompileError::InvalidBlock(block))?;
@@ -153,14 +169,16 @@ impl Layout {
                 if source.is_none() || source != next_source {
                     pending_fault = false;
                 }
-                pending_source_faults[position] = u32::from(pending_fault);
+                pending_source_faults[position] = u8::from(pending_fault);
                 pending_fault |=
                     source.is_some() && instruction.properties().contains(OpProperties::MAY_FAULT);
                 next_source = source;
             }
         }
+        pool.give_bytes(block_has_fault);
 
         let layout = Self {
+            representatives,
             blocks,
             instructions,
             block_ranges,
@@ -172,8 +190,17 @@ impl Layout {
             pending_source_faults,
             lowering_word_overhead,
         };
-        pool.give_values(representatives);
         Ok(layout)
+    }
+
+    #[inline]
+    pub(super) fn representatives(&self) -> &[ValueId] {
+        &self.representatives
+    }
+
+    #[inline]
+    pub(super) fn representative(&self, value: ValueId) -> ValueId {
+        self.representatives[value.index()]
     }
 
     pub(super) fn blocks(&self) -> &[BlockId] {

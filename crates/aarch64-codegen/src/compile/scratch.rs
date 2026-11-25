@@ -48,6 +48,7 @@ macro_rules! pools {
 
 pools! {
     (positions, take_positions, give_positions, u32),
+    (bytes, take_bytes, give_bytes, u8),
     (blocks, take_blocks, give_blocks, BlockId),
     (insts, take_insts, give_insts, InstId),
     (block_ranges, take_block_ranges, give_block_ranges, (u32, u32)),
@@ -105,6 +106,7 @@ impl BufferPool {
         self.code.borrow_mut().clear();
         self.code.borrow_mut().shrink_to_fit();
         self.positions.borrow_mut().clear();
+        self.bytes.borrow_mut().clear();
         self.blocks.borrow_mut().clear();
         self.insts.borrow_mut().clear();
         self.block_ranges.borrow_mut().clear();

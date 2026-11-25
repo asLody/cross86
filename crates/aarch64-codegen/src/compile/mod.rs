@@ -1189,7 +1189,7 @@ pub fn compile_with<B: StateBindings>(
         &mut words[reserved_body_word_offset..capacity],
         lower::AllocationMode::BlockLocal,
     )
-    .compile_superblock(bindings)?;
+    .compile_superblock(bindings, pool)?;
     let spill_bytes = allocation.spill_bytes();
     let (emission, allocation, config) = if spill_bytes == 0 {
         (emission, allocation, fast_config)
@@ -1209,7 +1209,7 @@ pub fn compile_with<B: StateBindings>(
             &mut words[reserved_body_word_offset..capacity],
             lower::AllocationMode::Ready,
         )
-        .compile_superblock(bindings)?;
+        .compile_superblock(bindings, pool)?;
         (emission, allocation, config)
     };
     let emitted_at = read_counter(config.timer);

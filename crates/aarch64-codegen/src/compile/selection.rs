@@ -161,18 +161,28 @@ pub(super) fn visit_machine_inputs(
     inst: InstId,
     mut visit: impl FnMut(MachineInput),
 ) -> Result<(), CompileError> {
-    visit_inputs(superblock, representatives, inst, |value, late| {
-        visit(MachineInput {
-            value,
-            role: MachineInputRole::Input { late },
-        });
-    })?;
-    for value in superblock.recovery_inputs(inst) {
-        let value = read_view(superblock, value)?;
-        visit(MachineInput {
-            value: representatives[value.index()],
-            role: MachineInputRole::Recovery,
-        });
+    let instruction = superblock
+        .instruction(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    if instruction.operand_count() != 0 {
+        visit_inputs(superblock, representatives, inst, |value, late| {
+            visit(MachineInput {
+                value,
+                role: MachineInputRole::Input { late },
+            });
+        })?;
+    }
+    if instruction
+        .properties()
+        .contains(aarch64_ir::OpProperties::MAY_FAULT)
+    {
+        for value in superblock.recovery_inputs(inst) {
+            let value = read_view(superblock, value)?;
+            visit(MachineInput {
+                value: representatives[value.index()],
+                role: MachineInputRole::Recovery,
+            });
+        }
     }
     Ok(())
 }

@@ -202,6 +202,14 @@ impl<C: RegisterClass> RegisterSet<C> {
         }
     }
 
+    #[inline]
+    pub(crate) const fn first(self) -> Option<Register<C>> {
+        if self.bits == 0 {
+            return None;
+        }
+        Register::new(self.bits.trailing_zeros() as u8)
+    }
+
     pub fn take_first(&mut self) -> Option<Register<C>> {
         let index = u8::try_from(self.bits.trailing_zeros()).ok()?;
         let register = Register::new(index)?;

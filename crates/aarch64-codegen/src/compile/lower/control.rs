@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 use aarch64_asm::{BranchRelocKind, enc, jit, patch_relocation};
 use aarch64_ir::{
@@ -11,6 +11,7 @@ use crate::{Gpr, GprClass, RegisterSet};
 use super::super::allocation::Location;
 use super::super::condition::Cond;
 use super::super::output::CompiledBlockEntry;
+use super::super::scratch::BufferPool;
 use super::super::selection::{BitSlice, constant_compare, zero_test};
 use super::super::{CompileError, CompiledExit, CompiledExitTarget, LoweringSite, StateBindings};
 use super::Emitter;
@@ -18,6 +19,24 @@ use super::copies::ParallelCopy;
 use super::flags;
 use super::integer::{Scratch, emit_spill_load};
 use super::state;
+
+const NO_OFFSET: u32 = u32::MAX;
+
+#[inline]
+fn encode_offset(pos: usize) -> Result<u32, CompileError> {
+    u32::try_from(pos)
+        .ok()
+        .filter(|&offset| offset != NO_OFFSET)
+        .ok_or(CompileError::CodeTooLarge)
+}
+
+#[inline]
+fn decode_offset(table: &[u32], index: usize) -> Option<u32> {
+    table
+        .get(index)
+        .copied()
+        .filter(|&offset| offset != NO_OFFSET)
+}
 
 pub(super) struct ControlOutput {
     pub(super) exits: Vec<CompiledExit>,
@@ -27,38 +46,69 @@ pub(super) struct ControlOutput {
 pub(super) fn emit<B: StateBindings>(
     emitter: &mut Emitter<'_, '_>,
     bindings: &B,
+    pool: &BufferPool,
 ) -> Result<ControlOutput, CompileError> {
-    ControlEmitter::new(emitter, bindings).emit_all()
+    ControlEmitter::new(emitter, bindings, pool).emit_all()
 }
 
-struct ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
+struct ControlEmitter<'a, 'ir, 'code, 'bindings, 'pool, B> {
     emitter: &'a mut Emitter<'ir, 'code>,
     bindings: &'bindings B,
-    entry_prefix_offsets: Vec<Option<usize>>,
-    block_offsets: Vec<Option<usize>>,
-    poll_offsets: Vec<Option<usize>>,
-    edge_stub_offsets: Vec<Option<usize>>,
-    exit_stub_offsets: Vec<Option<usize>>,
+    pool: &'pool BufferPool,
+    entry_prefix_offsets: Vec<u32>,
+    block_offsets: Vec<u32>,
+    poll_offsets: Vec<u32>,
+    edge_stub_offsets: Vec<u32>,
+    exit_stub_offsets: Vec<u32>,
     edge_stubs: Vec<EdgeStub>,
     exit_stubs: Vec<ExitStub>,
     fixups: Vec<Fixup>,
     exits: Vec<CompiledExit>,
 }
 
-impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code, 'bindings, B> {
-    fn new(emitter: &'a mut Emitter<'ir, 'code>, bindings: &'bindings B) -> Self {
+impl<B> Drop for ControlEmitter<'_, '_, '_, '_, '_, B> {
+    fn drop(&mut self) {
+        self.pool
+            .give_positions(core::mem::take(&mut self.entry_prefix_offsets));
+        self.pool
+            .give_positions(core::mem::take(&mut self.block_offsets));
+        self.pool
+            .give_positions(core::mem::take(&mut self.poll_offsets));
+        self.pool
+            .give_positions(core::mem::take(&mut self.edge_stub_offsets));
+        self.pool
+            .give_positions(core::mem::take(&mut self.exit_stub_offsets));
+    }
+}
+
+impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
+    ControlEmitter<'a, 'ir, 'code, 'bindings, 'pool, B>
+{
+    fn new(
+        emitter: &'a mut Emitter<'ir, 'code>,
+        bindings: &'bindings B,
+        pool: &'pool BufferPool,
+    ) -> Self {
+        let block_count = emitter.superblock.blocks().count();
+        let mut entry_prefix_offsets = pool.take_positions();
+        entry_prefix_offsets.resize(block_count, NO_OFFSET);
+        let mut block_offsets = pool.take_positions();
+        block_offsets.resize(block_count, NO_OFFSET);
+        let mut poll_offsets = pool.take_positions();
+        poll_offsets.resize(block_count, NO_OFFSET);
         Self {
-            entry_prefix_offsets: vec![None; emitter.superblock.blocks().count()],
-            block_offsets: vec![None; emitter.superblock.blocks().count()],
-            poll_offsets: vec![None; emitter.superblock.blocks().count()],
-            edge_stub_offsets: Vec::new(),
-            exit_stub_offsets: Vec::new(),
+            entry_prefix_offsets,
+            block_offsets,
+            poll_offsets,
+            edge_stub_offsets: pool.take_positions(),
+            exit_stub_offsets: pool.take_positions(),
             edge_stubs: Vec::new(),
             exit_stubs: Vec::new(),
             fixups: Vec::new(),
             exits: Vec::new(),
             emitter,
             bindings,
+            pool,
         }
     }
 
@@ -69,7 +119,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         let block_entries = self.emit_runtime_entries()?;
         self.resolve_fixups()?;
         Ok(ControlOutput {
-            exits: self.exits,
+            exits: core::mem::take(&mut self.exits),
             block_entries,
         })
     }
@@ -97,21 +147,11 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
                 .source(source)
                 .map(aarch64_ir::GuestSource::ip)
                 .ok_or(CompileError::InvalidBlock(block))?;
-            let word_offset = self
-                .poll_offsets
-                .get(block.index())
-                .copied()
-                .flatten()
-                .or_else(|| self.block_offsets.get(block.index()).copied().flatten())
-                .and_then(|offset| u32::try_from(offset).ok())
+            let word_offset = decode_offset(&self.poll_offsets, block.index())
+                .or_else(|| decode_offset(&self.block_offsets, block.index()))
                 .ok_or(CompileError::CodeTooLarge)?;
-            let prefix_word_offset = self
-                .entry_prefix_offsets
-                .get(block.index())
-                .copied()
-                .flatten()
-                .and_then(|offset| u32::try_from(offset).ok())
-                .unwrap_or(word_offset);
+            let prefix_word_offset =
+                decode_offset(&self.entry_prefix_offsets, block.index()).unwrap_or(word_offset);
             entries.push(CompiledBlockEntry::new(
                 guest_ip,
                 prefix_word_offset,
@@ -135,7 +175,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
             if polled {
                 self.poll_offsets[block.index()] = self.block_offsets[block.index()];
             }
-            self.block_offsets[block.index()] = Some(self.emitter.writer.pos());
+            self.block_offsets[block.index()] = encode_offset(self.emitter.writer.pos())?;
             super::emit_block_instructions(
                 self.emitter,
                 self.bindings,
@@ -159,7 +199,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         {
             return Ok(());
         }
-        self.entry_prefix_offsets[block.index()] = Some(self.emitter.writer.pos());
+        self.entry_prefix_offsets[block.index()] = encode_offset(self.emitter.writer.pos())?;
         for _ in 0..self.emitter.config.block_entry_words() {
             self.emitter.writer.emit_word(enc::nop())?;
         }
@@ -185,7 +225,7 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         if instruction.opcode() != Opcode::InterruptPoll {
             return Ok(false);
         }
-        self.block_offsets[block.index()] = Some(self.emitter.writer.pos());
+        self.block_offsets[block.index()] = encode_offset(self.emitter.writer.pos())?;
         super::emit_instruction(
             self.emitter,
             self.bindings,
@@ -779,10 +819,10 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_exit_stubs(&mut self) -> Result<(), CompileError> {
         let stubs = core::mem::take(&mut self.exit_stubs);
-        self.exit_stub_offsets.resize(stubs.len(), None);
+        self.exit_stub_offsets.resize(stubs.len(), NO_OFFSET);
         for (index, stub) in stubs.into_iter().enumerate() {
             self.emitter.enter_block(stub.source);
-            self.exit_stub_offsets[index] = Some(self.emitter.writer.pos());
+            self.exit_stub_offsets[index] = encode_offset(self.emitter.writer.pos())?;
             self.emitter.mark_source(stub.terminator.source())?;
             state::write_branch_flags(self.emitter, stub.source, stub.taken)?;
             if stub.write_state {
@@ -799,10 +839,10 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
 
     fn emit_edge_stubs(&mut self) -> Result<(), CompileError> {
         let stubs = core::mem::take(&mut self.edge_stubs);
-        self.edge_stub_offsets.resize(stubs.len(), None);
+        self.edge_stub_offsets.resize(stubs.len(), NO_OFFSET);
         for (index, stub) in stubs.into_iter().enumerate() {
             self.emitter.enter_block(stub.source);
-            self.edge_stub_offsets[index] = Some(self.emitter.writer.pos());
+            self.edge_stub_offsets[index] = encode_offset(self.emitter.writer.pos())?;
             let source = self
                 .emitter
                 .superblock
@@ -879,11 +919,12 @@ impl<'a, 'ir, 'code, 'bindings, B: StateBindings> ControlEmitter<'a, 'ir, 'code,
         let fixups = core::mem::take(&mut self.fixups);
         for fixup in fixups {
             let target = match fixup.target {
-                Label::Block(block) => self.block_offsets.get(block.index()).copied().flatten(),
-                Label::Poll(block) => self.poll_offsets.get(block.index()).copied().flatten(),
-                Label::EdgeStub(id) => self.edge_stub_offsets.get(id.0).copied().flatten(),
-                Label::ExitStub(id) => self.exit_stub_offsets.get(id.0).copied().flatten(),
+                Label::Block(block) => decode_offset(&self.block_offsets, block.index()),
+                Label::Poll(block) => decode_offset(&self.poll_offsets, block.index()),
+                Label::EdgeStub(id) => decode_offset(&self.edge_stub_offsets, id.0),
+                Label::ExitStub(id) => decode_offset(&self.exit_stub_offsets, id.0),
             }
+            .map(|offset| offset as usize)
             .ok_or(CompileError::InvalidBlock(self.emitter.superblock.entry()))?;
             patch_relocation(&mut self.emitter.writer, fixup.from, target, fixup.kind)?;
         }

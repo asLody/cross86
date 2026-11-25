@@ -273,6 +273,7 @@ impl PopRegisters {
         let location = |pop: ScheduledPop, value| {
             emitter.allocation.location(
                 emitter.superblock,
+                emitter.layout.representatives(),
                 block,
                 Some((pop.position, pop.inst)),
                 value,
@@ -377,6 +378,7 @@ impl PushRegisters {
         let location = |push: ScheduledPush, value| {
             emitter.allocation.location(
                 emitter.superblock,
+                emitter.layout.representatives(),
                 block,
                 Some((push.position, push.inst)),
                 value,
@@ -551,6 +553,7 @@ pub(super) fn store_pair(
     };
     let Some(Location::Gpr(first_base)) = emitter.allocation.location(
         emitter.superblock,
+        emitter.layout.representatives(),
         block,
         Some((first.position, first.inst)),
         first.base,
@@ -561,6 +564,7 @@ pub(super) fn store_pair(
         let vector_location = |store: ScheduledStore, value| {
             emitter.allocation.location(
                 emitter.superblock,
+                emitter.layout.representatives(),
                 block,
                 Some((store.position, store.inst)),
                 value,
@@ -612,6 +616,7 @@ pub(super) fn store_pair(
         }
         match emitter.allocation.location(
             emitter.superblock,
+            emitter.layout.representatives(),
             block,
             Some((store.position, store.inst)),
             value,
@@ -692,6 +697,7 @@ pub(super) fn load_pair(
     let location = |load: ScheduledLoad, value| {
         emitter.allocation.location(
             emitter.superblock,
+            emitter.layout.representatives(),
             block,
             Some((load.position, load.inst)),
             value,

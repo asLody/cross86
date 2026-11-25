@@ -86,34 +86,34 @@ impl OperandInfo {
                 }
                 let mut operands =
                     InstructionOperands::new(&mut info.allocations, &mut last_inputs);
-                let recovery_early_clobber = instruction
-                    .properties()
-                    .contains(OpProperties::FAULT_EARLY_CLOBBER);
-                if let Some(flags) = superblock.recovery_flags(inst) {
+                let props = instruction.properties();
+                let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
+                if precise_fault_flags
+                    && props.contains(OpProperties::MAY_FAULT)
+                    && let Some(flags) = superblock.recovery_flags(inst)
+                {
                     let native = flags.native_mask();
-                    if precise_fault_flags {
-                        for register in [
-                            native
-                                .contains(FlagMask::PF)
-                                .then(|| StaticRegister::Gpr(bindings.flags().pf())),
-                            native
-                                .contains(FlagMask::AF)
-                                .then(|| StaticRegister::Gpr(bindings.flags().af())),
-                        ]
-                        .into_iter()
-                        .flatten()
+                    for register in [
+                        native
+                            .contains(FlagMask::PF)
+                            .then(|| StaticRegister::Gpr(bindings.flags().pf())),
+                        native
+                            .contains(FlagMask::AF)
+                            .then(|| StaticRegister::Gpr(bindings.flags().af())),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        break_static_preference(
+                            &mut info.preferences,
+                            &mut next_gpr,
+                            &mut next_vector,
+                            register,
+                        );
+                        if inherited_preference
+                            .is_some_and(|(_, _, inherited)| inherited == register)
                         {
-                            break_static_preference(
-                                &mut info.preferences,
-                                &mut next_gpr,
-                                &mut next_vector,
-                                register,
-                            );
-                            if inherited_preference
-                                .is_some_and(|(_, _, inherited)| inherited == register)
-                            {
-                                inherited_preference = None;
-                            }
+                            inherited_preference = None;
                         }
                     }
                 }

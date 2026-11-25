@@ -136,23 +136,78 @@ impl EmissionMetadata {
     }
 }
 
+#[inline]
 pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobbers) -> usize {
-    let lowering = match instruction.opcode() {
-        Opcode::X87Push | Opcode::X87PushConstant | Opcode::X87LoadInteger => 48,
-        Opcode::X87CopyPush => 52,
-        Opcode::X87BinaryValue | Opcode::X87BinaryInteger | Opcode::X87StoreStack => 64,
-        Opcode::X87StoreMemory => 96,
-        Opcode::X87CompareStack | Opcode::X87CompareValue | Opcode::X87CompareInteger => 56,
-        Opcode::X87StoreInteger | Opcode::X87Unary | Opcode::X87Test => 48,
-        Opcode::X87ConditionalMove => 64,
+    match instruction.opcode() {
+        Opcode::X87Push
+        | Opcode::X87PushConstant
+        | Opcode::X87LoadInteger
+        | Opcode::X87CopyPush
+        | Opcode::X87BinaryValue
+        | Opcode::X87BinaryInteger
+        | Opcode::X87StoreStack
+        | Opcode::X87StoreMemory
+        | Opcode::X87CompareStack
+        | Opcode::X87CompareValue
+        | Opcode::X87CompareInteger
+        | Opcode::X87StoreInteger
+        | Opcode::X87Unary
+        | Opcode::X87Test
+        | Opcode::X87ConditionalMove
+        | Opcode::X87Stack
+        | Opcode::X87SetCondition
+        | Opcode::X87ClearTags
+        | Opcode::X87ReadStack
+        | Opcode::X87ReadStatus
+        | Opcode::X87ReadTagWord
+        | Opcode::X87WriteStatus
+        | Opcode::X87WriteControl
+        | Opcode::X87CheckExceptions
+        | Opcode::X87ClearExceptions
+        | Opcode::X87Initialize
+        | Opcode::X87Complex
+        | Opcode::X87LoadExtended
+        | Opcode::X87LoadPackedBcd
+        | Opcode::X87StoreExtended
+        | Opcode::X87StorePackedBcd
+        | Opcode::X87LoadEnvironment
+        | Opcode::PackedStringCompareImplicit
+        | Opcode::PackedStringCompareExplicit
+        | Opcode::AtomicAddMem
+        | Opcode::AtomicSubMem
+        | Opcode::AtomicAndMem
+        | Opcode::AtomicOrMem
+        | Opcode::AtomicXorMem
+        | Opcode::AtomicNegMem
+        | Opcode::AtomicExchangeMem
+        | Opcode::AtomicCompareExchangeMem
+        | Opcode::LoadSegmentLimit => word_overhead_slow(instruction, call_clobbers),
+        _ => 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn word_overhead_slow(instruction: Instruction, call_clobbers: CallClobbers) -> usize {
+    let (lowering, native_calls, results) = match instruction.opcode() {
+        Opcode::X87Push | Opcode::X87PushConstant | Opcode::X87LoadInteger => (48, 1, 0),
+        Opcode::X87CopyPush => (52, 2, 0),
+        Opcode::X87BinaryValue | Opcode::X87BinaryInteger => (64, 0, 0),
+        Opcode::X87StoreStack => (64, 1, 0),
+        Opcode::X87StoreMemory => (96, 1, 0),
+        Opcode::X87CompareStack | Opcode::X87CompareValue | Opcode::X87CompareInteger => (56, 0, 0),
+        Opcode::X87StoreInteger | Opcode::X87Unary => (48, 1, 0),
+        Opcode::X87Test => (48, 0, 0),
+        Opcode::X87ConditionalMove => (64, 1, 0),
         Opcode::X87Stack
             if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {
                 operation.action() == aarch64_ir::X87StackAction::Exchange
                     && operation.index() != aarch64_ir::X87StackIndex::TOP
             }) =>
         {
-            64
+            (64, 1, 0)
         }
+        Opcode::X87Complex => (16, 1, 0),
         Opcode::X87SetCondition
         | Opcode::X87Stack
         | Opcode::X87ClearTags
@@ -163,43 +218,13 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::X87WriteControl
         | Opcode::X87CheckExceptions
         | Opcode::X87ClearExceptions
-        | Opcode::X87Initialize
-        | Opcode::X87Complex => 16,
-        Opcode::PackedStringCompareImplicit | Opcode::PackedStringCompareExplicit => 192,
-        Opcode::AtomicAddMem
-        | Opcode::AtomicSubMem
-        | Opcode::AtomicAndMem
-        | Opcode::AtomicOrMem
-        | Opcode::AtomicXorMem
-        | Opcode::AtomicNegMem
-        | Opcode::AtomicExchangeMem
-        | Opcode::AtomicCompareExchangeMem => 80,
-        _ => 0,
-    };
-    let (native_calls, results) = match instruction.opcode() {
-        Opcode::X87CopyPush => (2, 0),
-        Opcode::X87Push
-        | Opcode::X87PushConstant
-        | Opcode::X87StoreStack
-        | Opcode::X87StoreMemory
-        | Opcode::X87LoadExtended
+        | Opcode::X87Initialize => (16, 0, 0),
+        Opcode::X87LoadExtended
         | Opcode::X87LoadPackedBcd
         | Opcode::X87StoreExtended
         | Opcode::X87StorePackedBcd
-        | Opcode::X87LoadEnvironment
-        | Opcode::X87LoadInteger
-        | Opcode::X87StoreInteger
-        | Opcode::X87ConditionalMove
-        | Opcode::X87Complex
-        | Opcode::X87Unary => (1, 0),
-        Opcode::X87Stack
-            if aarch64_ir::X87StackOp::decode(instruction.aux()).is_some_and(|operation| {
-                operation.action() == aarch64_ir::X87StackAction::Exchange
-                    && operation.index() != aarch64_ir::X87StackIndex::TOP
-            }) =>
-        {
-            (1, 0)
-        }
+        | Opcode::X87LoadEnvironment => (0, 1, 0),
+        Opcode::PackedStringCompareImplicit | Opcode::PackedStringCompareExplicit => (192, 0, 0),
         Opcode::AtomicAddMem
         | Opcode::AtomicSubMem
         | Opcode::AtomicAndMem
@@ -207,9 +232,9 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::AtomicXorMem
         | Opcode::AtomicNegMem
         | Opcode::AtomicExchangeMem
-        | Opcode::AtomicCompareExchangeMem => (1, 0),
-        Opcode::LoadSegmentLimit => (1, 2),
-        _ => (0, 0),
+        | Opcode::AtomicCompareExchangeMem => (80, 1, 0),
+        Opcode::LoadSegmentLimit => (0, 1, 2),
+        _ => (0, 0, 0),
     };
 
     lowering + native_calls * call::CallFrame::maximum_words(call_clobbers, results)
@@ -270,8 +295,9 @@ impl<'a, 'code> Emitter<'a, 'code> {
     pub(super) fn compile_superblock<B: StateBindings>(
         mut self,
         bindings: &B,
+        pool: &super::scratch::BufferPool,
     ) -> Result<Emission, CompileError> {
-        let control = control::emit(&mut self, bindings)?;
+        let control = control::emit(&mut self, bindings, pool)?;
         self.emit_poll_traps()?;
         self.emit_atomic_fallbacks()?;
         let literal_pool_offset = self.flush_literal_pool()?;
@@ -387,17 +413,22 @@ impl<'a, 'code> Emitter<'a, 'code> {
 
     fn location(&self, value: ValueId) -> Option<super::allocation::Location> {
         let block = self.point.block()?;
-        self.allocation
-            .location(self.superblock, block, self.point.instruction(), value)
+        self.allocation.location(
+            self.superblock,
+            self.layout.representatives(),
+            block,
+            self.point.instruction(),
+            value,
+        )
     }
 
     fn storage(&self, value: ValueId) -> ValueId {
-        self.allocation.representative(value)
+        self.layout.representative(value)
     }
 
     fn contains(&self, value: ValueId) -> bool {
         self.allocation
-            .contains(self.superblock, self.storage(value))
+            .contains(self.superblock, self.layout.representatives(), self.storage(value))
     }
 
     fn missing_location(&self, value: ValueId) -> CompileError {
@@ -902,11 +933,12 @@ impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
 
     #[inline(always)]
     fn input_location(&mut self, value: ValueId) -> Option<super::allocation::Location> {
-        if let Some((location, cursor)) =
-            self.emitter
-                .allocation
-                .input_location(self.position, value, self.input_cursor)
-        {
+        if let Some((location, cursor)) = self.emitter.allocation.input_location(
+            self.emitter.layout.representatives(),
+            self.position,
+            value,
+            self.input_cursor,
+        ) {
             self.input_cursor = cursor;
             return location;
         }
