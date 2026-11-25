@@ -5,10 +5,14 @@ use crate::{ArenaId, BlockId, InstId, Opcode, SuperBlock, Type, ValueId};
 pub(super) const IMMEDIATE_CACHE_SLOTS: usize = 16;
 const INDEX_MIN_INSTRUCTIONS: usize = 64;
 
+const EXTEND_CACHE_SLOTS: usize = 4;
+
 #[derive(Default)]
 pub(super) struct ExpressionCache {
     immediates: [Option<ImmediateEntry>; IMMEDIATE_CACHE_SLOTS],
+    extends: [ExtendEntry; EXTEND_CACHE_SLOTS],
     immediate_valid: u16,
+    extend_valid: u8,
     recorded_mask: u8,
     index: Option<BTreeMap<ExpressionKey, ValueId>>,
 }
@@ -28,6 +32,25 @@ struct ImmediateEntry {
     value: ValueId,
     ty: Type,
     bits: u64,
+}
+
+#[derive(Copy, Clone)]
+struct ExtendEntry {
+    opcode: Opcode,
+    ty: Type,
+    input: ValueId,
+    value: ValueId,
+}
+
+impl Default for ExtendEntry {
+    fn default() -> Self {
+        Self {
+            opcode: Opcode::Nop,
+            ty: Type::I8,
+            input: ValueId::from_index(0).unwrap_or_else(|| unreachable!()),
+            value: ValueId::from_index(0).unwrap_or_else(|| unreachable!()),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -65,6 +88,7 @@ impl ExpressionCache {
             self.immediates[slot] = None;
         }
         self.immediate_valid = 0;
+        self.extend_valid = 0;
         self.recorded_mask = 0;
         if self.index.is_some() {
             self.index = None;
@@ -181,6 +205,39 @@ impl ExpressionCache {
         Some(value)
     }
 
+    #[inline]
+    pub(super) fn extend(&self, opcode: Opcode, input: ValueId, ty: Type) -> Option<ValueId> {
+        if self.extend_valid == 0 {
+            return None;
+        }
+        let slot = extend_slot(opcode, input, ty);
+        if self.extend_valid & (1_u8 << slot) != 0 {
+            let entry = self.extends[slot];
+            if entry.opcode == opcode && entry.input == input && entry.ty == ty {
+                return Some(entry.value);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn record_extend(
+        &mut self,
+        opcode: Opcode,
+        input: ValueId,
+        ty: Type,
+        value: ValueId,
+    ) {
+        let slot = extend_slot(opcode, input, ty);
+        self.extends[slot] = ExtendEntry {
+            opcode,
+            ty,
+            input,
+            value,
+        };
+        self.extend_valid |= 1_u8 << slot;
+    }
+
     pub(super) fn record(
         &mut self,
         opcode: Opcode,
@@ -205,6 +262,10 @@ impl ExpressionCache {
             index.insert(key, value);
         }
     }
+}
+
+const fn extend_slot(opcode: Opcode, input: ValueId, ty: Type) -> usize {
+    (input.index() ^ (opcode as usize) ^ (ty as usize)) & (EXTEND_CACHE_SLOTS - 1)
 }
 
 const fn immediate_slot(ty: Type, bits: u64) -> usize {

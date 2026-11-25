@@ -460,6 +460,19 @@ impl LiftCtx<'_, '_> {
             if !matches!(scale, 1 | 2 | 4 | 8) {
                 return self.unsupported_operand(operand);
             }
+            if ty == Type::I64
+                && let Some(base) = value
+                && displacement != 0
+            {
+                let signed_displacement = displacement as i64;
+                if (signed_displacement < -256 || signed_displacement > 4095 * 16)
+                    && is_addsub_immediate(signed_displacement)
+                {
+                    let offset = self.block.immediate(self.source, ty, displacement)?;
+                    value = Some(self.block.add(self.source, base, offset, ty)?);
+                    displacement = 0;
+                }
+            }
             value = Some(match (value, scale) {
                 (Some(base), 1) => self.block.add(self.source, base, index_value, ty)?,
                 (Some(base), _) => {
@@ -801,6 +814,23 @@ impl LiftCtx<'_, '_> {
                 }));
             }
             let Some(offset) = memory_offset(displacement, access.size()) else {
+                if (scale == 1 || scale == u32::from(access.size().bytes()))
+                    && is_addsub_immediate(displacement)
+                {
+                    let offset = self
+                        .block
+                        .immediate(self.source, Type::I64, displacement as u64)?;
+                    let base = self.block.add(self.source, base, offset, Type::I64)?;
+                    let access = self.block.add_memory(access)?;
+                    return Ok(Some(AddressMode {
+                        base,
+                        index,
+                        operand: MemoryOperand::new(
+                            access,
+                            MemoryOffset::Register { scaled: scale != 1 },
+                        ),
+                    }));
+                }
                 return Ok(None);
             };
             let base = if scale == 1 {
@@ -1048,6 +1078,11 @@ pub(super) fn address_constant(value: u64, ty: Type) -> u64 {
         Type::I64 => value,
         _ => unreachable!("address integer type must be I16, I32, or I64"),
     }
+}
+
+fn is_addsub_immediate(value: i64) -> bool {
+    let abs = value.unsigned_abs();
+    abs != 0 && (abs <= 0xfff || (abs & 0xfff == 0 && (abs >> 12) <= 0xfff))
 }
 
 fn is_immediate(kind: OpKind) -> bool {

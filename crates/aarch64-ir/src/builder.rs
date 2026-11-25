@@ -310,6 +310,22 @@ impl<'a> BlockBuilder<'a, Open> {
         {
             return Err(BuildError::OpcodeTypes(Opcode::Truncate));
         }
+        if ty == Type::I32
+            && source_ty == Type::I64
+            && let Some((opcode @ (Opcode::ZeroExtend | Opcode::SignExtend), inst)) =
+                self.defining_instruction(value)
+            && let Some(input) = self
+                .owner
+                .superblock
+                .operands(inst)
+                .and_then(|operands| operands.first())
+                .copied()
+            && self.value_type(input) == Some(Type::I32)
+            && (opcode == Opcode::ZeroExtend
+                || !matches!(self.defining_instruction(input), Some((Opcode::LoadMem, _))))
+        {
+            return Ok(input);
+        }
         self.owner
             .superblock
             .values
@@ -555,6 +571,40 @@ impl<'a> BlockBuilder<'a, Open> {
                     _ => unreachable!(),
                 };
                 return self.append_immediate(source, result_type, value).map(Some);
+            }
+            if opcode == Opcode::SignExtend
+                && let Some(input_bits) = input_type.bit_width()
+                && result_type
+                    .bit_width()
+                    .is_some_and(|result_bits| result_bits > input_bits)
+                && is_non_negative(&self.owner.superblock, input, input_bits, 0)
+            {
+                if input_bits <= 32 && self.is_zero_extended(input) {
+                    return self.register_view(input, result_type).map(Some);
+                }
+                if let Some(value) =
+                    self.owner
+                        .expressions
+                        .extend(Opcode::ZeroExtend, input, result_type)
+                {
+                    return Ok(Some(value));
+                }
+                return self
+                    .append(
+                        Opcode::ZeroExtend,
+                        Some(source),
+                        &[input],
+                        &[result_type],
+                        0,
+                    )?
+                    .get(0)
+                    .ok_or(BuildError::OpcodeArity(Opcode::ZeroExtend))
+                    .map(Some);
+            }
+            if matches!(opcode, Opcode::ZeroExtend | Opcode::SignExtend)
+                && let Some(value) = self.owner.expressions.extend(opcode, input, result_type)
+            {
+                return Ok(Some(value));
             }
         }
 
@@ -1221,17 +1271,25 @@ impl<'a> BlockBuilder<'a, Open> {
                 .values
                 .push(Value::instruction(inst, index as u16, ty))?;
         }
-        if result_count == 1
-            && matches!(
+        if result_count == 1 {
+            if matches!(
                 opcode,
                 Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
-            )
-        {
-            let value = ValueId::from_index(result_start as usize)
-                .unwrap_or_else(|| unreachable!("appended expression must have a result"));
-            self.owner
-                .expressions
-                .record(opcode, operands, result_types[0], aux, value);
+            ) {
+                let value = ValueId::from_index(result_start as usize)
+                    .unwrap_or_else(|| unreachable!("appended expression must have a result"));
+                self.owner
+                    .expressions
+                    .record(opcode, operands, result_types[0], aux, value);
+            } else if matches!(opcode, Opcode::ZeroExtend | Opcode::SignExtend)
+                && let Some(&input) = operands.first()
+            {
+                let value = ValueId::from_index(result_start as usize)
+                    .unwrap_or_else(|| unreachable!("appended expression must have a result"));
+                self.owner
+                    .expressions
+                    .record_extend(opcode, input, result_types[0], value);
+            }
         }
         for &value in operands {
             self.owner.superblock.retain_value(value);
@@ -1362,6 +1420,15 @@ fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
             Opcode::LoadMem | Opcode::Extract | Opcode::Truncate if value_bits <= bits => {
                 return true;
             }
+            Opcode::NzcvSelect => {
+                return true;
+            }
+            Opcode::Parity
+                if ParityControl::decode(instruction.aux())
+                    .is_some_and(|control| control.mask() && !control.boolean_input()) =>
+            {
+                return true;
+            }
             Opcode::ZeroExtend => {
                 return superblock
                     .operands(inst)
@@ -1390,6 +1457,106 @@ fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
                 Opcode::UnsignedMulWide | Opcode::SignedMulWide | Opcode::ReadState
             );
     }
+}
+
+fn is_non_negative(
+    superblock: &SuperBlock,
+    mut value: ValueId,
+    bits: u16,
+    depth: u8,
+) -> bool {
+    if depth >= 8 || bits == 0 || bits > 64 {
+        return false;
+    }
+    let sign_bit = 1_u64 << (bits - 1);
+    let mut hops = 0_u8;
+    while hops < 8 {
+        hops += 1;
+        let Some(record) = superblock.value(value) else {
+            return false;
+        };
+        let Some(value_bits) = record.ty().bit_width() else {
+            return false;
+        };
+        if value_bits < bits {
+            return is_zero_extended(superblock, value);
+        }
+        let inst = match record.definition() {
+            ValueDef::Alias { value: source } => {
+                value = source;
+                continue;
+            }
+            ValueDef::Instruction { inst, result: 0 } => inst,
+            ValueDef::Instruction { .. } => return false,
+        };
+        let Some(instruction) = superblock.instruction(inst) else {
+            return false;
+        };
+        match instruction.opcode() {
+            Opcode::Copy | Opcode::Truncate => {
+                let Some(&input) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                else {
+                    return false;
+                };
+                value = input;
+            }
+            Opcode::ZeroExtend => {
+                let Some(&input) = superblock
+                    .operands(inst)
+                    .and_then(|operands| operands.first())
+                else {
+                    return false;
+                };
+                let Some(input_bits) = superblock
+                    .value(input)
+                    .and_then(|record| record.ty().bit_width())
+                else {
+                    return false;
+                };
+                if input_bits < bits {
+                    return true;
+                }
+                value = input;
+            }
+            Opcode::Immediate => {
+                return instruction.aux() & sign_bit == 0;
+            }
+            Opcode::NzcvSelect => {
+                return bits >= 2;
+            }
+            Opcode::Parity
+                if ParityControl::decode(instruction.aux())
+                    .is_some_and(|control| control.mask() && !control.boolean_input()) =>
+            {
+                return bits >= 2;
+            }
+            Opcode::And => {
+                let Some([lhs, rhs]) = superblock.operands(inst) else {
+                    return false;
+                };
+                return superblock
+                    .immediate_value(*lhs)
+                    .is_some_and(|imm| imm & sign_bit == 0)
+                    || superblock
+                        .immediate_value(*rhs)
+                        .is_some_and(|imm| imm & sign_bit == 0)
+                    || is_non_negative(superblock, *lhs, bits, depth + 1)
+                    || is_non_negative(superblock, *rhs, bits, depth + 1);
+            }
+            Opcode::ShiftRight if value_bits == bits && bits >= 32 => {
+                let Some([_, count]) = superblock.operands(inst) else {
+                    return false;
+                };
+                return superblock
+                    .immediate_value(*count)
+                    .is_some_and(|shift| shift >= 1 && shift < u64::from(bits));
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1598,6 +1765,49 @@ mod zero_extension_tests {
             .unwrap();
         assert!(!block.is_zero_extended(results.get(0).unwrap()));
         assert!(!block.is_zero_extended(results.get(1).unwrap()));
+    }
+
+    #[test]
+    fn sign_extend_folds_non_negative_and_keeps_negative_widths() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let raw = block
+            .read_state(source, Type::I64, crate::StateSlot::Gpr(0))
+            .unwrap();
+        let high_byte = block.extract(source, raw, Type::I8, 1).unwrap();
+        let widened = block.zero_extend(source, high_byte, Type::I64).unwrap();
+        let widened_i32 = block.register_view(widened, Type::I32).unwrap();
+        let signed = block.sign_extend(source, widened_i32, Type::I64).unwrap();
+        assert_eq!(block.owner.superblock.resolve_alias(signed), Some(high_byte));
+
+        let byte_signed = block.sign_extend(source, high_byte, Type::I64).unwrap();
+        assert_eq!(
+            block.defining_instruction(byte_signed).map(|(op, _)| op),
+            Some(Opcode::SignExtend)
+        );
+
+        let raw_i32 = block.register_view(raw, Type::I32).unwrap();
+        let z1 = block.zero_extend(source, raw_i32, Type::I64).unwrap();
+        let z2 = block.zero_extend(source, raw_i32, Type::I64).unwrap();
+        assert_eq!(z1, z2);
+        assert_eq!(block.register_view(z1, Type::I32).unwrap(), raw_i32);
+
+        let mask = block.immediate(source, Type::I32, 0x7fff_ffff).unwrap();
+        let masked = block.and(source, raw_i32, mask, Type::I32).unwrap();
+        let masked_signed = block.sign_extend(source, masked, Type::I64).unwrap();
+        assert_eq!(
+            block.owner.superblock.resolve_alias(masked_signed),
+            Some(masked)
+        );
+
+        let shift = block.immediate(source, Type::I8, 1).unwrap();
+        let shifted = block.shift_right(source, raw_i32, shift, Type::I32).unwrap();
+        let shifted_signed = block.sign_extend(source, shifted, Type::I64).unwrap();
+        assert_eq!(
+            block.owner.superblock.resolve_alias(shifted_signed),
+            Some(shifted)
+        );
     }
 }
 
