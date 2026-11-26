@@ -18,8 +18,8 @@ const INITIAL_DECODE_BYTES: usize = 64;
 const WINDOW_PREFETCH_BYTES: usize = 256;
 const OVERLAPPING_CALL_PROBE_BYTES: usize = 64;
 const OVERLAPPING_CALL_MAX_STRIDE: usize = 16;
-const LEAF_INLINE_PROBE_BYTES: usize = 64;
-const MAX_LEAF_DECODE_INSTRUCTIONS: usize = 12;
+const LEAF_INLINE_PROBE_BYTES: usize = 144;
+const MAX_LEAF_DECODE_INSTRUCTIONS: usize = 28;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum DecodeStop {
@@ -625,6 +625,10 @@ impl<'source> BlockDecoder<'source> {
 
     pub(super) fn is_translated_target(&self, target: u64) -> bool {
         self.source.classify_static_target(target) == runtime::compile::StaticTarget::Translated
+    }
+
+    pub(super) fn requires_code_validation(&self, target: u64) -> bool {
+        self.source.target_requires_code_validation(target)
     }
 
     pub(super) fn reuse_translation_at(&self, target: u64) -> bool {

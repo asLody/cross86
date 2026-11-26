@@ -26,6 +26,7 @@ impl RegisterConstraints {
     /// The masks are harmless on ARM64EC itself because these registers are
     /// not members of its scratch banks.
     pub const ARM64EC_SCRATCH_BUDGET: Self = Self::NONE
+        .reserve_gpr(18)
         .reserve_scratch_gpr(18)
         .reserve_scratch_vector(2)
         .reserve_scratch_vector(3)
@@ -120,7 +121,7 @@ mod tests {
     fn arm64ec_budget_withholds_linux_only_scratch() {
         let constraints = RegisterConstraints::ARM64EC_SCRATCH_BUDGET;
 
-        assert_eq!(constraints.gpr_mask(), 0);
+        assert_eq!(constraints.gpr_mask(), 1 << 18);
         assert_eq!(constraints.vector_mask(), 0);
         assert_eq!(constraints.scratch_gpr_mask(), 1 << 18);
         assert_eq!(

@@ -56,12 +56,15 @@ pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
     } else {
         &overflow
     };
+    const MAX_ANCHORS: usize = 4;
     let mut current_block = u32::MAX;
-    let mut anchor = None;
+    let mut anchors: [Option<(crate::ValueId, u64)>; MAX_ANCHORS] = [None; MAX_ANCHORS];
+    let mut next_anchor = 0_usize;
     for &(block_index, index) in addresses {
         if block_index != current_block {
             current_block = block_index;
-            anchor = None;
+            anchors = [None; MAX_ANCHORS];
+            next_anchor = 0;
         }
         let Some(inst) = InstId::from_index(index as usize) else {
             continue;
@@ -77,25 +80,31 @@ pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
             continue;
         }
         let address = instruction.aux();
-        if let Some((base, base_address)) = anchor {
+        let mut matched = None;
+        for &(base, base_address) in anchors.iter().flatten() {
             let offset = address.wrapping_sub(base_address) as i64;
             let magnitude = offset.unsigned_abs();
             if magnitude <= 0xfff || magnitude & 0xfff == 0 && magnitude >> 12 <= 0xfff {
-                superblock.retain_value(base);
-                superblock.values[result].clear_opcode_flags();
-                superblock.instructions[inst] = Instruction::new(
-                    Opcode::AddConstant,
-                    &[base],
-                    1,
-                    0,
-                    result.index() as u32,
-                    instruction.source(),
-                    offset as u64,
-                );
-                continue;
+                matched = Some((base, offset));
+                break;
             }
         }
-        anchor = Some((result, address));
+        if let Some((base, offset)) = matched {
+            superblock.retain_value(base);
+            superblock.values[result].clear_opcode_flags();
+            superblock.instructions[inst] = Instruction::new(
+                Opcode::AddConstant,
+                &[base],
+                1,
+                0,
+                result.index() as u32,
+                instruction.source(),
+                offset as u64,
+            );
+            continue;
+        }
+        anchors[next_anchor] = Some((result, address));
+        next_anchor = (next_anchor + 1) % MAX_ANCHORS;
     }
     debug_assert!(
         crate::verify(superblock).is_ok(),

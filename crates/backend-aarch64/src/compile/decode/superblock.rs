@@ -19,10 +19,10 @@ const MAX_FORWARD_BRANCH_DISTANCE: u64 = 16 * 1024;
 const MAX_BACKEDGE_DISTANCE: u64 = 512;
 const MAX_SPARSE_DIRECT_BRANCHES: usize = 8;
 const MAX_SPARSE_DIRECT_SOURCE_INSTRUCTIONS: usize = 4;
-const MAX_LEAF_INLINE_INSTRUCTIONS: usize = 12;
-const MAX_LEAF_INLINE_DISTANCE: u64 = 4 * 1024;
-const MAX_INLINED_UNIT_SPAN: u64 = 48 * 1024;
-const MAX_LEAF_INLINES_PER_UNIT: usize = 8;
+const MAX_LEAF_INLINE_INSTRUCTIONS: usize = 28;
+const MAX_LEAF_INLINE_DISTANCE: u64 = 256 * 1024;
+const MAX_INLINED_UNIT_SPAN: u64 = 512 * 1024;
+const MAX_LEAF_INLINES_PER_UNIT: usize = 16;
 
 struct InlinedCallee {
     instructions: Range<usize>,
@@ -737,7 +737,17 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         match stop {
             DecodeStop::Boundary => self.add_successor(next_ip, next_ip),
             DecodeStop::Budget => self.cut_at_budget = true,
-            DecodeStop::ExternalFallthrough | DecodeStop::EndOfRange => {}
+            DecodeStop::ExternalFallthrough => {
+                if !self.request.single_instruction
+                    && block.is_supported()
+                    && matches!(last.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+                    && (self.request.code_validation != CodeValidation::None
+                        || !self.block_decoder.requires_code_validation(next_ip))
+                {
+                    self.add_successor(next_ip, next_ip);
+                }
+            }
+            DecodeStop::EndOfRange => {}
             DecodeStop::Control => match last.flow_control() {
                 FlowControl::ConditionalBranch => {
                     self.add_successor(next_ip, next_ip);
@@ -813,7 +823,9 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         if !primary_range.contains(target) {
             return false;
         }
-        if !self.block_decoder.is_translated_target(target) {
+        if !self.block_decoder.is_translated_target(target)
+            || self.block_decoder.requires_code_validation(target)
+        {
             return false;
         }
         if let Some(callee_index) = self
@@ -856,6 +868,14 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         ) else {
             return false;
         };
+        if (callee_end.saturating_sub(1) >> 12) != (callee_start >> 12)
+            && self
+                .block_decoder
+                .requires_code_validation(callee_end.saturating_sub(1))
+        {
+            self.instructions.truncate(inst_range.start);
+            return false;
+        }
         if self
             .blocks
             .iter()

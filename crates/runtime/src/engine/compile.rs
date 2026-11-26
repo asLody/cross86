@@ -148,6 +148,20 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     fn memory_order_override(&self, guest_rip: u64) -> crate::backend::MemoryOrderOverride {
         self.inner.memory_order_override(guest_rip)
     }
+
+    #[inline]
+    fn target_requires_code_validation(&self, guest_rip: u64) -> bool {
+        if self.inner.requires_code_validation(guest_rip) {
+            return true;
+        }
+        let Some(tracker) = self.smc_tracker else {
+            return false;
+        };
+        if tracker.is_all_stable() {
+            return false;
+        }
+        tracker.lock().requires_code_validation(guest_rip)
+    }
 }
 
 fn should_protect_code_reads(code_validation: CodeValidation) -> bool {

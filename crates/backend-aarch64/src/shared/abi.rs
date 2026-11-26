@@ -55,8 +55,8 @@ const AAPCS64_JIT_ABI: JitCallingConvention = JitCallingConvention {
     flags: FlagRegisters { pf: 26, af: 27 },
     codegen: CodegenRegisters {
         result: 0,
-        allocatable_gprs: register_mask(&[20, 21, 22, 23, 24, 30]),
-        scratch_gprs: register_mask(&[0, 1, 2, 3, 18]),
+        allocatable_gprs: register_mask(&[18, 20, 21, 22, 23, 24, 30]),
+        scratch_gprs: register_mask(&[0, 1, 2, 3]),
         allocatable_vectors: 0x0000_ffe0,
         scratch_vectors: 0x0000_001f,
     },
@@ -71,11 +71,9 @@ const AAPCS64_JIT_ABI: JitCallingConvention = JitCallingConvention {
     },
 };
 
-// Windows and Apple reserve x18 for platform use. Dynamic scratch registers
-// supplement these fixed temporaries when lowering needs more than the four
-// volatile argument registers.
 const X18_RESERVED_JIT_ABI: JitCallingConvention = JitCallingConvention {
     codegen: CodegenRegisters {
+        allocatable_gprs: register_mask(&[20, 21, 22, 23, 24, 30]),
         scratch_gprs: register_mask(&[0, 1, 2, 3]),
         ..AAPCS64_JIT_ABI.codegen
     },
@@ -139,14 +137,14 @@ pub(crate) const JIT_ABI: JitCallingConvention = ARM64EC_JIT_ABI;
 #[cfg(all(
     not(target_arch = "arm64ec"),
     not(feature = "arm64ec-abi-test"),
-    any(target_os = "windows", target_vendor = "apple")
+    not(target_os = "linux")
 ))]
 pub(crate) const JIT_ABI: JitCallingConvention = X18_RESERVED_JIT_ABI;
 
 #[cfg(all(
     not(target_arch = "arm64ec"),
     not(feature = "arm64ec-abi-test"),
-    not(any(target_os = "windows", target_vendor = "apple"))
+    target_os = "linux"
 ))]
 pub(crate) const JIT_ABI: JitCallingConvention = AAPCS64_JIT_ABI;
 

@@ -896,12 +896,20 @@ pub(super) fn has_zero_upper(
         let Some(value_bits) = record.ty().bit_width().filter(|&bits| bits <= 32) else {
             return Ok(false);
         };
-        let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+        let ValueDef::Instruction { inst, result } = record.definition() else {
             return Ok(false);
         };
         let instruction = superblock
             .instruction(inst)
             .ok_or(CompileError::InvalidInstruction(inst))?;
+        if result != 0 {
+            return Ok(result == 1
+                && value_bits == 32
+                && matches!(
+                    instruction.opcode(),
+                    Opcode::UnsignedDivide | Opcode::SignedDivide
+                ));
+        }
         match instruction.opcode() {
             Opcode::Copy | Opcode::Truncate => {
                 value = superblock

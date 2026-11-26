@@ -3346,10 +3346,19 @@ fn zero_high_narrow_div_uses_word_operands() {
         let result = ir.result_id(divide, index).unwrap();
         assert_eq!(ir.value(result).unwrap().ty(), aarch64_ir::Type::I32);
     }
-    assert_eq!(
-        comparisons, 1,
-        "a bounded quotient needs only the divisor-zero check"
-    );
+    assert_eq!(comparisons, 0);
+    assert!(matches!(
+        ir.block(ir.entry())
+            .and_then(|block| block.terminator())
+            .map(|terminator| terminator.kind()),
+        Some(aarch64_ir::TerminatorKind::Branch {
+            condition: aarch64_ir::BranchCondition::Compare {
+                condition: aarch64_ir::NzcvCondition::Equal,
+                ..
+            },
+            ..
+        })
+    ));
 }
 
 #[test]

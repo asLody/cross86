@@ -533,6 +533,23 @@ impl FlagEmitter<'_, '_, '_> {
             return Ok(());
         }
 
+        if matches!(
+            condition,
+            Cond::Eq | Cond::Ne | Cond::Cs | Cond::Cc | Cond::Hi | Cond::Ls
+        ) && w32_upper_bits_zero(self.emitter.superblock, lhs_id, bits)?
+            && w32_upper_bits_zero(self.emitter.superblock, rhs, bits)?
+        {
+            let rhs = self.input(rhs, Width::W32)?;
+            emit_nzcv(
+                self.writer(),
+                AluOp::Sub,
+                Width::W32,
+                lhs,
+                Operand::Register(rhs),
+            )?;
+            return Ok(());
+        }
+
         let aligned_lhs = self.scratch.take()?;
         jit!(self.writer();
             lsl W(aligned_lhs.index()), W(lhs.index()), #shift

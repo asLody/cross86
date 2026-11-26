@@ -212,7 +212,7 @@ impl LiftCtx<'_, '_> {
         signedness: Signedness,
         divisor_narrow: ValueId,
         divisor_ty: Type,
-    ) -> Result<Option<ValueId>, LiftError> {
+    ) -> Result<Option<BranchCondition>, LiftError> {
         let bits = u32::from(size.bytes()) * 8;
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return Ok(None);
@@ -228,6 +228,34 @@ impl LiftCtx<'_, '_> {
         let use_wide_unsigned = bits == 64
             && signedness == Signedness::Unsigned
             && !(upper_is_zero && divisor_is_known_nonzero);
+        let needs_signed_wide = signedness == Signedness::Signed && upper.is_some();
+        let needs_overflow = bits != 64 && wide != divisor_ty;
+
+        if !use_wide_unsigned
+            && !divisor_is_known_nonzero
+            && !needs_signed_wide
+            && !needs_overflow
+            && !self.precise_faults
+        {
+            let results = match signedness {
+                Signedness::Unsigned => {
+                    self.block
+                        .unsigned_divide(self.source, dividend, divisor, [wide, wide])?
+                }
+                Signedness::Signed => {
+                    self.block
+                        .signed_divide(self.source, dividend, divisor, [wide, wide])?
+                }
+            };
+            self.write_divide_result(bits, results[0], results[1], None)?;
+            let zero = self.block.immediate(self.source, wide, 0)?;
+            return Ok(Some(BranchCondition::Compare {
+                lhs: divisor,
+                rhs: zero,
+                condition: aarch64_ir::NzcvCondition::Equal,
+            }));
+        }
+
         let (quotient, remainder, mut fault, results_are_guarded) = if use_wide_unsigned {
             let upper = upper.ok_or(LiftError::UnsupportedInstruction {
                 ip: self.inst.ip(),
@@ -263,7 +291,7 @@ impl LiftCtx<'_, '_> {
             (results[0], results[1], fault, false)
         };
 
-        if bits != 64 && wide != divisor_ty {
+        if needs_overflow {
             let overflow = self.quotient_overflows(quotient, bits, signedness)?;
             fault = self.any(fault, overflow)?;
         }
@@ -274,7 +302,7 @@ impl LiftCtx<'_, '_> {
             Some(self.is_zero(fault, Type::I32)?)
         };
         self.write_divide_result(bits, quotient, remainder, guard)?;
-        Ok(Some(fault))
+        Ok(Some(fault.into()))
     }
 
     pub(super) fn prepare_transfer(
@@ -491,8 +519,7 @@ impl LiftCtx<'_, '_> {
         });
         let size = super::cfg::divide_size(self.inst)?;
         let condition = match self.inline_divide(size, signedness, divisor_narrow, divisor_ty)? {
-            Some(fault) => fault.into(),
-            // Not inlined: always take the runtime path.
+            Some(condition) => condition,
             None => self.block.immediate(self.source, Type::I32, 1_u64)?.into(),
         };
         Ok((condition, target))

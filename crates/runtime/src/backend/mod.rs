@@ -627,6 +627,11 @@ pub trait CodeSource: Sync {
     fn memory_order_override(&self, _guest_rip: u64) -> MemoryOrderOverride {
         MemoryOrderOverride::Inherit
     }
+
+    #[inline]
+    fn target_requires_code_validation(&self, _guest_rip: u64) -> bool {
+        false
+    }
 }
 
 /// Process-wide services required by the runtime.
