@@ -353,6 +353,14 @@ fn visit_selected_inputs(
             let bits = IntegerSize::decode(instruction.aux())
                 .map(IntegerSize::bits)
                 .ok_or(CompileError::InvalidInstruction(inst))?;
+            if instruction.opcode() == Opcode::TestZ
+                && bits < 32
+                && let [lhs, rhs] = operands
+                && let Some((src, _, _)) = shifted_zero_test(superblock, *lhs, *rhs, bits)?
+            {
+                selected(0, src)?;
+                return Ok(());
+            }
             for (index, &value) in operands.iter().enumerate() {
                 selected(index, low_input(superblock, value, bits)?)?;
             }
@@ -544,6 +552,76 @@ impl SelectPlan {
             _ => Self::Csel { taken, skipped },
         }
     }
+}
+
+pub(super) fn shifted_zero_test(
+    superblock: &SuperBlock,
+    lhs: ValueId,
+    rhs: ValueId,
+    size_bits: u8,
+) -> Result<Option<(ValueId, bool, i64)>, CompileError> {
+    if size_bits >= 32 {
+        return Ok(None);
+    }
+    let same = superblock.resolve_alias(lhs) == superblock.resolve_alias(rhs);
+    let (candidate, mask_imm) = if same {
+        (lhs, bit_mask(size_bits))
+    } else if let Some(imm) = immediate_value(superblock, rhs) {
+        (lhs, (imm as u64) & bit_mask(size_bits))
+    } else if let Some(imm) = immediate_value(superblock, lhs) {
+        (rhs, (imm as u64) & bit_mask(size_bits))
+    } else {
+        return Ok(None);
+    };
+    if mask_imm == 0 {
+        return Ok(None);
+    }
+    let resolved = superblock.resolve_alias(candidate).unwrap_or(candidate);
+    let slice = BitSlice::resolve(superblock, resolved)?;
+    let (src, lsb, slice_bits) = if let Some(record) = superblock.value(slice.value())
+        && let ValueDef::Instruction { inst, result: 0 } = record.definition()
+        && let Some(instruction) = superblock.instruction(inst)
+        && instruction.opcode() == Opcode::ExtractBits
+        && let Some(range) = BitRange::decode(instruction.aux())
+        && let Some(&input) = superblock.operands(inst).and_then(|ops| ops.first())
+    {
+        let Some(combined_lsb) = slice.lsb().checked_add(range.lsb()) else {
+            return Ok(None);
+        };
+        let available = range.bits().saturating_sub(slice.lsb());
+        (input, combined_lsb, slice.bits().min(available))
+    } else {
+        (slice.value(), slice.lsb(), slice.bits())
+    };
+    if lsb == 0 || immediate_value(superblock, src).is_some() {
+        return Ok(None);
+    }
+    let Some(src_record) = superblock.value(src) else {
+        return Ok(None);
+    };
+    if !src_record.ty().is_integer() && !src_record.ty().is_address() {
+        return Ok(None);
+    }
+    let effective_bits = size_bits.min(slice_bits);
+    if effective_bits == 0 {
+        return Ok(None);
+    }
+    let end = u16::from(lsb) + u16::from(effective_bits);
+    if end > u16::from(value_bits(superblock, src)?) || end > 64 {
+        return Ok(None);
+    }
+    let masked = mask_imm & bit_mask(effective_bits);
+    if masked == 0 {
+        return Ok(None);
+    }
+    let shifted = masked << lsb;
+    let is_64 = end > 32;
+    let encodable = if is_64 {
+        aarch64_asm::imm::encode_logical_imm_64(shifted).is_some()
+    } else {
+        aarch64_asm::imm::encode_logical_imm_32(shifted as u32).is_some()
+    };
+    Ok(encodable.then_some((src, is_64, shifted as i64)))
 }
 
 /// Selects the physical value that can provide a read-only scalar view.
@@ -1287,4 +1365,70 @@ fn value_bits(superblock: &SuperBlock, value: ValueId) -> Result<u8, CompileErro
     ty.bit_width()
         .and_then(|bits| u8::try_from(bits).ok())
         .ok_or(CompileError::UnsupportedType(ty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aarch64_ir::{
+        ExitReason, ExitTarget, GuestMode, GuestSource, StateSlot, SuperBlockBuilder,
+    };
+
+    #[test]
+    fn shifted_zero_test_folds_extract_and_extract_bits() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let (raw, byte1, mask6, bits_trunc, mask3) = {
+            let mut block = builder
+                .block(entry)
+                .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+            let raw = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap_or_else(|error| panic!("read_state must build: {error:?}"));
+            let byte1 = block
+                .extract(source, raw, Type::I8, 1)
+                .unwrap_or_else(|error| panic!("extract must build: {error:?}"));
+            let mask6 = block
+                .immediate(source, Type::I8, 6)
+                .unwrap_or_else(|error| panic!("mask6 must build: {error:?}"));
+            let range = BitRange::new(40, 8)
+                .unwrap_or_else(|| panic!("bit range must encode"));
+            let bits = block
+                .extract_bits(source, raw, Type::I64, range)
+                .unwrap_or_else(|error| panic!("extract_bits must build: {error:?}"));
+            let bits_trunc = block
+                .truncate(source, bits, Type::I8)
+                .unwrap_or_else(|error| panic!("truncate must build: {error:?}"));
+            let mask3 = block
+                .immediate(source, Type::I8, 3)
+                .unwrap_or_else(|error| panic!("mask3 must build: {error:?}"));
+            block
+                .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                .unwrap_or_else(|error| panic!("exit must close: {error:?}"));
+            (raw, byte1, mask6, bits_trunc, mask3)
+        };
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+
+        assert_eq!(
+            shifted_zero_test(&superblock, byte1, mask6, 8)
+                .unwrap_or_else(|error| panic!("shifted_zero_test must succeed: {error:?}")),
+            Some((raw, false, 0x600))
+        );
+        assert_eq!(
+            shifted_zero_test(&superblock, byte1, byte1, 8)
+                .unwrap_or_else(|error| panic!("shifted_zero_test must succeed: {error:?}")),
+            Some((raw, false, 0xff00))
+        );
+        assert_eq!(
+            shifted_zero_test(&superblock, bits_trunc, mask3, 8)
+                .unwrap_or_else(|error| panic!("shifted_zero_test must succeed: {error:?}")),
+            Some((raw, true, 0x3_0000_0000_00))
+        );
+    }
 }

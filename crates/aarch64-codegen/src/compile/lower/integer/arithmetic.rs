@@ -1,7 +1,7 @@
 use aarch64_asm::{enc, jit};
 use aarch64_ir::{Opcode, Type, ValueId};
 
-use crate::compile::selection::narrow_nzcv_input;
+use crate::compile::selection::{narrow_nzcv_input, shifted_zero_test};
 
 use super::super::super::condition::Cond;
 use super::{
@@ -590,6 +590,23 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         if size.bits() >= 32 {
             return Err(CompileError::InvalidInstruction(self.inst));
+        }
+        if let Some((src, is_64, shifted_mask)) =
+            shifted_zero_test(self.emitter.superblock, lhs, rhs, size.bits())?
+        {
+            let test_width = if is_64 { Width::X64 } else { Width::W32 };
+            let src_reg = self.input(src, test_width)?;
+            let Some((op, encoded)) = AluOp::And.select_immediate(test_width, shifted_mask) else {
+                return Err(CompileError::InvalidInstruction(self.inst));
+            };
+            return emit_nzcv(
+                self.writer(),
+                op,
+                test_width,
+                src_reg,
+                Operand::Immediate(encoded),
+            )
+            .map_err(Into::into);
         }
         lhs = low_input(self.emitter.superblock, lhs, size.bits())?;
         rhs = low_input(self.emitter.superblock, rhs, size.bits())?;

@@ -3080,6 +3080,38 @@ fn relaxed_rep_movsb_uses_vector_pair_copy() {
 }
 
 #[test]
+fn acqrel_rep_stosb_and_relaxed_movsb_preserve_order_and_nzcv() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    let dmb_ish = 0xd503_3bbf;
+
+    let stosb = compile_with(
+        &[0xf3, 0xaa],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    let stosb_words = stosb.code_words();
+    assert!(stosb_words.iter().any(|word| word & 0xffc0_0000 == 0xad00_0000));
+    assert!(stosb_words.iter().filter(|&&word| word == dmb_ish).count() >= 2);
+    assert!(stosb_words.iter().all(|word| word & 0x7f20_001f != 0x6b00_001f));
+
+    options.tso_mode = TsoMode::Relaxed;
+    let relaxed_movsb = compile_with(
+        &[0xf3, 0xa4],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    assert!(
+        relaxed_movsb
+            .code_words()
+            .iter()
+            .all(|word| word & 0x7f20_001f != 0x6b00_001f)
+    );
+}
+
+#[test]
 fn production_entry_compiles_rep_stosq_with_dead_index_result() {
     compile(&[
         0xf3, 0x48, 0xab, // rep stosq

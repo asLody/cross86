@@ -36,17 +36,41 @@ fn page_size() -> usize {
     hostcalls::page_size() as usize
 }
 
+const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
 fn map_exec_region(size_bytes: usize) -> Option<usize> {
-    hostcalls::mmap(
-        ptr::null_mut(),
-        size_bytes,
-        abi::PROT_READ | abi::PROT_WRITE | abi::PROT_EXEC,
-        abi::MAP_PRIVATE | abi::MAP_ANON,
-        -1,
-        0,
-    )
-    .ok()
-    .map(|ptr| ptr as usize)
+    let prot = abi::PROT_READ | abi::PROT_WRITE | abi::PROT_EXEC;
+    let flags = abi::MAP_PRIVATE | abi::MAP_ANON;
+    let page = page_size();
+    if page.is_power_of_two()
+        && size_bytes >= HUGE_PAGE_BYTES
+        && size_bytes & (page - 1) == 0
+        && let Some(reserve_bytes) = size_bytes.checked_add(HUGE_PAGE_BYTES)
+        && let Ok(raw_ptr) = hostcalls::mmap(ptr::null_mut(), reserve_bytes, prot, flags, -1, 0)
+    {
+        let raw = raw_ptr as usize;
+        let aligned = (raw + (HUGE_PAGE_BYTES - 1)) & !(HUGE_PAGE_BYTES - 1);
+        let prefix = aligned - raw;
+        if prefix != 0 && hostcalls::munmap(raw as *mut c_void, prefix).is_err() {
+            let _ = hostcalls::munmap(raw as *mut c_void, reserve_bytes);
+        } else {
+            let end = aligned + size_bytes;
+            let raw_end = raw + reserve_bytes;
+            if raw_end > end && hostcalls::munmap(end as *mut c_void, raw_end - end).is_err() {
+                let _ = hostcalls::munmap(aligned as *mut c_void, raw_end - aligned);
+            } else {
+                let huge_len = size_bytes & !(HUGE_PAGE_BYTES - 1);
+                if huge_len != 0 {
+                    let _ =
+                        hostcalls::madvise(aligned as *mut c_void, huge_len, abi::MADV_HUGEPAGE);
+                }
+                return Some(aligned);
+            }
+        }
+    }
+    hostcalls::mmap(ptr::null_mut(), size_bytes, prot, flags, -1, 0)
+        .ok()
+        .map(|ptr| ptr as usize)
 }
 
 fn unmap_exec_region(base_addr: usize, size_bytes: usize) -> bool {

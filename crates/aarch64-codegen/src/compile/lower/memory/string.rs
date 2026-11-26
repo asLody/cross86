@@ -1,16 +1,12 @@
 use super::*;
 
 impl LowerCtx<'_, '_, '_> {
-    fn record_string_memory(
+    fn record_string_statepoint(
         &mut self,
         word_offset: u32,
-        kind: MemoryAccessKind,
-        access: MemoryAccess,
         native_flags: bool,
-        flag_snapshot: Option<CompiledFlagSnapshot>,
         progress: &[(StateSlot, Gpr, Width)],
     ) -> Result<(), CompileError> {
-        self.record_memory_with_snapshot(word_offset, kind, access, flag_snapshot)?;
         let point = self
             .emitter
             .metadata
@@ -24,7 +20,10 @@ impl LowerCtx<'_, '_, '_> {
             .recovery_values
             .iter()
             .copied()
-            .filter(|value| value.word_offset() == point.word_offset())
+            .filter(|value| {
+                value.word_offset() == point.word_offset()
+                    && !progress.iter().any(|&(slot, _, _)| slot == value.slot())
+            })
             .collect::<alloc::vec::Vec<_>>();
         let point = if native_flags {
             point.at_native(
@@ -34,6 +33,19 @@ impl LowerCtx<'_, '_, '_> {
         } else {
             point.at(word_offset)
         };
+        if self
+            .emitter
+            .metadata
+            .statepoints
+            .last()
+            .is_some_and(|last| last.word_offset() == word_offset)
+        {
+            self.emitter.metadata.statepoints.pop();
+            self.emitter
+                .metadata
+                .recovery_values
+                .retain(|value| value.word_offset() != word_offset);
+        }
         self.emitter.metadata.statepoints.push(point);
         self.emitter.metadata.recovery_values.extend(
             inherited
@@ -55,6 +67,19 @@ impl LowerCtx<'_, '_, '_> {
                 )
             }));
         Ok(())
+    }
+
+    fn record_string_memory(
+        &mut self,
+        word_offset: u32,
+        kind: MemoryAccessKind,
+        access: MemoryAccess,
+        native_flags: bool,
+        flag_snapshot: Option<CompiledFlagSnapshot>,
+        progress: &[(StateSlot, Gpr, Width)],
+    ) -> Result<(), CompileError> {
+        self.record_memory_with_snapshot(word_offset, kind, access, flag_snapshot)?;
+        self.record_string_statepoint(word_offset, native_flags, progress)
     }
 
     pub(in crate::compile::lower) fn string_load(
@@ -284,6 +309,7 @@ impl LowerCtx<'_, '_, '_> {
         let wide_done = if size == ScalarSize::Byte
             && address_width == Width::X64
             && !self.scratch.checkpoint().is_empty()
+            && !self.vector_scratch.checkpoint().is_empty()
         {
             Some(self.emit_wide_byte_store(access, address_out, count_out, value, step_reg)?)
         } else {
@@ -328,7 +354,7 @@ impl LowerCtx<'_, '_, '_> {
         let done = writer.pos();
         patch_relocation(writer, done_branch, done, BranchRelocKind::Cbz19)?;
         if let Some(branch) = wide_done {
-            patch_relocation(writer, branch, done, BranchRelocKind::Cbz19)?;
+            patch_relocation(writer, branch, done, BranchRelocKind::B26)?;
         }
         if access.order() == MemoryOrder::Barriered {
             jit!(writer; dmb 0xb_i64)?;
@@ -346,73 +372,235 @@ impl LowerCtx<'_, '_, '_> {
         step: Gpr,
     ) -> Result<usize, CompileError> {
         let checkpoint = self.scratch.checkpoint();
-        let repeated = self.scratch.take()?;
+        let vector_checkpoint = self.vector_scratch.checkpoint();
+        let tmp = self.scratch.take()?;
+        let vec = self.vector_scratch.take()?;
+        let committed_progress = [
+            (StateSlot::Gpr(7), address, Width::X64),
+            (StateSlot::Gpr(1), count, Width::X64),
+        ];
+
         let backward = self.writer().pos();
         self.writer()
             .emit_word(enc::tbnz(1, 31, u32::from(step.index()), 0))?;
-        jit!(self.writer(); and X(repeated.index()), X(address.index()), 7_i64)?;
-        let unaligned = self.writer().pos();
-        jit!(self.writer();
-            cbnz X(repeated.index()), 0_i64;
-            lsr X(repeated.index()), X(count.index()), 3_i64
-        )?;
+        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), 5_i64)?;
         let short = self.writer().pos();
-        jit!(self.writer();
-            cbz X(repeated.index()), 0_i64;
-            and X(repeated.index()), X(value.index()), 0xff_i64;
-            orr X(repeated.index()), X(repeated.index()), X(repeated.index()), lsl #8;
-            orr X(repeated.index()), X(repeated.index()), X(repeated.index()), lsl #16;
-            orr X(repeated.index()), X(repeated.index()), X(repeated.index()), lsl #32
-        )?;
+        jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
 
-        // Aligned stores cannot cross a page. A fault retains the byte count
-        // and destination from before this group; guest flags are untouched.
-        let wide = MemoryAccess::temporal(
-            AccessSize::Qword,
-            Alignment::Known(3),
-            access.order(),
+        if access.order() != MemoryOrder::Relaxed {
+            jit!(self.writer(); dmb 0xb_i64)?;
+        }
+        jit!(self.writer(); dup V(vec.index()).b16, W(value.index()))?;
+
+        let byte_access = MemoryAccess::temporal(
+            AccessSize::Byte,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
             access.fault(),
             access.restart(),
         )
         .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
-        let loop_start = self.writer().pos();
-        let host_address = HostAddress::base(address);
-        let fault = match access.order() {
-            MemoryOrder::Relaxed | MemoryOrder::Barriered => {
-                self.emit_word(ScalarSize::Qword.store(repeated.into(), host_address))?
-            }
-            MemoryOrder::AcqRel => {
-                self.release_store(wide, ScalarSize::Qword, host_address, repeated.into())?
-            }
-        };
+        let qword_access = MemoryAccess::temporal(
+            AccessSize::Qword,
+            Alignment::Known(3),
+            MemoryOrder::Relaxed,
+            access.fault(),
+            access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        let vec_access = MemoryAccess::temporal(
+            AccessSize::Vec128,
+            Alignment::Known(4),
+            MemoryOrder::Relaxed,
+            access.fault(),
+            access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+
+        let vec256_access = MemoryAccess::temporal(
+            AccessSize::Vec256,
+            Alignment::Known(5),
+            MemoryOrder::Relaxed,
+            access.fault(),
+            access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+
+        jit!(self.writer(); and X(tmp.index()), X(address.index()), 31_i64)?;
+        let already_aligned = self.writer().pos();
+        jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
+
+        let align_loop = self.writer().pos();
+        self.emit_atomic_store_step(
+            address,
+            count,
+            tmp,
+            step,
+            1,
+            byte_access,
+            |ctx| jit!(ctx.writer(); strb W(value.index()), [X(address.index())]).map_err(Into::into),
+        )?;
+        jit!(self.writer(); and X(tmp.index()), X(address.index()), 31_i64)?;
+        let more_align = self.writer().pos();
+        jit!(self.writer(); cbnz X(tmp.index()), 0_i64)?;
+        patch_relocation(self.writer(), more_align, align_loop, BranchRelocKind::Cbz19)?;
+        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), 5_i64)?;
+        let skip_loop32 = self.writer().pos();
+        jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
+
+        let loop32 = self.writer().pos();
+        patch_relocation(
+            self.writer(),
+            already_aligned,
+            loop32,
+            BranchRelocKind::Cbz19,
+        )?;
+        self.emit_atomic_store_step(
+            address,
+            count,
+            tmp,
+            step,
+            32,
+            vec256_access,
+            |ctx| {
+                jit!(ctx.writer(); stp Q(vec.index()), Q(vec.index()), [X(address.index())])
+                    .map_err(Into::into)
+            },
+        )?;
+        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), 5_i64)?;
+        let more32 = self.writer().pos();
+        jit!(self.writer(); cbnz X(tmp.index()), 0_i64)?;
+        patch_relocation(self.writer(), more32, loop32, BranchRelocKind::Cbz19)?;
+
+        let tail16 = self.writer().pos();
+        patch_relocation(self.writer(), skip_loop32, tail16, BranchRelocKind::Cbz19)?;
+        let skip_tail16 = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbz(0, 4, u32::from(count.index()), 0))?;
+        self.emit_atomic_store_step(
+            address,
+            count,
+            tmp,
+            step,
+            16,
+            vec_access,
+            |ctx| jit!(ctx.writer(); str Q(vec.index()), [X(address.index())]).map_err(Into::into),
+        )?;
+
+        let tail8 = self.writer().pos();
+        patch_relocation(self.writer(), skip_tail16, tail8, BranchRelocKind::Tbz14)?;
+        let skip_tail8 = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbz(0, 3, u32::from(count.index()), 0))?;
+        self.emit_atomic_store_step(
+            address,
+            count,
+            tmp,
+            step,
+            8,
+            qword_access,
+            |ctx| jit!(ctx.writer(); str D(vec.index()), [X(address.index())]).map_err(Into::into),
+        )?;
+
+        let tail_bytes = self.writer().pos();
+        patch_relocation(self.writer(), skip_tail8, tail_bytes, BranchRelocKind::Tbz14)?;
+        let no_tail_bytes = self.writer().pos();
+        jit!(self.writer(); cbz X(count.index()), 0_i64)?;
+        let tail_byte_loop = self.writer().pos();
+        self.emit_atomic_store_step(
+            address,
+            count,
+            tmp,
+            step,
+            1,
+            byte_access,
+            |ctx| jit!(ctx.writer(); strb W(value.index()), [X(address.index())]).map_err(Into::into),
+        )?;
+        let more_tail_bytes = self.writer().pos();
+        jit!(self.writer(); cbnz X(count.index()), 0_i64)?;
+        patch_relocation(
+            self.writer(),
+            more_tail_bytes,
+            tail_byte_loop,
+            BranchRelocKind::Cbz19,
+        )?;
+
+        let bulk_done = self.writer().pos();
+        patch_relocation(
+            self.writer(),
+            no_tail_bytes,
+            bulk_done,
+            BranchRelocKind::Cbz19,
+        )?;
+        if access.order() == MemoryOrder::AcqRel {
+            jit!(self.writer(); dmb 0xb_i64)?;
+        }
+        let done_jump = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
+
+        let scalar = self.writer().pos();
+        let scalar_offset = self.position()?;
+        self.record_string_statepoint(scalar_offset, false, &committed_progress)?;
+        patch_relocation(self.writer(), backward, scalar, BranchRelocKind::Tbz14)?;
+        patch_relocation(self.writer(), short, scalar, BranchRelocKind::Cbz19)?;
+        self.vector_scratch.restore(vector_checkpoint);
+        self.scratch.restore(checkpoint);
+        Ok(done_jump)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_atomic_store_step(
+        &mut self,
+        address: Gpr,
+        count: Gpr,
+        next_address: Gpr,
+        next_count: Gpr,
+        bytes: i64,
+        store_access: MemoryAccess,
+        emit_store: impl FnOnce(&mut Self) -> Result<(), CompileError>,
+    ) -> Result<(), CompileError> {
+        let before_progress = [
+            (StateSlot::Gpr(7), address, Width::X64),
+            (StateSlot::Gpr(1), count, Width::X64),
+        ];
+        let step_start = self.position()?;
+        self.record_string_statepoint(step_start, false, &before_progress)?;
+        jit!(self.writer();
+            add X(next_address.index()), X(address.index()), bytes;
+            sub X(next_count.index()), X(count.index()), bytes
+        )?;
+        let fault = self.position()?;
+        emit_store(self)?;
         self.record_string_memory(
             fault,
             MemoryAccessKind::Store,
-            wide,
+            store_access,
             false,
             None,
+            &before_progress,
+        )?;
+        let commit_addr = self.position()?;
+        self.record_string_statepoint(
+            commit_addr,
+            false,
             &[
-                (StateSlot::Gpr(7), address, Width::X64),
-                (StateSlot::Gpr(1), count, Width::X64),
+                (StateSlot::Gpr(7), next_address, Width::X64),
+                (StateSlot::Gpr(1), next_count, Width::X64),
             ],
         )?;
-        jit!(self.writer();
-            add X(address.index()), X(address.index()), 8_i64;
-            sub X(count.index()), X(count.index()), 8_i64;
-            lsr X(step.index()), X(count.index()), 3_i64
+        jit!(self.writer(); mov X(address.index()), X(next_address.index()))?;
+        let commit_count = self.position()?;
+        self.record_string_statepoint(
+            commit_count,
+            false,
+            &[
+                (StateSlot::Gpr(7), address, Width::X64),
+                (StateSlot::Gpr(1), next_count, Width::X64),
+            ],
         )?;
-        let more = self.writer().pos();
-        jit!(self.writer(); cbnz X(step.index()), 0_i64; mov X(step.index()), 1_i64)?;
-        patch_relocation(self.writer(), more, loop_start, BranchRelocKind::Cbz19)?;
-        let done = self.writer().pos();
-        jit!(self.writer(); cbz X(count.index()), 0_i64)?;
-        let scalar = self.writer().pos();
-        patch_relocation(self.writer(), backward, scalar, BranchRelocKind::Tbz14)?;
-        for branch in [unaligned, short] {
-            patch_relocation(self.writer(), branch, scalar, BranchRelocKind::Cbz19)?;
-        }
-        self.scratch.restore(checkpoint);
-        Ok(done)
+        jit!(self.writer(); mov X(count.index()), X(next_count.index()))?;
+        let committed = self.position()?;
+        self.record_string_statepoint(committed, false, &before_progress)
     }
 
     pub(in crate::compile::lower) fn string_copy(
@@ -926,6 +1114,10 @@ impl LowerCtx<'_, '_, '_> {
         let high = self.vector_scratch.take()?;
         let page_count = self.scratch.take()?;
 
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
+        let small = self.writer().pos();
+        jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
+
         jit!(self.writer(); sub X(copy.value.index()), X(copy.destination.index()), X(copy.source.index()))?;
         let positive_distance = self.writer().pos();
         self.writer()
@@ -952,16 +1144,18 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer();
             and X(copy.value.index()), X(copy.source.index()), #page_mask;
             and X(page_count.index()), X(copy.destination.index()), #page_mask;
-            cmp X(copy.value.index()), X(page_count.index());
-            csel X(copy.value.index()), X(copy.value.index()), X(page_count.index()), hi
+            sub X(page_count.index()), X(copy.value.index()), X(page_count.index());
+            and X(page_count.index()), X(page_count.index()), X(page_count.index()), asr #63;
+            sub X(copy.value.index()), X(copy.value.index()), X(page_count.index())
         )?;
         emit_constant(self.writer(), Width::X64, page_count, page_size as i64)?;
         jit!(self.writer();
             sub X(page_count.index()), X(page_count.index()), X(copy.value.index());
             lsr X(page_count.index()), X(page_count.index()), 6_i64;
             lsr X(copy.value.index()), X(copy.count.index()), 6_i64;
-            cmp X(page_count.index()), X(copy.value.index());
-            csel X(page_count.index()), X(page_count.index()), X(copy.value.index()), lo
+            sub X(page_count.index()), X(page_count.index()), X(copy.value.index());
+            and X(page_count.index()), X(page_count.index()), X(page_count.index()), asr #63;
+            add X(page_count.index()), X(copy.value.index()), X(page_count.index())
         )?;
         let page_tail = self.writer().pos();
         jit!(self.writer(); cbz X(page_count.index()), 0_i64)?;
@@ -1020,6 +1214,7 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(self.writer(), retry_fast, fast, BranchRelocKind::Cbz19)?;
 
         let scalar_loop = self.writer().pos();
+        patch_relocation(self.writer(), small, scalar_loop, BranchRelocKind::Cbz19)?;
         patch_relocation(self.writer(), overlap, scalar_loop, BranchRelocKind::Cbz19)?;
         self.emit_copy_element(copy, false)?;
         let repeat_scalar = self.writer().pos();
