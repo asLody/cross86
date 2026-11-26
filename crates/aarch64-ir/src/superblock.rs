@@ -633,6 +633,7 @@ impl Value {
     const OPCODE_FLAGS: u32 = Self::IMMEDIATE | Self::GUEST_ADDRESS | Self::I32_VIEW;
 
     #[must_use]
+    #[inline(always)]
     pub(crate) const fn opcode_flags(opcode: Opcode, result: u16, ty: Type) -> u32 {
         if result != 0 {
             return 0;
@@ -665,6 +666,7 @@ impl Value {
     }
 
     #[must_use]
+    #[inline(always)]
     pub(crate) const fn for_opcode(inst: InstId, result: u16, ty: Type, opcode: Opcode) -> Self {
         assert!(result as u32 <= Self::RESULT_MASK);
         Self {

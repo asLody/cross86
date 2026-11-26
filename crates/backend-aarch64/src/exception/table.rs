@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use runtime::code::CodeHeapPlatform;
 use runtime::context::GuestContext;
-use runtime::sync::SpinMutex;
+use runtime::sync::ParkingMutex;
 
 use crate::compile::atomic::AtomicSlowPath;
 use crate::compile::tso::TsoPatch;
@@ -46,7 +46,7 @@ pub(crate) struct ExceptionMetadata {
 pub(crate) struct ExceptionTable {
     platform: CodeHeapPlatform,
     buckets: Box<[AtomicPtr<PageEntry>]>,
-    owned: SpinMutex<OwnedTable>,
+    owned: ParkingMutex<OwnedTable>,
 }
 
 impl ExceptionTable {
@@ -56,7 +56,7 @@ impl ExceptionTable {
         Self {
             platform,
             buckets: buckets.into_boxed_slice(),
-            owned: SpinMutex::new(OwnedTable::default()),
+            owned: ParkingMutex::new(OwnedTable::default()),
         }
     }
 
@@ -95,7 +95,7 @@ impl ExceptionTable {
 
     fn publish_tail(
         &self,
-        mut owned: runtime::sync::SpinMutexGuard<'_, OwnedTable>,
+        mut owned: runtime::sync::ParkingMutexGuard<'_, OwnedTable>,
         host_entry: u64,
         tail: RecoveryTail,
         atomic_slow_paths: &[AtomicSlowPath],

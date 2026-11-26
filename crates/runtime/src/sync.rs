@@ -177,6 +177,11 @@ impl<T> ParkingMutex<T> {
             spins -= 1;
         }
     }
+
+    #[inline]
+    pub unsafe fn force_unlock_after_fork(&self) {
+        self.state.store(PARKING_UNLOCKED, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]

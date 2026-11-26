@@ -99,9 +99,16 @@ impl OperandInfo {
                     .ok_or(CompileError::InvalidInstruction(inst))?;
                 let result_count = instruction.result_count();
                 let result_start = instruction.result_start() as usize;
-                for result in 0..result_count {
-                    let value = representatives[result_start + usize::from(result)];
-                    info.first_next[value.index()] = value_state[value.index()].1;
+                if result_count == 1 {
+                    let value = representatives[result_start];
+                    let idx = value.index();
+                    info.first_next[idx] = value_state[idx].1;
+                } else if result_count != 0 {
+                    for result in 0..result_count {
+                        let value = representatives[result_start + usize::from(result)];
+                        let idx = value.index();
+                        info.first_next[idx] = value_state[idx].1;
+                    }
                 }
                 let mut operands =
                     InstructionOperands::new(&mut info.allocations, &mut value_state);
@@ -214,96 +221,45 @@ impl OperandInfo {
                         }
                     }
                 }
-                for result in 0..result_count {
-                    let value_index = result_start + usize::from(result);
-                    let Some(preferred) = info.preferences[value_index] else {
-                        continue;
-                    };
-                    let value = ValueId::from_index(value_index)
-                        .ok_or(CompileError::InvalidInstruction(inst))?;
-                    let inherited =
-                        inherited_preference
-                            .take()
-                            .is_some_and(|(producer, input, register)| {
-                                producer == inst && input == value && register == preferred
-                            });
-                    let vector_home = matches!(preferred, StaticRegister::Vector(_));
-                    let later = next_static(&next_gpr, &next_vector, preferred);
-                    let later_same_vector_home = vector_home
-                        && later.is_some_and(|next| {
-                            next != value
-                                && info.preferences.get(next.index()).copied().flatten()
-                                    == Some(preferred)
-                        });
-                    if later.is_some_and(|next| next != value)
-                        && !inherited
-                        && !later_same_vector_home
-                    {
-                        info.preferences[value.index()] = None;
-                        continue;
+                if result_count == 1 {
+                    if let Some(preferred) = info.preferences[result_start] {
+                        propagate_result_preference(
+                            superblock,
+                            representatives,
+                            instructions,
+                            instruction_index,
+                            inst,
+                            *instruction,
+                            0,
+                            result_start,
+                            preferred,
+                            &next_gpr,
+                            &next_vector,
+                            &mut info.preferences,
+                            &mut inherited_preference,
+                        )?;
                     }
-                    // GPR chains stay one hop. Vector chains continue: AESENC
-                    // is AESE+AESMC+XOR under one guest IP, and each step
-                    // must claim the xmm SRA home.
-                    if (!vector_home && inherited)
-                        || instruction.result_count() != 1
-                        || instruction.properties().contains(OpProperties::MAY_FAULT)
-                    {
-                        continue;
+                } else if result_count != 0 {
+                    for result in 0..result_count {
+                        let value_index = result_start + usize::from(result);
+                        if let Some(preferred) = info.preferences[value_index] {
+                            propagate_result_preference(
+                                superblock,
+                                representatives,
+                                instructions,
+                                instruction_index,
+                                inst,
+                                *instruction,
+                                result,
+                                value_index,
+                                preferred,
+                                &next_gpr,
+                                &next_vector,
+                                &mut info.preferences,
+                                &mut inherited_preference,
+                            )?;
+                        }
                     }
-                    let producer = if vector_home {
-                        previous_real_instruction(superblock, instructions, instruction_index)
-                    } else {
-                        instruction_index
-                            .checked_sub(1)
-                            .map(|index| instructions[index])
-                    };
-                    let Some(producer) = producer else {
-                        continue;
-                    };
-                    let Some(operand) = instruction.opcode().coalesced_operand(result) else {
-                        continue;
-                    };
-                    if instruction.opcode().late_uses() & (1_u16 << operand) != 0 {
-                        continue;
-                    }
-                    let Some(input) = superblock
-                        .operands(inst)
-                        .and_then(|operands| operands.get(operand as usize))
-                        .copied()
-                        .map(|value| representatives[value.index()])
-                    else {
-                        continue;
-                    };
-                    let Some(ValueDef::Instruction {
-                        inst: input_inst,
-                        result: 0,
-                    }) = superblock.value(input).map(|value| value.definition())
-                    else {
-                        continue;
-                    };
-                    let Some(producer_instruction) = superblock.instruction(producer) else {
-                        continue;
-                    };
-                    let boolean_truncate = instruction.opcode() == Opcode::Truncate
-                        && producer_instruction.opcode() == Opcode::NzcvSelect;
-                    if input_inst != producer
-                        || producer_instruction.result_count() != 1
-                        || producer_instruction
-                            .properties()
-                            .contains(OpProperties::MAY_FAULT)
-                        || instruction.source().is_none()
-                        || producer_instruction.source().is_none()
-                        || (!vector_home
-                            && instruction.source() == producer_instruction.source()
-                            && !boolean_truncate)
-                        || info.preferences[input.index()]
-                            .is_some_and(|register| register != preferred)
-                    {
-                        continue;
-                    }
-                    info.preferences[input.index()] = Some(preferred);
-                    inherited_preference = Some((producer, input, preferred));
                 }
             }
             let live_in_start =
@@ -346,6 +302,100 @@ impl OperandInfo {
         pool.give_block_ranges(value_state);
         Ok(info)
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn propagate_result_preference(
+    superblock: &SuperBlock,
+    representatives: &[ValueId],
+    instructions: &[aarch64_ir::InstId],
+    instruction_index: usize,
+    inst: aarch64_ir::InstId,
+    instruction: aarch64_ir::Instruction,
+    result: u8,
+    value_index: usize,
+    preferred: StaticRegister,
+    next_gpr: &[Option<ValueId>; 32],
+    next_vector: &[Option<ValueId>; 32],
+    preferences: &mut [Option<StaticRegister>],
+    inherited_preference: &mut Option<(aarch64_ir::InstId, ValueId, StaticRegister)>,
+) -> Result<(), CompileError> {
+    let value = ValueId::from_index(value_index).ok_or(CompileError::InvalidInstruction(inst))?;
+    let inherited = inherited_preference
+        .take()
+        .is_some_and(|(producer, input, register)| {
+            producer == inst && input == value && register == preferred
+        });
+    let vector_home = matches!(preferred, StaticRegister::Vector(_));
+    let later = next_static(next_gpr, next_vector, preferred);
+    let later_same_vector_home = vector_home
+        && later.is_some_and(|next| {
+            next != value && preferences.get(next.index()).copied().flatten() == Some(preferred)
+        });
+    if later.is_some_and(|next| next != value) && !inherited && !later_same_vector_home {
+        preferences[value.index()] = None;
+        return Ok(());
+    }
+    if (!vector_home && inherited)
+        || instruction.result_count() != 1
+        || instruction.properties().contains(OpProperties::MAY_FAULT)
+    {
+        return Ok(());
+    }
+    let producer = if vector_home {
+        previous_real_instruction(superblock, instructions, instruction_index)
+    } else {
+        instruction_index
+            .checked_sub(1)
+            .map(|index| instructions[index])
+    };
+    let Some(producer) = producer else {
+        return Ok(());
+    };
+    let Some(operand) = instruction.opcode().coalesced_operand(result) else {
+        return Ok(());
+    };
+    if instruction.opcode().late_uses() & (1_u16 << operand) != 0 {
+        return Ok(());
+    }
+    let Some(input) = superblock
+        .instruction_operands(&instruction)
+        .and_then(|operands| operands.get(operand as usize))
+        .copied()
+        .map(|value| representatives[value.index()])
+    else {
+        return Ok(());
+    };
+    let Some(ValueDef::Instruction {
+        inst: input_inst,
+        result: 0,
+    }) = superblock.value(input).map(|value| value.definition())
+    else {
+        return Ok(());
+    };
+    let Some(producer_instruction) = superblock.instruction(producer) else {
+        return Ok(());
+    };
+    let boolean_truncate = instruction.opcode() == Opcode::Truncate
+        && producer_instruction.opcode() == Opcode::NzcvSelect;
+    if input_inst != producer
+        || producer_instruction.result_count() != 1
+        || producer_instruction
+            .properties()
+            .contains(OpProperties::MAY_FAULT)
+        || instruction.source().is_none()
+        || producer_instruction.source().is_none()
+        || (!vector_home
+            && instruction.source() == producer_instruction.source()
+            && !boolean_truncate)
+        || preferences[input.index()].is_some_and(|register| register != preferred)
+    {
+        return Ok(());
+    }
+    preferences[input.index()] = Some(preferred);
+    *inherited_preference = Some((producer, input, preferred));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1233,13 +1233,13 @@ fn results_unused(superblock: &SuperBlock, inst: InstId) -> bool {
 #[inline]
 fn results_unused_instruction(superblock: &SuperBlock, instruction: crate::Instruction) -> bool {
     let count = instruction.result_count() as usize;
-    if count == 0 {
-        return true;
-    }
     let start = instruction.result_start() as usize;
     let values = superblock.values.as_slice();
     if count == 1 {
         return values.get(start).is_some_and(|result| result.use_count() == 0);
+    }
+    if count == 0 {
+        return true;
     }
     let Some(end) = start.checked_add(count) else {
         return false;

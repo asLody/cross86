@@ -463,6 +463,7 @@ impl GuestMemoryMap {
             .unwrap_or(self.mmap_cursor);
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn guest_mode(&self) -> GuestMode {
         self.guest_mode

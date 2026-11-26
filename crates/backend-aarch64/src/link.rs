@@ -8,7 +8,7 @@ use runtime::code::{
     patch_code_words,
 };
 use runtime::execution::{ExitTag, LinkExit};
-use runtime::sync::SpinMutex;
+use runtime::sync::ParkingMutex;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingLink {
@@ -47,7 +47,7 @@ impl LinkSite {
 
 #[derive(Debug)]
 pub(crate) struct LinkIndex {
-    table: SpinMutex<LinkTable>,
+    table: ParkingMutex<LinkTable>,
     platform: CodeHeapPlatform,
 }
 
@@ -191,7 +191,7 @@ impl LinkTable {
 impl LinkIndex {
     pub(crate) fn new(platform: CodeHeapPlatform) -> Self {
         Self {
-            table: SpinMutex::new(LinkTable::default()),
+            table: ParkingMutex::new(LinkTable::default()),
             platform,
         }
     }

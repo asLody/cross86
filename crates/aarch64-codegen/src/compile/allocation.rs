@@ -1535,16 +1535,11 @@ fn previous_real_instruction(
     None
 }
 
+#[inline]
 fn is_immediate(superblock: &SuperBlock, value: ValueId) -> bool {
-    let Some(record) = superblock.value(value) else {
-        return false;
-    };
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return false;
-    };
     superblock
-        .instruction(inst)
-        .is_some_and(|instruction| instruction.opcode() == Opcode::Immediate)
+        .value(value)
+        .is_some_and(|record| record.is_immediate())
 }
 
 #[cfg(test)]

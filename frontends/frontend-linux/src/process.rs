@@ -8,7 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp;
 use core::sync::atomic::{AtomicU64, Ordering};
-use runtime::sync::SpinMutex;
+use runtime::sync::ParkingMutex;
 
 use runtime::compile::{CodeImage, CodeSource};
 use runtime::memory::{ExecutableRange, GuestRange, MemoryPerms};
@@ -38,8 +38,10 @@ const RLIMIT_AS_RESOURCE: u32 = 9;
 
 #[derive(Clone, Debug)]
 pub struct LinuxProcess {
-    inner: Arc<SpinMutex<LinuxProcessInner>>,
+    inner: Arc<ParkingMutex<LinuxProcessInner>>,
     debug_interrupt_epoch: Arc<AtomicU64>,
+    guest_mode: GuestMode,
+    host_page_size: u64,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -168,9 +170,12 @@ impl LinuxProcess {
             memory
         };
 
+        let host_page_size = memory.host_page_size();
         Self {
             debug_interrupt_epoch: Arc::new(AtomicU64::new(0)),
-            inner: Arc::new(SpinMutex::new(LinuxProcessInner {
+            guest_mode,
+            host_page_size,
+            inner: Arc::new(ParkingMutex::new(LinuxProcessInner {
                 main_image: None,
                 interpreter: None,
                 program_path: None,
@@ -219,13 +224,15 @@ impl LinuxProcess {
     }
 
     #[must_use]
+    #[inline]
     pub fn guest_mode(&self) -> GuestMode {
-        self.inner.lock().memory.guest_mode()
+        self.guest_mode
     }
 
     #[must_use]
+    #[inline]
     pub fn host_page_size(&self) -> u64 {
-        self.inner.lock().memory.host_page_size()
+        self.host_page_size
     }
 
     #[must_use]
