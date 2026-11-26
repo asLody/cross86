@@ -2,7 +2,9 @@
 #![cfg(all(target_arch = "aarch64", target_os = "linux"))]
 
 use aarch64_asm::CodeWriter;
-use aarch64_codegen::{CallClobbers, RegisterSet, emit_preserving_call_stub};
+use aarch64_codegen::{
+    CallClobbers, RegisterSet, emit_preserving_call_stub, emit_preserving_gpr_call_stub,
+};
 use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 
@@ -111,6 +113,68 @@ fn helper_calls_restore_float_control_status_and_integer_flags() {
                     assert_eq!(actual_nzcv & 0xf000_0000, nzcv);
                 }
             }
+        }
+        assert_eq!(unsafe { munmap(code, 4096) }, 0);
+    }
+}
+
+unsafe extern "C" {
+    fn test_gpr_helper_clobber_gprs_and_nzcv();
+}
+
+global_asm!(
+    ".global test_gpr_helper_clobber_gprs_and_nzcv",
+    "test_gpr_helper_clobber_gprs_and_nzcv:",
+    "mov x3, #0x1234",
+    "mov x9, #0x5678",
+    "adds x0, x0, x1",
+    "ret",
+);
+
+#[test]
+fn gpr_helper_calls_preserve_gprs_and_integer_flags() {
+    for full_frame in [false, true] {
+        let gprs = RegisterSet::from_bits(if full_frame { 0x7ffb_ffff } else { 0 })
+            .unwrap_or_else(|| unreachable!());
+        let mut words = [0_u32; 128];
+        let count = {
+            let mut writer = CodeWriter::new(&mut words);
+            emit_preserving_gpr_call_stub(&mut writer, gprs)
+                .unwrap_or_else(|error| panic!("{error:?}"));
+            writer.pos()
+        };
+        let code = unsafe { mmap(core::ptr::null_mut(), 4096, 7, 0x22, -1, 0) };
+        assert_ne!(code as usize, usize::MAX);
+        unsafe {
+            core::ptr::copy_nonoverlapping(words.as_ptr(), code.cast::<u32>(), count);
+            __clear_cache(code, code.cast::<u8>().add(count * 4).cast());
+        }
+        for flags in 0_u64..16 {
+            let nzcv = flags << 28;
+            let (out_x3, out_x9, actual_nzcv): (u64, u64, u64);
+            unsafe {
+                asm!(
+                    "mov x3, #0xdead",
+                    "mov x9, #0xbeef",
+                    "msr nzcv, x22",
+                    "blr x23",
+                    "mrs x26, nzcv",
+                    in("x0") u64::MAX,
+                    in("x1") 1_u64,
+                    in("x2") test_gpr_helper_clobber_gprs_and_nzcv as *const (),
+                    in("x22") nzcv,
+                    in("x23") code,
+                    lateout("x3") out_x3,
+                    lateout("x9") out_x9,
+                    lateout("x26") actual_nzcv,
+                    clobber_abi("C"),
+                );
+            }
+            if full_frame {
+                assert_eq!(out_x3, 0xdead);
+                assert_eq!(out_x9, 0xbeef);
+            }
+            assert_eq!(actual_nzcv & 0xf000_0000, nzcv);
         }
         assert_eq!(unsafe { munmap(code, 4096) }, 0);
     }

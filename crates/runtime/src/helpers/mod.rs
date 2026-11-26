@@ -707,8 +707,12 @@ mod tests {
         assert_eq!(HelperTableLayout::XSAVE, offset_of!(HelperTable, xsave));
         assert_eq!(HelperTableLayout::XRSTOR, offset_of!(HelperTable, xrstor));
         assert_eq!(
+            HelperTableLayout::X87_FAST_OP,
+            offset_of!(HelperTable, x87_fast_op)
+        );
+        assert_eq!(
             core::mem::size_of::<HelperTable>(),
-            13 * core::mem::size_of::<usize>()
+            14 * core::mem::size_of::<usize>()
         );
         assert_eq!(
             core::mem::align_of::<HelperTable>(),

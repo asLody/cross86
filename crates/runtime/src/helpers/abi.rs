@@ -5,8 +5,9 @@ use crate::context::GuestContext;
 
 use super::{
     cross86_atomic_op, cross86_cpuid_noop, cross86_environment_call_noop, cross86_idiv128,
-    cross86_rdrand_fallback, cross86_sse_estimate, cross86_udiv128, cross86_x87_fxrstor_legacy,
-    cross86_x87_fxsave_legacy, cross86_x87_op, cross86_xrstor, cross86_xsave,
+    cross86_rdrand_fallback, cross86_sse_estimate, cross86_udiv128, cross86_x87_fast_op,
+    cross86_x87_fxrstor_legacy, cross86_x87_fxsave_legacy, cross86_x87_op, cross86_xrstor,
+    cross86_xsave,
 };
 
 /// CPUID result for a single leaf/subleaf query.
@@ -38,6 +39,7 @@ pub struct HelperTable {
     pub x87_fxrstor_legacy: unsafe extern "C" fn(*mut GuestContext, u64),
     pub xsave: unsafe extern "C" fn(*mut GuestContext, u64),
     pub xrstor: unsafe extern "C" fn(*mut GuestContext, u64),
+    pub x87_fast_op: unsafe extern "C" fn(*mut GuestContext, u64),
 }
 
 /// Pair-of-u64 helper result, returned in x0/x1 on AArch64.
@@ -86,6 +88,7 @@ impl Default for HelperTable {
             x87_fxrstor_legacy: cross86_x87_fxrstor_legacy,
             xsave: cross86_xsave,
             xrstor: cross86_xrstor,
+            x87_fast_op: cross86_x87_fast_op,
         }
     }
 }
@@ -107,4 +110,5 @@ impl HelperTableLayout {
     pub const X87_FXRSTOR_LEGACY: usize = offset_of!(HelperTable, x87_fxrstor_legacy);
     pub const XSAVE: usize = offset_of!(HelperTable, xsave);
     pub const XRSTOR: usize = offset_of!(HelperTable, xrstor);
+    pub const X87_FAST_OP: usize = offset_of!(HelperTable, x87_fast_op);
 }

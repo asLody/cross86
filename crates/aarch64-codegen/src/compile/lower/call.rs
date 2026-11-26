@@ -170,6 +170,24 @@ pub(super) fn emit_context_helper<const N: usize>(
     helper: HelperBinding,
     arguments: [Option<ContextHelperArgument>; N],
 ) -> Result<(), CompileError> {
+    emit_context_helper_with_free_gprs(
+        writer,
+        call_clobbers,
+        RegisterSet::EMPTY,
+        state,
+        helper,
+        arguments,
+    )
+}
+
+pub(super) fn emit_context_helper_with_free_gprs<const N: usize>(
+    writer: &mut CodeWriter<'_>,
+    call_clobbers: CallClobbers,
+    free_gprs: RegisterSet<GprClass>,
+    state: Gpr,
+    helper: HelperBinding,
+    arguments: [Option<ContextHelperArgument>; N],
+) -> Result<(), CompileError> {
     for (index, argument) in arguments.into_iter().enumerate() {
         let Some(argument) = argument else {
             continue;
@@ -197,6 +215,38 @@ pub(super) fn emit_context_helper<const N: usize>(
     let entry_offset = i64::from(helper.entry().get());
     let operation =
         i64::try_from(helper.argument()).map_err(|_| CompileError::InvalidStateRegisters)?;
+    if let Some(direct_jit_entry) = helper.direct_jit_entry() {
+        let direct_offset = direct_jit_entry.get();
+        if direct_offset % 8 != 0 {
+            return Err(CompileError::InvalidStateRegisters);
+        }
+        let x16 = Gpr::new(16).unwrap_or_else(|| unreachable!("x16 is an AArch64 GPR"));
+        let x30 = Gpr::new(30).unwrap_or_else(|| unreachable!("x30 is an AArch64 GPR"));
+        if state.index() == 28 {
+            let scratch_ready = free_gprs.contains(x16) && free_gprs.contains(x30);
+            if !scratch_ready {
+                writer.emit_word(enc::stp_pre(1, 16, 30, 31, -2))?;
+            }
+            jit!(writer; mov X(16), #operation)?;
+            writer.emit_word(enc::ldr_uoff(1, 30, 28, direct_offset / 8))?;
+            writer.emit_word(enc::blr(30))?;
+            if !scratch_ready {
+                writer.emit_word(enc::ldp_post(1, 16, 30, 31, 2))?;
+            }
+            return Ok(());
+        }
+        writer.emit_word(enc::stp_pre(1, 16, 28, 31, -4))?;
+        writer.emit_word(enc::str_uoff(1, 30, 31, 2))?;
+        jit!(writer;
+            mov X(28), X(state.index());
+            mov X(16), #operation
+        )?;
+        writer.emit_word(enc::ldr_uoff(1, 30, 28, direct_offset / 8))?;
+        writer.emit_word(enc::blr(30))?;
+        writer.emit_word(enc::ldr_uoff(1, 30, 31, 2))?;
+        writer.emit_word(enc::ldp_post(1, 16, 28, 31, 4))?;
+        return Ok(());
+    }
     if let Some(preserving_entry) = helper.preserving_entry() {
         let preserving_entry = preserving_entry.get();
         if preserving_entry % 8 != 0 {
@@ -356,6 +406,35 @@ pub(crate) fn emit_preserving_stub(
     let clobbers = CallClobbers::new(clobbers.gprs.difference(arguments), clobbers.vectors);
     let frame = CallFrame::open(writer, clobbers)?;
     frame.invoke(writer, 2, &[])?;
+    writer.emit_word(enc::ret(30))?;
+    Ok(())
+}
+
+pub(crate) fn emit_preserving_gpr_stub(
+    writer: &mut CodeWriter<'_>,
+    gprs: RegisterSet<GprClass>,
+) -> Result<(), CompileError> {
+    let arguments = [0_u8, 1, 2]
+        .into_iter()
+        .filter_map(Gpr::new)
+        .fold(crate::RegisterSet::EMPTY, |set, register| {
+            set.with(register)
+        });
+    let link = Gpr::new(30).unwrap_or_else(|| unreachable!("x30 is an AArch64 GPR"));
+    let gprs = gprs.difference(arguments).with(link);
+    let nzcv_offset = gprs.len() * 8;
+    let frame_size = align(nzcv_offset + 8, 16);
+    debug_assert!(frame_size <= 4_095);
+
+    writer.emit_word(enc::sub_imm(1, 31, 31, frame_size, 0))?;
+    save_gprs(writer, gprs)?;
+    writer.emit_word(enc::mrs(30, NZCV))?;
+    writer.emit_word(enc::str_uoff(1, 30, 31, nzcv_offset / 8))?;
+    writer.emit_word(enc::blr(2))?;
+    writer.emit_word(enc::ldr_uoff(1, 30, 31, nzcv_offset / 8))?;
+    writer.emit_word(enc::msr(NZCV, 30))?;
+    restore_gprs(writer, gprs, 0)?;
+    writer.emit_word(enc::add_imm(1, 31, 31, frame_size, 0))?;
     writer.emit_word(enc::ret(30))?;
     Ok(())
 }

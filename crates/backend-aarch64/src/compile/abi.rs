@@ -4,7 +4,7 @@ use aarch64_asm::{AssembleError, CodeWriter, enc, jit};
 use aarch64_codegen::{
     Aarch64Features, CallClobbers, CompileConfig, CompiledCode, CompiledCodeParts, CompiledExit,
     CompiledExitTarget, CompiledTsoPatch, Gpr, GprClass, GuestAddressSlot, RegisterBank,
-    RegisterSet, VectorClass, emit_preserving_call_stub,
+    RegisterSet, VectorClass, emit_preserving_call_stub, emit_preserving_gpr_call_stub,
 };
 use aarch64_ir::{
     ExitReason, LegacyStateFormat as IrLegacyStateFormat, Signedness, SyscallAbi, TrapKind,
@@ -987,6 +987,7 @@ pub(crate) struct RuntimeStubs {
     return_offset: u32,
     recovery_offset: u32,
     helper_call_offset: u32,
+    gpr_helper_call_offset: u32,
 }
 
 impl RuntimeStubs {
@@ -1142,14 +1143,23 @@ impl RuntimeStubs {
                     .unwrap_or_else(|_| unreachable!("shared code is small")),
             );
         }
+        let helper_call_clobber_set = helper_call_clobbers();
         let helper_call_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         let mut helper_call = [0_u32; 256];
         let mut writer = CodeWriter::new(&mut helper_call);
-        emit_preserving_call_stub(&mut writer, helper_call_clobbers())
+        emit_preserving_call_stub(&mut writer, helper_call_clobber_set)
             .unwrap_or_else(|_| unreachable!("helper call stub is encodable"));
         let helper_call_words = writer.pos();
         words.extend_from_slice(&helper_call[..helper_call_words]);
+        let gpr_helper_call_offset =
+            byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
+        let mut gpr_helper_call = [0_u32; 128];
+        let mut gpr_writer = CodeWriter::new(&mut gpr_helper_call);
+        emit_preserving_gpr_call_stub(&mut gpr_writer, helper_call_clobber_set.gprs())
+            .unwrap_or_else(|_| unreachable!("GPR helper call stub is encodable"));
+        let gpr_helper_call_words = gpr_writer.pos();
+        words.extend_from_slice(&gpr_helper_call[..gpr_helper_call_words]);
         Self {
             words,
             dispatch_offset,
@@ -1169,6 +1179,7 @@ impl RuntimeStubs {
             return_offset,
             recovery_offset,
             helper_call_offset,
+            gpr_helper_call_offset,
         }
     }
 
@@ -1240,6 +1251,11 @@ impl RuntimeStubs {
     #[inline]
     pub(crate) const fn helper_call_entry(&self, base: u64) -> u64 {
         base + self.helper_call_offset as u64
+    }
+
+    #[inline]
+    pub(crate) const fn gpr_helper_call_entry(&self, base: u64) -> u64 {
+        base + self.gpr_helper_call_offset as u64
     }
 }
 

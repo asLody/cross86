@@ -8,8 +8,21 @@ fn main() {
     let src_dir = format!("{vendor}/src");
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/arm64");
     println!("cargo:rerun-if-changed={vendor}");
     println!("cargo:rerun-if-changed=src/x87_softfloat_shim.c");
+    println!("cargo:rerun-if-env-changed=CROSS86_BUILD_C_SF_REF");
+    println!("cargo::rustc-check-cfg=cfg(cross86_c_sf_ref)");
+
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let is_arm64 = target_arch == "aarch64" || target_arch == "arm64ec";
+    let build_c_ref = std::env::var_os("CROSS86_BUILD_C_SF_REF").is_some();
+
+    // AArch64 and ARM64EC use pure ARM64 assembly via core::arch::global_asm!,
+    // avoiding external C toolchain dependencies (including on Windows ARM64EC).
+    if is_arm64 && !build_c_ref {
+        return;
+    }
 
     let mut build = cc::Build::new();
     build
@@ -19,6 +32,24 @@ fn main() {
         .include(&src_dir)
         .flag("-DCROSS86_SOFTFLOAT_ATTR=")
         .file("src/x87_softfloat_shim.c");
+
+    if is_arm64 && build_c_ref {
+        println!("cargo:rustc-cfg=cross86_c_sf_ref");
+        for sym in [
+            "fsqrt_f64",
+            "fsqrt_ext80",
+            "frndint_f64",
+            "frndint_ext80",
+            "fist_f64",
+            "fist_ext80",
+            "store_f64_from_ext80",
+            "store_f32_from_f64",
+            "store_f32_from_ext80",
+            "load_i64_to_f64",
+        ] {
+            build.flag(format!("-Dcross86_sf_{sym}=cross86_c_ref_sf_{sym}"));
+        }
+    }
 
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("apple-darwin") {

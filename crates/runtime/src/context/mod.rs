@@ -73,6 +73,10 @@ pub struct BackendState {
     /// The three arguments and the target of the running native leaf, for calling
     /// it again through the full native exit after a fault.
     pub native_leaf_args: [u64; 4],
+    /// Shared GPR-only helper call stub entry for helpers that preserve SIMD/FP state.
+    pub gpr_helper_call_entry: u64,
+    /// Direct `JIT_ABI`-native entry point (`x28 = ctx`, `w16 = sub`) for hot x87 ops.
+    pub x87_jit_fast_entry: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -563,6 +567,10 @@ impl GuestContextLayout {
     pub const BACKEND: usize = offset_of!(GuestContext, backend);
     pub const JIT_HELPER_CALL_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, helper_call_entry);
+    pub const JIT_GPR_HELPER_CALL_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, gpr_helper_call_entry);
+    pub const JIT_X87_FAST_ENTRY: usize =
+        Self::BACKEND + offset_of!(BackendState, x87_jit_fast_entry);
     pub const JIT_NATIVE_LEAF_RETURN_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
     pub const JIT_NATIVE_JUMP_ENTRY: usize =

@@ -461,11 +461,55 @@ unsafe fn x87_fxch_invalid(ctx: *mut GuestContext, i: u8) {
     unsafe { x87_raise_invalid_stack_fault(ctx) };
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+unsafe extern "C" {
+    /// ARM64 x87 helper entry point (handles hot ops in zero-stack pure-GPR assembly,
+    /// tail-calling `cross86_x87_op_slow` for transcendentals and legacy env ops).
+    pub fn cross86_x87_op(ctx: *mut GuestContext, sub: u64);
+
+    /// Pure-GPR ARM64 fast path for hot x87 sub-operations.
+    ///
+    /// Preserves all SIMD/FP registers (`v0..v31`) and `FPCR`/`FPSR`.
+    pub fn cross86_x87_fast_op(ctx: *mut GuestContext, sub: u64);
+
+    /// Direct `JIT_ABI`-native entry point (`x28 = ctx`, `w16 = sub`, `x30 = lr`).
+    ///
+    /// Preserves all `JIT_ABI` registers (`x0..x15, x17..x29`, `v0..v31`), `NZCV`,
+    /// `FPCR`, and `FPSR`.
+    pub fn cross86_x87_jit_fast_op();
+}
+
+/// Pure-GPR entry point for hot x87 sub-operations (falls back to `cross86_x87_op` on non-ARM64).
+///
 /// # Safety
 ///
 /// `ctx` must point to a valid, aligned `GuestContext`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+pub unsafe extern "C" fn cross86_x87_fast_op(ctx: *mut GuestContext, sub: u64) {
+    unsafe { cross86_x87_op(ctx, sub) };
+}
+
+/// Placeholder symbol on non-ARM64 hosts so `backend-aarch64` cross-checks cleanly.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+pub unsafe extern "C" fn cross86_x87_jit_fast_op() {}
+
+/// # Safety
+///
+/// `ctx` must point to a valid, aligned `GuestContext`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
+    unsafe { cross86_x87_op_slow(ctx, sub) };
+}
+
+/// # Safety
+///
+/// `ctx` must point to a valid, aligned `GuestContext`.
+#[cfg_attr(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    unsafe(no_mangle)
+)]
+pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
     match sub {
         x87_sub::FSIN => {
             if !unsafe { x87_tag_present(ctx, 0) } {

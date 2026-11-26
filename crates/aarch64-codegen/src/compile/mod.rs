@@ -164,6 +164,7 @@ pub struct HelperBinding {
     argument: u64,
     context_arguments: [Option<StateOffset>; 3],
     preserving_entry: Option<StateOffset>,
+    direct_jit_entry: Option<StateOffset>,
 }
 
 /// Runtime helper and state slot used when native random instructions are unavailable.
@@ -227,6 +228,7 @@ impl HelperBinding {
             argument,
             context_arguments: [None; 3],
             preserving_entry: None,
+            direct_jit_entry: None,
         }
     }
 
@@ -267,6 +269,17 @@ impl HelperBinding {
     pub const fn preserving_entry(self) -> Option<StateOffset> {
         self.preserving_entry
     }
+
+    #[must_use]
+    pub const fn with_direct_jit_entry(mut self, entry: StateOffset) -> Self {
+        self.direct_jit_entry = Some(entry);
+        self
+    }
+
+    #[must_use]
+    pub const fn direct_jit_entry(self) -> Option<StateOffset> {
+        self.direct_jit_entry
+    }
 }
 
 impl RandomFallbackBinding {
@@ -291,6 +304,13 @@ pub fn emit_preserving_call_stub(
     clobbers: CallClobbers,
 ) -> Result<(), CompileError> {
     lower::emit_preserving_stub(writer, clobbers)
+}
+
+pub fn emit_preserving_gpr_call_stub(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    gprs: RegisterSet<GprClass>,
+) -> Result<(), CompileError> {
+    lower::emit_preserving_gpr_stub(writer, gprs)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -526,6 +546,11 @@ impl CallClobbers {
     #[must_use]
     pub const fn new(gprs: RegisterSet<GprClass>, vectors: RegisterSet<VectorClass>) -> Self {
         Self { gprs, vectors }
+    }
+
+    #[must_use]
+    pub const fn gprs(self) -> RegisterSet<GprClass> {
+        self.gprs
     }
 
     #[must_use]

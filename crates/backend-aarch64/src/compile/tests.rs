@@ -3092,9 +3092,17 @@ fn acqrel_rep_stosb_and_relaxed_movsb_preserve_order_and_nzcv() {
         options,
     );
     let stosb_words = stosb.code_words();
-    assert!(stosb_words.iter().any(|word| word & 0xffc0_0000 == 0xad00_0000));
+    assert!(
+        stosb_words
+            .iter()
+            .any(|word| word & 0xffc0_0000 == 0xad00_0000)
+    );
     assert!(stosb_words.iter().filter(|&&word| word == dmb_ish).count() >= 2);
-    assert!(stosb_words.iter().all(|word| word & 0x7f20_001f != 0x6b00_001f));
+    assert!(
+        stosb_words
+            .iter()
+            .all(|word| word & 0x7f20_001f != 0x6b00_001f)
+    );
 
     options.tso_mode = TsoMode::Relaxed;
     let relaxed_movsb = compile_with(
@@ -5843,12 +5851,8 @@ fn quiet_vector_mask_compares_fit_the_arm64ec_vector_scratch_budget() {
 #[test]
 fn inlined_leaf_call_records_callee_fault_and_covered_range() {
     let bytes = &[
-        0xe8, 0x0b, 0x00, 0x00, 0x00,
-        0x83, 0xc0, 0x01,
-        0xc3,
-        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-        0x8b, 0x07,
-        0xc3,
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x8b, 0x07, 0xc3,
     ];
     let output = compile_with(
         bytes,
@@ -5878,13 +5882,8 @@ fn inlined_leaf_call_records_callee_fault_and_covered_range() {
     );
 
     let aliased_rsp_bytes = &[
-        0x48, 0x89, 0xec,
-        0xe8, 0x08, 0x00, 0x00, 0x00,
-        0x83, 0xc0, 0x01,
-        0xc3,
-        0x90, 0x90, 0x90, 0x90,
-        0x8d, 0x47, 0x0a,
-        0xc3,
+        0x48, 0x89, 0xec, 0xe8, 0x08, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0xc3, 0x90, 0x90, 0x90,
+        0x90, 0x8d, 0x47, 0x0a, 0xc3,
     ];
     let aliased = compile_with(
         aliased_rsp_bytes,
@@ -5993,6 +5992,9 @@ fn inlined_leaf_call_executes_normal_and_hijacked_return_precisely() {
         context.runtime.jit_return_entry = stubs.return_entry(stub_base);
         context.runtime.jit_recovery_entry = stubs.recovery_entry(stub_base);
         context.backend.helper_call_entry = stubs.helper_call_entry(stub_base);
+        context.backend.gpr_helper_call_entry = stubs.gpr_helper_call_entry(stub_base);
+        context.backend.x87_jit_fast_entry =
+            runtime::helpers::cross86_x87_jit_fast_op as *const () as usize as u64;
         context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
         context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
         context.backend.jit_return_cache_entry = stubs.return_cache_entry(stub_base);
@@ -6008,15 +6010,8 @@ fn inlined_leaf_call_executes_normal_and_hijacked_return_precisely() {
     };
 
     let normal_code = &[
-        0xe8, 0x0b, 0x00, 0x00, 0x00,
-        0x75, 0x02,
-        0xb2, 0x77,
-        0x48, 0x01, 0xf8,
-        0xc3,
-        0x90, 0x90, 0x90,
-        0x48, 0x8b, 0x04, 0x24,
-        0x85, 0xff,
-        0xc3,
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x75, 0x02, 0xb2, 0x77, 0x48, 0x01, 0xf8, 0xc3, 0x90, 0x90,
+        0x90, 0x48, 0x8b, 0x04, 0x24, 0x85, 0xff, 0xc3,
     ];
     let (ctx, stack_top) = run_case(normal_code, 0);
     assert_eq!(ctx.gpr[0], 0x1005);
@@ -6027,13 +6022,8 @@ fn inlined_leaf_call_executes_normal_and_hijacked_return_precisely() {
     assert_eq!(ctx.runtime.exit.arg0, 0x9000);
 
     let hijacked_code = &[
-        0xe8, 0x0b, 0x00, 0x00, 0x00,
-        0xb8, 0x99, 0x00, 0x00, 0x00,
-        0xc3,
-        0x90, 0x90, 0x90, 0x90, 0x90,
-        0x48, 0xc7, 0x04, 0x24, 0x00, 0x20, 0x00, 0x00,
-        0xb8, 0x2a, 0x00, 0x00, 0x00,
-        0xc3,
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0xb8, 0x99, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x48, 0xc7, 0x04, 0x24, 0x00, 0x20, 0x00, 0x00, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3,
     ];
     let (ctx, stack_top) = run_case(hijacked_code, 0);
     assert_eq!(ctx.gpr[0], 42);

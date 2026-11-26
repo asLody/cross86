@@ -6,7 +6,10 @@ use aarch64_ir::{
     X87StackIndex, X87StackOp, X87StoreOp, X87UnaryOp,
 };
 
-use super::call::{ContextHelperArgument as HelperArgument, emit_context_helper};
+use super::call::{
+    ContextHelperArgument as HelperArgument, emit_context_helper,
+    emit_context_helper_with_free_gprs,
+};
 use super::integer::{Width, emit_constant};
 use super::{CompileError, Emitter, LowerCtx, Scratch};
 use crate::{
@@ -1225,7 +1228,125 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         address: ValueId,
     ) -> Result<(), CompileError> {
-        self.x87_extended_memory(bindings, address, X87Helper::LoadExtended)
+        let call_clobbers = self.emitter.config.call_clobbers();
+        let helper = bindings
+            .x87_helper(X87Helper::LoadExtended)
+            .ok_or(CompileError::MissingX87StateBinding)?;
+        let width = match self.value_type(address)? {
+            Type::I32 | Type::Address32 => Width::W32,
+            Type::I64 | Type::Address64 => Width::X64,
+            ty => return Err(CompileError::UnsupportedType(ty)),
+        };
+        let address = self.input(address, width)?;
+        let state = self.emitter.config.state_base;
+        let free_gprs = self.scratch.checkpoint();
+        if let Some(layout) = bindings.x87()
+            && let (Some(meta), Some(top), Some(sig), Some(exp)) = (
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+            )
+        {
+            let metadata_offset = i64::from(layout.metadata().get());
+            let stack_offset = i64::from(layout.stack().get());
+            let status_offset = i64::from(layout.status().get());
+            let precise_signif_offset = i64::from(layout.precise_signif().get());
+            let precise_signexp_offset = i64::from(layout.precise_signexp().get());
+            let writer = &mut self.emitter.writer;
+
+            jit!(writer;
+                ldr W(meta.index()), [X(state.index()), #metadata_offset];
+                sub W(top.index()), W(meta.index()), #1;
+                and W(top.index()), W(top.index()), #7;
+                lsr W(sig.index()), W(meta.index()), W(top.index())
+            )?;
+            let occupied = writer.pos();
+            writer.emit_word(enc::tbnz(0, 8, u32::from(sig.index()), 0))?;
+
+            jit!(writer;
+                ldrh W(exp.index()), [X(address.index()), #8];
+                and W(sig.index()), W(exp.index()), #0x7fff;
+                sub W(sig.index()), W(sig.index()), #0x3000;
+                sub W(sig.index()), W(sig.index()), #0xe00;
+                lsr W(sig.index()), W(sig.index()), #10
+            )?;
+            let out_of_range = writer.pos();
+            writer.emit_word(enc::cbnz(0, u32::from(sig.index()), 0))?;
+
+            jit!(writer; ldr X(sig.index()), [X(address.index())])?;
+            let unnormal = writer.pos();
+            writer.emit_word(enc::tbz(1, 31, u32::from(sig.index()), 0))?;
+
+            // Passed all guards! Save precise ext80 sidecar first, freeing meta after commit:
+            emit_constant(writer, Width::W32, meta, 0x0001_0100)?;
+            jit!(writer;
+                lsl W(meta.index()), W(meta.index()), W(top.index());
+                ldr W(sig.index()), [X(state.index()), #metadata_offset];
+                bfi W(sig.index()), W(top.index()), #0, #8;
+                orr W(meta.index()), W(sig.index()), W(meta.index());
+                ldr X(sig.index()), [X(address.index())];
+                str W(meta.index()), [X(state.index()), #metadata_offset];
+
+                add X(meta.index()), X(state.index()), #precise_signif_offset;
+                str X(sig.index()), [X(meta.index()), X(top.index()), lsl #3];
+                add X(meta.index()), X(state.index()), #precise_signexp_offset;
+                strh W(exp.index()), [X(meta.index()), X(top.index()), lsl #1];
+
+                // Flagless exact RNE ext80 -> f64 (meta & sig are now scratch!):
+                and X(meta.index()), X(sig.index()), #1;
+                lsr X(sig.index()), X(sig.index()), #1;
+                orr X(meta.index()), X(meta.index()), X(sig.index());
+                ubfx X(sig.index()), X(meta.index()), #10, #1;
+                add X(meta.index()), X(meta.index()), #0x1ff;
+                add X(meta.index()), X(meta.index()), X(sig.index());
+                lsr X(meta.index()), X(meta.index()), #10;
+
+                and W(sig.index()), W(exp.index()), #0x7fff;
+                sub W(sig.index()), W(sig.index()), #0x3000;
+                sub W(sig.index()), W(sig.index()), #0xc01;
+                lsl X(sig.index()), X(sig.index()), #52;
+                add X(meta.index()), X(meta.index()), X(sig.index());
+                and X(sig.index()), X(exp.index()), #0x8000;
+                lsl X(sig.index()), X(sig.index()), #48;
+                orr X(meta.index()), X(meta.index()), X(sig.index());
+
+                add X(sig.index()), X(state.index()), #stack_offset;
+                str X(meta.index()), [X(sig.index()), X(top.index()), lsl #3];
+
+                ldrh W(sig.index()), [X(state.index()), #status_offset];
+                mov W(exp.index()), #0xc5ff;
+                and W(sig.index()), W(sig.index()), W(exp.index());
+                lsl W(top.index()), W(top.index()), #11;
+                orr W(sig.index()), W(sig.index()), W(top.index());
+                strh W(sig.index()), [X(state.index()), #status_offset]
+            )?;
+            let done = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let cold = writer.pos();
+            patch_relocation(writer, occupied, cold, BranchRelocKind::Tbz14)?;
+            patch_relocation(writer, out_of_range, cold, BranchRelocKind::Cbz19)?;
+            patch_relocation(writer, unnormal, cold, BranchRelocKind::Tbz14)?;
+            emit_x87_helper_with_free_gprs(
+                writer,
+                call_clobbers,
+                free_gprs,
+                state,
+                helper,
+                [Some(HelperArgument::Register(address)), None],
+            )?;
+            patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
+            return Ok(());
+        }
+        emit_x87_helper_with_free_gprs(
+            self.writer(),
+            call_clobbers,
+            free_gprs,
+            state,
+            helper,
+            [Some(HelperArgument::Register(address)), None],
+        )
     }
 
     pub(super) fn x87_store_extended<B: StateBindings>(
@@ -1233,7 +1354,84 @@ impl LowerCtx<'_, '_, '_> {
         bindings: &B,
         address: ValueId,
     ) -> Result<(), CompileError> {
-        self.x87_extended_memory(bindings, address, X87Helper::StoreExtended)
+        let call_clobbers = self.emitter.config.call_clobbers();
+        let helper = bindings
+            .x87_helper(X87Helper::StoreExtended)
+            .ok_or(CompileError::MissingX87StateBinding)?;
+        let width = match self.value_type(address)? {
+            Type::I32 | Type::Address32 => Width::W32,
+            Type::I64 | Type::Address64 => Width::X64,
+            ty => return Err(CompileError::UnsupportedType(ty)),
+        };
+        let address = self.input(address, width)?;
+        let state = self.emitter.config.state_base;
+        let free_gprs = self.scratch.checkpoint();
+        if let Some(layout) = bindings.x87()
+            && let (Some(meta), Some(top), Some(sig), Some(exp)) = (
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+            )
+        {
+            let metadata_offset = i64::from(layout.metadata().get());
+            let precise_signif_offset = i64::from(layout.precise_signif().get());
+            let precise_signexp_offset = i64::from(layout.precise_signexp().get());
+            let writer = &mut self.emitter.writer;
+
+            jit!(writer;
+                ldr W(meta.index()), [X(state.index()), #metadata_offset];
+                and W(top.index()), W(meta.index()), #7;
+                lsr W(sig.index()), W(meta.index()), W(top.index())
+            )?;
+            let empty = writer.pos();
+            writer.emit_word(enc::tbz(0, 8, u32::from(sig.index()), 0))?;
+            let imprecise = writer.pos();
+            writer.emit_word(enc::tbz(0, 16, u32::from(sig.index()), 0))?;
+
+            jit!(writer;
+                add X(sig.index()), X(state.index()), #precise_signif_offset;
+                ldr X(sig.index()), [X(sig.index()), X(top.index()), lsl #3];
+                add X(exp.index()), X(state.index()), #precise_signexp_offset;
+                ldrh W(exp.index()), [X(exp.index()), X(top.index()), lsl #1];
+                str X(sig.index()), [X(address.index())];
+                strh W(exp.index()), [X(address.index()), #8]
+            )?;
+            emit_pop(
+                writer,
+                state,
+                layout,
+                X87PopCount::One,
+                PopRegisters {
+                    metadata: meta,
+                    work: top,
+                },
+            )?;
+            let done = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let cold = writer.pos();
+            patch_relocation(writer, empty, cold, BranchRelocKind::Tbz14)?;
+            patch_relocation(writer, imprecise, cold, BranchRelocKind::Tbz14)?;
+            emit_x87_helper_with_free_gprs(
+                writer,
+                call_clobbers,
+                free_gprs,
+                state,
+                helper,
+                [Some(HelperArgument::Register(address)), None],
+            )?;
+            patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
+            return Ok(());
+        }
+        emit_x87_helper_with_free_gprs(
+            self.writer(),
+            call_clobbers,
+            free_gprs,
+            state,
+            helper,
+            [Some(HelperArgument::Register(address)), None],
+        )
     }
 
     pub(super) fn x87_load_packed_bcd<B: StateBindings>(
@@ -1339,9 +1537,11 @@ impl LowerCtx<'_, '_, '_> {
             let helper = bindings
                 .x87_helper(X87Helper::LoadInteger64)
                 .ok_or(CompileError::MissingX87StateBinding)?;
-            return emit_x87_helper(
+            let free_gprs = self.scratch.checkpoint();
+            return emit_x87_helper_with_free_gprs(
                 self.writer(),
                 call_clobbers,
+                free_gprs,
                 state,
                 helper,
                 [Some(HelperArgument::Register(value)), None],
@@ -1399,10 +1599,12 @@ impl LowerCtx<'_, '_, '_> {
             | (u64::from(operation.pops()) << 8)
             | (u64::from(operation.truncates()) << 9);
         let argument_register = self.scratch.take()?;
+        let free_gprs = self.scratch.checkpoint().with(argument_register);
         let state = self.emitter.config.state_base;
-        emit_x87_helper(
+        emit_x87_helper_with_free_gprs(
             self.writer(),
             call_clobbers,
+            free_gprs,
             state,
             helper,
             [
@@ -2089,11 +2291,102 @@ impl LowerCtx<'_, '_, '_> {
         let call_clobbers = self.emitter.config.call_clobbers();
         let operation =
             X87ComplexOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let state = self.emitter.config.state_base;
+        let free_gprs = self.scratch.checkpoint();
+        if operation == X87ComplexOp::Examine
+            && let Some(layout) = bindings.x87()
+            && let (Some(meta), Some(bits), Some(cond), Some(tmp)) = (
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+                self.scratch.try_take(),
+            )
+        {
+            let metadata_offset = i64::from(layout.metadata().get());
+            let stack_offset = i64::from(layout.stack().get());
+            let status_offset = i64::from(layout.status().get());
+            let writer = self.writer();
+            jit!(writer;
+                ldr W(meta.index()), [X(state.index()), #metadata_offset];
+                and W(tmp.index()), W(meta.index()), #7;
+                lsr W(meta.index()), W(meta.index()), W(tmp.index())
+            )?;
+            let br_empty = writer.pos();
+            writer.emit_word(enc::tbz(0, 8, u32::from(meta.index()), 0))?;
+
+            jit!(writer;
+                add X(bits.index()), X(state.index()), #stack_offset;
+                ldr X(bits.index()), [X(bits.index()), X(tmp.index()), lsl #3];
+                lsr X(cond.index()), X(bits.index()), #54;
+                and W(cond.index()), W(cond.index()), #0x0200;
+                lsl X(tmp.index()), X(bits.index()), #1
+            )?;
+            let br_zero = writer.pos();
+            writer.emit_word(enc::cbz(1, u32::from(tmp.index()), 0))?;
+
+            jit!(writer;
+                asr X(meta.index()), X(tmp.index()), #53;
+                add X(meta.index()), X(meta.index()), #1
+            )?;
+            let br_inf_nan = writer.pos();
+            writer.emit_word(enc::cbz(1, u32::from(meta.index()), 0))?;
+
+            jit!(writer; orr W(cond.index()), W(cond.index()), #0x0400)?;
+            let br_done_norm = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let lbl_inf_nan = writer.pos();
+            patch_relocation(writer, br_inf_nan, lbl_inf_nan, BranchRelocKind::Cbz19)?;
+            jit!(writer; lsl X(tmp.index()), X(bits.index()), #12)?;
+            let br_nan = writer.pos();
+            writer.emit_word(enc::cbnz(1, u32::from(tmp.index()), 0))?;
+            jit!(writer;
+                mov W(meta.index()), #0x0500;
+                orr W(cond.index()), W(cond.index()), W(meta.index())
+            )?;
+            let br_done_inf = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let lbl_nan = writer.pos();
+            patch_relocation(writer, br_nan, lbl_nan, BranchRelocKind::Cbz19)?;
+            jit!(writer; orr W(cond.index()), W(cond.index()), #0x0100)?;
+            let br_done_nan = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let lbl_zero = writer.pos();
+            patch_relocation(writer, br_zero, lbl_zero, BranchRelocKind::Cbz19)?;
+            jit!(writer; orr W(cond.index()), W(cond.index()), #0x4000)?;
+            let br_done_zero = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let lbl_empty = writer.pos();
+            patch_relocation(writer, br_empty, lbl_empty, BranchRelocKind::Tbz14)?;
+            jit!(writer; mov W(cond.index()), #0x4100)?;
+
+            let lbl_write_sw = writer.pos();
+            for br in [br_done_norm, br_done_inf, br_done_nan, br_done_zero] {
+                patch_relocation(writer, br, lbl_write_sw, BranchRelocKind::B26)?;
+            }
+            jit!(writer;
+                ldrh W(tmp.index()), [X(state.index()), #status_offset];
+                mov W(meta.index()), #0xb8ff;
+                and W(tmp.index()), W(tmp.index()), W(meta.index());
+                orr W(tmp.index()), W(tmp.index()), W(cond.index());
+                strh W(tmp.index()), [X(state.index()), #status_offset]
+            )?;
+            return Ok(());
+        }
         let helper = bindings
             .x87_helper(X87Helper::Complex(operation))
             .ok_or(CompileError::MissingX87StateBinding)?;
-        let state = self.emitter.config.state_base;
-        emit_x87_helper(self.writer(), call_clobbers, state, helper, [None; 2])
+        emit_x87_helper_with_free_gprs(
+            self.writer(),
+            call_clobbers,
+            free_gprs,
+            state,
+            helper,
+            [None; 2],
+        )
     }
 
     pub(super) fn x87_unary<B: StateBindings>(&mut self, bindings: &B) -> Result<(), CompileError> {
@@ -2219,6 +2512,27 @@ fn emit_x87_helper(
     arguments: [Option<HelperArgument>; 2],
 ) -> Result<(), CompileError> {
     match emit_context_helper(writer, call_clobbers, state, helper, arguments) {
+        Err(CompileError::InvalidStateRegisters) => Err(CompileError::MissingX87StateBinding),
+        result => result,
+    }
+}
+
+fn emit_x87_helper_with_free_gprs(
+    writer: &mut CodeWriter<'_>,
+    call_clobbers: CallClobbers,
+    free_gprs: RegisterSet<GprClass>,
+    state: Gpr,
+    helper: HelperBinding,
+    arguments: [Option<HelperArgument>; 2],
+) -> Result<(), CompileError> {
+    match emit_context_helper_with_free_gprs(
+        writer,
+        call_clobbers,
+        free_gprs,
+        state,
+        helper,
+        arguments,
+    ) {
         Err(CompileError::InvalidStateRegisters) => Err(CompileError::MissingX87StateBinding),
         result => result,
     }

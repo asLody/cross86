@@ -12,7 +12,7 @@ mod system;
 mod vector;
 mod x87;
 
-pub(super) use call::emit_preserving_stub;
+pub(super) use call::{emit_preserving_gpr_stub, emit_preserving_stub};
 use dispatch::emit_instruction;
 
 use alloc::vec::Vec;
@@ -220,7 +220,7 @@ fn word_overhead_slow(instruction: Instruction, call_clobbers: CallClobbers) -> 
         {
             (64, 1, 0)
         }
-        Opcode::X87Complex => (16, 1, 0),
+        Opcode::X87Complex => (36, 1, 0),
         Opcode::X87SetCondition
         | Opcode::X87Stack
         | Opcode::X87ClearTags
@@ -232,11 +232,10 @@ fn word_overhead_slow(instruction: Instruction, call_clobbers: CallClobbers) -> 
         | Opcode::X87CheckExceptions
         | Opcode::X87ClearExceptions
         | Opcode::X87Initialize => (16, 0, 0),
-        Opcode::X87LoadExtended
-        | Opcode::X87LoadPackedBcd
-        | Opcode::X87StoreExtended
-        | Opcode::X87StorePackedBcd
-        | Opcode::X87LoadEnvironment => (0, 1, 0),
+        Opcode::X87LoadExtended | Opcode::X87StoreExtended => (48, 1, 0),
+        Opcode::X87LoadPackedBcd | Opcode::X87StorePackedBcd | Opcode::X87LoadEnvironment => {
+            (0, 1, 0)
+        }
         Opcode::PackedStringCompareImplicit | Opcode::PackedStringCompareExplicit => (192, 0, 0),
         Opcode::AtomicAddMem
         | Opcode::AtomicSubMem
@@ -346,7 +345,10 @@ impl<'a, 'code> Emitter<'a, 'code> {
     }
 
     #[inline(never)]
-    fn mark_source_slow(&mut self, source: Option<aarch64_ir::SourceId>) -> Result<(), CompileError> {
+    fn mark_source_slow(
+        &mut self,
+        source: Option<aarch64_ir::SourceId>,
+    ) -> Result<(), CompileError> {
         self.last_source = source;
         let Some(guest_ip) = source
             .and_then(|source| self.superblock.source(source))
@@ -456,8 +458,11 @@ impl<'a, 'code> Emitter<'a, 'code> {
     }
 
     fn contains(&self, value: ValueId) -> bool {
-        self.allocation
-            .contains(self.superblock, self.layout.representatives(), self.storage(value))
+        self.allocation.contains(
+            self.superblock,
+            self.layout.representatives(),
+            self.storage(value),
+        )
     }
 
     fn missing_location(&self, value: ValueId) -> CompileError {
@@ -510,7 +515,8 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
         if instruction.opcode() == Opcode::X87CopyPush
-            && let Some(pair) = detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
+            && let Some(pair) =
+                detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
             && emit_x87_copy_pop_pair(emitter, bindings, &pair).map_err(|error| {
                 error.at(LoweringSite::Instruction {
                     inst,

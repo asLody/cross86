@@ -201,9 +201,37 @@ impl StateBindings for ContextBindings {
             } => x87_sub::FSTP_STORE_M64_SOFT,
             X87Helper::StoreFloat { .. } => return None,
         };
+        let is_gpr_fast = matches!(
+            argument,
+            x87_sub::FXAM
+                | x87_sub::FLD_M80
+                | x87_sub::FSTP_M80
+                | x87_sub::FLDCW
+                | x87_sub::FSQRT_SOFT
+                | x87_sub::FRNDINT_SOFT
+                | x87_sub::FIST_STORE_SOFT
+                | x87_sub::FST_STORE_M64_SOFT
+                | x87_sub::FSTP_STORE_M64_SOFT
+                | x87_sub::FILD_M64_SOFT
+                | x87_sub::FST_STORE_M32_SOFT
+                | x87_sub::FSTP_STORE_M32_SOFT
+                | x87_sub::PRECISE_COPY
+                | x87_sub::PRECISE_SWAP
+        );
+        let (helper_entry, preserving_entry) = if is_gpr_fast {
+            (
+                HelperTableLayout::X87_FAST_OP,
+                GuestContextLayout::JIT_GPR_HELPER_CALL_ENTRY,
+            )
+        } else {
+            (
+                HelperTableLayout::X87_OP,
+                GuestContextLayout::JIT_HELPER_CALL_ENTRY,
+            )
+        };
         let binding = HelperBinding::new(
             state_offset(GuestContextLayout::HELPER_TABLE_PTR)?,
-            state_offset(HelperTableLayout::X87_OP)?,
+            state_offset(helper_entry)?,
             argument,
         );
         let binding = match helper {
@@ -236,9 +264,15 @@ impl StateBindings for ContextBindings {
                 binding.with_context_argument(0, state_offset(GuestContextLayout::EXIT_ARG0)?)
             }
         };
-        Some(
-            binding.with_preserving_entry(state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)?),
-        )
+        if is_gpr_fast {
+            Some(
+                binding
+                    .with_preserving_entry(state_offset(preserving_entry)?)
+                    .with_direct_jit_entry(state_offset(GuestContextLayout::JIT_X87_FAST_ENTRY)?),
+            )
+        } else {
+            Some(binding.with_preserving_entry(state_offset(preserving_entry)?))
+        }
     }
 
     fn xcr0(&self) -> Option<StateOffset> {
@@ -372,6 +406,37 @@ mod tests {
         );
         assert_eq!(
             binding.helper().preserving_entry(),
+            state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)
+        );
+    }
+
+    #[test]
+    fn routes_pure_gpr_x87_helpers_to_fast_op_stub() {
+        let fast = ContextBindings
+            .x87_helper(X87Helper::Complex(X87ComplexOp::SquareRoot))
+            .expect("fsqrt helper must bind");
+        assert_eq!(
+            fast.entry(),
+            state_offset(HelperTableLayout::X87_FAST_OP).unwrap()
+        );
+        assert_eq!(
+            fast.preserving_entry(),
+            state_offset(GuestContextLayout::JIT_GPR_HELPER_CALL_ENTRY)
+        );
+        assert_eq!(
+            fast.direct_jit_entry(),
+            state_offset(GuestContextLayout::JIT_X87_FAST_ENTRY)
+        );
+
+        let full = ContextBindings
+            .x87_helper(X87Helper::Complex(X87ComplexOp::Sine))
+            .expect("fsin helper must bind");
+        assert_eq!(
+            full.entry(),
+            state_offset(HelperTableLayout::X87_OP).unwrap()
+        );
+        assert_eq!(
+            full.preserving_entry(),
             state_offset(GuestContextLayout::JIT_HELPER_CALL_ENTRY)
         );
     }

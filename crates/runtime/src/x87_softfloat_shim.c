@@ -198,7 +198,7 @@ static bool cross86_try_fast_fist_f64(
     double rounded = cross86_round_f64(value, round_mode);
 
     if (width == 8) {
-        if (rounded < -9223372036854775808.0 || rounded > 9223372036854775807.0) {
+        if (rounded < -9223372036854775808.0 || rounded >= 9223372036854775808.0) {
             out->exception_flags = softfloat_flag_invalid;
             out->value = UINT64_C(0x8000000000000000);
             return true;
@@ -515,10 +515,14 @@ cross86_x87_softfloat_result cross86_sf_fist_f64(
         out.value = (uint64_t)value;
     } else {
         int_fast32_t value = extF80_to_i32(&state, input, round_mode, true);
-        if (width == 2 && !(state.exceptionFlags & softfloat_flag_invalid) &&
-            (value > INT16_MAX || value < INT16_MIN)) {
-            state.exceptionFlags |= softfloat_flag_invalid;
-            out.value = UINT64_C(0x8000);
+        if (width == 2) {
+            if ((state.exceptionFlags & softfloat_flag_invalid) ||
+                value > INT16_MAX || value < INT16_MIN) {
+                state.exceptionFlags |= softfloat_flag_invalid;
+                out.value = UINT64_C(0x8000);
+            } else {
+                out.value = (uint64_t)(uint16_t)value;
+            }
         } else {
             out.value = (uint64_t)(uint32_t)value;
         }
@@ -548,10 +552,14 @@ cross86_x87_softfloat_result cross86_sf_fist_ext80(
         out.value = (uint64_t)extF80_to_i64(&state, input, round_mode, true);
     } else {
         int_fast32_t value = extF80_to_i32(&state, input, round_mode, true);
-        if (width == 2 && !(state.exceptionFlags & softfloat_flag_invalid) &&
-            (value > INT16_MAX || value < INT16_MIN)) {
-            state.exceptionFlags |= softfloat_flag_invalid;
-            out.value = UINT64_C(0x8000);
+        if (width == 2) {
+            if ((state.exceptionFlags & softfloat_flag_invalid) ||
+                value > INT16_MAX || value < INT16_MIN) {
+                state.exceptionFlags |= softfloat_flag_invalid;
+                out.value = UINT64_C(0x8000);
+            } else {
+                out.value = (uint64_t)(uint16_t)value;
+            }
         } else {
             out.value = (uint64_t)(uint32_t)value;
         }
