@@ -1,29 +1,29 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crossbeam_queue::ArrayQueue;
 
 #[cfg(not(test))]
-use crate::ntdll::{wait_on_byte, wake_all_on_byte};
+use crate::ntdll::{wait_on_u32, wake_all_on_u32};
 
 #[cfg(test)]
-fn wait_on_byte(_value: &AtomicU8, _current: u8) {
+fn wait_on_u32(_value: &AtomicU32, _current: u32) {
     extern crate std;
     std::thread::yield_now();
 }
 
 #[cfg(test)]
-fn wake_all_on_byte(_value: &AtomicU8) {}
+fn wake_all_on_u32(_value: &AtomicU32) {}
 
 const MAX_PENDING_RANGES: usize = 4096;
-const DRAIN_IN_PROGRESS: u8 = 1 << 0;
-const INVALIDATE_ALL: u8 = 1 << 1;
-const REMOVE_ALL_METADATA: u8 = 1 << 2;
-const POISON_ALL_METADATA: u8 = 1 << 3;
-/// Set only while `DRAIN_IN_PROGRESS` is set, by dispatchers sleeping on it.
-const DRAIN_WAITERS: u8 = 1 << 4;
-/// Spin iterations before a waiting dispatcher sleeps. Most drains finish
-/// within this window; past it, sleeping hands the core to the draining thread.
+const DRAIN_IN_PROGRESS: u32 = 1 << 0;
+const INVALIDATE_ALL: u32 = 1 << 1;
+const REMOVE_ALL_METADATA: u32 = 1 << 2;
+const POISON_ALL_METADATA: u32 = 1 << 3;
+const DRAIN_WAITERS: u32 = 1 << 4;
+const QUEUED_WORK: u32 = 1 << 5;
+const DRAIN_STATE_MASK: u32 = DRAIN_IN_PROGRESS | DRAIN_WAITERS;
+const ACTIVE_PUBLISHER_ONE: u32 = 1 << 8;
 const DRAIN_SPIN_LIMIT: u32 = 1 << 10;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -126,18 +126,41 @@ pub(super) enum PendingInvalidationAction {
     MetadataUpdates(Vec<PendingMetadataUpdate>),
 }
 
+#[repr(C, align(128))]
+pub struct AlignedPendingInvalidationState(AtomicU32);
+
+#[unsafe(no_mangle)]
+pub static Cross86PendingInvalidationState: AlignedPendingInvalidationState =
+    AlignedPendingInvalidationState(AtomicU32::new(0));
+
+enum PendingState {
+    Global(&'static AtomicU32),
+    #[cfg(test)]
+    Local(AtomicU32),
+}
+
+impl PendingState {
+    #[inline]
+    fn as_atomic(&self) -> &AtomicU32 {
+        match self {
+            Self::Global(state) => state,
+            #[cfg(test)]
+            Self::Local(state) => state,
+        }
+    }
+}
+
 pub(super) struct PendingInvalidations {
-    state: AtomicU8,
+    state: PendingState,
     ranges: ArrayQueue<PendingRange>,
     metadata: ArrayQueue<PendingMetadataUpdate>,
 }
 
-struct DrainInProgress<'a>(&'a AtomicU8);
+struct DrainInProgress<'a>(&'a AtomicU32);
 
 impl DrainInProgress<'_> {
-    fn try_begin(state: &AtomicU8) -> Option<DrainInProgress<'_>> {
+    fn try_begin(state: &AtomicU32) -> Option<DrainInProgress<'_>> {
         let previous = state.fetch_or(DRAIN_IN_PROGRESS, Ordering::AcqRel);
-        // Construct the guard only on success: dropping it ends the drain.
         if previous & DRAIN_IN_PROGRESS == 0 {
             Some(DrainInProgress(state))
         } else {
@@ -152,17 +175,49 @@ impl Drop for DrainInProgress<'_> {
             .0
             .fetch_and(!(DRAIN_IN_PROGRESS | DRAIN_WAITERS), Ordering::Release);
         if previous & DRAIN_WAITERS != 0 {
-            wake_all_on_byte(self.0);
+            wake_all_on_u32(self.0);
         }
     }
 }
 
 impl PendingInvalidations {
-    pub(super) fn new() -> Self {
+    pub(super) fn new_process() -> Self {
         Self {
-            state: AtomicU8::new(0),
+            state: PendingState::Global(&Cross86PendingInvalidationState.0),
             ranges: ArrayQueue::new(MAX_PENDING_RANGES),
             metadata: ArrayQueue::new(MAX_PENDING_RANGES),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self {
+            state: PendingState::Local(AtomicU32::new(0)),
+            ranges: ArrayQueue::new(MAX_PENDING_RANGES),
+            metadata: ArrayQueue::new(MAX_PENDING_RANGES),
+        }
+    }
+
+    #[inline]
+    fn state(&self) -> &AtomicU32 {
+        self.state.as_atomic()
+    }
+
+    #[inline]
+    fn finish_publish(&self, flag: u32) {
+        let mut current = self.state().load(Ordering::Relaxed);
+        loop {
+            debug_assert!(current >= ACTIVE_PUBLISHER_ONE);
+            let next = (current - ACTIVE_PUBLISHER_ONE) | flag;
+            match self.state().compare_exchange_weak(
+                current,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
     }
 
@@ -171,15 +226,18 @@ impl PendingInvalidations {
             return;
         }
 
-        if self.ranges.push(PendingRange { start, end, kind }).is_err() {
-            // A bounded callback path must not allocate or wait while Wine holds
-            // its loader locks. Preserve correctness by flushing on the next drain.
-            self.state.fetch_or(INVALIDATE_ALL, Ordering::Release);
-        }
+        self.state()
+            .fetch_add(ACTIVE_PUBLISHER_ONE, Ordering::AcqRel);
+        let flag = if self.ranges.push(PendingRange { start, end, kind }).is_err() {
+            INVALIDATE_ALL
+        } else {
+            QUEUED_WORK
+        };
+        self.finish_publish(flag);
     }
 
     pub(super) fn record_all(&self) {
-        self.state.fetch_or(INVALIDATE_ALL, Ordering::Release);
+        self.state().fetch_or(INVALIDATE_ALL, Ordering::Release);
     }
 
     pub(super) fn record_metadata(&self, start: u64, end: u64, kind: MetadataUpdateKind) {
@@ -187,17 +245,21 @@ impl PendingInvalidations {
             return;
         }
 
-        if self
+        self.state()
+            .fetch_add(ACTIVE_PUBLISHER_ONE, Ordering::AcqRel);
+        let flag = if self
             .metadata
             .push(PendingMetadataUpdate { start, end, kind })
             .is_err()
         {
-            let all = match kind {
+            match kind {
                 MetadataUpdateKind::Remove => REMOVE_ALL_METADATA,
                 MetadataUpdateKind::Poison => POISON_ALL_METADATA,
-            };
-            self.state.fetch_or(all, Ordering::Release);
-        }
+            }
+        } else {
+            QUEUED_WORK
+        };
+        self.finish_publish(flag);
     }
 
     pub(super) fn record_all_metadata(&self, kind: MetadataUpdateKind) {
@@ -205,24 +267,25 @@ impl PendingInvalidations {
             MetadataUpdateKind::Remove => REMOVE_ALL_METADATA,
             MetadataUpdateKind::Poison => POISON_ALL_METADATA,
         };
-        self.state.fetch_or(all, Ordering::Release);
+        self.state().fetch_or(all, Ordering::Release);
     }
 
     pub(super) fn drain(&self, mut apply: impl FnMut(PendingInvalidationAction)) {
-        // Only dispatcher threads drain. Wine notification callbacks remain
-        // lock-free, while no dispatcher can enter translated code after
-        // observing an emptied queue but before another dispatcher applies it:
-        // `DRAIN_IN_PROGRESS` keeps `needs_drain` true until the drain ends.
         while self.needs_drain() {
-            let Some(_in_progress) = DrainInProgress::try_begin(&self.state) else {
+            let Some(_in_progress) = DrainInProgress::try_begin(self.state()) else {
                 self.wait_for_drain();
                 continue;
             };
             loop {
+                self.state().fetch_and(!QUEUED_WORK, Ordering::AcqRel);
                 let invalidation = self.take();
                 let metadata = self.take_metadata();
                 if invalidation.is_none() && metadata.is_none() {
-                    return;
+                    if self.state().load(Ordering::Acquire) & !DRAIN_STATE_MASK != 0 {
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    break;
                 }
                 if let Some(action) = invalidation {
                     apply(action);
@@ -234,13 +297,10 @@ impl PendingInvalidations {
         }
     }
 
-    /// Waits until the current drain ends. A pure spin here starves the
-    /// draining thread once the waiters outnumber the cores, so it sleeps
-    /// after a short spin.
     fn wait_for_drain(&self) {
         let mut spins = 0;
         loop {
-            let state = self.state.load(Ordering::Acquire);
+            let state = self.state().load(Ordering::Acquire);
             if state & DRAIN_IN_PROGRESS == 0 {
                 return;
             }
@@ -252,24 +312,24 @@ impl PendingInvalidations {
             let waiting = state | DRAIN_WAITERS;
             if state != waiting
                 && self
-                    .state
+                    .state()
                     .compare_exchange_weak(state, waiting, Ordering::Acquire, Ordering::Acquire)
                     .is_err()
             {
                 continue;
             }
-            wait_on_byte(&self.state, waiting);
+            wait_on_u32(self.state(), waiting);
         }
     }
 
     fn needs_drain(&self) -> bool {
         !self.ranges.is_empty()
             || !self.metadata.is_empty()
-            || self.state.load(Ordering::Acquire) != 0
+            || self.state().load(Ordering::Acquire) != 0
     }
 
     fn take(&self) -> Option<PendingInvalidationAction> {
-        let all = self.state.fetch_and(!INVALIDATE_ALL, Ordering::AcqRel) & INVALIDATE_ALL != 0;
+        let all = self.state().fetch_and(!INVALIDATE_ALL, Ordering::AcqRel) & INVALIDATE_ALL != 0;
         let count = self.ranges.len();
         let mut events = Vec::with_capacity(if all { 0 } else { count * 2 });
         for _ in 0..count {
@@ -328,7 +388,7 @@ impl PendingInvalidations {
     }
 
     fn take_metadata(&self) -> Option<PendingInvalidationAction> {
-        let all = self.state.fetch_and(
+        let all = self.state().fetch_and(
             !(REMOVE_ALL_METADATA | POISON_ALL_METADATA),
             Ordering::AcqRel,
         );
@@ -655,5 +715,73 @@ mod tests {
         }
 
         assert_eq!(pending.take(), Some(PendingInvalidationAction::All));
+    }
+
+    #[test]
+    fn fast_entry_state_word_tracks_queued_work_and_drain() {
+        let pending = PendingInvalidations::new();
+        assert_eq!(pending.state().load(Ordering::Acquire), 0);
+
+        pending.record_range(0x1000, 0x2000, InvalidationKind::ReusableCode);
+        assert_ne!(pending.state().load(Ordering::Acquire), 0);
+        pending.drain(|_| {
+            assert_ne!(pending.state().load(Ordering::Acquire), 0);
+        });
+        assert_eq!(pending.state().load(Ordering::Acquire), 0);
+
+        pending.record_metadata(0x2000, 0x3000, MetadataUpdateKind::Poison);
+        assert_ne!(pending.state().load(Ordering::Acquire), 0);
+        pending.drain(|_| {
+            assert_ne!(pending.state().load(Ordering::Acquire), 0);
+        });
+        assert_eq!(pending.state().load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn active_publisher_keeps_state_nonzero_until_publish_finishes() {
+        let pending = Arc::new(PendingInvalidations::new());
+        let entered = Arc::new(AtomicUsize::new(0));
+        let applied = Arc::new(AtomicUsize::new(0));
+
+        pending
+            .state()
+            .fetch_add(ACTIVE_PUBLISHER_ONE, Ordering::AcqRel);
+        assert_ne!(pending.state().load(Ordering::Acquire), 0);
+
+        let drainer = {
+            let pending = Arc::clone(&pending);
+            let entered = Arc::clone(&entered);
+            let applied = Arc::clone(&applied);
+            thread::spawn(move || {
+                entered.store(1, Ordering::Release);
+                pending.drain(|action| {
+                    if matches!(action, PendingInvalidationAction::Ranges(_)) {
+                        applied.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+            })
+        };
+
+        while entered.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+        thread::yield_now();
+        assert_ne!(pending.state().load(Ordering::Acquire), 0);
+
+        assert!(
+            pending
+                .ranges
+                .push(PendingRange {
+                    start: 0x4000,
+                    end: 0x5000,
+                    kind: InvalidationKind::Code,
+                })
+                .is_ok()
+        );
+        pending.finish_publish(QUEUED_WORK);
+
+        drainer.join().unwrap();
+        assert_eq!(applied.load(Ordering::Acquire), 1);
+        assert_eq!(pending.state().load(Ordering::Acquire), 0);
     }
 }

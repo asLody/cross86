@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 #[cfg(not(test))]
-use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use code_cache::SharedWriter;
@@ -446,22 +446,20 @@ pub(crate) fn delay(milliseconds: u32) {
     }
 }
 
-/// Sleeps while `value` still holds `current`. Returns early on a wake or
-/// spuriously, so callers re-check their condition in a loop.
 #[cfg(not(test))]
-pub(crate) fn wait_on_byte(value: &AtomicU8, current: u8) {
+pub(crate) fn wait_on_u32(value: &AtomicU32, current: u32) {
     unsafe {
         RtlWaitOnAddress(
             value.as_ptr().cast_const().cast(),
             ptr::from_ref(&current).cast(),
-            size_of::<u8>(),
+            size_of::<u32>(),
             ptr::null(),
         );
     }
 }
 
 #[cfg(not(test))]
-pub(crate) fn wake_all_on_byte(value: &AtomicU8) {
+pub(crate) fn wake_all_on_u32(value: &AtomicU32) {
     unsafe { RtlWakeAddressAll(value.as_ptr().cast_const().cast()) }
 }
 

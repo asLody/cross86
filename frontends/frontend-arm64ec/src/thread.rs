@@ -209,12 +209,13 @@ impl ThreadState {
     }
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        let target = self.runner.resolve_frontend_entry(target);
-        self.finish_native_transfer(Some(target));
+        let initial = self.runner.resolve_frontend_entry(target);
+        self.finish_native_transfer(Some(initial));
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
         }
+        let target = self.runner.resolve_frontend_entry(target);
         self.context.rip = target;
         if Cross86Telemetry.is_enabled() {
             record_slow_entry(target, self.context.gpr[4]);
@@ -503,7 +504,7 @@ impl ThreadState {
             Some(ExitTag::Syscall) => {
                 let target = {
                     let _callbacks = unsafe { CallbackGuard::enter() };
-                    ntdll::process_pending_cross_process_work();
+                    process_native_work();
                     if crate::syscall_fastpath::try_handle_nt_query_virtual_memory(
                         &mut self.context,
                     ) {

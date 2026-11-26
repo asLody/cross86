@@ -10,7 +10,7 @@
 .equ GUEST_XMM, 0x2f0
 .equ RET_CACHE_PTR, 0x00
 .equ RET_CACHE_MASK, 0x08
-.equ RET_CACHE_INDEX_SHIFT, 2
+.equ RET_CACHE_INDEX_SHIFT, 1
 .equ RET_CACHE_ENTRY_SIZE, 16
 .equ EXIT_ARG1, 0x28
 .equ CALLRET_STACK_PTR, 0xf0
@@ -167,6 +167,10 @@ ec_entry cross86_arm64ec_enter
 cross86_enter_cookie:
   ldr x12, [x15, #0x50]
   cbz x12, cross86_regular_entry
+  adrp x16, Cross86PendingInvalidationState
+  add x16, x16, :lo12:Cross86PendingInvalidationState
+  ldar w16, [x16]
+  cbnz w16, cross86_abandon_native_return
   tbz x12, #0, cross86_shadow_candidate
   and x12, x12, #-2
   b cross86_cached_candidate

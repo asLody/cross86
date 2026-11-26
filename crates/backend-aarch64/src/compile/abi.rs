@@ -1064,25 +1064,8 @@ impl RuntimeStubs {
         let native_leaf_return_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         #[cfg(target_arch = "arm64ec")]
-        {
-            words.push(enc::ldr_uoff(
-                1,
-                CALLRET_SP.into(),
-                STATE_BASE.into(),
-                scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)
-                    .unwrap_or_else(|_| unreachable!("guest context offsets are encodable")),
-            ));
-            words.push(enc::ldp_post(
-                1,
-                ABI_SCRATCH.into(),
-                TRANSFER_VALUE.into(),
-                CALLRET_SP.into(),
-                CALLRET_STEP,
-            ));
-            let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
-            words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
-            words.push(enc::ret(TRANSFER_VALUE.into()));
-        }
+        emit_native_leaf_return(&mut words)
+            .unwrap_or_else(|_| unreachable!("shared code is small"));
         #[cfg(not(target_arch = "arm64ec"))]
         words.push(enc::brk(0));
         let native_jump_offset =
@@ -1944,14 +1927,47 @@ fn emit_cache(
 ) -> Result<(), BackendError> {
     let target = cache_target(exit)
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use the target cache"));
-    emit_cache_lookup(words, target, exit.reason() == ExitReason::Call)?;
+    let call_return = if exit.reason() == ExitReason::Call {
+        let return_rip = decoded
+            .next_ip(exit.guest_ip())
+            .ok_or(BackendError::EmptyBlock)?;
+        Some((return_rip, &mut *address_relocations))
+    } else {
+        None
+    };
+    emit_cache_lookup(words, target, call_return)?;
     emit_cache_miss(words, exit, decoded, address_relocations)
 }
 
-/// A jump to native code from generated code: import thunks reach most of the
-/// Windows API this way. The guest stack holds the return address, as at the
-/// entry of the callee. A leaf returns through the call/return stack when its top
-/// entry matches the guest's return address, as a guest RET does.
+#[cfg(target_arch = "arm64ec")]
+fn emit_native_leaf_return(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    let guest_rax = JIT_ABI.guest.gprs[GuestGpr::Rax.index()];
+    words.push(enc::ldr_uoff(
+        1,
+        CALLRET_SP.into(),
+        STATE_BASE.into(),
+        scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
+    ));
+    words.push(enc::ldp_post(
+        1,
+        ABI_SCRATCH.into(),
+        TRANSFER_VALUE.into(),
+        CALLRET_SP.into(),
+        CALLRET_STEP,
+    ));
+    words.push(enc::orr_shifted(1, guest_rax.into(), 31, 0, 0, 0));
+    let zero_rip = words.len();
+    words.push(enc::cbz(1, ABI_SCRATCH.into(), 0));
+    let zero_target = words.len();
+    words.push(enc::cbz(1, TRANSFER_VALUE.into(), 0));
+    words.push(enc::ret(TRANSFER_VALUE.into()));
+    let miss = words.len();
+    words[zero_rip] = enc::cbz(1, ABI_SCRATCH.into(), branch19_delta(zero_rip, miss)?);
+    words[zero_target] = enc::cbz(1, TRANSFER_VALUE.into(), branch19_delta(zero_target, miss)?);
+    words.push(enc::ret(30));
+    Ok(())
+}
+
 #[cfg(target_arch = "arm64ec")]
 fn emit_native_jump(words: &mut Vec<u32>, native_exit_offset: u32) -> Result<(), BackendError> {
     let guest_rsp = JIT_ABI.guest.gprs[GuestGpr::Rsp.index()];
@@ -1967,7 +1983,6 @@ fn emit_native_jump(words: &mut Vec<u32>, native_exit_offset: u32) -> Result<(),
     words.push(enc::b(branch_delta(to_exit + 1, exit)?));
     words.push(enc::add_imm(1, guest_rsp.into(), guest_rsp.into(), 8, 0));
     append_jit(words, |writer| {
-        // The guest RSP now points at the x64 shadow space, as in a direct call.
         jit!(writer;
             ldp X(4), X(5), [X(guest_rsp), #32];
             ldp X(6), X(7), [X(guest_rsp), #48]
@@ -2041,7 +2056,7 @@ fn emit_return_cache_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
     ));
-    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), None)?;
     emit_old_return_rsp(words, CODEGEN_RESULT, 8);
     emit_return_miss_values(words, 30, TRANSFER_VALUE, CODEGEN_RESULT)?;
     emit_cache_miss_tail(words, ExitReason::Return)
@@ -2054,7 +2069,7 @@ fn emit_return_lookup_entry(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_END, 8)?,
     ));
-    emit_cache_lookup(words, gpr(TRANSFER_VALUE), false)?;
+    emit_cache_lookup(words, gpr(TRANSFER_VALUE), None)?;
     words.push(enc::ret(30));
     Ok(())
 }
@@ -2629,15 +2644,22 @@ fn patch_cache_miss(words: &mut [u32], branch: usize, target: usize) -> Result<(
 fn emit_cache_lookup(
     words: &mut Vec<u32>,
     target: Gpr,
-    direct_call: bool,
+    call_return: Option<(u64, &mut AddressRelocations)>,
 ) -> Result<(), BackendError> {
     let miss = emit_cache_probe(words, target)?;
     let mut transfer = PatchWords::new();
-    if !emit_cache_transfer_patch(&mut transfer, direct_call)? {
+    if !emit_cache_transfer_patch(&mut transfer, call_return.is_some())? {
         return Err(BackendError::CodeTooLarge);
     }
     let transfer_start = words.len();
     words.extend_from_slice(transfer.as_slice());
+    if cfg!(target_arch = "arm64ec")
+        && let Some((return_rip, address_relocations)) = call_return
+    {
+        address_relocations.emit(words, TRANSFER_VALUE, return_rip)?;
+        words.push(enc::orr_shifted(1, 30, 31, TRANSFER_VALUE.into(), 0, 0));
+        emit_shared_tail(words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY)?;
+    }
     let second = words.len();
     patch_cache_miss(words, miss, second)?;
     let second_miss = emit_second_cache_lookup(words, target)?;
@@ -2747,7 +2769,7 @@ fn emit_cache_transfer_patch(
             STATE_BASE.into(),
             scaled_offset(GuestContextLayout::JIT_NATIVE_LEAF_RETURN_ENTRY, 8)?,
         ))
-        && words.push(enc::br(ABI_SCRATCH.into())))
+        && words.push(enc::blr(ABI_SCRATCH.into())))
 }
 
 fn emit_link_miss_tail(words: &mut Vec<u32>) -> Result<usize, BackendError> {

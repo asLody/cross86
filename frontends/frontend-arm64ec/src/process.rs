@@ -111,7 +111,7 @@ pub fn initialize() -> &'static Process {
             telemetry_enabled: config.diagnostics.telemetry,
             hardware_tso: options.use_hardware_tso,
             continue_handler: AtomicUsize::new(continue_handler),
-            pending_invalidations: PendingInvalidations::new(),
+            pending_invalidations: PendingInvalidations::new_process(),
             terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }
