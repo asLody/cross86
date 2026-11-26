@@ -81,15 +81,18 @@ impl Layout {
         let mut lowering_word_overhead = 0_usize;
         let mut load_idx_bloom = 0_u64;
         let mut store_idx_bloom = 0_u64;
-        let mut has_signed_mul_rflags = false;
+        let has_word_overhead = superblock.has_word_overhead();
+        let has_signed_mul_rflags = superblock.has_signed_mul_rflags();
         for (inst, instruction) in superblock.instructions() {
             let opcode = instruction.opcode();
             if is_tombstone(opcode) {
                 continue;
             }
-            let overhead = super::lower::word_overhead(*instruction, call_clobbers);
-            if overhead != 0 {
-                lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
+            if has_word_overhead {
+                let overhead = super::lower::word_overhead(*instruction, call_clobbers);
+                if overhead != 0 {
+                    lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
+                }
             }
             if opcode == Opcode::LoadMem {
                 if let Some(&operand) = superblock
@@ -98,15 +101,12 @@ impl Layout {
                 {
                     load_idx_bloom |= 1_u64 << (operand.index() & 63);
                 }
-            } else if opcode == Opcode::StoreMem {
-                if let Some(&operand) = superblock
+            } else if opcode == Opcode::StoreMem
+                && let Some(&operand) = superblock
                     .operands(inst)
                     .and_then(|operands| operands.get(2))
-                {
-                    store_idx_bloom |= 1_u64 << (operand.index() & 63);
-                }
-            } else if opcode == Opcode::SignedMulRflags {
-                has_signed_mul_rflags = true;
+            {
+                store_idx_bloom |= 1_u64 << (operand.index() & 63);
             }
             let props = instruction.properties();
             if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {

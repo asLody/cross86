@@ -25,6 +25,8 @@ pub(crate) mod hints {
     pub(crate) const BRANCH_EXIT: u32 = 1 << 9;
     pub(crate) const CARRY_INVERT: u32 = 1 << 10;
     pub(crate) const AUX_FLAG_STORE: u32 = 1 << 11;
+    pub(crate) const WORD_OVERHEAD: u32 = 1 << 12;
+    pub(crate) const SIGNED_MUL_RFLAGS: u32 = 1 << 13;
 
     pub(crate) const OPCODE_HINTS: [u32; Opcode::COUNT] = {
         let mut table = [0_u32; Opcode::COUNT];
@@ -33,7 +35,49 @@ pub(crate) mod hints {
             let opcode = Opcode::ALL[index];
             table[opcode as usize] = match opcode {
                 Opcode::AlignmentCheck => ALIGNMENT_CHECK,
-                Opcode::X87ReadStack | Opcode::X87BinaryValue => X87,
+                Opcode::X87ReadStack | Opcode::X87BinaryValue => X87 | WORD_OVERHEAD,
+                Opcode::X87Push
+                | Opcode::X87PushConstant
+                | Opcode::X87LoadInteger
+                | Opcode::X87CopyPush
+                | Opcode::X87BinaryInteger
+                | Opcode::X87StoreStack
+                | Opcode::X87StoreMemory
+                | Opcode::X87CompareStack
+                | Opcode::X87CompareValue
+                | Opcode::X87CompareInteger
+                | Opcode::X87StoreInteger
+                | Opcode::X87Unary
+                | Opcode::X87Test
+                | Opcode::X87ConditionalMove
+                | Opcode::X87Stack
+                | Opcode::X87SetCondition
+                | Opcode::X87ClearTags
+                | Opcode::X87ReadStatus
+                | Opcode::X87ReadTagWord
+                | Opcode::X87WriteStatus
+                | Opcode::X87WriteControl
+                | Opcode::X87CheckExceptions
+                | Opcode::X87ClearExceptions
+                | Opcode::X87Initialize
+                | Opcode::X87Complex
+                | Opcode::X87LoadExtended
+                | Opcode::X87LoadPackedBcd
+                | Opcode::X87StoreExtended
+                | Opcode::X87StorePackedBcd
+                | Opcode::X87LoadEnvironment
+                | Opcode::PackedStringCompareImplicit
+                | Opcode::PackedStringCompareExplicit
+                | Opcode::AtomicAddMem
+                | Opcode::AtomicSubMem
+                | Opcode::AtomicAndMem
+                | Opcode::AtomicOrMem
+                | Opcode::AtomicXorMem
+                | Opcode::AtomicNegMem
+                | Opcode::AtomicExchangeMem
+                | Opcode::AtomicCompareExchangeMem
+                | Opcode::LoadSegmentLimit => WORD_OVERHEAD,
+                Opcode::SignedMulRflags => SIGNED_MUL_RFLAGS,
                 Opcode::GuestAddress => GUEST_ADDRESS,
                 Opcode::And | Opcode::AndWithFlags => AND,
                 Opcode::Add | Opcode::Sub | Opcode::AddWithFlags | Opcode::SubWithFlags => ADD_SUB,
@@ -701,6 +745,18 @@ impl SuperBlock {
     #[must_use]
     pub const fn has_aux_flag_store(&self) -> bool {
         self.has_hint(hints::AUX_FLAG_STORE)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_word_overhead(&self) -> bool {
+        self.has_hint(hints::WORD_OVERHEAD)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_signed_mul_rflags(&self) -> bool {
+        self.has_hint(hints::SIGNED_MUL_RFLAGS)
     }
 
     pub fn recycle(self, pool: &crate::BufferPool) {

@@ -17,7 +17,7 @@ use runtime::memory::FrontendMemoryError;
 use super::{Aarch64Backend, BackendError};
 use crate::compile::output::Aarch64CompileOutput;
 
-use crate::recovery::{RecoveryHeader, RecoveryMetadata};
+use crate::recovery::RecoveryHeader;
 
 impl Compiler for Aarch64Backend {
     type Error = BackendError;
@@ -226,7 +226,8 @@ fn publish_exceptions(
     else {
         return;
     };
-    let Some(recovery) = RecoveryMetadata::new(
+    output.published_exceptions = backend.ctx.exceptions().publish_parts(
+        entry_addr,
         RecoveryHeader {
             code_len_bytes,
             body_word_offset: output.body_word_offset,
@@ -238,19 +239,11 @@ fn publish_exceptions(
         },
         &output.faults,
         &output.statepoints,
-        &mut output.recovery_values,
-        &mut output.flag_recipes,
-        &mut output.recovery_immediates,
-        &mut output.source_map,
+        &output.recovery_values,
+        &output.flag_recipes,
+        &output.recovery_immediates,
+        &output.source_map,
         &output.call_returns,
-    ) else {
-        return;
-    };
-    recovery.record_telemetry(output.atomic_slow_paths.len() + output.tso_patches.len());
-    // The table keeps a contiguous copy; `recovery` and its sections go.
-    output.published_exceptions = backend.ctx.exceptions().publish(
-        entry_addr,
-        &recovery,
         &output.atomic_slow_paths,
         &output.tso_patches,
     );

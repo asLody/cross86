@@ -1,4 +1,3 @@
-use crate::support::instruction_class;
 use crate::{InstClass, LiftError};
 
 use super::context::LiftCtx;
@@ -23,15 +22,19 @@ const RFLAGS_ZF_BIT: u64 = 6;
 const RFLAGS_SF_BIT: u64 = 7;
 const RFLAGS_DF_BIT: u64 = 10;
 
-pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>) -> Result<(), LiftError> {
-    if crate::support::is_next_ip_branch(ctx.inst) {
+pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>, class: InstClass) -> Result<(), LiftError> {
+    if matches!(class, InstClass::DirectJump | InstClass::ConditionalJump)
+        && crate::support::is_next_ip_branch(ctx.inst)
+    {
         return ctx.nop();
     }
-    ctx.check_simd_alignment()?;
+    if ctx.strict_simd_alignment {
+        ctx.check_simd_alignment()?;
+    }
     if ctx.deliver_pending_x87_exceptions && crate::support::delivers_pending_x87(ctx.inst) {
         ctx.x87_pending_exception()?;
     }
-    match instruction_class(ctx.inst.code()) {
+    match class {
         InstClass::Nop => ctx.nop(),
         InstClass::Wait => ctx.nop(),
         InstClass::ProcessorYield => ctx.processor_yield(),

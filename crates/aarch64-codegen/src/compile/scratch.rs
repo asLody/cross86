@@ -7,6 +7,7 @@ use super::allocation::{
     AllocatedOperand, AllocationMove, IndexRange, PackedLocation, SpillSlot, StaticAccess,
     StaticRegister,
 };
+use super::lower::control::{EdgeStub, ExitStub, Fixup};
 use super::selection::MachineInput;
 
 /// Buffers recycled across compilations.
@@ -76,6 +77,9 @@ pools! {
         Option<StaticAccess>
     ),
     (moves, take_moves, give_moves, AllocationMove),
+    (edge_stubs, take_edge_stubs, give_edge_stubs, EdgeStub),
+    (exit_stubs, take_exit_stubs, give_exit_stubs, ExitStub),
+    (fixups, take_fixups, give_fixups, Fixup),
 }
 
 impl BufferPool {
@@ -119,5 +123,8 @@ impl BufferPool {
         self.static_registers.borrow_mut().clear();
         self.static_accesses.borrow_mut().clear();
         self.moves.borrow_mut().clear();
+        self.edge_stubs.borrow_mut().clear();
+        self.exit_stubs.borrow_mut().clear();
+        self.fixups.borrow_mut().clear();
     }
 }

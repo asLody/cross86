@@ -189,7 +189,7 @@ pub fn lift_pooled_timed(
                 mode,
                 instruction_options,
             );
-            instruction::lift(&mut ctx)?;
+            instruction::lift(&mut ctx, class)?;
             block.clear_statepoint();
         }
 

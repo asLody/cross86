@@ -867,22 +867,21 @@ impl AllocationState<'_> {
     }
 
     fn next_static_register<C: AllocClass>(&self, value: ValueId) -> Option<Register<C>> {
-        let mut intervening = [false; 32];
-        let instructions = self.layout.instructions(self.block)?;
-        for (position, _) in instructions {
-            if position <= self.current_position {
-                continue;
-            }
-            let Some(access) = self.static_accesses.get(position).copied().flatten() else {
-                continue;
-            };
+        let mut intervening = 0_u32;
+        let (block_start, instructions) = self.layout.instruction_slice(self.block)?;
+        let start = self.current_position.saturating_sub(block_start) + 1;
+        let accesses = self
+            .static_accesses
+            .get(block_start + start..block_start + instructions.len())?;
+        for access in accesses.iter().copied().flatten() {
             let Some(register) = C::static_register(access.register) else {
                 continue;
             };
+            let bit = 1_u32 << register.index();
             if access.value == value {
-                return (!intervening[register.index() as usize]).then_some(register);
+                return (intervening & bit == 0).then_some(register);
             }
-            intervening[register.index() as usize] = true;
+            intervening |= bit;
         }
         None
     }
@@ -983,6 +982,8 @@ impl AllocationState<'_> {
         self.terminator_locations[value.index()] = self.current_locations[value.index()];
     }
 
+    #[cold]
+    #[inline(never)]
     fn spill_slot<C: AllocClass>(&mut self, value: ValueId) -> Result<SpillSlot, AllocationError> {
         if self.spill_slots.len() < self.superblock.value_count() {
             self.spill_slots.resize(self.superblock.value_count(), None);
@@ -1004,6 +1005,8 @@ impl AllocationState<'_> {
         Ok(slot)
     }
 
+    #[cold]
+    #[inline(never)]
     fn spill_new<C: AllocClass>(&mut self, value: ValueId) -> Result<(), AllocationError> {
         if is_immediate(self.superblock, value) {
             self.current_locations[value.index()] = PackedLocation::NONE;
@@ -1321,17 +1324,34 @@ impl<'a> BlockAllocator<'a> {
         result_index: u8,
     ) -> Result<(), CompileError> {
         let storage = self.state.representatives[value.index()];
+        let value_is_immediate = if storage == value {
+            instruction.opcode() == Opcode::Immediate
+        } else {
+            is_immediate(self.superblock, storage)
+        };
         let ty = self
             .superblock
             .value(storage)
             .map(|value| value.ty())
             .ok_or(CompileError::InvalidValue(storage))?;
         if GprClass::accepts(ty) {
-            self.gprs
-                .allocate_value(&mut self.state, storage, inst, instruction, result_index)
+            self.gprs.allocate_value(
+                &mut self.state,
+                storage,
+                inst,
+                instruction,
+                result_index,
+                value_is_immediate,
+            )
         } else if VectorClass::accepts(ty) {
-            self.vectors
-                .allocate_value(&mut self.state, storage, inst, instruction, result_index)
+            self.vectors.allocate_value(
+                &mut self.state,
+                storage,
+                inst,
+                instruction,
+                result_index,
+                value_is_immediate,
+            )
         } else {
             Ok(())
         }

@@ -12,12 +12,16 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use aarch64_codegen::{
-    CompiledFlags, CompiledRecoveryValue, RecoveryImmediate, SourceMapHeader, SourceMapView,
+    CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledSourceMap, CompiledStatepoint,
+    RecoveryImmediate, SourceMapHeader, SourceMapView,
 };
 use hashbrown::HashMap;
 use runtime::sync::SpinMutex;
 
-use super::{CallReturnSite, GuestOffset, RecoveryFault, RecoveryFaultKind, RecoveryMetadata};
+use super::{
+    CallReturnSite, GuestOffset, RecoveryFault, RecoveryFaultKind, RecoveryHeader,
+    RecoveryStatepoints,
+};
 
 const FAULTS: usize = 0;
 const STATEPOINTS: usize = 1;
@@ -64,7 +68,7 @@ struct TailHeader {
 }
 
 /// A fault whose word and guest offsets fit 16 bits.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 #[repr(C)]
 struct NarrowFault {
     word_offset: u16,
@@ -205,14 +209,94 @@ impl RecoveryTail {
         SourceMapView::new(self.header().source_map, self.section(SOURCE_MAP))
     }
 
-    /// Copies `metadata` into `arena`.
-    pub(crate) fn write(metadata: &RecoveryMetadata, arena: &mut TailArena) -> Option<Self> {
-        let narrow_faults = metadata
-            .faults
-            .iter()
-            .map(|fault| NarrowFault::new(*fault))
-            .collect::<Option<Vec<_>>>();
-        let flag_ids = FLAG_RECIPES.intern(&metadata.flag_recipes)?;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_parts(
+        header: RecoveryHeader,
+        faults: &[CompiledFault],
+        statepoints: &[CompiledStatepoint],
+        recovery_values: &[CompiledRecoveryValue],
+        flag_recipes: &[CompiledFlags],
+        recovery_immediates: &[RecoveryImmediate],
+        source_map: &CompiledSourceMap,
+        call_returns: &[CallReturnSite],
+        arena: &mut TailArena,
+    ) -> Option<Self> {
+        if call_returns
+            .windows(2)
+            .any(|sites| sites[0].word_offset >= sites[1].transfer_word_offset)
+            || call_returns.iter().any(|site| {
+                site.transfer_word_offset > site.word_offset
+                    || u64::from(site.word_offset) * 4 >= u64::from(header.code_len_bytes)
+            })
+        {
+            return None;
+        }
+        let mut scratch = core::mem::take(&mut arena.scratch);
+        scratch.narrow_faults.clear();
+        scratch.wide_faults.clear();
+        let mut all_narrow = true;
+        scratch.narrow_faults.reserve(faults.len());
+        for (index, &fault) in faults.iter().enumerate() {
+            let converted = RecoveryFault::new(header.guest_start, fault)?;
+            if all_narrow {
+                if let Some(narrow) = NarrowFault::new(converted) {
+                    scratch.narrow_faults.push(narrow);
+                } else {
+                    all_narrow = false;
+                    scratch.wide_faults.reserve(faults.len());
+                    for prev in &scratch.narrow_faults[..index] {
+                        scratch.wide_faults.push(prev.widen());
+                    }
+                    scratch.wide_faults.push(converted);
+                }
+            } else {
+                scratch.wide_faults.push(converted);
+            }
+        }
+        if RecoveryStatepoints::encode_into(header.guest_start, statepoints, &mut scratch.statepoints)
+            .is_none()
+        {
+            arena.scratch = scratch;
+            return None;
+        }
+        let result = Self::write_encoded(
+            header,
+            if all_narrow {
+                Some(scratch.narrow_faults.as_slice())
+            } else {
+                None
+            },
+            &scratch.wide_faults,
+            &scratch.statepoints,
+            recovery_values,
+            flag_recipes,
+            recovery_immediates,
+            call_returns,
+            source_map.header(),
+            source_map.entries(),
+            &mut scratch.flag_ids,
+            arena,
+        );
+        arena.scratch = scratch;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_encoded(
+        header: RecoveryHeader,
+        narrow_faults: Option<&[NarrowFault]>,
+        wide_faults: &[RecoveryFault],
+        statepoints: &[u64],
+        recovery_values: &[CompiledRecoveryValue],
+        flag_recipes: &[CompiledFlags],
+        recovery_immediates: &[RecoveryImmediate],
+        call_returns: &[CallReturnSite],
+        source_map_header: SourceMapHeader,
+        source_map_entries: &[u32],
+        flag_ids: &mut Vec<u32>,
+        arena: &mut TailArena,
+    ) -> Option<Self> {
+        FLAG_RECIPES.intern_into(flag_recipes, flag_ids)?;
 
         let mut sections = [Section::default(); SECTION_COUNT];
         let mut end = size_of::<TailHeader>();
@@ -225,70 +309,97 @@ impl RecoveryTail {
             end = end.checked_add(bytes)?;
             Some(())
         };
-        match &narrow_faults {
-            Some(faults) => place(FAULTS, size_of_val(faults.as_slice()), faults.len())?,
-            None => place(
-                FAULTS,
-                size_of_val(&*metadata.faults),
-                metadata.faults.len(),
-            )?,
+        match narrow_faults {
+            Some(faults) => place(FAULTS, size_of_val(faults), faults.len())?,
+            None => place(FAULTS, size_of_val(wide_faults), wide_faults.len())?,
         }
-        place(
-            STATEPOINTS,
-            size_of_val(&*metadata.statepoints.0),
-            metadata.statepoints.0.len(),
-        )?;
-        place(
-            VALUES,
-            size_of_val(&*metadata.recovery_values),
-            metadata.recovery_values.len(),
-        )?;
+        place(STATEPOINTS, size_of_val(statepoints), statepoints.len())?;
+        place(VALUES, size_of_val(recovery_values), recovery_values.len())?;
         place(FLAGS, size_of_val(flag_ids.as_slice()), flag_ids.len())?;
         place(
             IMMEDIATES,
-            size_of_val(&*metadata.recovery_immediates),
-            metadata.recovery_immediates.len(),
+            size_of_val(recovery_immediates),
+            recovery_immediates.len(),
         )?;
+        place(CALL_RETURNS, size_of_val(call_returns), call_returns.len())?;
         place(
-            CALL_RETURNS,
-            size_of_val(&*metadata.call_returns),
-            metadata.call_returns.len(),
+            SOURCE_MAP,
+            size_of_val(source_map_entries),
+            source_map_entries.len(),
         )?;
-        let entries = metadata.source_map.entries();
-        place(SOURCE_MAP, size_of_val(entries), entries.len())?;
 
         let base = arena.allocate(end)?;
-        // SAFETY: `base` is 8-byte aligned and `end` bytes long; every write
-        // stays inside the offsets computed above.
         unsafe {
             base.cast::<TailHeader>().as_ptr().write(TailHeader {
-                guest_start: metadata.guest_start,
-                guest_end: metadata.guest_end,
-                code_len_bytes: metadata.code_len_bytes,
-                body_word_offset: metadata.body_word_offset,
-                frame_bytes: metadata.frame_bytes,
-                return_byte_offset: metadata.return_byte_offset,
-                instruction_count: metadata.instruction_count,
+                guest_start: header.guest_start,
+                guest_end: header.guest_end,
+                code_len_bytes: header.code_len_bytes,
+                body_word_offset: header.body_word_offset,
+                frame_bytes: header.frame_bytes,
+                return_byte_offset: header.return_byte_offset,
+                instruction_count: header.instruction_count,
                 flags: if narrow_faults.is_some() {
                     NARROW_FAULTS
                 } else {
                     0
                 },
-                source_map: metadata.source_map.header(),
+                source_map: source_map_header,
                 sections,
             });
-            match &narrow_faults {
+            match narrow_faults {
                 Some(faults) => copy(base, sections[FAULTS], faults),
-                None => copy(base, sections[FAULTS], &metadata.faults),
+                None => copy(base, sections[FAULTS], wide_faults),
             }
-            copy(base, sections[STATEPOINTS], &metadata.statepoints.0);
-            copy(base, sections[VALUES], &metadata.recovery_values);
-            copy(base, sections[FLAGS], &flag_ids);
-            copy(base, sections[IMMEDIATES], &metadata.recovery_immediates);
-            copy(base, sections[CALL_RETURNS], &metadata.call_returns);
-            copy(base, sections[SOURCE_MAP], entries);
+            copy(base, sections[STATEPOINTS], statepoints);
+            copy(base, sections[VALUES], recovery_values);
+            copy(base, sections[FLAGS], flag_ids.as_slice());
+            copy(base, sections[IMMEDIATES], recovery_immediates);
+            copy(base, sections[CALL_RETURNS], call_returns);
+            copy(base, sections[SOURCE_MAP], source_map_entries);
         }
         Some(Self(base.cast()))
+    }
+
+    pub(crate) fn record_telemetry(&self, sites: usize, flag_recipes: &[CompiledFlags]) {
+        use core::mem::size_of_val;
+        use runtime::telemetry::Cross86Telemetry as T;
+        if !T.is_enabled() {
+            return;
+        }
+        let header = self.header();
+        let fault_count = header.sections[FAULTS].len as usize;
+        T.increment(&T.recovery_units);
+        T.add(&T.recovery_faults, fault_count);
+        T.add(
+            &T.recovery_fault_bytes,
+            fault_count * size_of::<RecoveryFault>(),
+        );
+        T.add(
+            &T.recovery_statepoint_bytes,
+            size_of_val(self.statepoints()),
+        );
+        T.add(&T.recovery_values, self.recovery_values().len());
+        T.add(
+            &T.recovery_value_bytes,
+            size_of_val(self.recovery_values()),
+        );
+        T.add(&T.recovery_flag_recipes, flag_recipes.len());
+        T.add(&T.recovery_flag_bytes, size_of_val(flag_recipes));
+        T.add(&T.recovery_immediates, self.recovery_immediates().len());
+        T.add(
+            &T.recovery_immediate_bytes,
+            size_of_val(self.recovery_immediates()),
+        );
+        T.add(&T.recovery_call_returns, self.call_returns().len());
+        T.add(
+            &T.recovery_call_return_bytes,
+            size_of_val(self.call_returns()),
+        );
+        T.add(
+            &T.recovery_source_map_bytes,
+            self.section::<u32>(SOURCE_MAP).len() * size_of::<u32>(),
+        );
+        T.add(&T.recovery_sites, sites);
     }
 }
 
@@ -344,12 +455,15 @@ impl FlagRecipePool {
         Some(unsafe { chunk.add(id % POOL_CHUNK_LEN).read() })
     }
 
-    /// The pool ids of `recipes`, adding the ones not stored yet.
-    fn intern(&self, recipes: &[CompiledFlags]) -> Option<Vec<u32>> {
+    fn intern_into(&self, recipes: &[CompiledFlags], result: &mut Vec<u32>) -> Option<()> {
+        result.clear();
+        if recipes.is_empty() {
+            return Some(());
+        }
+        result.reserve(recipes.len());
         let mut writer = self.writer.lock();
         let writer = &mut *writer;
         let ids = writer.ids.get_or_insert_with(HashMap::new);
-        let mut result = Vec::with_capacity(recipes.len());
         for recipe in recipes {
             if let Some(&id) = ids.get(recipe) {
                 result.push(id);
@@ -365,26 +479,31 @@ impl FlagRecipePool {
                 chunk = Box::into_raw(storage).cast::<CompiledFlags>();
                 slot.store(chunk, Ordering::Release);
             }
-            // SAFETY: the writer lock serializes slot writes; no reader knows
-            // `id` before this returns.
             unsafe { chunk.add(index % POOL_CHUNK_LEN).write(*recipe) };
             writer.len = id.checked_add(1)?;
             ids.insert(*recipe, id);
             result.push(id);
         }
-        Some(result)
+        Some(())
     }
 }
 
 const CHUNK_WORDS: usize = 128 * 1024;
 
-/// Bump allocation in 1 MiB chunks that live as long as the arena. Larger
-/// requests get a chunk of their own.
+#[derive(Debug, Default)]
+struct TailScratch {
+    narrow_faults: Vec<NarrowFault>,
+    wide_faults: Vec<RecoveryFault>,
+    statepoints: Vec<u64>,
+    flag_ids: Vec<u32>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TailArena {
     chunks: Vec<Box<[u64]>>,
     used_words: usize,
     large: Vec<Box<[u64]>>,
+    scratch: TailScratch,
 }
 
 impl TailArena {

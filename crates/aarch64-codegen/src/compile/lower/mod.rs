@@ -1,5 +1,5 @@
 mod call;
-mod control;
+pub(super) mod control;
 mod copies;
 mod dispatch;
 mod flags;

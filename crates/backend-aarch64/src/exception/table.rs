@@ -10,8 +10,8 @@ use runtime::sync::SpinMutex;
 use crate::compile::atomic::AtomicSlowPath;
 use crate::compile::tso::TsoPatch;
 use crate::recovery::{
-    FaultSite, MachineState, RecoveryBlock, RecoveryError, RecoveryFault, RecoveryMetadata,
-    RecoveryStatepoint, RecoveryTail, TailArena,
+    FaultSite, MachineState, RecoveryBlock, RecoveryError, RecoveryFault, RecoveryStatepoint,
+    RecoveryTail, TailArena,
 };
 
 use super::atomic::AtomicSite;
@@ -62,15 +62,45 @@ impl ExceptionTable {
 
     /// Stores `metadata` in this table and publishes it for the unit at
     /// `host_entry`; the stored copy, also when the unit has nothing to publish.
-    pub(crate) fn publish(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_parts(
         &self,
         host_entry: u64,
-        metadata: &RecoveryMetadata,
+        header: crate::recovery::RecoveryHeader,
+        faults: &[aarch64_codegen::CompiledFault],
+        statepoints: &[aarch64_codegen::CompiledStatepoint],
+        recovery_values: &[aarch64_codegen::CompiledRecoveryValue],
+        flag_recipes: &[aarch64_codegen::CompiledFlags],
+        recovery_immediates: &[aarch64_codegen::RecoveryImmediate],
+        source_map: &aarch64_codegen::CompiledSourceMap,
+        call_returns: &[crate::recovery::CallReturnSite],
         atomic_slow_paths: &[AtomicSlowPath],
         tso_patches: &[TsoPatch],
     ) -> Option<ExceptionMetadata> {
         let mut owned = self.owned.lock();
-        let tail = RecoveryTail::write(metadata, &mut owned.tails)?;
+        let tail = RecoveryTail::write_parts(
+            header,
+            faults,
+            statepoints,
+            recovery_values,
+            flag_recipes,
+            recovery_immediates,
+            source_map,
+            call_returns,
+            &mut owned.tails,
+        )?;
+        tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
+        self.publish_tail(owned, host_entry, tail, atomic_slow_paths, tso_patches)
+    }
+
+    fn publish_tail(
+        &self,
+        mut owned: runtime::sync::SpinMutexGuard<'_, OwnedTable>,
+        host_entry: u64,
+        tail: RecoveryTail,
+        atomic_slow_paths: &[AtomicSlowPath],
+        tso_patches: &[TsoPatch],
+    ) -> Option<ExceptionMetadata> {
         let published = ExceptionMetadata { recovery: tail };
         let Some(recovery) = RecoveryBlock::new(host_entry, tail) else {
             return Some(published);

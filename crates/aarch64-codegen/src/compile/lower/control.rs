@@ -78,6 +78,11 @@ impl<B> Drop for ControlEmitter<'_, '_, '_, '_, '_, B> {
             .give_positions(core::mem::take(&mut self.edge_stub_offsets));
         self.pool
             .give_positions(core::mem::take(&mut self.exit_stub_offsets));
+        self.pool
+            .give_edge_stubs(core::mem::take(&mut self.edge_stubs));
+        self.pool
+            .give_exit_stubs(core::mem::take(&mut self.exit_stubs));
+        self.pool.give_fixups(core::mem::take(&mut self.fixups));
     }
 }
 
@@ -102,9 +107,9 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
             poll_offsets,
             edge_stub_offsets: pool.take_positions(),
             exit_stub_offsets: pool.take_positions(),
-            edge_stubs: Vec::new(),
-            exit_stubs: Vec::new(),
-            fixups: Vec::new(),
+            edge_stubs: pool.take_edge_stubs(),
+            exit_stubs: pool.take_exit_stubs(),
+            fixups: pool.take_fixups(),
             exits: Vec::new(),
             emitter,
             bindings,
@@ -932,18 +937,18 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
     }
 }
 
-#[derive(Copy, Clone)]
-struct EdgeStub {
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct EdgeStub {
     source: BlockId,
     taken: bool,
     target: BlockId,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 struct EdgeStubId(usize);
 
-#[derive(Copy, Clone)]
-struct ExitStub {
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ExitStub {
     source: BlockId,
     taken: bool,
     terminator: Terminator,
@@ -952,17 +957,17 @@ struct ExitStub {
     write_state: bool,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 struct ExitStubId(usize);
 
-#[derive(Copy, Clone)]
-struct Fixup {
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Fixup {
     from: usize,
     target: Label,
     kind: BranchRelocKind,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 enum Label {
     Block(BlockId),
     Poll(BlockId),

@@ -273,7 +273,7 @@ impl CompiledStatepoint {
             CompiledFlags::Native { carry_inverted } => CompiledFlagRef::native(carry_inverted),
             CompiledFlags::Nzcv { carry_inverted } => CompiledFlagRef::nzcv(carry_inverted),
             recipe => {
-                let index = match recipes.iter().position(|&candidate| candidate == recipe) {
+                let index = match recipes.iter().rposition(|&candidate| candidate == recipe) {
                     Some(index) => index,
                     None => {
                         recipes.push(recipe);
@@ -483,7 +483,7 @@ impl RecoveryScalar {
     ) -> Result<Self, ()> {
         let index = match immediates
             .iter()
-            .position(|&candidate| candidate == RecoveryImmediate { value, ty })
+            .rposition(|&candidate| candidate == RecoveryImmediate { value, ty })
         {
             Some(index) => index,
             None => {

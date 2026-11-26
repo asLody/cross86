@@ -4,12 +4,12 @@ mod flags;
 mod state;
 mod tail;
 
-use alloc::{boxed::Box, vec::Vec};
-use core::ops::Deref;
+#[cfg(test)]
+use alloc::boxed::Box;
 
 use aarch64_codegen::{
     CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlags, CompiledRecoveryValue,
-    CompiledSourceMap, CompiledStatepoint, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
+    CompiledStatepoint, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
 };
 use runtime::context::GuestContext;
 
@@ -23,24 +23,6 @@ pub(crate) struct CallReturnSite {
     pub guest_ip: u64,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct RecoveryMetadata {
-    pub code_len_bytes: u32,
-    pub body_word_offset: u32,
-    pub frame_bytes: u32,
-    pub return_byte_offset: u32,
-    pub guest_start: u64,
-    pub guest_end: u64,
-    pub instruction_count: u16,
-    faults: Box<[RecoveryFault]>,
-    statepoints: RecoveryStatepoints,
-    pub recovery_values: RecoveryList<CompiledRecoveryValue>,
-    pub flag_recipes: RecoveryList<CompiledFlags>,
-    pub recovery_immediates: RecoveryList<RecoveryImmediate>,
-    pub source_map: CompiledSourceMap,
-    pub call_returns: Box<[CallReturnSite]>,
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryHeader {
     pub code_len_bytes: u32,
@@ -51,128 +33,6 @@ pub(crate) struct RecoveryHeader {
     pub guest_end: u64,
     pub instruction_count: u16,
 }
-
-impl RecoveryMetadata {
-    pub(crate) fn new(
-        header: RecoveryHeader,
-        faults: &[CompiledFault],
-        statepoints: &[CompiledStatepoint],
-        recovery_values: &mut alloc::vec::Vec<CompiledRecoveryValue>,
-        flag_recipes: &mut alloc::vec::Vec<CompiledFlags>,
-        recovery_immediates: &mut alloc::vec::Vec<RecoveryImmediate>,
-        source_map: &mut CompiledSourceMap,
-        call_returns: &[CallReturnSite],
-    ) -> Option<Self> {
-        if call_returns
-            .windows(2)
-            .any(|sites| sites[0].word_offset >= sites[1].transfer_word_offset)
-            || call_returns.iter().any(|site| {
-                site.transfer_word_offset > site.word_offset
-                    || u64::from(site.word_offset) * 4 >= u64::from(header.code_len_bytes)
-            })
-        {
-            return None;
-        }
-        let faults = faults
-            .iter()
-            .copied()
-            .map(|fault| RecoveryFault::new(header.guest_start, fault))
-            .collect::<Option<alloc::vec::Vec<_>>>()?
-            .into_boxed_slice();
-        let statepoints = RecoveryStatepoints::new(header.guest_start, statepoints)?;
-        Some(Self {
-            code_len_bytes: header.code_len_bytes,
-            body_word_offset: header.body_word_offset,
-            frame_bytes: header.frame_bytes,
-            return_byte_offset: header.return_byte_offset,
-            guest_start: header.guest_start,
-            guest_end: header.guest_end,
-            instruction_count: header.instruction_count,
-            faults,
-            statepoints,
-            recovery_values: RecoveryList::from(core::mem::take(recovery_values)),
-            flag_recipes: RecoveryList::from(core::mem::take(flag_recipes)),
-            recovery_immediates: RecoveryList::from(core::mem::take(recovery_immediates)),
-            source_map: core::mem::take(source_map),
-            call_returns: call_returns.to_vec().into_boxed_slice(),
-        })
-    }
-}
-
-impl RecoveryMetadata {
-    /// Counts this unit's sections in the exported telemetry: entries and the
-    /// bytes their in-memory representation occupies, `sites` exception sites.
-    pub(crate) fn record_telemetry(&self, sites: usize) {
-        use core::mem::size_of_val;
-        use runtime::telemetry::Cross86Telemetry as T;
-        if !T.is_enabled() {
-            return;
-        }
-        T.increment(&T.recovery_units);
-        T.add(&T.recovery_faults, self.faults.len());
-        T.add(&T.recovery_fault_bytes, size_of_val(&*self.faults));
-        T.add(
-            &T.recovery_statepoint_bytes,
-            size_of_val(&*self.statepoints.0),
-        );
-        T.add(&T.recovery_values, self.recovery_values.len());
-        T.add(&T.recovery_value_bytes, size_of_val(&*self.recovery_values));
-        T.add(&T.recovery_flag_recipes, self.flag_recipes.len());
-        T.add(&T.recovery_flag_bytes, size_of_val(&*self.flag_recipes));
-        T.add(&T.recovery_immediates, self.recovery_immediates.len());
-        T.add(
-            &T.recovery_immediate_bytes,
-            size_of_val(&*self.recovery_immediates),
-        );
-        T.add(&T.recovery_call_returns, self.call_returns.len());
-        T.add(
-            &T.recovery_call_return_bytes,
-            size_of_val(&*self.call_returns),
-        );
-        T.add(
-            &T.recovery_source_map_bytes,
-            self.source_map.encoded_bytes(),
-        );
-        T.add(&T.recovery_sites, sites);
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum RecoveryList<T> {
-    Empty,
-    One(T),
-    Many(Box<[T]>),
-}
-
-impl<T> From<Vec<T>> for RecoveryList<T> {
-    fn from(mut values: Vec<T>) -> Self {
-        match values.len() {
-            0 => Self::Empty,
-            1 => Self::One(
-                values
-                    .pop()
-                    .unwrap_or_else(|| unreachable!("one value was present")),
-            ),
-            _ => Self::Many(values.into_boxed_slice()),
-        }
-    }
-}
-
-impl<T> Deref for RecoveryList<T> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Empty => &[],
-            Self::One(value) => core::slice::from_ref(value),
-            Self::Many(values) => values,
-        }
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<RecoveryList<CompiledFlags>>() == 32);
-const _: () = assert!(core::mem::size_of::<RecoveryList<CompiledRecoveryValue>>() == 24);
-const _: () = assert!(core::mem::size_of::<RecoveryList<RecoveryImmediate>>() == 24);
 
 #[derive(Debug)]
 pub(crate) struct RecoveryBlock {
@@ -442,7 +302,7 @@ pub(crate) struct RecoveryFault {
 }
 
 impl RecoveryFault {
-    fn new(guest_start: u64, fault: CompiledFault) -> Option<Self> {
+    pub(super) fn new(guest_start: u64, fault: CompiledFault) -> Option<Self> {
         Some(Self {
             word_offset: fault.word_offset(),
             guest: GuestOffset::new(guest_start, fault.guest_ip())?,
@@ -569,7 +429,7 @@ pub(crate) struct RecoveryStatepoint {
 }
 
 impl RecoveryStatepoint {
-    fn new(guest_start: u64, point: CompiledStatepoint) -> Option<Self> {
+    pub(super) fn new(guest_start: u64, point: CompiledStatepoint) -> Option<Self> {
         Some(Self {
             word_offset: point.word_offset(),
             guest: GuestOffset::new(guest_start, point.guest_ip())?,
@@ -593,18 +453,23 @@ impl RecoveryStatepoint {
 const _: () = assert!(core::mem::size_of::<RecoveryStatepoint>() == 12);
 
 #[derive(Debug, Eq, PartialEq)]
-struct RecoveryStatepoints(Box<[u64]>);
+pub(super) struct RecoveryStatepoints(#[cfg(test)] Box<[u64]>);
 
 impl RecoveryStatepoints {
     const WIDE: u32 = u32::MAX;
 
-    fn new(guest_start: u64, points: &[CompiledStatepoint]) -> Option<Self> {
-        let mut entries = alloc::vec::Vec::with_capacity(points.len());
+    pub(super) fn encode_into(
+        guest_start: u64,
+        points: &[CompiledStatepoint],
+        entries: &mut alloc::vec::Vec<u64>,
+    ) -> Option<()> {
+        entries.clear();
+        entries.reserve(points.len());
         for point in points {
             let point = RecoveryStatepoint::new(guest_start, *point)?;
-            Self::push(&mut entries, point);
+            Self::push(entries, point);
         }
-        Some(Self(entries.into_boxed_slice()))
+        Some(())
     }
 
     fn push(entries: &mut alloc::vec::Vec<u64>, point: RecoveryStatepoint) {

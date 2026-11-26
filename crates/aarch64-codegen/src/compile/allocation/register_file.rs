@@ -151,6 +151,7 @@ impl<C: AllocClass> RegisterFile<C> {
         inst: aarch64_ir::InstId,
         instruction: aarch64_ir::Instruction,
         result_index: u8,
+        value_is_immediate: bool,
     ) -> Result<(), CompileError> {
         if state.layout.use_count(value) == 0 && state.result.is_none_or(|(root, _)| root != value)
         {
@@ -167,7 +168,7 @@ impl<C: AllocClass> RegisterFile<C> {
             return Ok(());
         }
         let active = ActiveValue { value };
-        if is_immediate(state.superblock, value) && state.layout.use_count(value) <= 1 {
+        if value_is_immediate && state.layout.use_count(value) <= 1 {
             return Ok(());
         }
         self.allocate(state, active, inst, instruction, result_index)
@@ -194,6 +195,8 @@ impl<C: AllocClass> RegisterFile<C> {
         self.evict_fixed(state, resident, register, Some(inst))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn fill_operand(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -410,6 +413,8 @@ impl<C: AllocClass> RegisterFile<C> {
             })
     }
 
+    #[cold]
+    #[inline(never)]
     fn spill_resident(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -455,6 +460,8 @@ impl<C: AllocClass> RegisterFile<C> {
             })
     }
 
+    #[cold]
+    #[inline(never)]
     fn spill_candidate(
         &self,
         state: &mut AllocationState<'_>,
