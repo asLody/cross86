@@ -96,14 +96,14 @@ impl Layout {
             }
             if opcode == Opcode::LoadMem {
                 if let Some(&operand) = superblock
-                    .operands(inst)
+                    .instruction_operands(instruction)
                     .and_then(|operands| operands.get(1))
                 {
                     load_idx_bloom |= 1_u64 << (operand.index() & 63);
                 }
             } else if opcode == Opcode::StoreMem
                 && let Some(&operand) = superblock
-                    .operands(inst)
+                    .instruction_operands(instruction)
                     .and_then(|operands| operands.get(2))
             {
                 store_idx_bloom |= 1_u64 << (operand.index() & 63);
@@ -145,11 +145,14 @@ impl Layout {
                 .ok_or(CompileError::InvalidBlock(block))?;
             let mut has_fault = false;
             for (offset, instruction) in block_instructions.iter().enumerate() {
+                let opcode = instruction.opcode();
+                if is_tombstone(opcode) {
+                    continue;
+                }
                 let inst =
                     InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                 let props = instruction.properties();
-                let keep = match instruction.opcode() {
-                    opcode if is_tombstone(opcode) => false,
+                let keep = match opcode {
                     Opcode::Immediate => reusable_immediate(
                         superblock,
                         block,

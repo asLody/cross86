@@ -7,14 +7,18 @@ use crate::{
 
 const NZCV: FlagMask = FlagMask::NZCV;
 
+const FLAG_REMOVABLE: u8 = 1 << 0;
+const FLAG_SPECIAL: u8 = 1 << 1;
+const FLAG_INERT: u8 = 1 << 2;
+const FLAG_REMOVABLE_VALUE: u8 = 1 << 3;
+const FLAG_MAY_FAULT: u8 = 1 << 4;
+
 #[derive(Copy, Clone)]
 struct FlagInfo {
     read: FlagMask,
     write: FlagMask,
     replacement: Option<Opcode>,
-    removable: bool,
-    special: bool,
-    inert: bool,
+    flags: u8,
 }
 
 impl FlagInfo {
@@ -22,13 +26,11 @@ impl FlagInfo {
         read: FlagMask::NONE,
         write: FlagMask::NONE,
         replacement: None,
-        removable: false,
-        special: false,
-        inert: false,
+        flags: 0,
     };
 
     const INERT: Self = Self {
-        inert: true,
+        flags: FLAG_INERT,
         ..Self::EMPTY
     };
 
@@ -42,7 +44,7 @@ impl FlagInfo {
     const fn write(write: FlagMask) -> Self {
         Self {
             write,
-            removable: true,
+            flags: FLAG_REMOVABLE,
             ..Self::EMPTY
         }
     }
@@ -57,9 +59,46 @@ impl FlagInfo {
 
     const fn special() -> Self {
         Self {
-            special: true,
+            flags: FLAG_SPECIAL,
             ..Self::EMPTY
         }
+    }
+
+    #[inline]
+    const fn with_opcode_props(mut self, opcode: Opcode) -> Self {
+        let props = opcode.properties();
+        if props.contains(crate::OpProperties::PURE) || matches!(opcode, Opcode::ReadState) {
+            self.flags |= FLAG_REMOVABLE_VALUE;
+        }
+        if props.contains(crate::OpProperties::MAY_FAULT) {
+            self.flags |= FLAG_MAY_FAULT;
+        }
+        self
+    }
+
+    #[inline]
+    const fn is_inert(self) -> bool {
+        self.flags & FLAG_INERT != 0
+    }
+
+    #[inline]
+    const fn is_removable(self) -> bool {
+        self.flags & FLAG_REMOVABLE != 0
+    }
+
+    #[inline]
+    const fn is_special(self) -> bool {
+        self.flags & FLAG_SPECIAL != 0
+    }
+
+    #[inline]
+    const fn is_removable_value(self) -> bool {
+        self.flags & FLAG_REMOVABLE_VALUE != 0
+    }
+
+    #[inline]
+    const fn may_fault(self) -> bool {
+        self.flags & FLAG_MAY_FAULT != 0
     }
 }
 
@@ -220,15 +259,16 @@ fn scan_block<const REVISIT: bool>(
     let Some(range) = superblock.block_instruction_range(block) else {
         return required;
     };
+    if range.end > superblock.instructions.len() {
+        return required;
+    }
 
     for index in range.clone().rev() {
-        let inst = InstId::from_index(index)
-            .unwrap_or_else(|| unreachable!("instruction indices are representable"));
         if REVISIT && dead[index] {
             continue;
         }
 
-        let mut instruction = superblock.instructions[inst];
+        let mut instruction = superblock.instructions.as_slice()[index];
         let opcode = instruction.opcode();
         if opcode == Opcode::Nop {
             if REVISIT {
@@ -236,36 +276,35 @@ fn scan_block<const REVISIT: bool>(
             }
             continue;
         }
-        let props = opcode.properties();
+        let info = FLAG_INFO[opcode as usize];
         if precise_fault_flags
-            && props.contains(crate::OpProperties::MAY_FAULT)
-            && let Some(flags) = superblock.recovery_flags(inst)
+            && info.may_fault()
+            && let Some(flags) = superblock.instruction_recovery_flags(instruction)
         {
             required = required.union(flags.native_mask());
         }
-        let info = FLAG_INFO[opcode as usize];
-        if info.inert {
-            if (props.contains(crate::OpProperties::PURE) || opcode == Opcode::ReadState)
-                && results_unused_instruction(superblock, instruction)
-            {
+        if info.is_inert() {
+            if info.is_removable_value() && results_unused_instruction(superblock, instruction) {
                 if REVISIT {
                     dead[index] = true;
                 }
+                let inst = InstId::from_index(index)
+                    .unwrap_or_else(|| unreachable!("instruction indices are representable"));
                 superblock.remove_instruction(inst);
             }
             continue;
         }
+        let inst = InstId::from_index(index)
+            .unwrap_or_else(|| unreachable!("instruction indices are representable"));
         if opcode == Opcode::SubNzcv {
             rewrite_narrow_zero_compare(superblock, &range, index, inst, required);
             widen_unsigned_compare(superblock, inst, required);
             instruction = superblock.instructions[inst];
         }
         let effects = classify_info(info, instruction.opcode(), instruction.aux());
-        let removable_value =
-            instruction.properties().contains(crate::OpProperties::PURE)
-                || instruction.opcode() == Opcode::ReadState;
+        let removable_value = FLAG_INFO[instruction.opcode() as usize].is_removable_value();
         let unused_write = effects.write.intersect(required).is_empty();
-        let removable_flags = unused_write && (effects.removable || effects.replacement.is_some());
+        let removable_flags = unused_write && (effects.is_removable() || effects.replacement.is_some());
         let results_are_unused = (removable_value || removable_flags || !unused_write)
             .then(|| results_unused_instruction(superblock, instruction));
         let result_is_dead =
@@ -1198,10 +1237,14 @@ fn results_unused_instruction(superblock: &SuperBlock, instruction: crate::Instr
         return true;
     }
     let start = instruction.result_start() as usize;
+    let values = superblock.values.as_slice();
+    if count == 1 {
+        return values.get(start).is_some_and(|result| result.use_count() == 0);
+    }
     let Some(end) = start.checked_add(count) else {
         return false;
     };
-    let Some(results) = superblock.values.as_slice().get(start..end) else {
+    let Some(results) = values.get(start..end) else {
         return false;
     };
     results.iter().all(|result| result.use_count() == 0)
@@ -2198,7 +2241,7 @@ const FLAG_INFO: [FlagInfo; Opcode::COUNT] = {
     let mut index = 0;
     while index < Opcode::COUNT {
         let opcode = Opcode::ALL[index];
-        table[opcode as usize] = classify_const(opcode);
+        table[opcode as usize] = classify_const(opcode).with_opcode_props(opcode);
         index += 1;
     }
     table
@@ -2213,17 +2256,13 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
             read: FlagMask::CF,
             write: NZCV,
             replacement: Some(Opcode::Adc),
-            removable: false,
-            special: false,
-            inert: false,
+            flags: 0,
         },
         Opcode::SbbWithFlags => FlagInfo {
             read: FlagMask::CF,
             write: NZCV,
             replacement: Some(Opcode::Sbb),
-            removable: false,
-            special: false,
-            inert: false,
+            flags: 0,
         },
         Opcode::AddNzcv
         | Opcode::SubNzcv
@@ -2234,26 +2273,20 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         Opcode::AdcNzcv | Opcode::SbbNzcv => FlagInfo {
             read: FlagMask::CF,
             write: NZCV,
-            removable: true,
             replacement: None,
-            special: false,
-            inert: false,
+            flags: FLAG_REMOVABLE,
         },
         Opcode::NarrowAdcNzcv | Opcode::NarrowSbbNzcv => FlagInfo {
             read: FlagMask::CF,
             write: NZCV,
-            removable: true,
             replacement: None,
-            special: false,
-            inert: false,
+            flags: FLAG_REMOVABLE,
         },
         Opcode::NarrowAdc | Opcode::NarrowSbb => FlagInfo {
             read: FlagMask::CF,
             write: FlagMask::ARITHMETIC,
             replacement: None,
-            removable: false,
-            special: false,
-            inert: false,
+            flags: 0,
         },
         Opcode::Adc | Opcode::Sbb => FlagInfo::read(FlagMask::CF),
         Opcode::ShiftFlags => FlagInfo {
@@ -2268,17 +2301,13 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
                 .union(FlagMask::OF)
                 .union(FlagMask::PF),
             replacement: None,
-            removable: true,
-            special: false,
-            inert: false,
+            flags: FLAG_REMOVABLE,
         },
         Opcode::RotateFlags => FlagInfo {
             read: FlagMask::CF.union(FlagMask::OF),
             write: FlagMask::CF.union(FlagMask::OF),
             replacement: None,
-            removable: true,
-            special: false,
-            inert: false,
+            flags: FLAG_REMOVABLE,
         },
         Opcode::LoadNzcv => FlagInfo::read(NZCV),
         Opcode::LoadPf => FlagInfo::read(FlagMask::PF),
@@ -2288,10 +2317,8 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         Opcode::CarryInvert => FlagInfo {
             read: FlagMask::CF,
             write: FlagMask::CF,
-            removable: true,
             replacement: None,
-            special: false,
-            inert: false,
+            flags: FLAG_REMOVABLE,
         },
         Opcode::SetSmallNzv => {
             FlagInfo::write(FlagMask::SF.union(FlagMask::ZF).union(FlagMask::OF))
@@ -2299,10 +2326,8 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         Opcode::AxFlag => FlagInfo {
             read: FlagMask::CF.union(FlagMask::ZF).union(FlagMask::OF),
             write: NZCV,
-            removable: true,
             replacement: None,
-            special: false,
-            inert: false,
+            flags: FLAG_REMOVABLE,
         },
         Opcode::NzcvSelect
         | Opcode::SelectNzcv
@@ -2326,7 +2351,7 @@ fn classify(opcode: Opcode, aux: u64) -> FlagInfo {
 
 #[inline]
 fn classify_info(info: FlagInfo, opcode: Opcode, aux: u64) -> FlagInfo {
-    if !info.special {
+    if !info.is_special() {
         return info;
     }
 

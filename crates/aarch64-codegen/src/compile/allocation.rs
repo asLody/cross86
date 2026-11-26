@@ -236,6 +236,8 @@ pub(super) struct Allocation {
     first_next: Vec<u32>,
     preferences: Vec<Option<StaticRegister>>,
     static_accesses: Vec<Option<StaticAccess>>,
+    live_in_ranges: Vec<(u32, u32)>,
+    live_ins: Vec<(StaticRegister, ValueId)>,
     spill_slots: Vec<Option<SpillSlot>>,
     current_locations: Vec<PackedLocation>,
     current_next_uses: Vec<u32>,
@@ -332,6 +334,8 @@ impl Allocation {
         pool.give_positions(self.first_next);
         pool.give_static_registers(self.preferences);
         pool.give_static_accesses(self.static_accesses);
+        pool.give_block_ranges(self.live_in_ranges);
+        pool.give_live_ins(self.live_ins);
         pool.give_spill_slots(self.spill_slots);
         pool.give_locations(self.current_locations);
         pool.give_positions(self.current_next_uses);
@@ -371,6 +375,8 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
+            live_in_ranges,
+            live_ins,
         } = OperandInfo::build(
             superblock,
             representatives,
@@ -410,6 +416,8 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
+            live_in_ranges,
+            live_ins,
             spill_slots: pool.take_spill_slots(),
             current_locations: pool.take_locations(),
             current_next_uses: pool.take_positions(),
@@ -473,6 +481,8 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
+            live_in_ranges,
+            live_ins,
             spill_slots,
             current_locations,
             current_next_uses,
@@ -481,6 +491,11 @@ impl Allocation {
         } = self;
         gprs.reset();
         vectors.reset();
+        let (live_in_start, live_in_end) = live_in_ranges
+            .get(block.index())
+            .copied()
+            .unwrap_or((0, 0));
+        let block_live_ins = &live_ins[live_in_start as usize..live_in_end as usize];
         BlockAllocator::new(
             superblock,
             layout,
@@ -506,6 +521,7 @@ impl Allocation {
             spill_bytes,
             preferences,
             static_accesses,
+            block_live_ins,
         )
         .run()
     }
@@ -1069,6 +1085,7 @@ struct BlockAllocator<'a> {
     native_flags: super::NativeFlags,
     available_gprs: &'a mut [u32],
     available_vectors: &'a mut [u32],
+    live_ins: &'a [(StaticRegister, ValueId)],
 }
 
 impl<'a> BlockAllocator<'a> {
@@ -1098,6 +1115,7 @@ impl<'a> BlockAllocator<'a> {
         spill_bytes: &'a mut u32,
         preferences: &'a [Option<StaticRegister>],
         static_accesses: &'a mut [Option<StaticAccess>],
+        live_ins: &'a [(StaticRegister, ValueId)],
     ) -> Self {
         Self {
             superblock,
@@ -1142,27 +1160,15 @@ impl<'a> BlockAllocator<'a> {
             native_flags: config.flags(),
             available_gprs,
             available_vectors,
+            live_ins,
         }
     }
 
-    fn reserve_live_ins(&mut self, block_start: usize, count: usize) {
-        let mut defined_gprs = RegisterSet::EMPTY;
-        let mut defined_vectors = RegisterSet::EMPTY;
-        let end = block_start + count;
-        for access in self.state.static_accesses[block_start..end]
-            .iter()
-            .copied()
-            .flatten()
-        {
-            match access.register {
-                StaticRegister::Gpr(_) => {
-                    self.gprs
-                        .track_static_access(&mut defined_gprs, access, access.kind);
-                }
-                StaticRegister::Vector(_) => {
-                    self.vectors
-                        .track_static_access(&mut defined_vectors, access, access.kind);
-                }
+    fn reserve_live_ins(&mut self) {
+        for &(register, value) in self.live_ins {
+            match register {
+                StaticRegister::Gpr(reg) => self.gprs.reserve_live_in(reg, value),
+                StaticRegister::Vector(reg) => self.vectors.reserve_live_in(reg, value),
             }
         }
     }
@@ -1173,19 +1179,19 @@ impl<'a> BlockAllocator<'a> {
             .layout
             .instruction_slice(self.block)
             .ok_or(CompileError::InvalidBlock(self.block))?;
-        self.reserve_live_ins(block_start, instructions.len());
+        self.reserve_live_ins();
+        let all_instructions = self.superblock.instruction_slice();
         for (offset, &inst) in instructions.iter().enumerate() {
             let position = block_start + offset;
-            let instruction = *self
-                .superblock
-                .instruction(inst)
+            let instruction = *all_instructions
+                .get(inst.index())
                 .ok_or(CompileError::InvalidInstruction(inst))?;
             let move_start = self.state.moves.len();
             let (input_start, input_end) = self.input_range(position)?;
             let props = instruction.properties();
             let mut protected_gprs = RegisterSet::EMPTY;
             if props.contains(OpProperties::MAY_FAULT)
-                && let Some(flags) = self.superblock.recovery_flags(inst)
+                && let Some(flags) = self.superblock.instruction_recovery_flags(instruction)
             {
                 let native_mask = flags.native_mask();
                 if native_mask.contains(FlagMask::PF) {
@@ -1198,7 +1204,7 @@ impl<'a> BlockAllocator<'a> {
             self.state
                 .begin_instruction(position, inst, input_start, input_end, protected_gprs);
             self.state.advance_next_uses(input_start, input_end);
-            let static_access = self.state.static_accesses.get(position).copied().flatten();
+            let static_access = self.state.static_accesses[position];
             if let Some(access) = static_access {
                 match access.register {
                     StaticRegister::Gpr(_) => {
@@ -1401,14 +1407,9 @@ fn static_access<B: StateBindings>(
     representatives: &[ValueId],
     bindings: &B,
     inst: aarch64_ir::InstId,
+    instruction: aarch64_ir::Instruction,
     inputs: &[AllocatedOperand],
 ) -> Result<Option<StaticAccess>, CompileError> {
-    let instruction = superblock
-        .instruction(inst)
-        .ok_or(CompileError::InvalidInstruction(inst))?;
-    // PF/AF are implicit flag scratch homes. Several flag-producing lowerings
-    // clobber them without explicit StorePf/StoreAf IR, so they must not become
-    // canonical SSA locations through static coalescing.
     let (value, kind) = match instruction.opcode() {
         Opcode::ReadState => (
             superblock

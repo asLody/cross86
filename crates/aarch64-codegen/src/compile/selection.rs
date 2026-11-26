@@ -24,15 +24,19 @@ pub(super) fn value_representatives(
     superblock: &SuperBlock,
     mut representatives: Vec<ValueId>,
 ) -> Vec<ValueId> {
-    representatives.reserve(superblock.value_count());
-    for (index, record) in superblock.value_slice().iter().enumerate() {
-        let value = ValueId::from_index(index)
-            .unwrap_or_else(|| unreachable!("value indices are representable"));
-        let representative = match record.definition() {
-            ValueDef::Alias { value: source } => representatives[source.index()],
-            ValueDef::Instruction { .. } => value,
-        };
-        representatives.push(representative);
+    let values = superblock.value_slice();
+    let count = values.len();
+    representatives.clear();
+    representatives.extend((0..count).map(|index| {
+        ValueId::from_index(index)
+            .unwrap_or_else(|| unreachable!("value indices are representable"))
+    }));
+    if superblock.has_alias() {
+        for (index, record) in values.iter().enumerate() {
+            if let ValueDef::Alias { value: source } = record.definition() {
+                representatives[index] = representatives[source.index()];
+            }
+        }
     }
     representatives
 }
@@ -59,7 +63,7 @@ pub(super) fn visit_inputs(
     mut visit: impl FnMut(ValueId, bool),
 ) -> Result<(), CompileError> {
     let operands = superblock
-        .operands(inst)
+        .instruction_operands(&instruction)
         .ok_or(CompileError::InvalidInstruction(inst))?;
     let opcode = instruction.opcode();
     let late_uses = opcode.late_uses();
@@ -195,7 +199,7 @@ pub(super) fn visit_machine_inputs(
         .properties()
         .contains(aarch64_ir::OpProperties::MAY_FAULT)
     {
-        for value in superblock.recovery_inputs(inst) {
+        for value in superblock.instruction_recovery_inputs(instruction) {
             let value = read_view(superblock, value)?;
             visit(MachineInput {
                 value: representatives[value.index()],

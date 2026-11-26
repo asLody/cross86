@@ -124,24 +124,10 @@ impl<C: AllocClass> RegisterFile<C> {
         Ok(())
     }
 
-    pub(super) fn track_static_access(
-        &mut self,
-        defined: &mut RegisterSet<C>,
-        access: StaticAccess,
-        kind: StaticAccessKind,
-    ) {
-        let Some(register) = C::static_register(access.register) else {
-            return;
-        };
-        match kind {
-            StaticAccessKind::Read if !defined.contains(register) => {
-                self.live_in[register.index() as usize].get_or_insert(access.value);
-                self.dirty.insert(register);
-                self.refresh_occupied(register);
-            }
-            StaticAccessKind::Write => defined.insert(register),
-            StaticAccessKind::Read => {}
-        }
+    pub(super) fn reserve_live_in(&mut self, register: Register<C>, value: ValueId) {
+        self.live_in[register.index() as usize] = Some(value);
+        self.dirty.insert(register);
+        self.refresh_occupied(register);
     }
 
     pub(super) fn allocate_value(

@@ -27,6 +27,7 @@ pub(crate) mod hints {
     pub(crate) const AUX_FLAG_STORE: u32 = 1 << 11;
     pub(crate) const WORD_OVERHEAD: u32 = 1 << 12;
     pub(crate) const SIGNED_MUL_RFLAGS: u32 = 1 << 13;
+    pub(crate) const ALIAS: u32 = 1 << 14;
 
     pub(crate) const OPCODE_HINTS: [u32; Opcode::COUNT] = {
         let mut table = [0_u32; Opcode::COUNT];
@@ -759,6 +760,12 @@ impl SuperBlock {
         self.has_hint(hints::SIGNED_MUL_RFLAGS)
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn has_alias(&self) -> bool {
+        self.has_hint(hints::ALIAS)
+    }
+
     pub fn recycle(self, pool: &crate::BufferPool) {
         pool.give_ir_blocks(self.blocks.into_buffer());
         pool.give_ir_instructions(self.instructions.into_buffer());
@@ -914,7 +921,6 @@ impl SuperBlock {
         self.instructions.get(id)
     }
 
-    /// Arithmetic flags visible when `id` raises a precise exception.
     #[must_use]
     #[inline]
     pub fn recovery_flags(&self, id: InstId) -> Option<FlagRecovery> {
@@ -922,7 +928,13 @@ impl SuperBlock {
         self.source_recovery(source)
     }
 
-    /// Guest state values visible when `id` raises a precise exception.
+    #[must_use]
+    #[inline]
+    pub fn instruction_recovery_flags(&self, instruction: Instruction) -> Option<FlagRecovery> {
+        let source = instruction.source()?;
+        self.source_recovery(source)
+    }
+
     #[must_use]
     #[inline]
     pub fn recovery_values(&self, id: InstId) -> &[RecoveryValue] {
@@ -930,9 +942,22 @@ impl SuperBlock {
             .map_or(&[], |source| self.source_recovery_values(source))
     }
 
-    /// SSA inputs needed for fault recovery, flags first, preserving repeated uses.
     pub fn recovery_inputs(&self, id: InstId) -> impl Iterator<Item = ValueId> + '_ {
         let source = self.recovery_source(id);
+        let flags = source.and_then(|source| self.source_recovery(source));
+        let values = source.map_or(&[][..], |source| self.source_recovery_values(source));
+        flags
+            .into_iter()
+            .flat_map(|flags| flags.values().into_iter().flatten())
+            .chain(values.iter().filter_map(|value| value.source().as_value()))
+    }
+
+    #[inline]
+    pub fn instruction_recovery_inputs(
+        &self,
+        instruction: Instruction,
+    ) -> impl Iterator<Item = ValueId> + '_ {
+        let source = instruction.source();
         let flags = source.and_then(|source| self.source_recovery(source));
         let values = source.map_or(&[][..], |source| self.source_recovery_values(source));
         flags
@@ -1045,6 +1070,15 @@ impl SuperBlock {
     #[must_use]
     pub fn operands(&self, inst: InstId) -> Option<&[ValueId]> {
         let instruction = self.instructions.get(inst)?;
+        instruction.operands(&self.operands)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn instruction_operands<'a>(
+        &'a self,
+        instruction: &'a Instruction,
+    ) -> Option<&'a [ValueId]> {
         instruction.operands(&self.operands)
     }
 

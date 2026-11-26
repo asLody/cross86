@@ -7,6 +7,8 @@ pub(super) struct OperandInfo {
     pub(super) first_next: Vec<u32>,
     pub(super) preferences: Vec<Option<StaticRegister>>,
     pub(super) static_accesses: Vec<Option<StaticAccess>>,
+    pub(super) live_in_ranges: Vec<(u32, u32)>,
+    pub(super) live_ins: Vec<(StaticRegister, ValueId)>,
 }
 
 impl OperandInfo {
@@ -27,12 +29,16 @@ impl OperandInfo {
             first_next: pool.take_positions(),
             preferences: pool.take_static_registers(),
             static_accesses: pool.take_static_accesses(),
+            live_in_ranges: pool.take_block_ranges(),
+            live_ins: pool.take_live_ins(),
         };
         let machine_inputs_len = layout.machine_inputs_len();
         info.ranges
             .resize(layout.instruction_count(), IndexRange::EMPTY);
         info.static_accesses
             .resize(layout.instruction_count(), None);
+        info.live_in_ranges
+            .resize(layout.blocks().len(), (0, 0));
         info.allocations.reserve(machine_inputs_len);
         info.next.clear();
         info.next.resize(machine_inputs_len, 0);
@@ -40,11 +46,14 @@ impl OperandInfo {
         info.first_next.resize(superblock.value_count(), 0);
         info.preferences.resize(superblock.value_count(), None);
 
+        let all_instructions = superblock.instruction_slice();
         let root_block = root.and_then(|_| layout.blocks().last().copied());
         let mut value_state = pool.take_block_ranges();
         value_state.resize(superblock.value_count(), (0, 0));
         let mut next_gpr = [None; 32];
         let mut next_vector = [None; 32];
+        let mut live_in_gpr: [Option<ValueId>; 32] = [None; 32];
+        let mut live_in_vector: [Option<ValueId>; 32] = [None; 32];
         let mut dirty_gpr = 0_u32;
         let mut dirty_vector = 0_u32;
         for &block in layout.blocks() {
@@ -58,6 +67,8 @@ impl OperandInfo {
                 dirty_vector &= dirty_vector - 1;
                 next_vector[index] = None;
             }
+            let mut live_in_gpr_mask = 0_u32;
+            let mut live_in_vector_mask = 0_u32;
             for &value in layout
                 .terminator_inputs(block)
                 .ok_or(CompileError::InvalidBlock(block))?
@@ -83,8 +94,8 @@ impl OperandInfo {
                 instruction_index -= 1;
                 let position = block_start + instruction_index;
                 let inst = instructions[instruction_index];
-                let instruction = superblock
-                    .instruction(inst)
+                let instruction = all_instructions
+                    .get(inst.index())
                     .ok_or(CompileError::InvalidInstruction(inst))?;
                 let result_count = instruction.result_count();
                 let result_start = instruction.result_start() as usize;
@@ -98,7 +109,7 @@ impl OperandInfo {
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
                     && props.contains(OpProperties::MAY_FAULT)
-                    && let Some(flags) = superblock.recovery_flags(inst)
+                    && let Some(flags) = superblock.instruction_recovery_flags(*instruction)
                 {
                     let native = flags.native_mask();
                     for register in [
@@ -131,9 +142,14 @@ impl OperandInfo {
                 {
                     let role = match input.role {
                         MachineInputRole::Input { late } => OperandRole::input(late),
-                        MachineInputRole::Recovery => OperandRole::recovery(recovery_early_clobber),
+                        MachineInputRole::Recovery => {
+                            if operands.dedup_recovery(input.value, recovery_early_clobber) {
+                                continue;
+                            }
+                            OperandRole::recovery(recovery_early_clobber)
+                        }
                     };
-                    operands.push(input.value, role);
+                    operands.push_unique(input.value, role);
                 }
                 let (input_start, input_end) = operands.finish();
                 debug_assert!(input_end <= info.next.len());
@@ -158,6 +174,7 @@ impl OperandInfo {
                         representatives,
                         bindings,
                         inst,
+                        *instruction,
                         &info.allocations[input_start..input_end],
                     )?;
                 }
@@ -166,13 +183,33 @@ impl OperandInfo {
                     match access.register {
                         StaticRegister::Gpr(register) => {
                             let idx = register.index();
+                            let bit = 1_u32 << idx;
                             next_gpr[idx as usize] = Some(access.value);
-                            dirty_gpr |= 1_u32 << idx;
+                            dirty_gpr |= bit;
+                            match access.kind {
+                                StaticAccessKind::Read => {
+                                    live_in_gpr[idx as usize] = Some(access.value);
+                                    live_in_gpr_mask |= bit;
+                                }
+                                StaticAccessKind::Write => {
+                                    live_in_gpr_mask &= !bit;
+                                }
+                            }
                         }
                         StaticRegister::Vector(register) => {
                             let idx = register.index();
+                            let bit = 1_u32 << idx;
                             next_vector[idx as usize] = Some(access.value);
-                            dirty_vector |= 1_u32 << idx;
+                            dirty_vector |= bit;
+                            match access.kind {
+                                StaticAccessKind::Read => {
+                                    live_in_vector[idx as usize] = Some(access.value);
+                                    live_in_vector_mask |= bit;
+                                }
+                                StaticAccessKind::Write => {
+                                    live_in_vector_mask &= !bit;
+                                }
+                            }
                         }
                     }
                 }
@@ -268,6 +305,27 @@ impl OperandInfo {
                     inherited_preference = Some((producer, input, preferred));
                 }
             }
+            let live_in_start =
+                u32::try_from(info.live_ins.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            while live_in_gpr_mask != 0 {
+                let index = live_in_gpr_mask.trailing_zeros() as usize;
+                live_in_gpr_mask &= live_in_gpr_mask - 1;
+                if let (Some(reg), Some(value)) = (Gpr::new(index as u8), live_in_gpr[index]) {
+                    info.live_ins.push((StaticRegister::Gpr(reg), value));
+                }
+            }
+            while live_in_vector_mask != 0 {
+                let index = live_in_vector_mask.trailing_zeros() as usize;
+                live_in_vector_mask &= live_in_vector_mask - 1;
+                if let (Some(reg), Some(value)) =
+                    (VectorRegister::new(index as u8), live_in_vector[index])
+                {
+                    info.live_ins.push((StaticRegister::Vector(reg), value));
+                }
+            }
+            let live_in_end =
+                u32::try_from(info.live_ins.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            info.live_in_ranges[block.index()] = (live_in_start, live_in_end);
         }
         info.next.truncate(info.allocations.len());
         if !precise_fault_flags && superblock.has_aux_flag_store() {
@@ -451,19 +509,33 @@ impl<'a> InstructionOperands<'a> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(super) fn push(&mut self, value: ValueId, role: OperandRole) {
-        if role.is_recovery()
-            && let Some(operand) = self.allocations[self.start..]
-                .iter_mut()
-                .find(|operand| operand.is_recovery() && operand.value() == value)
+        if let OperandRole::Recovery { early_clobber } = role
+            && self.dedup_recovery(value, early_clobber)
         {
-            if role.is_late() {
-                operand.mark_late();
-            }
             return;
         }
+        self.push_unique(value, role);
+    }
 
+    #[inline]
+    pub(super) fn dedup_recovery(&mut self, value: ValueId, early_clobber: bool) -> bool {
+        if let Some(operand) = self.allocations[self.start..]
+            .iter_mut()
+            .find(|operand| operand.is_recovery() && operand.value() == value)
+        {
+            if early_clobber {
+                operand.mark_late();
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(super) fn push_unique(&mut self, value: ValueId, role: OperandRole) {
         let index = self.allocations.len();
         let last = self.value_state[value.index()].0;
         let mut operand = AllocatedOperand::pending(value, role);

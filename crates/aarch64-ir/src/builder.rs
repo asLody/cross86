@@ -326,6 +326,7 @@ impl<'a> BlockBuilder<'a, Open> {
         {
             return Ok(input);
         }
+        self.owner.superblock.hints |= crate::superblock::hints::ALIAS;
         self.owner
             .superblock
             .values

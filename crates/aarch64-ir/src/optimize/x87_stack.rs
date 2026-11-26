@@ -138,6 +138,7 @@ fn alias_unused(superblock: &mut SuperBlock, value: ValueId, replacement: ValueI
     let ty = superblock.values[value].ty();
     debug_assert_eq!(superblock.values[replacement].ty(), ty);
     superblock.values[value] = Value::alias(replacement, ty);
+    superblock.hints |= crate::superblock::hints::ALIAS;
 }
 
 fn result_pair(superblock: &SuperBlock, inst: InstId) -> Option<[ValueId; 2]> {

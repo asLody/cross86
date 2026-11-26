@@ -71,6 +71,7 @@ fn combine_signed_load(superblock: &mut SuperBlock, index: usize) -> bool {
         superblock.retain_value(input);
     }
     superblock.values[result].set_alias(input);
+    superblock.hints |= crate::superblock::hints::ALIAS;
     superblock.instructions[inst].discard_results(Opcode::Nop, 0);
     true
 }
