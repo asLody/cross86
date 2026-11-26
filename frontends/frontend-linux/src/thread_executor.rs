@@ -427,7 +427,8 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
             );
         }
 
-        match unsafe {
+        let flag_recipes_guard = backend_aarch64::lock_flag_recipe_pool_for_fork();
+        let clone_result = unsafe {
             hostcalls::spawn_host_process(
                 request.host_process_clone_flags(),
                 core::ptr::null_mut(),
@@ -435,8 +436,10 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
                 core::ptr::null_mut(),
                 child_tid,
             )
-        } {
+        };
+        match clone_result {
             Ok(hostcalls::HostCloneProcessResult::Parent(child_pid)) => {
+                drop(flag_recipes_guard);
                 if let Some(option) = ptrace_clone_option(request) {
                     snap::inherit_ptrace_state(&process, hostcalls::getpid(), child_pid, option);
                 }
@@ -448,6 +451,7 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
                 Ok(())
             }
             Ok(hostcalls::HostCloneProcessResult::Child) => {
+                unsafe { flag_recipes_guard.unlock_after_fork_child() };
                 if let Some((read_fd, _)) = vfork_barrier {
                     hostcalls::close_quietly(read_fd);
                 }
@@ -460,6 +464,7 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
                 resume_process_clone_child(child_runtime, child_thread, child_guest, fault_thread)
             }
             Err(errno) => {
+                drop(flag_recipes_guard);
                 if let Some((read_fd, write_fd)) = vfork_barrier {
                     hostcalls::close_quietly(read_fd);
                     hostcalls::close_quietly(write_fd);

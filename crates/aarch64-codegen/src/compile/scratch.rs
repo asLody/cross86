@@ -74,6 +74,18 @@ pools! {
         give_static_accesses,
         Option<StaticAccess>
     ),
+    (
+        static_access_list,
+        take_static_access_list,
+        give_static_access_list,
+        (u32, StaticAccess)
+    ),
+    (
+        rmw_stores,
+        take_rmw_stores,
+        give_rmw_stores,
+        (u32, u32, InstId)
+    ),
     (live_ins, take_live_ins, give_live_ins, (StaticRegister, ValueId)),
     (moves, take_moves, give_moves, AllocationMove),
     (edge_stubs, take_edge_stubs, give_edge_stubs, EdgeStub),
@@ -193,6 +205,8 @@ impl BufferPool {
         self.spill_slots.borrow_mut().clear();
         self.static_registers.borrow_mut().clear();
         self.static_accesses.borrow_mut().clear();
+        self.static_access_list.borrow_mut().clear();
+        self.rmw_stores.borrow_mut().clear();
         self.live_ins.borrow_mut().clear();
         self.moves.borrow_mut().clear();
         self.edge_stubs.borrow_mut().clear();

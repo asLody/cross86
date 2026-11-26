@@ -15,6 +15,7 @@ use runtime::code::PublishedCodeLayout;
 use runtime::context::GuestContext;
 
 pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
+pub use self::tail::{FlagRecipeForkGuard, lock_flag_recipe_pool_for_fork};
 pub(crate) use self::tail::{PreparedRecoveryTail, RecoveryTail, TailArena, TailScratch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

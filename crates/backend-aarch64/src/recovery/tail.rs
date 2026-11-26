@@ -16,7 +16,7 @@ use aarch64_codegen::{
     RecoveryImmediate, SourceMapHeader, SourceMapView,
 };
 use hashbrown::HashMap;
-use runtime::sync::SpinMutex;
+use runtime::sync::{SpinRwLock, SpinRwLockWriteGuard};
 
 use super::{
     CallReturnSite, GuestOffset, RecoveryFault, RecoveryFaultKind, RecoveryHeader,
@@ -340,7 +340,7 @@ const POOL_CHUNKS: usize = 4096;
 /// that names it is published, and never changes or goes away.
 struct FlagRecipePool {
     chunks: [AtomicPtr<CompiledFlags>; POOL_CHUNKS],
-    writer: SpinMutex<PoolWriter>,
+    writer: SpinRwLock<PoolWriter>,
 }
 
 struct PoolWriter {
@@ -350,8 +350,27 @@ struct PoolWriter {
 
 static FLAG_RECIPES: FlagRecipePool = FlagRecipePool {
     chunks: [const { AtomicPtr::new(ptr::null_mut()) }; POOL_CHUNKS],
-    writer: SpinMutex::new(PoolWriter { ids: None, len: 0 }),
+    writer: SpinRwLock::new(PoolWriter { ids: None, len: 0 }),
 };
+
+pub struct FlagRecipeForkGuard {
+    guard: SpinRwLockWriteGuard<'static, PoolWriter>,
+}
+
+impl FlagRecipeForkGuard {
+    #[inline]
+    pub unsafe fn unlock_after_fork_child(self) {
+        unsafe { self.guard.unlock_after_fork_child() };
+    }
+}
+
+#[must_use]
+#[inline]
+pub fn lock_flag_recipe_pool_for_fork() -> FlagRecipeForkGuard {
+    FlagRecipeForkGuard {
+        guard: FLAG_RECIPES.writer.write(),
+    }
+}
 
 impl FlagRecipePool {
     fn get(&self, id: u32) -> Option<CompiledFlags> {
@@ -374,11 +393,37 @@ impl FlagRecipePool {
             return Some(());
         }
         result.reserve(recipes.len());
-        let mut writer = self.writer.lock();
+        let mut last: Option<(CompiledFlags, u32)> = None;
+        let mut miss_index = None;
+        {
+            let reader = self.writer.read();
+            if let Some(ids) = reader.ids.as_ref() {
+                for (index, recipe) in recipes.iter().enumerate() {
+                    if let Some((prev, id)) = last
+                        && prev == *recipe
+                    {
+                        result.push(id);
+                        continue;
+                    }
+                    if let Some(&id) = ids.get(recipe) {
+                        last = Some((*recipe, id));
+                        result.push(id);
+                        continue;
+                    }
+                    miss_index = Some(index);
+                    break;
+                }
+            } else {
+                miss_index = Some(0);
+            }
+        }
+        let Some(start) = miss_index else {
+            return Some(());
+        };
+        let mut writer = self.writer.write();
         let writer = &mut *writer;
         let ids = writer.ids.get_or_insert_with(HashMap::new);
-        let mut last: Option<(CompiledFlags, u32)> = None;
-        for recipe in recipes {
+        for recipe in &recipes[start..] {
             if let Some((prev, id)) = last
                 && prev == *recipe
             {

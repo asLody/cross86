@@ -10,6 +10,7 @@ pub(super) struct RegisterFile<C: RegisterClass> {
     allocatable: RegisterSet<C>,
     occupied: RegisterSet<C>,
     static_occupied: RegisterSet<C>,
+    live_in_mask: RegisterSet<C>,
     dirty: RegisterSet<C>,
     assigned: [Option<ActiveValue>; 32],
     static_values: [Option<ValueId>; 32],
@@ -23,6 +24,7 @@ impl<C: AllocClass> RegisterFile<C> {
             allocatable: C::bank(config).allocatable,
             occupied: RegisterSet::EMPTY,
             static_occupied: RegisterSet::EMPTY,
+            live_in_mask: RegisterSet::EMPTY,
             dirty: RegisterSet::EMPTY,
             assigned: [None; 32],
             static_values: [None; 32],
@@ -41,6 +43,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         self.occupied = RegisterSet::EMPTY;
         self.static_occupied = RegisterSet::EMPTY;
+        self.live_in_mask = RegisterSet::EMPTY;
         self.dirty = RegisterSet::EMPTY;
         #[cfg(debug_assertions)]
         {
@@ -71,7 +74,7 @@ impl<C: AllocClass> RegisterFile<C> {
             return;
         }
         let index = register.index() as usize;
-        self.occupied = if self.assigned[index].is_some() || self.live_in[index].is_some() {
+        self.occupied = if self.assigned[index].is_some() || self.live_in_mask.contains(register) {
             self.occupied.with(register)
         } else {
             self.occupied.without(register)
@@ -90,6 +93,7 @@ impl<C: AllocClass> RegisterFile<C> {
         self.static_occupied.insert(register);
         self.dirty.insert(register);
         self.live_in[register.index() as usize] = None;
+        self.live_in_mask = self.live_in_mask.without(register);
         self.refresh_occupied(register);
     }
 
@@ -121,12 +125,14 @@ impl<C: AllocClass> RegisterFile<C> {
         self.static_occupied.insert(register);
         self.dirty.insert(register);
         self.live_in[register.index() as usize] = None;
+        self.live_in_mask = self.live_in_mask.without(register);
         self.refresh_occupied(register);
         Ok(())
     }
 
     pub(super) fn reserve_live_in(&mut self, register: Register<C>, value: ValueId) {
         self.live_in[register.index() as usize] = Some(value);
+        self.live_in_mask.insert(register);
         self.dirty.insert(register);
         self.refresh_occupied(register);
     }
@@ -140,8 +146,8 @@ impl<C: AllocClass> RegisterFile<C> {
         result_index: u8,
         value_is_immediate: bool,
     ) -> Result<(), CompileError> {
-        if state.layout.use_count(value) == 0 && state.result.is_none_or(|(root, _)| root != value)
-        {
+        let uses = state.layout.use_count(value);
+        if uses == 0 && state.result.is_none_or(|(root, _)| root != value) {
             if state
                 .first_next
                 .get(value.index())
@@ -154,10 +160,10 @@ impl<C: AllocClass> RegisterFile<C> {
         if state.current_locations[value.index()] != PackedLocation::NONE {
             return Ok(());
         }
-        let active = ActiveValue { value };
-        if value_is_immediate && state.layout.use_count(value) <= 1 {
+        if value_is_immediate && uses <= 1 {
             return Ok(());
         }
+        let active = ActiveValue { value };
         self.allocate(state, active, inst, instruction, result_index)
     }
 
@@ -361,10 +367,30 @@ impl<C: AllocClass> RegisterFile<C> {
                     || self.dead_static_resident(state, candidate).is_some()
             })
             .or_else(|| {
-                self.allocatable.iter().find(|&candidate| {
-                    self.register_is_free(candidate)
-                        && !state.current_input_uses(C::location(candidate))
-                })
+                let mut input_used = RegisterSet::EMPTY;
+                for &operand in &state.allocated_operands[state.input_start..state.input_end] {
+                    if (!operand.is_recovery() || operand.is_late())
+                        && let Some(reg) = operand
+                            .register()
+                            .and_then(PhysicalRegister::get)
+                            .and_then(C::register)
+                    {
+                        input_used.insert(reg);
+                    }
+                }
+                let candidate = self
+                    .allocatable
+                    .difference(self.occupied.union(self.static_occupied).union(input_used))
+                    .first();
+                #[cfg(debug_assertions)]
+                {
+                    let expected = self.allocatable.iter().find(|&candidate| {
+                        self.register_is_free(candidate)
+                            && !state.current_input_uses(C::location(candidate))
+                    });
+                    debug_assert_eq!(candidate, expected);
+                }
+                candidate
             });
         let destination = if let Some(destination) = destination {
             if let Some(resident) = self.dead_static_resident(state, destination) {
@@ -626,6 +652,15 @@ impl<C: AllocClass> RegisterFile<C> {
             }
         }
         debug_assert_eq!(self.static_occupied, expected_static);
+        let mut expected_live_in = RegisterSet::EMPTY;
+        for (index, slot) in self.live_in.iter().enumerate() {
+            if slot.is_some()
+                && let Some(register) = Register::new(index as u8)
+            {
+                expected_live_in.insert(register);
+            }
+        }
+        debug_assert_eq!(self.live_in_mask, expected_live_in);
         for (index, resident) in self.assigned.iter().enumerate() {
             let Some(resident) = resident else {
                 continue;
@@ -653,6 +688,7 @@ impl<C: AllocClass> RegisterFile<C> {
         self.dirty.insert(register);
         if self.live_in[index] == Some(active.value) {
             self.live_in[index] = None;
+            self.live_in_mask = self.live_in_mask.without(register);
         }
         if self.fixed.contains(register) {
             self.static_values[index] = Some(active.value);
@@ -663,11 +699,14 @@ impl<C: AllocClass> RegisterFile<C> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn unassign(&mut self, register: Register<C>, value: ValueId) {
         let resident = &mut self.assigned[register.index() as usize];
         if resident.is_some_and(|range| range.value == value) {
             *resident = None;
-            self.refresh_occupied(register);
+            if self.allocatable.contains(register) && !self.live_in_mask.contains(register) {
+                self.occupied = self.occupied.without(register);
+            }
         }
     }
 }

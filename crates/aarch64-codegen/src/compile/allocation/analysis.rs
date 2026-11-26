@@ -7,6 +7,8 @@ pub(super) struct OperandInfo {
     pub(super) first_next: Vec<u32>,
     pub(super) preferences: Vec<Option<StaticRegister>>,
     pub(super) static_accesses: Vec<Option<StaticAccess>>,
+    pub(super) static_access_ranges: Vec<(u32, u32)>,
+    pub(super) static_access_list: Vec<(u32, StaticAccess)>,
     pub(super) live_in_ranges: Vec<(u32, u32)>,
     pub(super) live_ins: Vec<(StaticRegister, ValueId)>,
 }
@@ -29,6 +31,8 @@ impl OperandInfo {
             first_next: pool.take_positions(),
             preferences: pool.take_static_registers(),
             static_accesses: pool.take_static_accesses(),
+            static_access_ranges: pool.take_block_ranges(),
+            static_access_list: pool.take_static_access_list(),
             live_in_ranges: pool.take_block_ranges(),
             live_ins: pool.take_live_ins(),
         };
@@ -37,15 +41,21 @@ impl OperandInfo {
             .resize(layout.instruction_count(), IndexRange::EMPTY);
         info.static_accesses
             .resize(layout.instruction_count(), None);
+        info.static_access_ranges
+            .resize(layout.blocks().len(), (0, 0));
         info.live_in_ranges.resize(layout.blocks().len(), (0, 0));
         info.allocations.reserve(machine_inputs_len);
         info.next.clear();
-        info.next.resize(machine_inputs_len, 0);
+        info.next.reserve(machine_inputs_len);
         info.first_next.clear();
         info.first_next.resize(superblock.value_count(), 0);
         info.preferences.resize(superblock.value_count(), None);
 
         let all_instructions = superblock.instruction_slice();
+        let all_values = superblock.value_slice();
+        let has_alias = superblock.has_alias();
+        let collect_rmw = !precise_fault_flags && superblock.has_aux_flag_store();
+        let mut rmw_stores = pool.take_rmw_stores();
         let root_block = root.and_then(|_| layout.blocks().last().copied());
         let mut value_state = pool.take_block_ranges();
         value_state.resize(superblock.value_count(), (0, 0));
@@ -86,6 +96,8 @@ impl OperandInfo {
             let (block_start, instructions) = layout
                 .instruction_slice(block)
                 .ok_or(CompileError::InvalidBlock(block))?;
+            let block_static_start = info.static_access_list.len();
+            let block_rmw_start = rmw_stores.len();
             let mut inherited_preference = None;
             let mut next_position = 2_u32;
             let mut instruction_index = instructions.len();
@@ -96,20 +108,30 @@ impl OperandInfo {
                 let instruction = all_instructions
                     .get(inst.index())
                     .ok_or(CompileError::InvalidInstruction(inst))?;
+                let opcode = instruction.opcode();
+                if collect_rmw && matches!(opcode, Opcode::StoreAf | Opcode::StorePf) {
+                    rmw_stores.push((block.index() as u32, instruction_index as u32, inst));
+                }
                 let result_count = instruction.result_count();
                 let result_start = instruction.result_start() as usize;
                 if result_count == 1 {
-                    let value = representatives[result_start];
-                    let idx = value.index();
+                    let idx = if has_alias {
+                        representatives[result_start].index()
+                    } else {
+                        result_start
+                    };
                     info.first_next[idx] = value_state[idx].1;
                 } else if result_count != 0 {
                     for result in 0..result_count {
-                        let value = representatives[result_start + usize::from(result)];
-                        let idx = value.index();
+                        let idx = if has_alias {
+                            representatives[result_start + usize::from(result)].index()
+                        } else {
+                            result_start + usize::from(result)
+                        };
                         info.first_next[idx] = value_state[idx].1;
                     }
                 }
-                let props = instruction.opcode().properties();
+                let props = opcode.properties();
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
                     && props.contains(OpProperties::MAY_FAULT)
@@ -160,9 +182,8 @@ impl OperandInfo {
                         let mut operand = AllocatedOperand::pending(input.value, role);
                         operand.mark_kill_if(slot.0 == 0);
                         info.allocations.push(operand);
-                        slot.0 = u32::try_from(start + 1)
-                            .unwrap_or_else(|_| unreachable!("operand index is representable"));
-                        info.next[start] = slot.1;
+                        slot.0 = (start + 1) as u32;
+                        info.next.push(slot.1);
                         let lowering = (slot.1 & HAS_LOWERING_USE)
                             | if operand.is_recovery() {
                                 0
@@ -192,17 +213,15 @@ impl OperandInfo {
                         let s0 = &mut value_state[i0.value.index()];
                         let mut op0 = AllocatedOperand::pending(i0.value, OperandRole::input(l0));
                         op0.mark_kill_if(s0.0 == 0);
-                        s0.0 = u32::try_from(start + 1)
-                            .unwrap_or_else(|_| unreachable!("operand index is representable"));
-                        info.next[start] = s0.1;
+                        s0.0 = (start + 1) as u32;
+                        info.next.push(s0.1);
                         s0.1 = next_position | HAS_LOWERING_USE;
 
                         let s1 = &mut value_state[i1.value.index()];
                         let mut op1 = AllocatedOperand::pending(i1.value, OperandRole::input(l1));
                         op1.mark_kill_if(s1.0 == 0);
-                        s1.0 = u32::try_from(start + 2)
-                            .unwrap_or_else(|_| unreachable!("operand index is representable"));
-                        info.next[start + 1] = s1.1;
+                        s1.0 = (start + 2) as u32;
+                        info.next.push(s1.1);
                         s1.1 = next_position | HAS_LOWERING_USE;
 
                         info.allocations.push(op0);
@@ -227,7 +246,7 @@ impl OperandInfo {
                             operands.push_unique(input.value, role);
                         }
                         let (input_start, input_end) = operands.finish();
-                        debug_assert!(input_end <= info.next.len());
+                        info.next.resize(input_end, 0);
                         let inst_allocs = &info.allocations[input_start..input_end];
                         let inst_next = &mut info.next[input_start..input_end];
                         for (&operand, next_slot) in
@@ -251,9 +270,9 @@ impl OperandInfo {
                 if input_start != input_end {
                     info.ranges[position] = IndexRange::new(input_start, input_end)?;
                 }
-                if is_static_access(instruction.opcode()) {
+                if is_static_access(opcode) {
                     let access = static_access(
-                        superblock,
+                        all_values,
                         representatives,
                         bindings,
                         inst,
@@ -262,6 +281,7 @@ impl OperandInfo {
                     )?;
                     info.static_accesses[position] = access;
                     if let Some(access) = access {
+                        info.static_access_list.push((position as u32, access));
                         info.preferences[access.value.index()] = Some(access.register);
                         match access.register {
                             StaticRegister::Gpr(register) => {
@@ -338,6 +358,15 @@ impl OperandInfo {
                     }
                 }
             }
+            info.static_access_list[block_static_start..].reverse();
+            info.static_access_ranges[block.index()] = (
+                u32::try_from(block_static_start).map_err(|_| CompileError::CodeTooLarge)?,
+                u32::try_from(info.static_access_list.len())
+                    .map_err(|_| CompileError::CodeTooLarge)?,
+            );
+            if rmw_stores.len() - block_rmw_start > 1 {
+                rmw_stores[block_rmw_start..].reverse();
+            }
             let live_in_start =
                 u32::try_from(info.live_ins.len()).map_err(|_| CompileError::CodeTooLarge)?;
             while live_in_gpr_mask != 0 {
@@ -360,8 +389,8 @@ impl OperandInfo {
                 u32::try_from(info.live_ins.len()).map_err(|_| CompileError::CodeTooLarge)?;
             info.live_in_ranges[block.index()] = (live_in_start, live_in_end);
         }
-        info.next.truncate(info.allocations.len());
-        if !precise_fault_flags && superblock.has_aux_flag_store() {
+        debug_assert_eq!(info.next.len(), info.allocations.len());
+        if !rmw_stores.is_empty() {
             prefer_rmw_flag_values(
                 superblock,
                 representatives,
@@ -369,18 +398,20 @@ impl OperandInfo {
                 bindings,
                 root,
                 root_block,
+                &rmw_stores,
                 &info.ranges,
                 &info.allocations,
                 &info.next,
                 &mut info.preferences,
             )?;
         }
+        pool.give_rmw_stores(rmw_stores);
         pool.give_block_ranges(value_state);
         Ok(info)
     }
 }
 
-#[inline(never)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn propagate_result_preference(
     superblock: &SuperBlock,
@@ -482,43 +513,43 @@ fn prefer_rmw_flag_values<B: StateBindings>(
     bindings: &B,
     root: Option<ValueId>,
     root_block: Option<BlockId>,
+    rmw_stores: &[(u32, u32, aarch64_ir::InstId)],
     ranges: &[IndexRange],
     allocations: &[AllocatedOperand],
     next: &[u32],
     preferences: &mut [Option<StaticRegister>],
 ) -> Result<(), CompileError> {
-    for &block in layout.blocks() {
+    for &(block_idx, store_index, store) in rmw_stores {
+        let block = BlockId::from_index(block_idx as usize).ok_or(CompileError::CodeTooLarge)?;
         let (block_start, instructions) = layout
             .instruction_slice(block)
             .ok_or(CompileError::InvalidBlock(block))?;
         let block_root = (root_block == Some(block)).then_some(root).flatten();
-        for (store_index, &store) in instructions.iter().enumerate() {
-            let Some((value, stores_af)) = nearby_rmw_flag_value(
-                superblock,
-                representatives,
-                layout,
-                block,
-                block_start,
-                instructions,
-                store_index,
-                store,
-                block_root,
-                ranges,
-                allocations,
-                next,
-            ) else {
-                continue;
-            };
-            if preferences[value.index()].is_some() {
-                continue;
-            }
-            let register = if stores_af {
-                bindings.flags().af()
-            } else {
-                bindings.flags().pf()
-            };
-            preferences[value.index()] = Some(StaticRegister::Gpr(register));
+        let Some((value, stores_af)) = nearby_rmw_flag_value(
+            superblock,
+            representatives,
+            layout,
+            block,
+            block_start,
+            instructions,
+            store_index as usize,
+            store,
+            block_root,
+            ranges,
+            allocations,
+            next,
+        ) else {
+            continue;
+        };
+        if preferences[value.index()].is_some() {
+            continue;
         }
+        let register = if stores_af {
+            bindings.flags().af()
+        } else {
+            bindings.flags().pf()
+        };
+        preferences[value.index()] = Some(StaticRegister::Gpr(register));
     }
     Ok(())
 }

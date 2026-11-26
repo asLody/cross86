@@ -29,6 +29,7 @@ pub(crate) mod hints {
     pub(crate) const SIGNED_MUL_RFLAGS: u32 = 1 << 13;
     pub(crate) const ALIAS: u32 = 1 << 14;
     pub(crate) const SHIFT: u32 = 1 << 15;
+    pub(crate) const SIGNED_SHIFT_RIGHT: u32 = 1 << 16;
 
     pub(crate) const OPCODE_HINTS: [u32; Opcode::COUNT] = {
         let mut table = [0_u32; Opcode::COUNT];
@@ -88,9 +89,9 @@ pub(crate) mod hints {
                 Opcode::StorePf | Opcode::StoreAf => AUX_FLAG_STORE,
                 Opcode::ShiftLeft
                 | Opcode::ShiftRight
-                | Opcode::ShiftRightSigned
                 | Opcode::RotateLeft
                 | Opcode::RotateRight => SHIFT,
+                Opcode::ShiftRightSigned => SHIFT | SIGNED_SHIFT_RIGHT,
                 _ => 0,
             };
             index += 1;
@@ -1320,6 +1321,7 @@ impl SuperBlock {
         }
     }
 
+    #[inline]
     pub(crate) fn remove_instruction(&mut self, inst: InstId) {
         let Some(instruction) = self.instructions.get(inst).copied() else {
             return;

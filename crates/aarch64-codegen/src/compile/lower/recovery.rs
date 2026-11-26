@@ -26,7 +26,10 @@ pub(super) fn record(
     let flags = compile_flags(ctx, flags.recipe())?;
     let recoveries = ctx.emitter.superblock.source_recovery_values(source);
     if !recoveries.is_empty() {
-        ctx.emitter.metadata.recovery_values.reserve(recoveries.len());
+        ctx.emitter
+            .metadata
+            .recovery_values
+            .reserve(recoveries.len());
         for &recovery in recoveries {
             let value = match recovery.source() {
                 RecoverySource::Value(value) => match ctx.value_type(value)? {
@@ -211,12 +214,19 @@ fn is_vector_zero(ctx: &LowerCtx<'_, '_, '_>, value: ValueId) -> bool {
 }
 
 fn scalar(ctx: &mut LowerCtx<'_, '_, '_>, value: ValueId) -> Result<RecoveryScalar, CompileError> {
-    let ty = ctx.value_type(value)?;
+    let record = *ctx
+        .emitter
+        .superblock
+        .value(value)
+        .ok_or(CompileError::InvalidValue(value))?;
+    let ty = record.ty();
     let bits = ty
         .bit_width()
         .and_then(|bits| u8::try_from(bits).ok())
         .ok_or(CompileError::UnsupportedType(ty))?;
-    if let Some(value) = immediate(ctx.emitter.superblock, value) {
+    if (record.is_immediate() || record.is_alias())
+        && let Some(value) = immediate(ctx.emitter.superblock, value)
+    {
         return RecoveryScalar::immediate(
             value as u64,
             ty,

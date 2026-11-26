@@ -34,7 +34,10 @@ pub const BUILD_FINGERPRINT: Option<&str> = option_env!("CROSS86_BUILD_FINGERPRI
 pub use crate::exception::{
     FaultAction, HostFaultKind, NativeExclusiveState, resolve_native_alignment,
 };
-pub use crate::recovery::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
+pub use crate::recovery::{
+    FaultKind, FaultSite, FlagRecipeForkGuard, MachineState, RecoveryError, SignalSite,
+    lock_flag_recipe_pool_for_fork,
+};
 pub use crate::shared::abi::CALLRET_SP;
 pub mod introspection {
     use iced_x86::Instruction;

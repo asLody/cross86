@@ -70,6 +70,7 @@ pub(super) fn visit_inputs(
     let opcode = instruction.opcode();
     let late_uses = opcode.late_uses();
     let values = superblock.value_slice();
+    let has_alias = superblock.has_alias();
     if !needs_operand_selection(opcode) {
         if late_uses == 0 {
             for &value in operands {
@@ -81,7 +82,14 @@ pub(super) fn visit_inputs(
                 } else {
                     value
                 };
-                visit(representatives[value.index()], false);
+                visit(
+                    if has_alias {
+                        representatives[value.index()]
+                    } else {
+                        value
+                    },
+                    false,
+                );
             }
         } else {
             for (index, &value) in operands.iter().enumerate() {
@@ -94,13 +102,58 @@ pub(super) fn visit_inputs(
                     value
                 };
                 let late = index < 16 && late_uses & (1_u16 << index) != 0;
-                visit(representatives[value.index()], late);
+                visit(
+                    if has_alias {
+                        representatives[value.index()]
+                    } else {
+                        value
+                    },
+                    late,
+                );
             }
         }
         return Ok(());
     }
 
-    if late_uses == 0 {
+    if opcode == Opcode::StoreMem {
+        if let [val, base, idx] = *operands
+            && let (Some(v), Some(b), Some(i)) = (
+                values.get(val.index()),
+                values.get(base.index()),
+                values.get(idx.index()),
+            )
+            && (!matches!(v.ty(), Type::I8 | Type::I16) || !v.is_view_op())
+            && !v.needs_read_view()
+            && !b.needs_read_view()
+            && !i.needs_read_view()
+        {
+            visit(
+                if has_alias {
+                    representatives[val.index()]
+                } else {
+                    val
+                },
+                late_uses & (1_u16 << 0) != 0,
+            );
+            visit(
+                if has_alias {
+                    representatives[base.index()]
+                } else {
+                    base
+                },
+                late_uses & (1_u16 << 1) != 0,
+            );
+            visit(
+                if has_alias {
+                    representatives[idx.index()]
+                } else {
+                    idx
+                },
+                late_uses & (1_u16 << 2) != 0,
+            );
+            return Ok(());
+        }
+    } else if late_uses == 0 {
         match opcode {
             Opcode::Add | Opcode::Sub | Opcode::And | Opcode::AndNot | Opcode::Or | Opcode::Xor => {
                 if let [lhs, rhs] = *operands
@@ -117,27 +170,87 @@ pub(super) fn visit_inputs(
                         || ((l.ty().is_integer() || l.ty().is_address())
                             && (r.ty().is_integer() || r.ty().is_address()))
                     {
-                        visit(representatives[lhs.index()], false);
-                        visit(representatives[rhs.index()], false);
+                        visit(
+                            if has_alias {
+                                representatives[lhs.index()]
+                            } else {
+                                lhs
+                            },
+                            false,
+                        );
+                        visit(
+                            if has_alias {
+                                representatives[rhs.index()]
+                            } else {
+                                rhs
+                            },
+                            false,
+                        );
                         return Ok(());
                     }
                 }
             }
-            Opcode::StoreMem => {
-                if let [val, base, idx] = *operands
-                    && let (Some(v), Some(b), Some(i)) = (
-                        values.get(val.index()),
-                        values.get(base.index()),
-                        values.get(idx.index()),
-                    )
-                    && !matches!(v.ty(), Type::I8 | Type::I16)
-                    && !v.needs_read_view()
-                    && !b.needs_read_view()
-                    && !i.needs_read_view()
+            Opcode::Mul => {
+                if let [lhs, rhs] = *operands
+                    && instruction.result_count() != 0
+                    && let Some(res) = values.get(instruction.result_start() as usize)
+                    && (res.ty().is_integer() || res.ty().is_address())
+                    && let (Some(l), Some(r)) = (values.get(lhs.index()), values.get(rhs.index()))
+                    && !l.needs_low_input_resolution()
+                    && !l.needs_read_view()
+                    && !r.needs_low_input_resolution()
+                    && !r.needs_read_view()
+                    && (l.ty().is_integer() || l.ty().is_address())
+                    && (r.ty().is_integer() || r.ty().is_address())
                 {
-                    visit(representatives[val.index()], false);
-                    visit(representatives[base.index()], false);
-                    visit(representatives[idx.index()], false);
+                    visit(
+                        if has_alias {
+                            representatives[lhs.index()]
+                        } else {
+                            lhs
+                        },
+                        false,
+                    );
+                    visit(
+                        if has_alias {
+                            representatives[rhs.index()]
+                        } else {
+                            rhs
+                        },
+                        false,
+                    );
+                    return Ok(());
+                }
+            }
+            Opcode::ShiftLeft
+            | Opcode::ShiftRight
+            | Opcode::ShiftRightSigned
+            | Opcode::RotateLeft
+            | Opcode::RotateRight => {
+                if let [input, count] = *operands
+                    && let (Some(in_rec), Some(cnt_rec)) =
+                        (values.get(input.index()), values.get(count.index()))
+                    && !in_rec.is_view_op()
+                    && !in_rec.needs_read_view()
+                    && !cnt_rec.needs_read_view()
+                    && (in_rec.ty().is_integer() || in_rec.ty().is_address())
+                {
+                    visit(
+                        if has_alias {
+                            representatives[input.index()]
+                        } else {
+                            input
+                        },
+                        false,
+                    );
+                    visit(
+                        if has_alias {
+                            representatives[count.index()]
+                        } else {
+                            count
+                        },
+                        false,
+                    );
                     return Ok(());
                 }
             }
@@ -152,8 +265,52 @@ pub(super) fn visit_inputs(
                     && (l.ty().is_integer() || l.ty().is_address())
                     && (r.ty().is_integer() || r.ty().is_address())
                 {
-                    visit(representatives[lhs.index()], false);
-                    visit(representatives[rhs.index()], false);
+                    visit(
+                        if has_alias {
+                            representatives[lhs.index()]
+                        } else {
+                            lhs
+                        },
+                        false,
+                    );
+                    visit(
+                        if has_alias {
+                            representatives[rhs.index()]
+                        } else {
+                            rhs
+                        },
+                        false,
+                    );
+                    return Ok(());
+                }
+            }
+            Opcode::TestZ => {
+                if let [lhs, rhs] = *operands
+                    && IntegerSize::decode(instruction.aux()).is_some_and(|size| size.bits() >= 32)
+                    && let (Some(l), Some(r)) = (values.get(lhs.index()), values.get(rhs.index()))
+                    && !l.needs_low_input_resolution()
+                    && !l.needs_read_view()
+                    && !r.needs_low_input_resolution()
+                    && !r.needs_read_view()
+                    && (l.ty().is_integer() || l.ty().is_address())
+                    && (r.ty().is_integer() || r.ty().is_address())
+                {
+                    visit(
+                        if has_alias {
+                            representatives[lhs.index()]
+                        } else {
+                            lhs
+                        },
+                        false,
+                    );
+                    visit(
+                        if has_alias {
+                            representatives[rhs.index()]
+                        } else {
+                            rhs
+                        },
+                        false,
+                    );
                     return Ok(());
                 }
             }
@@ -164,7 +321,14 @@ pub(super) fn visit_inputs(
                     && !rec.needs_read_view()
                     && (rec.ty().is_integer() || rec.ty().is_address())
                 {
-                    visit(representatives[input.index()], false);
+                    visit(
+                        if has_alias {
+                            representatives[input.index()]
+                        } else {
+                            input
+                        },
+                        false,
+                    );
                     return Ok(());
                 }
             }
@@ -288,6 +452,7 @@ pub(super) fn visit_machine_inputs(
         && let Some(source) = instruction.source()
     {
         let values = superblock.value_slice();
+        let has_alias = superblock.has_alias();
         if let Some(flags) = superblock.instruction_recovery_flags(instruction) {
             for value in flags.values().into_iter().flatten() {
                 let record = values
@@ -299,7 +464,11 @@ pub(super) fn visit_machine_inputs(
                     value
                 };
                 visit(MachineInput {
-                    value: representatives[value.index()],
+                    value: if has_alias {
+                        representatives[value.index()]
+                    } else {
+                        value
+                    },
                     role: MachineInputRole::Recovery,
                 });
             }
@@ -317,7 +486,11 @@ pub(super) fn visit_machine_inputs(
                 value
             };
             visit(MachineInput {
-                value: representatives[value.index()],
+                value: if has_alias {
+                    representatives[value.index()]
+                } else {
+                    value
+                },
                 role: MachineInputRole::Recovery,
             });
         }
@@ -903,9 +1076,21 @@ impl SelectedMemory {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn immediate_value(superblock: &SuperBlock, value: ValueId) -> Option<i64> {
     let orig = *superblock.value(value)?;
+    if !orig.is_immediate() && !orig.is_alias() {
+        return None;
+    }
+    immediate_value_slow(superblock, value, orig)
+}
+
+#[inline(never)]
+fn immediate_value_slow(
+    superblock: &SuperBlock,
+    value: ValueId,
+    orig: aarch64_ir::Value,
+) -> Option<i64> {
     let record = if orig.is_alias() {
         let resolved = superblock.resolve_alias(value)?;
         *superblock.value(resolved)?

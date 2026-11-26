@@ -81,6 +81,8 @@ impl Layout {
         let mut lowering_word_overhead = 0_usize;
         let mut load_idx_bloom = 0_u64;
         let mut store_idx_bloom = 0_u64;
+        let mut mul_bloom = 0_u64;
+        let mut smul_bloom = 0_u64;
         let has_word_overhead = superblock.has_word_overhead();
         let has_signed_mul_rflags = superblock.has_signed_mul_rflags();
         let uses_slice = uses.as_mut_slice();
@@ -96,19 +98,34 @@ impl Layout {
                     lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
                 }
             }
-            if opcode == Opcode::LoadMem {
-                if let Some(&operand) = superblock
-                    .instruction_operands(instruction)
-                    .and_then(|operands| operands.get(1))
-                {
-                    load_idx_bloom |= 1_u64 << (operand.index() & 63);
+            match opcode {
+                Opcode::LoadMem => {
+                    if let Some(&operand) = superblock
+                        .instruction_operands(instruction)
+                        .and_then(|operands| operands.get(1))
+                    {
+                        load_idx_bloom |= 1_u64 << (operand.index() & 63);
+                    }
                 }
-            } else if opcode == Opcode::StoreMem
-                && let Some(&operand) = superblock
-                    .instruction_operands(instruction)
-                    .and_then(|operands| operands.get(2))
-            {
-                store_idx_bloom |= 1_u64 << (operand.index() & 63);
+                Opcode::StoreMem => {
+                    if let Some(&operand) = superblock
+                        .instruction_operands(instruction)
+                        .and_then(|operands| operands.get(2))
+                    {
+                        store_idx_bloom |= 1_u64 << (operand.index() & 63);
+                    }
+                }
+                Opcode::Mul if has_signed_mul_rflags => {
+                    if let Some([a, b, ..]) = superblock.instruction_operands(instruction) {
+                        mul_bloom |= (1_u64 << (a.index() & 63)) | (1_u64 << (b.index() & 63));
+                    }
+                }
+                Opcode::SignedMulRflags => {
+                    if let Some([a, b, ..]) = superblock.instruction_operands(instruction) {
+                        smul_bloom |= (1_u64 << (a.index() & 63)) | (1_u64 << (b.index() & 63));
+                    }
+                }
+                _ => {}
             }
             let props = opcode.properties();
             if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {
@@ -118,18 +135,20 @@ impl Layout {
                 continue;
             }
             let inst = InstId::from_index(inst_index).ok_or(CompileError::CodeTooLarge)?;
-            let start =
-                u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            let start = machine_inputs.len() as u32;
             visit_machine_inputs(superblock, &representatives, inst, *instruction, |input| {
                 let slot = &mut uses_slice[input.value.index()];
                 *slot = slot.saturating_add(1);
                 machine_inputs.push(input);
             })?;
-            let end =
-                u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
+            let end = machine_inputs.len() as u32;
             ranges_slice[inst_index] = (start, end);
         }
+        if u32::try_from(machine_inputs.len()).is_err() {
+            return Err(CompileError::CodeTooLarge);
+        }
         let mem_idx_bloom = load_idx_bloom & store_idx_bloom;
+        let mul_reused_bloom = mul_bloom & smul_bloom;
         let mut blocks = pool.take_blocks();
         blocks.reserve(block_count);
         blocks.extend(superblock.blocks().map(|(block, _)| block));
@@ -162,15 +181,21 @@ impl Layout {
                         instruction.result_count() != 0
                             && all_values
                                 .get(instruction.result_start() as usize)
-                                .is_some_and(|v| v.use_count() >= 2)
-                            && reusable_immediate(
-                                superblock,
-                                block,
-                                inst,
-                                instruction,
-                                mem_idx_bloom,
-                                has_signed_mul_rflags,
-                            )
+                                .is_some_and(|v| {
+                                    v.use_count() >= 2
+                                        && ValueId::from_index(instruction.result_start() as usize)
+                                            .is_some_and(|result| {
+                                                reusable_immediate(
+                                                    superblock,
+                                                    block,
+                                                    result,
+                                                    *v,
+                                                    instruction,
+                                                    mem_idx_bloom,
+                                                    mul_reused_bloom,
+                                                )
+                                            })
+                                })
                     }
                     _ if props.contains(OpProperties::PURE) => {
                         let result_start = instruction.result_start() as usize;
@@ -340,21 +365,13 @@ fn rotate_entry_loop(superblock: &SuperBlock, blocks: &mut [BlockId]) {
 fn reusable_immediate(
     superblock: &SuperBlock,
     block: BlockId,
-    inst: InstId,
+    result: ValueId,
+    record: aarch64_ir::Value,
     instruction: &aarch64_ir::Instruction,
     mem_idx_bloom: u64,
-    has_signed_mul_rflags: bool,
+    mul_reused_bloom: u64,
 ) -> bool {
-    let Some(result) = superblock.result_id(inst, 0) else {
-        return false;
-    };
-    if superblock.use_count(result).unwrap_or(0) < 2 {
-        return false;
-    }
-    let Some(bits) = superblock
-        .value(result)
-        .and_then(|value| value.ty().bit_width())
-    else {
+    let Some(bits) = record.ty().bit_width() else {
         return false;
     };
     if !matches!(bits, 32 | 64) {
@@ -374,22 +391,25 @@ fn reusable_immediate(
     if words != 1 {
         return false;
     }
-    let check_mem = (mem_idx_bloom & (1_u64 << (result.index() & 63))) != 0;
-    (check_mem && reused_memory_index(superblock, block, result))
-        || (has_signed_mul_rflags && reused_multiply_input(superblock, block, result))
+    let bit = 1_u64 << (result.index() & 63);
+    ((mem_idx_bloom & bit) != 0
+        && reused_memory_index(superblock, block, result, record.use_count()))
+        || ((mul_reused_bloom & bit) != 0 && reused_multiply_input(superblock, block, result))
 }
 
-fn reused_memory_index(superblock: &SuperBlock, block: BlockId, value: ValueId) -> bool {
+fn reused_memory_index(
+    superblock: &SuperBlock,
+    block: BlockId,
+    value: ValueId,
+    expected_uses: u32,
+) -> bool {
     let mut loads = 0_u16;
     let mut stores = 0_u16;
-    let Some(instructions) = superblock.block_instructions(block) else {
+    let Some((_, instructions)) = superblock.block_instruction_slice(block) else {
         return false;
     };
-    for inst in instructions {
-        let Some(instruction) = superblock.instruction(inst) else {
-            return false;
-        };
-        let Some(operands) = superblock.operands(inst) else {
+    for instruction in instructions {
+        let Some(operands) = superblock.instruction_operands(instruction) else {
             return false;
         };
         for (index, &operand) in operands.iter().enumerate() {
@@ -403,23 +423,18 @@ fn reused_memory_index(superblock: &SuperBlock, block: BlockId, value: ValueId) 
             }
         }
     }
-    loads != 0
-        && stores != 0
-        && u32::from(loads.saturating_add(stores)) == superblock.use_count(value).unwrap_or(0)
+    loads != 0 && stores != 0 && u32::from(loads.saturating_add(stores)) == expected_uses
 }
 
 fn reused_multiply_input(superblock: &SuperBlock, block: BlockId, value: ValueId) -> bool {
     let mut multiply = false;
     let mut flags = false;
     let mut uses = 0_u16;
-    let Some(instructions) = superblock.block_instructions(block) else {
+    let Some((_, instructions)) = superblock.block_instruction_slice(block) else {
         return false;
     };
-    for inst in instructions {
-        let Some(instruction) = superblock.instruction(inst) else {
-            return false;
-        };
-        let Some(operands) = superblock.operands(inst) else {
+    for instruction in instructions {
+        let Some(operands) = superblock.instruction_operands(instruction) else {
             return false;
         };
         for (index, &operand) in operands.iter().enumerate() {
@@ -431,7 +446,7 @@ fn reused_multiply_input(superblock: &SuperBlock, block: BlockId, value: ValueId
                 (Opcode::SignedMulRflags, 0 | 1) => flags = true,
                 _ => return false,
             }
-            uses += 1;
+            uses = uses.saturating_add(1);
         }
     }
     multiply && flags && uses >= 2

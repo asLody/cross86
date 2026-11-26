@@ -242,6 +242,8 @@ pub(super) struct Allocation {
     first_next: Vec<u32>,
     preferences: Vec<Option<StaticRegister>>,
     static_accesses: Vec<Option<StaticAccess>>,
+    static_access_ranges: Vec<(u32, u32)>,
+    static_access_list: Vec<(u32, StaticAccess)>,
     live_in_ranges: Vec<(u32, u32)>,
     live_ins: Vec<(StaticRegister, ValueId)>,
     spill_slots: Vec<Option<SpillSlot>>,
@@ -340,6 +342,8 @@ impl Allocation {
         pool.give_positions(self.first_next);
         pool.give_static_registers(self.preferences);
         pool.give_static_accesses(self.static_accesses);
+        pool.give_block_ranges(self.static_access_ranges);
+        pool.give_static_access_list(self.static_access_list);
         pool.give_block_ranges(self.live_in_ranges);
         pool.give_live_ins(self.live_ins);
         pool.give_spill_slots(self.spill_slots);
@@ -381,6 +385,8 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
+            static_access_ranges,
+            static_access_list,
             live_in_ranges,
             live_ins,
         } = OperandInfo::build(
@@ -422,6 +428,8 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
+            static_access_ranges,
+            static_access_list,
             live_in_ranges,
             live_ins,
             spill_slots: pool.take_spill_slots(),
@@ -487,6 +495,8 @@ impl Allocation {
             first_next,
             preferences,
             static_accesses,
+            static_access_ranges,
+            static_access_list,
             live_in_ranges,
             live_ins,
             spill_slots,
@@ -497,6 +507,11 @@ impl Allocation {
         } = self;
         gprs.reset();
         vectors.reset();
+        let (static_start, static_end) = static_access_ranges
+            .get(block.index())
+            .copied()
+            .unwrap_or((0, 0));
+        let block_static_accesses = &static_access_list[static_start as usize..static_end as usize];
         let (live_in_start, live_in_end) =
             live_in_ranges.get(block.index()).copied().unwrap_or((0, 0));
         let block_live_ins = &live_ins[live_in_start as usize..live_in_end as usize];
@@ -525,6 +540,7 @@ impl Allocation {
             spill_bytes,
             preferences,
             static_accesses,
+            block_static_accesses,
             block_live_ins,
         )
         .run()
@@ -596,7 +612,7 @@ impl Allocation {
         {
             return Some((self.operand_location(representatives, operand), hint + 1));
         }
-        self.input_location_slow(representatives, allocated, value)
+        self.input_location_slow(representatives, allocated, value, hint)
     }
 
     #[cold]
@@ -606,12 +622,14 @@ impl Allocation {
         representatives: &[ValueId],
         allocated: &[AllocatedOperand],
         value: ValueId,
+        hint: usize,
     ) -> Option<(Option<Location>, usize)> {
         let index = allocated
             .iter()
             .position(|operand| operand.value() == value)?;
         let operand = allocated[index];
-        Some((self.operand_location(representatives, operand), index + 1))
+        let next_hint = if index >= hint { index + 1 } else { hint };
+        Some((self.operand_location(representatives, operand), next_hint))
     }
 
     fn operand_location(
@@ -819,7 +837,6 @@ struct AllocationState<'a> {
     current_locations: &'a mut [PackedLocation],
     input_next: &'a mut Vec<u32>,
     first_next: &'a mut Vec<u32>,
-    block: BlockId,
     current_inst: Option<aarch64_ir::InstId>,
     current_position: usize,
     protected_gprs: RegisterSet<GprClass>,
@@ -836,6 +853,7 @@ struct AllocationState<'a> {
     spill_bytes: &'a mut u32,
     preferences: &'a [Option<StaticRegister>],
     static_accesses: &'a mut [Option<StaticAccess>],
+    block_static_accesses: &'a [(u32, StaticAccess)],
     fault_flag_gprs: RegisterSet<GprClass>,
 }
 
@@ -918,13 +936,12 @@ impl AllocationState<'_> {
     }
 
     fn next_static_register<C: AllocClass>(&self, value: ValueId) -> Option<Register<C>> {
+        let current = self.current_position as u32;
+        let start = self
+            .block_static_accesses
+            .partition_point(|&(pos, _)| pos <= current);
         let mut intervening = 0_u32;
-        let (block_start, instructions) = self.layout.instruction_slice(self.block)?;
-        let start = self.current_position.saturating_sub(block_start) + 1;
-        let accesses = self
-            .static_accesses
-            .get(block_start + start..block_start + instructions.len())?;
-        for access in accesses.iter().copied().flatten() {
+        for &(_, access) in &self.block_static_accesses[start..] {
             let Some(register) = C::static_register(access.register) else {
                 continue;
             };
@@ -1137,6 +1154,7 @@ impl<'a> BlockAllocator<'a> {
         spill_bytes: &'a mut u32,
         preferences: &'a [Option<StaticRegister>],
         static_accesses: &'a mut [Option<StaticAccess>],
+        block_static_accesses: &'a [(u32, StaticAccess)],
         live_ins: &'a [(StaticRegister, ValueId)],
     ) -> Self {
         Self {
@@ -1152,7 +1170,6 @@ impl<'a> BlockAllocator<'a> {
                 current_locations,
                 input_next,
                 first_next,
-                block,
                 current_inst: None,
                 current_position: 0,
                 protected_gprs: RegisterSet::EMPTY,
@@ -1169,6 +1186,7 @@ impl<'a> BlockAllocator<'a> {
                 spill_bytes,
                 preferences,
                 static_accesses,
+                block_static_accesses,
                 fault_flag_gprs: if config.precise_fault_flags {
                     RegisterSet::EMPTY
                 } else {
@@ -1307,7 +1325,7 @@ impl<'a> BlockAllocator<'a> {
                                 .any(|operand| operand.is_late() && operand.value() == value))
                     {
                         debug_assert_eq!(self.state.representatives[value.index()], value);
-                        release_value_in(current_locations, self.gprs, self.vectors, value);
+                        release_value_packed(packed, self.gprs, self.vectors, value);
                     }
                 }
             }
@@ -1321,14 +1339,14 @@ impl<'a> BlockAllocator<'a> {
             if result_count == 1 {
                 let value = ValueId::from_index(instruction.result_start() as usize)
                     .ok_or(CompileError::InvalidInstruction(inst))?;
-                self.allocate_value(value, inst, instruction, 0)?;
+                self.allocate_value(all_values, value, inst, instruction, 0)?;
                 self.state.record_result(value);
             } else if result_count > 1 {
                 let result_start = instruction.result_start() as usize;
                 for result in 0..result_count {
                     let value = ValueId::from_index(result_start + usize::from(result))
                         .ok_or(CompileError::InvalidInstruction(inst))?;
-                    self.allocate_value(value, inst, instruction, result)?;
+                    self.allocate_value(all_values, value, inst, instruction, result)?;
                     self.state.record_result(value);
                 }
             }
@@ -1358,7 +1376,12 @@ impl<'a> BlockAllocator<'a> {
             self.available_gprs[inst.index()] = self.gprs.available_during(occupied_gprs).bits();
             self.available_vectors[inst.index()] =
                 self.vectors.available_during(occupied_vectors).bits();
-            self.state.move_ranges[position] = IndexRange::new(move_start, self.state.moves.len())?;
+            let move_end = self.state.moves.len();
+            if move_start != move_end {
+                self.state.move_ranges[position] = IndexRange::new(move_start, move_end)?;
+            } else {
+                self.state.move_ranges[position] = IndexRange::EMPTY;
+            }
             #[cfg(debug_assertions)]
             {
                 self.gprs.verify(&self.state);
@@ -1386,22 +1409,22 @@ impl<'a> BlockAllocator<'a> {
     #[inline(always)]
     fn allocate_value(
         &mut self,
+        all_values: &[aarch64_ir::Value],
         value: ValueId,
         inst: aarch64_ir::InstId,
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Result<(), CompileError> {
         let storage = self.state.representatives[value.index()];
+        let record = *all_values
+            .get(storage.index())
+            .ok_or(CompileError::InvalidValue(storage))?;
         let value_is_immediate = if storage == value {
             instruction.opcode() == Opcode::Immediate
         } else {
-            is_immediate(self.superblock, storage)
+            record.is_immediate()
         };
-        let ty = self
-            .superblock
-            .value(storage)
-            .map(|value| value.ty())
-            .ok_or(CompileError::InvalidValue(storage))?;
+        let ty = record.ty();
         if GprClass::accepts(ty) {
             self.gprs.allocate_value(
                 &mut self.state,
@@ -1448,7 +1471,12 @@ impl<'a> BlockAllocator<'a> {
     #[inline(always)]
     fn release_value(&mut self, value: ValueId) {
         debug_assert_eq!(self.state.representatives[value.index()], value);
-        release_value_in(self.state.current_locations, self.gprs, self.vectors, value);
+        release_value_packed(
+            self.state.current_locations[value.index()],
+            self.gprs,
+            self.vectors,
+            value,
+        );
     }
 
     fn release_late(&mut self, start: usize, end: usize) {
@@ -1463,22 +1491,22 @@ impl<'a> BlockAllocator<'a> {
 }
 
 #[inline(always)]
-fn release_value_in(
-    current_locations: &[PackedLocation],
+fn release_value_packed(
+    packed: PackedLocation,
     gprs: &mut RegisterFile<GprClass>,
     vectors: &mut RegisterFile<VectorClass>,
     value: ValueId,
 ) {
-    match current_locations[value.index()].get() {
+    match packed.get() {
         Some(Location::Gpr(register)) => gprs.unassign(register, value),
         Some(Location::Vector(register)) => vectors.unassign(register, value),
         Some(Location::Spill(_)) | None => {}
     }
 }
 
-#[inline(never)]
+#[inline]
 fn static_access<B: StateBindings>(
-    superblock: &SuperBlock,
+    all_values: &[aarch64_ir::Value],
     representatives: &[ValueId],
     bindings: &B,
     inst: aarch64_ir::InstId,
@@ -1486,12 +1514,14 @@ fn static_access<B: StateBindings>(
     inputs: &[AllocatedOperand],
 ) -> Result<Option<StaticAccess>, CompileError> {
     let (value, kind) = match instruction.opcode() {
-        Opcode::ReadState => (
-            superblock
-                .result_id(inst, 0)
-                .ok_or(CompileError::InvalidInstruction(inst))?,
-            StaticAccessKind::Read,
-        ),
+        Opcode::ReadState => {
+            if instruction.result_count() == 0 {
+                return Err(CompileError::InvalidInstruction(inst));
+            }
+            let result = ValueId::from_index(instruction.result_start() as usize)
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            (result, StaticAccessKind::Read)
+        }
         Opcode::WriteState => (
             inputs
                 .first()
@@ -1503,8 +1533,8 @@ fn static_access<B: StateBindings>(
         _ => return Ok(None),
     };
     let value = representatives[value.index()];
-    let ty = superblock
-        .value(value)
+    let ty = all_values
+        .get(value.index())
         .map(|value| value.ty())
         .ok_or(CompileError::InvalidValue(value))?;
     let slot =

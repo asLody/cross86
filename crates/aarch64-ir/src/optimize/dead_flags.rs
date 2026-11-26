@@ -196,7 +196,7 @@ pub(super) fn eliminate(
     if superblock.has_hint(hints::BRANCH) && superblock.has_hint(hints::AUX_FLAG_STORE) {
         sink_path_flag_stores(superblock, &live_in, precise_fault_flags);
     }
-    if superblock.has_hint(hints::SHIFT) && superblock.has_hint(hints::ADD_SUB) {
+    if superblock.has_hint(hints::SIGNED_SHIFT_RIGHT) && superblock.has_hint(hints::ADD_SUB) {
         fold_abs(superblock, &live_in, precise_fault_flags);
     }
     if let Some(dead) = removed {
