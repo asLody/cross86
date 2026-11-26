@@ -4,8 +4,8 @@ use core::num::NonZeroU64;
 use hashbrown::{HashMap, HashSet};
 
 use runtime::code::{
-    CodeHeapPlatform, CodePatchWord, CompiledBlock, HostAddr, patch_code_u64, patch_code_word,
-    patch_code_words,
+    CodeHeapPlatform, CodePatchWord, CompiledBlock, HostAddr, PublishedCodeLayout, patch_code_u64,
+    patch_code_word, patch_code_words,
 };
 use runtime::execution::{ExitTag, LinkExit};
 use runtime::sync::ParkingMutex;
@@ -196,27 +196,40 @@ impl LinkIndex {
         }
     }
 
-    pub(crate) fn publish(&self, entry: u64, pending: &[PendingLink]) {
+    pub(crate) fn publish(&self, layout: PublishedCodeLayout, pending: &[PendingLink]) {
         if pending.is_empty() {
             return;
         }
 
         let mut table = self.table.lock();
-        let block = HostAddr::new(entry);
+        let block = HostAddr::new(layout.hot_base.get());
         let mut outgoing = None;
         table.sites.reserve(pending.len());
         for pending in pending {
-            let Some(site_addr) = entry.checked_add(u64::from(pending.site_offset)) else {
+            let Some(site_addr) = layout.logical_to_pc(pending.site_offset) else {
                 continue;
             };
-            let Some(veneer_addr) = entry.checked_add(u64::from(pending.veneer_offset)) else {
+            let Some(veneer_addr) = layout.logical_to_pc(pending.veneer_offset) else {
                 continue;
+            };
+            let fallback_word = if layout.is_split() {
+                let Some(word) = crate::compile::split::relocate_branch26_if_cross_cut(
+                    pending.fallback_word,
+                    pending.site_offset,
+                    layout.split_offset,
+                    layout.gap_bytes,
+                ) else {
+                    continue;
+                };
+                word
+            } else {
+                pending.fallback_word
             };
             let previous = table.sites.insert(
                 HostAddr::new(site_addr),
                 LinkSite {
                     veneer_addr: HostAddr::new(veneer_addr),
-                    fallback_word: pending.fallback_word,
+                    fallback_word,
                     target_rip: pending.target_rip,
                     exit_rip: pending.exit_rip,
                     exit_tag: pending.exit_tag,
@@ -303,12 +316,8 @@ impl LinkIndex {
     }
 
     pub(crate) fn invalidate(&self, block: CompiledBlock) {
-        let code_start = block.code_start.get().get();
-        let start = HostAddr::new(code_start);
-        let Some(end_addr) = code_start.checked_add(u64::from(block.code_len_bytes)) else {
-            return;
-        };
-        let end = HostAddr::new(end_addr);
+        let layout = block.layout();
+        let start = HostAddr::new(layout.hot_base.get());
         let page_size = (self.platform.page_size)().max(1);
         let mut table = self.table.lock();
         let mut patches = alloc::vec::Vec::new();
@@ -319,10 +328,6 @@ impl LinkIndex {
                     table.unlink(site_addr, target, page_size);
                 }
                 if let Some(site) = table.sites.get_mut(&site_addr) {
-                    // A racing thread may already hold this continuation.
-                    // Preserve its immutable exit description so the fallback
-                    // can reconstruct guest control flow, but never patch the
-                    // retired source again.
                     site.linked_target = None;
                     site.retired = true;
                     patches.push(CodePatchWord {
@@ -333,19 +338,28 @@ impl LinkIndex {
             });
         }
 
-        let first_page = start.get() as usize / page_size;
-        let last_page = end.get().saturating_sub(1) as usize / page_size;
         let mut targets = alloc::vec::Vec::new();
-        for page in first_page..=last_page {
-            if let Some(page_targets) = table.incoming_pages.get(&page) {
-                targets.extend(
-                    page_targets
-                        .iter()
-                        .copied()
-                        .filter(|target| *target >= start && *target < end),
-                );
+        for (range_start, range_end) in layout.occupied_ranges() {
+            if range_end <= range_start {
+                continue;
+            }
+            let r_start = HostAddr::new(range_start);
+            let r_end = HostAddr::new(range_end);
+            let first_page = range_start as usize / page_size;
+            let last_page = range_end.saturating_sub(1) as usize / page_size;
+            for page in first_page..=last_page {
+                if let Some(page_targets) = table.incoming_pages.get(&page) {
+                    targets.extend(
+                        page_targets
+                            .iter()
+                            .copied()
+                            .filter(|target| *target >= r_start && *target < r_end),
+                    );
+                }
             }
         }
+        targets.sort_unstable();
+        targets.dedup();
         for target in targets {
             let Some(incoming) = table.remove_target(target, page_size) else {
                 continue;
@@ -458,6 +472,13 @@ mod tests {
         assert!(table.incoming_pages.is_empty());
     }
 
+    fn test_layout(addr: u64, len_bytes: u32) -> PublishedCodeLayout {
+        PublishedCodeLayout::contiguous(
+            NonZeroU64::new(addr).unwrap_or_else(|| unreachable!("test address is nonzero")),
+            len_bytes,
+        )
+    }
+
     #[test]
     fn patch_and_invalidation_are_symmetric() {
         let fallback = aarch64_asm::enc::b(1);
@@ -468,7 +489,7 @@ mod tests {
         let target_block = block(&mut target);
         let index = LinkIndex::new(platform());
         index.publish(
-            source_addr,
+            test_layout(source_addr, 16),
             &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
@@ -524,7 +545,7 @@ mod tests {
         let second_block = block(&mut second_target);
         let index = LinkIndex::new(platform());
         index.publish(
-            source_addr,
+            test_layout(source_addr, 16),
             &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
@@ -562,7 +583,7 @@ mod tests {
         let target_block = block(&mut target);
         let index = LinkIndex::new(platform());
         index.publish(
-            source_addr,
+            test_layout(source_addr, 16),
             &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
@@ -607,7 +628,7 @@ mod tests {
         ] {
             let source_addr = source.as_mut_ptr() as u64;
             index.publish(
-                source_addr,
+                test_layout(source_addr, 16),
                 &[PendingLink {
                     site_offset: 0,
                     veneer_offset: 0,
@@ -645,6 +666,58 @@ mod tests {
     }
 
     #[test]
+    fn invalidating_outer_split_unit_preserves_inner_unit_in_gap() {
+        let fallback = aarch64_asm::enc::b(1);
+        let mut outer_hot_caller = [fallback, 0, 0, 0];
+        let mut outer_cold_caller = [fallback, 0, 0, 0];
+        let mut inner_caller = [fallback, 0, 0, 0];
+        let mut slab = [0_u32; 32];
+        let slab_base = slab.as_mut_ptr() as u64;
+        let outer_hot_target = slab_base + 4;
+        let inner_target = slab_base + 40;
+        let outer_cold_target = slab_base + 84;
+        let index = LinkIndex::new(platform());
+
+        for (caller, target, rip) in [
+            (&mut outer_hot_caller[..], outer_hot_target, 0x2000),
+            (&mut inner_caller[..], inner_target, 0x3000),
+            (&mut outer_cold_caller[..], outer_cold_target, 0x4000),
+        ] {
+            let addr = caller.as_mut_ptr() as u64;
+            index.publish(
+                test_layout(addr, 16),
+                &[PendingLink {
+                    site_offset: 0,
+                    veneer_offset: 0,
+                    fallback_word: fallback,
+                    target_rip: rip,
+                    exit_rip: 0x1000,
+                    exit_tag: ExitTag::Branch,
+                }],
+            );
+            assert!(index.patch(addr, target, target));
+        }
+        let inner_branch = inner_caller[0];
+
+        let outer_start = HostBlockId::new(
+            NonZeroU64::new(slab_base)
+                .unwrap_or_else(|| unreachable!("stack address is nonzero")),
+        );
+        index.invalidate(CompiledBlock {
+            code_start: outer_start,
+            entry: outer_start,
+            code_len_bytes: 64,
+            split_offset: 32,
+            gap_bytes: 48,
+            ..CompiledBlock::default()
+        });
+
+        assert_eq!(outer_hot_caller[0], fallback);
+        assert_eq!(outer_cold_caller[0], fallback);
+        assert_eq!(inner_caller[0], inner_branch);
+    }
+
+    #[test]
     fn republishing_a_source_reenables_linking() {
         let fallback = aarch64_asm::enc::b(1);
         let mut source = [fallback, 0, 0, 0];
@@ -654,7 +727,7 @@ mod tests {
         let target_block = block(&mut target);
         let index = LinkIndex::new(platform());
         index.publish(
-            source_addr,
+            test_layout(source_addr, 16),
             &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
@@ -719,7 +792,7 @@ mod tests {
         let target = source_addr + (1_u64 << 28);
         let index = LinkIndex::new(platform());
         index.publish(
-            source_addr,
+            test_layout(source_addr, 32),
             &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 16,

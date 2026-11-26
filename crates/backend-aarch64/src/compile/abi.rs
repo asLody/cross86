@@ -1537,6 +1537,16 @@ impl RuntimeAbi {
                 published_byte_offset(code_word_offset, add_word_offset(body_start, offset)?)
             })
             .transpose()?;
+        let split_plan = if address_mode != AddressMode::Template && !request.single_instruction {
+            super::split::SplitPlan::build(
+                &words[code_word_offset..],
+                epilogue_offset,
+                literal_pool_offset,
+                &pending_links,
+            )
+        } else {
+            None
+        };
         Ok(Aarch64CompileOutput {
             pushes_callret,
             code_words: words,
@@ -1569,6 +1579,7 @@ impl RuntimeAbi {
             template_address_relocations: address_relocations.template_entries,
             code_version: guard.map(|guard| guard.version),
             cache_exportable: address_mode == AddressMode::Relocatable,
+            split_plan,
             published_exceptions: None,
         })
     }

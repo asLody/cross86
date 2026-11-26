@@ -3,7 +3,7 @@ use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use runtime::code::CodeHeapPlatform;
+use runtime::code::{CodeHeapPlatform, PublishedCodeLayout};
 use runtime::context::GuestContext;
 use runtime::sync::ParkingMutex;
 
@@ -65,7 +65,7 @@ impl ExceptionTable {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_parts(
         &self,
-        host_entry: u64,
+        layout: PublishedCodeLayout,
         header: crate::recovery::RecoveryHeader,
         faults: &[aarch64_codegen::CompiledFault],
         statepoints: &[aarch64_codegen::CompiledStatepoint],
@@ -90,19 +90,19 @@ impl ExceptionTable {
             &mut owned.tails,
         )?;
         tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
-        self.publish_tail(owned, host_entry, tail, atomic_slow_paths, tso_patches)
+        self.publish_tail(owned, layout, tail, atomic_slow_paths, tso_patches)
     }
 
     fn publish_tail(
         &self,
         mut owned: runtime::sync::ParkingMutexGuard<'_, OwnedTable>,
-        host_entry: u64,
+        layout: PublishedCodeLayout,
         tail: RecoveryTail,
         atomic_slow_paths: &[AtomicSlowPath],
         tso_patches: &[TsoPatch],
     ) -> Option<ExceptionMetadata> {
         let published = ExceptionMetadata { recovery: tail };
-        let Some(recovery) = RecoveryBlock::new(host_entry, tail) else {
+        let Some(recovery) = RecoveryBlock::new(layout, tail) else {
             return Some(published);
         };
         let sites = if tso_patches.is_empty() && atomic_slow_paths.is_empty() {
@@ -110,7 +110,7 @@ impl ExceptionTable {
         } else {
             let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
             for patch in tso_patches.iter().cloned() {
-                let Some(site) = TsoSite::new(host_entry, patch) else {
+                let Some(site) = TsoSite::new(layout, patch) else {
                     continue;
                 };
                 if recovery.lookup(site.hot_pc()).is_some() {
@@ -123,7 +123,7 @@ impl ExceptionTable {
                 }
             }
             for slow_path in atomic_slow_paths.iter().cloned() {
-                let Some(site) = AtomicSite::new(host_entry, slow_path) else {
+                let Some(site) = AtomicSite::new(layout, slow_path) else {
                     continue;
                 };
                 if recovery.lookup(site.fault_pc()).is_some() {
@@ -138,10 +138,9 @@ impl ExceptionTable {
             sites.into_boxed_slice()
         };
 
-        let first_page = recovery.host_start() >> PAGE_SHIFT;
-        let last_page = recovery.host_end().saturating_sub(1) >> PAGE_SHIFT;
-        let page_count = usize::try_from(last_page - first_page + 1).unwrap_or(0);
-        if page_count == 0 {
+        let ranges = recovery.occupied_ranges();
+        let has_pages = ranges.iter().any(|&(start, end)| end > start);
+        if !has_pages {
             return Some(published);
         }
 
@@ -152,14 +151,28 @@ impl ExceptionTable {
             NonZeroUsize::new(block as *const PublishedBlock as usize)
                 .unwrap_or_else(|| unreachable!("arena addresses are non-zero"))
         };
-        for index in 0..page_count {
-            let page = first_page + index as u64;
-            let bucket = &self.buckets[bucket(page << PAGE_SHIFT)];
-            let entry = owned.pages.push(PageEntry::new(block_ptr));
-            let entry_ptr = entry as *mut PageEntry;
-            let head = bucket.load(Ordering::Relaxed);
-            entry.bucket_next.store(head, Ordering::Relaxed);
-            bucket.store(entry_ptr, Ordering::Release);
+        let mut prev_last_page: Option<u64> = None;
+        for (start, end) in ranges {
+            if end <= start {
+                continue;
+            }
+            let mut first_page = start >> PAGE_SHIFT;
+            let last_page = end.saturating_sub(1) >> PAGE_SHIFT;
+            if prev_last_page == Some(first_page) {
+                first_page = first_page.saturating_add(1);
+            }
+            if first_page > last_page {
+                continue;
+            }
+            for page in first_page..=last_page {
+                let bucket = &self.buckets[bucket(page << PAGE_SHIFT)];
+                let entry = owned.pages.push(PageEntry::new(block_ptr));
+                let entry_ptr = entry as *mut PageEntry;
+                let head = bucket.load(Ordering::Relaxed);
+                entry.bucket_next.store(head, Ordering::Relaxed);
+                bucket.store(entry_ptr, Ordering::Release);
+            }
+            prev_last_page = Some(last_page);
         }
         Some(published)
     }

@@ -5,7 +5,7 @@ use runtime::artifact_cache::ArtifactRequirements;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
-use runtime::code::{CompiledBlock, MappedCode};
+use runtime::code::{CompiledBlock, MappedCode, PublishedCodeLayout};
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
 use runtime::execution::{Backend, ExitTag, LinkExit};
@@ -137,11 +137,29 @@ impl Backend for Aarch64Backend {
     }
 
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
-        self.ctx.links().publish(entry_addr, &output.pending_links);
+        let Some(base) = core::num::NonZeroU64::new(entry_addr) else {
+            return;
+        };
+        let Some(code_len_bytes) = output
+            .code_words()
+            .len()
+            .checked_mul(core::mem::size_of::<u32>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+        else {
+            return;
+        };
+        self.on_code_published_layout(
+            output,
+            PublishedCodeLayout::contiguous(base, code_len_bytes),
+        );
+    }
+
+    fn on_code_published_layout(&self, output: &mut Self::Output, layout: PublishedCodeLayout) {
+        self.ctx.links().publish(layout, &output.pending_links);
         if let Some(observer) = &self.observer {
-            observer.published(output, entry_addr);
+            observer.published_layout(output, layout);
         }
-        publish_exceptions(self, output, entry_addr);
+        publish_exceptions(self, output, layout);
     }
 
     fn on_block_published(&self, output: Self::Output, _entry_addr: u64) {
@@ -149,7 +167,19 @@ impl Backend for Aarch64Backend {
     }
 
     fn on_ephemeral_block_published(&self, mut output: Self::Output, entry_addr: u64) {
-        publish_exceptions(self, &mut output, entry_addr);
+        if let Some(base) = core::num::NonZeroU64::new(entry_addr)
+            && let Some(code_len_bytes) = output
+                .code_words()
+                .len()
+                .checked_mul(core::mem::size_of::<u32>())
+                .and_then(|bytes| u32::try_from(bytes).ok())
+        {
+            publish_exceptions(
+                self,
+                &mut output,
+                PublishedCodeLayout::contiguous(base, code_len_bytes),
+            );
+        }
         self.ctx.recycle_output(output);
     }
 
@@ -211,7 +241,7 @@ fn execute_page_fault(error: FrontendMemoryError) -> Option<SynchronousFault> {
 fn publish_exceptions(
     backend: &Aarch64Backend,
     output: &mut Aarch64CompileOutput,
-    entry_addr: u64,
+    layout: PublishedCodeLayout,
 ) {
     let Some(code_len_bytes) = output
         .code_words()
@@ -222,7 +252,7 @@ fn publish_exceptions(
         return;
     };
     output.published_exceptions = backend.ctx.exceptions().publish_parts(
-        entry_addr,
+        layout,
         RecoveryHeader {
             code_len_bytes,
             body_word_offset: output.body_word_offset,

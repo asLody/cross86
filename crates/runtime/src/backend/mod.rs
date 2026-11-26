@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::block::{BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange};
+use crate::block::{BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange, PublishedCodeLayout};
 use crate::code_owner::MappedCode;
 use crate::context::GuestContext;
 use crate::fault::ExecutionFault;
@@ -842,6 +842,16 @@ pub trait CompileOutput {
     fn epilogue_offset(&self) -> u32 {
         0
     }
+
+    #[inline]
+    fn split_code_offset(&self) -> Option<u32> {
+        None
+    }
+
+    #[inline]
+    fn relocate_split_code(&self, _hot_dst: &mut [u32], _cold_dst: &mut [u32], _gap_bytes: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -954,6 +964,15 @@ pub trait Backend: Compiler {
     /// or direct link can make that code visible to another thread.
     #[inline]
     fn on_code_published(&self, _output: &mut Self::Output, _entry_addr: u64) {}
+
+    #[inline]
+    fn on_code_published_layout(
+        &self,
+        output: &mut Self::Output,
+        layout: PublishedCodeLayout,
+    ) {
+        self.on_code_published(output, layout.hot_base.get());
+    }
 
     #[inline]
     fn on_block_published(&self, _output: Self::Output, _entry_addr: u64) {}
@@ -1105,6 +1124,15 @@ where
     #[inline]
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
         B::on_code_published(self.as_ref(), output, entry_addr);
+    }
+
+    #[inline]
+    fn on_code_published_layout(
+        &self,
+        output: &mut Self::Output,
+        layout: PublishedCodeLayout,
+    ) {
+        B::on_code_published_layout(self.as_ref(), output, layout);
     }
 
     #[inline]

@@ -14,7 +14,9 @@ use crate::backend::{
     Backend, CacheDomain, CodeImage, CodeSource, CodeValidation, CompileOutput, CompileRequest,
     ExecutableRange, ExecutionExtent, Frontend, FrontendMemoryError, GuestMode, TranslationContext,
 };
-use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId};
+use crate::block::{
+    BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlockId, PublishedCodeLayout,
+};
 use crate::cache::{BlockCache, CacheKey, CacheStamp};
 use crate::code_owner::{MappedCode, MappedCodeOwnership};
 use crate::engine::{BlockOrigin, Engine, EngineError};
@@ -146,11 +148,6 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     fn memory_order_override(&self, guest_rip: u64) -> crate::backend::MemoryOrderOverride {
         self.inner.memory_order_override(guest_rip)
     }
-}
-
-#[inline]
-fn valid_entry_offset(offset: u32, code_len_bytes: u32) -> Option<u32> {
-    (offset < code_len_bytes).then_some(offset)
 }
 
 fn should_protect_code_reads(code_validation: CodeValidation) -> bool {
@@ -690,18 +687,61 @@ where
             return Err(EngineError::InvalidBlockRange);
         }
 
-        let published = self
-            .code_heap
-            .publish(output.code_words())
-            .map_err(EngineError::CodeHeapPublish)?;
+        let (layout, generation) = if let Some(split_offset) = output.split_code_offset()
+            && split_offset & 3 == 0
+            && split_offset != 0
+        {
+            let words = output.code_words();
+            let split_words = (split_offset / 4) as usize;
+            if split_words < words.len() {
+                match self.code_heap.publish_split(
+                    &words[..split_words],
+                    &words[split_words..],
+                    |hot_dst, cold_dst, gap_bytes| {
+                        output.relocate_split_code(hot_dst, cold_dst, gap_bytes)
+                    },
+                ) {
+                    Ok(split) => split,
+                    Err(crate::code_heap::CodeHeapError::BlockTooLarge { .. }) => {
+                        let published = self
+                            .code_heap
+                            .publish(words)
+                            .map_err(EngineError::CodeHeapPublish)?;
+                        (
+                            PublishedCodeLayout::contiguous(published.entry, published.len_bytes),
+                            published.generation,
+                        )
+                    }
+                    Err(err) => return Err(EngineError::CodeHeapPublish(err)),
+                }
+            } else {
+                let published = self
+                    .code_heap
+                    .publish(words)
+                    .map_err(EngineError::CodeHeapPublish)?;
+                (
+                    PublishedCodeLayout::contiguous(published.entry, published.len_bytes),
+                    published.generation,
+                )
+            }
+        } else {
+            let published = self
+                .code_heap
+                .publish(output.code_words())
+                .map_err(EngineError::CodeHeapPublish)?;
+            (
+                PublishedCodeLayout::contiguous(published.entry, published.len_bytes),
+                published.generation,
+            )
+        };
         if Cross86Telemetry.is_enabled() {
             Cross86Telemetry.publish_heap_state(
-                published.len_bytes as usize,
-                published.generation,
+                layout.code_len_bytes as usize,
+                generation,
                 self.code_heap.retired_count(),
             );
         }
-        self.describe_published_output(output, published.entry, published.len_bytes, None)
+        self.describe_published_output(output, layout, None)
     }
 
     pub(super) fn publish_mapped_output<T: CompileOutput>(
@@ -726,14 +766,17 @@ where
         if !owner.contains(code_start.get(), code_len_bytes) {
             return Err(EngineError::InvalidBlockRange);
         }
-        self.describe_published_output(output, code_start, code_len_bytes, Some(owner))
+        self.describe_published_output(
+            output,
+            PublishedCodeLayout::contiguous(code_start, code_len_bytes),
+            Some(owner),
+        )
     }
 
     fn describe_published_output<T: CompileOutput>(
         &self,
         output: &T,
-        code_start_addr: NonZeroU64,
-        code_len_bytes: u32,
+        layout: PublishedCodeLayout,
         owner: Option<MappedCodeOwnership>,
     ) -> Result<PublishedUnit, EngineError<B::Error>> {
         let guest_start = output.guest_start();
@@ -746,8 +789,10 @@ where
         {
             return Err(EngineError::InvalidBlockRange);
         }
-        let primary_linked_offset = valid_entry_offset(templates[0].linked_offset, code_len_bytes);
-        let primary_cache_offset = valid_entry_offset(templates[0].cache_offset, code_len_bytes);
+        let code_len_bytes = layout.code_len_bytes;
+        let primary_linked_offset = layout.logical_to_host_offset(templates[0].linked_offset);
+        let primary_cache_offset = layout.logical_to_host_offset(templates[0].cache_offset);
+        let code_start_addr = layout.hot_base;
         let code_start = HostBlockId::new(code_start_addr);
         let block = CompiledBlock {
             guest_start,
@@ -755,6 +800,8 @@ where
             code_start,
             entry: code_start,
             code_len_bytes,
+            split_offset: layout.split_offset,
+            gap_bytes: layout.gap_bytes,
             instruction_count: output.instruction_count(),
             chained_entry_offset: primary_linked_offset.unwrap_or(0),
             direct_link_valid: templates[0].allow_direct_link() && primary_linked_offset.is_some(),
@@ -779,7 +826,7 @@ where
                 return Err(EngineError::InvalidBlockRange);
             }
             let Some(dispatcher_offset) =
-                valid_entry_offset(template.dispatcher_offset, code_len_bytes)
+                layout.logical_to_host_offset(template.dispatcher_offset)
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
@@ -788,8 +835,8 @@ where
             else {
                 return Err(EngineError::InvalidBlockRange);
             };
-            let linked_offset = valid_entry_offset(template.linked_offset, code_len_bytes);
-            let cache_offset = valid_entry_offset(template.cache_offset, code_len_bytes);
+            let linked_offset = layout.logical_to_host_offset(template.linked_offset);
+            let cache_offset = layout.logical_to_host_offset(template.cache_offset);
             if entries.is_empty() {
                 entries.push(block);
             }
@@ -799,6 +846,8 @@ where
                 code_start,
                 entry: HostBlockId::new(entry_raw),
                 code_len_bytes,
+                split_offset: layout.split_offset,
+                gap_bytes: layout.gap_bytes,
                 instruction_count: output.instruction_count(),
                 chained_entry_offset: linked_offset.unwrap_or(0),
                 direct_link_valid: template.allow_direct_link() && linked_offset.is_some(),
@@ -1094,7 +1143,7 @@ where
             |unit| self.retire_cached_unit(unit),
             |unit| {
                 self.backend
-                    .on_code_published(&mut compiled, primary_entry_addr);
+                    .on_code_published_layout(&mut compiled, primary_block.layout());
                 if let Some(ref tracker) = self.smc_tracker {
                     tracker.register_block(
                         &self.frontend,

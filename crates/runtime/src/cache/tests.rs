@@ -88,6 +88,8 @@ pub(super) fn sample_block(id: u64, guest_start: u64, guest_end: u64) -> Compile
         code_start: HostBlockId::new(non_zero),
         entry: HostBlockId::new(non_zero),
         code_len_bytes: 4,
+        split_offset: 0,
+        gap_bytes: 0,
         instruction_count: 1,
         chained_entry_offset: 0,
         direct_link_valid: false,

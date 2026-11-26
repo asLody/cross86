@@ -1,7 +1,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
-use runtime::code::{CodeHeapPlatform, HostAddr, patch_code_word};
+use runtime::code::{CodeHeapPlatform, HostAddr, PublishedCodeLayout, patch_code_word};
 
 use crate::compile::atomic::{AtomicFallback, AtomicSlowPath};
 use crate::recovery::MachineState;
@@ -22,19 +22,27 @@ pub(super) struct AtomicSite {
 }
 
 impl AtomicSite {
-    pub(super) fn new(host_entry: u64, slow_path: AtomicSlowPath) -> Option<Self> {
-        let fault_pc = host_entry.checked_add(u64::from(slow_path.fault_offset))?;
+    pub(super) fn new(layout: PublishedCodeLayout, slow_path: AtomicSlowPath) -> Option<Self> {
+        let fault_pc = layout.logical_to_pc(slow_path.fault_offset)?;
         let fallback = match slow_path.fallback {
             AtomicFallback::Emulate { instruction } => {
                 SiteFallback::Emulate(AtomicInstruction::decode(instruction)?)
             }
-            AtomicFallback::Redirect {
-                entry_offset,
-                branch_word,
-            } => SiteFallback::Redirect {
-                entry_pc: host_entry.checked_add(u64::from(entry_offset))?,
-                branch_word,
-            },
+            AtomicFallback::Redirect { entry_offset, .. } => {
+                let entry_pc = layout.logical_to_pc(entry_offset)?;
+                let delta_bytes = i128::from(entry_pc) - i128::from(fault_pc);
+                if delta_bytes & 3 != 0 {
+                    return None;
+                }
+                let delta_words = delta_bytes / 4;
+                if !(-(1_i128 << 25)..(1_i128 << 25)).contains(&delta_words) {
+                    return None;
+                }
+                SiteFallback::Redirect {
+                    entry_pc,
+                    branch_word: aarch64_asm::enc::b(delta_words as i32),
+                }
+            }
         };
         Some(Self {
             fault_pc,
@@ -589,8 +597,12 @@ mod tests {
         let branch = aarch64_asm::enc::b(1);
         let mut words = [original, aarch64_asm::enc::ret(30)];
         let entry = words.as_mut_ptr() as u64;
+        let layout = PublishedCodeLayout::contiguous(
+            core::num::NonZeroU64::new(entry).unwrap_or_else(|| unreachable!()),
+            8,
+        );
         let site = AtomicSite::new(
-            entry,
+            layout,
             AtomicSlowPath {
                 fault_offset: 0,
                 fallback: AtomicFallback::Redirect {

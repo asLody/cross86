@@ -11,6 +11,7 @@ use aarch64_codegen::{
     CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlags, CompiledRecoveryValue,
     CompiledStatepoint, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
 };
+use runtime::code::PublishedCodeLayout;
 use runtime::context::GuestContext;
 
 pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
@@ -36,9 +37,9 @@ pub(crate) struct RecoveryHeader {
 
 #[derive(Debug)]
 pub(crate) struct RecoveryBlock {
-    host_start: u64,
-    host_end: u64,
-    body_start: u64,
+    layout: PublishedCodeLayout,
+    body_byte_offset: u32,
+    return_byte_offset: u32,
     frame_bytes: u32,
     host_return: u64,
     guest_start: u64,
@@ -48,20 +49,27 @@ pub(crate) struct RecoveryBlock {
 }
 
 impl RecoveryBlock {
-    pub(crate) fn new(entry: u64, tail: RecoveryTail) -> Option<Self> {
-        if tail.source_map().is_empty() || tail.code_len_bytes() == 0 {
+    pub(crate) fn new(layout: PublishedCodeLayout, tail: RecoveryTail) -> Option<Self> {
+        let code_len_bytes = tail.code_len_bytes();
+        if tail.source_map().is_empty()
+            || code_len_bytes == 0
+            || code_len_bytes != layout.code_len_bytes
+        {
             return None;
         }
-        let host_end = entry.checked_add(u64::from(tail.code_len_bytes()))?;
-        let body_start = entry.checked_add(u64::from(tail.body_word_offset()) * 4)?;
-        let host_return = entry.checked_add(u64::from(tail.return_byte_offset()))?;
-        if body_start >= host_end || host_return < body_start || host_return >= host_end {
+        let body_byte_offset = tail.body_word_offset().checked_mul(4)?;
+        let return_byte_offset = tail.return_byte_offset();
+        if body_byte_offset >= code_len_bytes
+            || return_byte_offset < body_byte_offset
+            || return_byte_offset >= code_len_bytes
+        {
             return None;
         }
+        let host_return = layout.logical_to_pc(return_byte_offset)?;
         Some(Self {
-            host_start: entry,
-            host_end,
-            body_start,
+            layout,
+            body_byte_offset,
+            return_byte_offset,
             frame_bytes: tail.frame_bytes(),
             host_return,
             guest_start: tail.guest_start(),
@@ -71,25 +79,21 @@ impl RecoveryBlock {
         })
     }
 
-    pub(crate) const fn host_start(&self) -> u64 {
-        self.host_start
-    }
-
-    pub(crate) const fn host_end(&self) -> u64 {
-        self.host_end
+    pub(crate) const fn occupied_ranges(&self) -> [(u64, u64); 2] {
+        self.layout.occupied_ranges()
     }
 
     pub(crate) const fn contains(&self, host_pc: u64) -> bool {
-        host_pc >= self.host_start && host_pc < self.host_end
+        self.layout.contains_pc(host_pc)
     }
 
     pub(crate) fn lookup(&self, host_pc: u64) -> Option<(RecoveryFault, RecoveryStatepoint)> {
-        let byte_offset = host_pc.checked_sub(self.body_start)?;
+        let logical = self.layout.pc_to_logical(host_pc)?;
+        let byte_offset = logical.checked_sub(self.body_byte_offset)?;
         if byte_offset & 3 != 0 {
             return None;
         }
-        let word_offset = u32::try_from(byte_offset / 4).ok()?;
-        let fault = self.tail.find_fault(word_offset)?;
+        let fault = self.tail.find_fault(byte_offset / 4)?;
         self.statepoint(fault).map(|point| (fault, point))
     }
 
@@ -164,70 +168,57 @@ impl RecoveryBlock {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<SignalSite>, RecoveryError> {
-        if let Some(word) = host_pc
-            .checked_sub(self.host_start)
-            .filter(|offset| offset & 3 == 0)
-            .and_then(|offset| u32::try_from(offset / 4).ok())
-            && let Some(site) = self.tail.call_returns().get(
+        let Some(logical) = self.layout.pc_to_logical(host_pc) else {
+            return Ok(None);
+        };
+        if logical & 3 == 0 {
+            let word = logical / 4;
+            if let Some(site) = self.tail.call_returns().get(
                 self.tail
                     .call_returns()
                     .partition_point(|site| site.word_offset < word),
-            )
-            && word >= site.transfer_word_offset
-        {
-            if word != site.word_offset {
-                // ABI transfer instructions can already have closed the spill frame.
-                // Defer recovery until a guest boundary rather than reuse stale recipes.
-                return Ok(None);
+            ) && word >= site.transfer_word_offset
+            {
+                if word != site.word_offset {
+                    return Ok(None);
+                }
+                RecoveryReader {
+                    machine,
+                    immediates: self.tail.recovery_immediates(),
+                }
+                .apply(
+                    CompiledFlags::Native {
+                        carry_inverted: true,
+                    },
+                    None,
+                    &[],
+                    context,
+                )?;
+                context.rip = site.guest_ip;
+                return Ok(Some(SignalSite {
+                    frame_bytes: 0,
+                    host_return: self.host_return
+                        + u64::from(self.frame_bytes).div_ceil(4095) * 4,
+                }));
             }
-            // Callee returns arrive with static ABI state and no caller spill frame.
-            RecoveryReader {
-                machine,
-                immediates: self.tail.recovery_immediates(),
-            }
-            .apply(
-                CompiledFlags::Native {
-                    carry_inverted: true,
-                },
-                None,
-                &[],
-                context,
-            )?;
-            context.rip = site.guest_ip;
-            return Ok(Some(SignalSite {
-                frame_bytes: 0,
-                host_return: self.host_return + u64::from(self.frame_bytes).div_ceil(4095) * 4,
-            }));
         }
-        if host_pc < self.body_start || host_pc >= self.host_return {
+        if logical < self.body_byte_offset || logical >= self.return_byte_offset {
             return Ok(None);
         }
-        let byte_offset = host_pc
-            .checked_sub(self.host_start)
-            .ok_or(RecoveryError::InvalidMetadata)?;
-        if byte_offset & 3 != 0 {
+        if logical & 3 != 0 {
             return Ok(None);
         }
-        let word_offset =
-            u32::try_from(byte_offset / 4).map_err(|_| RecoveryError::InvalidMetadata)?;
+        let word_offset = logical / 4;
         let Some(source) = self.tail.source_map().lookup(word_offset) else {
             return Ok(None);
         };
-        let body_word_offset = u32::try_from(
-            self.body_start
-                .checked_sub(self.host_start)
-                .ok_or(RecoveryError::InvalidMetadata)?
-                / 4,
-        )
-        .map_err(|_| RecoveryError::InvalidMetadata)?;
-        let body_offset = word_offset.saturating_sub(body_word_offset);
+        let body_offset = (logical - self.body_byte_offset) / 4;
         let point = statepoint_at_or_before(self.tail.statepoints(), body_offset);
-        let flags =
-            point
-                .and_then(|point| point.flags(&self.tail))
-                .unwrap_or(CompiledFlags::Native {
-                    carry_inverted: false,
-                });
+        let flags = point
+            .and_then(|point| point.flags(&self.tail))
+            .unwrap_or(CompiledFlags::Native {
+                carry_inverted: false,
+            });
         let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
         RecoveryReader {
             machine,

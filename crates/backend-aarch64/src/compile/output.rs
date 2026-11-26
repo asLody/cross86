@@ -16,6 +16,7 @@ use crate::link::PendingLink;
 use crate::recovery::CallReturnSite;
 
 use super::atomic::AtomicSlowPath;
+use super::split::SplitPlan;
 use super::tso::TsoPatch;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +54,7 @@ pub struct Aarch64CompileOutput {
     pub(crate) template_address_relocations: Vec<TemplateAddressRelocation>,
     pub(crate) code_version: Option<CodeVersion>,
     pub(crate) cache_exportable: bool,
+    pub(crate) split_plan: Option<SplitPlan>,
     pub(crate) published_exceptions: Option<ExceptionMetadata>,
 }
 
@@ -611,6 +613,7 @@ impl CachedAarch64Output {
             template_address_relocations: Vec::new(),
             code_version: self.code_version,
             cache_exportable: true,
+            split_plan: None,
             published_exceptions: None,
         }
     }
@@ -829,5 +832,21 @@ impl CompileOutput for Aarch64CompileOutput {
     #[inline]
     fn epilogue_offset(&self) -> u32 {
         self.epilogue_offset
+    }
+
+    #[inline]
+    fn split_code_offset(&self) -> Option<u32> {
+        if self.mapped_code.is_some() {
+            return None;
+        }
+        self.split_plan.as_ref().map(|plan| plan.split_offset)
+    }
+
+    #[inline]
+    fn relocate_split_code(&self, hot_dst: &mut [u32], cold_dst: &mut [u32], gap_bytes: u32) -> bool {
+        let Some(plan) = self.split_plan.as_ref() else {
+            return false;
+        };
+        plan.apply(hot_dst, cold_dst, gap_bytes)
     }
 }

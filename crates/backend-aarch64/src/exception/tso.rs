@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use runtime::code::{CodeHeapPlatform, HostAddr, patch_code_word};
+use runtime::code::{CodeHeapPlatform, HostAddr, PublishedCodeLayout, patch_code_word};
 
 use crate::compile::tso::TsoPatch;
 
@@ -23,26 +23,36 @@ pub(super) struct TsoSite {
 }
 
 impl TsoSite {
-    pub(super) fn new(host_entry: u64, patch: TsoPatch) -> Option<Self> {
+    pub(super) fn new(layout: PublishedCodeLayout, patch: TsoPatch) -> Option<Self> {
         let patch = match patch {
             TsoPatch::Load {
                 fault_offset,
                 fallback_offset,
-                branch_word,
-            } => Patch::Load {
-                fault_pc: host_entry.checked_add(u64::from(fault_offset))?,
-                fallback_pc: host_entry.checked_add(u64::from(fallback_offset))?,
-                branch_word,
-            },
+                ..
+            } => {
+                let fault_pc = layout.logical_to_pc(fault_offset)?;
+                let fallback_pc = layout.logical_to_pc(fallback_offset)?;
+                let branch_word = branch_to(fault_pc, fallback_pc)?;
+                Patch::Load {
+                    fault_pc,
+                    fallback_pc,
+                    branch_word,
+                }
+            }
             TsoPatch::Store {
                 fault_offset,
                 fallback_offset,
-                branch_word,
-            } => Patch::Store {
-                fault_pc: host_entry.checked_add(u64::from(fault_offset))?,
-                fallback_pc: host_entry.checked_add(u64::from(fallback_offset))?,
-                branch_word,
-            },
+                ..
+            } => {
+                let fault_pc = layout.logical_to_pc(fault_offset)?;
+                let fallback_pc = layout.logical_to_pc(fallback_offset)?;
+                let branch_word = branch_to(fault_pc, fallback_pc)?;
+                Patch::Store {
+                    fault_pc,
+                    fallback_pc,
+                    branch_word,
+                }
+            }
         };
         Some(Self {
             patch,
@@ -136,6 +146,18 @@ enum Patch {
     },
 }
 
+fn branch_to(source: u64, target: u64) -> Option<u32> {
+    let delta_bytes = i128::from(target) - i128::from(source);
+    if delta_bytes & 3 != 0 {
+        return None;
+    }
+    let delta_words = delta_bytes / 4;
+    if !(-(1_i128 << 25)..(1_i128 << 25)).contains(&delta_words) {
+        return None;
+    }
+    Some(aarch64_asm::enc::b(delta_words as i32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,8 +186,12 @@ mod tests {
             aarch64_asm::enc::b(-2),
         ];
         let entry = words.as_mut_ptr() as u64;
+        let layout = PublishedCodeLayout::contiguous(
+            core::num::NonZeroU64::new(entry).unwrap_or_else(|| unreachable!()),
+            16,
+        );
         let site = TsoSite::new(
-            entry,
+            layout,
             TsoPatch::Load {
                 fault_offset: 0,
                 fallback_offset: 4,
@@ -203,8 +229,12 @@ mod tests {
         let branch = aarch64_asm::enc::b(1);
         let mut words = [0_u32; 5];
         let entry = words.as_mut_ptr() as u64;
+        let layout = PublishedCodeLayout::contiguous(
+            core::num::NonZeroU64::new(entry).unwrap_or_else(|| unreachable!()),
+            20,
+        );
         let site = TsoSite::new(
-            entry,
+            layout,
             TsoPatch::Store {
                 fault_offset: 0,
                 fallback_offset: 4,

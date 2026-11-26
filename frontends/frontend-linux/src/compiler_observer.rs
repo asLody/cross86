@@ -245,7 +245,24 @@ impl CompileObserver for CompilerObserver {
         if !self.map {
             return;
         }
-        self.write_perf_map(output, entry_addr);
+        let code_len = u32::try_from(output.code_words().len().saturating_mul(4)).unwrap_or(0);
+        if let Some(base) = core::num::NonZeroU64::new(entry_addr) {
+            self.write_perf_map(
+                output,
+                runtime::code::PublishedCodeLayout::contiguous(base, code_len),
+            );
+        }
+    }
+
+    fn published_layout(
+        &self,
+        output: &backend_aarch64::Aarch64CompileOutput,
+        layout: runtime::code::PublishedCodeLayout,
+    ) {
+        if !self.map {
+            return;
+        }
+        self.write_perf_map(output, layout);
     }
 }
 
@@ -372,7 +389,12 @@ impl CompilerObserver {
         let _ = hostcalls::write_all(fd, frame);
     }
 
-    fn write_perf_map(&self, output: &backend_aarch64::Aarch64CompileOutput, entry_addr: u64) {
+    fn write_perf_map(
+        &self,
+        output: &backend_aarch64::Aarch64CompileOutput,
+        layout: runtime::code::PublishedCodeLayout,
+    ) {
+        let entry_addr = layout.hot_base.get();
         let mut text = String::new();
         let body = u64::from(output.body_word_offset()).saturating_mul(4);
         let epilogue = u64::from(output.epilogue_offset());
@@ -420,10 +442,12 @@ impl CompilerObserver {
             );
         }
         if epilogue < end {
+            let glue_addr = layout
+                .cold_base_addr()
+                .unwrap_or_else(|| entry_addr.saturating_add(epilogue));
             let _ = writeln!(
                 text,
-                "{:x} {:x} cross86_glue_{:x}",
-                entry_addr.saturating_add(epilogue),
+                "{glue_addr:x} {:x} cross86_glue_{:x}",
                 end - epilogue,
                 output.guest_start(),
             );

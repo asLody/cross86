@@ -18,11 +18,13 @@ use patch::with_write_window;
 pub use patch::{
     CodePatchWord, patch_code_pair, patch_code_u64, patch_code_word, patch_code_words,
 };
-use region::Region;
+use crate::block::PublishedCodeLayout;
+use region::{Region, SplitSlab};
 
 pub const DEFAULT_INITIAL_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CAPACITY_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_ENTRY_ALIGN_BYTES: usize = 16;
+pub const SPLIT_SLAB_BYTES: usize = 512 * 1024;
 
 /// Platform-specific operations for code heap memory management.
 ///
@@ -208,6 +210,167 @@ impl CodeHeap {
             drop(active_guard);
             self.ensure_space(aligned_bytes)?;
         }
+    }
+
+    pub fn publish_split<F>(
+        &self,
+        hot: &[u32],
+        cold: &[u32],
+        relocate: F,
+    ) -> Result<(PublishedCodeLayout, u64), CodeHeapError>
+    where
+        F: Fn(&mut [u32], &mut [u32], u32) -> bool,
+    {
+        if hot.is_empty() || cold.is_empty() {
+            return Err(CodeHeapError::EmptyCode);
+        }
+
+        let hot_bytes = hot
+            .len()
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| self.block_too_large(usize::MAX))?;
+        let cold_bytes = cold
+            .len()
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| self.block_too_large(usize::MAX))?;
+        let total_bytes = hot_bytes
+            .checked_add(cold_bytes)
+            .ok_or_else(|| self.block_too_large(usize::MAX))?;
+        let entry_align = self.config.entry_align_bytes;
+        let cold_align = entry_align.max(8);
+        let page = (self.platform.page_size)().max(1);
+        let Some(slab_len) = align_up(SPLIT_SLAB_BYTES, page.max(cold_align)) else {
+            return Err(self.block_too_large(total_bytes));
+        };
+        if slab_len > SPLIT_SLAB_BYTES
+            || slab_len > self.config.max_capacity_bytes
+            || total_bytes.saturating_add(entry_align).saturating_add(cold_align) > slab_len
+        {
+            return Err(self.block_too_large(total_bytes));
+        }
+
+        loop {
+            let active_guard = self.rotation_lock.read();
+            let region = self.active_region()?;
+
+            if let Some((slab, hot_off, cold_off)) =
+                try_reserve_in_slab(region, hot_bytes, cold_bytes, entry_align, cold_align)
+            {
+                let hot_addr = slab.base_addr.saturating_add(hot_off);
+                let cold_addr = slab.base_addr.saturating_add(cold_off);
+                let gap_bytes = u32::try_from(cold_off - (hot_off + hot_bytes))
+                    .map_err(|_| self.block_too_large(total_bytes))?;
+                let mut relocated = false;
+                with_write_window(&self.platform, || unsafe {
+                    core::ptr::copy_nonoverlapping(hot.as_ptr(), hot_addr as *mut u32, hot.len());
+                    core::ptr::copy_nonoverlapping(
+                        cold.as_ptr(),
+                        cold_addr as *mut u32,
+                        cold.len(),
+                    );
+                    let hot_dst = core::slice::from_raw_parts_mut(hot_addr as *mut u32, hot.len());
+                    let cold_dst =
+                        core::slice::from_raw_parts_mut(cold_addr as *mut u32, cold.len());
+                    relocated = relocate(hot_dst, cold_dst, gap_bytes);
+                });
+                if !relocated {
+                    return Err(self.block_too_large(total_bytes));
+                }
+                (self.platform.sync_instruction_visibility)(hot_addr, hot_bytes);
+                (self.platform.sync_instruction_visibility)(cold_addr, cold_bytes);
+                let Some(hot_base) = NonZeroU64::new(hot_addr as u64) else {
+                    return Err(CodeHeapError::EntryAddressNull);
+                };
+                let split_offset =
+                    u32::try_from(hot_bytes).map_err(|_| self.block_too_large(total_bytes))?;
+                let code_len_bytes =
+                    u32::try_from(total_bytes).map_err(|_| self.block_too_large(total_bytes))?;
+                return Ok((
+                    PublishedCodeLayout::split(hot_base, split_offset, code_len_bytes, gap_bytes),
+                    region.generation,
+                ));
+            }
+
+            let carved = self.carve_split_slab(
+                region,
+                slab_len,
+                hot_bytes,
+                cold_bytes,
+                entry_align,
+                cold_align,
+            )?;
+            if carved {
+                continue;
+            }
+            drop(active_guard);
+            self.ensure_space(slab_len)?;
+        }
+    }
+
+    fn carve_split_slab(
+        &self,
+        region: &Region,
+        slab_len: usize,
+        hot_bytes: usize,
+        cold_bytes: usize,
+        entry_align: usize,
+        cold_align: usize,
+    ) -> Result<bool, CodeHeapError> {
+        let _slab_guard = region.slab_lock.write();
+        if slab_has_space(region, hot_bytes, cold_bytes, entry_align, cold_align) {
+            return Ok(true);
+        }
+
+        let mut watermark = region.watermark.load(Ordering::Relaxed);
+        let base_off = loop {
+            let Some(aligned) = align_up(watermark, cold_align) else {
+                return Ok(false);
+            };
+            let Some(new_watermark) = aligned.checked_add(slab_len) else {
+                return Ok(false);
+            };
+            if new_watermark > region.usable_bytes {
+                return Ok(false);
+            }
+            match region.watermark.compare_exchange_weak(
+                watermark,
+                new_watermark,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break aligned,
+                Err(updated) => watermark = updated,
+            }
+        };
+
+        let reserved_end = base_off + slab_len;
+        let slab_base = region.base_addr.saturating_add(base_off);
+        let page = (self.platform.page_size)().max(1);
+        let Some(commit_end_unaligned) = slab_base.checked_add(slab_len) else {
+            return Err(self.block_too_large(slab_len));
+        };
+        let Some(commit_end) = align_up(commit_end_unaligned, page) else {
+            return Err(self.block_too_large(slab_len));
+        };
+        if let Err(commit_bytes) = self.commit_through(region, commit_end) {
+            let _ = region.watermark.compare_exchange(
+                reserved_end,
+                watermark,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return Err(CodeHeapError::RegionAllocFailed {
+                requested_bytes: commit_bytes,
+            });
+        }
+
+        let new_slab = Box::into_raw(Box::new(SplitSlab::new(slab_base, slab_len)));
+        let old_slab = region.active_slab.swap(new_slab, Ordering::AcqRel);
+        if !old_slab.is_null() {
+            let retired = unsafe { Box::from_raw(old_slab) };
+            region.retired_slabs.write().push(retired);
+        }
+        Ok(true)
     }
 
     #[must_use]
@@ -415,6 +578,75 @@ fn clamp_config(config: CodeHeapConfig) -> CodeHeapConfig {
         initial_capacity_bytes: initial,
         max_capacity_bytes: max,
         entry_align_bytes: entry_align,
+    }
+}
+
+#[inline]
+fn compute_split_reservation(
+    packed: u64,
+    hot_bytes: usize,
+    cold_bytes: usize,
+    entry_align: usize,
+    cold_align: usize,
+) -> Option<(usize, usize, u64)> {
+    let hot_cur = (packed & 0xFFFF_FFFF) as usize;
+    let cold_cur = (packed >> 32) as usize;
+    let hot_off = align_up(hot_cur, entry_align)?;
+    let new_hot = hot_off.checked_add(hot_bytes)?;
+    let residue = hot_bytes & (cold_align - 1);
+    let raw_cold = cold_cur.checked_sub(cold_bytes)?;
+    let pad = raw_cold.wrapping_sub(residue) & (cold_align - 1);
+    let cold_off = raw_cold.checked_sub(pad)?;
+    if new_hot > cold_off {
+        return None;
+    }
+    let next_packed = (new_hot as u64) | ((cold_off as u64) << 32);
+    Some((hot_off, cold_off, next_packed))
+}
+
+#[inline]
+fn slab_has_space(
+    region: &Region,
+    hot_bytes: usize,
+    cold_bytes: usize,
+    entry_align: usize,
+    cold_align: usize,
+) -> bool {
+    let ptr = region.active_slab.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    let slab = unsafe { &*ptr };
+    let packed = slab.cursors.load(Ordering::Relaxed);
+    compute_split_reservation(packed, hot_bytes, cold_bytes, entry_align, cold_align).is_some()
+}
+
+#[inline]
+fn try_reserve_in_slab(
+    region: &Region,
+    hot_bytes: usize,
+    cold_bytes: usize,
+    entry_align: usize,
+    cold_align: usize,
+) -> Option<(&SplitSlab, usize, usize)> {
+    let ptr = region.active_slab.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let slab = unsafe { &*ptr };
+    let mut packed = slab.cursors.load(Ordering::Relaxed);
+    loop {
+        let (hot_off, cold_off, next_packed) =
+            compute_split_reservation(packed, hot_bytes, cold_bytes, entry_align, cold_align)?;
+        match slab.cursors.compare_exchange_weak(
+            packed,
+            next_packed,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some((slab, hot_off, cold_off)),
+            Err(updated) => packed = updated,
+        }
     }
 }
 
@@ -882,5 +1114,55 @@ mod tests {
 
         let ok = (platform.unmap_exec_region)(base_addr, 64);
         assert!(ok);
+    }
+
+    #[test]
+    fn publish_split_packs_hot_up_and_cold_down_with_aligned_gap() {
+        let config = CodeHeapConfig {
+            initial_capacity_bytes: 1024 * 1024,
+            max_capacity_bytes: 2 * 1024 * 1024,
+            entry_align_bytes: 16,
+        };
+        let heap = CodeHeap::new(config, test_platform());
+
+        let mut layouts = Vec::new();
+        for (hot_words, cold_words) in [(3, 5), (5, 7), (7, 4), (4, 6)] {
+            let hot = vec![0xD503_201F_u32; hot_words];
+            let cold = vec![0xD65F_03C0_u32; cold_words];
+            let (layout, _) = heap
+                .publish_split(&hot, &cold, |_, _, gap_bytes| gap_bytes % 16 == 0)
+                .unwrap_or_else(|err| panic!("split publish failed: {err:?}"));
+            assert!(layout.is_split());
+            assert_eq!(layout.gap_bytes % 16, 0);
+            assert_eq!(layout.hot_len_bytes(), (hot_words * 4) as u32);
+            assert_eq!(layout.cold_len_bytes(), (cold_words * 4) as u32);
+            let cold_base = layout
+                .cold_base_addr()
+                .unwrap_or_else(|| panic!("split unit must have cold base"));
+            assert_eq!(cold_base % 16, u64::from(layout.split_offset) % 16);
+            assert_eq!(
+                layout.pc_to_logical(layout.hot_base.get()),
+                Some(0)
+            );
+            assert_eq!(
+                layout.pc_to_logical(cold_base),
+                Some(layout.split_offset)
+            );
+            assert_eq!(
+                layout.pc_to_logical(layout.hot_base.get() + u64::from(layout.split_offset)),
+                None
+            );
+            layouts.push(layout);
+        }
+
+        for pair in layouts.windows(2) {
+            assert!(pair[1].hot_base.get() >= pair[0].hot_base.get() + u64::from(pair[0].hot_len_bytes()));
+            assert!(
+                pair[1].cold_base_addr().unwrap_or(0) + u64::from(pair[1].cold_len_bytes())
+                    <= pair[0].cold_base_addr().unwrap_or(0)
+            );
+            assert!(!pair[0].contains_pc(pair[1].hot_base.get()));
+            assert!(!pair[0].contains_pc(pair[1].cold_base_addr().unwrap_or(0)));
+        }
     }
 }

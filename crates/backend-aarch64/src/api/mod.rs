@@ -75,6 +75,14 @@ pub trait CompileObserver: core::fmt::Debug + Send + Sync {
 
     fn published(&self, _output: &Aarch64CompileOutput, _entry_addr: u64) {}
 
+    fn published_layout(
+        &self,
+        output: &Aarch64CompileOutput,
+        layout: runtime::code::PublishedCodeLayout,
+    ) {
+        self.published(output, layout.hot_base.get());
+    }
+
     fn invalidated(&self, _block: CompiledBlock) {}
 
     fn republished(&self, _block: CompiledBlock) {}

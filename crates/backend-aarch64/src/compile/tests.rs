@@ -109,6 +109,10 @@ impl CodeSource for OrderedCode<'_> {
     }
 }
 
+pub(super) fn compile_for_split_test(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
+    compile(bytes)
+}
+
 fn compile(bytes: &[u8]) -> super::output::Aarch64CompileOutput {
     compile_request(bytes, CompileRequest::new(0x1000))
 }

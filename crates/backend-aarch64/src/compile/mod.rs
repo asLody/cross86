@@ -5,6 +5,7 @@ mod decode;
 mod input;
 pub(crate) mod output;
 mod return_templates;
+pub(crate) mod split;
 pub(crate) mod tso;
 
 use aarch64_codegen::{CompileConfig, CounterScale};

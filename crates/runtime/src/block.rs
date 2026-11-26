@@ -430,26 +430,175 @@ impl CodeVersion {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PublishedCodeLayout {
+    pub hot_base: NonZeroU64,
+    pub split_offset: u32,
+    pub code_len_bytes: u32,
+    pub gap_bytes: u32,
+}
+
+impl PublishedCodeLayout {
+    #[must_use]
+    #[inline]
+    pub const fn contiguous(base: NonZeroU64, code_len_bytes: u32) -> Self {
+        Self {
+            hot_base: base,
+            split_offset: code_len_bytes,
+            code_len_bytes,
+            gap_bytes: 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn split(
+        hot_base: NonZeroU64,
+        split_offset: u32,
+        code_len_bytes: u32,
+        gap_bytes: u32,
+    ) -> Self {
+        Self {
+            hot_base,
+            split_offset,
+            code_len_bytes,
+            gap_bytes,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_split(self) -> bool {
+        self.gap_bytes != 0 && self.split_offset < self.code_len_bytes
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn hot_base_addr(self) -> u64 {
+        self.hot_base.get()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn hot_len_bytes(self) -> u32 {
+        if self.is_split() {
+            self.split_offset
+        } else {
+            self.code_len_bytes
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn cold_len_bytes(self) -> u32 {
+        if self.is_split() {
+            self.code_len_bytes - self.split_offset
+        } else {
+            0
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn cold_base_addr(self) -> Option<u64> {
+        if !self.is_split() {
+            return None;
+        }
+        let Some(offset) = self.split_offset.checked_add(self.gap_bytes) else {
+            return None;
+        };
+        self.hot_base.get().checked_add(offset as u64)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn logical_to_host_offset(self, offset: u32) -> Option<u32> {
+        if offset >= self.code_len_bytes {
+            return None;
+        }
+        if self.is_split() && offset >= self.split_offset {
+            offset.checked_add(self.gap_bytes)
+        } else {
+            Some(offset)
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn logical_to_pc(self, offset: u32) -> Option<u64> {
+        let Some(host_offset) = self.logical_to_host_offset(offset) else {
+            return None;
+        };
+        self.hot_base.get().checked_add(host_offset as u64)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn pc_to_logical(self, host_pc: u64) -> Option<u32> {
+        let base = self.hot_base.get();
+        let Some(rel) = host_pc.checked_sub(base) else {
+            return None;
+        };
+        if !self.is_split() {
+            if rel < self.code_len_bytes as u64 {
+                return Some(rel as u32);
+            }
+            return None;
+        }
+        if rel < self.split_offset as u64 {
+            return Some(rel as u32);
+        }
+        let cold_start = (self.split_offset as u64) + (self.gap_bytes as u64);
+        let cold_len = (self.code_len_bytes - self.split_offset) as u64;
+        if rel >= cold_start && rel - cold_start < cold_len {
+            return Some(self.split_offset + (rel - cold_start) as u32);
+        }
+        None
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains_pc(self, host_pc: u64) -> bool {
+        self.pc_to_logical(host_pc).is_some()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains_host_offset(self, offset: u32) -> bool {
+        match self.hot_base.get().checked_add(offset as u64) {
+            Some(host_pc) => self.contains_pc(host_pc),
+            None => false,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn occupied_ranges(self) -> [(u64, u64); 2] {
+        let base = self.hot_base.get();
+        let hot_end = base.saturating_add(self.hot_len_bytes() as u64);
+        if let Some(cold_base) = self.cold_base_addr() {
+            let cold_end = cold_base.saturating_add(self.cold_len_bytes() as u64);
+            [(base, hot_end), (cold_base, cold_end)]
+        } else {
+            [(base, hot_end), (0, 0)]
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct CompiledBlock {
     pub guest_start: u64,
     pub guest_end: u64,
-    /// Start of the complete code allocation containing this entry.
     pub code_start: HostBlockId,
     pub entry: HostBlockId,
-    /// Size of the complete code allocation starting at `code_start`.
     pub code_len_bytes: u32,
+    pub split_offset: u32,
+    pub gap_bytes: u32,
     pub instruction_count: u16,
-    /// Direct-link entry relative to `code_start`.
     pub chained_entry_offset: u32,
-    /// Whether external direct branches/calls may enter `chained_entry_offset`.
     pub direct_link_valid: bool,
-    /// Safe cache target used by RET/page-cache fast paths.
     pub cache_entry_valid: bool,
-    /// Cache entry relative to `code_start`.
     pub cache_entry_offset: u32,
-    /// The decode budget cut this unit short; a complete competitor at the
-    /// same entry is preferred over it at publish time.
     pub cut_at_budget: bool,
 }
 
@@ -516,19 +665,29 @@ impl CompiledBlock {
 
     #[must_use]
     #[inline]
+    pub const fn layout(self) -> PublishedCodeLayout {
+        if self.gap_bytes == 0 || self.split_offset >= self.code_len_bytes {
+            PublishedCodeLayout::contiguous(self.code_start.get(), self.code_len_bytes)
+        } else {
+            PublishedCodeLayout::split(
+                self.code_start.get(),
+                self.split_offset,
+                self.code_len_bytes,
+                self.gap_bytes,
+            )
+        }
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn contains_host_pc(self, host_pc: u64) -> bool {
-        let host_start = self.code_start.get().get();
-        let host_end = host_start.wrapping_add(self.code_len_bytes as u64);
-        host_pc >= host_start && host_pc < host_end
+        self.layout().contains_pc(host_pc)
     }
 
     #[must_use]
     #[inline]
     pub const fn contains_host_offset(self, offset: u32) -> bool {
-        match self.code_start.get().get().checked_add(offset as u64) {
-            Some(host_pc) => self.contains_host_pc(host_pc),
-            None => false,
-        }
+        self.layout().contains_host_offset(offset)
     }
 
     #[must_use]
@@ -641,11 +800,9 @@ impl CompiledUnit {
 
     #[must_use]
     pub fn with_mapped_code(mut self, owner: MappedCodeOwnership) -> Option<Self> {
-        if self
-            .entry_blocks()
-            .iter()
-            .any(|block| !owner.contains(block.code_start.get().get(), block.code_len_bytes))
-        {
+        if self.entry_blocks().iter().any(|block| {
+            block.gap_bytes != 0 || !owner.contains(block.code_start.get().get(), block.code_len_bytes)
+        }) {
             return None;
         }
         self.mapped_code = Some(owner);

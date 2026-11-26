@@ -73,6 +73,8 @@ mod tests {
             code_start: host,
             entry: host,
             code_len_bytes: 4,
+            split_offset: 0,
+            gap_bytes: 0,
             instruction_count: 1,
             chained_entry_offset: 0,
             direct_link_valid: false,
