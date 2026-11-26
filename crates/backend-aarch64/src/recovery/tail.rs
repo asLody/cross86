@@ -236,21 +236,31 @@ impl RecoveryTail {
         scratch.wide_faults.clear();
         let mut all_narrow = true;
         scratch.narrow_faults.reserve(faults.len());
+        let mut wide_start = None;
         for (index, &fault) in faults.iter().enumerate() {
-            let converted = RecoveryFault::new(header.guest_start, fault)?;
-            if all_narrow {
-                if let Some(narrow) = NarrowFault::new(converted) {
-                    scratch.narrow_faults.push(narrow);
-                } else {
-                    all_narrow = false;
-                    scratch.wide_faults.reserve(faults.len());
-                    for prev in &scratch.narrow_faults[..index] {
-                        scratch.wide_faults.push(prev.widen());
-                    }
-                    scratch.wide_faults.push(converted);
-                }
+            let Some(converted) = RecoveryFault::new(header.guest_start, fault) else {
+                arena.scratch = scratch;
+                return None;
+            };
+            if let Some(narrow) = NarrowFault::new(converted) {
+                scratch.narrow_faults.push(narrow);
             } else {
-                scratch.wide_faults.push(converted);
+                wide_start = Some((index, converted));
+                break;
+            }
+        }
+        if let Some((index, first_wide)) = wide_start {
+            all_narrow = false;
+            if !Self::finish_wide_faults(
+                header.guest_start,
+                faults,
+                index,
+                first_wide,
+                &scratch.narrow_faults,
+                &mut scratch.wide_faults,
+            ) {
+                arena.scratch = scratch;
+                return None;
             }
         }
         if RecoveryStatepoints::encode_into(header.guest_start, statepoints, &mut scratch.statepoints)
@@ -279,6 +289,30 @@ impl RecoveryTail {
         );
         arena.scratch = scratch;
         result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_wide_faults(
+        guest_start: u64,
+        faults: &[CompiledFault],
+        index: usize,
+        first_wide: RecoveryFault,
+        narrow_faults: &[NarrowFault],
+        wide_faults: &mut Vec<RecoveryFault>,
+    ) -> bool {
+        wide_faults.reserve(faults.len());
+        for prev in &narrow_faults[..index] {
+            wide_faults.push(prev.widen());
+        }
+        wide_faults.push(first_wide);
+        for &fault in &faults[index + 1..] {
+            let Some(converted) = RecoveryFault::new(guest_start, fault) else {
+                return false;
+            };
+            wide_faults.push(converted);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -464,8 +498,16 @@ impl FlagRecipePool {
         let mut writer = self.writer.lock();
         let writer = &mut *writer;
         let ids = writer.ids.get_or_insert_with(HashMap::new);
+        let mut last: Option<(CompiledFlags, u32)> = None;
         for recipe in recipes {
+            if let Some((prev, id)) = last
+                && prev == *recipe
+            {
+                result.push(id);
+                continue;
+            }
             if let Some(&id) = ids.get(recipe) {
+                last = Some((*recipe, id));
                 result.push(id);
                 continue;
             }
@@ -482,6 +524,7 @@ impl FlagRecipePool {
             unsafe { chunk.add(index % POOL_CHUNK_LEN).write(*recipe) };
             writer.len = id.checked_add(1)?;
             ids.insert(*recipe, id);
+            last = Some((*recipe, id));
             result.push(id);
         }
         Some(())

@@ -53,7 +53,9 @@ pub(super) fn emit_instruction<B: StateBindings>(
         debug_assert!(scratch.contains(register));
         scratch = scratch.without(register);
     }
+    let static_props = instruction.opcode().properties();
     let saved_nzcv = if preserved_nzcv.is_none()
+        && static_props.contains(aarch64_ir::OpProperties::IMPLICIT_NZCV_CLOBBER)
         && instruction
             .properties()
             .contains(aarch64_ir::OpProperties::IMPLICIT_NZCV_CLOBBER)
@@ -73,9 +75,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
     };
     let result = {
         let mut ctx = LowerCtx::new(emitter, position, inst, instruction, scratch);
-        if instruction
-            .properties()
-            .contains(aarch64_ir::OpProperties::MAY_FAULT)
+        if static_props.contains(aarch64_ir::OpProperties::MAY_FAULT)
             && let Some(flags) = ctx.emitter.superblock.instruction_recovery_flags(instruction)
         {
             recovery::record(&mut ctx, flags)?;

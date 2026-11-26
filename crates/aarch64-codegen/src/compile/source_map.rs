@@ -343,10 +343,12 @@ impl SourceMapBuilder {
         }
     }
 
+    #[inline]
     pub(super) fn last_guest(&self) -> Option<u64> {
         (!self.map.is_empty()).then_some(self.last_guest)
     }
 
+    #[inline]
     pub(super) fn push(&mut self, word: u32, guest: u64) -> bool {
         if self.map.is_empty() {
             self.map.first_word = word;
@@ -377,21 +379,27 @@ impl SourceMapBuilder {
             self.entries
                 .push((u32::from(word) << 16) | u32::from(guest as u16));
         } else {
-            if !self.map.wide {
-                let packed = core::mem::take(&mut self.entries);
-                self.entries = Vec::with_capacity(packed.len().saturating_mul(2) + 2);
-                for entry in packed {
-                    self.entries.push(entry >> 16);
-                    self.entries.push(i32::from(entry as u16 as i16) as u32);
-                }
-                self.map.wide = true;
-            }
-            self.entries.push(word);
-            self.entries.push(delta as u32);
+            self.push_wide(word, delta);
         }
         self.map.count = count;
         self.last_guest = guest;
         true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_wide(&mut self, word: u32, delta: i32) {
+        if !self.map.wide {
+            let packed = core::mem::take(&mut self.entries);
+            self.entries = Vec::with_capacity(packed.len().saturating_mul(2) + 2);
+            for entry in packed {
+                self.entries.push(entry >> 16);
+                self.entries.push(i32::from(entry as u16 as i16) as u32);
+            }
+            self.map.wide = true;
+        }
+        self.entries.push(word);
+        self.entries.push(delta as u32);
     }
 
     pub(super) fn finish(mut self) -> CompiledSourceMap {

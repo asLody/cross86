@@ -1,9 +1,7 @@
 use aarch64_ir::{GuestSource, SourceId};
 use iced_x86::{Code, FlowControl, Instruction};
 
-use crate::support::{
-    instruction_class, is_next_ip_branch, static_trap_with_class, supports_instruction_with_class,
-};
+use crate::support::{instruction_class, is_next_ip_branch, validate_instruction_with_class};
 use crate::{InstClass, LiftError};
 
 use super::BlockBuilder;
@@ -37,13 +35,12 @@ pub(super) fn add(
         });
     }
     let class = instruction_class(instruction.code());
-    let has_static_trap = static_trap_with_class(instruction, class).is_some();
-    if !supports_instruction_with_class(instruction, class, has_static_trap) {
+    let Some(has_static_trap) = validate_instruction_with_class(instruction, class) else {
         return Err(LiftError::UnsupportedInstruction {
             ip: instruction.ip(),
             code: instruction.code(),
         });
-    }
+    };
 
     let source = block.add_source(GuestSource::new(instruction.ip()))?;
     *expected_ip = instruction.next_ip();

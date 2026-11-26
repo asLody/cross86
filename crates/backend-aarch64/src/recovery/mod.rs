@@ -472,6 +472,7 @@ impl RecoveryStatepoints {
         Some(())
     }
 
+    #[inline]
     fn push(entries: &mut alloc::vec::Vec<u64>, point: RecoveryStatepoint) {
         let word = point.word_offset;
         let guest = point.guest.0;
@@ -481,9 +482,15 @@ impl RecoveryStatepoints {
         {
             entries.push((u64::from(flags) << 32) | (u64::from(guest) << 16) | u64::from(word));
         } else {
-            entries.push((u64::from(flags) << 32) | u64::from(Self::WIDE));
-            entries.push((u64::from(guest) << 32) | u64::from(word));
+            Self::push_wide(entries, flags, word, guest);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_wide(entries: &mut alloc::vec::Vec<u64>, flags: u32, word: u32, guest: u32) {
+        entries.push((u64::from(flags) << 32) | u64::from(Self::WIDE));
+        entries.push((u64::from(guest) << 32) | u64::from(word));
     }
 }
 

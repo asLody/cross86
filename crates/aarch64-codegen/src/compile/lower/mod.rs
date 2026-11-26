@@ -264,6 +264,7 @@ pub(super) struct Emitter<'a, 'code> {
     poll_traps: Vec<poll::PollTrap>,
     point: EmissionPoint,
     allocation_mode: AllocationMode,
+    last_source: Option<aarch64_ir::SourceId>,
 }
 
 impl<'a, 'code> Emitter<'a, 'code> {
@@ -287,6 +288,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             poll_traps: Vec::new(),
             point: EmissionPoint::None,
             allocation_mode,
+            last_source: None,
         }
     }
 
@@ -337,9 +339,15 @@ impl<'a, 'code> Emitter<'a, 'code> {
 
     #[inline]
     fn mark_source(&mut self, source: Option<aarch64_ir::SourceId>) -> Result<(), CompileError> {
-        if !self.config.source_map {
+        if !self.config.source_map || source == self.last_source {
             return Ok(());
         }
+        self.mark_source_slow(source)
+    }
+
+    #[inline(never)]
+    fn mark_source_slow(&mut self, source: Option<aarch64_ir::SourceId>) -> Result<(), CompileError> {
+        self.last_source = source;
         let Some(guest_ip) = source
             .and_then(|source| self.superblock.source(source))
             .map(aarch64_ir::GuestSource::ip)

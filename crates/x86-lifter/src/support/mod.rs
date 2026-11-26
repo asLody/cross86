@@ -90,8 +90,6 @@ pub(crate) fn delivers_pending_x87(inst: &Instruction) -> bool {
 #[must_use]
 #[inline]
 pub(crate) fn delivers_pending_x87_with_class(inst: &Instruction, class: InstClass) -> bool {
-    use iced_x86::Mnemonic;
-
     match class {
         InstClass::Wait
         | InstClass::LoadX87Control
@@ -116,9 +114,20 @@ pub(crate) fn delivers_pending_x87_with_class(inst: &Instruction, class: InstCla
         | InstClass::ClearX87Exceptions
         | InstClass::InitializeX87
         | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Word)
-        | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Dword) => {
-            !is_no_wait_x87_mnemonic(inst.mnemonic())
-        }
+        | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Dword)
+        | InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Word)
+        | InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Dword)
+        | InstClass::Nop => delivers_pending_x87_slow(inst, class),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn delivers_pending_x87_slow(inst: &Instruction, class: InstClass) -> bool {
+    use iced_x86::Mnemonic;
+
+    match class {
         InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Word)
         | InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Dword) => {
             !matches!(inst.code(), Code::Fnsave_m94byte | Code::Fnsave_m108byte)
@@ -128,7 +137,7 @@ pub(crate) fn delivers_pending_x87_with_class(inst: &Instruction, class: InstCla
             inst.mnemonic(),
             Mnemonic::Fnop | Mnemonic::Feni | Mnemonic::Fdisi | Mnemonic::Fsetpm | Mnemonic::Frstpm
         ),
-        _ => false,
+        _ => !is_no_wait_x87_mnemonic(inst.mnemonic()),
     }
 }
 
@@ -169,6 +178,25 @@ const fn is_memory_operand(kind: OpKind) -> bool {
 #[must_use]
 pub const fn supports_code(code: Code) -> bool {
     !matches!(instruction_class(code), InstClass::Unsupported)
+}
+
+#[must_use]
+#[inline]
+pub(crate) fn validate_instruction_with_class(inst: &Instruction, class: InstClass) -> Option<bool> {
+    let code = inst.code();
+    if code == Code::Aam_imm8 && inst.immediate8() == 0 {
+        return Some(true);
+    }
+    if code == Code::Ud2 && inst.len() == 2 {
+        return Some(true);
+    }
+    if inst.has_lock_prefix() {
+        return Some(!supports_lock_with_class(inst, class));
+    }
+    if matches!(class, InstClass::EnvironmentCall) {
+        return (inst.len() == 3 && inst.immediate8() != 0).then_some(false);
+    }
+    (!matches!(class, InstClass::Unsupported)).then_some(false)
 }
 
 #[must_use]

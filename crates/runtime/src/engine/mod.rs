@@ -13,7 +13,7 @@ use crate::context::GuestContext;
 use crate::fault::SynchronousFault;
 use crate::helpers::HelperTable;
 use crate::ret_cache::ReturnTargetCache;
-use crate::smc::{PendingCodeWrite, SmcTracker};
+use crate::smc::{LockedSmcTracker, PendingCodeWrite, SmcTracker};
 use crate::sync::SpinMutex;
 use core::fmt;
 use core::sync::atomic::AtomicBool;
@@ -228,7 +228,7 @@ pub struct Engine<B, F> {
     backend: B,
     frontend: F,
     config: EngineConfig,
-    smc_tracker: Option<SpinMutex<SmcTracker>>,
+    smc_tracker: Option<LockedSmcTracker>,
     reusable_code: SpinMutex<reusable_code::ReusableCode>,
     reusable_code_non_empty: AtomicBool,
     ret_caches: SpinMutex<Vec<Weak<ReturnTargetCache>>>,
@@ -266,7 +266,7 @@ impl<B, F> Engine<B, F> {
         };
         let smc_tracker = config
             .smc_platform
-            .map(|p| SpinMutex::new(SmcTracker::new(p)));
+            .map(|p| LockedSmcTracker::new(SmcTracker::new(p)));
         let cache =
             BlockCache::new_with_unit_order(config.cache, config.max_cached_units.is_some());
         Self {
@@ -520,13 +520,11 @@ where
         budget: BlockBudget,
         strategy: ResolveStrategy,
     ) -> Result<ResolvedBlock, EngineError<B::Error>> {
+        let compile_gate = self.cache.compile_gate(key);
         loop {
             let cache_generation = self.cache.generation();
-            let compile_sequence = self.cache.compile_sequence(key);
+            let compile_sequence = compile_gate.sequence();
 
-            // Shards protect each lookup and the generation rejects an invalidation
-            // spanning it. Execution and link publication perform their own guarded
-            // revalidation, so resolution does not join the contended global readers.
             let (cached_entry, cache_stamp) = match strategy {
                 ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
                 ResolveStrategy::DirectLinkTarget => {
@@ -540,15 +538,12 @@ where
                 return Ok(ResolvedBlock::cached(entry, cache_stamp));
             }
 
-            let _compile_guard = self.cache.compile_guard(key);
+            let _compile_guard = compile_gate.guard();
 
-            // A competing resolver may have published this key while this
-            // thread waited for the compile gate. Invalidation may also have
-            // advanced the generation, in which case the miss must restart.
             if self.cache.generation() != cache_generation {
                 continue;
             }
-            if self.cache.compile_sequence(key) != compile_sequence {
+            if compile_gate.sequence() != compile_sequence {
                 let (cached_entry, cache_stamp) = match strategy {
                     ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
                     ResolveStrategy::DirectLinkTarget => {
@@ -574,7 +569,14 @@ where
                     .map_or(crate::backend::CodeValidation::None, |tracker| {
                         let frontend_requires_validation =
                             self.frontend.requires_code_validation(request.guest_rip);
-                        let mut tracker = tracker.lock();
+                        if !frontend_requires_validation && tracker.is_all_stable() {
+                            return crate::backend::CodeValidation::None;
+                        }
+                        let mut tracker = if frontend_requires_validation {
+                            tracker.lock_for_guarded()
+                        } else {
+                            tracker.lock()
+                        };
                         if frontend_requires_validation {
                             tracker.prepare_guarded_code_read(
                                 request.guest_rip,

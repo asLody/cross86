@@ -18,7 +18,7 @@ use crate::block::{BlockBudget, CompiledBlock, CompiledUnit, GuestRange, HostBlo
 use crate::cache::{BlockCache, CacheKey, CacheStamp};
 use crate::code_owner::{MappedCode, MappedCodeOwnership};
 use crate::engine::{BlockOrigin, Engine, EngineError};
-use crate::smc::SmcTracker;
+use crate::smc::LockedSmcTracker;
 use crate::sync::SpinMutex;
 use crate::telemetry::Cross86Telemetry;
 
@@ -65,7 +65,7 @@ pub(super) struct CompilationSource<'a, F> {
     pub(super) reusable_entries: Option<(&'a BlockCache, CacheDomain)>,
     pub(super) inner: &'a F,
     pub(super) executable_range_cache: SpinMutex<Option<ExecutableRange>>,
-    pub(super) smc_tracker: Option<&'a SpinMutex<SmcTracker>>,
+    pub(super) smc_tracker: Option<&'a LockedSmcTracker>,
     pub(super) protect_code_reads: bool,
 }
 
@@ -103,6 +103,7 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
         if self.protect_code_reads
             && !dst.is_empty()
             && let Some(tracker) = self.smc_tracker
+            && tracker.has_writing_pages()
         {
             tracker
                 .lock()
@@ -871,20 +872,28 @@ where
             if let Some(ref tracker) = self.smc_tracker {
                 let frontend_requires_validation =
                     self.frontend.requires_code_validation(request.guest_rip);
-                let mut tracker = tracker.lock();
-                if frontend_requires_validation {
-                    tracker.prepare_guarded_code_read(
-                        request.guest_rip,
-                        request.guest_rip.saturating_add(1),
-                    );
-                } else {
-                    tracker
-                        .prepare_code_read(request.guest_rip, request.guest_rip.saturating_add(1));
-                }
-                if frontend_requires_validation
-                    || tracker.requires_code_validation(request.guest_rip)
-                {
-                    code_validation = CodeValidation::Entry;
+                if frontend_requires_validation || !tracker.is_all_stable() {
+                    let mut tracker = if frontend_requires_validation {
+                        tracker.lock_for_guarded()
+                    } else {
+                        tracker.lock()
+                    };
+                    if frontend_requires_validation {
+                        tracker.prepare_guarded_code_read(
+                            request.guest_rip,
+                            request.guest_rip.saturating_add(1),
+                        );
+                    } else {
+                        tracker.prepare_code_read(
+                            request.guest_rip,
+                            request.guest_rip.saturating_add(1),
+                        );
+                    }
+                    if frontend_requires_validation
+                        || tracker.requires_code_validation(request.guest_rip)
+                    {
+                        code_validation = CodeValidation::Entry;
+                    }
                 }
             }
             {
@@ -950,7 +959,7 @@ where
                         primary_entry_addr,
                     );
                     if let Some(ref tracker) = self.smc_tracker {
-                        tracker.lock().register_block(
+                        tracker.register_block(
                             &self.frontend,
                             primary_entry_addr,
                             unit.covered_ranges(),
@@ -1087,7 +1096,7 @@ where
                 self.backend
                     .on_code_published(&mut compiled, primary_entry_addr);
                 if let Some(ref tracker) = self.smc_tracker {
-                    tracker.lock().register_block(
+                    tracker.register_block(
                         &self.frontend,
                         primary_block.entry_addr(),
                         unit.covered_ranges(),

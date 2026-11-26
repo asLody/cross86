@@ -376,7 +376,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                     }
                 },
             },
-            &blocks,
+            blocks.as_slice(),
             pool,
             timed.then_some(read_host_counter as fn() -> u64),
         )

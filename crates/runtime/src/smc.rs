@@ -1,11 +1,15 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hashbrown::HashMap;
 
 use crate::backend::{Frontend, FrontendMemoryError, MemoryPerms};
 use crate::block::GuestRange;
+use crate::sync::{SpinMutex, SpinMutexGuard};
 
 const GUARDED_WRITE_FAULTS: u16 = 16;
+const SMC_GUARDED_ONE: u64 = 1;
+const SMC_WRITING_ONE: u64 = 1_u64 << 32;
 
 #[derive(Copy, Clone, Debug)]
 pub struct SmcPlatform {
@@ -78,20 +82,194 @@ enum BlockPages {
 }
 
 impl BlockPages {
-    fn new(pages: Vec<u64>) -> Option<Self> {
-        match *pages.as_slice() {
-            [] => None,
-            [page] => Some(Self::One(page)),
-            [first, second] => Some(Self::Two([first, second])),
-            _ => Some(Self::Many(pages.into_boxed_slice())),
-        }
-    }
-
     fn as_slice(&self) -> &[u64] {
         match self {
             Self::One(page) => core::slice::from_ref(page),
             Self::Two(pages) => pages,
             Self::Many(pages) => pages,
+        }
+    }
+}
+
+#[repr(align(128))]
+#[derive(Debug)]
+struct AlignedAtomicU64(AtomicU64);
+
+#[repr(align(128))]
+#[derive(Debug)]
+struct AlignedSmcMutex(SpinMutex<SmcTracker>);
+
+#[derive(Debug)]
+pub(crate) struct LockedSmcTracker {
+    non_stable_counts: AlignedAtomicU64,
+    tracker: AlignedSmcMutex,
+}
+
+impl LockedSmcTracker {
+    #[must_use]
+    #[inline]
+    pub(crate) fn new(tracker: SmcTracker) -> Self {
+        let initial = pack_non_stable(tracker.writing_count, tracker.guarded_count);
+        Self {
+            non_stable_counts: AlignedAtomicU64(AtomicU64::new(initial)),
+            tracker: AlignedSmcMutex(SpinMutex::new(tracker)),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_all_stable(&self) -> bool {
+        self.non_stable_counts.0.load(Ordering::Acquire) == 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn has_writing_pages(&self) -> bool {
+        (self.non_stable_counts.0.load(Ordering::Acquire) >> 32) != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn lock(&self) -> LockedSmcTrackerGuard<'_> {
+        let guard = self.tracker.0.lock();
+        let entry_writing = guard.writing_count;
+        let entry_guarded = guard.guarded_count;
+        LockedSmcTrackerGuard {
+            guard,
+            counts: &self.non_stable_counts.0,
+            entry_writing,
+            entry_guarded,
+            active_writing: 0,
+            active_guarded: 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn lock_for_guarded(&self) -> LockedSmcTrackerGuard<'_> {
+        self.non_stable_counts
+            .0
+            .fetch_add(SMC_GUARDED_ONE, Ordering::SeqCst);
+        let guard = self.tracker.0.lock();
+        let entry_writing = guard.writing_count;
+        let entry_guarded = guard.guarded_count;
+        LockedSmcTrackerGuard {
+            guard,
+            counts: &self.non_stable_counts.0,
+            entry_writing,
+            entry_guarded,
+            active_writing: 0,
+            active_guarded: 1,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn lock_for_write_fault(&self) -> LockedSmcTrackerGuard<'_> {
+        self.non_stable_counts
+            .0
+            .fetch_add(SMC_WRITING_ONE | SMC_GUARDED_ONE, Ordering::SeqCst);
+        let guard = self.tracker.0.lock();
+        let entry_writing = guard.writing_count;
+        let entry_guarded = guard.guarded_count;
+        LockedSmcTrackerGuard {
+            guard,
+            counts: &self.non_stable_counts.0,
+            entry_writing,
+            entry_guarded,
+            active_writing: 1,
+            active_guarded: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn register_block(
+        &self,
+        frontend: &dyn Frontend,
+        block_id: u64,
+        ranges: &[GuestRange],
+    ) {
+        let mut guard = self.lock();
+        guard.register_block(frontend, block_id, ranges);
+    }
+}
+
+#[inline]
+const fn pack_non_stable(writing: usize, guarded: usize) -> u64 {
+    ((writing as u64) << 32) | (guarded as u32 as u64)
+}
+
+#[inline]
+const fn pack_non_stable_delta(dw: i64, dg: i64) -> u64 {
+    ((dw as u64) << 32).wrapping_add(dg as u64)
+}
+
+pub(crate) struct LockedSmcTrackerGuard<'a> {
+    guard: SpinMutexGuard<'a, SmcTracker>,
+    counts: &'a AtomicU64,
+    entry_writing: usize,
+    entry_guarded: usize,
+    active_writing: usize,
+    active_guarded: usize,
+}
+
+impl LockedSmcTrackerGuard<'_> {
+    pub(crate) fn register_block(
+        &mut self,
+        frontend: &dyn Frontend,
+        block_id: u64,
+        ranges: &[GuestRange],
+    ) {
+        let counts = self.counts;
+        let active_writing = &mut self.active_writing;
+        let active_guarded = &mut self.active_guarded;
+        self.guard
+            .register_block_with_notify(frontend, block_id, ranges, |writing, guarded| {
+                let mut add = 0_u64;
+                if writing && *active_writing == 0 {
+                    *active_writing = 1;
+                    add |= SMC_WRITING_ONE;
+                }
+                if guarded && *active_guarded == 0 {
+                    *active_guarded = 1;
+                    add |= SMC_GUARDED_ONE;
+                }
+                if add != 0 {
+                    counts.fetch_add(add, Ordering::SeqCst);
+                }
+            });
+    }
+}
+
+impl Deref for LockedSmcTrackerGuard<'_> {
+    type Target = SmcTracker;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for LockedSmcTrackerGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for LockedSmcTrackerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.guard.assert_state_counts();
+        let dw = self.guard.writing_count as i64
+            - self.entry_writing as i64
+            - self.active_writing as i64;
+        let dg = self.guard.guarded_count as i64
+            - self.entry_guarded as i64
+            - self.active_guarded as i64;
+        if dw != 0 || dg != 0 {
+            self.counts
+                .fetch_add(pack_non_stable_delta(dw, dg), Ordering::Release);
         }
     }
 }
@@ -102,6 +280,8 @@ pub struct SmcTracker {
     pages: HashMap<u64, PageRecord>,
     block_pages: HashMap<u64, BlockPages>,
     tracked_pages_by_code_page: HashMap<u64, Vec<u64>>,
+    writing_count: usize,
+    guarded_count: usize,
     platform: SmcPlatform,
 }
 
@@ -119,7 +299,60 @@ impl SmcTracker {
             pages: HashMap::new(),
             block_pages: HashMap::new(),
             tracked_pages_by_code_page: HashMap::new(),
+            writing_count: 0,
+            guarded_count: 0,
             platform,
+        }
+    }
+
+    #[inline]
+    fn assert_state_counts(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let actual_writing = self
+                .pages
+                .values()
+                .filter(|r| r.state == CodePageState::Writing)
+                .count();
+            let actual_guarded = self
+                .pages
+                .values()
+                .filter(|r| r.state == CodePageState::Guarded)
+                .count();
+            debug_assert_eq!(self.writing_count, actual_writing);
+            debug_assert_eq!(self.guarded_count, actual_guarded);
+        }
+    }
+
+    #[inline]
+    fn add_state_count(&mut self, state: CodePageState) {
+        match state {
+            CodePageState::Stable => {}
+            CodePageState::Writing => self.writing_count += 1,
+            CodePageState::Guarded => self.guarded_count += 1,
+        }
+    }
+
+    #[inline]
+    fn sub_state_count(&mut self, state: CodePageState) {
+        match state {
+            CodePageState::Stable => {}
+            CodePageState::Writing => {
+                debug_assert!(self.writing_count > 0);
+                self.writing_count -= 1;
+            }
+            CodePageState::Guarded => {
+                debug_assert!(self.guarded_count > 0);
+                self.guarded_count -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn transition_state(&mut self, old: CodePageState, new: CodePageState) {
+        if old != new {
+            self.sub_state_count(old);
+            self.add_state_count(new);
         }
     }
 
@@ -143,13 +376,27 @@ impl SmcTracker {
         )
     }
 
+    #[cfg(test)]
     pub fn register_block(
         &mut self,
         frontend: &dyn Frontend,
         block_id: u64,
         ranges: &[GuestRange],
     ) {
-        let mut covered: Vec<u64> = Vec::new();
+        self.register_block_with_notify(frontend, block_id, ranges, |_, _| {});
+    }
+
+    pub(crate) fn register_block_with_notify(
+        &mut self,
+        frontend: &dyn Frontend,
+        block_id: u64,
+        ranges: &[GuestRange],
+        mut notify_non_stable: impl FnMut(bool, bool),
+    ) {
+        let is_new_block = !self.block_pages.contains_key(&block_id);
+        let mut first_page: Option<u64> = None;
+        let mut second_page: Option<u64> = None;
+        let mut extra_pages: Vec<u64> = Vec::new();
         for range in ranges {
             if range.end <= range.start {
                 continue;
@@ -159,10 +406,36 @@ impl SmcTracker {
                     .query_memory_perms(page)
                     .unwrap_or(MemoryPerms::empty());
                 let entry_validated = frontend.requires_code_validation(page);
-                if self.register_page(block_id, page, *range, perms, true, entry_validated)
-                    && !covered.contains(&page)
+                let already_covered = first_page == Some(page)
+                    || second_page == Some(page)
+                    || (!extra_pages.is_empty() && extra_pages.contains(&page));
+                if self.register_page(
+                    block_id,
+                    page,
+                    *range,
+                    perms,
+                    true,
+                    entry_validated,
+                    is_new_block && !already_covered,
+                    &mut notify_non_stable,
+                ) && !already_covered
                 {
-                    covered.push(page);
+                    if first_page.is_none() {
+                        first_page = Some(page);
+                    } else if second_page.is_none() {
+                        second_page = Some(page);
+                    } else {
+                        if extra_pages.is_empty() {
+                            extra_pages.reserve(4);
+                            if let Some(a) = first_page {
+                                extra_pages.push(a);
+                            }
+                            if let Some(b) = second_page {
+                                extra_pages.push(b);
+                            }
+                        }
+                        extra_pages.push(page);
+                    }
                 }
             }
             for alias in frontend.smc_write_aliases(*range) {
@@ -174,6 +447,9 @@ impl SmcTracker {
                     end: alias.exec_end,
                 };
                 for page in self.page_range(alias.write_start, alias.write_end) {
+                    let already_covered = first_page == Some(page)
+                        || second_page == Some(page)
+                        || (!extra_pages.is_empty() && extra_pages.contains(&page));
                     if self.register_page(
                         block_id,
                         page,
@@ -181,18 +457,43 @@ impl SmcTracker {
                         alias.write_perms,
                         false,
                         false,
-                    ) && !covered.contains(&page)
+                        is_new_block && !already_covered,
+                        &mut notify_non_stable,
+                    ) && !already_covered
                     {
-                        covered.push(page);
+                        if first_page.is_none() {
+                            first_page = Some(page);
+                        } else if second_page.is_none() {
+                            second_page = Some(page);
+                        } else {
+                            if extra_pages.is_empty() {
+                                extra_pages.reserve(4);
+                                if let Some(a) = first_page {
+                                    extra_pages.push(a);
+                                }
+                                if let Some(b) = second_page {
+                                    extra_pages.push(b);
+                                }
+                            }
+                            extra_pages.push(page);
+                        }
                     }
                 }
             }
         }
-        if let Some(pages) = BlockPages::new(covered) {
+        let pages = if !extra_pages.is_empty() {
+            Some(BlockPages::Many(extra_pages.into_boxed_slice()))
+        } else if let (Some(a), Some(b)) = (first_page, second_page) {
+            Some(BlockPages::Two([a, b]))
+        } else {
+            first_page.map(BlockPages::One)
+        };
+        if let Some(pages) = pages {
             self.block_pages.insert(block_id, pages);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_page(
         &mut self,
         block_id: u64,
@@ -201,16 +502,18 @@ impl SmcTracker {
         perms: MemoryPerms,
         direct_code: bool,
         entry_validated: bool,
+        known_absent: bool,
+        notify_non_stable: &mut impl FnMut(bool, bool),
     ) -> bool {
         let page_size = self.page_size();
         let host_page = self.host_page(page);
         let initial_state = initial_page_state(perms, direct_code, entry_validated);
+        let existing = self
+            .pages
+            .get(&page)
+            .map(|record| (record.state, record.coarse_invalidate));
         let coarse_invalidate = direct_code
-            .then(|| {
-                self.pages
-                    .get(&page)
-                    .and_then(|record| record.coarse_invalidate)
-            })
+            .then(|| existing.and_then(|(_, coarse)| coarse))
             .flatten()
             .or_else(|| {
                 (initial_state == CodePageState::Guarded).then_some(GuestRange {
@@ -218,45 +521,76 @@ impl SmcTracker {
                     end: page.saturating_add(page_size),
                 })
             });
-        let rec = match self.pages.get_mut(&page) {
-            Some(rec) => {
-                rec.perms |= perms;
-                rec
+        let may_be_guarded = coarse_invalidate.is_some();
+        let may_be_writing = !may_be_guarded
+            && match existing {
+                Some((state, _)) => state == CodePageState::Writing,
+                None => initial_state == CodePageState::Writing,
+            };
+        if may_be_writing || may_be_guarded {
+            notify_non_stable(may_be_writing, may_be_guarded);
+        }
+
+        let (inserted, old_state, post_insert_state, needs_protect) = {
+            let (rec, inserted) = match self.pages.entry(page) {
+                hashbrown::hash_map::Entry::Occupied(entry) => {
+                    let rec = entry.into_mut();
+                    rec.perms |= perms;
+                    (rec, false)
+                }
+                hashbrown::hash_map::Entry::Vacant(entry) => (
+                    entry.insert(PageRecord {
+                        state: initial_state,
+                        perms,
+                        coarse_invalidate,
+                        blocks: Vec::new(),
+                        dirty_ranges: Vec::new(),
+                        write_faults: 0,
+                    }),
+                    true,
+                ),
+            };
+            let old_state = rec.state;
+            if let Some(invalidate) = coarse_invalidate {
+                rec.state = CodePageState::Guarded;
+                rec.coarse_invalidate = Some(invalidate);
+                (inserted, old_state, CodePageState::Guarded, false)
+            } else {
+                let watch = BlockWatch {
+                    block: block_id,
+                    invalidate,
+                };
+                if known_absent || !rec.blocks.contains(&watch) {
+                    rec.blocks.push(watch);
+                }
+                let needs_protect = rec.perms.contains(MemoryPerms::WRITE)
+                    && rec.state == CodePageState::Writing
+                    && rec.dirty_ranges.is_empty();
+                (inserted, old_state, rec.state, needs_protect)
             }
-            None => self.pages.entry(page).or_insert(PageRecord {
-                state: initial_state,
-                perms,
-                coarse_invalidate,
-                blocks: Vec::new(),
-                dirty_ranges: Vec::new(),
-                write_faults: 0,
-            }),
         };
-        if let Some(invalidate) = coarse_invalidate {
-            rec.state = CodePageState::Guarded;
-            rec.coarse_invalidate = Some(invalidate);
+        if inserted {
+            self.add_state_count(post_insert_state);
+        } else {
+            self.transition_state(old_state, post_insert_state);
+        }
+        if coarse_invalidate.is_some() {
             return false;
         }
-        let watch = BlockWatch {
-            block: block_id,
-            invalidate,
-        };
-        if !rec.blocks.contains(&watch) {
-            rec.blocks.push(watch);
-        }
-        if rec.perms.contains(MemoryPerms::WRITE)
-            && rec.state == CodePageState::Writing
-            && rec.dirty_ranges.is_empty()
-            && host_page
-                .is_some_and(|host| (self.platform.protect_page)(host, page_size as usize, perms))
+        if needs_protect
+            && host_page.is_some_and(|host| {
+                (self.platform.protect_page)(host, page_size as usize, perms)
+            })
         {
-            rec.state = CodePageState::Stable;
+            if let Some(rec) = self.pages.get_mut(&page) {
+                let prev = rec.state;
+                rec.state = CodePageState::Stable;
+                self.transition_state(prev, CodePageState::Stable);
+            }
         }
         true
     }
 
-    /// Prepare direct code for compilation when a frontend explicitly requires
-    /// generated entry guards rather than write-fault tracking.
     pub fn prepare_guarded_code_read(&mut self, guest_start: u64, guest_end: u64) -> usize {
         let page_size = self.page_size();
         for page in self.page_range(guest_start, guest_end) {
@@ -278,6 +612,7 @@ impl SmcTracker {
                     write_faults: 0,
                 },
             );
+            self.add_state_count(CodePageState::Guarded);
         }
         self.prepare_code_read(guest_start, guest_end)
     }
@@ -326,6 +661,8 @@ impl SmcTracker {
         let pages = core::mem::take(&mut self.pages);
         self.block_pages.clear();
         self.tracked_pages_by_code_page.clear();
+        self.writing_count = 0;
+        self.guarded_count = 0;
         let removed = pages.len();
         let page_size = self.page_size();
         for (page, record) in pages {
@@ -388,6 +725,9 @@ impl SmcTracker {
 
     #[must_use]
     pub fn requires_code_validation(&self, guest_rip: u64) -> bool {
+        if self.guarded_count == 0 {
+            return false;
+        }
         let code_page = guest_rip & !(self.page_size() - 1);
         self.pages
             .get(&code_page)
@@ -445,7 +785,7 @@ impl SmcTracker {
         let page = fault_addr & !(page_size - 1);
         let host_page = self.host_page(page);
 
-        let (perms, opened) = {
+        let (perms, opened, new_state) = {
             let Some(rec) = self.pages.get_mut(&page) else {
                 return false;
             };
@@ -454,17 +794,24 @@ impl SmcTracker {
             }
 
             let opened = rec.state == CodePageState::Stable;
-            if opened {
+            let new_state = if opened {
                 rec.write_faults = rec.write_faults.saturating_add(1);
-                rec.state = if rec.write_faults >= GUARDED_WRITE_FAULTS {
+                let next = if rec.write_faults >= GUARDED_WRITE_FAULTS {
                     CodePageState::Guarded
                 } else {
                     CodePageState::Writing
                 };
-            }
+                rec.state = next;
+                next
+            } else {
+                rec.state
+            };
             rec.remember_dirty_ranges(invalidate);
-            (rec.perms, opened)
+            (rec.perms, opened, new_state)
         };
+        if opened {
+            self.transition_state(CodePageState::Stable, new_state);
+        }
         self.index_code_ranges(page, invalidate);
         if opened && let Some(host) = host_page {
             let _ = (self.platform.restore_page)(host, page_size as usize, perms);
@@ -475,23 +822,26 @@ impl SmcTracker {
 
     pub(crate) fn guard_code_page(&mut self, fault_addr: u64, invalidate: &[GuestRange]) -> bool {
         let page = fault_addr & !(self.page_size() - 1);
-        let Some(rec) = self.pages.get_mut(&page) else {
-            return false;
-        };
-        if rec.perms.contains(MemoryPerms::WRITE) {
-            return false;
-        }
+        let old_state = {
+            let Some(rec) = self.pages.get_mut(&page) else {
+                return false;
+            };
+            if rec.perms.contains(MemoryPerms::WRITE) {
+                return false;
+            }
 
-        rec.state = CodePageState::Guarded;
-        rec.remember_dirty_ranges(invalidate);
+            let old_state = rec.state;
+            rec.state = CodePageState::Guarded;
+            rec.remember_dirty_ranges(invalidate);
+            old_state
+        };
+        self.transition_state(old_state, CodePageState::Guarded);
         self.index_code_ranges(page, invalidate);
         true
     }
 
-    /// Make every write-open page that can affect `[guest_start, guest_end)`
-    /// immutable before the compiler reads those guest bytes.
     pub fn prepare_code_read(&mut self, guest_start: u64, guest_end: u64) -> usize {
-        if guest_end <= guest_start {
+        if self.writing_count == 0 || guest_end <= guest_start {
             return 0;
         }
         let mut protected = 0;
@@ -535,6 +885,7 @@ impl SmcTracker {
             }
             rec.state = CodePageState::Stable;
         }
+        self.transition_state(CodePageState::Writing, CodePageState::Stable);
         true
     }
 
@@ -544,6 +895,7 @@ impl SmcTracker {
         let Some(record) = self.pages.remove(&page) else {
             return;
         };
+        self.sub_state_count(record.state);
         self.unindex_code_ranges(page, &record.dirty_ranges);
         if record.state == CodePageState::Stable
             && record.perms.contains(MemoryPerms::WRITE)
@@ -1750,5 +2102,105 @@ mod tests {
 
         assert_eq!(tracker.clear(), 1);
         assert!(!tracker.tracks_write(0x1008));
+    }
+
+    #[test]
+    fn locked_smc_tracker_atomic_counts_track_all_transitions_and_unwind() {
+        extern crate std;
+        static PANIC_PROTECT: AtomicBool = AtomicBool::new(false);
+
+        fn check_protect(_addr: usize, _len: usize, _perms: MemoryPerms) -> bool {
+            if PANIC_PROTECT.load(Ordering::Relaxed) {
+                panic!("simulated protect panic");
+            }
+            true
+        }
+
+        let locked = LockedSmcTracker::new(SmcTracker::new(SmcPlatform {
+            page_size: mock_page_size,
+            protect_page: check_protect,
+            restore_page: mock_restore,
+        }));
+        assert!(locked.is_all_stable());
+        assert!(!locked.has_writing_pages());
+
+        let ro_frontend = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::EXEC,
+        };
+        locked.register_block(
+            &ro_frontend,
+            0x1000,
+            &[GuestRange {
+                start: 0x1000,
+                end: 0x1010,
+            }],
+        );
+        assert!(locked.is_all_stable());
+
+        let rw_frontend = TestFrontend {
+            perms: MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC,
+        };
+        locked.register_block(
+            &rw_frontend,
+            0x2000,
+            &[GuestRange {
+                start: 0x2000,
+                end: 0x2010,
+            }],
+        );
+        assert!(locked.is_all_stable());
+
+        {
+            let mut guard = locked.lock_for_write_fault();
+            assert!(!locked.is_all_stable());
+            assert!(locked.has_writing_pages());
+            assert!(guard.open_write_page(
+                0x2008,
+                &[GuestRange {
+                    start: 0x2000,
+                    end: 0x2010,
+                }],
+            ));
+        }
+        assert!(!locked.is_all_stable());
+        assert!(locked.has_writing_pages());
+
+        assert_eq!(locked.lock().prepare_code_read(0x2000, 0x2010), 1);
+        assert!(locked.is_all_stable());
+        assert!(!locked.has_writing_pages());
+
+        {
+            let mut guard = locked.lock_for_guarded();
+            assert!(!locked.is_all_stable());
+            assert!(guard.guard_code_page(
+                0x1004,
+                &[GuestRange {
+                    start: 0x1000,
+                    end: 0x1010,
+                }],
+            ));
+        }
+        assert!(!locked.is_all_stable());
+        assert!(!locked.has_writing_pages());
+
+        assert_eq!(locked.lock().clear(), 2);
+        assert!(locked.is_all_stable());
+
+        PANIC_PROTECT.store(true, Ordering::Relaxed);
+        let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            locked.register_block(
+                &rw_frontend,
+                0x3000,
+                &[GuestRange {
+                    start: 0x3000,
+                    end: 0x3010,
+                }],
+            );
+        }));
+        PANIC_PROTECT.store(false, Ordering::Relaxed);
+        assert!(unwind_result.is_err());
+        assert!(locked.has_writing_pages());
+        assert_eq!(locked.lock().prepare_code_read(0x3000, 0x3010), 1);
+        assert!(locked.is_all_stable());
     }
 }

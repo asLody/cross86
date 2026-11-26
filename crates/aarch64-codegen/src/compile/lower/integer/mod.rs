@@ -601,6 +601,7 @@ pub(super) fn emit_move(
     Ok(())
 }
 
+#[inline]
 pub(super) fn immediate(superblock: &SuperBlock, value: ValueId) -> Option<i64> {
     immediate_value(superblock, value)
 }

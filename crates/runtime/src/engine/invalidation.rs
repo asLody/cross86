@@ -145,7 +145,7 @@ where
         let tracker = self.smc_tracker.as_ref()?;
         self.invalidate_smc_fault_and_then(
             || tracker.lock().write_fault_ranges(fault_addr),
-            |ranges| tracker.lock().open_write_page(fault_addr, ranges),
+            |ranges| tracker.lock_for_write_fault().open_write_page(fault_addr, ranges),
         )
     }
 
@@ -153,7 +153,7 @@ where
         let tracker = self.smc_tracker.as_ref()?;
         self.invalidate_smc_fault_and_then(
             || tracker.lock().code_write_fault_ranges(fault_addr),
-            |ranges| tracker.lock().guard_code_page(fault_addr, ranges),
+            |ranges| tracker.lock_for_guarded().guard_code_page(fault_addr, ranges),
         )
     }
 
@@ -227,7 +227,7 @@ where
             |unit| {
                 self.backend.on_block_republished(primary);
                 if let Some(ref tracker) = self.smc_tracker {
-                    tracker.lock().register_block(
+                    tracker.register_block(
                         &self.frontend,
                         primary.entry_addr(),
                         unit.covered_ranges(),

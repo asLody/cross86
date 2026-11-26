@@ -264,7 +264,7 @@ impl DirectLinkFilter {
 
 #[derive(Debug)]
 #[repr(align(64))]
-struct CompileGate {
+pub(crate) struct CompileGate {
     lock: ParkingMutex<()>,
     sequence: AtomicUsize,
 }
@@ -275,6 +275,21 @@ impl CompileGate {
         Self {
             lock: ParkingMutex::new(()),
             sequence: AtomicUsize::new(0),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn sequence(&self) -> usize {
+        self.sequence.load(AtomicOrdering::Acquire)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn guard(&self) -> CompileGateGuard<'_> {
+        CompileGateGuard {
+            _guard: self.lock.lock(),
+            sequence: &self.sequence,
         }
     }
 }
@@ -508,6 +523,7 @@ pub struct BlockCache {
     shard_mask: usize,
     direct_link_filter: DirectLinkFilter,
     track_unit_order: bool,
+    unit_count: AtomicUsize,
     units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
     unit_order: SpinMutex<UnitOrder>,
     coverage: SpinMutex<CoverageIndex>,
@@ -551,6 +567,7 @@ impl BlockCache {
             shard_mask: shard_count - 1,
             direct_link_filter: DirectLinkFilter::default(),
             track_unit_order,
+            unit_count: AtomicUsize::new(0),
             units: SpinMutex::new(HashMap::new()),
             unit_order: SpinMutex::new(UnitOrder::default()),
             coverage: SpinMutex::new(CoverageIndex::default()),
@@ -569,31 +586,16 @@ impl BlockCache {
         self.invalidation_lock.generation()
     }
 
-    /// Serializes compilation of the same cache key while allowing unrelated
-    /// misses to compile concurrently. The sequence records completed holders,
-    /// so callers only repeat a cache lookup when another resolver intervened.
     #[must_use]
     #[inline]
-    pub(crate) fn compile_sequence(&self, key: CacheKey) -> usize {
-        self.compile_gate(key)
-            .sequence
-            .load(AtomicOrdering::Acquire)
-    }
-
-    #[must_use]
-    #[inline]
-    pub(crate) fn compile_guard(&self, key: CacheKey) -> CompileGateGuard<'_> {
-        let gate = self.compile_gate(key);
-        CompileGateGuard {
-            _guard: gate.lock.lock(),
-            sequence: &gate.sequence,
-        }
+    pub(crate) fn compile_gate(&self, key: CacheKey) -> &CompileGate {
+        &self.compile_gates[key.shard_hash() & (COMPILE_GATE_COUNT - 1)]
     }
 
     #[must_use]
     #[inline]
     pub(crate) fn unit_count(&self) -> usize {
-        self.units.lock().len()
+        self.unit_count.load(AtomicOrdering::Acquire)
     }
 
     #[must_use]
@@ -857,6 +859,8 @@ impl BlockCache {
         let publication = order.as_mut().map_or(0, |order| order.next_publication());
         let mut units = self.units.lock();
         units.insert(unit_key, UnitRecord { unit, publication });
+        self.unit_count
+            .store(units.len(), AtomicOrdering::Release);
         if let Some(order) = order.as_mut() {
             order.record(unit_key, publication, &units);
         }
@@ -940,10 +944,12 @@ impl BlockCache {
 
         let retired_units = {
             let mut units = self.units.lock();
-            units
+            let retired = units
                 .drain()
                 .map(|(key, record)| record.into_cached(key.domain))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            self.unit_count.store(0, AtomicOrdering::Release);
+            retired
         };
 
         for shard in &self.shards {
@@ -1097,12 +1103,6 @@ impl BlockCache {
 
     #[must_use]
     #[inline]
-    fn compile_gate(&self, key: CacheKey) -> &CompileGate {
-        &self.compile_gates[key.shard_hash() & (COMPILE_GATE_COUNT - 1)]
-    }
-
-    #[must_use]
-    #[inline]
     fn lookup_locked(&self, key: CacheKey) -> Option<CachedEntrypoint> {
         let shard = self.shards[self.shard_index(key)].lock.read();
         shard
@@ -1141,6 +1141,8 @@ impl BlockCache {
         unit_key: CacheKey,
     ) -> Option<CachedUnit> {
         let record = units.remove(&unit_key)?;
+        self.unit_count
+            .store(units.len(), AtomicOrdering::Release);
         self.remove_cover_records_for_unit(unit_key.domain, &record.unit);
         for entry in record.unit.primary_entries() {
             let key = CacheKey {

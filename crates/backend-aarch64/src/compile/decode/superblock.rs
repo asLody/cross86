@@ -66,6 +66,21 @@ pub(in crate::compile) struct DecodedSuperBlock {
     guest_mode: GuestMode,
 }
 
+pub(in crate::compile) enum LiftBlocks<'a> {
+    One(LiftBlock<'a>),
+    Many(Vec<LiftBlock<'a>>),
+}
+
+impl<'a> LiftBlocks<'a> {
+    #[inline]
+    pub(in crate::compile) fn as_slice(&self) -> &[LiftBlock<'a>] {
+        match self {
+            Self::One(block) => core::slice::from_ref(block),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+}
+
 impl DecodedSuperBlock {
     pub(in crate::compile) fn lift_inlined_calls<'a>(
         &'a self,
@@ -89,30 +104,32 @@ impl DecodedSuperBlock {
         &'a self,
         memory_orders: &'a [aarch64_ir::MemoryOrder],
         inlined_calls: &'a [InlinedCall<'a>],
-    ) -> Vec<LiftBlock<'a>> {
+    ) -> LiftBlocks<'a> {
         let has_inlined = !inlined_calls.is_empty();
-        self.blocks
-            .iter()
-            .map(|block| {
-                let entry = if block.start() == self.primary {
-                    BlockEntry::Primary
-                } else if self.entrypoints.contains(block.start()) {
-                    BlockEntry::Alternate
-                } else {
-                    BlockEntry::Internal
-                };
-                let lifted = LiftBlock::with_memory_orders(
-                    block.instructions(&self.instructions),
-                    block.memory_orders(memory_orders),
-                    entry,
-                );
-                if has_inlined {
-                    lifted.with_inlined_call(block.inlined_call().map(|index| &inlined_calls[index]))
-                } else {
-                    lifted
-                }
-            })
-            .collect()
+        let build = |block: &DecodedBlock| {
+            let entry = if block.start() == self.primary {
+                BlockEntry::Primary
+            } else if self.entrypoints.contains(block.start()) {
+                BlockEntry::Alternate
+            } else {
+                BlockEntry::Internal
+            };
+            let lifted = LiftBlock::with_memory_orders(
+                block.instructions(&self.instructions),
+                block.memory_orders(memory_orders),
+                entry,
+            );
+            if has_inlined {
+                lifted.with_inlined_call(block.inlined_call().map(|index| &inlined_calls[index]))
+            } else {
+                lifted
+            }
+        };
+        if self.blocks.len() == 1 {
+            LiftBlocks::One(build(&self.blocks[0]))
+        } else {
+            LiftBlocks::Many(self.blocks.iter().map(build).collect())
+        }
     }
 
     pub(in crate::compile) fn fill_memory_orders(
