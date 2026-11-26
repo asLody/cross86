@@ -4,12 +4,9 @@ mod flags;
 mod state;
 mod tail;
 
-#[cfg(test)]
-use alloc::boxed::Box;
-
 use aarch64_codegen::{
-    CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlags, CompiledRecoveryValue,
-    CompiledStatepoint, MemoryAccessKind, RecoveryImmediate, RecoveryScalar,
+    CompiledFault, CompiledFaultKind, CompiledFlagRef, CompiledFlags, CompiledStatepoint,
+    MemoryAccessKind, RecoveryScalar,
 };
 use runtime::code::PublishedCodeLayout;
 use runtime::context::GuestContext;
@@ -39,22 +36,16 @@ pub(crate) struct RecoveryHeader {
 #[derive(Debug)]
 pub(crate) struct RecoveryBlock {
     layout: PublishedCodeLayout,
-    body_byte_offset: u32,
-    return_byte_offset: u32,
-    frame_bytes: u32,
-    host_return: u64,
-    guest_start: u64,
-    guest_end: u64,
-    instruction_count: u16,
     tail: RecoveryTail,
 }
+
+const _: () = assert!(core::mem::size_of::<RecoveryBlock>() == 32);
+const _: () = assert!(core::mem::size_of::<Option<RecoveryBlock>>() == 32);
 
 impl RecoveryBlock {
     pub(crate) fn new(layout: PublishedCodeLayout, tail: RecoveryTail) -> Option<Self> {
         let code_len_bytes = tail.code_len_bytes();
-        if tail.source_map().is_empty()
-            || code_len_bytes == 0
-            || code_len_bytes != layout.code_len_bytes
+        if !tail.has_source_map() || code_len_bytes == 0 || code_len_bytes != layout.code_len_bytes
         {
             return None;
         }
@@ -66,18 +57,25 @@ impl RecoveryBlock {
         {
             return None;
         }
-        let host_return = layout.logical_to_pc(return_byte_offset)?;
-        Some(Self {
-            layout,
-            body_byte_offset,
-            return_byte_offset,
-            frame_bytes: tail.frame_bytes(),
-            host_return,
-            guest_start: tail.guest_start(),
-            guest_end: tail.guest_end(),
-            instruction_count: tail.instruction_count(),
-            tail,
-        })
+        let _ = layout.logical_to_pc(return_byte_offset)?;
+        Some(Self { layout, tail })
+    }
+
+    #[inline]
+    pub(crate) const fn layout(&self) -> PublishedCodeLayout {
+        self.layout
+    }
+
+    #[inline]
+    pub(crate) const fn tail(&self) -> RecoveryTail {
+        self.tail
+    }
+
+    #[inline]
+    fn host_return(&self) -> u64 {
+        self.layout
+            .logical_to_pc(self.tail.return_byte_offset())
+            .unwrap_or(0)
     }
 
     pub(crate) const fn occupied_ranges(&self) -> [(u64, u64); 2] {
@@ -90,7 +88,8 @@ impl RecoveryBlock {
 
     pub(crate) fn lookup(&self, host_pc: u64) -> Option<(RecoveryFault, RecoveryStatepoint)> {
         let logical = self.layout.pc_to_logical(host_pc)?;
-        let byte_offset = logical.checked_sub(self.body_byte_offset)?;
+        let body_byte_offset = self.tail.body_word_offset().checked_mul(4)?;
+        let byte_offset = logical.checked_sub(body_byte_offset)?;
         if byte_offset & 3 != 0 {
             return None;
         }
@@ -99,20 +98,9 @@ impl RecoveryBlock {
     }
 
     pub(crate) fn statepoint(&self, fault: RecoveryFault) -> Option<RecoveryStatepoint> {
-        let point = statepoint_at_or_before(self.tail.statepoints(), fault.word_offset())?;
-        (point.guest_ip(self.guest_start) == fault.guest_ip(self.guest_start)).then_some(point)
-    }
-
-    fn recovery_values(&self, point: RecoveryStatepoint) -> &[CompiledRecoveryValue] {
-        let start = self
-            .tail
-            .recovery_values()
-            .partition_point(|value| value.word_offset() < point.word_offset());
-        let end = self
-            .tail
-            .recovery_values()
-            .partition_point(|value| value.word_offset() <= point.word_offset());
-        &self.tail.recovery_values()[start..end]
+        let point = self.tail.statepoint_at_or_before(fault.word_offset())?;
+        let guest_start = self.tail.guest_start();
+        (point.guest_ip(guest_start) == fault.guest_ip(guest_start)).then_some(point)
     }
 
     pub(crate) fn recover<S: MachineState>(
@@ -127,15 +115,15 @@ impl RecoveryBlock {
             .ok_or(RecoveryError::InvalidMetadata)?;
         RecoveryReader {
             machine,
-            immediates: self.tail.recovery_immediates(),
+            tail: &self.tail,
         }
         .apply(
             flags,
             fault.saved_flag_register(),
-            self.recovery_values(point),
+            Some(point.word_offset()),
             context,
         )?;
-        context.rip = point.guest_ip(self.guest_start);
+        context.rip = point.guest_ip(self.tail.guest_start());
         let dynamic = match fault.kind() {
             RecoveryFaultData::FloatingPoint { active } => {
                 let active = machine
@@ -148,7 +136,6 @@ impl RecoveryBlock {
                 let active = machine
                     .gpr(active)
                     .ok_or(RecoveryError::MissingGpr(active))? as u32;
-                // An architecturally delivered #MF reports both ES and B.
                 context.fp_status |= 0x8080;
                 Some(FaultKind::Trap(runtime::fault::SynchronousFault::x87_fp(
                     active,
@@ -172,64 +159,69 @@ impl RecoveryBlock {
         let Some(logical) = self.layout.pc_to_logical(host_pc) else {
             return Ok(None);
         };
+        let frame_bytes = self.tail.frame_bytes();
+        let host_return = self.host_return();
         if logical & 3 == 0 {
             let word = logical / 4;
-            if let Some(site) = self.tail.call_returns().get(
-                self.tail
-                    .call_returns()
-                    .partition_point(|site| site.word_offset < word),
-            ) && word >= site.transfer_word_offset
+            if let Some(site) = self.tail.find_call_return(word)
+                && word >= site.transfer_word_offset
             {
                 if word != site.word_offset {
                     return Ok(None);
                 }
                 RecoveryReader {
                     machine,
-                    immediates: self.tail.recovery_immediates(),
+                    tail: &self.tail,
                 }
                 .apply(
                     CompiledFlags::Native {
                         carry_inverted: true,
                     },
                     None,
-                    &[],
+                    None,
                     context,
                 )?;
                 context.rip = site.guest_ip;
                 return Ok(Some(SignalSite {
                     frame_bytes: 0,
-                    host_return: self.host_return + u64::from(self.frame_bytes).div_ceil(4095) * 4,
+                    host_return: host_return + u64::from(frame_bytes).div_ceil(4095) * 4,
                 }));
             }
         }
-        if logical < self.body_byte_offset || logical >= self.return_byte_offset {
+        let body_byte_offset = self.tail.body_word_offset().saturating_mul(4);
+        let return_byte_offset = self.tail.return_byte_offset();
+        if logical < body_byte_offset || logical >= return_byte_offset {
             return Ok(None);
         }
         if logical & 3 != 0 {
             return Ok(None);
         }
         let word_offset = logical / 4;
-        let Some(source) = self.tail.source_map().lookup(word_offset) else {
+        let Some(source) = self.tail.lookup_source_map(word_offset) else {
             return Ok(None);
         };
-        let body_offset = (logical - self.body_byte_offset) / 4;
-        let point = statepoint_at_or_before(self.tail.statepoints(), body_offset);
+        let body_offset = (logical - body_byte_offset) / 4;
+        let point = self.tail.statepoint_at_or_before(body_offset);
         let flags =
             point
                 .and_then(|point| point.flags(&self.tail))
                 .unwrap_or(CompiledFlags::Native {
                     carry_inverted: false,
                 });
-        let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
         RecoveryReader {
             machine,
-            immediates: self.tail.recovery_immediates(),
+            tail: &self.tail,
         }
-        .apply(flags, None, recovery_values, context)?;
+        .apply(
+            flags,
+            None,
+            point.map(RecoveryStatepoint::word_offset),
+            context,
+        )?;
         context.rip = source.guest_ip();
         Ok(Some(SignalSite {
-            frame_bytes: self.frame_bytes,
-            host_return: self.host_return,
+            frame_bytes,
+            host_return,
         }))
     }
 
@@ -242,13 +234,14 @@ impl RecoveryBlock {
             ),
             RecoveryFaultData::Trap(kind) => FaultKind::Trap(trap_fault(kind)),
         };
+        let guest_start = self.tail.guest_start();
         FaultSite {
-            guest_ip: fault.guest_ip(self.guest_start),
-            host_return: self.host_return,
+            guest_ip: fault.guest_ip(guest_start),
+            host_return: self.host_return(),
             kind,
-            block_start: self.guest_start,
-            block_end: self.guest_end,
-            instruction_count: self.instruction_count,
+            block_start: guest_start,
+            block_end: self.tail.guest_end(),
+            instruction_count: self.tail.instruction_count(),
         }
     }
 }
@@ -302,8 +295,28 @@ impl RecoveryFault {
         })
     }
 
-    const fn word_offset(self) -> u32 {
+    pub(super) fn from_parts(
+        word_offset: u32,
+        guest: GuestOffset,
+        kind: RecoveryFaultKind,
+    ) -> Self {
+        Self {
+            word_offset,
+            guest,
+            kind,
+        }
+    }
+
+    pub(super) const fn word_offset(self) -> u32 {
         self.word_offset
+    }
+
+    pub(super) const fn guest_offset(self) -> u32 {
+        self.guest.0
+    }
+
+    pub(super) const fn raw_kind(self) -> RecoveryFaultKind {
+        self.kind
     }
 
     fn guest_ip(self, guest_start: u64) -> u64 {
@@ -330,9 +343,17 @@ const _: () = assert!(core::mem::size_of::<RecoveryFault>() == 12);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-struct RecoveryFaultKind(u32);
+pub(super) struct RecoveryFaultKind(u32);
 
 impl RecoveryFaultKind {
+    pub(super) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub(super) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     const KIND_SHIFT: u32 = 29;
     const PAYLOAD_MASK: u32 = (1 << Self::KIND_SHIFT) - 1;
     const MEMORY_WRITE: u32 = 1 << 6;
@@ -429,8 +450,28 @@ impl RecoveryStatepoint {
         })
     }
 
-    const fn word_offset(self) -> u32 {
+    pub(super) const fn from_parts(
+        word_offset: u32,
+        guest: GuestOffset,
+        flags: CompiledFlagRef,
+    ) -> Self {
+        Self {
+            word_offset,
+            guest,
+            flags,
+        }
+    }
+
+    pub(super) const fn word_offset(self) -> u32 {
         self.word_offset
+    }
+
+    pub(super) const fn guest_offset(self) -> u32 {
+        self.guest.0
+    }
+
+    pub(super) const fn flag_ref(self) -> CompiledFlagRef {
+        self.flags
     }
 
     fn guest_ip(self, guest_start: u64) -> u64 {
@@ -444,88 +485,17 @@ impl RecoveryStatepoint {
 
 const _: () = assert!(core::mem::size_of::<RecoveryStatepoint>() == 12);
 
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct RecoveryStatepoints(#[cfg(test)] Box<[u64]>);
-
-impl RecoveryStatepoints {
-    const WIDE: u32 = u32::MAX;
-
-    pub(super) fn encode_into(
-        guest_start: u64,
-        points: &[CompiledStatepoint],
-        entries: &mut alloc::vec::Vec<u64>,
-    ) -> Option<()> {
-        entries.clear();
-        entries.reserve(points.len());
-        let mut prev_word: Option<u32> = None;
-        for point in points {
-            let point = RecoveryStatepoint::new(guest_start, *point)?;
-            CompiledFlagRef::from_raw(point.flags.raw())?;
-            if prev_word.is_some_and(|prev| point.word_offset < prev) {
-                return None;
-            }
-            prev_word = Some(point.word_offset);
-            Self::push(entries, point);
-        }
-        Some(())
-    }
-
-    #[inline]
-    fn push(entries: &mut alloc::vec::Vec<u64>, point: RecoveryStatepoint) {
-        let word = point.word_offset;
-        let guest = point.guest.0;
-        let flags = point.flags.raw();
-        if let (Ok(word), Ok(guest)) = (u16::try_from(word), u16::try_from(guest))
-            && ((u32::from(guest) << 16) | u32::from(word)) != Self::WIDE
-        {
-            entries.push((u64::from(flags) << 32) | (u64::from(guest) << 16) | u64::from(word));
-        } else {
-            Self::push_wide(entries, flags, word, guest);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn push_wide(entries: &mut alloc::vec::Vec<u64>, flags: u32, word: u32, guest: u32) {
-        entries.push((u64::from(flags) << 32) | u64::from(Self::WIDE));
-        entries.push((u64::from(guest) << 32) | u64::from(word));
-    }
-}
-
-/// The last statepoint at or before `word_offset` in a packed statepoint
-/// stream (`RecoveryStatepoints`).
-fn statepoint_at_or_before(entries: &[u64], word_offset: u32) -> Option<RecoveryStatepoint> {
-    let mut index = 0;
-    let mut found = None;
-    while let Some(&header) = entries.get(index) {
-        let flags = CompiledFlagRef::from_raw((header >> 32) as u32)?;
-        let position = header as u32;
-        let (word, guest, step) = if position == RecoveryStatepoints::WIDE {
-            let value = *entries.get(index + 1)?;
-            (value as u32, (value >> 32) as u32, 2)
-        } else {
-            (position & 0xffff, position >> 16, 1)
-        };
-        if word > word_offset {
-            break;
-        }
-        found = Some(RecoveryStatepoint {
-            word_offset: word,
-            guest: GuestOffset(guest),
-            flags,
-        });
-        index += step;
-    }
-    found
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-struct GuestOffset(u32);
+pub(super) struct GuestOffset(u32);
 
 impl GuestOffset {
     fn new(base: u64, guest_ip: u64) -> Option<Self> {
         Some(Self(u32::try_from(guest_ip.checked_sub(base)?).ok()?))
+    }
+
+    pub(super) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 
     fn resolve(self, base: u64) -> u64 {
@@ -536,13 +506,16 @@ impl GuestOffset {
 
 struct RecoveryReader<'a, S> {
     machine: &'a S,
-    immediates: &'a [RecoveryImmediate],
+    tail: &'a RecoveryTail,
 }
 
 impl<S: MachineState> RecoveryReader<'_, S> {
     fn vector(&self, value: RecoveryScalar) -> Result<[u8; 16], RecoveryError> {
-        if let Some((0, aarch64_ir::Type::V128)) = value.as_immediate(self.immediates) {
-            return Ok([0; 16]);
+        if let Some(index) = value.immediate_index() {
+            if let Some((0, aarch64_ir::Type::V128)) = self.tail.immediate_at(index) {
+                return Ok([0; 16]);
+            }
+            return Err(RecoveryError::InvalidMetadata);
         }
         if let Some(index) = value.as_vector_register() {
             return self
@@ -576,8 +549,12 @@ impl<S: MachineState> RecoveryReader<'_, S> {
     }
 
     fn scalar(&self, value: RecoveryScalar) -> Result<u64, RecoveryError> {
-        if let Some((value, _)) = value.as_immediate(self.immediates) {
-            return Ok(value);
+        if let Some(index) = value.immediate_index() {
+            let (imm, _) = self
+                .tail
+                .immediate_at(index)
+                .ok_or(RecoveryError::InvalidMetadata)?;
+            return Ok(imm);
         }
         if let Some(index) = value.as_guest_gpr() {
             let register = *crate::shared::abi::JIT_ABI
@@ -639,34 +616,47 @@ mod tests {
         let flags = CompiledFlagRef::from_raw(0)
             .unwrap_or_else(|| unreachable!("recipe zero is a valid flag reference"));
         let mut entries = alloc::vec::Vec::new();
-        RecoveryStatepoints::push(
-            &mut entries,
-            RecoveryStatepoint {
-                word_offset: 4,
-                guest: GuestOffset(5),
-                flags,
-            },
+        let mut prev_word = 0_u32;
+        let mut prev_guest = 0_u32;
+        let mut prev_code = u32::MAX;
+        assert!(
+            tail::encode_statepoint_entry(
+                &mut entries,
+                RecoveryStatepoint {
+                    word_offset: 4,
+                    guest: GuestOffset(5),
+                    flags,
+                },
+                &mut prev_word,
+                &mut prev_guest,
+                &mut prev_code,
+            )
+            .is_some()
         );
-        RecoveryStatepoints::push(
-            &mut entries,
-            RecoveryStatepoint {
-                word_offset: 70_000,
-                guest: GuestOffset(80_000),
-                flags,
-            },
+        assert!(
+            tail::encode_statepoint_entry(
+                &mut entries,
+                RecoveryStatepoint {
+                    word_offset: 70_000,
+                    guest: GuestOffset(80_000),
+                    flags,
+                },
+                &mut prev_word,
+                &mut prev_guest,
+                &mut prev_code,
+            )
+            .is_some()
         );
-        let points = RecoveryStatepoints(entries.into_boxed_slice());
 
-        assert_eq!(points.0.len(), 3);
-        assert_eq!(statepoint_at_or_before(&points.0, 3), None);
+        assert_eq!(tail::decode_statepoint_at_or_before(&entries, 3), None);
         assert_eq!(
-            statepoint_at_or_before(&points.0, 69_999)
+            tail::decode_statepoint_at_or_before(&entries, 69_999)
                 .unwrap()
                 .word_offset(),
             4
         );
         assert_eq!(
-            statepoint_at_or_before(&points.0, 70_000)
+            tail::decode_statepoint_at_or_before(&entries, 70_000)
                 .unwrap()
                 .word_offset(),
             70_000

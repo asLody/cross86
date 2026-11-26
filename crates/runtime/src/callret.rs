@@ -26,7 +26,7 @@ impl Default for CallRetEntry {
     }
 }
 
-pub const CALLRET_STACK_ENTRIES: usize = 65_536;
+pub const CALLRET_STACK_ENTRIES: usize = 4_095;
 pub const CALLRET_STACK_ENTRY_SIZE: usize = core::mem::size_of::<CallRetEntry>();
 pub const CALLRET_STACK_HOST_TARGET_OFFSET: usize = 8;
 const CALLRET_STACK_BYTES: usize = CALLRET_STACK_ENTRIES * CALLRET_STACK_ENTRY_SIZE;

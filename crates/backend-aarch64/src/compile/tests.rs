@@ -4938,18 +4938,20 @@ fn published_recovery_tail_keeps_every_section() {
         .published_exceptions
         .unwrap_or_else(|| panic!("publication must store a recovery tail"))
         .recovery;
-    assert_eq!(tail.recovery_values(), values.as_slice());
-    assert_eq!(tail.flag_recipe_count(), flags.len());
+    assert_eq!(tail.recovery_values_vec(), values);
+    let stored_flags = tail.flag_recipes_vec();
+    assert_eq!(stored_flags.len(), flags.len());
     for (index, recipe) in flags.iter().enumerate() {
         assert_eq!(tail.flag_recipe(index), Some(*recipe));
     }
-    assert_eq!(tail.recovery_immediates(), immediates.as_slice());
-    assert_eq!(tail.source_map().to_owned_map(), source_map);
+    assert_eq!(tail.recovery_immediates_vec(), immediates);
+    assert_eq!(tail.to_owned_source_map(), source_map);
     assert_eq!(tail.fault_count(), faults.len());
     for fault in &faults {
         assert!(tail.find_fault(fault.word_offset()).is_some());
+        assert!(tail.statepoint_at_or_before(fault.word_offset()).is_some());
     }
-    assert!(!faults.is_empty() && !tail.statepoints().is_empty());
+    assert!(!faults.is_empty());
     assert_eq!(tail.guest_start(), output.guest_base);
     assert_eq!(tail.guest_end(), output.guest_end);
 }

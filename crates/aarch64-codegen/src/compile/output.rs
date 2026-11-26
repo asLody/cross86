@@ -448,6 +448,23 @@ pub struct RecoveryImmediate {
     ty: Type,
 }
 
+impl RecoveryImmediate {
+    #[must_use]
+    pub const fn new(value: u64, ty: Type) -> Self {
+        Self { value, ty }
+    }
+
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn ty(self) -> Type {
+        self.ty
+    }
+}
+
 impl RecoveryScalar {
     const KIND_SHIFT: u32 = 62;
     const KIND_MASK: u64 = 3 << Self::KIND_SHIFT;
@@ -550,6 +567,24 @@ impl RecoveryScalar {
         }
         let immediate = immediates.get((self.0 & Self::PAYLOAD_MASK) as usize)?;
         Some((immediate.value, immediate.ty))
+    }
+
+    #[must_use]
+    pub const fn immediate_index(self) -> Option<usize> {
+        if self.0 & Self::KIND_MASK != Self::IMMEDIATE {
+            return None;
+        }
+        Some((self.0 & Self::PAYLOAD_MASK) as usize)
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 
     #[must_use]

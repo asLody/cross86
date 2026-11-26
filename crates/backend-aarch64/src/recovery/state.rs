@@ -1,4 +1,4 @@
-use aarch64_codegen::{CompiledFlags, CompiledRecoveryValue};
+use aarch64_codegen::CompiledFlags;
 use aarch64_ir::StateSlot;
 use runtime::context::GuestContext;
 
@@ -69,7 +69,7 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
         &self,
         flags: CompiledFlags,
         saved_flags: Option<u8>,
-        recovery_values: &[CompiledRecoveryValue],
+        word_offset: Option<u32>,
         context: &mut GuestContext,
     ) -> Result<(), RecoveryError> {
         let guest_gprs = guest_gprs(self.machine)?;
@@ -79,29 +79,33 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
         context.gpr = guest_gprs;
         context.xmm = guest_vectors;
         context.arithmetic_flags = arithmetic_flags;
-        for recovery in recovery_values {
-            match recovery.slot() {
-                StateSlot::Gpr(index) => {
-                    let Some(destination) = context.gpr.get_mut(index as usize) else {
-                        return Err(RecoveryError::InvalidMetadata);
-                    };
-                    *destination = if let Some(source) = recovery.value().as_guest_gpr() {
-                        *guest_gprs
-                            .get(source as usize)
-                            .ok_or(RecoveryError::InvalidMetadata)?
-                    } else {
-                        self.scalar(recovery.value())?
-                    };
-                }
-                StateSlot::YmmHigh(index) => {
-                    let index = index as usize;
-                    if index >= context.ymm_hi.len() {
-                        return Err(RecoveryError::InvalidMetadata);
+        if let Some(word_offset) = word_offset {
+            self.tail
+                .for_each_recovery_value_at(word_offset, |recovery| {
+                    match recovery.slot() {
+                        StateSlot::Gpr(index) => {
+                            let Some(destination) = context.gpr.get_mut(index as usize) else {
+                                return Err(RecoveryError::InvalidMetadata);
+                            };
+                            *destination = if let Some(source) = recovery.value().as_guest_gpr() {
+                                *guest_gprs
+                                    .get(source as usize)
+                                    .ok_or(RecoveryError::InvalidMetadata)?
+                            } else {
+                                self.scalar(recovery.value())?
+                            };
+                        }
+                        StateSlot::YmmHigh(index) => {
+                            let index = index as usize;
+                            if index >= context.ymm_hi.len() {
+                                return Err(RecoveryError::InvalidMetadata);
+                            }
+                            context.set_ymm_hi_value(index, self.vector(recovery.value())?);
+                        }
+                        _ => return Err(RecoveryError::InvalidMetadata),
                     }
-                    context.set_ymm_hi_value(index, self.vector(recovery.value())?);
-                }
-                _ => return Err(RecoveryError::InvalidMetadata),
-            }
+                    Ok(())
+                })?;
         }
         Ok(())
     }
@@ -134,7 +138,11 @@ fn guest_gprs<S: MachineState>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aarch64_codegen::RecoveryScalar;
+    use crate::recovery::{
+        PreparedRecoveryTail, RecoveryHeader, RecoveryTail, TailArena, TailScratch,
+    };
+    use aarch64_codegen::{CompiledRecoveryValue, CompiledSourceMap, RecoveryScalar};
+    use aarch64_ir::GuestMode;
 
     struct Registers {
         gprs: [u64; 31],
@@ -164,6 +172,34 @@ mod tests {
         }
     }
 
+    fn make_tail(arena: &mut TailArena, recoveries: &[CompiledRecoveryValue]) -> RecoveryTail {
+        let mut scratch = TailScratch::default();
+        let header = RecoveryHeader {
+            code_len_bytes: 16,
+            body_word_offset: 0,
+            frame_bytes: 0,
+            return_byte_offset: 0,
+            guest_start: 0x1000,
+            guest_end: 0x1010,
+            instruction_count: 1,
+        };
+        let source_map = CompiledSourceMap::from_entries(GuestMode::X86_64, []);
+        PreparedRecoveryTail::prepare(
+            header,
+            &[],
+            &[],
+            recoveries,
+            &[],
+            &[],
+            &source_map,
+            &[],
+            &mut scratch,
+        )
+        .unwrap_or_else(|| panic!("failed to prepare test tail"))
+        .commit(arena)
+        .unwrap_or_else(|| panic!("failed to commit test tail"))
+    }
+
     #[test]
     fn fault_recovery_rebuilds_pinned_gprs_without_sparse_values() {
         let mut registers = [0; 31];
@@ -171,9 +207,11 @@ mod tests {
             registers[host as usize] = 0x1000 + guest as u64;
         }
         let machine = machine(registers, 0x8000_0000);
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &[]);
         let reader = RecoveryReader {
             machine: &machine,
-            immediates: &[],
+            tail: &tail,
         };
         let mut context = GuestContext::default();
         context.gpr.fill(u64::MAX);
@@ -184,7 +222,7 @@ mod tests {
                     carry_inverted: false,
                 },
                 None,
-                &[],
+                None,
                 &mut context,
             )
             .unwrap_or_else(|error| panic!("pinned GPR recovery failed: {error:?}"));
@@ -198,14 +236,14 @@ mod tests {
     #[test]
     fn fault_recovery_rebuilds_native_flags_without_sparse_values() {
         let mut registers = [0; 31];
-        // SUB 0,1: N=1, Z=0, C=0, V=0; result 0xff carries PF and
-        // lhs^rhs=1 combines with it to produce AF.
         registers[JIT_ABI.flags.pf as usize] = 0xff;
         registers[JIT_ABI.flags.af as usize] = 1;
         let machine = machine(registers, 0x8000_0000);
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &[]);
         let reader = RecoveryReader {
             machine: &machine,
-            immediates: &[],
+            tail: &tail,
         };
         let mut context = GuestContext::default();
         context.arithmetic_flags = u32::MAX;
@@ -216,7 +254,7 @@ mod tests {
                     carry_inverted: true,
                 },
                 None,
-                &[],
+                None,
                 &mut context,
             )
             .unwrap_or_else(|error| panic!("native flag recovery failed: {error:?}"));
@@ -231,14 +269,16 @@ mod tests {
             registers[host as usize] = 0x1000 + guest as u64;
         }
         let machine = machine(registers, 0);
-        let reader = RecoveryReader {
-            machine: &machine,
-            immediates: &[],
-        };
         let recoveries = [
             CompiledRecoveryValue::new(0, StateSlot::Gpr(0), RecoveryScalar::guest_gpr(1)),
             CompiledRecoveryValue::new(0, StateSlot::Gpr(1), RecoveryScalar::guest_gpr(0)),
         ];
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &recoveries);
+        let reader = RecoveryReader {
+            machine: &machine,
+            tail: &tail,
+        };
         let mut context = GuestContext::default();
 
         reader
@@ -247,7 +287,7 @@ mod tests {
                     carry_inverted: false,
                 },
                 None,
-                &recoveries,
+                Some(0),
                 &mut context,
             )
             .unwrap_or_else(|error| panic!("guest-register alias recovery failed: {error:?}"));
@@ -263,15 +303,17 @@ mod tests {
             vectors: core::array::from_fn(|index| [index as u8; 16]),
             pstate: 0,
         };
-        let reader = RecoveryReader {
-            machine: &machine,
-            immediates: &[],
-        };
         let recoveries = [CompiledRecoveryValue::new(
             0,
             StateSlot::YmmHigh(3),
             RecoveryScalar::vector_register(7),
         )];
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &recoveries);
+        let reader = RecoveryReader {
+            machine: &machine,
+            tail: &tail,
+        };
         let mut context = GuestContext::default();
 
         reader
@@ -280,7 +322,7 @@ mod tests {
                     carry_inverted: false,
                 },
                 None,
-                &recoveries,
+                Some(0),
                 &mut context,
             )
             .unwrap_or_else(|error| panic!("ymm-high recovery failed: {error:?}"));
@@ -294,9 +336,11 @@ mod tests {
         registers[JIT_ABI.flags.pf as usize] = 0xff;
         registers[JIT_ABI.flags.af as usize] = 1;
         let machine = machine(registers, 0x8000_0000);
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &[]);
         let reader = RecoveryReader {
             machine: &machine,
-            immediates: &[],
+            tail: &tail,
         };
         let mut context = GuestContext::default();
 
@@ -306,7 +350,7 @@ mod tests {
                     carry_inverted: true,
                 },
                 None,
-                &[],
+                None,
                 &mut context,
             )
             .unwrap_or_else(|error| panic!("PSTATE flag recovery failed: {error:?}"));
@@ -317,9 +361,11 @@ mod tests {
     #[test]
     fn fault_recovery_can_publish_only_nzcv() {
         let machine = machine([0; 31], 0x8000_0000);
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &[]);
         let reader = RecoveryReader {
             machine: &machine,
-            immediates: &[],
+            tail: &tail,
         };
         let mut context = GuestContext::default();
 
@@ -329,7 +375,7 @@ mod tests {
                     carry_inverted: true,
                 },
                 None,
-                &[],
+                None,
                 &mut context,
             )
             .unwrap_or_else(|error| panic!("NZCV recovery failed: {error:?}"));

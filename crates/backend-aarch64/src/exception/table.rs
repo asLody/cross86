@@ -14,8 +14,8 @@ use crate::recovery::{
     RecoveryStatepoint, RecoveryTail, TailArena, TailScratch,
 };
 
-use super::atomic::AtomicSite;
-use super::tso::{TsoRole, TsoSite};
+use super::atomic::{AtomicSite, AtomicSiteSpec};
+use super::tso::{TsoRole, TsoSite, TsoSiteSpec};
 use super::{FaultAction, HostFaultKind};
 
 // This is the lookup bucket granularity, not the host VM page size. A larger
@@ -88,6 +88,59 @@ impl ExceptionTable {
                 &mut local
             }
         };
+        let can_publish_block = !source_map.is_empty()
+            && header.code_len_bytes != 0
+            && header.code_len_bytes == layout.code_len_bytes
+            && header.body_word_offset.checked_mul(4).is_some_and(|body| {
+                body < header.code_len_bytes
+                    && header.return_byte_offset >= body
+                    && header.return_byte_offset < header.code_len_bytes
+                    && layout.logical_to_pc(header.return_byte_offset).is_some()
+            });
+        scratch.tso_sites.clear();
+        scratch.atomic_sites.clear();
+        if can_publish_block {
+            let body_byte_offset = header.body_word_offset * 4;
+            if !tso_patches.is_empty() {
+                scratch.tso_sites.reserve(tso_patches.len());
+                for patch in tso_patches.iter().cloned() {
+                    let Some(spec) = TsoSiteSpec::new(layout, patch) else {
+                        continue;
+                    };
+                    let Some(hot_pc) = spec.hot_pc(layout) else {
+                        continue;
+                    };
+                    if has_raw_recovery(layout, body_byte_offset, faults, statepoints, hot_pc) {
+                        scratch.tso_sites.push(spec);
+                    } else {
+                        debug_assert!(
+                            false,
+                            "every TSO fixup must describe a faultable instruction"
+                        );
+                    }
+                }
+            }
+            if !atomic_slow_paths.is_empty() {
+                scratch.atomic_sites.reserve(atomic_slow_paths.len());
+                for slow_path in atomic_slow_paths.iter().cloned() {
+                    let Some(spec) = AtomicSiteSpec::new(layout, slow_path) else {
+                        continue;
+                    };
+                    let Some(fault_pc) = spec.fault_pc(layout) else {
+                        continue;
+                    };
+                    if has_raw_recovery(layout, body_byte_offset, faults, statepoints, fault_pc) {
+                        scratch.atomic_sites.push(spec);
+                    } else {
+                        debug_assert!(
+                            false,
+                            "every atomic slow path must describe a faultable instruction"
+                        );
+                    }
+                }
+            }
+        }
+        let site_count = scratch.tso_sites.len() + scratch.atomic_sites.len();
         let prepared = PreparedRecoveryTail::prepare(
             header,
             faults,
@@ -99,56 +152,6 @@ impl ExceptionTable {
             call_returns,
             scratch,
         )?;
-        let can_publish_block = !source_map.is_empty()
-            && header.code_len_bytes != 0
-            && header.code_len_bytes == layout.code_len_bytes
-            && header.body_word_offset.checked_mul(4).is_some_and(|body| {
-                body < header.code_len_bytes
-                    && header.return_byte_offset >= body
-                    && header.return_byte_offset < header.code_len_bytes
-                    && layout.logical_to_pc(header.return_byte_offset).is_some()
-            });
-        let sites = if !can_publish_block
-            || (tso_patches.is_empty() && atomic_slow_paths.is_empty())
-        {
-            Box::default()
-        } else {
-            let body_byte_offset = header.body_word_offset * 4;
-            let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
-            for patch in tso_patches.iter().cloned() {
-                let Some(site) = TsoSite::new(layout, patch) else {
-                    continue;
-                };
-                if has_raw_recovery(layout, body_byte_offset, faults, statepoints, site.hot_pc()) {
-                    sites.push(ExceptionSite::Tso(site));
-                } else {
-                    debug_assert!(
-                        false,
-                        "every TSO fixup must describe a faultable instruction"
-                    );
-                }
-            }
-            for slow_path in atomic_slow_paths.iter().cloned() {
-                let Some(site) = AtomicSite::new(layout, slow_path) else {
-                    continue;
-                };
-                if has_raw_recovery(
-                    layout,
-                    body_byte_offset,
-                    faults,
-                    statepoints,
-                    site.fault_pc(),
-                ) {
-                    sites.push(ExceptionSite::Atomic(site));
-                } else {
-                    debug_assert!(
-                        false,
-                        "every atomic slow path must describe a faultable instruction"
-                    );
-                }
-            }
-            sites.into_boxed_slice()
-        };
 
         let mut owned = self.owned.lock();
         let tail = prepared.commit(&mut owned.tails)?;
@@ -156,18 +159,32 @@ impl ExceptionTable {
         let published = ExceptionMetadata { recovery: tail };
         let Some(recovery) = RecoveryBlock::new(layout, tail) else {
             drop(owned);
-            tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
+            tail.record_telemetry(
+                faults.len(),
+                recovery_values.len(),
+                flag_recipes.len(),
+                recovery_immediates.len(),
+                call_returns.len(),
+                site_count,
+            );
             return Some(published);
         };
         let ranges = recovery.occupied_ranges();
         let has_pages = ranges.iter().any(|&(start, end)| end > start);
         if !has_pages {
             drop(owned);
-            tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
+            tail.record_telemetry(
+                faults.len(),
+                recovery_values.len(),
+                flag_recipes.len(),
+                recovery_immediates.len(),
+                call_returns.len(),
+                site_count,
+            );
             return Some(published);
         }
 
-        let block = PublishedBlock { recovery, sites };
+        let block = PublishedBlock { recovery };
         let block_ptr = {
             let block = owned.blocks.push(block);
             NonZeroUsize::new(block as *const PublishedBlock as usize)
@@ -197,7 +214,14 @@ impl ExceptionTable {
             prev_last_page = Some(last_page);
         }
         drop(owned);
-        tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
+        tail.record_telemetry(
+            faults.len(),
+            recovery_values.len(),
+            flag_recipes.len(),
+            recovery_immediates.len(),
+            call_returns.len(),
+            site_count,
+        );
         Some(published)
     }
 
@@ -211,14 +235,19 @@ impl ExceptionTable {
         let Some(entry) = self.lookup(host_pc) else {
             return FaultAction::Unhandled;
         };
+        let layout = entry.block().layout();
         let Some(binding) = entry.tso else {
             return entry
                 .atomic
                 .map_or(FaultAction::Recover { state_pc: host_pc }, |binding| {
-                    binding.site().resolve(kind, &self.platform, machine)
+                    binding
+                        .site()
+                        .resolve(layout, kind, &self.platform, machine)
                 });
         };
-        binding.site().resolve(binding.role, kind, &self.platform)
+        binding
+            .site()
+            .resolve(layout, binding.role, kind, &self.platform)
     }
 
     pub(crate) fn recover<S: MachineState>(
@@ -257,9 +286,10 @@ impl ExceptionTable {
 
     fn lookup(&self, host_pc: u64) -> Option<Lookup> {
         let block = self.block(host_pc)?;
+        let layout = block.recovery.layout();
         let tso = block.tso_binding(host_pc);
         let atomic = block.atomic_binding(host_pc);
-        let state_pc = tso.map_or(host_pc, |binding| binding.site().hot_pc());
+        let state_pc = tso.map_or(host_pc, |binding| binding.site().hot_pc(layout));
         let (fault, statepoint) = block.recovery.lookup(state_pc)?;
         Some(Lookup {
             block: &block.recovery as *const RecoveryBlock as usize,
@@ -273,10 +303,7 @@ impl ExceptionTable {
     fn block(&self, host_pc: u64) -> Option<&PublishedBlock> {
         let mut page = self.buckets[bucket(host_pc)].load(Ordering::Acquire);
         while !page.is_null() {
-            let current = unsafe {
-                // SAFETY: published page entries remain owned by this append-only table.
-                &*page
-            };
+            let current = unsafe { &*page };
             let block = current.block();
             if block.recovery.contains(host_pc) {
                 return Some(block);
@@ -290,35 +317,29 @@ impl ExceptionTable {
 #[derive(Debug)]
 struct PublishedBlock {
     recovery: RecoveryBlock,
-    sites: Box<[ExceptionSite]>,
 }
 
-#[derive(Debug)]
-enum ExceptionSite {
-    Atomic(AtomicSite),
-    Tso(TsoSite),
-}
+const _: () = assert!(core::mem::size_of::<PublishedBlock>() == 32);
+const _: () = assert!(core::mem::size_of::<Option<PublishedBlock>>() == 32);
 
 impl PublishedBlock {
     fn atomic_binding(&self, host_pc: u64) -> Option<AtomicBinding> {
-        self.sites.iter().find_map(|site| {
-            let ExceptionSite::Atomic(site) = site else {
-                return None;
-            };
-            (site.fault_pc() == host_pc).then_some(AtomicBinding {
+        let layout = self.recovery.layout();
+        let tail = self.recovery.tail();
+        tail.atomic_sites().iter().find_map(|site| {
+            (site.fault_pc(layout) == host_pc).then_some(AtomicBinding {
                 site: site as *const AtomicSite as usize,
             })
         })
     }
 
     fn tso_binding(&self, host_pc: u64) -> Option<TsoBinding> {
-        self.sites.iter().find_map(|site| {
-            let ExceptionSite::Tso(site) = site else {
-                return None;
-            };
-            let role = if site.hot_pc() == host_pc {
+        let layout = self.recovery.layout();
+        let tail = self.recovery.tail();
+        tail.tso_sites().iter().find_map(|site| {
+            let role = if site.hot_pc(layout) == host_pc {
                 TsoRole::Hot
-            } else if site.cold_pc() == Some(host_pc) {
+            } else if site.cold_pc(layout) == Some(host_pc) {
                 TsoRole::Cold
             } else {
                 return None;

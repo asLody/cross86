@@ -1,5 +1,5 @@
 use core::ptr;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use runtime::code::{CodeHeapPlatform, HostAddr, PublishedCodeLayout, patch_code_word};
 
@@ -8,111 +8,177 @@ use crate::recovery::MachineState;
 
 use super::{FaultAction, HostFaultKind, UNALIGNED_ATOMIC_LOCKS};
 
-const ACTIVE: u8 = 0;
-const PATCHING: u8 = 1;
-const PATCHED: u8 = 2;
-const PATCH_AFTER: u64 = 32;
+const ACTIVE: u32 = 0;
+const PATCHING: u32 = 1;
+const PATCHED: u32 = 2;
+const STATE_MASK: u32 = 0x3;
+const PATCH_AFTER: u32 = 32;
 
-#[derive(Debug)]
-pub(super) struct AtomicSite {
-    fault_pc: u64,
-    fallback: SiteFallback,
-    state: AtomicU8,
-    faults: AtomicU64,
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct AtomicSiteSpec {
+    fault_word_and_mode: u32,
+    payload: u32,
 }
 
-impl AtomicSite {
-    pub(super) fn new(layout: PublishedCodeLayout, slow_path: AtomicSlowPath) -> Option<Self> {
+impl AtomicSiteSpec {
+    pub(crate) fn new(layout: PublishedCodeLayout, slow_path: AtomicSlowPath) -> Option<Self> {
+        if slow_path.fault_offset & 3 != 0 {
+            return None;
+        }
+        let fault_word = slow_path.fault_offset / 4;
+        if fault_word > (u32::MAX >> 1) {
+            return None;
+        }
         let fault_pc = layout.logical_to_pc(slow_path.fault_offset)?;
-        let fallback = match slow_path.fallback {
+        let (is_emulate, payload) = match slow_path.fallback {
             AtomicFallback::Emulate { instruction } => {
-                SiteFallback::Emulate(AtomicInstruction::decode(instruction)?)
+                let _ = AtomicInstruction::decode(instruction)?;
+                (true, instruction)
             }
             AtomicFallback::Redirect { entry_offset, .. } => {
+                if entry_offset & 3 != 0 {
+                    return None;
+                }
                 let entry_pc = layout.logical_to_pc(entry_offset)?;
-                let delta_bytes = i128::from(entry_pc) - i128::from(fault_pc);
-                if delta_bytes & 3 != 0 {
-                    return None;
-                }
-                let delta_words = delta_bytes / 4;
-                if !(-(1_i128 << 25)..(1_i128 << 25)).contains(&delta_words) {
-                    return None;
-                }
-                SiteFallback::Redirect {
-                    entry_pc,
-                    branch_word: aarch64_asm::enc::b(delta_words as i32),
-                }
+                let _ = atomic_branch_to(fault_pc, entry_pc)?;
+                (false, entry_offset / 4)
             }
         };
         Some(Self {
-            fault_pc,
-            fallback,
-            state: AtomicU8::new(ACTIVE),
-            faults: AtomicU64::new(0),
+            fault_word_and_mode: (fault_word << 1) | u32::from(is_emulate),
+            payload,
         })
     }
 
-    pub(super) const fn fault_pc(&self) -> u64 {
-        self.fault_pc
+    #[inline]
+    pub(crate) const fn fault_pc(self, layout: PublishedCodeLayout) -> Option<u64> {
+        layout.logical_to_pc((self.fault_word_and_mode >> 1) << 2)
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub(crate) struct AtomicSite {
+    fault_word_and_mode: u32,
+    payload: u32,
+    state_and_faults: AtomicU32,
+}
+
+const _: () = assert!(core::mem::size_of::<AtomicSite>() == 12);
+const _: () = assert!(core::mem::align_of::<AtomicSite>() == 4);
+
+impl AtomicSite {
+    #[inline]
+    pub(crate) const fn from_spec(spec: AtomicSiteSpec) -> Self {
+        Self {
+            fault_word_and_mode: spec.fault_word_and_mode,
+            payload: spec.payload,
+            state_and_faults: AtomicU32::new(ACTIVE),
+        }
     }
 
-    pub(super) fn resolve(
+    #[cfg(test)]
+    pub(super) fn new(layout: PublishedCodeLayout, slow_path: AtomicSlowPath) -> Option<Self> {
+        AtomicSiteSpec::new(layout, slow_path).map(Self::from_spec)
+    }
+
+    #[inline]
+    pub(crate) const fn fault_pc(&self, layout: PublishedCodeLayout) -> u64 {
+        match layout.logical_to_pc((self.fault_word_and_mode >> 1) << 2) {
+            Some(pc) => pc,
+            None => 0,
+        }
+    }
+
+    #[inline]
+    const fn is_emulate(&self) -> bool {
+        self.fault_word_and_mode & 1 != 0
+    }
+
+    pub(crate) fn resolve(
         &self,
+        layout: PublishedCodeLayout,
         kind: HostFaultKind,
         platform: &CodeHeapPlatform,
         machine: &dyn MachineState,
     ) -> FaultAction {
+        let fault_pc = self.fault_pc(layout);
         if kind != HostFaultKind::Alignment {
-            return FaultAction::Recover {
-                state_pc: self.fault_pc,
-            };
+            return FaultAction::Recover { state_pc: fault_pc };
         }
-        let SiteFallback::Redirect {
-            entry_pc,
-            branch_word,
-        } = self.fallback
-        else {
-            let SiteFallback::Emulate(instruction) = self.fallback else {
-                unreachable!();
+        if self.is_emulate() {
+            let Some(instruction) = AtomicInstruction::decode(self.payload) else {
+                return FaultAction::Unhandled;
             };
             let Some((register, value)) = instruction.emulate(machine) else {
                 return FaultAction::Unhandled;
             };
             return FaultAction::Emulated {
-                host_pc: self.fault_pc.wrapping_add(4),
+                host_pc: fault_pc.wrapping_add(4),
                 register,
                 value,
             };
-        };
-        match self.state.load(Ordering::Acquire) {
-            PATCHED => {
-                return FaultAction::Redirect { host_pc: entry_pc };
-            }
-            PATCHING => return FaultAction::Busy,
-            ACTIVE => {}
-            _ => return FaultAction::Unhandled,
         }
-        if self.faults.fetch_add(1, Ordering::Relaxed) + 1 < PATCH_AFTER {
+        let Some(entry_pc) = layout.logical_to_pc(self.payload << 2) else {
+            return FaultAction::Unhandled;
+        };
+        loop {
+            let raw = self.state_and_faults.load(Ordering::Acquire);
+            let state = raw & STATE_MASK;
+            let faults = raw >> 2;
+            match state {
+                PATCHED => return FaultAction::Redirect { host_pc: entry_pc },
+                PATCHING => return FaultAction::Busy,
+                ACTIVE => {}
+                _ => return FaultAction::Unhandled,
+            }
+            if faults + 1 < PATCH_AFTER {
+                if self
+                    .state_and_faults
+                    .compare_exchange_weak(
+                        raw,
+                        ((faults + 1) << 2) | ACTIVE,
+                        Ordering::Relaxed,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return FaultAction::Redirect { host_pc: entry_pc };
+                }
+                continue;
+            }
+            if self
+                .state_and_faults
+                .compare_exchange(
+                    raw,
+                    (faults << 2) | PATCHING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return FaultAction::Busy;
+            }
+            if let Some(branch_word) = atomic_branch_to(fault_pc, entry_pc) {
+                patch_code_word(platform, HostAddr::new(fault_pc), branch_word);
+            }
+            self.state_and_faults
+                .store((faults << 2) | PATCHED, Ordering::Release);
             return FaultAction::Redirect { host_pc: entry_pc };
         }
-        if self
-            .state
-            .compare_exchange(ACTIVE, PATCHING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return FaultAction::Busy;
-        }
-        patch_code_word(platform, HostAddr::new(self.fault_pc), branch_word);
-        self.state.store(PATCHED, Ordering::Release);
-        FaultAction::Redirect { host_pc: entry_pc }
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-enum SiteFallback {
-    // Registered only for the retry after cold write-permission probes.
-    Emulate(AtomicInstruction),
-    Redirect { entry_pc: u64, branch_word: u32 },
+fn atomic_branch_to(fault_pc: u64, entry_pc: u64) -> Option<u32> {
+    let delta_bytes = i128::from(entry_pc) - i128::from(fault_pc);
+    if delta_bytes & 3 != 0 {
+        return None;
+    }
+    let delta_words = delta_bytes / 4;
+    if !(-(1_i128 << 25)..(1_i128 << 25)).contains(&delta_words) {
+        return None;
+    }
+    Some(aarch64_asm::enc::b(delta_words as i32))
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -616,13 +682,13 @@ mod tests {
 
         for _ in 1..PATCH_AFTER {
             assert_eq!(
-                site.resolve(HostFaultKind::Alignment, &platform(), &machine),
+                site.resolve(layout, HostFaultKind::Alignment, &platform(), &machine),
                 FaultAction::Redirect { host_pc: entry + 4 }
             );
             assert_eq!(words[0], original);
         }
         assert_eq!(
-            site.resolve(HostFaultKind::Alignment, &platform(), &machine),
+            site.resolve(layout, HostFaultKind::Alignment, &platform(), &machine),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
         assert_eq!(words[0], branch);

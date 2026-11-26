@@ -54,6 +54,24 @@ impl Type {
             Self::Flags => None,
         }
     }
+
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::I8),
+            1 => Some(Self::I16),
+            2 => Some(Self::I32),
+            3 => Some(Self::I64),
+            4 => Some(Self::F32),
+            5 => Some(Self::F64),
+            6 => Some(Self::F80),
+            7 => Some(Self::V128),
+            8 => Some(Self::Flags),
+            9 => Some(Self::Address32),
+            10 => Some(Self::Address64),
+            _ => None,
+        }
+    }
 }
 
 /// Guest memory ordering selected for a translated access.

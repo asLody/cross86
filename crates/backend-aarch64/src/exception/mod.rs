@@ -1,8 +1,8 @@
 //! Exact host-PC metadata for generated-code exceptions.
 
-mod atomic;
+pub(crate) mod atomic;
 mod table;
-mod tso;
+pub(crate) mod tso;
 
 use core::sync::atomic::AtomicU64;
 

@@ -259,8 +259,13 @@ impl Aarch64CompileOutput {
         for statepoint in &self.statepoints {
             validate_address(image, statepoint.guest_ip())?;
         }
+        let mut source_map_count = 0_usize;
         for entry in &self.source_map {
             validate_address(image, entry.guest_ip())?;
+            source_map_count += 1;
+        }
+        if source_map_count != self.source_map.len() {
+            return Err(CacheMetadataError::InvalidMetadata);
         }
         for site in &self.call_returns {
             validate_address(image, site.guest_ip)?;
@@ -500,24 +505,19 @@ impl CachedAarch64Output {
             call_returns: output.call_returns.clone(),
             recovery_values: published.map_or_else(
                 || output.recovery_values.clone(),
-                |metadata| metadata.recovery.recovery_values().to_vec(),
+                |metadata| metadata.recovery.recovery_values_vec(),
             ),
             flag_recipes: published.map_or_else(
                 || output.flag_recipes.clone(),
-                |metadata| {
-                    let tail = metadata.recovery;
-                    (0..tail.flag_recipe_count())
-                        .filter_map(|index| tail.flag_recipe(index))
-                        .collect()
-                },
+                |metadata| metadata.recovery.flag_recipes_vec(),
             ),
             recovery_immediates: published.map_or_else(
                 || output.recovery_immediates.clone(),
-                |metadata| metadata.recovery.recovery_immediates().to_vec(),
+                |metadata| metadata.recovery.recovery_immediates_vec(),
             ),
             source_map: published.map_or_else(
                 || output.source_map.clone(),
-                |metadata| metadata.recovery.source_map().to_owned_map(),
+                |metadata| metadata.recovery.to_owned_source_map(),
             ),
             pending_links: output.pending_links.clone(),
             code_version: output.code_version.clone(),

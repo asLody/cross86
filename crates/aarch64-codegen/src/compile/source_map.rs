@@ -157,9 +157,19 @@ impl CompiledSourceMap {
     pub fn view(&self) -> SourceMapView<'_> {
         SourceMapView::new(self.header(), &self.entries)
     }
+    #[must_use]
+    pub fn from_entries(
+        mode: GuestMode,
+        entries: impl IntoIterator<Item = CompiledSourceMapEntry>,
+    ) -> Self {
+        let mut builder = SourceMapBuilder::from_buffer(mode, Vec::new());
+        for entry in entries {
+            let _ = builder.push(entry.word_offset(), entry.guest_ip());
+        }
+        builder.finish()
+    }
 }
 
-/// The fields of a source map besides its entries.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SourceMapHeader {
     mode: GuestMode,
@@ -167,6 +177,28 @@ pub struct SourceMapHeader {
     first_word: u32,
     count: u32,
     first_guest: u64,
+}
+
+impl SourceMapHeader {
+    #[must_use]
+    pub const fn mode(self) -> GuestMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn first_word(self) -> u32 {
+        self.first_word
+    }
+
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn first_guest(self) -> u64 {
+        self.first_guest
+    }
 }
 
 /// A source map whose entries are stored elsewhere, read like the owned map.

@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::code::{CodeHeapPlatform, HostAddr, PublishedCodeLayout, patch_code_word};
 
@@ -6,9 +6,10 @@ use crate::compile::tso::TsoPatch;
 
 use super::{FaultAction, HostFaultKind};
 
-const ACTIVE: u8 = 0;
-const PATCHING: u8 = 1;
-const PATCHED: u8 = 2;
+const ACTIVE: u32 = 0;
+const PATCHING: u32 = 1;
+const PATCHED: u32 = 2;
+const STATE_MASK: u32 = 0x3;
 
 #[derive(Copy, Clone, Debug)]
 pub(super) enum TsoRole {
@@ -16,134 +17,148 @@ pub(super) enum TsoRole {
     Cold,
 }
 
-#[derive(Debug)]
-pub(super) struct TsoSite {
-    patch: Patch,
-    state: AtomicU8,
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TsoSiteSpec {
+    fault_word_and_kind: u32,
+    fallback_word: u32,
 }
 
-impl TsoSite {
-    pub(super) fn new(layout: PublishedCodeLayout, patch: TsoPatch) -> Option<Self> {
-        let patch = match patch {
+impl TsoSiteSpec {
+    pub(crate) fn new(layout: PublishedCodeLayout, patch: TsoPatch) -> Option<Self> {
+        let (fault_offset, fallback_offset, is_store) = match patch {
             TsoPatch::Load {
                 fault_offset,
                 fallback_offset,
                 ..
-            } => {
-                let fault_pc = layout.logical_to_pc(fault_offset)?;
-                let fallback_pc = layout.logical_to_pc(fallback_offset)?;
-                let branch_word = branch_to(fault_pc, fallback_pc)?;
-                Patch::Load {
-                    fault_pc,
-                    fallback_pc,
-                    branch_word,
-                }
-            }
+            } => (fault_offset, fallback_offset, false),
             TsoPatch::Store {
                 fault_offset,
                 fallback_offset,
                 ..
-            } => {
-                let fault_pc = layout.logical_to_pc(fault_offset)?;
-                let fallback_pc = layout.logical_to_pc(fallback_offset)?;
-                let branch_word = branch_to(fault_pc, fallback_pc)?;
-                Patch::Store {
-                    fault_pc,
-                    fallback_pc,
-                    branch_word,
-                }
-            }
+            } => (fault_offset, fallback_offset, true),
         };
+        if (fault_offset & 3) != 0 || (fallback_offset & 3) != 0 {
+            return None;
+        }
+        let fault_word = fault_offset / 4;
+        let fallback_word = fallback_offset / 4;
+        if fault_word > (u32::MAX >> 2) || fallback_word > (u32::MAX >> 2) {
+            return None;
+        }
+        let fault_pc = layout.logical_to_pc(fault_offset)?;
+        let fallback_pc = layout.logical_to_pc(fallback_offset)?;
+        let _ = branch_to(fault_pc, fallback_pc)?;
         Some(Self {
-            patch,
-            state: AtomicU8::new(ACTIVE),
+            fault_word_and_kind: (fault_word << 1) | u32::from(is_store),
+            fallback_word,
         })
     }
 
-    pub(super) const fn hot_pc(&self) -> u64 {
-        match self.patch {
-            Patch::Load { fault_pc, .. } | Patch::Store { fault_pc, .. } => fault_pc,
+    #[inline]
+    pub(crate) const fn hot_pc(self, layout: PublishedCodeLayout) -> Option<u64> {
+        layout.logical_to_pc((self.fault_word_and_kind >> 1) << 2)
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub(crate) struct TsoSite {
+    fault_word_and_kind: u32,
+    fallback_word_and_state: AtomicU32,
+}
+
+const _: () = assert!(core::mem::size_of::<TsoSite>() == 8);
+const _: () = assert!(core::mem::align_of::<TsoSite>() == 4);
+
+impl TsoSite {
+    #[inline]
+    pub(crate) const fn from_spec(spec: TsoSiteSpec) -> Self {
+        Self {
+            fault_word_and_kind: spec.fault_word_and_kind,
+            fallback_word_and_state: AtomicU32::new((spec.fallback_word << 2) | ACTIVE),
         }
     }
 
-    pub(super) const fn cold_pc(&self) -> Option<u64> {
-        match self.patch {
-            Patch::Load { fallback_pc, .. } => Some(fallback_pc),
-            Patch::Store { fallback_pc, .. } => Some(fallback_pc.wrapping_add(4)),
+    #[cfg(test)]
+    pub(super) fn new(layout: PublishedCodeLayout, patch: TsoPatch) -> Option<Self> {
+        TsoSiteSpec::new(layout, patch).map(Self::from_spec)
+    }
+
+    #[inline]
+    const fn is_store(&self) -> bool {
+        (self.fault_word_and_kind & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn hot_pc(&self, layout: PublishedCodeLayout) -> u64 {
+        match layout.logical_to_pc((self.fault_word_and_kind >> 1) << 2) {
+            Some(pc) => pc,
+            None => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cold_pc(&self, layout: PublishedCodeLayout) -> Option<u64> {
+        let fallback_word = self.fallback_word_and_state.load(Ordering::Relaxed) >> 2;
+        let fallback_pc = layout.logical_to_pc(fallback_word << 2)?;
+        if self.is_store() {
+            Some(fallback_pc.wrapping_add(4))
+        } else {
+            Some(fallback_pc)
         }
     }
 
     pub(super) fn resolve(
         &self,
+        layout: PublishedCodeLayout,
         role: TsoRole,
         kind: HostFaultKind,
         platform: &CodeHeapPlatform,
     ) -> FaultAction {
+        let fault_pc = self.hot_pc(layout);
         if matches!(role, TsoRole::Cold) {
-            return self.recover();
+            return FaultAction::Recover { state_pc: fault_pc };
         }
         if !matches!(kind, HostFaultKind::Alignment) {
-            return self.recover();
+            return FaultAction::Recover { state_pc: fault_pc };
         }
-        match self.state.load(Ordering::Acquire) {
-            PATCHED => return self.retry(),
+        let raw = self.fallback_word_and_state.load(Ordering::Acquire);
+        let prefix = raw & !STATE_MASK;
+        let fallback_word = raw >> 2;
+        let Some(fallback_pc) = layout.logical_to_pc(fallback_word << 2) else {
+            return FaultAction::Unhandled;
+        };
+        match raw & STATE_MASK {
+            PATCHED => {
+                return FaultAction::Redirect {
+                    host_pc: fallback_pc,
+                };
+            }
             PATCHING => return FaultAction::Busy,
             ACTIVE => {}
             _ => return FaultAction::Unhandled,
         }
         if self
-            .state
-            .compare_exchange(ACTIVE, PATCHING, Ordering::AcqRel, Ordering::Acquire)
+            .fallback_word_and_state
+            .compare_exchange(
+                prefix | ACTIVE,
+                prefix | PATCHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return FaultAction::Busy;
         }
-        self.patch(platform);
-        self.state.store(PATCHED, Ordering::Release);
-        self.retry()
-    }
-
-    const fn recover(&self) -> FaultAction {
-        FaultAction::Recover {
-            state_pc: self.hot_pc(),
+        if let Some(branch_word) = branch_to(fault_pc, fallback_pc) {
+            patch_code_word(platform, HostAddr::new(fault_pc), branch_word);
+        }
+        self.fallback_word_and_state
+            .store(prefix | PATCHED, Ordering::Release);
+        FaultAction::Redirect {
+            host_pc: fallback_pc,
         }
     }
-
-    fn patch(&self, platform: &CodeHeapPlatform) {
-        match self.patch {
-            Patch::Load {
-                fault_pc,
-                branch_word,
-                ..
-            }
-            | Patch::Store {
-                fault_pc,
-                branch_word,
-                ..
-            } => patch_code_word(platform, HostAddr::new(fault_pc), branch_word),
-        }
-    }
-
-    const fn retry(&self) -> FaultAction {
-        let host_pc = match self.patch {
-            Patch::Load { fallback_pc, .. } | Patch::Store { fallback_pc, .. } => fallback_pc,
-        };
-        FaultAction::Redirect { host_pc }
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
-enum Patch {
-    Load {
-        fault_pc: u64,
-        fallback_pc: u64,
-        branch_word: u32,
-    },
-    Store {
-        fault_pc: u64,
-        fallback_pc: u64,
-        branch_word: u32,
-    },
 }
 
 fn branch_to(source: u64, target: u64) -> Option<u32> {
@@ -202,24 +217,24 @@ mod tests {
         let platform = platform();
 
         assert_eq!(
-            site.resolve(TsoRole::Hot, HostFaultKind::Access, &platform),
+            site.resolve(layout, TsoRole::Hot, HostFaultKind::Access, &platform),
             FaultAction::Recover { state_pc: entry }
         );
         assert_eq!(words[0], 0);
         assert_eq!(
-            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
+            site.resolve(layout, TsoRole::Hot, HostFaultKind::Alignment, &platform),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
         assert_eq!(words[0], branch);
         assert_eq!(words[1], relaxed);
         assert_eq!(words[2], aarch64_asm::enc::dmb(0x9));
-        assert_eq!(site.cold_pc(), Some(entry + 4));
+        assert_eq!(site.cold_pc(layout), Some(entry + 4));
         assert_eq!(
-            site.resolve(TsoRole::Cold, HostFaultKind::Access, &platform),
+            site.resolve(layout, TsoRole::Cold, HostFaultKind::Access, &platform),
             FaultAction::Recover { state_pc: entry }
         );
         assert_eq!(
-            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
+            site.resolve(layout, TsoRole::Hot, HostFaultKind::Alignment, &platform),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
     }
@@ -245,22 +260,22 @@ mod tests {
         let platform = platform();
 
         assert_eq!(
-            site.resolve(TsoRole::Hot, HostFaultKind::Access, &platform),
+            site.resolve(layout, TsoRole::Hot, HostFaultKind::Access, &platform),
             FaultAction::Recover { state_pc: entry }
         );
         assert_eq!(words, [0; 5]);
         assert_eq!(
-            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
+            site.resolve(layout, TsoRole::Hot, HostFaultKind::Alignment, &platform),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
 
         assert_eq!(words[0], branch);
         assert_eq!(
-            site.resolve(TsoRole::Cold, HostFaultKind::Alignment, &platform),
+            site.resolve(layout, TsoRole::Cold, HostFaultKind::Alignment, &platform),
             FaultAction::Recover { state_pc: entry }
         );
         assert_eq!(
-            site.resolve(TsoRole::Hot, HostFaultKind::Alignment, &platform),
+            site.resolve(layout, TsoRole::Hot, HostFaultKind::Alignment, &platform),
             FaultAction::Redirect { host_pc: entry + 4 }
         );
     }
