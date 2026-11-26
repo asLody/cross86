@@ -110,25 +110,22 @@ fn sync_icache_range(start_addr: usize, end_addr: usize) {
         daddr = daddr.saturating_add(geometry.dcache_line);
     }
     unsafe {
-        // SAFETY: completes/orders the code writes before icache invalidation.
         asm!("dsb ish", options(nostack, preserves_flags));
     }
 
-    // CTR_EL0.DIC: instruction fetch is fully coherent and the invalidate
-    // loop can be skipped as well; the trailing dsb+isb stay either way.
     if !geometry.dic {
         let mut iaddr = align_down(start_addr, geometry.icache_line);
         while iaddr < end_addr {
             unsafe {
-                // SAFETY: invalidates icache lines covering the published range.
                 asm!("ic ivau, {addr}", addr = in(reg) iaddr, options(nostack, preserves_flags));
             }
             iaddr = iaddr.saturating_add(geometry.icache_line);
         }
+        unsafe {
+            asm!("dsb ish", options(nostack, preserves_flags));
+        }
     }
     unsafe {
-        // SAFETY: serializes visibility of freshly published instructions.
-        asm!("dsb ish", options(nostack, preserves_flags));
         asm!("isb", options(nostack, preserves_flags));
     }
 }

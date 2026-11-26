@@ -860,3 +860,44 @@ fn invalidate_all_clears_units() {
     assert!(cache.lookup(sample_key(0x7000)).is_none());
     assert!(cache.lookup(sample_key(0x8000)).is_none());
 }
+
+#[test]
+fn direct_link_filter_grows_without_false_negatives() {
+    let cache = BlockCache::default();
+    let domain = sample_key(0x10_0000).domain;
+    let total = 25_000_u64;
+    for i in 0..total {
+        let start = 0x10_0000 + i * 16;
+        let mut block = sample_block(i + 1, start, start + 8);
+        block.direct_link_valid = true;
+        let unit = sample_unit(block, &[]);
+        let _ = cache.publish_unit(domain, unit);
+    }
+    assert!(cache.direct_link_filter.active_table().tier >= 1);
+    for i in 0..total {
+        let start = 0x10_0000 + i * 16;
+        let key = CacheKey {
+            guest_rip: start,
+            domain,
+        };
+        assert!(cache.direct_link_filter.may_contain_key(key));
+        assert!(cache.may_have_direct_link_in_range(domain, start, start + 8));
+        assert!(cache.has_direct_link_target_hint(key));
+    }
+    let mut false_positives = 0_usize;
+    for i in 0..2_000_u64 {
+        let miss = 0x8000_0000 + i * 64;
+        if cache.direct_link_filter.may_contain_key(CacheKey {
+            guest_rip: miss,
+            domain,
+        }) {
+            false_positives += 1;
+        }
+    }
+    assert!(false_positives < 40);
+    let _ = cache.invalidate_all_with(|_| {});
+    assert!(!cache.direct_link_filter.may_contain_key(CacheKey {
+        guest_rip: 0x10_0000,
+        domain,
+    }));
+}

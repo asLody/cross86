@@ -1,7 +1,7 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 #[cfg(test)]
 extern crate std;
@@ -11,7 +11,7 @@ use spin::RwLock;
 
 use crate::backend::{CacheDomain, ExecutableRange};
 use crate::block::{CompiledBlock, CompiledUnit, EntryQuality, GuestRange};
-use crate::sync::{SpinMutex, SpinMutexGuard};
+use crate::sync::{ParkingMutex, ParkingMutexGuard, SpinMutex};
 
 mod coverage;
 mod gate;
@@ -27,33 +27,107 @@ const DEFAULT_SHARD_COUNT: usize = 64;
 const MAX_SHARD_COUNT: usize = 1 << 16;
 const COMPILE_GATE_COUNT: usize = 1024;
 const DIRECT_LINK_LINE_SHIFT: u32 = 6;
-const DIRECT_LINK_LINE_WORDS: usize = 1024;
-const DIRECT_LINK_LINE_BITS: usize = DIRECT_LINK_LINE_WORDS * 64;
 const DIRECT_LINK_LINE_MAX_SPAN: u64 = 8;
-const DIRECT_LINK_KEY_WORDS: usize = 2048;
-const DIRECT_LINK_KEY_BITS: usize = DIRECT_LINK_KEY_WORDS * 64;
+const DIRECT_LINK_TIERS: [(usize, usize, usize); 4] = [
+    (1024, 2048, 24_576),
+    (16_384, 32_768, 131_072),
+    (131_072, 262_144, 524_288),
+    (524_288, 1_048_576, usize::MAX),
+];
 
-const _: () = assert!(COMPILE_GATE_COUNT.is_power_of_two());
-const _: () = assert!(DIRECT_LINK_LINE_BITS.is_power_of_two());
-const _: () = assert!(DIRECT_LINK_KEY_BITS.is_power_of_two());
+const _: () = {
+    assert!(COMPILE_GATE_COUNT.is_power_of_two());
+    let mut i = 0;
+    while i < DIRECT_LINK_TIERS.len() {
+        assert!(DIRECT_LINK_TIERS[i].0.is_power_of_two());
+        assert!(DIRECT_LINK_TIERS[i].1.is_power_of_two());
+        i += 1;
+    }
+};
+
+#[derive(Debug)]
+struct DirectLinkTable {
+    line_bits: Box<[AtomicU64]>,
+    key_bits: Box<[AtomicU64]>,
+    line_word_mask: usize,
+    key_word_mask: usize,
+    tier: usize,
+}
+
+impl DirectLinkTable {
+    fn new(tier: usize) -> Self {
+        let (line_words, key_words, _) = DIRECT_LINK_TIERS[tier];
+        Self {
+            line_bits: (0..line_words)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            key_bits: (0..key_words)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            line_word_mask: line_words - 1,
+            key_word_mask: key_words - 1,
+            tier,
+        }
+    }
+
+    #[inline]
+    fn insert_unsync(&mut self, key: CacheKey) {
+        let dh = DirectLinkFilter::domain_hash(key.domain);
+        let (lw, lm) =
+            DirectLinkFilter::slot(dh, key.guest_rip >> DIRECT_LINK_LINE_SHIFT, self.line_word_mask);
+        let (kw, km) = DirectLinkFilter::slot(dh, key.guest_rip, self.key_word_mask);
+        *self.line_bits[lw].get_mut() |= lm;
+        *self.key_bits[kw].get_mut() |= km;
+    }
+
+    #[inline]
+    fn insert(&self, key: CacheKey) {
+        let dh = DirectLinkFilter::domain_hash(key.domain);
+        let (lw, lm) =
+            DirectLinkFilter::slot(dh, key.guest_rip >> DIRECT_LINK_LINE_SHIFT, self.line_word_mask);
+        let (kw, km) = DirectLinkFilter::slot(dh, key.guest_rip, self.key_word_mask);
+        self.line_bits[lw].fetch_or(lm, AtomicOrdering::Relaxed);
+        self.key_bits[kw].fetch_or(km, AtomicOrdering::Relaxed);
+    }
+}
 
 #[derive(Debug)]
 struct DirectLinkFilter {
-    line_bits: Box<[AtomicU64]>,
-    key_bits: Box<[AtomicU64]>,
+    active: AtomicPtr<DirectLinkTable>,
+    entry_count: AtomicUsize,
+    grow_threshold: AtomicUsize,
+    retired: SpinMutex<Vec<*mut DirectLinkTable>>,
+}
+
+unsafe impl Send for DirectLinkFilter {}
+unsafe impl Sync for DirectLinkFilter {}
+
+impl Drop for DirectLinkFilter {
+    fn drop(&mut self) {
+        let active = *self.active.get_mut();
+        if !active.is_null() {
+            unsafe {
+                drop(Box::from_raw(active));
+            }
+        }
+        for ptr in self.retired.lock().drain(..) {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
 }
 
 impl Default for DirectLinkFilter {
     fn default() -> Self {
+        let table = Box::new(DirectLinkTable::new(0));
         Self {
-            line_bits: (0..DIRECT_LINK_LINE_WORDS)
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            key_bits: (0..DIRECT_LINK_KEY_WORDS)
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            active: AtomicPtr::new(Box::into_raw(table)),
+            entry_count: AtomicUsize::new(0),
+            grow_threshold: AtomicUsize::new(DIRECT_LINK_TIERS[0].2),
+            retired: SpinMutex::new(Vec::new()),
         }
     }
 }
@@ -78,39 +152,88 @@ impl DirectLinkFilter {
     }
 
     #[inline]
-    const fn line_slot(domain_hash: u64, line: u64) -> (usize, u64) {
-        let idx = (Self::mix(domain_hash ^ line) as usize) & (DIRECT_LINK_LINE_BITS - 1);
-        (idx >> 6, 1_u64 << (idx & 63))
+    const fn slot(domain_hash: u64, value: u64, word_mask: usize) -> (usize, u64) {
+        let mixed = Self::mix(domain_hash ^ value);
+        let word = (mixed as usize) & word_mask;
+        let b0 = ((mixed >> 32) as u32) & 63;
+        let b1 = ((mixed >> 38) as u32) & 63;
+        (word, (1_u64 << b0) | (1_u64 << b1))
     }
 
     #[inline]
-    const fn key_slot(domain_hash: u64, guest_rip: u64) -> (usize, u64) {
-        let idx = (Self::mix(domain_hash ^ guest_rip) as usize) & (DIRECT_LINK_KEY_BITS - 1);
-        (idx >> 6, 1_u64 << (idx & 63))
+    fn active_table(&self) -> &DirectLinkTable {
+        unsafe { &*self.active.load(AtomicOrdering::Acquire) }
     }
 
     #[inline]
     fn insert(&self, key: CacheKey) {
-        let dh = Self::domain_hash(key.domain);
-        let (lw, lb) = Self::line_slot(dh, key.guest_rip >> DIRECT_LINK_LINE_SHIFT);
-        let (kw, kb) = Self::key_slot(dh, key.guest_rip);
-        self.line_bits[lw].fetch_or(lb, AtomicOrdering::Release);
-        self.key_bits[kw].fetch_or(kb, AtomicOrdering::Release);
+        self.active_table().insert(key);
+    }
+
+    fn maybe_grow<I>(&self, added: usize, keys: impl FnOnce() -> I) -> bool
+    where
+        I: Iterator<Item = CacheKey>,
+    {
+        if added == 0 {
+            return false;
+        }
+        let next_count = self
+            .entry_count
+            .load(AtomicOrdering::Relaxed)
+            .saturating_add(added);
+        self.entry_count.store(next_count, AtomicOrdering::Relaxed);
+        if next_count < self.grow_threshold.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        self.grow_cold(keys)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_cold<I>(&self, keys: impl FnOnce() -> I) -> bool
+    where
+        I: Iterator<Item = CacheKey>,
+    {
+        let current_ptr = self.active.load(AtomicOrdering::Relaxed);
+        let current_tier = unsafe { (*current_ptr).tier };
+        let next_tier = current_tier + 1;
+        if next_tier >= DIRECT_LINK_TIERS.len() {
+            self.grow_threshold
+                .store(usize::MAX, AtomicOrdering::Relaxed);
+            return false;
+        }
+        let mut table = Box::new(DirectLinkTable::new(next_tier));
+        let mut rebuilt = 0_usize;
+        for key in keys() {
+            table.insert_unsync(key);
+            rebuilt += 1;
+        }
+        let next_threshold = DIRECT_LINK_TIERS[next_tier].2;
+        let new_ptr = Box::into_raw(table);
+        let old_ptr = self.active.swap(new_ptr, AtomicOrdering::Release);
+        self.retired.lock().push(old_ptr);
+        self.entry_count.store(rebuilt, AtomicOrdering::Relaxed);
+        self.grow_threshold
+            .store(next_threshold, AtomicOrdering::Relaxed);
+        true
     }
 
     fn clear(&self) {
-        for word in &self.line_bits {
-            word.store(0, AtomicOrdering::Release);
+        let table = self.active_table();
+        for word in &table.line_bits {
+            word.store(0, AtomicOrdering::Relaxed);
         }
-        for word in &self.key_bits {
-            word.store(0, AtomicOrdering::Release);
+        for word in &table.key_bits {
+            word.store(0, AtomicOrdering::Relaxed);
         }
+        self.entry_count.store(0, AtomicOrdering::Relaxed);
     }
 
     #[inline]
     fn may_contain_key(&self, key: CacheKey) -> bool {
-        let (kw, kb) = Self::key_slot(Self::domain_hash(key.domain), key.guest_rip);
-        self.key_bits[kw].load(AtomicOrdering::Acquire) & kb != 0
+        let table = self.active_table();
+        let (kw, km) = Self::slot(Self::domain_hash(key.domain), key.guest_rip, table.key_word_mask);
+        table.key_bits[kw].load(AtomicOrdering::Relaxed) & km == km
     }
 
     #[inline]
@@ -123,11 +246,12 @@ impl DirectLinkFilter {
         if last_line - first_line >= DIRECT_LINK_LINE_MAX_SPAN {
             return true;
         }
+        let table = self.active_table();
         let dh = Self::domain_hash(domain);
         let mut line = first_line;
         loop {
-            let (lw, lb) = Self::line_slot(dh, line);
-            if self.line_bits[lw].load(AtomicOrdering::Acquire) & lb != 0 {
+            let (lw, lm) = Self::slot(dh, line, table.line_word_mask);
+            if table.line_bits[lw].load(AtomicOrdering::Relaxed) & lm == lm {
                 return true;
             }
             if line == last_line {
@@ -141,7 +265,7 @@ impl DirectLinkFilter {
 #[derive(Debug)]
 #[repr(align(64))]
 struct CompileGate {
-    lock: SpinMutex<()>,
+    lock: ParkingMutex<()>,
     sequence: AtomicUsize,
 }
 
@@ -149,14 +273,14 @@ impl CompileGate {
     #[inline]
     const fn new() -> Self {
         Self {
-            lock: SpinMutex::new(()),
+            lock: ParkingMutex::new(()),
             sequence: AtomicUsize::new(0),
         }
     }
 }
 
 pub(crate) struct CompileGateGuard<'a> {
-    _guard: SpinMutexGuard<'a, ()>,
+    _guard: ParkingMutexGuard<'a, ()>,
     sequence: &'a AtomicUsize,
 }
 
@@ -378,7 +502,7 @@ pub struct PublishUnitResult {
 #[derive(Debug)]
 pub struct BlockCache {
     invalidation_lock: CacheInvalidationLock,
-    publish_lock: SpinMutex<()>,
+    publish_lock: ParkingMutex<()>,
     compile_gates: Box<[CompileGate]>,
     shards: Vec<CacheShardSlot>,
     shard_mask: usize,
@@ -421,7 +545,7 @@ impl BlockCache {
             .into_boxed_slice();
         Self {
             invalidation_lock: CacheInvalidationLock::default(),
-            publish_lock: SpinMutex::new(()),
+            publish_lock: ParkingMutex::new(()),
             compile_gates,
             shards,
             shard_mask: shard_count - 1,
@@ -740,6 +864,24 @@ impl BlockCache {
             unreachable!("published unit record must exist");
         };
         self.insert_cover_records_for_unit(domain, &record.unit);
+        let new_direct_links = entries
+            .as_ref()
+            .iter()
+            .filter(|entry| entry.is_direct_link_target())
+            .count();
+        let rebuilt_filter = self.direct_link_filter.maybe_grow(new_direct_links, || {
+            units.iter().flat_map(|(&key, record)| {
+                record
+                    .unit
+                    .primary_entries()
+                    .iter()
+                    .filter(|entry| entry.is_direct_link_target())
+                    .map(move |entry| CacheKey {
+                        guest_rip: entry.guest_start,
+                        domain: key.domain,
+                    })
+            })
+        });
         drop(units);
         drop(order);
 
@@ -748,7 +890,7 @@ impl BlockCache {
                 guest_rip: entry.guest_start,
                 domain,
             };
-            if entry.is_direct_link_target() {
+            if !rebuilt_filter && entry.is_direct_link_target() {
                 self.direct_link_filter.insert(key);
             }
             let slot = &self.shards[self.shard_index(key)];
