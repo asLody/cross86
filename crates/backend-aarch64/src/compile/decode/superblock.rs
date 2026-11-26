@@ -378,6 +378,7 @@ struct SuperBlockDecoder<'source, 'instructions, 'code> {
     instruction_count: usize,
     inline_count: usize,
     sparse_direct_branches: usize,
+    min_non_legacy_ip: u64,
     cut_at_budget: bool,
 }
 
@@ -419,6 +420,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
             instruction_count: 0,
             inline_count: 0,
             sparse_direct_branches: 0,
+            min_non_legacy_ip: u64::MAX,
             cut_at_budget: false,
         }
     }
@@ -521,8 +523,11 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     },
                 };
 
-                let block = match step {
-                    Ok(BlockStep::Complete(block)) => block,
+                let (block, block_min_non_legacy_ip) = match step {
+                    Ok(BlockStep::Complete {
+                        block,
+                        min_non_legacy_ip,
+                    }) => (block, min_non_legacy_ip),
                     Ok(BlockStep::NeedWindow {
                         partial: next,
                         required,
@@ -562,11 +567,17 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     Err(error) => return Err(error),
                 };
 
-                if !block.is_supported(
-                    &self.instructions,
-                    crate::compile::guest_mode(self.request.guest_mode),
-                ) && guest_rip != self.request.guest_rip
-                {
+                debug_assert_eq!(
+                    block.is_supported(),
+                    block
+                        .instructions(self.instructions)
+                        .iter()
+                        .all(|instruction| x86_lifter::supports_in_mode(
+                            crate::compile::guest_mode(self.request.guest_mode),
+                            instruction,
+                        ))
+                );
+                if guest_rip != self.request.guest_rip && !block.is_supported() {
                     self.instructions.truncate(instruction_start);
                     if let Some(cs) = code_start {
                         self.code.truncate(cs);
@@ -578,6 +589,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                 if guest_rip == self.request.guest_rip {
                     self.primary_range = self.block_decoder.cached_range();
                 }
+                self.min_non_legacy_ip = self.min_non_legacy_ip.min(block_min_non_legacy_ip);
                 self.instruction_count += block.instructions(&self.instructions).len();
                 self.blocks.insert(insert_idx, block);
                 if self.blocks[insert_idx].stop() == DecodeStop::Budget {
@@ -601,21 +613,30 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
             self.cut_at_budget = true;
         }
         debug_assert!(self.blocks.is_sorted_by_key(DecodedBlock::start));
+        debug_assert_eq!(
+            self.min_non_legacy_ip,
+            self.instructions
+                .iter()
+                .filter(|instruction| instruction.encoding() != EncodingKind::Legacy)
+                .map(Instruction::ip)
+                .min()
+                .unwrap_or(u64::MAX)
+        );
         if self.request.code_validation == CodeValidation::None {
             for block in &self.blocks {
                 let Some(last) = block.instructions(&self.instructions).last() else {
                     continue;
                 };
+                if last.flow_control() != FlowControl::ConditionalBranch {
+                    continue;
+                }
                 let target = last.near_branch_target();
-                if last.flow_control() == FlowControl::ConditionalBranch
-                    && target < last.next_ip()
+                if target < last.next_ip()
+                    && target <= self.min_non_legacy_ip
                     && self
                         .blocks
                         .binary_search_by_key(&target, DecodedBlock::start)
                         .is_ok()
-                    && !self.instructions.iter().any(|instruction| {
-                        instruction.ip() < target && instruction.encoding() != EncodingKind::Legacy
-                    })
                 {
                     self.entrypoints.insert(target);
                 }
@@ -839,6 +860,11 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         if max_end.saturating_sub(min_start) > MAX_INLINED_UNIT_SPAN {
             self.instructions.truncate(inst_range.start);
             return false;
+        }
+        for instruction in &self.instructions[inst_range.clone()] {
+            if instruction.encoding() != EncodingKind::Legacy {
+                self.min_non_legacy_ip = self.min_non_legacy_ip.min(instruction.ip());
+            }
         }
         let callee_len = inst_range.len();
         let callee_index = self.inlined_callees.len();

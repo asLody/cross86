@@ -3,8 +3,8 @@ use core::ops::Range;
 
 use aarch64_ir::MemoryOrder;
 use iced_x86::{
-    Code, Decoder, DecoderError, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
-    OpAccess,
+    Code, Decoder, DecoderError, DecoderOptions, EncodingKind, FlowControl, Instruction,
+    InstructionInfoFactory, OpAccess,
 };
 use runtime::compile::CodeSource;
 use runtime::frontend::GuestMode;
@@ -39,6 +39,7 @@ pub(super) struct DecodedBlock {
     code: Option<Range<usize>>,
     inlined_call: u32,
     stop: DecodeStop,
+    supported: bool,
 }
 
 impl DecodedBlock {
@@ -89,27 +90,27 @@ impl DecodedBlock {
         instructions: &'a [Instruction],
         guest_rip: u64,
     ) -> Option<&'a Instruction> {
-        self.instructions(instructions)
+        let slice = self.instructions(instructions);
+        if let Some(last) = slice.last()
+            && last.ip() == guest_rip
+        {
+            return Some(last);
+        }
+        slice
             .binary_search_by_key(&guest_rip, Instruction::ip)
             .ok()
-            .map(|index| &self.instructions(instructions)[index])
+            .map(|index| &slice[index])
     }
 
-    pub(super) fn is_supported(
-        &self,
-        instructions: &[Instruction],
-        mode: aarch64_ir::GuestMode,
-    ) -> bool {
-        self.instructions(instructions)
-            .iter()
-            .all(|instruction| x86_lifter::supports_in_mode(mode, instruction))
+    pub(super) const fn is_supported(&self) -> bool {
+        self.supported
     }
 
     pub(super) fn split(&mut self, instructions: &[Instruction], guest_rip: u64) -> Option<Self> {
         let index = self
             .instructions(instructions)
-            .iter()
-            .position(|instruction| instruction.ip() == guest_rip)?;
+            .binary_search_by_key(&guest_rip, Instruction::ip)
+            .ok()?;
         if index == 0 {
             return None;
         }
@@ -136,6 +137,7 @@ impl DecodedBlock {
             stop,
             code,
             inlined_call,
+            supported: true,
         })
     }
 }
@@ -154,6 +156,8 @@ pub(super) struct PartialBlock {
     pub(super) byte_budget: usize,
     pub(super) available: usize,
     pub(super) decoder_has_more: bool,
+    pub(super) first_supported: bool,
+    pub(super) min_non_legacy_ip: u64,
 }
 
 impl PartialBlock {
@@ -171,7 +175,10 @@ impl PartialBlock {
 }
 
 pub(super) enum BlockStep {
-    Complete(DecodedBlock),
+    Complete {
+        block: DecodedBlock,
+        min_non_legacy_ip: u64,
+    },
     NeedWindow {
         partial: PartialBlock,
         required: usize,
@@ -266,6 +273,8 @@ impl<'source> BlockDecoder<'source> {
             byte_budget,
             available,
             decoder_has_more: false,
+            first_supported: true,
+            min_non_legacy_ip: u64::MAX,
         })
     }
 
@@ -396,6 +405,12 @@ impl<'source> BlockDecoder<'source> {
                     });
                 }
                 let writes_memory = state.validate_code && writes_memory(&instruction);
+                if instructions.len() == state.instruction_start {
+                    state.first_supported = info.supported;
+                }
+                if instruction.encoding() != EncodingKind::Legacy {
+                    state.min_non_legacy_ip = state.min_non_legacy_ip.min(instruction.ip());
+                }
                 instructions.push(instruction);
                 if control || semantic || writes_memory {
                     stop = Some(if control {
@@ -429,17 +444,21 @@ impl<'source> BlockDecoder<'source> {
             }
         });
 
-        Ok(BlockStep::Complete(DecodedBlock {
-            instructions: state.instruction_start..instructions.len(),
-            start: state.guest_rip,
-            end: instructions
-                .last()
-                .map(Instruction::next_ip)
-                .unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
-            stop,
-            code: state.code_start.map(|start| start..code.len()),
-            inlined_call: NO_INLINED_CALL,
-        }))
+        Ok(BlockStep::Complete {
+            block: DecodedBlock {
+                instructions: state.instruction_start..instructions.len(),
+                start: state.guest_rip,
+                end: instructions
+                    .last()
+                    .map(Instruction::next_ip)
+                    .unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
+                stop,
+                code: state.code_start.map(|start| start..code.len()),
+                inlined_call: NO_INLINED_CALL,
+                supported: state.first_supported,
+            },
+            min_non_legacy_ip: state.min_non_legacy_ip,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -933,6 +952,7 @@ mod tests {
             stop: DecodeStop::Control,
             code: Some(0..bytes.len()),
             inlined_call: NO_INLINED_CALL,
+            supported: true,
         };
 
         let tail = head
@@ -958,6 +978,7 @@ mod tests {
             stop: DecodeStop::Control,
             code: None,
             inlined_call: 3,
+            supported: true,
         };
 
         let tail = head

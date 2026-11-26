@@ -90,6 +90,7 @@ impl CoverageIndex {
         const { assert!(PAGE_LIMIT != 0) };
         let page = cover_page(guest_rip);
         if check_interior_region
+            && !self.interior_regions.is_empty()
             && self
                 .interior_regions
                 .get(&interior_region_key(guest_rip))
@@ -109,6 +110,9 @@ impl CoverageIndex {
                 })
         {
             return (EntryCompilePressure::None, true);
+        }
+        if self.pages.is_empty() {
+            return (EntryCompilePressure::None, false);
         }
         let Some(records) = self.pages.get(&page) else {
             return (EntryCompilePressure::None, false);

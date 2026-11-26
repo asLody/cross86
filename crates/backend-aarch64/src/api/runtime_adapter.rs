@@ -137,9 +137,7 @@ impl Backend for Aarch64Backend {
     }
 
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {
-        self.ctx
-            .links()
-            .publish(entry_addr, output.pending_links.clone());
+        self.ctx.links().publish(entry_addr, &output.pending_links);
         if let Some(observer) = &self.observer {
             observer.published(output, entry_addr);
         }

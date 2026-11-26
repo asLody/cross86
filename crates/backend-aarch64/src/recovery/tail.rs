@@ -6,8 +6,8 @@
 //! unit's offsets fit 16 bits, and flag recipes, which mostly recur across
 //! units, are stored once in a process-wide pool that tails index.
 
-use alloc::{boxed::Box, vec, vec::Vec};
-use core::mem::{align_of, size_of};
+use alloc::{boxed::Box, vec::Vec};
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -474,8 +474,8 @@ impl FlagRecipePool {
             let slot = self.chunks.get(index / POOL_CHUNK_LEN)?;
             let mut chunk = slot.load(Ordering::Relaxed);
             if chunk.is_null() {
-                let storage: Box<[CompiledFlags]> =
-                    vec![*recipe; POOL_CHUNK_LEN].into_boxed_slice();
+                let storage: Box<[MaybeUninit<CompiledFlags>]> =
+                    Box::new_uninit_slice(POOL_CHUNK_LEN);
                 chunk = Box::into_raw(storage).cast::<CompiledFlags>();
                 slot.store(chunk, Ordering::Release);
             }
@@ -488,7 +488,8 @@ impl FlagRecipePool {
     }
 }
 
-const CHUNK_WORDS: usize = 128 * 1024;
+const INITIAL_CHUNK_WORDS: usize = 4 * 1024;
+const MAX_CHUNK_WORDS: usize = 128 * 1024;
 
 #[derive(Debug, Default)]
 struct TailScratch {
@@ -498,28 +499,69 @@ struct TailScratch {
     flag_ids: Vec<u32>,
 }
 
+#[derive(Debug)]
+struct TailChunk {
+    ptr: NonNull<MaybeUninit<u64>>,
+    len: usize,
+}
+
+unsafe impl Send for TailChunk {}
+unsafe impl Sync for TailChunk {}
+
+impl TailChunk {
+    fn new(words: usize) -> Option<Self> {
+        let storage: Box<[MaybeUninit<u64>]> = Box::new_uninit_slice(words);
+        let ptr = NonNull::new(Box::into_raw(storage).cast::<MaybeUninit<u64>>())?;
+        Some(Self { ptr, len: words })
+    }
+
+    fn ptr_at(&self, word_offset: usize) -> NonNull<u8> {
+        debug_assert!(word_offset <= self.len);
+        unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(word_offset).cast()) }
+    }
+}
+
+impl Drop for TailChunk {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                self.ptr.as_ptr(),
+                self.len,
+            )));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TailArena {
-    chunks: Vec<Box<[u64]>>,
+    chunks: Vec<TailChunk>,
     used_words: usize,
-    large: Vec<Box<[u64]>>,
+    chunk_words: usize,
+    large: Vec<TailChunk>,
     scratch: TailScratch,
 }
 
 impl TailArena {
     fn allocate(&mut self, bytes: usize) -> Option<NonNull<u8>> {
         let words = bytes.div_ceil(size_of::<u64>()).max(1);
-        if words > CHUNK_WORDS {
-            self.large.push(vec![0; words].into_boxed_slice());
-            return NonNull::new(self.large.last_mut()?.as_mut_ptr().cast());
+        if words > MAX_CHUNK_WORDS {
+            self.large.push(TailChunk::new(words)?);
+            return Some(self.large.last()?.ptr_at(0));
         }
-        if self.chunks.is_empty() || self.used_words + words > CHUNK_WORDS {
-            self.chunks.push(vec![0; CHUNK_WORDS].into_boxed_slice());
+        if self.chunks.is_empty() || self.used_words + words > self.chunk_words {
+            let next_words = if self.chunk_words == 0 {
+                INITIAL_CHUNK_WORDS
+            } else {
+                (self.chunk_words * 2).min(MAX_CHUNK_WORDS)
+            }
+            .max(words);
+            self.chunks.push(TailChunk::new(next_words)?);
+            self.chunk_words = next_words;
             self.used_words = 0;
         }
-        let chunk = self.chunks.last_mut()?;
+        let chunk = self.chunks.last()?;
         let start = self.used_words;
         self.used_words += words;
-        NonNull::new(chunk[start..].as_mut_ptr().cast())
+        Some(chunk.ptr_at(start))
     }
 }

@@ -105,33 +105,38 @@ impl ExceptionTable {
         let Some(recovery) = RecoveryBlock::new(host_entry, tail) else {
             return Some(published);
         };
-        let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
-        for patch in tso_patches.iter().cloned() {
-            let Some(site) = TsoSite::new(host_entry, patch) else {
-                continue;
-            };
-            if recovery.lookup(site.hot_pc()).is_some() {
-                sites.push(ExceptionSite::Tso(site));
-            } else {
-                debug_assert!(
-                    false,
-                    "every TSO fixup must describe a faultable instruction"
-                );
+        let sites = if tso_patches.is_empty() && atomic_slow_paths.is_empty() {
+            Box::default()
+        } else {
+            let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
+            for patch in tso_patches.iter().cloned() {
+                let Some(site) = TsoSite::new(host_entry, patch) else {
+                    continue;
+                };
+                if recovery.lookup(site.hot_pc()).is_some() {
+                    sites.push(ExceptionSite::Tso(site));
+                } else {
+                    debug_assert!(
+                        false,
+                        "every TSO fixup must describe a faultable instruction"
+                    );
+                }
             }
-        }
-        for slow_path in atomic_slow_paths.iter().cloned() {
-            let Some(site) = AtomicSite::new(host_entry, slow_path) else {
-                continue;
-            };
-            if recovery.lookup(site.fault_pc()).is_some() {
-                sites.push(ExceptionSite::Atomic(site));
-            } else {
-                debug_assert!(
-                    false,
-                    "every atomic slow path must describe a faultable instruction"
-                );
+            for slow_path in atomic_slow_paths.iter().cloned() {
+                let Some(site) = AtomicSite::new(host_entry, slow_path) else {
+                    continue;
+                };
+                if recovery.lookup(site.fault_pc()).is_some() {
+                    sites.push(ExceptionSite::Atomic(site));
+                } else {
+                    debug_assert!(
+                        false,
+                        "every atomic slow path must describe a faultable instruction"
+                    );
+                }
             }
-        }
+            sites.into_boxed_slice()
+        };
 
         let first_page = recovery.host_start() >> PAGE_SHIFT;
         let last_page = recovery.host_end().saturating_sub(1) >> PAGE_SHIFT;
@@ -140,10 +145,7 @@ impl ExceptionTable {
             return Some(published);
         }
 
-        let block = PublishedBlock {
-            recovery,
-            sites: sites.into_boxed_slice(),
-        };
+        let block = PublishedBlock { recovery, sites };
 
         let block_ptr = {
             let block = owned.blocks.push(block);
@@ -155,16 +157,9 @@ impl ExceptionTable {
             let bucket = &self.buckets[bucket(page << PAGE_SHIFT)];
             let entry = owned.pages.push(PageEntry::new(block_ptr));
             let entry_ptr = entry as *mut PageEntry;
-            loop {
-                let head = bucket.load(Ordering::Acquire);
-                entry.bucket_next.store(head, Ordering::Relaxed);
-                if bucket
-                    .compare_exchange(head, entry_ptr, Ordering::Release, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    break;
-                }
-            }
+            let head = bucket.load(Ordering::Relaxed);
+            entry.bucket_next.store(head, Ordering::Relaxed);
+            bucket.store(entry_ptr, Ordering::Release);
         }
         Some(published)
     }

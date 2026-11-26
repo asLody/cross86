@@ -196,7 +196,7 @@ impl LinkIndex {
         }
     }
 
-    pub(crate) fn publish(&self, entry: u64, pending: alloc::vec::Vec<PendingLink>) {
+    pub(crate) fn publish(&self, entry: u64, pending: &[PendingLink]) {
         if pending.is_empty() {
             return;
         }
@@ -469,7 +469,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            alloc::vec![PendingLink {
+            &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
@@ -525,7 +525,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            alloc::vec![PendingLink {
+            &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
@@ -563,7 +563,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            alloc::vec![PendingLink {
+            &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
@@ -608,7 +608,7 @@ mod tests {
             let source_addr = source.as_mut_ptr() as u64;
             index.publish(
                 source_addr,
-                alloc::vec![PendingLink {
+                &[PendingLink {
                     site_offset: 0,
                     veneer_offset: 0,
                     fallback_word: fallback,
@@ -655,7 +655,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            alloc::vec![PendingLink {
+            &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 0,
                 fallback_word: fallback,
@@ -720,7 +720,7 @@ mod tests {
         let index = LinkIndex::new(platform());
         index.publish(
             source_addr,
-            alloc::vec![PendingLink {
+            &[PendingLink {
                 site_offset: 0,
                 veneer_offset: 16,
                 fallback_word: fallback,
