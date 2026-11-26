@@ -119,7 +119,17 @@ pub fn lift_pooled_timed(
     let mut predecessor_counts = pool.take_shorts();
     predecessor_counts.resize(blocks.len(), 0);
     fill_predecessor_counts(cfg.flows(), &mut predecessor_counts);
-    let mut entry_flags = vec![None; blocks.len()];
+    let mut entry_flags_inline = [None; 32];
+    let mut entry_flags_heap = if blocks.len() > entry_flags_inline.len() {
+        vec![None; blocks.len()]
+    } else {
+        alloc::vec::Vec::new()
+    };
+    let entry_flags: &mut [Option<FlagState>] = if blocks.len() > entry_flags_inline.len() {
+        &mut entry_flags_heap
+    } else {
+        &mut entry_flags_inline[..blocks.len()]
+    };
     let mut entry_ymm_zero = pool.take_shorts();
     entry_ymm_zero.resize(blocks.len(), 0);
 
@@ -260,7 +270,7 @@ pub fn lift_pooled_timed(
                 blocks,
                 &body_blocks,
                 &predecessor_counts,
-                &mut entry_flags,
+                entry_flags,
                 &mut entry_ymm_zero,
             )?;
             continue;
@@ -288,7 +298,7 @@ pub fn lift_pooled_timed(
                     edge_flags,
                     blocks,
                     &predecessor_counts,
-                    &mut entry_flags,
+                    entry_flags,
                 );
                 propagate_ymm_zero(
                     block_index,
@@ -333,7 +343,7 @@ pub fn lift_pooled_timed(
                     edge_flags,
                     blocks,
                     &predecessor_counts,
-                    &mut entry_flags,
+                    entry_flags,
                 );
                 propagate_ymm_zero(
                     block_index,
@@ -352,7 +362,7 @@ pub fn lift_pooled_timed(
     }
     let body_at = read_counter(timer);
 
-    let ir = builder.finish()?;
+    let ir = builder.finish_pooled(pool)?;
     let finished_at = read_counter(timer);
     pool.give_flags(interrupt_blocks);
     pool.give_shorts(predecessor_counts);
@@ -570,13 +580,27 @@ fn lift_inlined_call<'a>(
     if options.deliver_pending_x87_exceptions && crate::support::delivers_pending_x87(callee_last) {
         let ret_options =
             options.with_memory_order(inlined.memory_order(callee_body_len, options.memory_order));
-        let mut ctx = LiftCtx::new(&mut block, state, callee_last, ret_source, mode, ret_options);
+        let mut ctx = LiftCtx::new(
+            &mut block,
+            state,
+            callee_last,
+            ret_source,
+            mode,
+            ret_options,
+        );
         ctx.x87_pending_exception()?;
     }
     let popped = {
         let ret_options =
             options.with_memory_order(inlined.memory_order(callee_body_len, options.memory_order));
-        let mut ctx = LiftCtx::new(&mut block, state, callee_last, ret_source, mode, ret_options);
+        let mut ctx = LiftCtx::new(
+            &mut block,
+            state,
+            callee_last,
+            ret_source,
+            mode,
+            ret_options,
+        );
         ctx.prepare_transfer(Transfer::Return)?
             .ok_or(LiftError::MissingTransferValue)?
     };

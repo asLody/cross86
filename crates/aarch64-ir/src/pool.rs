@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::builder::ExpressionIndexSlot;
 use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::superblock::Block;
@@ -24,6 +25,7 @@ macro_rules! pools {
         #[derive(Debug, Default)]
         pub struct BufferPool {
             $($field: RefCell<Vec<Vec<$ty>>>,)*
+            expression_slots: RefCell<Vec<(Vec<ExpressionIndexSlot>, u32)>>,
         }
 
         impl BufferPool {
@@ -42,9 +44,32 @@ macro_rules! pools {
                 }
             )*
 
+            #[must_use]
+            pub(crate) fn take_expression_slots(&self) -> (Vec<ExpressionIndexSlot>, u32) {
+                self.expression_slots
+                    .borrow_mut()
+                    .pop()
+                    .unwrap_or_else(|| (Vec::new(), 1))
+            }
+
+            pub(crate) fn give_expression_slots(
+                &self,
+                buffer: Vec<ExpressionIndexSlot>,
+                stamp: u32,
+            ) {
+                if buffer.is_empty() || !buffer.len().is_power_of_two() || stamp == 0 {
+                    return;
+                }
+                let mut buffers = self.expression_slots.borrow_mut();
+                if buffers.len() < BUFFER_POOL_LIMIT {
+                    buffers.push((buffer, stamp));
+                }
+            }
+
             /// Drops every pooled buffer.
             pub fn clear(&self) {
                 $(self.$field.borrow_mut().clear();)*
+                self.expression_slots.borrow_mut().clear();
             }
         }
     };

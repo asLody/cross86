@@ -1,14 +1,35 @@
-use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
 
-use crate::{ArenaId, BlockId, InstId, Opcode, SuperBlock, Type, ValueId};
+use crate::{ArenaId, BlockId, Opcode, SuperBlock, Type, ValueId};
 
 pub(super) const IMMEDIATE_CACHE_SLOTS: usize = 16;
 const INDEX_MIN_INSTRUCTIONS: usize = 64;
+const INDEX_INITIAL_CAPACITY: usize = 128;
 
 const EXTEND_CACHE_SLOTS: usize = 4;
 const EXPR_CACHE_SLOTS: usize = 8;
 
-#[derive(Default)]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ExpressionIndexSlot {
+    key: ExpressionKey,
+    value: ValueId,
+    stamp: u32,
+}
+
+impl ExpressionIndexSlot {
+    const EMPTY: Self = Self {
+        key: ExpressionKey {
+            opcode: 0,
+            ty: 0,
+            aux: 0,
+            operands: [None, None],
+        },
+        value: ValueId::from_raw(core::num::NonZeroU32::MIN),
+        stamp: 0,
+    };
+}
+
 pub(super) struct ExpressionCache {
     immediates: [Option<ImmediateEntry>; IMMEDIATE_CACHE_SLOTS],
     extends: [ExtendEntry; EXTEND_CACHE_SLOTS],
@@ -19,7 +40,51 @@ pub(super) struct ExpressionCache {
     extend_valid: u8,
     expr_valid: u8,
     recorded_mask: u8,
-    index: Option<BTreeMap<ExpressionKey, ValueId>>,
+    indexed: bool,
+    index_len: usize,
+    index_stamp: u32,
+    index_slots: Vec<ExpressionIndexSlot>,
+}
+
+impl Default for ExpressionCache {
+    fn default() -> Self {
+        Self::with_slots(Vec::new(), 1)
+    }
+}
+
+impl ExpressionCache {
+    pub(super) fn with_slots(index_slots: Vec<ExpressionIndexSlot>, index_stamp: u32) -> Self {
+        debug_assert!(index_slots.is_empty() || index_slots.len().is_power_of_two());
+        debug_assert!(index_stamp != 0);
+        Self {
+            immediates: [None; IMMEDIATE_CACHE_SLOTS],
+            extends: [ExtendEntry::default(); EXTEND_CACHE_SLOTS],
+            exprs: [ExprEntry::default(); EXPR_CACHE_SLOTS],
+            imm_bloom: 0,
+            expr_bloom: 0,
+            immediate_valid: 0,
+            extend_valid: 0,
+            expr_valid: 0,
+            recorded_mask: 0,
+            indexed: false,
+            index_len: 0,
+            index_stamp,
+            index_slots,
+        }
+    }
+
+    pub(super) fn into_slots(mut self) -> (Vec<ExpressionIndexSlot>, u32) {
+        if self.indexed {
+            self.index_stamp = self.index_stamp.wrapping_add(1);
+            if self.index_stamp == 0 {
+                self.index_stamp = 1;
+                for slot in &mut self.index_slots {
+                    slot.stamp = 0;
+                }
+            }
+        }
+        (self.index_slots, self.index_stamp)
+    }
 }
 
 const fn opcode_mask_bit(opcode: Opcode) -> u8 {
@@ -84,7 +149,7 @@ impl Default for ExprEntry {
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct ExpressionKey {
     opcode: u16,
     ty: u8,
@@ -108,6 +173,25 @@ impl ExpressionKey {
             operands: [operands.first().copied(), operands.get(1).copied()],
         })
     }
+
+    #[inline]
+    const fn hash(self) -> u64 {
+        let op0 = match self.operands[0] {
+            Some(v) => v.raw().get() as u64,
+            None => 0,
+        };
+        let op1 = match self.operands[1] {
+            Some(v) => v.raw().get() as u64,
+            None => 0,
+        };
+        let mut h = ((self.opcode as u64) << 8) | (self.ty as u64);
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ op0;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ op1;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ self.aux;
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
 }
 
 impl ExpressionCache {
@@ -124,14 +208,82 @@ impl ExpressionCache {
         self.imm_bloom = 0;
         self.expr_bloom = 0;
         self.recorded_mask = 0;
-        if self.index.is_some() {
-            self.index = None;
+        if self.indexed {
+            self.indexed = false;
+            self.index_len = 0;
+            self.index_stamp = self.index_stamp.wrapping_add(1);
+            if self.index_stamp == 0 {
+                self.index_stamp = 1;
+                for slot in &mut self.index_slots {
+                    slot.stamp = 0;
+                }
+            }
         }
     }
 
     #[cfg(test)]
     pub(super) fn is_indexed(&self) -> bool {
-        self.index.is_some()
+        self.indexed
+    }
+
+    fn index_insert(&mut self, key: ExpressionKey, value: ValueId) {
+        if self.index_slots.is_empty() {
+            self.index_slots
+                .resize(INDEX_INITIAL_CAPACITY, ExpressionIndexSlot::EMPTY);
+        } else if (self.index_len + 1) * 4 >= self.index_slots.len() * 3 {
+            let new_cap = self.index_slots.len() * 2;
+            let mut new_slots = vec![ExpressionIndexSlot::EMPTY; new_cap];
+            let new_mask = new_cap - 1;
+            let stamp = self.index_stamp;
+            for slot in &self.index_slots {
+                if slot.stamp != stamp {
+                    continue;
+                }
+                let mut pos = (slot.key.hash() as usize) & new_mask;
+                while new_slots[pos].stamp == stamp {
+                    pos = (pos + 1) & new_mask;
+                }
+                new_slots[pos] = *slot;
+            }
+            self.index_slots = new_slots;
+        }
+        let mask = self.index_slots.len() - 1;
+        let stamp = self.index_stamp;
+        let mut pos = (key.hash() as usize) & mask;
+        loop {
+            let slot = &mut self.index_slots[pos];
+            if slot.stamp != stamp {
+                slot.stamp = stamp;
+                slot.key = key;
+                slot.value = value;
+                self.index_len += 1;
+                return;
+            }
+            if slot.key == key {
+                slot.value = value;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn index_get(&self, key: ExpressionKey) -> Option<ValueId> {
+        if self.index_slots.is_empty() {
+            return None;
+        }
+        let mask = self.index_slots.len() - 1;
+        let stamp = self.index_stamp;
+        let mut pos = (key.hash() as usize) & mask;
+        loop {
+            let slot = self.index_slots[pos];
+            if slot.stamp != stamp {
+                return None;
+            }
+            if slot.key == key {
+                return Some(slot.value);
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     pub(super) fn find(
@@ -146,8 +298,10 @@ impl ExpressionCache {
         if self.recorded_mask & opcode_mask_bit(opcode) == 0 {
             return None;
         }
-        if matches!(opcode, Opcode::Add | Opcode::AddShift | Opcode::VectorExtend)
-            && operands.len() <= 2
+        if matches!(
+            opcode,
+            Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
+        ) && operands.len() <= 2
         {
             let hash = expr_hash(opcode, operands, ty, aux);
             let bloom = bloom_mask(hash);
@@ -168,16 +322,16 @@ impl ExpressionCache {
                 }
             }
         }
-        if self.index.is_none() && (ir.block(block)?.inst_count as usize) < INDEX_MIN_INSTRUCTIONS {
+        if !self.indexed && (ir.block(block)?.inst_count as usize) < INDEX_MIN_INSTRUCTIONS {
             return Self::find_linear(ir, block, opcode, operands, ty, aux);
         }
         let Some(key) = ExpressionKey::new(opcode, operands, ty, aux) else {
             return Self::find_linear(ir, block, opcode, operands, ty, aux);
         };
-        if self.index.is_none() {
-            let mut index = BTreeMap::new();
+        if !self.indexed {
             let first = ir.block(block)?.first_inst as usize;
             let instructions = ir.instructions.as_slice();
+            let values = ir.values.as_slice();
             for position in first..instructions.len() {
                 let instruction = &instructions[position];
                 if instruction.result_count() != 1 {
@@ -190,20 +344,18 @@ impl ExpressionCache {
                 ) {
                     continue;
                 }
-                let inst = InstId::from_index(position)?;
-                let value = ir.result_id(inst, 0)?;
-                if let Some(key) = ExpressionKey::new(
-                    inst_opcode,
-                    ir.operands(inst)?,
-                    ir.values.get(value)?.ty(),
-                    instruction.aux(),
-                ) {
-                    index.insert(key, value);
+                let result_index = instruction.result_start() as usize;
+                let value = ValueId::from_index(result_index)?;
+                let ty = values.get(result_index)?.ty();
+                let ops = instruction.operands(&ir.operands)?;
+                if let Some(entry_key) = ExpressionKey::new(inst_opcode, ops, ty, instruction.aux())
+                {
+                    self.index_insert(entry_key, value);
                 }
             }
-            self.index = Some(index);
+            self.indexed = true;
         }
-        self.index.as_ref()?.get(&key).copied()
+        self.index_get(key)
     }
 
     pub(super) fn find_linear(
@@ -316,8 +468,10 @@ impl ExpressionCache {
                 bits: aux,
             });
             self.immediate_valid |= 1_u16 << slot;
-        } else if matches!(opcode, Opcode::Add | Opcode::AddShift | Opcode::VectorExtend)
-            && operands.len() <= 2
+        } else if matches!(
+            opcode,
+            Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
+        ) && operands.len() <= 2
         {
             let hash = expr_hash(opcode, operands, ty, aux);
             self.expr_bloom |= bloom_mask(hash);
@@ -334,10 +488,10 @@ impl ExpressionCache {
             };
             self.expr_valid |= 1_u8 << slot;
         }
-        if let Some(index) = self.index.as_mut()
+        if self.indexed
             && let Some(key) = ExpressionKey::new(opcode, operands, ty, aux)
         {
-            index.insert(key, value);
+            self.index_insert(key, value);
         }
     }
 }
@@ -347,7 +501,8 @@ const fn bloom_mask(hash: u64) -> u64 {
 }
 
 const fn immediate_hash(ty: Type, bits: u64) -> u64 {
-    let mixed = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((ty as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let mixed = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ ((ty as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
     mixed ^ (mixed >> 32)
 }
 
@@ -414,5 +569,46 @@ mod tests {
             assert_eq!(entry.bits, index as u64);
         }
         assert!(!cache.is_indexed());
+    }
+
+    #[test]
+    fn open_addressed_index_grows_overwrites_and_resets() {
+        let mut cache = ExpressionCache::default();
+        cache.indexed = true;
+        for index in 0..256 {
+            let value = ValueId::from_index(index).unwrap();
+            let key = ExpressionKey::new(Opcode::Immediate, &[], Type::I64, index as u64).unwrap();
+            cache.index_insert(key, value);
+        }
+        for index in 0..256 {
+            let key = ExpressionKey::new(Opcode::Immediate, &[], Type::I64, index as u64).unwrap();
+            assert_eq!(cache.index_get(key), ValueId::from_index(index));
+        }
+        let replacement = ValueId::from_index(999).unwrap();
+        let key0 = ExpressionKey::new(Opcode::Immediate, &[], Type::I64, 0).unwrap();
+        cache.index_insert(key0, replacement);
+        assert_eq!(cache.index_get(key0), Some(replacement));
+
+        cache.reset();
+        assert!(!cache.is_indexed());
+        assert_eq!(cache.index_get(key0), None);
+        cache.indexed = true;
+        cache.index_insert(key0, ValueId::from_index(42).unwrap());
+        assert_eq!(cache.index_get(key0), ValueId::from_index(42));
+
+        let (slots, stamp) = cache.into_slots();
+        let saved_len = slots.len();
+        assert!(saved_len >= 512);
+        let mut reused = ExpressionCache::with_slots(slots, stamp);
+        assert_eq!(reused.index_get(key0), None);
+        reused.indexed = true;
+        let mut buckets = alloc::collections::BTreeSet::new();
+        for index in 0..128_u64 {
+            let key = ExpressionKey::new(Opcode::Immediate, &[], Type::I64, index << 42).unwrap();
+            buckets.insert((key.hash() as usize) & (saved_len - 1));
+            reused.index_insert(key, ValueId::from_index(index as usize).unwrap());
+        }
+        assert!(buckets.len() > 64);
+        assert_eq!(reused.index_slots.len(), saved_len);
     }
 }

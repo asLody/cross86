@@ -7,6 +7,7 @@ mod memory_selection;
 use core::marker::PhantomData;
 use core::ops::Index;
 use expressions::ExpressionCache;
+pub(crate) use expressions::ExpressionIndexSlot;
 #[cfg(test)]
 use expressions::IMMEDIATE_CACHE_SLOTS;
 
@@ -20,8 +21,8 @@ use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, BranchTarget, Edge, ExitReason, ExitTarget,
     FlagRecovery, GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId,
     MemoryOffset, NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl,
-    RecoveryFlags, RecoveryValue, SourceId, SuperBlock, Terminator, TerminatorKind,
-    Type, Value, ValueDef, ValueId, VerifyError,
+    RecoveryFlags, RecoveryValue, SourceId, SuperBlock, Terminator, TerminatorKind, Type, Value,
+    ValueDef, ValueId, VerifyError,
 };
 
 /// Marker for a block that still accepts instructions.
@@ -118,7 +119,13 @@ impl SuperBlockBuilder {
                 primary: entry,
                 hints: 0,
             },
-            expressions: ExpressionCache::default(),
+            expressions: match pool {
+                Some(pool) => {
+                    let (slots, stamp) = pool.take_expression_slots();
+                    ExpressionCache::with_slots(slots, stamp)
+                }
+                None => ExpressionCache::default(),
+            },
         })
     }
 
@@ -180,6 +187,19 @@ impl SuperBlockBuilder {
         #[cfg(any(debug_assertions, test))]
         verify(&superblock).map_err(BuildError::Verification)?;
         Ok(superblock)
+    }
+
+    pub fn finish_pooled(self, pool: &BufferPool) -> Result<SuperBlock, BuildError> {
+        let expressions = self.expressions;
+        let builder = Self {
+            superblock: self.superblock,
+            expressions: ExpressionCache::default(),
+        };
+        let (slots, stamp) = expressions.into_slots();
+        if !slots.is_empty() {
+            pool.give_expression_slots(slots, stamp);
+        }
+        builder.finish()
     }
 
     pub(crate) fn finish_unchecked(self) -> Result<SuperBlock, BuildError> {
@@ -470,15 +490,13 @@ impl<'a> BlockBuilder<'a, Open> {
             return Ok(Results(core::array::from_fn(|_| value)));
         }
         let results = self.append_ir(opcode, Some(source), &operands, &result_types, aux)?;
-        let mut values = [None; R];
-        for (index, value) in values.iter_mut().enumerate() {
-            *value = results.get(index);
-        }
-        Ok(Results(values.map(|value| {
-            let Some(value) = value else {
-                unreachable!("fixed result count was prevalidated");
-            };
-            value
+        let first = match results.first {
+            Some(value) => value.index(),
+            None => 0,
+        };
+        Ok(Results(core::array::from_fn(|index| {
+            ValueId::from_index(first + index)
+                .unwrap_or_else(|| unreachable!("fixed result count was prevalidated"))
         })))
     }
 
@@ -588,11 +606,11 @@ impl<'a> BlockBuilder<'a, Open> {
                         if input_bits <= 32 && self.is_zero_extended(input) {
                             return self.register_view(input, result_type).map(Some);
                         }
-                        if let Some(value) = self.owner.expressions.extend(
-                            Opcode::ZeroExtend,
-                            input,
-                            result_type,
-                        ) {
+                        if let Some(value) =
+                            self.owner
+                                .expressions
+                                .extend(Opcode::ZeroExtend, input, result_type)
+                        {
                             return Ok(Some(value));
                         }
                         return self
@@ -1306,10 +1324,12 @@ impl<'a> BlockBuilder<'a, Open> {
             ))?;
         } else {
             for (index, &ty) in result_types.iter().enumerate() {
-                self.owner
-                    .superblock
-                    .values
-                    .push(Value::for_opcode(inst, index as u16, ty, opcode))?;
+                self.owner.superblock.values.push(Value::for_opcode(
+                    inst,
+                    index as u16,
+                    ty,
+                    opcode,
+                ))?;
             }
         }
         for &value in operands {
@@ -1502,12 +1522,7 @@ fn is_zero_extended(superblock: &SuperBlock, mut value: ValueId) -> bool {
     }
 }
 
-fn is_non_negative(
-    superblock: &SuperBlock,
-    mut value: ValueId,
-    bits: u16,
-    depth: u8,
-) -> bool {
+fn is_non_negative(superblock: &SuperBlock, mut value: ValueId, bits: u16, depth: u8) -> bool {
     if depth >= 8 || bits == 0 || bits > 64 {
         return false;
     }
@@ -1822,7 +1837,10 @@ mod zero_extension_tests {
         let widened = block.zero_extend(source, high_byte, Type::I64).unwrap();
         let widened_i32 = block.register_view(widened, Type::I32).unwrap();
         let signed = block.sign_extend(source, widened_i32, Type::I64).unwrap();
-        assert_eq!(block.owner.superblock.resolve_alias(signed), Some(high_byte));
+        assert_eq!(
+            block.owner.superblock.resolve_alias(signed),
+            Some(high_byte)
+        );
 
         let byte_signed = block.sign_extend(source, high_byte, Type::I64).unwrap();
         assert_eq!(
@@ -1845,7 +1863,9 @@ mod zero_extension_tests {
         );
 
         let shift = block.immediate(source, Type::I8, 1).unwrap();
-        let shifted = block.shift_right(source, raw_i32, shift, Type::I32).unwrap();
+        let shifted = block
+            .shift_right(source, raw_i32, shift, Type::I32)
+            .unwrap();
         let shifted_signed = block.sign_extend(source, shifted, Type::I64).unwrap();
         assert_eq!(
             block.owner.superblock.resolve_alias(shifted_signed),
