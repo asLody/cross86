@@ -843,7 +843,12 @@ impl CompileOutput for Aarch64CompileOutput {
     }
 
     #[inline]
-    fn relocate_split_code(&self, hot_dst: &mut [u32], cold_dst: &mut [u32], gap_bytes: u32) -> bool {
+    fn relocate_split_code(
+        &self,
+        hot_dst: &mut [u32],
+        cold_dst: &mut [u32],
+        gap_bytes: u32,
+    ) -> bool {
         let Some(plan) = self.split_plan.as_ref() else {
             return false;
         };

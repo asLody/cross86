@@ -15,7 +15,7 @@ use runtime::code::PublishedCodeLayout;
 use runtime::context::GuestContext;
 
 pub use self::state::{FaultKind, FaultSite, MachineState, RecoveryError, SignalSite};
-pub(crate) use self::tail::{RecoveryTail, TailArena};
+pub(crate) use self::tail::{PreparedRecoveryTail, RecoveryTail, TailArena, TailScratch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CallReturnSite {
@@ -197,8 +197,7 @@ impl RecoveryBlock {
                 context.rip = site.guest_ip;
                 return Ok(Some(SignalSite {
                     frame_bytes: 0,
-                    host_return: self.host_return
-                        + u64::from(self.frame_bytes).div_ceil(4095) * 4,
+                    host_return: self.host_return + u64::from(self.frame_bytes).div_ceil(4095) * 4,
                 }));
             }
         }
@@ -214,11 +213,12 @@ impl RecoveryBlock {
         };
         let body_offset = (logical - self.body_byte_offset) / 4;
         let point = statepoint_at_or_before(self.tail.statepoints(), body_offset);
-        let flags = point
-            .and_then(|point| point.flags(&self.tail))
-            .unwrap_or(CompiledFlags::Native {
-                carry_inverted: false,
-            });
+        let flags =
+            point
+                .and_then(|point| point.flags(&self.tail))
+                .unwrap_or(CompiledFlags::Native {
+                    carry_inverted: false,
+                });
         let recovery_values = point.map_or(&[][..], |point| self.recovery_values(point));
         RecoveryReader {
             machine,
@@ -456,8 +456,14 @@ impl RecoveryStatepoints {
     ) -> Option<()> {
         entries.clear();
         entries.reserve(points.len());
+        let mut prev_word: Option<u32> = None;
         for point in points {
             let point = RecoveryStatepoint::new(guest_start, *point)?;
+            CompiledFlagRef::from_raw(point.flags.raw())?;
+            if prev_word.is_some_and(|prev| point.word_offset < prev) {
+                return None;
+            }
+            prev_word = Some(point.word_offset);
             Self::push(entries, point);
         }
         Some(())

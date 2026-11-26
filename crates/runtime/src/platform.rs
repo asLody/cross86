@@ -305,31 +305,33 @@ fn sync_icache_range(start_addr: usize, end_addr: usize) {
         return;
     }
 
-    let (dcache_line, icache_line) = cache_line_sizes();
-    let mut daddr = align_down(start_addr, dcache_line);
-    while daddr < end_addr {
-        unsafe {
-            // SAFETY: cache maintenance op on mapped writable addresses.
-            asm!("dc cvau, {addr}", addr = in(reg) daddr, options(nostack, preserves_flags));
+    let (dcache_line, icache_line, idc, dic) = cache_line_info();
+    if !idc {
+        let mut daddr = align_down(start_addr, dcache_line);
+        while daddr < end_addr {
+            unsafe {
+                asm!("dc cvau, {addr}", addr = in(reg) daddr, options(nostack, preserves_flags));
+            }
+            daddr = daddr.saturating_add(dcache_line);
         }
-        daddr = daddr.saturating_add(dcache_line);
     }
     unsafe {
-        // SAFETY: data synchronization barrier.
         asm!("dsb ish", options(nostack, preserves_flags));
     }
 
-    let mut iaddr = align_down(start_addr, icache_line);
-    while iaddr < end_addr {
-        unsafe {
-            // SAFETY: invalidates icache line for published range.
-            asm!("ic ivau, {addr}", addr = in(reg) iaddr, options(nostack, preserves_flags));
+    if !dic {
+        let mut iaddr = align_down(start_addr, icache_line);
+        while iaddr < end_addr {
+            unsafe {
+                asm!("ic ivau, {addr}", addr = in(reg) iaddr, options(nostack, preserves_flags));
+            }
+            iaddr = iaddr.saturating_add(icache_line);
         }
-        iaddr = iaddr.saturating_add(icache_line);
+        unsafe {
+            asm!("dsb ish", options(nostack, preserves_flags));
+        }
     }
     unsafe {
-        // SAFETY: completes cache visibility ordering.
-        asm!("dsb ish", options(nostack, preserves_flags));
         asm!("isb", options(nostack, preserves_flags));
     }
 }
@@ -338,19 +340,20 @@ fn sync_icache_range(start_addr: usize, end_addr: usize) {
     target_arch = "aarch64",
     not(any(target_os = "macos", target_os = "ios"))
 ))]
-fn cache_line_sizes() -> (usize, usize) {
-    static CACHE_LINE_SIZES: AtomicU32 = AtomicU32::new(0);
+fn cache_line_info() -> (usize, usize, bool, bool) {
+    static CACHE_LINE_INFO: AtomicU32 = AtomicU32::new(0);
 
-    let packed = CACHE_LINE_SIZES.load(AtomicOrdering::Relaxed);
+    let packed = CACHE_LINE_INFO.load(AtomicOrdering::Relaxed);
     if packed != 0 {
-        let dcache = (packed >> 16) as usize;
+        let dcache = ((packed >> 16) & 0x3FFF) as usize;
         let icache = (packed & 0xFFFF) as usize;
-        return (dcache, icache);
+        let idc = (packed & (1 << 30)) != 0;
+        let dic = (packed & (1 << 31)) != 0;
+        return (dcache, icache, idc, dic);
     }
 
     let ctr_el0: u64;
     unsafe {
-        // SAFETY: read-only system register access.
         asm!("mrs {out}, ctr_el0", out = out(reg) ctr_el0, options(nostack, preserves_flags));
     }
 
@@ -358,9 +361,14 @@ fn cache_line_sizes() -> (usize, usize) {
     let icache_shift = (ctr_el0 & 0xF) as usize;
     let dcache = 4usize << dcache_shift;
     let icache = 4usize << icache_shift;
-    let packed = ((dcache as u32) << 16) | (icache as u32);
-    CACHE_LINE_SIZES.store(packed.max(1), AtomicOrdering::Relaxed);
-    (dcache, icache)
+    let idc = ((ctr_el0 >> 28) & 1) != 0;
+    let dic = ((ctr_el0 >> 29) & 1) != 0;
+    let packed = ((dcache as u32 & 0x3FFF) << 16)
+        | (icache as u32 & 0xFFFF)
+        | (u32::from(idc) << 30)
+        | (u32::from(dic) << 31);
+    CACHE_LINE_INFO.store(packed.max(1), AtomicOrdering::Relaxed);
+    (dcache, icache, idc, dic)
 }
 
 #[cfg(all(

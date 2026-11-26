@@ -231,10 +231,14 @@ cross86_cached_candidate:
   strh w16, [x15]
   mov x23, sp
   mov sp, x12
-  msr nzcv, x6
   ldp x9, x24, [sp, #TAIL_FLAGS]
   ldr x10, [sp, #TAIL_FP_STATE]
+  mrs x16, fpcr
+  msr nzcv, x6
+  eor x16, x16, x10
+  cbz x16, 2f
   msr fpcr, x10
+2:
   br x13
 
 cross86_cached_miss:
@@ -506,6 +510,7 @@ native_func cross86_sync_instruction_visibility
   cbz x1, 3f
   add x1, x0, x1
   mrs x2, ctr_el0
+  tbnz x2, #28, 4f
 
   ubfx x3, x2, #16, #4
   mov x4, #4
@@ -517,7 +522,9 @@ native_func cross86_sync_instruction_visibility
   add x5, x5, x3
   cmp x5, x1
   b.lo 1b
+4:
   dsb ish
+  tbnz x2, #29, 5f
 
   and x2, x2, #0xf
   mov x3, #4
@@ -530,6 +537,7 @@ native_func cross86_sync_instruction_visibility
   cmp x5, x1
   b.lo 2b
   dsb ish
+5:
   isb
 3:
   ret
@@ -545,21 +553,42 @@ native_func __CxxFrameHandler3
 
 native_func memcpy
   mov x3, x0
-  cmp x2, #16
+  cmp x2, #64
   b.lo 2f
 1:
+  ldp q0, q1, [x1], #32
+  ldp q2, q3, [x1], #32
+  stp q0, q1, [x3], #32
+  stp q2, q3, [x3], #32
+  sub x2, x2, #64
+  cmp x2, #64
+  b.hs 1b
+2:
+  cmp x2, #16
+  b.lo 3f
+6:
   ldr q0, [x1], #16
   str q0, [x3], #16
   sub x2, x2, #16
   cmp x2, #16
-  b.hs 1b
-2:
-  cbz x2, 4f
+  b.hs 6b
 3:
+  tbz x2, #3, 7f
+  ldr x4, [x1], #8
+  str x4, [x3], #8
+  sub x2, x2, #8
+7:
+  tbz x2, #2, 8f
+  ldr w4, [x1], #4
+  str w4, [x3], #4
+  sub x2, x2, #4
+8:
+  cbz x2, 4f
+5:
   ldrb w4, [x1], #1
   strb w4, [x3], #1
   subs x2, x2, #1
-  b.ne 3b
+  b.ne 5b
 4:
   ret
 
@@ -595,20 +624,44 @@ native_func memmove
 
 native_func memset
   mov x3, x0
-  dup v0.16b, w1
   cmp x2, #16
+  b.lo 3f
+  dup v0.16b, w1
+  cmp x2, #64
   b.lo 2f
 1:
+  stp q0, q0, [x3], #32
+  stp q0, q0, [x3], #32
+  sub x2, x2, #64
+  cmp x2, #64
+  b.hs 1b
+2:
+  cmp x2, #16
+  b.lo 3f
+6:
   str q0, [x3], #16
   sub x2, x2, #16
   cmp x2, #16
-  b.hs 1b
-2:
-  cbz x2, 4f
+  b.hs 6b
 3:
+  cbz x2, 4f
+  and w4, w1, #0xff
+  orr w4, w4, w4, lsl #8
+  orr w4, w4, w4, lsl #16
+  orr x4, x4, x4, lsl #32
+  tbz x2, #3, 7f
+  str x4, [x3], #8
+  sub x2, x2, #8
+7:
+  tbz x2, #2, 8f
+  str w4, [x3], #4
+  sub x2, x2, #4
+8:
+  cbz x2, 4f
+5:
   strb w1, [x3], #1
   subs x2, x2, #1
-  b.ne 3b
+  b.ne 5b
 4:
   ret
 

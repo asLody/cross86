@@ -5,13 +5,13 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use runtime::code::{CodeHeapPlatform, PublishedCodeLayout};
 use runtime::context::GuestContext;
-use runtime::sync::ParkingMutex;
+use runtime::sync::{ParkingMutex, SpinMutex};
 
 use crate::compile::atomic::AtomicSlowPath;
 use crate::compile::tso::TsoPatch;
 use crate::recovery::{
-    FaultSite, MachineState, RecoveryBlock, RecoveryError, RecoveryFault, RecoveryStatepoint,
-    RecoveryTail, TailArena,
+    FaultSite, MachineState, PreparedRecoveryTail, RecoveryBlock, RecoveryError, RecoveryFault,
+    RecoveryStatepoint, RecoveryTail, TailArena, TailScratch,
 };
 
 use super::atomic::AtomicSite;
@@ -42,10 +42,13 @@ pub(crate) struct ExceptionMetadata {
     pub recovery: RecoveryTail,
 }
 
+const SCRATCH_POOL_COUNT: usize = 8;
+
 #[derive(Debug)]
 pub(crate) struct ExceptionTable {
     platform: CodeHeapPlatform,
     buckets: Box<[AtomicPtr<PageEntry>]>,
+    scratch_pool: [SpinMutex<TailScratch>; SCRATCH_POOL_COUNT],
     owned: ParkingMutex<OwnedTable>,
 }
 
@@ -56,12 +59,11 @@ impl ExceptionTable {
         Self {
             platform,
             buckets: buckets.into_boxed_slice(),
+            scratch_pool: core::array::from_fn(|_| SpinMutex::new(TailScratch::default())),
             owned: ParkingMutex::new(OwnedTable::default()),
         }
     }
 
-    /// Stores `metadata` in this table and publishes it for the unit at
-    /// `host_entry`; the stored copy, also when the unit has nothing to publish.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_parts(
         &self,
@@ -77,8 +79,16 @@ impl ExceptionTable {
         atomic_slow_paths: &[AtomicSlowPath],
         tso_patches: &[TsoPatch],
     ) -> Option<ExceptionMetadata> {
-        let mut owned = self.owned.lock();
-        let tail = RecoveryTail::write_parts(
+        let mut borrowed = self.scratch_pool.iter().find_map(SpinMutex::try_lock);
+        let mut local;
+        let scratch = match borrowed.as_deref_mut() {
+            Some(scratch) => scratch,
+            None => {
+                local = TailScratch::default();
+                &mut local
+            }
+        };
+        let prepared = PreparedRecoveryTail::prepare(
             header,
             faults,
             statepoints,
@@ -87,33 +97,29 @@ impl ExceptionTable {
             recovery_immediates,
             source_map,
             call_returns,
-            &mut owned.tails,
+            scratch,
         )?;
-        tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
-        self.publish_tail(owned, layout, tail, atomic_slow_paths, tso_patches)
-    }
-
-    fn publish_tail(
-        &self,
-        mut owned: runtime::sync::ParkingMutexGuard<'_, OwnedTable>,
-        layout: PublishedCodeLayout,
-        tail: RecoveryTail,
-        atomic_slow_paths: &[AtomicSlowPath],
-        tso_patches: &[TsoPatch],
-    ) -> Option<ExceptionMetadata> {
-        let published = ExceptionMetadata { recovery: tail };
-        let Some(recovery) = RecoveryBlock::new(layout, tail) else {
-            return Some(published);
-        };
-        let sites = if tso_patches.is_empty() && atomic_slow_paths.is_empty() {
+        let can_publish_block = !source_map.is_empty()
+            && header.code_len_bytes != 0
+            && header.code_len_bytes == layout.code_len_bytes
+            && header.body_word_offset.checked_mul(4).is_some_and(|body| {
+                body < header.code_len_bytes
+                    && header.return_byte_offset >= body
+                    && header.return_byte_offset < header.code_len_bytes
+                    && layout.logical_to_pc(header.return_byte_offset).is_some()
+            });
+        let sites = if !can_publish_block
+            || (tso_patches.is_empty() && atomic_slow_paths.is_empty())
+        {
             Box::default()
         } else {
+            let body_byte_offset = header.body_word_offset * 4;
             let mut sites = Vec::with_capacity(tso_patches.len() + atomic_slow_paths.len());
             for patch in tso_patches.iter().cloned() {
                 let Some(site) = TsoSite::new(layout, patch) else {
                     continue;
                 };
-                if recovery.lookup(site.hot_pc()).is_some() {
+                if has_raw_recovery(layout, body_byte_offset, faults, statepoints, site.hot_pc()) {
                     sites.push(ExceptionSite::Tso(site));
                 } else {
                     debug_assert!(
@@ -126,7 +132,13 @@ impl ExceptionTable {
                 let Some(site) = AtomicSite::new(layout, slow_path) else {
                     continue;
                 };
-                if recovery.lookup(site.fault_pc()).is_some() {
+                if has_raw_recovery(
+                    layout,
+                    body_byte_offset,
+                    faults,
+                    statepoints,
+                    site.fault_pc(),
+                ) {
                     sites.push(ExceptionSite::Atomic(site));
                 } else {
                     debug_assert!(
@@ -138,14 +150,24 @@ impl ExceptionTable {
             sites.into_boxed_slice()
         };
 
+        let mut owned = self.owned.lock();
+        let tail = prepared.commit(&mut owned.tails)?;
+        drop(borrowed);
+        let published = ExceptionMetadata { recovery: tail };
+        let Some(recovery) = RecoveryBlock::new(layout, tail) else {
+            drop(owned);
+            tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
+            return Some(published);
+        };
         let ranges = recovery.occupied_ranges();
         let has_pages = ranges.iter().any(|&(start, end)| end > start);
         if !has_pages {
+            drop(owned);
+            tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
             return Some(published);
         }
 
         let block = PublishedBlock { recovery, sites };
-
         let block_ptr = {
             let block = owned.blocks.push(block);
             NonZeroUsize::new(block as *const PublishedBlock as usize)
@@ -174,6 +196,8 @@ impl ExceptionTable {
             }
             prev_last_page = Some(last_page);
         }
+        drop(owned);
+        tail.record_telemetry(atomic_slow_paths.len() + tso_patches.len(), flag_recipes);
         Some(published)
     }
 
@@ -445,6 +469,37 @@ mod tests {
             Some(first)
         );
     }
+}
+
+fn has_raw_recovery(
+    layout: PublishedCodeLayout,
+    body_byte_offset: u32,
+    faults: &[aarch64_codegen::CompiledFault],
+    statepoints: &[aarch64_codegen::CompiledStatepoint],
+    host_pc: u64,
+) -> bool {
+    let Some(logical) = layout.pc_to_logical(host_pc) else {
+        return false;
+    };
+    let Some(byte_offset) = logical.checked_sub(body_byte_offset) else {
+        return false;
+    };
+    if byte_offset & 3 != 0 {
+        return false;
+    }
+    let word_offset = byte_offset / 4;
+    let fault_idx = faults.partition_point(|fault| fault.word_offset() < word_offset);
+    let Some(&fault) = faults.get(fault_idx) else {
+        return false;
+    };
+    if fault.word_offset() != word_offset {
+        return false;
+    }
+    let sp_idx = statepoints.partition_point(|point| point.word_offset() <= word_offset);
+    let Some(&point) = sp_idx.checked_sub(1).and_then(|idx| statepoints.get(idx)) else {
+        return false;
+    };
+    point.guest_ip() == fault.guest_ip()
 }
 
 #[inline]

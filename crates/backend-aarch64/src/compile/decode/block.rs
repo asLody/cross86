@@ -689,8 +689,8 @@ impl<'source> BlockDecoder<'source> {
         let required_end = guest_rip
             .checked_add(u64::try_from(required).map_err(|_| BackendError::CodeTooLarge)?)
             .ok_or(BackendError::CodeTooLarge)?;
-        let window_end = window_start
-            .saturating_add(u64::try_from(*window_len).unwrap_or(u64::MAX));
+        let window_end =
+            window_start.saturating_add(u64::try_from(*window_len).unwrap_or(u64::MAX));
         if guest_rip >= *window_start && required_end <= window_end {
             return Ok(());
         }
@@ -701,7 +701,10 @@ impl<'source> BlockDecoder<'source> {
         if window.len() < prefetch_len {
             window.resize(prefetch_len, 0);
         }
-        if let Err(error) = self.source.read_code(guest_rip, &mut window[..prefetch_len]) {
+        if let Err(error) = self
+            .source
+            .read_code(guest_rip, &mut window[..prefetch_len])
+        {
             if prefetch_len > exact_len {
                 self.source
                     .read_code(guest_rip, &mut window[..exact_len])
@@ -748,7 +751,15 @@ fn has_overlapping_indirect_call_thunks_with_decoder(
             continue;
         }
         for stride in 2..=OVERLAPPING_CALL_MAX_STRIDE {
-            if repeated_call(decoder, base_pos, end_pos, continuation, offset, stride, &call) {
+            if repeated_call(
+                decoder,
+                base_pos,
+                end_pos,
+                continuation,
+                offset,
+                stride,
+                &call,
+            ) {
                 return true;
             }
         }

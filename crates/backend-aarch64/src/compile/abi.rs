@@ -3159,48 +3159,50 @@ fn emit_host_restore(words: &mut Vec<u32>) {
 fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
     let mxcsr = GuestContextLayout::MXCSR as i64;
     let fpcr = CODEGEN_RESULT;
-    let control = CACHE_ADDR;
+    let orig = CACHE_ADDR;
     let work = ABI_SCRATCH;
     append_jit(words, |writer| {
         jit!(writer;
-            mrs X(fpcr), S3_3_C4_C4_0;
-            ldr W(control), [X(STATE_BASE), #mxcsr];
-            ubfx W(work), W(control), #13, #2;
-            rbit W(work), W(work);
-            lsr W(work), W(work), #30;
-            bfi X(fpcr), X(work), #22, #2;
-            lsr W(work), W(control), #15;
-            bfi X(fpcr), X(work), #24, #1
+            mrs X(orig), S3_3_C4_C4_0;
+            ldr W(work), [X(STATE_BASE), #mxcsr];
+            mov X(fpcr), X(orig)
         )?;
         if afp {
             jit!(writer;
                 orr X(fpcr), X(fpcr), #0x6;
-                bfxil X(fpcr), X(control), #6, #1
+                bfxil X(fpcr), X(work), #6, #1
             )?;
         }
-        jit!(writer; msr S3_3_C4_C4_0, X(fpcr))
-    })
+        jit!(writer;
+            ror W(work), W(work), #15;
+            bfi X(fpcr), X(work), #24, #1;
+            rbit W(work), W(work);
+            bfi X(fpcr), X(work), #22, #2;
+            eor X(work), X(fpcr), X(orig)
+        )
+    })?;
+    words.push(enc::cbz(1, work.into(), 2));
+    append_jit(words, |writer| jit!(writer; msr S3_3_C4_C4_0, X(fpcr)))
 }
 
 fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
-    // FPCR is all that native code depends on. MXCSR status is volatile across
-    // x64 calls, and reading or writing FPSR waits for the out-of-order window
-    // to drain, which games pay on every native call.
-    let fpcr = CODEGEN_RESULT;
+    let cur = CODEGEN_RESULT;
+    let host = ABI_SCRATCH;
+    append_jit(words, |writer| jit!(writer; mrs X(cur), S3_3_C4_C4_0))?;
     if cfg!(target_arch = "arm64ec") {
-        append_jit(words, |writer| {
-            jit!(writer;
-                mrs X(fpcr), S3_3_C4_C4_0;
-                str X(fpcr), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]
-            )
-        })?;
+        append_jit(
+            words,
+            |writer| jit!(writer; str X(cur), [sp, #(HOST_NATIVE_RESUME_SLOT + 1) * 8]),
+        )?;
     }
     append_jit(words, |writer| {
         jit!(writer;
-            ldr X(fpcr), [sp, #HOST_FP_SAVE_OFFSET];
-            msr S3_3_C4_C4_0, X(fpcr)
+            ldr X(host), [sp, #HOST_FP_SAVE_OFFSET];
+            eor X(cur), X(cur), X(host)
         )
-    })
+    })?;
+    words.push(enc::cbz(1, cur.into(), 2));
+    append_jit(words, |writer| jit!(writer; msr S3_3_C4_C4_0, X(host)))
 }
 
 fn append_jit(

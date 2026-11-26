@@ -101,6 +101,80 @@ impl ModuleMetadata {
         }
     }
 
+    fn fill_orders(&self, addresses: &[u64], out: &mut [MemoryOrderOverride]) {
+        let len = addresses.len().min(out.len());
+        match &self.coverage {
+            MetadataCoverage::Sparse => {
+                if self.accesses.is_empty() {
+                    out[..len].fill(MemoryOrderOverride::Inherit);
+                    return;
+                }
+                let mut cursor = 0_usize;
+                let mut prev = 0_u64;
+                let mut has_cursor = false;
+                for (&address, slot) in addresses[..len].iter().zip(&mut out[..len]) {
+                    if has_cursor && address >= prev {
+                        cursor = advance_access_cursor(&self.accesses, cursor, address);
+                    } else {
+                        cursor = self.accesses.partition_point(|&value| value < address);
+                        has_cursor = true;
+                    }
+                    prev = address;
+                    *slot = if self.accesses.get(cursor).copied() == Some(address) {
+                        MemoryOrderOverride::Ordered
+                    } else {
+                        MemoryOrderOverride::Inherit
+                    };
+                }
+            }
+            MetadataCoverage::ValidRanges(valid_ranges) => {
+                if valid_ranges.is_empty() {
+                    out[..len].fill(MemoryOrderOverride::Inherit);
+                    return;
+                }
+                let mut cached_range: Option<AddressRange> = None;
+                let mut cursor = 0_usize;
+                let mut prev = 0_u64;
+                let mut has_cursor = false;
+                for (&address, slot) in addresses[..len].iter().zip(&mut out[..len]) {
+                    let in_range = if cached_range.is_some_and(|range| range.contains(address)) {
+                        true
+                    } else if let Some(found) = valid_ranges
+                        .partition_point(|item| item.start <= address)
+                        .checked_sub(1)
+                        .and_then(|index| valid_ranges.get(index).copied())
+                        .filter(|item| item.contains(address))
+                    {
+                        cached_range = Some(found);
+                        true
+                    } else {
+                        false
+                    };
+                    if !in_range {
+                        *slot = MemoryOrderOverride::Inherit;
+                        continue;
+                    }
+                    if self.accesses.is_empty() {
+                        *slot = MemoryOrderOverride::Relaxed;
+                        continue;
+                    }
+                    if has_cursor && address >= prev {
+                        cursor = advance_access_cursor(&self.accesses, cursor, address);
+                    } else {
+                        cursor = self.accesses.partition_point(|&value| value < address);
+                        has_cursor = true;
+                    }
+                    prev = address;
+                    *slot = if self.accesses.get(cursor).copied() == Some(address) {
+                        MemoryOrderOverride::Ordered
+                    } else {
+                        MemoryOrderOverride::Relaxed
+                    };
+                }
+            }
+        }
+    }
+
     fn retry_without_cache(&self, image_memory: bool, registered: bool) -> bool {
         image_memory
             && !registered
@@ -192,6 +266,48 @@ impl MetadataCache {
             .is_some_and(|range| range.contains(address))
     }
 
+    fn has_poisoned_overlap(&self, min_address: u64, max_address: u64) -> bool {
+        if self.poisoned.is_empty() {
+            return false;
+        }
+        let index = self
+            .poisoned
+            .partition_point(|range| range.end <= min_address);
+        self.poisoned
+            .get(index)
+            .is_some_and(|range| range.start <= max_address)
+    }
+
+    fn fill_orders_cached(
+        &self,
+        addresses: &[u64],
+        out: &mut [MemoryOrderOverride],
+        offset: usize,
+        min_address: u64,
+        max_address: u64,
+    ) -> Option<usize> {
+        let len = addresses.len().min(out.len());
+        if offset == 0 && !self.has_poisoned_overlap(min_address, max_address) {
+            if let Some(module) = self.module(min_address) {
+                if max_address < module.mapping.end {
+                    module.fill_orders(&addresses[..len], &mut out[..len]);
+                    return None;
+                }
+            }
+        }
+        for index in offset..len {
+            let address = addresses[index];
+            if self.is_poisoned(address) {
+                out[index] = MemoryOrderOverride::Inherit;
+            } else if let Some(module) = self.module(address) {
+                out[index] = module.order(address);
+            } else {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     fn poison(&mut self, range: AddressRange) {
         if range.start >= range.end {
             return;
@@ -264,6 +380,53 @@ pub(crate) fn memory_order_override(address: u64) -> MemoryOrderOverride {
     }
 
     load_module(address)
+}
+
+pub(crate) fn fill_memory_order_overrides(addresses: &[u64], out: &mut [MemoryOrderOverride]) {
+    let len = addresses.len().min(out.len());
+    if len == 0 {
+        return;
+    }
+    let mut min_address = addresses[0];
+    let mut max_address = min_address;
+    for &address in &addresses[1..len] {
+        min_address = min_address.min(address);
+        max_address = max_address.max(address);
+    }
+    let mut offset = 0;
+    while offset < len {
+        let miss_index = {
+            let cache = CACHE.read();
+            cache.fill_orders_cached(addresses, out, offset, min_address, max_address)
+        };
+        let Some(index) = miss_index else {
+            return;
+        };
+        out[index] = load_module(addresses[index]);
+        offset = index + 1;
+    }
+}
+
+#[inline]
+fn advance_access_cursor(accesses: &[u64], mut cursor: usize, target: u64) -> usize {
+    let len = accesses.len();
+    if cursor >= len || accesses[cursor] >= target {
+        return cursor;
+    }
+    let mut step = 1_usize;
+    loop {
+        let next = cursor.saturating_add(step);
+        if next >= len {
+            return cursor + 1 + accesses[cursor + 1..].partition_point(|&value| value < target);
+        }
+        if accesses[next] >= target {
+            return cursor
+                + 1
+                + accesses[cursor + 1..=next].partition_point(|&value| value < target);
+        }
+        cursor = next;
+        step = step.saturating_mul(2);
+    }
 }
 
 pub(crate) fn cache_guest_profile(image: CodeImage) -> Option<u64> {
@@ -1004,5 +1167,99 @@ mod tests {
         assert!(!cache.is_poisoned(0x1820));
         assert!(!cache.is_poisoned(0x18e0));
         assert!(cache.module(0x1880).is_none());
+    }
+
+    #[test]
+    fn batched_fill_orders_matches_single_queries() {
+        let mapping_a = AddressRange {
+            start: 0x1000,
+            end: 0x5000,
+        };
+        let mapping_b = AddressRange {
+            start: 0x8000,
+            end: 0xa000,
+        };
+        let mapping_empty = AddressRange {
+            start: 0xc000,
+            end: 0xd000,
+        };
+        let mut cache = MetadataCache::new();
+        cache.insert(ModuleMetadata::new(
+            mapping_a,
+            [0x1100, 0x1108, 0x1140, 0x2200, 0x2204, 0x3800].into(),
+            MetadataCoverage::ValidRanges(
+                [
+                    AddressRange {
+                        start: 0x1080,
+                        end: 0x1800,
+                    },
+                    AddressRange {
+                        start: 0x2000,
+                        end: 0x4000,
+                    },
+                ]
+                .into(),
+            ),
+        ));
+        cache.insert(ModuleMetadata::new(
+            mapping_b,
+            [0x8010, 0x8200, 0x8204].into(),
+            MetadataCoverage::Sparse,
+        ));
+        cache.insert(super::empty_metadata(mapping_empty));
+
+        let seq_a = [
+            0x1000, 0x107f, 0x1080, 0x1100, 0x1100, 0x1104, 0x1108, 0x1140, 0x17ff, 0x1800, 0x1fff,
+            0x2000, 0x2200, 0x2204, 0x2208, 0x3800, 0x1100, 0x4000, 0x4fff,
+        ];
+        let mut batched = vec![MemoryOrderOverride::Inherit; seq_a.len()];
+        assert_eq!(
+            cache.fill_orders_cached(&seq_a, &mut batched, 0, 0x1000, 0x4fff),
+            None
+        );
+        for (&addr, &got) in seq_a.iter().zip(&batched) {
+            let expected = cache.module(addr).unwrap().order(addr);
+            assert_eq!(got, expected, "address={addr:#x}");
+        }
+
+        let seq_b = [0x8000, 0x8010, 0x8014, 0x8200, 0x8204, 0x8010, 0x9fff];
+        let mut batched_b = vec![MemoryOrderOverride::Ordered; seq_b.len()];
+        assert_eq!(
+            cache.fill_orders_cached(&seq_b, &mut batched_b, 0, 0x8000, 0x9fff),
+            None
+        );
+        for (&addr, &got) in seq_b.iter().zip(&batched_b) {
+            assert_eq!(got, cache.module(addr).unwrap().order(addr));
+        }
+
+        let seq_empty = [0xc000, 0xc100, 0xcfff];
+        let mut batched_empty = vec![MemoryOrderOverride::Ordered; seq_empty.len()];
+        assert_eq!(
+            cache.fill_orders_cached(&seq_empty, &mut batched_empty, 0, 0xc000, 0xcfff),
+            None
+        );
+        assert!(
+            batched_empty
+                .iter()
+                .all(|&order| order == MemoryOrderOverride::Inherit)
+        );
+
+        cache.poison(AddressRange {
+            start: 0x2200,
+            end: 0x2210,
+        });
+        let mixed = [0x1100, 0x2200, 0x2204, 0x2210, 0x8200, 0x6000, 0x3800];
+        let mut batched_mixed = vec![MemoryOrderOverride::Inherit; mixed.len()];
+        let miss = cache.fill_orders_cached(&mixed, &mut batched_mixed, 0, 0x1100, 0x8200);
+        assert_eq!(miss, Some(5));
+        for index in 0..5 {
+            let addr = mixed[index];
+            let expected = if cache.is_poisoned(addr) {
+                MemoryOrderOverride::Inherit
+            } else {
+                cache.module(addr).unwrap().order(addr)
+            };
+            assert_eq!(batched_mixed[index], expected, "index={index}");
+        }
     }
 }

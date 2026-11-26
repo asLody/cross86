@@ -3,13 +3,8 @@ use alloc::vec::Vec;
 use crate::link::PendingLink;
 
 const NOP_WORD: u32 = 0xD503_201F;
-const PC_REL_OP0_MASK: u32 = (1 << 0x10)
-    | (1 << 0x14)
-    | (1 << 0x15)
-    | (1 << 0x16)
-    | (1 << 0x17)
-    | (1 << 0x18)
-    | (1 << 0x1C);
+const PC_REL_OP0_MASK: u32 =
+    (1 << 0x10) | (1 << 0x14) | (1 << 0x15) | (1 << 0x16) | (1 << 0x17) | (1 << 0x18) | (1 << 0x1C);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SplitFixupKind {
@@ -71,7 +66,9 @@ impl SplitPlan {
             let last_word = words[end - 1];
             let last_byte = u32::try_from((end - 1).checked_mul(4)?).ok()?;
             let is_link_bl = (last_word & 0xFC00_0000) == 0x9400_0000
-                && pending_links.iter().any(|link| link.site_offset == last_byte);
+                && pending_links
+                    .iter()
+                    .any(|link| link.site_offset == last_byte);
             if !is_unconditional_terminator(last_word) && !is_link_bl {
                 return None;
             }
@@ -628,12 +625,8 @@ mod tests {
     #[test]
     fn real_compiled_units_produce_valid_split_plans() {
         let code = [
-            0x48, 0x8b, 0x07,
-            0x48, 0x01, 0xc0,
-            0x48, 0x89, 0x06,
-            0x75, 0x05,
-            0xe9, 0x20, 0x00, 0x00, 0x00,
-            0xc3,
+            0x48, 0x8b, 0x07, 0x48, 0x01, 0xc0, 0x48, 0x89, 0x06, 0x75, 0x05, 0xe9, 0x20, 0x00,
+            0x00, 0x00, 0xc3,
         ];
         let output = crate::compile::tests::compile_for_split_test(&code);
         assert!(output.split_plan.is_some());

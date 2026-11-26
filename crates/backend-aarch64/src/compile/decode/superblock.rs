@@ -139,6 +139,8 @@ impl DecodedSuperBlock {
         vector: aarch64_ir::MemoryOrder,
         ordered: aarch64_ir::MemoryOrder,
         orders: &mut Vec<aarch64_ir::MemoryOrder>,
+        ips: &mut Vec<u64>,
+        overrides: &mut Vec<MemoryOrderOverride>,
     ) {
         orders.clear();
         let has_overrides = source.has_memory_order_overrides();
@@ -146,22 +148,39 @@ impl DecodedSuperBlock {
             orders.resize(self.instructions.len(), inherited);
             return;
         }
-        orders.extend(self.instructions.iter().map(|instruction| {
-            let inherited = if inherited != vector && has_vector_operands(instruction) {
-                vector
-            } else {
-                inherited
-            };
-            if has_overrides {
-                resolve_memory_order(
-                    source.memory_order_override(instruction.ip()),
-                    inherited,
-                    ordered,
-                )
-            } else {
-                inherited
-            }
-        }));
+        if !has_overrides {
+            orders.extend(self.instructions.iter().map(|instruction| {
+                if has_vector_operands(instruction) {
+                    vector
+                } else {
+                    inherited
+                }
+            }));
+            return;
+        }
+        ips.clear();
+        ips.extend(self.instructions.iter().map(Instruction::ip));
+        overrides.clear();
+        overrides.resize(ips.len(), MemoryOrderOverride::Inherit);
+        source.fill_memory_order_overrides(ips, overrides);
+        if inherited == vector {
+            orders.extend(
+                overrides.iter().map(|&override_order| {
+                    resolve_memory_order(override_order, inherited, ordered)
+                }),
+            );
+        } else {
+            orders.extend(self.instructions.iter().zip(overrides.iter()).map(
+                |(instruction, &override_order)| {
+                    let base = if has_vector_operands(instruction) {
+                        vector
+                    } else {
+                        inherited
+                    };
+                    resolve_memory_order(override_order, base, ordered)
+                },
+            ));
+        }
     }
 
     pub(in crate::compile) fn guest_start(&self) -> u64 {
@@ -279,7 +298,11 @@ impl DecodedSuperBlock {
                 }
             }
             for next_ip in next_ips {
-                if self.blocks.iter().any(|candidate| candidate.start() == next_ip) {
+                if self
+                    .blocks
+                    .iter()
+                    .any(|candidate| candidate.start() == next_ip)
+                {
                     self.entrypoints.insert(next_ip);
                 }
             }
@@ -848,7 +871,9 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
             self.blocks[block_index].set_inlined_call(Some(callee_index));
             return true;
         }
-        let remaining = self.instruction_limit.saturating_sub(self.instruction_count);
+        let remaining = self
+            .instruction_limit
+            .saturating_sub(self.instruction_count);
         if remaining < 2 {
             return false;
         }
@@ -856,16 +881,18 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
             GuestMode::X86_64 => aarch64_ir::Type::I64,
             GuestMode::X86 => aarch64_ir::Type::I32,
         };
-        let Some((inst_range, callee_start, callee_end)) = self.block_decoder.decode_leaf_candidate(
-            target,
-            primary_range.end,
-            remaining.min(MAX_LEAF_INLINE_INSTRUCTIONS),
-            expected_return_ty,
-            self.instructions,
-            window,
-            window_start,
-            decoder,
-        ) else {
+        let Some((inst_range, callee_start, callee_end)) =
+            self.block_decoder.decode_leaf_candidate(
+                target,
+                primary_range.end,
+                remaining.min(MAX_LEAF_INLINE_INSTRUCTIONS),
+                expected_return_ty,
+                self.instructions,
+                window,
+                window_start,
+                decoder,
+            )
+        else {
             return false;
         };
         if (callee_end.saturating_sub(1) >> 12) != (callee_start >> 12)
@@ -1100,6 +1127,8 @@ mod tests {
         let bytes = [0x90, 0xc3];
         let decoded = decode_bytes(&bytes);
         let mut orders = Vec::new();
+        let mut ips = Vec::new();
+        let mut overrides = Vec::new();
         decoded.fill_memory_orders(
             &Code {
                 start: 0x1000,
@@ -1109,6 +1138,8 @@ mod tests {
             aarch64_ir::MemoryOrder::Barriered,
             aarch64_ir::MemoryOrder::AcqRel,
             &mut orders,
+            &mut ips,
+            &mut overrides,
         );
         assert_eq!(
             orders,
@@ -1590,12 +1621,8 @@ mod tests {
     #[test]
     fn inlines_short_leaf_call_and_covers_callee_range() {
         let bytes = &[
-            0xe8, 0x0b, 0x00, 0x00, 0x00,
-            0x83, 0xc0, 0x01,
-            0xc3,
-            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-            0x8d, 0x47, 0x0a,
-            0xc3,
+            0xe8, 0x0b, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x8d, 0x47, 0x0a, 0xc3,
         ];
         let decoded = decode_bytes(bytes);
 
@@ -1619,12 +1646,8 @@ mod tests {
     #[test]
     fn skips_leaf_inlining_for_single_instruction_checked_code_and_call_next() {
         let leaf_bytes = &[
-            0xe8, 0x0b, 0x00, 0x00, 0x00,
-            0x83, 0xc0, 0x01,
-            0xc3,
-            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-            0x8d, 0x47, 0x0a,
-            0xc3,
+            0xe8, 0x0b, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x8d, 0x47, 0x0a, 0xc3,
         ];
         let single = decode(
             CompileRequest::new(0x1000).with_single_instruction(),
@@ -1650,11 +1673,7 @@ mod tests {
         .unwrap();
         assert!(checked.inlined_callees.is_empty());
 
-        let call_next = decode_bytes(&[
-            0xe8, 0x00, 0x00, 0x00, 0x00,
-            0x58,
-            0xc3,
-        ]);
+        let call_next = decode_bytes(&[0xe8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xc3]);
         assert!(call_next.inlined_callees.is_empty());
     }
 }

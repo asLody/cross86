@@ -150,6 +150,15 @@ impl<F: Frontend> CodeSource for CompilationSource<'_, F> {
     }
 
     #[inline]
+    fn fill_memory_order_overrides(
+        &self,
+        guest_rips: &[u64],
+        out: &mut [crate::backend::MemoryOrderOverride],
+    ) {
+        self.inner.fill_memory_order_overrides(guest_rips, out);
+    }
+
+    #[inline]
     fn target_requires_code_validation(&self, guest_rip: u64) -> bool {
         if self.inner.requires_code_validation(guest_rip) {
             return true;
@@ -839,8 +848,7 @@ where
             {
                 return Err(EngineError::InvalidBlockRange);
             }
-            let Some(dispatcher_offset) =
-                layout.logical_to_host_offset(template.dispatcher_offset)
+            let Some(dispatcher_offset) = layout.logical_to_host_offset(template.dispatcher_offset)
             else {
                 return Err(EngineError::InvalidBlockRange);
             };

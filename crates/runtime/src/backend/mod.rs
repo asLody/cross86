@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 
-use crate::block::{BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange, PublishedCodeLayout};
+use crate::block::{
+    BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange, PublishedCodeLayout,
+};
 use crate::code_owner::MappedCode;
 use crate::context::GuestContext;
 use crate::fault::ExecutionFault;
@@ -629,6 +631,13 @@ pub trait CodeSource: Sync {
     }
 
     #[inline]
+    fn fill_memory_order_overrides(&self, guest_rips: &[u64], out: &mut [MemoryOrderOverride]) {
+        for (&guest_rip, slot) in guest_rips.iter().zip(out.iter_mut()) {
+            *slot = self.memory_order_override(guest_rip);
+        }
+    }
+
+    #[inline]
     fn target_requires_code_validation(&self, _guest_rip: u64) -> bool {
         false
     }
@@ -854,7 +863,12 @@ pub trait CompileOutput {
     }
 
     #[inline]
-    fn relocate_split_code(&self, _hot_dst: &mut [u32], _cold_dst: &mut [u32], _gap_bytes: u32) -> bool {
+    fn relocate_split_code(
+        &self,
+        _hot_dst: &mut [u32],
+        _cold_dst: &mut [u32],
+        _gap_bytes: u32,
+    ) -> bool {
         false
     }
 }
@@ -971,11 +985,7 @@ pub trait Backend: Compiler {
     fn on_code_published(&self, _output: &mut Self::Output, _entry_addr: u64) {}
 
     #[inline]
-    fn on_code_published_layout(
-        &self,
-        output: &mut Self::Output,
-        layout: PublishedCodeLayout,
-    ) {
+    fn on_code_published_layout(&self, output: &mut Self::Output, layout: PublishedCodeLayout) {
         self.on_code_published(output, layout.hot_base.get());
     }
 
@@ -1132,11 +1142,7 @@ where
     }
 
     #[inline]
-    fn on_code_published_layout(
-        &self,
-        output: &mut Self::Output,
-        layout: PublishedCodeLayout,
-    ) {
+    fn on_code_published_layout(&self, output: &mut Self::Output, layout: PublishedCodeLayout) {
         B::on_code_published_layout(self.as_ref(), output, layout);
     }
 

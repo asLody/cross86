@@ -10,7 +10,6 @@ pub(crate) mod tso;
 
 use aarch64_codegen::{CompileConfig, CounterScale};
 use aarch64_ir::SuperBlock;
-use alloc::vec::Vec;
 use runtime::artifact_cache::{ArtifactMetrics, ArtifactRequirements};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, TranslationContext};
 
@@ -126,6 +125,8 @@ impl<'ctx> BlockCompiler<'ctx> {
                     self.vector_memory_order(),
                     self.volatile_memory_order(),
                     &mut buffers.instruction_memory_orders,
+                    &mut buffers.instruction_ips,
+                    &mut buffers.instruction_order_overrides,
                 );
                 TailCompileKey::new(
                     request,
@@ -345,8 +346,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         request: CompileRequest,
         decoded: &DecodedSuperBlock,
         source: &dyn CodeSource,
-        pool: &aarch64_ir::BufferPool,
-        memory_orders: &mut Vec<aarch64_ir::MemoryOrder>,
+        buffers: &mut CompilationBuffers,
         timed: bool,
     ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
         decoded.fill_memory_orders(
@@ -354,10 +354,12 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.memory_order(),
             self.vector_memory_order(),
             self.volatile_memory_order(),
-            memory_orders,
+            &mut buffers.instruction_memory_orders,
+            &mut buffers.instruction_ips,
+            &mut buffers.instruction_order_overrides,
         );
-        let inlined_calls = decoded.lift_inlined_calls(memory_orders);
-        let blocks = decoded.lift_blocks(memory_orders, &inlined_calls);
+        let inlined_calls = decoded.lift_inlined_calls(&buffers.instruction_memory_orders);
+        let blocks = decoded.lift_blocks(&buffers.instruction_memory_orders, &inlined_calls);
         let options = self.context.translation_options();
         x86_lifter::lift_pooled_timed(
             guest_mode(request.guest_mode),
@@ -378,7 +380,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 },
             },
             blocks.as_slice(),
-            pool,
+            &buffers.ir,
             timed.then_some(read_host_counter as fn() -> u64),
         )
         .map_err(|error| {
@@ -408,14 +410,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         timed: bool,
     ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
         loop {
-            match self.lift_decoded(
-                request,
-                decoded,
-                source,
-                &buffers.ir,
-                &mut buffers.instruction_memory_orders,
-                timed,
-            ) {
+            match self.lift_decoded(request, decoded, source, buffers, timed) {
                 Ok(lifted) => return Ok(lifted),
                 Err(error) if remove_failed_lift_block(decoded, &error) => {}
                 Err(error) => return Err(error),

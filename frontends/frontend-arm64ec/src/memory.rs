@@ -269,6 +269,10 @@ impl CodeSource for Arm64EcFrontend {
     fn memory_order_override(&self, guest_rip: u64) -> MemoryOrderOverride {
         crate::volatile_metadata::memory_order_override(guest_rip)
     }
+
+    fn fill_memory_order_overrides(&self, guest_rips: &[u64], out: &mut [MemoryOrderOverride]) {
+        crate::volatile_metadata::fill_memory_order_overrides(guest_rips, out);
+    }
 }
 
 impl Frontend for Arm64EcFrontend {
