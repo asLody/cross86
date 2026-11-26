@@ -50,7 +50,7 @@ pub(super) fn verify(superblock: &SuperBlock, ownership: &Ownership) -> Result<(
             } => {
                 match condition {
                     crate::BranchCondition::Value(condition) => {
-                        if superblock.values[condition].ty() != Type::I32 {
+                        if !matches!(superblock.values[condition].ty(), Type::I32 | Type::I64) {
                             return Err(VerifyError::BranchCondition(block_id));
                         }
                         check_use(superblock, ownership, block_id, condition, None)?;

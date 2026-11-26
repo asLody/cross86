@@ -1,11 +1,12 @@
 use alloc::vec::Vec;
+use core::ops::Range;
 
-use iced_x86::{EncodingKind, FlowControl, Instruction, OpKind};
+use iced_x86::{Code, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind};
 use runtime::code::{CodeRange, CodeVersion};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, MemoryOrderOverride};
 use runtime::frontend::GuestMode;
 use runtime::memory::GuestRange;
-use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock};
+use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock, InlinedCall};
 
 use crate::shared::error::BackendError;
 
@@ -14,13 +15,43 @@ use super::block::{BlockDecoder, DecodeStop, DecodedBlock};
 
 const MAX_FORWARD_BRANCH_DISTANCE: u64 = 16 * 1024;
 const MAX_BACKEDGE_DISTANCE: u64 = 128;
-// Protected writable code commonly chains tiny blocks with far direct jumps. Bound
-// that linear expansion separately so ordinary CFG discovery keeps its locality.
 const MAX_SPARSE_DIRECT_BRANCHES: usize = 8;
 const MAX_SPARSE_DIRECT_SOURCE_INSTRUCTIONS: usize = 4;
+const MAX_LEAF_INLINE_INSTRUCTIONS: usize = 12;
+const MAX_LEAF_INLINE_DISTANCE: u64 = 4 * 1024;
+const MAX_INLINED_UNIT_SPAN: u64 = 48 * 1024;
+const MAX_LEAF_INLINES_PER_UNIT: usize = 8;
+
+struct InlinedCallee {
+    instructions: Range<usize>,
+    start: u64,
+    end: u64,
+}
+
+impl InlinedCallee {
+    fn instructions<'a>(&self, arena: &'a [Instruction]) -> &'a [Instruction] {
+        &arena[self.instructions.clone()]
+    }
+
+    fn memory_orders<'a>(
+        &self,
+        arena: &'a [aarch64_ir::MemoryOrder],
+    ) -> &'a [aarch64_ir::MemoryOrder] {
+        &arena[self.instructions.clone()]
+    }
+
+    fn instruction<'a>(&self, arena: &'a [Instruction], guest_rip: u64) -> Option<&'a Instruction> {
+        let slice = self.instructions(arena);
+        slice
+            .binary_search_by_key(&guest_rip, Instruction::ip)
+            .ok()
+            .map(|index| &slice[index])
+    }
+}
 
 pub(in crate::compile) struct DecodedSuperBlock {
     blocks: Vec<DecodedBlock>,
+    inlined_callees: Vec<InlinedCallee>,
     instructions: Vec<Instruction>,
     code: Vec<u8>,
     entrypoints: AddressSet,
@@ -34,10 +65,30 @@ pub(in crate::compile) struct DecodedSuperBlock {
 }
 
 impl DecodedSuperBlock {
+    pub(in crate::compile) fn lift_inlined_calls<'a>(
+        &'a self,
+        memory_orders: &'a [aarch64_ir::MemoryOrder],
+    ) -> Vec<InlinedCall<'a>> {
+        if self.inlined_callees.is_empty() {
+            return Vec::new();
+        }
+        self.inlined_callees
+            .iter()
+            .map(|callee| {
+                InlinedCall::new(
+                    callee.instructions(&self.instructions),
+                    callee.memory_orders(memory_orders),
+                )
+            })
+            .collect()
+    }
+
     pub(in crate::compile) fn lift_blocks<'a>(
         &'a self,
         memory_orders: &'a [aarch64_ir::MemoryOrder],
+        inlined_calls: &'a [InlinedCall<'a>],
     ) -> Vec<LiftBlock<'a>> {
+        let has_inlined = !inlined_calls.is_empty();
         self.blocks
             .iter()
             .map(|block| {
@@ -48,11 +99,16 @@ impl DecodedSuperBlock {
                 } else {
                     BlockEntry::Internal
                 };
-                LiftBlock::with_memory_orders(
+                let lifted = LiftBlock::with_memory_orders(
                     block.instructions(&self.instructions),
                     block.memory_orders(memory_orders),
                     entry,
-                )
+                );
+                if has_inlined {
+                    lifted.with_inlined_call(block.inlined_call().map(|index| &inlined_calls[index]))
+                } else {
+                    lifted
+                }
             })
             .collect()
     }
@@ -124,7 +180,10 @@ impl DecodedSuperBlock {
 
     pub(in crate::compile) fn short_return_range(&self) -> Option<GuestRange> {
         let block = self.blocks.first()?;
-        if self.blocks.len() != 1 || block.start() != self.primary {
+        if self.blocks.len() != 1
+            || !self.inlined_callees.is_empty()
+            || block.start() != self.primary
+        {
             return None;
         }
         let instructions = block.instructions(&self.instructions);
@@ -157,15 +216,59 @@ impl DecodedSuperBlock {
     }
 
     pub(in crate::compile) fn instruction(&self, guest_rip: u64) -> Option<&Instruction> {
-        let index = self
+        if let Some(index) = self
             .blocks
             .partition_point(|block| block.start() <= guest_rip)
-            .checked_sub(1)?;
-        let block = &self.blocks[index];
-        (guest_rip < block.end()).then(|| block.instruction(&self.instructions, guest_rip))?
+            .checked_sub(1)
+        {
+            let block = &self.blocks[index];
+            if guest_rip < block.end()
+                && let Some(instruction) = block.instruction(&self.instructions, guest_rip)
+            {
+                return Some(instruction);
+            }
+        }
+        if self.inlined_callees.is_empty() {
+            return None;
+        }
+        for callee in &self.inlined_callees {
+            if guest_rip >= callee.start
+                && guest_rip < callee.end
+                && let Some(instruction) = callee.instruction(&self.instructions, guest_rip)
+            {
+                return Some(instruction);
+            }
+        }
+        None
     }
 
     pub(in crate::compile) fn remove_failed_block(&mut self, guest_rip: u64) -> bool {
+        if let Some(callee_index) = self
+            .inlined_callees
+            .iter()
+            .position(|callee| guest_rip >= callee.start && guest_rip < callee.end)
+        {
+            let mut cleared = false;
+            let mut next_ips = Vec::new();
+            for block in &mut self.blocks {
+                if block.inlined_call() == Some(callee_index) {
+                    block.set_inlined_call(None);
+                    if let Some(last) = block.instructions(&self.instructions).last() {
+                        next_ips.push(last.next_ip());
+                    }
+                    cleared = true;
+                }
+            }
+            for next_ip in next_ips {
+                if self.blocks.iter().any(|candidate| candidate.start() == next_ip) {
+                    self.entrypoints.insert(next_ip);
+                }
+            }
+            if cleared {
+                self.recompute_metadata();
+                return true;
+            }
+        }
         let Some(index) = self.blocks.iter().position(|block| {
             block.start() != self.primary && guest_rip >= block.start() && guest_rip < block.end()
         }) else {
@@ -173,24 +276,32 @@ impl DecodedSuperBlock {
         };
         let block = self.blocks.remove(index);
         self.entrypoints.remove(block.start());
-        self.instruction_count = self
-            .blocks
-            .iter()
-            .map(|block| block.instructions(&self.instructions).len())
-            .sum();
-        self.covered_ranges = covered_ranges(&self.blocks);
-        self.guest_start = self
-            .blocks
-            .first()
-            .map(DecodedBlock::start)
-            .unwrap_or(self.primary);
-        self.guest_end = self
-            .blocks
-            .iter()
-            .map(DecodedBlock::end)
-            .max()
-            .unwrap_or(self.primary);
+        self.recompute_metadata();
         true
+    }
+
+    fn recompute_metadata(&mut self) {
+        let mut active = alloc::vec![false; self.inlined_callees.len()];
+        let mut count = 0usize;
+        for block in &self.blocks {
+            count += block.instructions(&self.instructions).len();
+            if let Some(callee_index) = block.inlined_call() {
+                active[callee_index] = true;
+                count += self.inlined_callees[callee_index]
+                    .instructions(&self.instructions)
+                    .len();
+            }
+        }
+        self.instruction_count = count;
+        self.covered_ranges = covered_ranges(&self.blocks, &self.inlined_callees, Some(&active));
+        self.guest_start = self
+            .covered_ranges
+            .first()
+            .map_or(self.primary, |range| range.start);
+        self.guest_end = self
+            .covered_ranges
+            .last()
+            .map_or(self.primary, |range| range.end);
     }
 
     pub(in crate::compile) fn next_ip(&self, guest_rip: Option<u64>) -> Option<u64> {
@@ -253,14 +364,17 @@ struct SuperBlockDecoder<'source, 'buffer, 'instructions, 'code> {
     request: CompileRequest,
     block_decoder: BlockDecoder<'source, 'buffer>,
     blocks: Vec<DecodedBlock>,
+    inlined_callees: Vec<InlinedCallee>,
     instructions: &'instructions mut Vec<Instruction>,
     code: &'code mut Vec<u8>,
     pending: AddressSet,
     rejected: AddressSet,
     entrypoints: AddressSet,
+    primary_range: Option<GuestRange>,
     instruction_limit: usize,
     block_limit: usize,
     instruction_count: usize,
+    inline_count: usize,
     sparse_direct_branches: usize,
     cut_at_budget: bool,
 }
@@ -289,18 +403,22 @@ impl<'source, 'buffer, 'instructions, 'code>
         };
         let pending = AddressSet::with(request.guest_rip);
         let entrypoints = AddressSet::with(request.guest_rip);
+        let block_decoder = BlockDecoder::new(source, request.guest_mode, window);
         Self {
             request,
-            block_decoder: BlockDecoder::new(source, request.guest_mode, window),
+            block_decoder,
             blocks: Vec::new(),
+            inlined_callees: Vec::new(),
             instructions,
             code,
             pending,
             rejected: AddressSet::new(),
             entrypoints,
+            primary_range: None,
             instruction_limit,
             block_limit,
             instruction_count: 0,
+            inline_count: 0,
             sparse_direct_branches: 0,
             cut_at_budget: false,
         }
@@ -361,6 +479,9 @@ impl<'source, 'buffer, 'instructions, 'code>
                 continue;
             }
 
+            if guest_rip == self.request.guest_rip {
+                self.primary_range = self.block_decoder.cached_range();
+            }
             self.instruction_count += block.instructions(&self.instructions).len();
             let index = self.insert(block);
             if self.blocks[index].stop() == DecodeStop::Budget {
@@ -399,7 +520,7 @@ impl<'source, 'buffer, 'instructions, 'code>
                 }
             }
         }
-        let covered_ranges = covered_ranges(&self.blocks);
+        let covered_ranges = covered_ranges(&self.blocks, &self.inlined_callees, None);
         if !self
             .blocks
             .iter()
@@ -407,19 +528,17 @@ impl<'source, 'buffer, 'instructions, 'code>
         {
             return Err(BackendError::EmptyBlock);
         }
-        let guest_start = self
-            .blocks
+        let guest_start = covered_ranges
             .first()
-            .map(DecodedBlock::start)
+            .map(|range| range.start)
             .ok_or(BackendError::EmptyBlock)?;
-        let guest_end = self
-            .blocks
-            .iter()
-            .map(DecodedBlock::end)
-            .max()
+        let guest_end = covered_ranges
+            .last()
+            .map(|range| range.end)
             .ok_or(BackendError::EmptyBlock)?;
         Ok(DecodedSuperBlock {
             blocks: self.blocks,
+            inlined_callees: self.inlined_callees,
             instructions: core::mem::take(self.instructions),
             code: core::mem::take(self.code),
             entrypoints: self.entrypoints,
@@ -505,7 +624,11 @@ impl<'source, 'buffer, 'instructions, 'code>
                     );
                 }
                 FlowControl::Call if allow_entrypoint_successors => {
-                    self.add_entrypoint_successor(next_ip);
+                    if self.try_inline_leaf_call(index, &last) {
+                        self.add_successor(next_ip, next_ip);
+                    } else {
+                        self.add_entrypoint_successor(next_ip);
+                    }
                 }
                 FlowControl::IndirectCall if allow_entrypoint_successors => {
                     if !self
@@ -518,6 +641,113 @@ impl<'source, 'buffer, 'instructions, 'code>
                 _ => {}
             },
         }
+    }
+
+    #[inline(never)]
+    fn try_inline_leaf_call(&mut self, block_index: usize, last: &Instruction) -> bool {
+        if self.request.single_instruction
+            || self.request.code_validation != CodeValidation::None
+            || self.inline_count >= MAX_LEAF_INLINES_PER_UNIT
+        {
+            return false;
+        }
+        if last.mnemonic() != Mnemonic::Call
+            || !is_near_branch(last.op0_kind())
+            || last.code() == Code::Call_rel16
+        {
+            return false;
+        }
+        let target = last.near_branch_target();
+        let next_ip = last.next_ip();
+        if target == next_ip {
+            return false;
+        }
+        let caller_start = self.blocks[block_index].start();
+        let caller_end = self.blocks[block_index].end();
+        if target.abs_diff(caller_end) > MAX_LEAF_INLINE_DISTANCE
+            || (target >= caller_start && target < caller_end)
+        {
+            return false;
+        }
+        let Some(primary_range) = self.primary_range else {
+            return false;
+        };
+        if !primary_range.contains(target) {
+            return false;
+        }
+        if !self.block_decoder.is_translated_target(target) {
+            return false;
+        }
+        if let Some(callee_index) = self
+            .inlined_callees
+            .iter()
+            .position(|callee| callee.start == target)
+        {
+            let callee = &self.inlined_callees[callee_index];
+            let callee_len = callee.instructions.len();
+            if self
+                .blocks
+                .iter()
+                .any(|block| callee.start < block.end() && callee.end > block.start())
+                || self.instruction_count.saturating_add(callee_len) > self.instruction_limit
+            {
+                return false;
+            }
+            self.instruction_count += callee_len;
+            self.inline_count += 1;
+            self.blocks[block_index].set_inlined_call(Some(callee_index));
+            return true;
+        }
+        let remaining = self.instruction_limit.saturating_sub(self.instruction_count);
+        if remaining < 2 {
+            return false;
+        }
+        let expected_return_ty = match self.request.guest_mode {
+            GuestMode::X86_64 => aarch64_ir::Type::I64,
+            GuestMode::X86 => aarch64_ir::Type::I32,
+        };
+        let Some((inst_range, callee_start, callee_end)) = self.block_decoder.decode_leaf_candidate(
+            target,
+            primary_range.end,
+            remaining.min(MAX_LEAF_INLINE_INSTRUCTIONS),
+            expected_return_ty,
+            self.instructions,
+        ) else {
+            return false;
+        };
+        if self
+            .blocks
+            .iter()
+            .any(|block| callee_start < block.end() && callee_end > block.start())
+        {
+            self.instructions.truncate(inst_range.start);
+            return false;
+        }
+        let mut min_start = callee_start;
+        let mut max_end = callee_end;
+        for block in &self.blocks {
+            min_start = min_start.min(block.start());
+            max_end = max_end.max(block.end());
+        }
+        for callee in &self.inlined_callees {
+            min_start = min_start.min(callee.start);
+            max_end = max_end.max(callee.end);
+        }
+        if max_end.saturating_sub(min_start) > MAX_INLINED_UNIT_SPAN {
+            self.instructions.truncate(inst_range.start);
+            return false;
+        }
+        let callee_len = inst_range.len();
+        let callee_index = self.inlined_callees.len();
+        self.inlined_callees.push(InlinedCallee {
+            instructions: inst_range,
+            start: callee_start,
+            end: callee_end,
+        });
+        self.instruction_count += callee_len;
+        self.inline_count += 1;
+        self.blocks[block_index].set_inlined_call(Some(callee_index));
+        true
     }
 
     fn add_entrypoint_successor(&mut self, target: u64) {
@@ -580,13 +810,46 @@ fn is_near_branch(kind: OpKind) -> bool {
     )
 }
 
-fn covered_ranges(blocks: &[DecodedBlock]) -> Vec<GuestRange> {
-    let mut ranges = Vec::<GuestRange>::with_capacity(blocks.len());
+fn covered_ranges(
+    blocks: &[DecodedBlock],
+    inlined_callees: &[InlinedCallee],
+    active_callees: Option<&[bool]>,
+) -> Vec<GuestRange> {
+    if inlined_callees.is_empty() {
+        let mut ranges = Vec::<GuestRange>::with_capacity(blocks.len());
+        for block in blocks {
+            let next = GuestRange {
+                start: block.start(),
+                end: block.end(),
+            };
+            if let Some(last) = ranges.last_mut()
+                && next.start <= last.end
+            {
+                last.end = last.end.max(next.end);
+            } else {
+                ranges.push(next);
+            }
+        }
+        return ranges;
+    }
+    let mut raw = Vec::<GuestRange>::with_capacity(blocks.len() + inlined_callees.len());
     for block in blocks {
-        let next = GuestRange {
+        raw.push(GuestRange {
             start: block.start(),
             end: block.end(),
-        };
+        });
+    }
+    for (index, callee) in inlined_callees.iter().enumerate() {
+        if active_callees.is_none_or(|active| active[index]) {
+            raw.push(GuestRange {
+                start: callee.start,
+                end: callee.end,
+            });
+        }
+    }
+    raw.sort_unstable_by_key(|range| range.start);
+    let mut ranges = Vec::<GuestRange>::with_capacity(raw.len());
+    for next in raw {
         if let Some(last) = ranges.last_mut()
             && next.start <= last.end
         {
@@ -1156,5 +1419,76 @@ mod tests {
         assert_eq!(decoded.blocks.len(), 1);
         assert_eq!(decoded.blocks[0].stop(), DecodeStop::ExternalFallthrough);
         assert_eq!(decoded.guest_end, 0x1005);
+    }
+
+    #[test]
+    fn inlines_short_leaf_call_and_covers_callee_range() {
+        let bytes = &[
+            0xe8, 0x0b, 0x00, 0x00, 0x00,
+            0x83, 0xc0, 0x01,
+            0xc3,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x8d, 0x47, 0x0a,
+            0xc3,
+        ];
+        let decoded = decode_bytes(bytes);
+
+        assert_eq!(decoded.inlined_callees.len(), 1);
+        assert_eq!(decoded.blocks.len(), 2);
+        assert_eq!(decoded.blocks[0].inlined_call(), Some(0));
+        assert!(!decoded.entrypoints.contains(0x1005));
+        assert_eq!(decoded.instruction_count(), 5);
+        assert_eq!(decoded.guest_start(), 0x1000);
+        assert_eq!(decoded.guest_end(), 0x1014);
+        assert!(
+            decoded
+                .covered_ranges()
+                .iter()
+                .any(|range| range.start == 0x1010 && range.end == 0x1014)
+        );
+        assert!(decoded.instruction(0x1010).is_some());
+        assert!(decoded.instruction(0x1013).is_some());
+    }
+
+    #[test]
+    fn skips_leaf_inlining_for_single_instruction_checked_code_and_call_next() {
+        let leaf_bytes = &[
+            0xe8, 0x0b, 0x00, 0x00, 0x00,
+            0x83, 0xc0, 0x01,
+            0xc3,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x8d, 0x47, 0x0a,
+            0xc3,
+        ];
+        let single = decode(
+            CompileRequest::new(0x1000).with_single_instruction(),
+            &Code {
+                start: 0x1000,
+                bytes: leaf_bytes,
+            },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(single.inlined_callees.is_empty());
+
+        let checked = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &Code {
+                start: 0x1000,
+                bytes: leaf_bytes,
+            },
+            &mut Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(checked.inlined_callees.is_empty());
+
+        let call_next = decode_bytes(&[
+            0xe8, 0x00, 0x00, 0x00, 0x00,
+            0x58,
+            0xc3,
+        ]);
+        assert!(call_next.inlined_callees.is_empty());
     }
 }

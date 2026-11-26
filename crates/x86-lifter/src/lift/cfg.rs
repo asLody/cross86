@@ -274,6 +274,18 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             if last.mnemonic() != Mnemonic::Call {
                 return unsupported(last);
             }
+            if block.inlined_call().is_some() {
+                if last.flow_control() != FlowControl::Call || !is_near_branch(last.op0_kind()) {
+                    return unsupported(last);
+                }
+                return Ok(Flow::Branch {
+                    taken: Target::Exit {
+                        reason: ExitReason::Return,
+                        value: ExitValue::Dynamic,
+                    },
+                    skipped: direct_target(cfg, block_index, last.next_ip()),
+                });
+            }
             let value = match last.flow_control() {
                 FlowControl::Call if is_near_branch(last.op0_kind()) => {
                     ExitValue::Guest(last.near_branch_target())

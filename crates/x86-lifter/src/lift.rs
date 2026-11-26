@@ -21,7 +21,7 @@ use cfg::{Cfg, ExitValue, Flow, Target, Transfer};
 use context::LiftCtx;
 use edges::{Destination, Terminator, resolve_flow};
 use flags::FlagState;
-pub use input::{BlockEntry, DecodedBlock};
+pub use input::{BlockEntry, DecodedBlock, InlinedCall};
 use state::{GuestState, GuestStateLayout};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -93,8 +93,12 @@ pub fn lift_pooled_timed(
         if block.instructions().is_empty() {
             return Err(LiftError::EmptyBlock);
         }
+        let extra = block
+            .inlined_call()
+            .map_or(0, |call| call.instructions().len());
         count
             .checked_add(block.instructions().len())
+            .and_then(|count| count.checked_add(extra))
             .ok_or(LiftError::EmptyBlock)
     })?;
     if instruction_count == 0 {
@@ -217,6 +221,9 @@ pub fn lift_pooled_timed(
             );
             (source, sp)
         };
+        if body_len > 0 && input.inlined_call().is_some() {
+            state.flush_rsp(&mut block)?;
+        }
         prepare_instruction(
             &mut block,
             &mut state,
@@ -232,6 +239,26 @@ pub fn lift_pooled_timed(
             ctx.x87_pending_exception()?;
         }
         let flow = cfg.flow(block_index)?;
+        if let Some(inlined) = input.inlined_call() {
+            lift_inlined_call(
+                block,
+                &mut state,
+                last,
+                source,
+                mode,
+                options,
+                last_options,
+                inlined,
+                block_index,
+                flow,
+                blocks,
+                &body_blocks,
+                &predecessor_counts,
+                &mut entry_flags,
+                &mut entry_ymm_zero,
+            )?;
+            continue;
+        }
         match resolve_flow(&body_blocks, flow) {
             Terminator::Jump { target, transfer } => {
                 let (transfer_value, return_address) = if transfer == Transfer::Call {
@@ -444,6 +471,148 @@ fn propagate_ymm_zero(
         }
         Flow::Jump { .. } => {}
     }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lift_inlined_call<'a>(
+    mut block: BlockBuilder<'_>,
+    state: &mut GuestState,
+    last: &iced_x86::Instruction,
+    source: aarch64_ir::SourceId,
+    mode: GuestMode,
+    options: LiftOptions,
+    last_options: LiftOptions,
+    inlined: InlinedCall<'a>,
+    block_index: usize,
+    flow: Flow,
+    blocks: &[DecodedBlock<'a>],
+    body_blocks: &[aarch64_ir::BlockId],
+    predecessor_counts: &[u16],
+    entry_flags: &mut [Option<FlagState>],
+    entry_ymm_zero: &mut [u16],
+) -> Result<(), LiftError> {
+    let return_address = {
+        let mut ctx = LiftCtx::new(&mut block, state, last, source, mode, last_options);
+        let (_, return_address) = ctx.prepare_call()?;
+        return_address
+    };
+    state.flush_rsp(&mut block)?;
+    block.clear_statepoint();
+
+    let callee_instructions = inlined.instructions();
+    if callee_instructions.is_empty() {
+        return Err(LiftError::EmptyBlock);
+    }
+    let callee_body_len = callee_instructions.len() - 1;
+    let callee_last = &callee_instructions[callee_body_len];
+    let mut callee_expected_ip = callee_instructions[0].ip();
+    for callee_index in 0..callee_body_len {
+        let callee_inst = &callee_instructions[callee_index];
+        let (c_source, c_class, c_has_trap) = source::add(
+            &mut block,
+            callee_inst,
+            callee_index,
+            callee_instructions.len(),
+            &mut callee_expected_ip,
+        )?;
+        prepare_instruction(
+            &mut block,
+            state,
+            c_source,
+            false,
+            requires_statepoint_with_class(
+                callee_inst,
+                c_class,
+                c_has_trap,
+                options.deliver_pending_x87_exceptions,
+            ),
+        )?;
+        let c_options =
+            options.with_memory_order(inlined.memory_order(callee_index, options.memory_order));
+        let mut ctx = LiftCtx::new(&mut block, state, callee_inst, c_source, mode, c_options);
+        instruction::lift(&mut ctx, c_class)?;
+        block.clear_statepoint();
+    }
+
+    let (ret_source, ret_class, ret_has_trap) = source::add(
+        &mut block,
+        callee_last,
+        callee_body_len,
+        callee_instructions.len(),
+        &mut callee_expected_ip,
+    )?;
+    if ret_class != crate::InstClass::Return || ret_has_trap {
+        return Err(LiftError::UnsupportedInstruction {
+            ip: callee_last.ip(),
+            code: callee_last.code(),
+        });
+    }
+    prepare_instruction(
+        &mut block,
+        state,
+        ret_source,
+        false,
+        requires_statepoint_with_class(
+            callee_last,
+            ret_class,
+            ret_has_trap,
+            options.deliver_pending_x87_exceptions,
+        ),
+    )?;
+    if options.deliver_pending_x87_exceptions && crate::support::delivers_pending_x87(callee_last) {
+        let ret_options =
+            options.with_memory_order(inlined.memory_order(callee_body_len, options.memory_order));
+        let mut ctx = LiftCtx::new(&mut block, state, callee_last, ret_source, mode, ret_options);
+        ctx.x87_pending_exception()?;
+    }
+    let popped = {
+        let ret_options =
+            options.with_memory_order(inlined.memory_order(callee_body_len, options.memory_order));
+        let mut ctx = LiftCtx::new(&mut block, state, callee_last, ret_source, mode, ret_options);
+        ctx.prepare_transfer(Transfer::Return)?
+            .ok_or(LiftError::MissingTransferValue)?
+    };
+    state.flags_mut().finish(&mut block, ret_source)?;
+    let return_ty = block
+        .value_type(popped)
+        .ok_or(LiftError::MissingTransferValue)?;
+    if block.value_type(return_address) != Some(return_ty) {
+        return Err(LiftError::MissingTransferValue);
+    }
+    let diff = block.xor(ret_source, popped, return_address, return_ty)?;
+    state.flush(&mut block)?;
+    let edge_flags = state.edge_flags(&block);
+    propagate_flags(
+        block_index,
+        flow,
+        edge_flags,
+        blocks,
+        predecessor_counts,
+        entry_flags,
+    );
+    propagate_ymm_zero(
+        block_index,
+        flow,
+        state.ymm_high_zero_mask(),
+        blocks,
+        predecessor_counts,
+        entry_ymm_zero,
+    );
+    block.clear_statepoint();
+    let Terminator::Branch { taken, skipped } = resolve_flow(body_blocks, flow) else {
+        return Err(LiftError::MissingTransferValue);
+    };
+    let taken = branch_target(&mut block, taken, Some(popped))?;
+    let skipped = branch_target(&mut block, skipped, None)?;
+    block.branch_targets(
+        Some(ret_source),
+        aarch64_ir::BranchCondition::Value(diff),
+        taken,
+        skipped,
+    )?;
+    Ok(())
 }
 
 #[inline]

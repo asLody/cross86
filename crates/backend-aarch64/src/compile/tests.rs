@@ -5779,3 +5779,206 @@ fn quiet_vector_mask_compares_fit_the_arm64ec_vector_scratch_budget() {
         assert!(!output.code_words().is_empty());
     }
 }
+
+#[test]
+fn inlined_leaf_call_records_callee_fault_and_covered_range() {
+    let bytes = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00,
+        0x83, 0xc0, 0x01,
+        0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x8b, 0x07,
+        0xc3,
+    ];
+    let output = compile_with(
+        bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        }),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+
+    assert!(
+        output
+            .covered_ranges()
+            .iter()
+            .any(|range| range.start == 0x1010 && range.end == 0x1013)
+    );
+    assert!(output.faults.iter().any(|fault| fault.guest_ip() == 0x1000));
+    assert!(output.faults.iter().any(|fault| fault.guest_ip() == 0x1010));
+    assert!(output.faults.iter().any(|fault| fault.guest_ip() == 0x1012));
+    assert!(output.pending_links.is_empty());
+    assert!(
+        !output
+            .entrypoints()
+            .iter()
+            .any(|entry| entry.guest_rip == 0x1005)
+    );
+
+    let aliased_rsp_bytes = &[
+        0x48, 0x89, 0xec,
+        0xe8, 0x08, 0x00, 0x00, 0x00,
+        0x83, 0xc0, 0x01,
+        0xc3,
+        0x90, 0x90, 0x90, 0x90,
+        0x8d, 0x47, 0x0a,
+        0xc3,
+    ];
+    let aliased = compile_with(
+        aliased_rsp_bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        }),
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+    );
+    let call_sp = aliased
+        .statepoints
+        .iter()
+        .find(|point| point.guest_ip() == 0x1003)
+        .unwrap_or_else(|| panic!("inlined call must keep its statepoint"));
+    assert!(
+        !aliased
+            .recovery_values
+            .iter()
+            .any(|value| value.word_offset() == call_sp.word_offset())
+    );
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn inlined_leaf_call_executes_normal_and_hijacked_return_precisely() {
+    let run_case = |code: &[u8], initial_rdi: u64| -> (GuestContext, u64) {
+        let output = compile_with(
+            code,
+            CompileRequest::new(0x1000).with_budget(BlockBudget {
+                instruction_limit: 32,
+                block_limit: 8,
+            }),
+            HostFeatures::empty(),
+            TranslationOptions::default(),
+        );
+        let bytes = core::mem::size_of_val(output.code_words());
+        let stubs = super::RuntimeStubs::new(HostFeatures::empty());
+        let stub_bytes = core::mem::size_of_val(stubs.words());
+        let memory = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let stub_memory = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                stub_bytes,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(stub_memory, libc::MAP_FAILED);
+        unsafe {
+            pthread_jit_write_protect_np(0);
+            core::ptr::copy_nonoverlapping(
+                output.code_words().as_ptr(),
+                memory.cast(),
+                output.code_words().len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                stubs.words().as_ptr(),
+                stub_memory.cast(),
+                stubs.words().len(),
+            );
+            sys_icache_invalidate(memory.cast_const(), bytes);
+            sys_icache_invalidate(stub_memory.cast_const(), stub_bytes);
+            pthread_jit_write_protect_np(1);
+        }
+
+        let entry = unsafe {
+            core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*mut GuestContext) -> u64>(
+                memory,
+            )
+        };
+        let mut stack = [0_u64; 16];
+        stack[12] = 0x9000;
+        let stack_top = core::ptr::addr_of_mut!(stack[12]) as u64;
+        let ret_cache = [0_u64; 16];
+        let mut callret_entries = [0_u64; 64];
+        let callret_base = callret_entries.as_mut_ptr() as u64;
+        let callret_end = callret_base + core::mem::size_of_val(&callret_entries) as u64;
+        let mut context = GuestContext::default();
+        context.gpr[4] = stack_top;
+        context.gpr[7] = initial_rdi;
+        let stub_base = stub_memory as u64;
+        context.runtime.ret_cache_ptr = ret_cache.as_ptr() as u64;
+        context.runtime.ret_cache_mask = 0;
+        context.runtime.callret_stack_ptr = callret_end;
+        context.runtime.callret_stack_base = callret_base;
+        context.runtime.callret_stack_guard_start = callret_base;
+        context.runtime.callret_stack_end = callret_end;
+        context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
+        context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
+        context.runtime.jit_indirect_miss_entry = stubs.indirect_miss_entry(stub_base);
+        context.runtime.jit_call_miss_entry = stubs.call_miss_entry(stub_base);
+        context.runtime.jit_return_miss_entry = stubs.return_miss_entry(stub_base);
+        context.runtime.jit_return_entry = stubs.return_entry(stub_base);
+        context.runtime.jit_recovery_entry = stubs.recovery_entry(stub_base);
+        context.backend.helper_call_entry = stubs.helper_call_entry(stub_base);
+        context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
+        context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
+        context.backend.jit_return_cache_entry = stubs.return_cache_entry(stub_base);
+        context.backend.jit_return_lookup_entry = stubs.return_lookup_entry(stub_base);
+        context.backend.jit_link_miss_entry = stubs.link_miss_entry(stub_base);
+        let result = unsafe { entry(&mut context) };
+        assert_eq!(result, encode_host_exit());
+        let unmap = unsafe { libc::munmap(memory, bytes) };
+        assert_eq!(unmap, 0);
+        let unmap = unsafe { libc::munmap(stub_memory, stub_bytes) };
+        assert_eq!(unmap, 0);
+        (context, stack_top)
+    };
+
+    let normal_code = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00,
+        0x75, 0x02,
+        0xb2, 0x77,
+        0x48, 0x01, 0xf8,
+        0xc3,
+        0x90, 0x90, 0x90,
+        0x48, 0x8b, 0x04, 0x24,
+        0x85, 0xff,
+        0xc3,
+    ];
+    let (ctx, stack_top) = run_case(normal_code, 0);
+    assert_eq!(ctx.gpr[0], 0x1005);
+    assert_eq!(ctx.gpr[2], 0x77);
+    assert_eq!(ctx.gpr[4], stack_top + 8);
+    assert_eq!(ctx.runtime.exit.exit_tag(), Some(ExitTag::Ret));
+    assert_eq!(ctx.runtime.exit.rip, 0x100c);
+    assert_eq!(ctx.runtime.exit.arg0, 0x9000);
+
+    let hijacked_code = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00,
+        0xb8, 0x99, 0x00, 0x00, 0x00,
+        0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0xc7, 0x04, 0x24, 0x00, 0x20, 0x00, 0x00,
+        0xb8, 0x2a, 0x00, 0x00, 0x00,
+        0xc3,
+    ];
+    let (ctx, stack_top) = run_case(hijacked_code, 0);
+    assert_eq!(ctx.gpr[0], 42);
+    assert_eq!(ctx.gpr[4], stack_top);
+    assert_eq!(ctx.runtime.exit.exit_tag(), Some(ExitTag::Ret));
+    assert_eq!(ctx.runtime.exit.rip, 0x101d);
+    assert_eq!(ctx.runtime.exit.arg0, 0x2000);
+}

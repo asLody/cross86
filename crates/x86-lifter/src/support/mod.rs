@@ -207,6 +207,11 @@ pub(crate) const fn instruction_class(code: Code) -> InstClass {
     CODE_CLASSES[code as usize]
 }
 
+#[must_use]
+pub fn has_static_trap(inst: &Instruction) -> bool {
+    static_trap(inst).is_some()
+}
+
 pub(crate) fn static_trap(inst: &Instruction) -> Option<aarch64_ir::TrapKind> {
     if inst.code() == Code::Aam_imm8 && inst.immediate8() == 0 {
         return Some(aarch64_ir::TrapKind::DivideError);

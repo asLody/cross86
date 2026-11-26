@@ -1,8 +1,8 @@
 use crate::pool::BufferPool;
 use crate::state::StateWriteRange;
 use crate::{
-    ArenaId, BlockId, BranchTarget, InstId, Opcode, StateSlot, StateWrite, SuperBlock,
-    TerminatorKind,
+    ArenaId, BlockId, BranchTarget, InstId, OpProperties, Opcode, StateSlot, StateWrite,
+    SuperBlock, TerminatorKind,
 };
 
 const ALL_STATE: usize = usize::MAX >> (usize::BITS as usize - StateSlot::COUNT);
@@ -86,6 +86,57 @@ mod tests {
             let out = live_out(&ir, entry, &[0]);
             assert_eq!(gen_mask | (out & !kill_mask), scan_block(&ir, entry, &[0]));
         }
+    }
+
+    #[test]
+    fn faulting_instruction_observes_state_before_later_overwrites() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let entry = builder.entry();
+        let mut block = builder.block(entry).unwrap();
+        let addr = block.read_state(source, Type::I64, StateSlot::Gpr(7)).unwrap();
+        let access = block
+            .add_memory(crate::MemoryAccess::temporal(
+                crate::AccessSize::Qword,
+                crate::Alignment::Unknown,
+                crate::MemoryOrder::Relaxed,
+                crate::FaultMode::Guest,
+                crate::RestartMode::Source,
+            )
+            .unwrap())
+            .unwrap();
+        block
+            .set_statepoint(
+                source,
+                FlagRecovery::new(
+                    RecoveryFlags::Native {
+                        carry_inverted: true,
+                    },
+                    true,
+                ),
+                [],
+            )
+            .unwrap();
+        block
+            .load_mem(
+                source,
+                addr,
+                addr,
+                Type::I64,
+                crate::MemoryOperand::new(access, crate::MemoryOffset::Base),
+            )
+            .unwrap();
+        block.clear_statepoint();
+        let value = block.immediate(source, Type::I64, 0).unwrap();
+        block.write_state(source, value, StateSlot::Gpr(0)).unwrap();
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap();
+        let ir = builder.finish().unwrap();
+        let live = scan_block(&ir, entry, &[0]);
+        assert_ne!(live & (1 << StateSlot::Gpr(0).index()), 0);
+        let (gen_mask, kill_mask) = summarize_block(&ir, entry);
+        assert_eq!(gen_mask | (0 & !kill_mask), live);
     }
 }
 
@@ -171,6 +222,11 @@ fn summarize_block(superblock: &SuperBlock, block: BlockId) -> (usize, usize) {
     let mut kill_mask = 0_usize;
     if let Some((_, instructions)) = superblock.block_instruction_slice(block) {
         for instruction in instructions.iter().rev() {
+            if instruction.properties().contains(OpProperties::MAY_FAULT) {
+                gen_mask = ALL_STATE;
+                kill_mask = ALL_STATE;
+                continue;
+            }
             match instruction.opcode() {
                 Opcode::ReadState => {
                     if let Some(slot) = StateSlot::decode(instruction.aux()) {
@@ -199,6 +255,10 @@ fn scan_block(superblock: &SuperBlock, block: BlockId, live_in: &[usize]) -> usi
     let mut live = live_out(superblock, block, live_in);
     if let Some((_, instructions)) = superblock.block_instruction_slice(block) {
         for instruction in instructions.iter().rev() {
+            if instruction.properties().contains(OpProperties::MAY_FAULT) {
+                live = ALL_STATE;
+                continue;
+            }
             match instruction.opcode() {
                 Opcode::ReadState => {
                     if let Some(slot) = StateSlot::decode(instruction.aux()) {

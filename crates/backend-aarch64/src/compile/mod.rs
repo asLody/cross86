@@ -307,7 +307,8 @@ impl<'ctx> BlockCompiler<'ctx> {
             self.volatile_memory_order(),
             memory_orders,
         );
-        let blocks = decoded.lift_blocks(memory_orders);
+        let inlined_calls = decoded.lift_inlined_calls(memory_orders);
+        let blocks = decoded.lift_blocks(memory_orders, &inlined_calls);
         let options = self.context.translation_options();
         x86_lifter::lift_pooled_timed(
             guest_mode(request.guest_mode),

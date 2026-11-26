@@ -205,6 +205,10 @@ impl GuestState {
         self.flush_mask(block, self.dirty)
     }
 
+    pub(super) fn flush_rsp(&mut self, block: &mut BlockBuilder<'_>) -> Result<(), LiftError> {
+        self.flush_mask(block, self.dirty & (1_u64 << StateSlot::Gpr(4).index()))
+    }
+
     pub(super) fn set_statepoint(
         &mut self,
         block: &mut BlockBuilder<'_>,

@@ -16,9 +16,36 @@ impl BlockEntry {
 }
 
 #[derive(Copy, Clone)]
+pub struct InlinedCall<'a> {
+    instructions: &'a [Instruction],
+    memory_orders: &'a [MemoryOrder],
+}
+
+impl<'a> InlinedCall<'a> {
+    #[must_use]
+    pub const fn new(instructions: &'a [Instruction], memory_orders: &'a [MemoryOrder]) -> Self {
+        Self {
+            instructions,
+            memory_orders,
+        }
+    }
+
+    #[must_use]
+    pub const fn instructions(self) -> &'a [Instruction] {
+        self.instructions
+    }
+
+    #[must_use]
+    pub fn memory_order(self, index: usize, fallback: MemoryOrder) -> MemoryOrder {
+        self.memory_orders.get(index).copied().unwrap_or(fallback)
+    }
+}
+
+#[derive(Copy, Clone)]
 pub struct DecodedBlock<'a> {
     instructions: &'a [Instruction],
     memory_orders: &'a [MemoryOrder],
+    inlined_call: Option<&'a InlinedCall<'a>>,
     entry: BlockEntry,
 }
 
@@ -35,6 +62,7 @@ impl<'a> DecodedBlock<'a> {
         Self {
             instructions,
             memory_orders: &[],
+            inlined_call: None,
             entry,
         }
     }
@@ -48,7 +76,22 @@ impl<'a> DecodedBlock<'a> {
         Self {
             instructions,
             memory_orders,
+            inlined_call: None,
             entry,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_inlined_call(mut self, inlined_call: Option<&'a InlinedCall<'a>>) -> Self {
+        self.inlined_call = inlined_call;
+        self
+    }
+
+    #[must_use]
+    pub const fn inlined_call(self) -> Option<InlinedCall<'a>> {
+        match self.inlined_call {
+            Some(call) => Some(*call),
+            None => None,
         }
     }
 

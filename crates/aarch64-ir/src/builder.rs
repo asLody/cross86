@@ -1104,7 +1104,7 @@ impl<'a> BlockBuilder<'a, Open> {
             let Some(value) = self.owner.superblock.values.get(condition) else {
                 return Err(BuildError::InvalidValue(condition));
             };
-            if value.ty() != Type::I32 {
+            if !matches!(value.ty(), Type::I32 | Type::I64) {
                 return Err(BuildError::BranchConditionType);
             }
         }

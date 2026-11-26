@@ -8,7 +8,7 @@ use iced_x86::{
 };
 use runtime::compile::CodeSource;
 use runtime::frontend::GuestMode;
-use runtime::memory::FrontendMemoryError;
+use runtime::memory::{FrontendMemoryError, GuestRange};
 
 use crate::shared::error::BackendError;
 
@@ -17,6 +17,8 @@ const MAX_BLOCK_BYTES: usize = 4096;
 const INITIAL_DECODE_BYTES: usize = 64;
 const OVERLAPPING_CALL_PROBE_BYTES: usize = 64;
 const OVERLAPPING_CALL_MAX_STRIDE: usize = 16;
+const LEAF_INLINE_PROBE_BYTES: usize = 64;
+const MAX_LEAF_DECODE_INSTRUCTIONS: usize = 12;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum DecodeStop {
@@ -27,12 +29,15 @@ pub(super) enum DecodeStop {
     EndOfRange,
 }
 
+const NO_INLINED_CALL: u32 = u32::MAX;
+
 pub(super) struct DecodedBlock {
     instructions: Range<usize>,
     start: u64,
     end: u64,
-    stop: DecodeStop,
     code: Option<Range<usize>>,
+    inlined_call: u32,
+    stop: DecodeStop,
 }
 
 impl DecodedBlock {
@@ -46,6 +51,20 @@ impl DecodedBlock {
 
     pub(super) fn stop(&self) -> DecodeStop {
         self.stop
+    }
+
+    pub(super) const fn inlined_call(&self) -> Option<usize> {
+        if self.inlined_call == NO_INLINED_CALL {
+            None
+        } else {
+            Some(self.inlined_call as usize)
+        }
+    }
+
+    pub(super) fn set_inlined_call(&mut self, callee: Option<usize>) {
+        self.inlined_call = callee
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or(NO_INLINED_CALL);
     }
 
     pub(super) fn code<'a>(&self, arena: &'a [u8]) -> Option<&'a [u8]> {
@@ -108,12 +127,14 @@ impl DecodedBlock {
             code.end = split;
             tail
         });
+        let inlined_call = core::mem::replace(&mut self.inlined_call, NO_INLINED_CALL);
         Some(Self {
             instructions,
             start: guest_rip,
             end,
             stop,
             code,
+            inlined_call,
         })
     }
 }
@@ -124,6 +145,7 @@ pub(super) struct BlockDecoder<'source, 'buffer> {
     bitness: u32,
     window_start: u64,
     window: &'buffer mut Vec<u8>,
+    cached_range: Option<GuestRange>,
 }
 
 impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
@@ -132,6 +154,7 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         mode: GuestMode,
         window: &'buffer mut Vec<u8>,
     ) -> Self {
+        window.clear();
         let bitness = match mode {
             GuestMode::X86_64 => 64,
             GuestMode::X86 => 32,
@@ -142,18 +165,20 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
             bitness,
             window_start: 0,
             window,
+            cached_range: None,
         }
     }
 
-    pub(super) fn decode(
-        &mut self,
-        guest_rip: u64,
-        instruction_limit: usize,
-        next_boundary: u64,
-        validate_code: bool,
-        instructions: &mut Vec<Instruction>,
-        code: &mut Vec<u8>,
-    ) -> Result<DecodedBlock, BackendError> {
+    pub(super) const fn cached_range(&self) -> Option<GuestRange> {
+        self.cached_range
+    }
+
+    fn query_range(&mut self, guest_rip: u64) -> Result<GuestRange, BackendError> {
+        if let Some(range) = self.cached_range
+            && range.contains(guest_rip)
+        {
+            return Ok(range);
+        }
         let range = self
             .source
             .query_executable_range(guest_rip)
@@ -168,6 +193,24 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 end: range.end,
             });
         }
+        let range = GuestRange {
+            start: range.start,
+            end: range.end,
+        };
+        self.cached_range = Some(range);
+        Ok(range)
+    }
+
+    pub(super) fn decode(
+        &mut self,
+        guest_rip: u64,
+        instruction_limit: usize,
+        next_boundary: u64,
+        validate_code: bool,
+        instructions: &mut Vec<Instruction>,
+        code: &mut Vec<u8>,
+    ) -> Result<DecodedBlock, BackendError> {
+        let range = self.query_range(guest_rip)?;
 
         let available = usize::try_from(range.end - guest_rip).unwrap_or(usize::MAX);
         let requested = instruction_limit
@@ -315,7 +358,81 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 .unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
             stop,
             code: code_start.map(|start| start..code.len()),
+            inlined_call: NO_INLINED_CALL,
         })
+    }
+
+    pub(super) fn decode_leaf_candidate(
+        &self,
+        target: u64,
+        range_end: u64,
+        max_instructions: usize,
+        expected_return_ty: aarch64_ir::Type,
+        instructions: &mut Vec<Instruction>,
+    ) -> Option<(Range<usize>, u64, u64)> {
+        let limit = max_instructions.min(MAX_LEAF_DECODE_INSTRUCTIONS);
+        if limit < 2 || target >= range_end {
+            return None;
+        }
+        let available = usize::try_from(range_end - target)
+            .unwrap_or(usize::MAX)
+            .min(LEAF_INLINE_PROBE_BYTES);
+        if available < 2 {
+            return None;
+        }
+        let mut stack_buf = [0_u8; LEAF_INLINE_PROBE_BYTES];
+        let bytes: &[u8] = if let Some(offset) = target
+            .checked_sub(self.window_start)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset.saturating_add(available) <= self.window.len())
+        {
+            &self.window[offset..offset + available]
+        } else {
+            let slice = &mut stack_buf[..available];
+            self.source.read_code(target, slice).ok()?;
+            slice
+        };
+
+        let mut decoder = Decoder::with_ip(self.bitness, bytes, target, DecoderOptions::AMD);
+        let mut decoded = [Instruction::default(); MAX_LEAF_DECODE_INSTRUCTIONS];
+        let mut count = 0usize;
+        while count < limit && decoder.can_decode() {
+            let Ok(instruction) = decode_instruction(&mut decoder, bytes, self.bitness) else {
+                return None;
+            };
+            if x86_lifter::has_static_trap(&instruction)
+                || !x86_lifter::supports_in_mode(self.mode, &instruction)
+            {
+                return None;
+            }
+            if instruction.flow_control() == FlowControl::Return {
+                if count == 0
+                    || instruction.op_count() != 0
+                    || x86_lifter::near_return_type(self.mode, instruction.code())
+                        != Some(expected_return_ty)
+                {
+                    return None;
+                }
+                let end = instruction.next_ip();
+                if end <= target || end > range_end {
+                    return None;
+                }
+                decoded[count] = instruction;
+                count += 1;
+                let start_len = instructions.len();
+                instructions.extend_from_slice(&decoded[..count]);
+                return Some((start_len..instructions.len(), target, end));
+            }
+            if instruction.flow_control() != FlowControl::Next
+                || x86_lifter::starts_block(instruction.code())
+                || x86_lifter::ends_block(&instruction)
+            {
+                return None;
+            }
+            decoded[count] = instruction;
+            count += 1;
+        }
+        None
     }
 
     pub(super) fn has_overlapping_indirect_call_thunks(&self, continuation: u64) -> bool {
@@ -653,6 +770,7 @@ mod tests {
             end: 0x1003,
             stop: DecodeStop::Control,
             code: Some(0..bytes.len()),
+            inlined_call: NO_INLINED_CALL,
         };
 
         let tail = head
@@ -661,5 +779,30 @@ mod tests {
 
         assert_eq!(head.code(&bytes), Some(&bytes[..1]));
         assert_eq!(tail.code(&bytes), Some(&bytes[1..]));
+    }
+
+    #[test]
+    fn splitting_transfers_inlined_call_to_tail() {
+        let bytes = [0x90, 0xe8, 0x05, 0x00, 0x00, 0x00];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            instructions.push(decoder.decode());
+        }
+        let mut head = DecodedBlock {
+            instructions: 0..instructions.len(),
+            start: 0x1000,
+            end: 0x1006,
+            stop: DecodeStop::Control,
+            code: None,
+            inlined_call: 3,
+        };
+
+        let tail = head
+            .split(&instructions, 0x1001)
+            .unwrap_or_else(|| panic!("instruction boundary must split"));
+
+        assert_eq!(head.inlined_call(), None);
+        assert_eq!(tail.inlined_call(), Some(3));
     }
 }
