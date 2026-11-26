@@ -33,7 +33,9 @@ pub(super) fn value_representatives(
     }));
     if superblock.has_alias() {
         for (index, record) in values.iter().enumerate() {
-            if let ValueDef::Alias { value: source } = record.definition() {
+            if record.is_alias()
+                && let ValueDef::Alias { value: source } = record.definition()
+            {
                 representatives[index] = representatives[source.index()];
             }
         }
@@ -109,6 +111,7 @@ pub(super) fn visit_inputs(
     )
 }
 
+#[inline]
 pub(super) fn visit_terminator_inputs(
     superblock: &SuperBlock,
     block: BlockId,
@@ -117,7 +120,11 @@ pub(super) fn visit_terminator_inputs(
     let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
         return Err(CompileError::InvalidBlock(block));
     };
-    let mut push = |value| visit(read_view(superblock, value)?);
+    macro_rules! push {
+        ($val:expr) => {
+            visit(read_view(superblock, $val)?)?
+        };
+    }
     match terminator.kind() {
         TerminatorKind::Jump(_) => {}
         TerminatorKind::Branch {
@@ -126,7 +133,7 @@ pub(super) fn visit_terminator_inputs(
             skipped,
         } => {
             match condition {
-                BranchCondition::Value(value) => push(value)?,
+                BranchCondition::Value(value) => push!(value),
                 BranchCondition::Compare {
                     lhs,
                     rhs,
@@ -134,10 +141,10 @@ pub(super) fn visit_terminator_inputs(
                 } => {
                     if constant_compare(superblock, lhs, rhs, condition).is_some() {
                     } else if let Some(slice) = zero_test(superblock, lhs, rhs, condition)? {
-                        push(slice.value())?;
+                        push!(slice.value());
                     } else {
-                        push(lhs)?;
-                        push(rhs)?;
+                        push!(lhs);
+                        push!(rhs);
                     }
                 }
                 BranchCondition::Nzcv(_) | BranchCondition::Constant(_) => {}
@@ -148,7 +155,7 @@ pub(super) fn visit_terminator_inputs(
                     ..
                 } = target
                 {
-                    push(value)?;
+                    push!(value);
                 }
             }
         }
@@ -157,23 +164,23 @@ pub(super) fn visit_terminator_inputs(
             return_address,
         } => {
             if let ExitTarget::Value(value) = target {
-                push(value)?;
+                push!(value);
             }
-            push(return_address)?;
+            push!(return_address);
         }
         TerminatorKind::Exit {
             target: ExitTarget::Value(value),
             ..
-        } => push(value)?,
+        } => push!(value),
         TerminatorKind::Exit { .. } => {}
     }
     for write in superblock.exit_state(block) {
-        push(write.value())?;
+        push!(write.value());
     }
     for taken in [true, false] {
         for (_, source) in superblock.branch_flags(block, taken) {
             for value in source.values().into_iter().flatten() {
-                push(value)?;
+                push!(value);
             }
         }
     }
@@ -196,6 +203,7 @@ pub(super) fn visit_machine_inputs(
         })?;
     }
     if instruction
+        .opcode()
         .properties()
         .contains(aarch64_ir::OpProperties::MAY_FAULT)
     {

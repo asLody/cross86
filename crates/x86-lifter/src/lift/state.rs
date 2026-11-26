@@ -490,11 +490,11 @@ impl GuestState {
                             block.zero_extend(source, value, view.state_ty())?
                         }
                     } else {
-                        block.insert(source, full, value, view.state_ty(), index)?
+                        block.insert(source, full, value, view.state_ty(), u64::from(index))?
                     }
                 } else {
                     let full = self.full_gpr(block, source, view)?;
-                    block.insert(source, full, value, view.state_ty(), index)?
+                    block.insert(source, full, value, view.state_ty(), u64::from(index))?
                 }
             }
         };
@@ -524,7 +524,7 @@ impl GuestState {
             }
             GprWrite::ZeroExtend => block.zero_extend(source, value, view.state_ty())?,
             GprWrite::Insert(index) => {
-                block.insert(source, previous, value, view.state_ty(), index)?
+                block.insert(source, previous, value, view.state_ty(), u64::from(index))?
             }
         };
         let value = block.select(source, condition, written, previous, view.state_ty())?;

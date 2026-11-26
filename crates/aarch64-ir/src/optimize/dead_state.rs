@@ -7,6 +7,32 @@ use crate::{
 
 const ALL_STATE: usize = usize::MAX >> (usize::BITS as usize - StateSlot::COUNT);
 
+const STATE_IGNORE: u8 = 0;
+const STATE_READ: u8 = 1;
+const STATE_WRITE: u8 = 2;
+const STATE_ALL: u8 = 3;
+
+const STATE_OP: [u8; Opcode::COUNT] = {
+    let mut table = [STATE_IGNORE; Opcode::COUNT];
+    let mut index = 0;
+    while index < Opcode::COUNT {
+        let opcode = Opcode::ALL[index];
+        table[opcode as usize] = if opcode.properties().contains(OpProperties::MAY_FAULT)
+            || matches!(opcode, Opcode::InterruptPoll)
+        {
+            STATE_ALL
+        } else if matches!(opcode, Opcode::ReadState) {
+            STATE_READ
+        } else if matches!(opcode, Opcode::WriteState) {
+            STATE_WRITE
+        } else {
+            STATE_IGNORE
+        };
+        index += 1;
+    }
+    table
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,29 +249,24 @@ fn summarize_block(superblock: &SuperBlock, block: BlockId) -> (usize, usize) {
     let mut kill_mask = 0_usize;
     if let Some((_, instructions)) = superblock.block_instruction_slice(block) {
         for instruction in instructions.iter().rev() {
-            if instruction.properties().contains(OpProperties::MAY_FAULT) {
-                gen_mask = ALL_STATE;
-                kill_mask = ALL_STATE;
-                continue;
-            }
-            match instruction.opcode() {
-                Opcode::ReadState => {
+            match STATE_OP[instruction.opcode() as usize] {
+                STATE_IGNORE => continue,
+                STATE_READ => {
                     if let Some(slot) = StateSlot::decode(instruction.aux()) {
                         gen_mask |= 1_usize << slot.index();
                     }
                 }
-                Opcode::WriteState => {
+                STATE_WRITE => {
                     if let Some(slot) = StateSlot::decode(instruction.aux()) {
                         let bit = 1_usize << slot.index();
                         gen_mask &= !bit;
                         kill_mask |= bit;
                     }
                 }
-                Opcode::InterruptPoll => {
+                _ => {
                     gen_mask = ALL_STATE;
                     kill_mask = ALL_STATE;
                 }
-                _ => {}
             }
         }
     }
@@ -256,25 +277,21 @@ fn scan_block(superblock: &SuperBlock, block: BlockId, live_in: &[usize]) -> usi
     let mut live = live_out(superblock, block, live_in);
     if let Some((_, instructions)) = superblock.block_instruction_slice(block) {
         for instruction in instructions.iter().rev() {
-            if instruction.properties().contains(OpProperties::MAY_FAULT) {
-                live = ALL_STATE;
-                continue;
-            }
-            match instruction.opcode() {
-                Opcode::ReadState => {
+            match STATE_OP[instruction.opcode() as usize] {
+                STATE_IGNORE => continue,
+                STATE_READ => {
                     if let Some(slot) = StateSlot::decode(instruction.aux()) {
                         live |= 1_usize << slot.index();
                     }
                 }
-                Opcode::WriteState => {
+                STATE_WRITE => {
                     if let Some(slot) = StateSlot::decode(instruction.aux()) {
                         live &= !(1_usize << slot.index());
                     }
                 }
-                Opcode::InterruptPoll => {
+                _ => {
                     live = ALL_STATE;
                 }
-                _ => {}
             }
         }
     }

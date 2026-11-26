@@ -205,49 +205,97 @@ impl<'ctx> BlockCompiler<'ctx> {
             Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at))
         })();
         if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result {
-            if let Some(key) = tail_key
-                && let Some(image) = key.image(request.guest_rip)
-                && let Ok(template) = Aarch64CompileTemplate::new(output, image)
-            {
-                self.context.tail_templates.lock().insert(key, template);
-            }
-            let input = recorder.map(InputRecorder::into_events);
-            if let Some(observer) = self.observer {
-                let cross_block_uses = if timed { ir.cross_block_use_count() } else { 0 };
-                observer.compiled(CompileRecord {
+            if tail_key.is_some() || self.observer.is_some() {
+                self.finish_compiled_side_effects(
+                    tail_key,
                     request,
                     context,
-                    input: input.as_deref(),
-                    host_features: self.context.host_features(),
-                    translation_options: self.context.translation_options(),
-                    register_constraints: self.context.register_constraints(),
-                    ir: &ir,
+                    recorder,
+                    &ir,
                     output,
-                    cross_block_uses,
-                    timing: timed.then(|| CompileTiming {
-                        decode: decoded_at.wrapping_sub(started),
-                        lift: lifted_at.wrapping_sub(decoded_at),
-                        lift_detail: [
-                            lift_timing.input,
-                            lift_timing.cfg,
-                            lift_timing.setup,
-                            lift_timing.body,
-                            lift_timing.finish,
-                        ],
-                        optimize: optimized_at.wrapping_sub(lifted_at),
-                        codegen: codegen_at.wrapping_sub(*optimized_at),
-                        schedule: codegen_timing.schedule,
-                        allocation: codegen_timing.allocation,
-                        emission: codegen_timing.emission,
-                        retained_ir: codegen_timing.retained_instructions,
-                        abi: lowered_at.wrapping_sub(*codegen_at),
-                    }),
-                });
+                    timed,
+                    started,
+                    decoded_at,
+                    lifted_at,
+                    lift_timing,
+                    *optimized_at,
+                    *codegen_at,
+                    codegen_timing.schedule,
+                    codegen_timing.allocation,
+                    codegen_timing.emission,
+                    codegen_timing.retained_instructions,
+                    *lowered_at,
+                );
             }
         }
         ir.recycle(&buffers.ir);
         recycle_decoded(decoded, buffers);
         result.map(|(output, ..)| output)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_compiled_side_effects(
+        &self,
+        tail_key: Option<TailCompileKey>,
+        request: CompileRequest,
+        context: TranslationContext,
+        recorder: Option<InputRecorder<'_>>,
+        ir: &SuperBlock,
+        output: &Aarch64CompileOutput,
+        timed: bool,
+        started: u64,
+        decoded_at: u64,
+        lifted_at: u64,
+        lift_timing: x86_lifter::LiftTiming,
+        optimized_at: u64,
+        codegen_at: u64,
+        schedule: u64,
+        allocation: u64,
+        emission: u64,
+        retained_ir: u64,
+        lowered_at: u64,
+    ) {
+        if let Some(key) = tail_key
+            && let Some(image) = key.image(request.guest_rip)
+            && let Ok(template) = Aarch64CompileTemplate::new(output, image)
+        {
+            self.context.tail_templates.lock().insert(key, template);
+        }
+        let input = recorder.map(InputRecorder::into_events);
+        if let Some(observer) = self.observer {
+            let cross_block_uses = if timed { ir.cross_block_use_count() } else { 0 };
+            observer.compiled(CompileRecord {
+                request,
+                context,
+                input: input.as_deref(),
+                host_features: self.context.host_features(),
+                translation_options: self.context.translation_options(),
+                register_constraints: self.context.register_constraints(),
+                ir,
+                output,
+                cross_block_uses,
+                timing: timed.then(|| CompileTiming {
+                    decode: decoded_at.wrapping_sub(started),
+                    lift: lifted_at.wrapping_sub(decoded_at),
+                    lift_detail: [
+                        lift_timing.input,
+                        lift_timing.cfg,
+                        lift_timing.setup,
+                        lift_timing.body,
+                        lift_timing.finish,
+                    ],
+                    optimize: optimized_at.wrapping_sub(lifted_at),
+                    codegen: codegen_at.wrapping_sub(optimized_at),
+                    schedule,
+                    allocation,
+                    emission,
+                    retained_ir,
+                    abi: lowered_at.wrapping_sub(codegen_at),
+                }),
+            });
+        }
     }
 
     /// Lifts one production decode window without optimizing or emitting it.

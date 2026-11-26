@@ -83,7 +83,9 @@ impl Layout {
         let mut store_idx_bloom = 0_u64;
         let has_word_overhead = superblock.has_word_overhead();
         let has_signed_mul_rflags = superblock.has_signed_mul_rflags();
-        for (inst, instruction) in superblock.instructions() {
+        let uses_slice = uses.as_mut_slice();
+        let ranges_slice = machine_input_ranges.as_mut_slice();
+        for (inst_index, instruction) in superblock.instruction_slice().iter().enumerate() {
             let opcode = instruction.opcode();
             if is_tombstone(opcode) {
                 continue;
@@ -108,22 +110,25 @@ impl Layout {
             {
                 store_idx_bloom |= 1_u64 << (operand.index() & 63);
             }
-            let props = instruction.properties();
+            let props = opcode.properties();
             if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {
                 continue;
             }
             if instruction.operand_count() == 0 && !props.contains(OpProperties::MAY_FAULT) {
                 continue;
             }
+            let inst =
+                InstId::from_index(inst_index).ok_or(CompileError::CodeTooLarge)?;
             let start =
                 u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
             visit_machine_inputs(superblock, &representatives, inst, *instruction, |input| {
-                uses[input.value.index()] = uses[input.value.index()].saturating_add(1);
+                let slot = &mut uses_slice[input.value.index()];
+                *slot = slot.saturating_add(1);
                 machine_inputs.push(input);
             })?;
             let end =
                 u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
-            machine_input_ranges[inst.index()] = (start, end);
+            ranges_slice[inst_index] = (start, end);
         }
         let mem_idx_bloom = load_idx_bloom & store_idx_bloom;
         let mut blocks = pool.take_blocks();
@@ -151,7 +156,7 @@ impl Layout {
                 }
                 let inst =
                     InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
-                let props = instruction.properties();
+                let props = opcode.properties();
                 let keep = match opcode {
                     Opcode::Immediate => reusable_immediate(
                         superblock,

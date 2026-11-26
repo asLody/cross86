@@ -110,7 +110,7 @@ impl OperandInfo {
                         info.first_next[idx] = value_state[idx].1;
                     }
                 }
-                let props = instruction.properties();
+                let props = instruction.opcode().properties();
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
                     && props.contains(OpProperties::MAY_FAULT)
@@ -144,70 +144,115 @@ impl OperandInfo {
                 let machine_inputs = layout
                     .machine_inputs(inst)
                     .ok_or(CompileError::InvalidInstruction(inst))?;
-                let (input_start, input_end) = if machine_inputs.is_empty() {
-                    let start = info.allocations.len();
-                    (start, start)
-                } else if machine_inputs.len() == 1 {
-                    let input = machine_inputs[0];
-                    let role = match input.role {
-                        MachineInputRole::Input { late } => OperandRole::input(late),
-                        MachineInputRole::Recovery => OperandRole::recovery(recovery_early_clobber),
-                    };
-                    let start = info.allocations.len();
-                    let slot = &mut value_state[input.value.index()];
-                    let mut operand = AllocatedOperand::pending(input.value, role);
-                    operand.mark_kill_if(slot.0 == 0);
-                    info.allocations.push(operand);
-                    slot.0 = u32::try_from(start + 1)
-                        .unwrap_or_else(|_| unreachable!("operand index is representable"));
-                    info.next[start] = slot.1;
-                    let lowering = (slot.1 & HAS_LOWERING_USE)
-                        | if operand.is_recovery() {
-                            0
-                        } else {
-                            HAS_LOWERING_USE
-                        };
-                    slot.1 = next_position | lowering;
-                    (start, start + 1)
-                } else {
-                    let mut operands =
-                        InstructionOperands::new(&mut info.allocations, &mut value_state);
-                    for input in machine_inputs {
+                let (input_start, input_end) = match machine_inputs {
+                    [] => {
+                        let start = info.allocations.len();
+                        (start, start)
+                    }
+                    [input] => {
                         let role = match input.role {
                             MachineInputRole::Input { late } => OperandRole::input(late),
                             MachineInputRole::Recovery => {
-                                if operands.dedup_recovery(input.value, recovery_early_clobber) {
-                                    continue;
-                                }
                                 OperandRole::recovery(recovery_early_clobber)
                             }
                         };
-                        operands.push_unique(input.value, role);
-                    }
-                    let (input_start, input_end) = operands.finish();
-                    debug_assert!(input_end <= info.next.len());
-                    let inst_allocs = &info.allocations[input_start..input_end];
-                    let inst_next = &mut info.next[input_start..input_end];
-                    for (&operand, next_slot) in inst_allocs.iter().zip(inst_next.iter_mut()).rev() {
-                        let value = operand.value();
-                        let next_use = &mut value_state[value.index()].1;
-                        *next_slot = *next_use;
-                        let lowering = (*next_use & HAS_LOWERING_USE)
+                        let start = info.allocations.len();
+                        let slot = &mut value_state[input.value.index()];
+                        let mut operand = AllocatedOperand::pending(input.value, role);
+                        operand.mark_kill_if(slot.0 == 0);
+                        info.allocations.push(operand);
+                        slot.0 = u32::try_from(start + 1)
+                            .unwrap_or_else(|_| unreachable!("operand index is representable"));
+                        info.next[start] = slot.1;
+                        let lowering = (slot.1 & HAS_LOWERING_USE)
                             | if operand.is_recovery() {
                                 0
                             } else {
                                 HAS_LOWERING_USE
                             };
-                        *next_use = next_position | lowering;
+                        slot.1 = next_position | lowering;
+                        (start, start + 1)
                     }
-                    (input_start, input_end)
+                    [i0, i1]
+                        if i0.value != i1.value
+                            && matches!(
+                                (i0.role, i1.role),
+                                (
+                                    MachineInputRole::Input { .. },
+                                    MachineInputRole::Input { .. }
+                                )
+                            ) =>
+                    {
+                        let MachineInputRole::Input { late: l0 } = i0.role else {
+                            unreachable!()
+                        };
+                        let MachineInputRole::Input { late: l1 } = i1.role else {
+                            unreachable!()
+                        };
+                        let start = info.allocations.len();
+                        let s0 = &mut value_state[i0.value.index()];
+                        let mut op0 = AllocatedOperand::pending(i0.value, OperandRole::input(l0));
+                        op0.mark_kill_if(s0.0 == 0);
+                        s0.0 = u32::try_from(start + 1)
+                            .unwrap_or_else(|_| unreachable!("operand index is representable"));
+                        info.next[start] = s0.1;
+                        s0.1 = next_position | HAS_LOWERING_USE;
+
+                        let s1 = &mut value_state[i1.value.index()];
+                        let mut op1 = AllocatedOperand::pending(i1.value, OperandRole::input(l1));
+                        op1.mark_kill_if(s1.0 == 0);
+                        s1.0 = u32::try_from(start + 2)
+                            .unwrap_or_else(|_| unreachable!("operand index is representable"));
+                        info.next[start + 1] = s1.1;
+                        s1.1 = next_position | HAS_LOWERING_USE;
+
+                        info.allocations.push(op0);
+                        info.allocations.push(op1);
+                        (start, start + 2)
+                    }
+                    _ => {
+                        let mut operands =
+                            InstructionOperands::new(&mut info.allocations, &mut value_state);
+                        for input in machine_inputs {
+                            let role = match input.role {
+                                MachineInputRole::Input { late } => OperandRole::input(late),
+                                MachineInputRole::Recovery => {
+                                    if operands.dedup_recovery(input.value, recovery_early_clobber)
+                                    {
+                                        continue;
+                                    }
+                                    OperandRole::recovery(recovery_early_clobber)
+                                }
+                            };
+                            operands.push_unique(input.value, role);
+                        }
+                        let (input_start, input_end) = operands.finish();
+                        debug_assert!(input_end <= info.next.len());
+                        let inst_allocs = &info.allocations[input_start..input_end];
+                        let inst_next = &mut info.next[input_start..input_end];
+                        for (&operand, next_slot) in
+                            inst_allocs.iter().zip(inst_next.iter_mut()).rev()
+                        {
+                            let value = operand.value();
+                            let next_use = &mut value_state[value.index()].1;
+                            *next_slot = *next_use;
+                            let lowering = (*next_use & HAS_LOWERING_USE)
+                                | if operand.is_recovery() {
+                                    0
+                                } else {
+                                    HAS_LOWERING_USE
+                                };
+                            *next_use = next_position | lowering;
+                        }
+                        (input_start, input_end)
+                    }
                 };
                 next_position = next_position.saturating_add(1);
                 if input_start != input_end {
                     info.ranges[position] = IndexRange::new(input_start, input_end)?;
                 }
                 if is_static_access(instruction.opcode()) {
-                    info.static_accesses[position] = static_access(
+                    let access = static_access(
                         superblock,
                         representatives,
                         bindings,
@@ -215,37 +260,38 @@ impl OperandInfo {
                         *instruction,
                         &info.allocations[input_start..input_end],
                     )?;
-                }
-                if let Some(access) = info.static_accesses[position] {
-                    info.preferences[access.value.index()] = Some(access.register);
-                    match access.register {
-                        StaticRegister::Gpr(register) => {
-                            let idx = register.index();
-                            let bit = 1_u32 << idx;
-                            next_gpr[idx as usize] = Some(access.value);
-                            dirty_gpr |= bit;
-                            match access.kind {
-                                StaticAccessKind::Read => {
-                                    live_in_gpr[idx as usize] = Some(access.value);
-                                    live_in_gpr_mask |= bit;
-                                }
-                                StaticAccessKind::Write => {
-                                    live_in_gpr_mask &= !bit;
+                    info.static_accesses[position] = access;
+                    if let Some(access) = access {
+                        info.preferences[access.value.index()] = Some(access.register);
+                        match access.register {
+                            StaticRegister::Gpr(register) => {
+                                let idx = register.index();
+                                let bit = 1_u32 << idx;
+                                next_gpr[idx as usize] = Some(access.value);
+                                dirty_gpr |= bit;
+                                match access.kind {
+                                    StaticAccessKind::Read => {
+                                        live_in_gpr[idx as usize] = Some(access.value);
+                                        live_in_gpr_mask |= bit;
+                                    }
+                                    StaticAccessKind::Write => {
+                                        live_in_gpr_mask &= !bit;
+                                    }
                                 }
                             }
-                        }
-                        StaticRegister::Vector(register) => {
-                            let idx = register.index();
-                            let bit = 1_u32 << idx;
-                            next_vector[idx as usize] = Some(access.value);
-                            dirty_vector |= bit;
-                            match access.kind {
-                                StaticAccessKind::Read => {
-                                    live_in_vector[idx as usize] = Some(access.value);
-                                    live_in_vector_mask |= bit;
-                                }
-                                StaticAccessKind::Write => {
-                                    live_in_vector_mask &= !bit;
+                            StaticRegister::Vector(register) => {
+                                let idx = register.index();
+                                let bit = 1_u32 << idx;
+                                next_vector[idx as usize] = Some(access.value);
+                                dirty_vector |= bit;
+                                match access.kind {
+                                    StaticAccessKind::Read => {
+                                        live_in_vector[idx as usize] = Some(access.value);
+                                        live_in_vector_mask |= bit;
+                                    }
+                                    StaticAccessKind::Write => {
+                                        live_in_vector_mask &= !bit;
+                                    }
                                 }
                             }
                         }

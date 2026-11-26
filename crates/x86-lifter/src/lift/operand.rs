@@ -304,7 +304,7 @@ impl LiftCtx<'_, '_> {
                 }
             }
             OpKind::Memory => {
-                let memory = self.memory_value(operand)?;
+                let memory = self.memory_value_unchecked(operand)?;
                 let vector_load = ty == Type::V128
                     && matches!(
                         memory.ty,
@@ -364,23 +364,32 @@ impl LiftCtx<'_, '_> {
     pub(super) fn destination(&mut self, operand: u32) -> Result<Destination, LiftError> {
         match self.inst.op_kind(operand) {
             OpKind::Register => {
-                if let Ok(view) = self.register_view(operand) {
+                let reg = self.inst.op_register(operand);
+                if let Some(view) = GprView::from_register(self.mode, reg) {
                     Ok(Destination::Gpr(view))
+                } else if let Some(view) = VectorView::from_register(self.mode, reg) {
+                    Ok(Destination::Vector(view))
                 } else {
-                    Ok(Destination::Vector(self.vector_view(operand)?))
+                    self.unsupported_operand(operand)
                 }
             }
-            OpKind::Memory => Ok(Destination::Memory(self.memory_value(operand)?)),
+            OpKind::Memory => Ok(Destination::Memory(self.memory_value_unchecked(operand)?)),
             _ => self.unsupported_operand(operand),
         }
     }
 
     pub(super) fn operand_type(&self, operand: u32) -> Result<Type, LiftError> {
         match self.inst.op_kind(operand) {
-            OpKind::Register => self
-                .register_view(operand)
-                .map(GprView::ty)
-                .or_else(|_| self.vector_view(operand).map(|_| Type::V128)),
+            OpKind::Register => {
+                let reg = self.inst.op_register(operand);
+                if let Some(view) = GprView::from_register(self.mode, reg) {
+                    Ok(view.ty())
+                } else if VectorView::from_register(self.mode, reg).is_some() {
+                    Ok(Type::V128)
+                } else {
+                    self.unsupported_operand(operand)
+                }
+            }
             OpKind::Memory => self.memory_type().ok_or(LiftError::UnsupportedOperand {
                 ip: self.inst.ip(),
                 operand,
@@ -736,6 +745,10 @@ impl LiftCtx<'_, '_> {
         if self.inst.op_kind(operand) != OpKind::Memory {
             return self.unsupported_operand(operand);
         }
+        self.memory_value_unchecked(operand)
+    }
+
+    fn memory_value_unchecked(&mut self, operand: u32) -> Result<MemoryValue, LiftError> {
         let Some((ty, size)) = self.memory_type_and_size() else {
             return self.unsupported_operand(operand);
         };

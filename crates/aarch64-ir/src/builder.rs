@@ -20,7 +20,7 @@ use crate::{
     Arena, ArenaError, ArenaId, Block, BlockId, BranchTarget, Edge, ExitReason, ExitTarget,
     FlagRecovery, GuestMode, GuestSource, InstId, Instruction, MemoryAccess, MemoryId,
     MemoryOffset, NzcvCondition, NzcvControl, OpProperties, OpSignature, Opcode, ParityControl,
-    RecoveryFlags, RecoveryValue, SourceId, StateSlot, SuperBlock, Terminator, TerminatorKind,
+    RecoveryFlags, RecoveryValue, SourceId, SuperBlock, Terminator, TerminatorKind,
     Type, Value, ValueDef, ValueId, VerifyError,
 };
 
@@ -1267,7 +1267,11 @@ impl<'a> BlockBuilder<'a, Open> {
                 return Err(BuildError::InvalidInstruction(inst));
             }
         }
-        let operand_start = list_start(self.owner.superblock.operands.len())?;
+        let operand_start = if operands.len() > 2 {
+            list_start(self.owner.superblock.operands.len())?
+        } else {
+            0
+        };
         let result_start = list_start(self.owner.superblock.values.len())?;
         if self
             .owner
@@ -1345,12 +1349,12 @@ impl<'a> BlockBuilder<'a, Open> {
                         .unwrap_or_else(|| unreachable!("operands were validated above"))
                         .mark_state_bound();
                 }
-                if matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_))) {
+                if (aux & !0xf) == 0x200 {
                     hint |= hints::YMM_HIGH;
                 }
             }
             Opcode::ReadState => {
-                if matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_))) {
+                if (aux & !0xf) == 0x200 {
                     hint |= hints::YMM_HIGH;
                 }
             }

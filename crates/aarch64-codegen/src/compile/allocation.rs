@@ -1022,6 +1022,7 @@ impl AllocationState<'_> {
         self.layout.source_has_pending_fault(self.current_position)
     }
 
+    #[inline]
     fn record_result(&mut self, result: ValueId) {
         let storage = self.representatives[result.index()];
         if storage == result {

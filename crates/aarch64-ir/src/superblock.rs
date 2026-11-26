@@ -508,6 +508,7 @@ impl Instruction {
     }
 
     #[must_use]
+    #[inline]
     pub const fn opcode(self) -> Opcode {
         self.opcode
     }
@@ -516,43 +517,47 @@ impl Instruction {
     #[inline]
     pub const fn properties(self) -> OpProperties {
         let properties = self.opcode.properties();
-        if matches!(
-            self.opcode,
-            Opcode::Icmp | Opcode::SelectCmp | Opcode::SelectTest
-        ) && let Some(control) = NzcvControl::decode(self.aux)
-            && !control.preserve_nzcv()
-        {
-            return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
-        }
-        if matches!(self.opcode, Opcode::UnsignedDivideWide) && (self.aux & 1) != 0 {
-            return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
-        }
-        if matches!(self.opcode, Opcode::VectorBinary) {
-            if let Some(operation) = VectorBinaryOp::decode(self.aux) {
-                if operation.kind().is_commutative() {
-                    return properties.union(OpProperties::COMMUTATIVE);
-                }
+        if properties.contains(OpProperties::IMPLICIT_NZCV_CLOBBER) {
+            if matches!(
+                self.opcode,
+                Opcode::Icmp | Opcode::SelectCmp | Opcode::SelectTest
+            ) && let Some(control) = NzcvControl::decode(self.aux)
+                && !control.preserve_nzcv()
+            {
+                return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
             }
+            if matches!(self.opcode, Opcode::UnsignedDivideWide) && (self.aux & 1) != 0 {
+                return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
+            }
+        } else if matches!(self.opcode, Opcode::VectorBinary)
+            && let Some(operation) = VectorBinaryOp::decode(self.aux)
+            && operation.kind().is_commutative()
+        {
+            return properties.union(OpProperties::COMMUTATIVE);
         }
         properties
     }
 
     #[must_use]
+    #[inline]
     pub const fn operand_count(self) -> u8 {
         self.operand_count
     }
 
     #[must_use]
+    #[inline]
     pub const fn result_count(self) -> u8 {
         self.result_count
     }
 
     #[must_use]
+    #[inline]
     pub const fn source(self) -> Option<SourceId> {
         self.source
     }
 
     #[must_use]
+    #[inline]
     pub const fn aux(self) -> u64 {
         self.aux
     }
@@ -698,24 +703,33 @@ impl Value {
     }
 
     #[must_use]
+    #[inline(always)]
     pub fn ty(self) -> Type {
-        match (self.metadata & Self::TYPE_MASK) >> Self::TYPE_SHIFT {
-            0 => Type::I8,
-            1 => Type::I16,
-            2 => Type::I32,
-            3 => Type::I64,
-            4 => Type::F32,
-            5 => Type::F64,
-            6 => Type::F80,
-            7 => Type::V128,
-            8 => Type::Flags,
-            9 => Type::Address32,
-            10 => Type::Address64,
-            _ => unreachable!("value type encoding is valid"),
-        }
+        const TYPES: [Type; 16] = [
+            Type::I8,
+            Type::I16,
+            Type::I32,
+            Type::I64,
+            Type::F32,
+            Type::F64,
+            Type::F80,
+            Type::V128,
+            Type::Flags,
+            Type::Address32,
+            Type::Address64,
+            Type::I8,
+            Type::I8,
+            Type::I8,
+            Type::I8,
+            Type::I8,
+        ];
+        let tag = ((self.metadata & Self::TYPE_MASK) >> Self::TYPE_SHIFT) as usize;
+        debug_assert!(tag <= 10);
+        TYPES[tag]
     }
 
     #[must_use]
+    #[inline]
     pub const fn definition(self) -> ValueDef {
         if self.metadata & Self::ALIAS != 0 {
             ValueDef::Alias {
