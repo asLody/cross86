@@ -491,235 +491,251 @@ impl<'a> BlockBuilder<'a, Open> {
         aux: u64,
     ) -> Result<Option<ValueId>, BuildError> {
         debug_assert!(canonical_result_opcode(opcode));
-        let unary = || operands.first().copied();
-        let binary = || operands.first().copied().zip(operands.get(1).copied());
-
-        if opcode == Opcode::Immediate
-            && let Some(value) = self.cached_immediate(result_type, aux)
-        {
-            return Ok(Some(value));
-        }
-
-        if opcode == Opcode::VectorExtend
-            && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
-        {
-            return Ok(Some(value));
-        }
-
-        if opcode == Opcode::VectorInsertElement
-            && let Some((base, input)) = binary()
-            && let Some((Opcode::VectorExtractElement, extract)) = self.defining_instruction(input)
-            && self.owner.superblock.instructions[extract].aux() == aux
-            && self.owner.superblock.operands(extract) == Some(&[base][..])
-        {
-            return Ok(Some(base));
-        }
-
-        if matches!(opcode, Opcode::Add | Opcode::AddShift)
-            && let Some(value) = self.find_expression(opcode, operands, result_type, aux)
-        {
-            return Ok(Some(value));
-        }
-
-        if matches!(opcode, Opcode::Copy)
-            && let Some(input) = unary()
-            && self.value_type(input) == Some(result_type)
-        {
-            return Ok(Some(input));
-        }
-
-        if matches!(
-            opcode,
-            Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Truncate
-        ) && let Some(input) = unary()
-        {
-            let input_type = self
-                .value_type(input)
-                .ok_or(BuildError::InvalidValue(input))?;
-            if input_type == result_type {
-                return Ok(Some(input));
-            }
-            if opcode == Opcode::Truncate && result_type == Type::I32 {
-                return self.register_view(input, result_type).map(Some);
-            }
-            if opcode == Opcode::ZeroExtend
-                && let Some(input_bits) = input_type.bit_width()
-                && input_bits <= 32
-                && result_type
-                    .bit_width()
-                    .is_some_and(|result_bits| result_bits > input_bits)
-                && self.is_zero_extended(input)
-            {
-                return self.register_view(input, result_type).map(Some);
-            }
-            if opcode == Opcode::Truncate
-                && let Some((inner, inst)) = self.defining_instruction(input)
-                && matches!(inner, Opcode::ZeroExtend | Opcode::SignExtend)
-                && let Some(original) = self
-                    .owner
-                    .superblock
-                    .operands(inst)
-                    .and_then(|operands| operands.first())
-                    .copied()
-                && self.value_type(original) == Some(result_type)
-            {
-                return Ok(Some(original));
-            }
-            if let Some(value) = self.immediate_value(input) {
-                let value = match opcode {
-                    Opcode::ZeroExtend | Opcode::Truncate => truncate_to(value, result_type),
-                    Opcode::SignExtend => sign_extend_from(value, input_type, result_type),
-                    _ => unreachable!(),
-                };
-                return self.append_immediate(source, result_type, value).map(Some);
-            }
-            if opcode == Opcode::SignExtend
-                && let Some(input_bits) = input_type.bit_width()
-                && result_type
-                    .bit_width()
-                    .is_some_and(|result_bits| result_bits > input_bits)
-                && is_non_negative(&self.owner.superblock, input, input_bits, 0)
-            {
-                if input_bits <= 32 && self.is_zero_extended(input) {
-                    return self.register_view(input, result_type).map(Some);
-                }
-                if let Some(value) =
-                    self.owner
-                        .expressions
-                        .extend(Opcode::ZeroExtend, input, result_type)
-                {
+        match opcode {
+            Opcode::Immediate => {
+                if let Some(value) = self.cached_immediate(result_type, aux) {
                     return Ok(Some(value));
                 }
-                return self
-                    .append(
-                        Opcode::ZeroExtend,
-                        Some(source),
-                        &[input],
-                        &[result_type],
-                        0,
-                    )?
-                    .get(0)
-                    .ok_or(BuildError::OpcodeArity(Opcode::ZeroExtend))
-                    .map(Some);
             }
-            if matches!(opcode, Opcode::ZeroExtend | Opcode::SignExtend)
-                && let Some(value) = self.owner.expressions.extend(opcode, input, result_type)
-            {
-                return Ok(Some(value));
+            Opcode::VectorExtend => {
+                if let Some(value) = self.find_expression(opcode, operands, result_type, aux) {
+                    return Ok(Some(value));
+                }
             }
-        }
-
-        if matches!(opcode, Opcode::IntToAddress | Opcode::AddressToInt)
-            && let Some(input) = unary()
-            && self.value_type(input).and_then(Type::bit_width) == result_type.bit_width()
-        {
-            return self.register_view(input, result_type).map(Some);
-        }
-
-        if let Some((lhs, rhs)) = binary() {
-            let lhs_constant = self.immediate_value(lhs);
-            let rhs_constant = self.immediate_value(rhs);
-            let mut zero = || self.append_zero(source, result_type).map(Some);
-            match opcode {
-                Opcode::Add | Opcode::Or | Opcode::Xor if rhs_constant == Some(0) => {
-                    return Ok(Some(lhs));
+            Opcode::VectorInsertElement => {
+                if let [base, input] = *operands
+                    && let Some((Opcode::VectorExtractElement, extract)) =
+                        self.defining_instruction(input)
+                    && self.owner.superblock.instructions[extract].aux() == aux
+                    && self.owner.superblock.operands(extract) == Some(&[base][..])
+                {
+                    return Ok(Some(base));
                 }
-                Opcode::Add | Opcode::Or | Opcode::Xor if lhs_constant == Some(0) => {
-                    return Ok(Some(rhs));
-                }
-                Opcode::Sub if rhs_constant == Some(0) => return Ok(Some(lhs)),
-                Opcode::Mul if rhs_constant == Some(1) => return Ok(Some(lhs)),
-                Opcode::Mul if lhs_constant == Some(1) => return Ok(Some(rhs)),
-                Opcode::Mul if lhs_constant == Some(0) || rhs_constant == Some(0) => {
-                    return zero();
-                }
-                Opcode::And if rhs_constant == all_ones(result_type) => return Ok(Some(lhs)),
-                Opcode::And if lhs_constant == all_ones(result_type) => return Ok(Some(rhs)),
-                Opcode::And if lhs_constant == Some(0) || rhs_constant == Some(0) => {
-                    return zero();
-                }
-                Opcode::And | Opcode::Or if lhs == rhs => return Ok(Some(lhs)),
-                Opcode::Sub | Opcode::Xor if lhs == rhs => return zero(),
-                _ => {}
             }
-        }
-
-        if opcode == Opcode::Select
-            && let [condition, taken, skipped] = operands
-        {
-            if taken == skipped {
-                return Ok(Some(*taken));
-            }
-            if let Some((lhs, rhs, control)) = self.canonical_compare(*condition) {
-                let (opcode, lhs, rhs) = match self.canonical_test(lhs, rhs, control) {
-                    Some((lhs, rhs)) => (Opcode::SelectTest, lhs, rhs),
-                    None => (Opcode::SelectCmp, lhs, rhs),
-                };
-                return self
-                    .append(
-                        opcode,
-                        Some(source),
-                        &[lhs, rhs, *taken, *skipped],
-                        &[result_type],
-                        control.encode(),
-                    )?
-                    .get(0)
-                    .ok_or(BuildError::OpcodeArity(opcode))
-                    .map(Some);
-            }
-            match self.canonical_condition(*condition) {
-                crate::BranchCondition::Constant(condition) => {
-                    return Ok(Some(if condition { *taken } else { *skipped }));
+            Opcode::Add | Opcode::AddShift => {
+                if let Some(value) = self.find_expression(opcode, operands, result_type, aux) {
+                    return Ok(Some(value));
                 }
-                crate::BranchCondition::Compare { .. } => unreachable!(),
-                crate::BranchCondition::Nzcv(condition) => {
-                    return self
-                        .append(
-                            Opcode::SelectNzcv,
-                            Some(source),
-                            &[*taken, *skipped],
-                            &[result_type],
-                            condition as u64,
-                        )?
-                        .get(0)
-                        .ok_or(BuildError::OpcodeArity(Opcode::SelectNzcv))
-                        .map(Some);
+                if opcode == Opcode::Add
+                    && let [lhs, rhs] = *operands
+                {
+                    if self.immediate_value(rhs) == Some(0) {
+                        return Ok(Some(lhs));
+                    }
+                    if self.immediate_value(lhs) == Some(0) {
+                        return Ok(Some(rhs));
+                    }
                 }
-                crate::BranchCondition::Value(condition) => {
-                    if let Some((Opcode::Parity, inst)) = self.defining_instruction(condition)
-                        && ParityControl::decode(self.owner.superblock.instructions[inst].aux())
-                            .is_some_and(ParityControl::mask)
+            }
+            Opcode::Copy => {
+                if let [input] = *operands
+                    && self.value_type(input) == Some(result_type)
+                {
+                    return Ok(Some(input));
+                }
+            }
+            Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Truncate => {
+                if let [input] = *operands {
+                    let input_type = self
+                        .value_type(input)
+                        .ok_or(BuildError::InvalidValue(input))?;
+                    if input_type == result_type {
+                        return Ok(Some(input));
+                    }
+                    if opcode == Opcode::Truncate && result_type == Type::I32 {
+                        return self.register_view(input, result_type).map(Some);
+                    }
+                    if opcode == Opcode::ZeroExtend
+                        && let Some(input_bits) = input_type.bit_width()
+                        && result_type
+                            .bit_width()
+                            .is_some_and(|result_bits| result_bits > input_bits)
+                        && input_bits <= 32
+                        && self.is_zero_extended(input)
                     {
+                        return self.register_view(input, result_type).map(Some);
+                    }
+                    if opcode == Opcode::Truncate
+                        && let Some((inner, inst)) = self.defining_instruction(input)
+                        && matches!(inner, Opcode::ZeroExtend | Opcode::SignExtend)
+                        && let Some(original) = self
+                            .owner
+                            .superblock
+                            .operands(inst)
+                            .and_then(|operands| operands.first())
+                            .copied()
+                        && self.value_type(original) == Some(result_type)
+                    {
+                        return Ok(Some(original));
+                    }
+                    if let Some(value) = self.immediate_value(input) {
+                        let value = match opcode {
+                            Opcode::ZeroExtend | Opcode::Truncate => {
+                                truncate_to(value, result_type)
+                            }
+                            Opcode::SignExtend => sign_extend_from(value, input_type, result_type),
+                            _ => unreachable!(),
+                        };
+                        return self.append_immediate(source, result_type, value).map(Some);
+                    }
+                    if opcode == Opcode::SignExtend
+                        && let Some(input_bits) = input_type.bit_width()
+                        && result_type
+                            .bit_width()
+                            .is_some_and(|result_bits| result_bits > input_bits)
+                        && is_non_negative(&self.owner.superblock, input, input_bits, 0)
+                    {
+                        if input_bits <= 32 && self.is_zero_extended(input) {
+                            return self.register_view(input, result_type).map(Some);
+                        }
+                        if let Some(value) = self.owner.expressions.extend(
+                            Opcode::ZeroExtend,
+                            input,
+                            result_type,
+                        ) {
+                            return Ok(Some(value));
+                        }
                         return self
                             .append(
-                                Opcode::SelectBool,
+                                Opcode::ZeroExtend,
                                 Some(source),
-                                &[condition, *taken, *skipped],
+                                &[input],
                                 &[result_type],
                                 0,
                             )?
                             .get(0)
-                            .ok_or(BuildError::OpcodeArity(Opcode::SelectBool))
+                            .ok_or(BuildError::OpcodeArity(Opcode::ZeroExtend))
                             .map(Some);
+                    }
+                    if matches!(opcode, Opcode::ZeroExtend | Opcode::SignExtend)
+                        && let Some(value) =
+                            self.owner.expressions.extend(opcode, input, result_type)
+                    {
+                        return Ok(Some(value));
                     }
                 }
             }
+            Opcode::IntToAddress | Opcode::AddressToInt => {
+                if let [input] = *operands
+                    && self.value_type(input).and_then(Type::bit_width) == result_type.bit_width()
+                {
+                    return self.register_view(input, result_type).map(Some);
+                }
+            }
+            Opcode::Or | Opcode::Xor | Opcode::Sub | Opcode::Mul | Opcode::And => {
+                if let [lhs, rhs] = *operands {
+                    let lhs_constant = self.immediate_value(lhs);
+                    let rhs_constant = self.immediate_value(rhs);
+                    match opcode {
+                        Opcode::Or | Opcode::Xor if rhs_constant == Some(0) => {
+                            return Ok(Some(lhs));
+                        }
+                        Opcode::Or | Opcode::Xor if lhs_constant == Some(0) => {
+                            return Ok(Some(rhs));
+                        }
+                        Opcode::Sub if rhs_constant == Some(0) => return Ok(Some(lhs)),
+                        Opcode::Mul if rhs_constant == Some(1) => return Ok(Some(lhs)),
+                        Opcode::Mul if lhs_constant == Some(1) => return Ok(Some(rhs)),
+                        Opcode::Mul if lhs_constant == Some(0) || rhs_constant == Some(0) => {
+                            return self.append_zero(source, result_type).map(Some);
+                        }
+                        Opcode::And if rhs_constant == all_ones(result_type) => {
+                            return Ok(Some(lhs));
+                        }
+                        Opcode::And if lhs_constant == all_ones(result_type) => {
+                            return Ok(Some(rhs));
+                        }
+                        Opcode::And if lhs_constant == Some(0) || rhs_constant == Some(0) => {
+                            return self.append_zero(source, result_type).map(Some);
+                        }
+                        Opcode::And | Opcode::Or if lhs == rhs => return Ok(Some(lhs)),
+                        Opcode::Sub | Opcode::Xor if lhs == rhs => {
+                            return self.append_zero(source, result_type).map(Some);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Opcode::Select => {
+                if let [condition, taken, skipped] = *operands {
+                    if taken == skipped {
+                        return Ok(Some(taken));
+                    }
+                    if let Some((lhs, rhs, control)) = self.canonical_compare(condition) {
+                        let (opcode, lhs, rhs) = match self.canonical_test(lhs, rhs, control) {
+                            Some((lhs, rhs)) => (Opcode::SelectTest, lhs, rhs),
+                            None => (Opcode::SelectCmp, lhs, rhs),
+                        };
+                        return self
+                            .append(
+                                opcode,
+                                Some(source),
+                                &[lhs, rhs, taken, skipped],
+                                &[result_type],
+                                control.encode(),
+                            )?
+                            .get(0)
+                            .ok_or(BuildError::OpcodeArity(opcode))
+                            .map(Some);
+                    }
+                    match self.canonical_condition(condition) {
+                        crate::BranchCondition::Constant(condition) => {
+                            return Ok(Some(if condition { taken } else { skipped }));
+                        }
+                        crate::BranchCondition::Compare { .. } => unreachable!(),
+                        crate::BranchCondition::Nzcv(condition) => {
+                            return self
+                                .append(
+                                    Opcode::SelectNzcv,
+                                    Some(source),
+                                    &[taken, skipped],
+                                    &[result_type],
+                                    condition as u64,
+                                )?
+                                .get(0)
+                                .ok_or(BuildError::OpcodeArity(Opcode::SelectNzcv))
+                                .map(Some);
+                        }
+                        crate::BranchCondition::Value(condition) => {
+                            if let Some((Opcode::Parity, inst)) =
+                                self.defining_instruction(condition)
+                                && ParityControl::decode(
+                                    self.owner.superblock.instructions[inst].aux(),
+                                )
+                                .is_some_and(ParityControl::mask)
+                            {
+                                return self
+                                    .append(
+                                        Opcode::SelectBool,
+                                        Some(source),
+                                        &[condition, taken, skipped],
+                                        &[result_type],
+                                        0,
+                                    )?
+                                    .get(0)
+                                    .ok_or(BuildError::OpcodeArity(Opcode::SelectBool))
+                                    .map(Some);
+                            }
+                        }
+                    }
+                }
+            }
+            Opcode::Not | Opcode::Neg => {
+                if let [input] = *operands
+                    && let Some(inner) = self.defining_instruction(input)
+                    && inner.0 == opcode
+                    && let Some(original) = self
+                        .owner
+                        .superblock
+                        .operands(inner.1)
+                        .and_then(|values| values.first())
+                        .copied()
+                {
+                    return Ok(Some(original));
+                }
+            }
+            _ => {}
         }
-
-        if matches!(opcode, Opcode::Not | Opcode::Neg)
-            && let Some(input) = unary()
-            && let Some(inner) = self.defining_instruction(input)
-            && inner.0 == opcode
-            && let Some(original) = self
-                .owner
-                .superblock
-                .operands(inner.1)
-                .and_then(|values| values.first())
-                .copied()
-        {
-            return Ok(Some(original));
-        }
-
         Ok(None)
     }
 
@@ -748,9 +764,16 @@ impl<'a> BlockBuilder<'a, Open> {
 
     /// Returns the bits carried by an immediate SSA value.
     #[must_use]
+    #[inline]
     pub fn immediate_value(&self, value: ValueId) -> Option<u64> {
-        let (opcode, inst) = self.defining_instruction(value)?;
-        (opcode == Opcode::Immediate).then(|| self.owner.superblock.instructions[inst].aux())
+        let record = *self.owner.superblock.values.get(value)?;
+        if !record.is_immediate() {
+            return None;
+        }
+        let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
+            return None;
+        };
+        Some(self.owner.superblock.instructions[inst].aux())
     }
 
     #[must_use]
@@ -1270,7 +1293,7 @@ impl<'a> BlockBuilder<'a, Open> {
             self.owner
                 .superblock
                 .values
-                .push(Value::instruction(inst, index as u16, ty))?;
+                .push(Value::for_opcode(inst, index as u16, ty, opcode))?;
         }
         if result_count == 1 {
             if matches!(
@@ -2021,6 +2044,17 @@ mod memory_selection_tests {
 mod immediate_tests {
     use super::*;
     use crate::{Shift, ShiftType};
+
+    #[test]
+    fn immediate_value_ignores_narrow_aliases() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let wide = block.immediate(source, Type::I64, 0x1_0000_0000).unwrap();
+        let narrow = block.register_view(wide, Type::I32).unwrap();
+        assert_eq!(block.immediate_value(wide), Some(0x1_0000_0000));
+        assert_eq!(block.immediate_value(narrow), None);
+    }
 
     #[test]
     fn expression_index_matches_reverse_search() {

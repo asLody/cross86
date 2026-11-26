@@ -617,23 +617,61 @@ pub enum ValueDef {
 #[repr(C)]
 pub struct Value {
     owner: NonZeroU32,
-    metadata: u16,
+    metadata: u32,
     uses: u32,
 }
 
 impl Value {
-    const RESULT_MASK: u16 = 0xff;
+    const RESULT_MASK: u32 = 0xff;
     const TYPE_SHIFT: u32 = 8;
-    const TYPE_MASK: u16 = 0xf << Self::TYPE_SHIFT;
-    const STATE_BOUND: u16 = 1 << 12;
-    const ALIAS: u16 = 1 << 13;
+    const TYPE_MASK: u32 = 0xf << Self::TYPE_SHIFT;
+    const STATE_BOUND: u32 = 1 << 12;
+    const ALIAS: u32 = 1 << 13;
+    const IMMEDIATE: u32 = 1 << 14;
+    const GUEST_ADDRESS: u32 = 1 << 15;
+    const I32_VIEW: u32 = 1 << 16;
+    const OPCODE_FLAGS: u32 = Self::IMMEDIATE | Self::GUEST_ADDRESS | Self::I32_VIEW;
 
     #[must_use]
+    pub(crate) const fn opcode_flags(opcode: Opcode, result: u16, ty: Type) -> u32 {
+        if result != 0 {
+            return 0;
+        }
+        match opcode {
+            Opcode::Immediate => Self::IMMEDIATE,
+            Opcode::GuestAddress => Self::GUEST_ADDRESS,
+            Opcode::Copy
+            | Opcode::Truncate
+            | Opcode::Extract
+            | Opcode::ZeroExtend
+            | Opcode::SignExtend
+                if matches!(ty, Type::I32 | Type::Address32) =>
+            {
+                Self::I32_VIEW
+            }
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub(crate) const fn instruction(inst: InstId, result: u16, ty: Type) -> Self {
-        assert!(result <= Self::RESULT_MASK);
+        assert!(result as u32 <= Self::RESULT_MASK);
         Self {
             owner: inst.raw(),
-            metadata: result | ((ty as u16) << Self::TYPE_SHIFT),
+            metadata: (result as u32) | ((ty as u32) << Self::TYPE_SHIFT),
+            uses: 0,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn for_opcode(inst: InstId, result: u16, ty: Type, opcode: Opcode) -> Self {
+        assert!(result as u32 <= Self::RESULT_MASK);
+        Self {
+            owner: inst.raw(),
+            metadata: (result as u32)
+                | ((ty as u32) << Self::TYPE_SHIFT)
+                | Self::opcode_flags(opcode, result, ty),
             uses: 0,
         }
     }
@@ -642,7 +680,7 @@ impl Value {
     pub(crate) const fn alias(value: ValueId, ty: Type) -> Self {
         Self {
             owner: value.raw(),
-            metadata: ((ty as u16) << Self::TYPE_SHIFT) | Self::ALIAS,
+            metadata: ((ty as u32) << Self::TYPE_SHIFT) | Self::ALIAS,
             uses: 0,
         }
     }
@@ -674,9 +712,38 @@ impl Value {
         } else {
             ValueDef::Instruction {
                 inst: InstId::from_raw(self.owner),
-                result: self.metadata & Self::RESULT_MASK,
+                result: (self.metadata & Self::RESULT_MASK) as u16,
             }
         }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_alias(self) -> bool {
+        self.metadata & Self::ALIAS != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_immediate(self) -> bool {
+        self.metadata & Self::IMMEDIATE != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_guest_address(self) -> bool {
+        self.metadata & Self::GUEST_ADDRESS != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn needs_read_view(self) -> bool {
+        self.metadata & Self::I32_VIEW != 0
+    }
+
+    #[inline]
+    pub(crate) fn clear_opcode_flags(&mut self) {
+        self.metadata &= !Self::OPCODE_FLAGS;
     }
 
     pub(crate) const fn is_state_bound(self) -> bool {
@@ -688,12 +755,12 @@ impl Value {
     }
 
     pub(crate) fn set_type(&mut self, ty: Type) {
-        self.metadata = (self.metadata & !Self::TYPE_MASK) | ((ty as u16) << Self::TYPE_SHIFT);
+        self.metadata = (self.metadata & !Self::TYPE_MASK) | ((ty as u32) << Self::TYPE_SHIFT);
     }
 
     pub(crate) fn set_alias(&mut self, value: ValueId) {
         self.owner = value.raw();
-        self.metadata = (self.metadata & !Self::RESULT_MASK) | Self::ALIAS;
+        self.metadata = (self.metadata & !(Self::RESULT_MASK | Self::OPCODE_FLAGS)) | Self::ALIAS;
     }
 
     #[must_use]
@@ -1223,6 +1290,13 @@ impl SuperBlock {
         }
         if instruction.properties().contains(OpProperties::MAY_FAULT) {
             self.update_recovery_uses::<false>(inst);
+        }
+        let result_start = instruction.result_start as usize;
+        let result_count = usize::from(instruction.result_count);
+        for offset in 0..result_count {
+            if let Some(id) = ValueId::from_index(result_start + offset) {
+                self.values[id].clear_opcode_flags();
+            }
         }
         self.instructions[inst].remove();
     }

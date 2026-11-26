@@ -153,11 +153,12 @@ impl OperandInfo {
                 }
                 let (input_start, input_end) = operands.finish();
                 debug_assert!(input_end <= info.next.len());
-                for input in (input_start..input_end).rev() {
-                    let operand = info.allocations[input];
+                let inst_allocs = &info.allocations[input_start..input_end];
+                let inst_next = &mut info.next[input_start..input_end];
+                for (&operand, next_slot) in inst_allocs.iter().zip(inst_next.iter_mut()).rev() {
                     let value = operand.value();
                     let next_use = &mut value_state[value.index()].1;
-                    info.next[input] = *next_use;
+                    *next_slot = *next_use;
                     let lowering = (*next_use & HAS_LOWERING_USE)
                         | if operand.is_recovery() {
                             0
@@ -539,17 +540,16 @@ impl<'a> InstructionOperands<'a> {
         let index = self.allocations.len();
         let last = self.value_state[value.index()].0;
         let mut operand = AllocatedOperand::pending(value, role);
-        if last == 0 {
-            operand.mark_kill();
-        } else if last != TERMINATOR_USE
-            && last as usize > self.start
-            && self.allocations[last as usize - 1].kills()
-        {
-            let previous_late = self.allocations[last as usize - 1].is_late();
-            self.allocations[last as usize - 1].clear_kill();
-            operand.mark_kill();
-            if previous_late {
-                operand.mark_late();
+        operand.mark_kill_if(last == 0);
+        if (last != TERMINATOR_USE) & (last as usize > self.start) {
+            let prev = &mut self.allocations[last as usize - 1];
+            if prev.kills() {
+                let previous_late = prev.is_late();
+                prev.clear_kill();
+                operand.mark_kill();
+                if previous_late {
+                    operand.mark_late();
+                }
             }
         }
         self.allocations.push(operand);

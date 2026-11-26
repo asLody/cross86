@@ -17,7 +17,7 @@ pub(crate) fn requires_statepoint_with_class(
     if has_static_trap
         || (class.is_control() && !is_next_ip_branch(inst))
         || class.requires_statepoint()
-        || (deliver_pending_x87_exceptions && delivers_pending_x87(inst))
+        || (deliver_pending_x87_exceptions && delivers_pending_x87_with_class(inst, class))
     {
         return true;
     }
@@ -33,26 +33,17 @@ pub(crate) fn requires_statepoint_with_class(
 }
 
 #[must_use]
+#[inline]
 pub(crate) fn delivers_pending_x87(inst: &Instruction) -> bool {
+    delivers_pending_x87_with_class(inst, instruction_class(inst.code()))
+}
+
+#[must_use]
+#[inline]
+pub(crate) fn delivers_pending_x87_with_class(inst: &Instruction, class: InstClass) -> bool {
     use iced_x86::Mnemonic;
 
-    if matches!(
-        inst.mnemonic(),
-        Mnemonic::Fneni
-            | Mnemonic::Fndisi
-            | Mnemonic::Fnsetpm
-            | Mnemonic::Fnclex
-            | Mnemonic::Fninit
-            | Mnemonic::Fnstcw
-            | Mnemonic::Fnstenv
-            | Mnemonic::Fnstsw
-            | Mnemonic::Fnstdw
-            | Mnemonic::Fnstsg
-    ) {
-        return false;
-    }
-
-    match instruction_class(inst.code()) {
+    match class {
         InstClass::Wait
         | InstClass::LoadX87Control
         | InstClass::StoreX87Control
@@ -76,10 +67,13 @@ pub(crate) fn delivers_pending_x87(inst: &Instruction) -> bool {
         | InstClass::ClearX87Exceptions
         | InstClass::InitializeX87
         | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Word)
-        | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Dword) => true,
+        | InstClass::StateRestore(aarch64_ir::LegacyStateFormat::X87Dword) => {
+            !is_no_wait_x87_mnemonic(inst.mnemonic())
+        }
         InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Word)
         | InstClass::StateSave(aarch64_ir::LegacyStateFormat::X87Dword) => {
             !matches!(inst.code(), Code::Fnsave_m94byte | Code::Fnsave_m108byte)
+                && !is_no_wait_x87_mnemonic(inst.mnemonic())
         }
         InstClass::Nop => matches!(
             inst.mnemonic(),
@@ -87,6 +81,24 @@ pub(crate) fn delivers_pending_x87(inst: &Instruction) -> bool {
         ),
         _ => false,
     }
+}
+
+#[inline]
+const fn is_no_wait_x87_mnemonic(mnemonic: iced_x86::Mnemonic) -> bool {
+    use iced_x86::Mnemonic;
+    matches!(
+        mnemonic,
+        Mnemonic::Fneni
+            | Mnemonic::Fndisi
+            | Mnemonic::Fnsetpm
+            | Mnemonic::Fnclex
+            | Mnemonic::Fninit
+            | Mnemonic::Fnstcw
+            | Mnemonic::Fnstenv
+            | Mnemonic::Fnstsw
+            | Mnemonic::Fnstdw
+            | Mnemonic::Fnstsg
+    )
 }
 
 const fn is_memory_operand(kind: OpKind) -> bool {

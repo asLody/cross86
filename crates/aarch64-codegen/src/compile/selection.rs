@@ -74,8 +74,8 @@ pub(super) fn visit_inputs(
                 let record = values
                     .get(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
-                let value = if matches!(record.ty(), Type::I32 | Type::Address32) {
-                    read_view_for_record(superblock, value, *record)?
+                let value = if record.needs_read_view() {
+                    read_view_for_record(superblock, value)?
                 } else {
                     value
                 };
@@ -86,8 +86,8 @@ pub(super) fn visit_inputs(
                 let record = values
                     .get(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
-                let value = if matches!(record.ty(), Type::I32 | Type::Address32) {
-                    read_view_for_record(superblock, value, *record)?
+                let value = if record.needs_read_view() {
+                    read_view_for_record(superblock, value)?
                 } else {
                     value
                 };
@@ -426,34 +426,17 @@ pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<Value
     let record = superblock
         .value(value)
         .ok_or(CompileError::InvalidValue(value))?;
-    if !matches!(record.ty(), Type::I32 | Type::Address32) {
+    if !record.needs_read_view() {
         return Ok(value);
     }
-    read_view_for_record(superblock, value, *record)
+    read_view_for_record(superblock, value)
 }
 
 #[inline]
 fn read_view_for_record(
     superblock: &SuperBlock,
     value: ValueId,
-    record: aarch64_ir::Value,
 ) -> Result<ValueId, CompileError> {
-    let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return Ok(value);
-    };
-    let instruction = superblock
-        .instruction(inst)
-        .ok_or(CompileError::InvalidInstruction(inst))?;
-    if !matches!(
-        instruction.opcode(),
-        Opcode::Copy
-            | Opcode::Truncate
-            | Opcode::Extract
-            | Opcode::ZeroExtend
-            | Opcode::SignExtend
-    ) {
-        return Ok(value);
-    }
     let slice = BitSlice {
         value,
         lsb: 0,
@@ -593,20 +576,26 @@ impl SelectedMemory {
     }
 }
 
+#[inline]
 pub(super) fn immediate_value(superblock: &SuperBlock, value: ValueId) -> Option<i64> {
-    let bits = match superblock.value(value)?.ty() {
+    let orig = *superblock.value(value)?;
+    let record = if orig.is_alias() {
+        let resolved = superblock.resolve_alias(value)?;
+        *superblock.value(resolved)?
+    } else {
+        orig
+    };
+    if !record.is_immediate() {
+        return None;
+    }
+    let bits = match orig.ty() {
         ty if ty.is_integer() || ty.is_address() => ty.bit_width()?,
         _ => return None,
     };
-    let value = superblock.resolve_alias(value)?;
-    let record = superblock.value(value)?;
     let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
         return None;
     };
     let instruction = superblock.instruction(inst)?;
-    if instruction.opcode() != Opcode::Immediate {
-        return None;
-    }
     let mask = if bits == 64 {
         u64::MAX
     } else {

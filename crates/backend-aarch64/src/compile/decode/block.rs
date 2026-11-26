@@ -15,6 +15,7 @@ use crate::shared::error::BackendError;
 const MAX_INSTRUCTION_BYTES: usize = 15;
 const MAX_BLOCK_BYTES: usize = 4096;
 const INITIAL_DECODE_BYTES: usize = 64;
+const WINDOW_PREFETCH_BYTES: usize = 256;
 const OVERLAPPING_CALL_PROBE_BYTES: usize = 64;
 const OVERLAPPING_CALL_MAX_STRIDE: usize = 16;
 const LEAF_INLINE_PROBE_BYTES: usize = 64;
@@ -139,22 +140,53 @@ impl DecodedBlock {
     }
 }
 
-pub(super) struct BlockDecoder<'source, 'buffer> {
+pub(super) struct PartialBlock {
+    pub(super) guest_rip: u64,
+    pub(super) insert_idx: usize,
+    pub(super) range: GuestRange,
+    pub(super) instruction_limit: usize,
+    pub(super) next_boundary: u64,
+    pub(super) validate_code: bool,
+    pub(super) instruction_start: usize,
+    pub(super) code_start: Option<usize>,
+    pub(super) decode_rip: u64,
+    pub(super) chunk_budget: usize,
+    pub(super) byte_budget: usize,
+    pub(super) available: usize,
+    pub(super) decoder_has_more: bool,
+}
+
+impl PartialBlock {
+    pub(super) fn next_required(&self) -> Option<(usize, usize)> {
+        let consumed = usize::try_from(self.decode_rip - self.guest_rip).ok()?;
+        if consumed >= self.byte_budget {
+            return None;
+        }
+        let budget = (self.byte_budget - consumed).min(self.chunk_budget);
+        let remaining = self.available - consumed;
+        let byte_count =
+            remaining.min(budget.saturating_add(MAX_INSTRUCTION_BYTES.saturating_sub(1)));
+        Some((budget, byte_count))
+    }
+}
+
+pub(super) enum BlockStep {
+    Complete(DecodedBlock),
+    NeedWindow {
+        partial: PartialBlock,
+        required: usize,
+    },
+}
+
+pub(super) struct BlockDecoder<'source> {
     source: &'source dyn CodeSource,
     mode: aarch64_ir::GuestMode,
     bitness: u32,
-    window_start: u64,
-    window: &'buffer mut Vec<u8>,
     cached_range: Option<GuestRange>,
 }
 
-impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
-    pub(super) fn new(
-        source: &'source dyn CodeSource,
-        mode: GuestMode,
-        window: &'buffer mut Vec<u8>,
-    ) -> Self {
-        window.clear();
+impl<'source> BlockDecoder<'source> {
+    pub(super) fn new(source: &'source dyn CodeSource, mode: GuestMode) -> Self {
         let bitness = match mode {
             GuestMode::X86_64 => 64,
             GuestMode::X86 => 32,
@@ -163,10 +195,12 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
             source,
             mode: crate::compile::guest_mode(mode),
             bitness,
-            window_start: 0,
-            window,
             cached_range: None,
         }
+    }
+
+    pub(super) const fn bitness(&self) -> u32 {
+        self.bitness
     }
 
     pub(super) const fn cached_range(&self) -> Option<GuestRange> {
@@ -201,34 +235,59 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         Ok(range)
     }
 
-    pub(super) fn decode(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_block(
         &mut self,
         guest_rip: u64,
+        insert_idx: usize,
         instruction_limit: usize,
         next_boundary: u64,
         validate_code: bool,
-        instructions: &mut Vec<Instruction>,
-        code: &mut Vec<u8>,
-    ) -> Result<DecodedBlock, BackendError> {
+        instruction_start: usize,
+        code_len: usize,
+    ) -> Result<PartialBlock, BackendError> {
         let range = self.query_range(guest_rip)?;
-
         let available = usize::try_from(range.end - guest_rip).unwrap_or(usize::MAX);
         let requested = instruction_limit
             .saturating_mul(MAX_INSTRUCTION_BYTES)
             .min(MAX_BLOCK_BYTES);
         let byte_budget = available.min(requested);
-        let instruction_start = instructions.len();
-        let mut stop = None;
-        let mut decode_rip = guest_rip;
-        let mut chunk_budget = INITIAL_DECODE_BYTES;
-        let mut decoder_has_more = false;
-        let code_start = validate_code.then_some(code.len());
+        Ok(PartialBlock {
+            guest_rip,
+            insert_idx,
+            range,
+            instruction_limit,
+            next_boundary,
+            validate_code,
+            instruction_start,
+            code_start: validate_code.then_some(code_len),
+            decode_rip: guest_rip,
+            chunk_budget: INITIAL_DECODE_BYTES,
+            byte_budget,
+            available,
+            decoder_has_more: false,
+        })
+    }
 
-        while stop.is_none() && instructions.len() - instruction_start < instruction_limit {
-            let consumed =
-                usize::try_from(decode_rip - guest_rip).map_err(|_| BackendError::CodeTooLarge)?;
-            if consumed >= byte_budget {
-                stop = Some(if byte_budget < available {
+    pub(super) fn decode_in_window(
+        &self,
+        mut state: PartialBlock,
+        window: &[u8],
+        window_start: u64,
+        decoder: &mut Decoder<'_>,
+        instructions: &mut Vec<Instruction>,
+        code: &mut Vec<u8>,
+    ) -> Result<BlockStep, BackendError> {
+        let mut stop = None;
+        let window_end = window_start.saturating_add(window.len() as u64);
+
+        while stop.is_none()
+            && instructions.len() - state.instruction_start < state.instruction_limit
+        {
+            let consumed = usize::try_from(state.decode_rip - state.guest_rip)
+                .map_err(|_| BackendError::CodeTooLarge)?;
+            if consumed >= state.byte_budget {
+                stop = Some(if state.byte_budget < state.available {
                     DecodeStop::Budget
                 } else {
                     DecodeStop::EndOfRange
@@ -236,36 +295,52 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 break;
             }
 
-            let budget = (byte_budget - consumed).min(chunk_budget);
-            let remaining = available - consumed;
+            let budget = (state.byte_budget - consumed).min(state.chunk_budget);
+            let remaining = state.available - consumed;
             let byte_count =
                 remaining.min(budget.saturating_add(MAX_INSTRUCTION_BYTES.saturating_sub(1)));
-            self.fill_window(decode_rip, range.end, byte_count)?;
-            let offset = usize::try_from(decode_rip - self.window_start)
+            let required_end = state
+                .decode_rip
+                .checked_add(byte_count as u64)
+                .ok_or(BackendError::CodeTooLarge)?;
+            if state.decode_rip < window_start || required_end > window_end {
+                return Ok(BlockStep::NeedWindow {
+                    partial: state,
+                    required: byte_count,
+                });
+            }
+
+            let offset = usize::try_from(state.decode_rip - window_start)
                 .map_err(|_| BackendError::CodeTooLarge)?;
-            let bytes = &self.window[offset..offset + byte_count];
-            let mut decoder =
-                Decoder::with_ip(self.bitness, bytes, decode_rip, DecoderOptions::AMD);
-            let reuse_start = if instructions.len() == instruction_start {
-                decode_rip.saturating_add(1)
+            let chunk_limit = offset.saturating_add(budget);
+            decoder
+                .set_position(offset)
+                .map_err(|_| BackendError::CodeTooLarge)?;
+            decoder.set_ip(state.decode_rip);
+
+            let reuse_start = if instructions.len() == state.instruction_start {
+                state.decode_rip.saturating_add(1)
             } else {
-                decode_rip
+                state.decode_rip
             };
-            let check_reuse = !validate_code
-                && self
-                    .source
-                    .may_reuse_translation_in(reuse_start, decode_rip.saturating_add(budget as u64));
+            let check_reuse = !state.validate_code
+                && self.source.may_reuse_translation_in(
+                    reuse_start,
+                    state.decode_rip.saturating_add(budget as u64),
+                );
 
             while decoder.can_decode()
-                && decoder.position() < budget
-                && instructions.len() - instruction_start < instruction_limit
+                && decoder.position() < chunk_limit
+                && instructions.len() - state.instruction_start < state.instruction_limit
             {
-                if instructions.len() != instruction_start && decoder.ip() >= next_boundary {
+                if instructions.len() != state.instruction_start
+                    && decoder.ip() >= state.next_boundary
+                {
                     stop = Some(DecodeStop::Boundary);
                     break;
                 }
                 if check_reuse
-                    && instructions.len() != instruction_start
+                    && instructions.len() != state.instruction_start
                     && self.source.reuse_translation_at(decoder.ip())
                 {
                     stop = Some(DecodeStop::ExternalFallthrough);
@@ -273,34 +348,30 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 }
 
                 let instruction_offset = decoder.position();
-                let candidate = decode_instruction(&mut decoder, bytes, self.bitness);
+                let candidate = decode_instruction(decoder, window, self.bitness);
                 let supported = candidate
                     .as_ref()
                     .is_ok_and(|instruction| x86_lifter::supports_in_mode(self.mode, instruction));
-                if !supported && instructions.len() != instruction_start {
-                    // Commit the compilable prefix and leave its fallthrough external.
-                    // The following bytes may change before execution reaches them.
+                if !supported && instructions.len() != state.instruction_start {
                     stop = Some(DecodeStop::ExternalFallthrough);
                     break;
                 }
-                // Only a block's first instruction reaches here truncated: a
-                // later one ends the block above as unsupported.
                 let (instruction, spanning) = match candidate {
                     Err(BackendError::Decode {
                         rip,
                         error: DecoderError::NoMoreBytes,
                     }) => {
                         let (instruction, bytes) =
-                            self.decode_spanning_instruction(rip, range.end)?;
+                            self.decode_spanning_instruction(rip, state.range.end)?;
                         (instruction, Some(bytes))
                     }
                     candidate => (candidate?, None),
                 };
-                if instruction.next_ip() > next_boundary {
+                if instruction.next_ip() > state.next_boundary {
                     stop = Some(DecodeStop::Boundary);
                     break;
                 }
-                if instructions.len() != instruction_start
+                if instructions.len() != state.instruction_start
                     && x86_lifter::starts_block(instruction.code())
                 {
                     stop = Some(DecodeStop::ExternalFallthrough);
@@ -310,13 +381,13 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                 let control = instruction.flow_control() != FlowControl::Next
                     && !x86_lifter::is_next_ip_branch(&instruction);
                 let semantic = x86_lifter::ends_block(&instruction);
-                if code_start.is_some() {
+                if state.code_start.is_some() {
                     code.extend_from_slice(match &spanning {
                         Some(bytes) => &bytes[..instruction.len()],
-                        None => &bytes[instruction_offset..decoder.position()],
+                        None => &window[instruction_offset..decoder.position()],
                     });
                 }
-                let writes_memory = validate_code && writes_memory(&instruction);
+                let writes_memory = state.validate_code && writes_memory(&instruction);
                 instructions.push(instruction);
                 if control || semantic || writes_memory {
                     stop = Some(if control {
@@ -327,41 +398,43 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
                     break;
                 }
                 if spanning.is_some() {
-                    // The next instruction starts in the adjacent range.
                     stop = Some(DecodeStop::EndOfRange);
                     break;
                 }
             }
 
-            decode_rip = decoder.ip();
-            decoder_has_more = decoder.can_decode() || decode_rip < range.end;
-            chunk_budget = chunk_budget.saturating_mul(2);
+            state.decode_rip = decoder.ip();
+            state.decoder_has_more = decoder.can_decode() || state.decode_rip < state.range.end;
+            state.chunk_budget = state.chunk_budget.saturating_mul(2);
         }
 
-        if instructions.len() == instruction_start {
+        if instructions.len() == state.instruction_start {
             return Err(BackendError::EmptyBlock);
         }
         let stop = stop.unwrap_or_else(|| {
-            if instructions.len() - instruction_start == instruction_limit && decoder_has_more {
+            if instructions.len() - state.instruction_start == state.instruction_limit
+                && state.decoder_has_more
+            {
                 DecodeStop::Budget
             } else {
                 DecodeStop::EndOfRange
             }
         });
 
-        Ok(DecodedBlock {
-            instructions: instruction_start..instructions.len(),
-            start: guest_rip,
+        Ok(BlockStep::Complete(DecodedBlock {
+            instructions: state.instruction_start..instructions.len(),
+            start: state.guest_rip,
             end: instructions
                 .last()
                 .map(Instruction::next_ip)
                 .unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
             stop,
-            code: code_start.map(|start| start..code.len()),
+            code: state.code_start.map(|start| start..code.len()),
             inlined_call: NO_INLINED_CALL,
-        })
+        }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_leaf_candidate(
         &self,
         target: u64,
@@ -369,6 +442,9 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         max_instructions: usize,
         expected_return_ty: aarch64_ir::Type,
         instructions: &mut Vec<Instruction>,
+        window: &[u8],
+        window_start: u64,
+        window_decoder: Option<&mut Decoder<'_>>,
     ) -> Option<(Range<usize>, u64, u64)> {
         let limit = max_instructions.min(MAX_LEAF_DECODE_INSTRUCTIONS);
         if limit < 2 || target >= range_end {
@@ -380,26 +456,66 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         if available < 2 {
             return None;
         }
-        let mut stack_buf = [0_u8; LEAF_INLINE_PROBE_BYTES];
-        let bytes: &[u8] = if let Some(offset) = target
-            .checked_sub(self.window_start)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|&offset| offset.saturating_add(available) <= self.window.len())
+        if let Some(decoder) = window_decoder
+            && let Some(offset) = target
+                .checked_sub(window_start)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .filter(|&offset| offset.saturating_add(available) <= window.len())
         {
-            &self.window[offset..offset + available]
-        } else {
-            let slice = &mut stack_buf[..available];
-            self.source.read_code(target, slice).ok()?;
-            slice
-        };
+            return self.decode_leaf_with_decoder(
+                decoder,
+                window,
+                offset,
+                offset + available,
+                target,
+                range_end,
+                limit,
+                expected_return_ty,
+                instructions,
+            );
+        }
 
-        let mut decoder = Decoder::with_ip(self.bitness, bytes, target, DecoderOptions::AMD);
+        let mut stack_buf = [0_u8; LEAF_INLINE_PROBE_BYTES];
+        let slice = &mut stack_buf[..available];
+        self.source.read_code(target, slice).ok()?;
+        let mut decoder = Decoder::with_ip(self.bitness, slice, target, DecoderOptions::AMD);
+        self.decode_leaf_with_decoder(
+            &mut decoder,
+            slice,
+            0,
+            available,
+            target,
+            range_end,
+            limit,
+            expected_return_ty,
+            instructions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_leaf_with_decoder(
+        &self,
+        decoder: &mut Decoder<'_>,
+        bytes: &[u8],
+        start_pos: usize,
+        end_pos: usize,
+        target: u64,
+        range_end: u64,
+        limit: usize,
+        expected_return_ty: aarch64_ir::Type,
+        instructions: &mut Vec<Instruction>,
+    ) -> Option<(Range<usize>, u64, u64)> {
+        decoder.set_position(start_pos).ok()?;
+        decoder.set_ip(target);
         let mut decoded = [Instruction::default(); MAX_LEAF_DECODE_INSTRUCTIONS];
         let mut count = 0usize;
-        while count < limit && decoder.can_decode() {
-            let Ok(instruction) = decode_instruction(&mut decoder, bytes, self.bitness) else {
+        while count < limit && decoder.position() < end_pos && decoder.can_decode() {
+            let Ok(instruction) = decode_instruction(decoder, bytes, self.bitness) else {
                 return None;
             };
+            if decoder.position() > end_pos {
+                return None;
+            }
             if x86_lifter::has_static_trap(&instruction)
                 || !x86_lifter::supports_in_mode(self.mode, &instruction)
             {
@@ -435,18 +551,26 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         None
     }
 
-    pub(super) fn has_overlapping_indirect_call_thunks(&self, continuation: u64) -> bool {
-        if let Some(offset) = continuation
-            .checked_sub(self.window_start)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|&offset| offset < self.window.len())
+    pub(super) fn has_overlapping_indirect_call_thunks(
+        &self,
+        continuation: u64,
+        window: &[u8],
+        window_start: u64,
+        window_decoder: Option<&mut Decoder<'_>>,
+    ) -> bool {
+        if let Some(decoder) = window_decoder
+            && let Some(offset) = continuation
+                .checked_sub(window_start)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .filter(|&offset| offset < window.len())
         {
             let end = offset
                 .saturating_add(OVERLAPPING_CALL_PROBE_BYTES)
-                .min(self.window.len());
-            return has_overlapping_indirect_call_thunks(
-                &self.window[offset..end],
-                self.bitness,
+                .min(window.len());
+            return has_overlapping_indirect_call_thunks_with_decoder(
+                decoder,
+                offset,
+                end,
                 continuation,
             );
         }
@@ -469,7 +593,8 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         if self.source.read_code(continuation, bytes).is_err() {
             return false;
         }
-        has_overlapping_indirect_call_thunks(bytes, self.bitness, continuation)
+        let mut decoder = Decoder::with_ip(self.bitness, bytes, continuation, DecoderOptions::AMD);
+        has_overlapping_indirect_call_thunks_with_decoder(&mut decoder, 0, available, continuation)
     }
 
     pub(super) fn is_translated_target(&self, target: u64) -> bool {
@@ -480,9 +605,6 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         self.source.reuse_translation_at(target)
     }
 
-    /// Decodes an instruction whose bytes continue past `range_end`. Separate
-    /// allocations or protection regions may split one instruction; it executes
-    /// as long as every byte it spans is executable.
     fn decode_spanning_instruction(
         &self,
         rip: u64,
@@ -525,8 +647,11 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         }
     }
 
-    fn fill_window(
-        &mut self,
+    pub(super) fn fill_window(
+        &self,
+        window: &mut Vec<u8>,
+        window_len: &mut usize,
+        window_start: &mut u64,
         guest_rip: u64,
         range_end: u64,
         required: usize,
@@ -534,46 +659,66 @@ impl<'source, 'buffer> BlockDecoder<'source, 'buffer> {
         let required_end = guest_rip
             .checked_add(u64::try_from(required).map_err(|_| BackendError::CodeTooLarge)?)
             .ok_or(BackendError::CodeTooLarge)?;
-        let window_end = self
-            .window_start
-            .saturating_add(u64::try_from(self.window.len()).unwrap_or(u64::MAX));
-        if guest_rip >= self.window_start && required_end <= window_end {
+        let window_end = window_start
+            .saturating_add(u64::try_from(*window_len).unwrap_or(u64::MAX));
+        if guest_rip >= *window_start && required_end <= window_end {
             return Ok(());
         }
 
         let available = usize::try_from(range_end - guest_rip).unwrap_or(usize::MAX);
-        let len = available.min(required);
-        self.window.resize(len, 0);
-        self.source
-            .read_code(guest_rip, self.window)
-            .map_err(|error| BackendError::ReadCode {
-                rip: guest_rip,
-                bytes: len,
-                error,
-            })?;
-        self.window_start = guest_rip;
+        let exact_len = available.min(required);
+        let prefetch_len = available.min(required.max(WINDOW_PREFETCH_BYTES));
+        if window.len() < prefetch_len {
+            window.resize(prefetch_len, 0);
+        }
+        if let Err(error) = self.source.read_code(guest_rip, &mut window[..prefetch_len]) {
+            if prefetch_len > exact_len {
+                self.source
+                    .read_code(guest_rip, &mut window[..exact_len])
+                    .map_err(|error| BackendError::ReadCode {
+                        rip: guest_rip,
+                        bytes: exact_len,
+                        error,
+                    })?;
+                *window_len = exact_len;
+            } else {
+                return Err(BackendError::ReadCode {
+                    rip: guest_rip,
+                    bytes: prefetch_len,
+                    error,
+                });
+            }
+        } else {
+            *window_len = prefetch_len;
+        }
+        *window_start = guest_rip;
         Ok(())
     }
 }
 
-fn has_overlapping_indirect_call_thunks(bytes: &[u8], bitness: u32, continuation: u64) -> bool {
-    let Some(first) = decode_probe(bytes, bitness, continuation) else {
+fn has_overlapping_indirect_call_thunks_with_decoder(
+    decoder: &mut Decoder<'_>,
+    base_pos: usize,
+    end_pos: usize,
+    continuation: u64,
+) -> bool {
+    let Some(first) = decode_probe(decoder, base_pos, continuation, end_pos) else {
         return false;
     };
-
-    // A real continuation starts at byte zero. A repeated call entry inside
-    // that first instruction is strong evidence that byte zero is padding
-    // between overlapping fixed-stride thunks, not useful speculative code.
     for offset in 1..first.len() {
-        let Some(call) = decode_probe(&bytes[offset..], bitness, continuation + offset as u64)
-        else {
+        let Some(call) = decode_probe(
+            decoder,
+            base_pos + offset,
+            continuation + offset as u64,
+            end_pos,
+        ) else {
             continue;
         };
         if call.flow_control() != FlowControl::IndirectCall {
             continue;
         }
         for stride in 2..=OVERLAPPING_CALL_MAX_STRIDE {
-            if repeated_call(bytes, bitness, continuation, offset, stride, &call) {
+            if repeated_call(decoder, base_pos, end_pos, continuation, offset, stride, &call) {
                 return true;
             }
         }
@@ -581,28 +726,38 @@ fn has_overlapping_indirect_call_thunks(bytes: &[u8], bitness: u32, continuation
     false
 }
 
-fn decode_probe(bytes: &[u8], bitness: u32, rip: u64) -> Option<Instruction> {
-    let mut decoder = Decoder::with_ip(bitness, bytes, rip, DecoderOptions::AMD);
+fn decode_probe(
+    decoder: &mut Decoder<'_>,
+    pos: usize,
+    rip: u64,
+    end_pos: usize,
+) -> Option<Instruction> {
+    if pos >= end_pos {
+        return None;
+    }
+    decoder.set_position(pos).ok()?;
+    decoder.set_ip(rip);
     let instruction = decoder.decode();
-    (!instruction.is_invalid()).then_some(instruction)
+    (!instruction.is_invalid() && decoder.position() <= end_pos).then_some(instruction)
 }
 
 fn repeated_call(
-    bytes: &[u8],
-    bitness: u32,
+    decoder: &mut Decoder<'_>,
+    base_pos: usize,
+    end_pos: usize,
     rip: u64,
     offset: usize,
     stride: usize,
     first: &Instruction,
 ) -> bool {
     [stride, stride * 2].into_iter().all(|delta| {
-        let Some(start) = offset
-            .checked_add(delta)
-            .filter(|&start| start < bytes.len())
-        else {
+        let Some(rel) = offset.checked_add(delta) else {
             return false;
         };
-        decode_probe(&bytes[start..], bitness, rip + start as u64).is_some_and(|candidate| {
+        let Some(pos) = base_pos.checked_add(rel).filter(|&pos| pos < end_pos) else {
+            return false;
+        };
+        decode_probe(decoder, pos, rip + rel as u64, end_pos).is_some_and(|candidate| {
             candidate.flow_control() == FlowControl::IndirectCall
                 && candidate.code() == first.code()
                 && candidate.len() == first.len()

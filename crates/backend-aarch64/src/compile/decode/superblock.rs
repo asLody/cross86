@@ -1,7 +1,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use iced_x86::{Code, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind,
+};
 use runtime::code::{CodeRange, CodeVersion};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, MemoryOrderOverride};
 use runtime::frontend::GuestMode;
@@ -11,7 +13,7 @@ use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock, InlinedCall};
 use crate::shared::error::BackendError;
 
 use super::address_set::AddressSet;
-use super::block::{BlockDecoder, DecodeStop, DecodedBlock};
+use super::block::{BlockDecoder, BlockStep, DecodeStop, DecodedBlock, PartialBlock};
 
 const MAX_FORWARD_BRANCH_DISTANCE: u64 = 16 * 1024;
 const MAX_BACKEDGE_DISTANCE: u64 = 128;
@@ -347,7 +349,7 @@ pub(in crate::compile) fn decode_into(
     instructions: &mut Vec<Instruction>,
     code: &mut Vec<u8>,
 ) -> Result<DecodedSuperBlock, BackendError> {
-    SuperBlockDecoder::new(request, source, window, instructions, code).decode()
+    SuperBlockDecoder::new(request, source, instructions, code).decode(window)
 }
 
 #[cfg(test)]
@@ -360,9 +362,9 @@ fn decode(
     decode_into(request, source, window, &mut instructions, &mut Vec::new())
 }
 
-struct SuperBlockDecoder<'source, 'buffer, 'instructions, 'code> {
+struct SuperBlockDecoder<'source, 'instructions, 'code> {
     request: CompileRequest,
-    block_decoder: BlockDecoder<'source, 'buffer>,
+    block_decoder: BlockDecoder<'source>,
     blocks: Vec<DecodedBlock>,
     inlined_callees: Vec<InlinedCallee>,
     instructions: &'instructions mut Vec<Instruction>,
@@ -379,13 +381,10 @@ struct SuperBlockDecoder<'source, 'buffer, 'instructions, 'code> {
     cut_at_budget: bool,
 }
 
-impl<'source, 'buffer, 'instructions, 'code>
-    SuperBlockDecoder<'source, 'buffer, 'instructions, 'code>
-{
+impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'code> {
     fn new(
         request: CompileRequest,
         source: &'source dyn CodeSource,
-        window: &'buffer mut Vec<u8>,
         instructions: &'instructions mut Vec<Instruction>,
         code: &'code mut Vec<u8>,
     ) -> Self {
@@ -403,7 +402,7 @@ impl<'source, 'buffer, 'instructions, 'code>
         };
         let pending = AddressSet::with(request.guest_rip);
         let entrypoints = AddressSet::with(request.guest_rip);
-        let block_decoder = BlockDecoder::new(source, request.guest_mode, window);
+        let block_decoder = BlockDecoder::new(source, request.guest_mode);
         Self {
             request,
             block_decoder,
@@ -424,80 +423,174 @@ impl<'source, 'buffer, 'instructions, 'code>
         }
     }
 
-    fn decode(mut self) -> Result<DecodedSuperBlock, BackendError> {
-        while let Some(guest_rip) = self.pending.pop_first() {
-            if self.rejected.contains(guest_rip) {
-                continue;
-            }
-            let Ok(insert_idx) = self
-                .blocks
-                .binary_search_by_key(&guest_rip, DecodedBlock::start)
-                .map_or_else(Ok, |_| Err(()))
-            else {
-                continue;
-            };
-            if guest_rip != self.request.guest_rip
-                && self.request.code_validation == CodeValidation::None
-                && self.block_decoder.reuse_translation_at(guest_rip)
-            {
-                self.reject(guest_rip);
-                continue;
-            }
-            if self.split_block_at(insert_idx, guest_rip) {
-                continue;
-            }
-            if self.blocks.len() >= self.block_limit
-                || self.instruction_count >= self.instruction_limit
-            {
-                self.cut_at_budget = true;
-                break;
-            }
+    fn decode(mut self, window: &mut Vec<u8>) -> Result<DecodedSuperBlock, BackendError> {
+        let mut window_len = 0_usize;
+        let mut window_start = 0_u64;
+        let mut partial: Option<PartialBlock> = None;
 
-            let remaining = self.instruction_limit - self.instruction_count;
-            let next_boundary = self.next_boundary_at(insert_idx, guest_rip);
-            let instruction_start = self.instructions.len();
-            let code_start = self.code.len();
-            let decoded = self.block_decoder.decode(
-                guest_rip,
-                remaining,
-                next_boundary,
-                self.request.code_validation == CodeValidation::Entry,
-                &mut self.instructions,
-                self.code,
-            );
-            let block = match decoded {
-                Ok(block) => block,
-                Err(error) if guest_rip != self.request.guest_rip => {
+        'window: while partial.is_some() || !self.pending.is_empty() {
+            let window_slice = &window[..window_len];
+            let mut decoder = if window_slice.is_empty() {
+                None
+            } else {
+                Some(Decoder::with_ip(
+                    self.block_decoder.bitness(),
+                    window_slice,
+                    window_start,
+                    DecoderOptions::AMD,
+                ))
+            };
+
+            loop {
+                let state = if let Some(state) = partial.take() {
+                    state
+                } else {
+                    let Some(guest_rip) = self.pending.pop_first() else {
+                        break 'window;
+                    };
+                    if self.rejected.contains(guest_rip) {
+                        continue;
+                    }
+                    let Ok(insert_idx) = self
+                        .blocks
+                        .binary_search_by_key(&guest_rip, DecodedBlock::start)
+                        .map_or_else(Ok, |_| Err(()))
+                    else {
+                        continue;
+                    };
+                    if guest_rip != self.request.guest_rip
+                        && self.request.code_validation == CodeValidation::None
+                        && self.block_decoder.reuse_translation_at(guest_rip)
+                    {
+                        self.reject(guest_rip);
+                        continue;
+                    }
+                    if self.split_block_at(insert_idx, guest_rip) {
+                        continue;
+                    }
+                    if self.blocks.len() >= self.block_limit
+                        || self.instruction_count >= self.instruction_limit
+                    {
+                        self.cut_at_budget = true;
+                        break 'window;
+                    }
+
+                    let remaining = self.instruction_limit - self.instruction_count;
+                    let next_boundary = self.next_boundary_at(insert_idx, guest_rip);
+                    let instruction_start = self.instructions.len();
+                    let code_start = self.code.len();
+                    match self.block_decoder.start_block(
+                        guest_rip,
+                        insert_idx,
+                        remaining,
+                        next_boundary,
+                        self.request.code_validation == CodeValidation::Entry,
+                        instruction_start,
+                        code_start,
+                    ) {
+                        Ok(state) => state,
+                        Err(error) if guest_rip != self.request.guest_rip => {
+                            self.instructions.truncate(instruction_start);
+                            self.code.truncate(code_start);
+                            self.reject(guest_rip);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+
+                let guest_rip = state.guest_rip;
+                let insert_idx = state.insert_idx;
+                let instruction_start = state.instruction_start;
+                let code_start = state.code_start;
+                let step = match decoder.as_mut() {
+                    Some(decoder) => self.block_decoder.decode_in_window(
+                        state,
+                        window_slice,
+                        window_start,
+                        decoder,
+                        self.instructions,
+                        self.code,
+                    ),
+                    None => match state.next_required() {
+                        Some((_, required)) => Ok(BlockStep::NeedWindow {
+                            partial: state,
+                            required,
+                        }),
+                        None => Err(BackendError::EmptyBlock),
+                    },
+                };
+
+                let block = match step {
+                    Ok(BlockStep::Complete(block)) => block,
+                    Ok(BlockStep::NeedWindow {
+                        partial: next,
+                        required,
+                    }) => {
+                        let decode_rip = next.decode_rip;
+                        let range_end = next.range.end;
+                        drop(decoder);
+                        if let Err(error) = self.block_decoder.fill_window(
+                            window,
+                            &mut window_len,
+                            &mut window_start,
+                            decode_rip,
+                            range_end,
+                            required,
+                        ) {
+                            if guest_rip != self.request.guest_rip {
+                                self.instructions.truncate(instruction_start);
+                                if let Some(cs) = code_start {
+                                    self.code.truncate(cs);
+                                }
+                                self.reject(guest_rip);
+                                continue 'window;
+                            }
+                            return Err(error);
+                        }
+                        partial = Some(next);
+                        continue 'window;
+                    }
+                    Err(error) if guest_rip != self.request.guest_rip => {
+                        self.instructions.truncate(instruction_start);
+                        if let Some(cs) = code_start {
+                            self.code.truncate(cs);
+                        }
+                        self.reject(guest_rip);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+
+                if !block.is_supported(
+                    &self.instructions,
+                    crate::compile::guest_mode(self.request.guest_mode),
+                ) && guest_rip != self.request.guest_rip
+                {
                     self.instructions.truncate(instruction_start);
-                    self.code.truncate(code_start);
+                    if let Some(cs) = code_start {
+                        self.code.truncate(cs);
+                    }
                     self.reject(guest_rip);
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-            if !block.is_supported(
-                &self.instructions,
-                crate::compile::guest_mode(self.request.guest_mode),
-            ) && guest_rip != self.request.guest_rip
-            {
-                self.instructions.truncate(instruction_start);
-                self.code.truncate(code_start);
-                self.reject(guest_rip);
-                continue;
-            }
 
-            if guest_rip == self.request.guest_rip {
-                self.primary_range = self.block_decoder.cached_range();
-            }
-            self.instruction_count += block.instructions(&self.instructions).len();
-            self.blocks.insert(insert_idx, block);
-            if self.blocks[insert_idx].stop() == DecodeStop::Budget {
-                self.cut_at_budget = true;
-            } else if !self.request.single_instruction {
-                self.discover_successors(
-                    insert_idx,
-                    self.request.code_validation == CodeValidation::None,
-                );
+                if guest_rip == self.request.guest_rip {
+                    self.primary_range = self.block_decoder.cached_range();
+                }
+                self.instruction_count += block.instructions(&self.instructions).len();
+                self.blocks.insert(insert_idx, block);
+                if self.blocks[insert_idx].stop() == DecodeStop::Budget {
+                    self.cut_at_budget = true;
+                } else if !self.request.single_instruction {
+                    self.discover_successors(
+                        insert_idx,
+                        self.request.code_validation == CodeValidation::None,
+                        window_slice,
+                        window_start,
+                        decoder.as_mut(),
+                    );
+                }
             }
         }
 
@@ -586,7 +679,14 @@ impl<'source, 'buffer, 'instructions, 'code>
         true
     }
 
-    fn discover_successors(&mut self, index: usize, allow_entrypoint_successors: bool) {
+    fn discover_successors(
+        &mut self,
+        index: usize,
+        allow_entrypoint_successors: bool,
+        window: &[u8],
+        window_start: u64,
+        decoder: Option<&mut Decoder<'_>>,
+    ) {
         let block = &self.blocks[index];
         let last = block
             .instructions(&self.instructions)
@@ -615,17 +715,19 @@ impl<'source, 'buffer, 'instructions, 'code>
                     );
                 }
                 FlowControl::Call if allow_entrypoint_successors => {
-                    if self.try_inline_leaf_call(index, &last) {
+                    if self.try_inline_leaf_call(index, &last, window, window_start, decoder) {
                         self.add_successor(next_ip, next_ip);
                     } else {
                         self.add_entrypoint_successor(next_ip);
                     }
                 }
                 FlowControl::IndirectCall if allow_entrypoint_successors => {
-                    if !self
-                        .block_decoder
-                        .has_overlapping_indirect_call_thunks(next_ip)
-                    {
+                    if !self.block_decoder.has_overlapping_indirect_call_thunks(
+                        next_ip,
+                        window,
+                        window_start,
+                        decoder,
+                    ) {
                         self.add_entrypoint_successor(next_ip);
                     }
                 }
@@ -635,7 +737,14 @@ impl<'source, 'buffer, 'instructions, 'code>
     }
 
     #[inline(never)]
-    fn try_inline_leaf_call(&mut self, block_index: usize, last: &Instruction) -> bool {
+    fn try_inline_leaf_call(
+        &mut self,
+        block_index: usize,
+        last: &Instruction,
+        window: &[u8],
+        window_start: u64,
+        decoder: Option<&mut Decoder<'_>>,
+    ) -> bool {
         if self.request.single_instruction
             || self.request.code_validation != CodeValidation::None
             || self.inline_count >= MAX_LEAF_INLINES_PER_UNIT
@@ -703,6 +812,9 @@ impl<'source, 'buffer, 'instructions, 'code>
             remaining.min(MAX_LEAF_INLINE_INSTRUCTIONS),
             expected_return_ty,
             self.instructions,
+            window,
+            window_start,
+            decoder,
         ) else {
             return false;
         };

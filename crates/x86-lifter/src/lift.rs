@@ -197,10 +197,11 @@ pub fn lift_pooled_timed(
             block.clear_statepoint();
         }
 
-        let (source, last_statepoint) = if body_len == instructions.len() {
+        let (source, last_statepoint, last_class) = if body_len == instructions.len() {
             (
                 last_source.unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
                 false,
+                None,
             )
         } else {
             let (source, class, has_static_trap) = source::add(
@@ -219,7 +220,7 @@ pub fn lift_pooled_timed(
                 has_static_trap,
                 options.deliver_pending_x87_exceptions,
             );
-            (source, sp)
+            (source, sp, Some(class))
         };
         if body_len > 0 && input.inlined_call().is_some() {
             state.flush_rsp(&mut block)?;
@@ -231,9 +232,9 @@ pub fn lift_pooled_timed(
             body_len == 0 && interrupt_blocks[block_index],
             last_statepoint,
         )?;
-        if is_terminator(last)
+        if let Some(class) = last_class
             && options.deliver_pending_x87_exceptions
-            && crate::support::delivers_pending_x87(last)
+            && crate::support::delivers_pending_x87_with_class(last, class)
         {
             let mut ctx = LiftCtx::new(&mut block, &mut state, last, source, mode, last_options);
             ctx.x87_pending_exception()?;

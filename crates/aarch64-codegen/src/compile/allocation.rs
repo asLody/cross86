@@ -117,7 +117,8 @@ pub(super) struct AllocatedOperand(u32);
 impl AllocatedOperand {
     const VALUE_MASK: u32 = (1 << 22) - 1;
     const RECOVERY: u32 = 1 << 22;
-    const KILL: u32 = 1 << 23;
+    const KILL_SHIFT: u32 = 23;
+    const KILL: u32 = 1 << Self::KILL_SHIFT;
     const LATE: u32 = 1 << 24;
     const REGISTER_SHIFT: u32 = 25;
     const REGISTER_MASK: u32 = 0x7f << Self::REGISTER_SHIFT;
@@ -145,6 +146,11 @@ impl AllocatedOperand {
 
     fn mark_kill(&mut self) {
         self.0 |= Self::KILL;
+    }
+
+    #[inline(always)]
+    fn mark_kill_if(&mut self, kill: bool) {
+        self.0 |= u32::from(kill) << Self::KILL_SHIFT;
     }
 
     fn clear_kill(&mut self) {
@@ -576,6 +582,7 @@ impl Allocation {
             .and_then(PhysicalRegister::get)
     }
 
+    #[inline]
     pub(super) fn input_location(
         &self,
         representatives: &[ValueId],
@@ -586,11 +593,22 @@ impl Allocation {
         let (start, end) = self.input_ranges.get(position)?.indices();
         let allocated = self.allocated_operands.get(start..end)?;
         let value = representatives[value.index()];
-        if let Some(operand) = allocated.get(hint)
+        if let Some(&operand) = allocated.get(hint)
             && operand.value() == value
         {
-            return Some((self.operand_location(representatives, *operand), hint + 1));
+            return Some((self.operand_location(representatives, operand), hint + 1));
         }
+        self.input_location_slow(representatives, allocated, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn input_location_slow(
+        &self,
+        representatives: &[ValueId],
+        allocated: &[AllocatedOperand],
+        value: ValueId,
+    ) -> Option<(Option<Location>, usize)> {
         let index = allocated
             .iter()
             .position(|operand| operand.value() == value)?;

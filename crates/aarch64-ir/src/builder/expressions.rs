@@ -6,13 +6,18 @@ pub(super) const IMMEDIATE_CACHE_SLOTS: usize = 16;
 const INDEX_MIN_INSTRUCTIONS: usize = 64;
 
 const EXTEND_CACHE_SLOTS: usize = 4;
+const EXPR_CACHE_SLOTS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct ExpressionCache {
     immediates: [Option<ImmediateEntry>; IMMEDIATE_CACHE_SLOTS],
     extends: [ExtendEntry; EXTEND_CACHE_SLOTS],
+    exprs: [ExprEntry; EXPR_CACHE_SLOTS],
+    imm_bloom: u64,
+    expr_bloom: u64,
     immediate_valid: u16,
     extend_valid: u8,
+    expr_valid: u8,
     recorded_mask: u8,
     index: Option<BTreeMap<ExpressionKey, ValueId>>,
 }
@@ -53,6 +58,32 @@ impl Default for ExtendEntry {
     }
 }
 
+#[derive(Copy, Clone)]
+struct ExprEntry {
+    opcode: Opcode,
+    ty: Type,
+    op_len: u8,
+    op0: ValueId,
+    op1: ValueId,
+    value: ValueId,
+    aux: u64,
+}
+
+impl Default for ExprEntry {
+    fn default() -> Self {
+        let zero = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
+        Self {
+            opcode: Opcode::Nop,
+            ty: Type::I8,
+            op_len: 0,
+            op0: zero,
+            op1: zero,
+            value: zero,
+            aux: 0,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct ExpressionKey {
     opcode: u16,
@@ -89,6 +120,9 @@ impl ExpressionCache {
         }
         self.immediate_valid = 0;
         self.extend_valid = 0;
+        self.expr_valid = 0;
+        self.imm_bloom = 0;
+        self.expr_bloom = 0;
         self.recorded_mask = 0;
         if self.index.is_some() {
             self.index = None;
@@ -111,6 +145,28 @@ impl ExpressionCache {
     ) -> Option<ValueId> {
         if self.recorded_mask & opcode_mask_bit(opcode) == 0 {
             return None;
+        }
+        if matches!(opcode, Opcode::Add | Opcode::AddShift | Opcode::VectorExtend)
+            && operands.len() <= 2
+        {
+            let hash = expr_hash(opcode, operands, ty, aux);
+            let bloom = bloom_mask(hash);
+            if self.expr_bloom & bloom != bloom {
+                return None;
+            }
+            let slot = (hash as usize) & (EXPR_CACHE_SLOTS - 1);
+            if self.expr_valid & (1_u8 << slot) != 0 {
+                let entry = self.exprs[slot];
+                if entry.opcode == opcode
+                    && entry.ty == ty
+                    && entry.aux == aux
+                    && usize::from(entry.op_len) == operands.len()
+                    && (operands.is_empty() || entry.op0 == operands[0])
+                    && (operands.len() < 2 || entry.op1 == operands[1])
+                {
+                    return Some(entry.value);
+                }
+            }
         }
         if self.index.is_none() && (ir.block(block)?.inst_count as usize) < INDEX_MIN_INSTRUCTIONS {
             return Self::find_linear(ir, block, opcode, operands, ty, aux);
@@ -191,6 +247,10 @@ impl ExpressionCache {
         if self.recorded_mask & opcode_mask_bit(Opcode::Immediate) == 0 {
             return None;
         }
+        let bloom = bloom_mask(immediate_hash(ty, bits));
+        if self.imm_bloom & bloom != bloom {
+            return None;
+        }
         let slot = immediate_slot(ty, bits);
         if self.immediate_valid & (1_u16 << slot) != 0
             && let Some(entry) = self.immediates[slot]
@@ -248,6 +308,7 @@ impl ExpressionCache {
     ) {
         self.recorded_mask |= opcode_mask_bit(opcode);
         if opcode == Opcode::Immediate {
+            self.imm_bloom |= bloom_mask(immediate_hash(ty, aux));
             let slot = immediate_slot(ty, aux);
             self.immediates[slot] = Some(ImmediateEntry {
                 value,
@@ -255,6 +316,23 @@ impl ExpressionCache {
                 bits: aux,
             });
             self.immediate_valid |= 1_u16 << slot;
+        } else if matches!(opcode, Opcode::Add | Opcode::AddShift | Opcode::VectorExtend)
+            && operands.len() <= 2
+        {
+            let hash = expr_hash(opcode, operands, ty, aux);
+            self.expr_bloom |= bloom_mask(hash);
+            let slot = (hash as usize) & (EXPR_CACHE_SLOTS - 1);
+            let zero = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
+            self.exprs[slot] = ExprEntry {
+                opcode,
+                ty,
+                op_len: operands.len() as u8,
+                op0: operands.first().copied().unwrap_or(zero),
+                op1: operands.get(1).copied().unwrap_or(zero),
+                value,
+                aux,
+            };
+            self.expr_valid |= 1_u8 << slot;
         }
         if let Some(index) = self.index.as_mut()
             && let Some(key) = ExpressionKey::new(opcode, operands, ty, aux)
@@ -262,6 +340,33 @@ impl ExpressionCache {
             index.insert(key, value);
         }
     }
+}
+
+const fn bloom_mask(hash: u64) -> u64 {
+    (1_u64 << (hash & 63)) | (1_u64 << ((hash >> 6) & 63))
+}
+
+const fn immediate_hash(ty: Type, bits: u64) -> u64 {
+    let mixed = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((ty as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    mixed ^ (mixed >> 32)
+}
+
+const fn expr_hash(opcode: Opcode, operands: &[ValueId], ty: Type, aux: u64) -> u64 {
+    let op0 = if !operands.is_empty() {
+        operands[0].raw().get() as u64
+    } else {
+        0
+    };
+    let op1 = if operands.len() >= 2 {
+        operands[1].raw().get() as u64
+    } else {
+        0
+    };
+    let mut h = ((opcode as u64) << 8) | (ty as u64);
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ op0;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ op1;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ aux;
+    h ^ (h >> 29)
 }
 
 const fn extend_slot(opcode: Opcode, input: ValueId, ty: Type) -> usize {

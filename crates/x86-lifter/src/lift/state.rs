@@ -220,50 +220,64 @@ impl GuestState {
             block.set_statepoint(source, flags, core::iter::empty())?;
             return Ok(());
         }
-        let mut gpr_aliases = [None; 16];
-        let mut ymm_highs = [None; 16];
-        let mut has_recovery = false;
+        let mut gpr_sources = [0_u8; 16];
+        let mut gpr_alias_mask = 0_u16;
+        let mut ymm_high_mask = 0_u16;
         while dirty != 0 {
             let index = dirty.trailing_zeros() as usize;
             let bit = 1_u64 << index;
             dirty &= !bit;
             if index < 16
-                && let Some(source) = self.clean_gpr_alias(index)
+                && let Some(src) = self.clean_gpr_alias(index)
             {
-                gpr_aliases[index] = Some(source);
-                has_recovery = true;
+                gpr_sources[index] = src;
+                gpr_alias_mask |= 1_u16 << index;
             } else if (32..48).contains(&index) {
-                // Keep the high half in a host vreg until the terminator flush.
-                // Recovery reads that vreg if this memory op faults.
-                ymm_highs[index - 32] = self.pending[index];
-                has_recovery = true;
+                ymm_high_mask |= 1_u16 << (index - 32);
             } else {
                 self.flush_slot(block, index)?;
             }
         }
         let flags = self.flags.recovery();
-        if has_recovery {
-            let values = gpr_aliases
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, source)| {
-                    source.map(|source| {
-                        RecoveryValue::from_state(
+        if (gpr_alias_mask | ymm_high_mask) != 0 {
+            struct StatepointRecovery<'a> {
+                gpr_alias_mask: u16,
+                ymm_high_mask: u16,
+                gpr_sources: [u8; 16],
+                pending: &'a [Option<ValueId>],
+            }
+            impl Iterator for StatepointRecovery<'_> {
+                type Item = RecoveryValue;
+
+                #[inline]
+                fn next(&mut self) -> Option<RecoveryValue> {
+                    if self.gpr_alias_mask != 0 {
+                        let index = self.gpr_alias_mask.trailing_zeros() as usize;
+                        self.gpr_alias_mask &= self.gpr_alias_mask - 1;
+                        return Some(RecoveryValue::from_state(
                             StateSlot::Gpr(index as u8),
-                            StateSlot::Gpr(source),
-                        )
-                    })
-                })
-                .chain(
-                    ymm_highs
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(index, value)| {
-                            value.map(|value| {
-                                RecoveryValue::new(StateSlot::YmmHigh(index as u8), value)
-                            })
-                        }),
-                );
+                            StateSlot::Gpr(self.gpr_sources[index]),
+                        ));
+                    }
+                    while self.ymm_high_mask != 0 {
+                        let index = self.ymm_high_mask.trailing_zeros() as usize;
+                        self.ymm_high_mask &= self.ymm_high_mask - 1;
+                        if let Some(value) = self.pending[32 + index] {
+                            return Some(RecoveryValue::new(
+                                StateSlot::YmmHigh(index as u8),
+                                value,
+                            ));
+                        }
+                    }
+                    None
+                }
+            }
+            let values = StatepointRecovery {
+                gpr_alias_mask,
+                ymm_high_mask,
+                gpr_sources,
+                pending: &self.pending,
+            };
             block.set_statepoint(source, flags, values)?;
         } else {
             block.set_statepoint(source, flags, core::iter::empty())?;

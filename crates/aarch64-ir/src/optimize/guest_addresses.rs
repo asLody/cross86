@@ -14,58 +14,88 @@ pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
     if !superblock.has_hint(hints::GUEST_ADDRESS) {
         return;
     }
-    for index in 0..superblock.instruction_count() {
-        let opcode = superblock.instructions.as_slice()[index].opcode();
-        if !matches!(opcode, Opcode::LoadMem | Opcode::StoreMem) {
-            continue;
-        }
-        if let Some(inst) = InstId::from_index(index) {
-            fold_memory_offset(superblock, inst);
-        }
-    }
-    for block_index in 0..superblock.blocks().count() {
+    const INLINE_ADDRESSES: usize = 32;
+    let mut inline_buf = [(0_u32, 0_u32); INLINE_ADDRESSES];
+    let mut inline_len = 0_usize;
+    let mut overflow = alloc::vec::Vec::new();
+    let block_count = superblock.blocks().count();
+    for block_index in 0..block_count {
         let Some(block) = BlockId::from_index(block_index) else {
             continue;
         };
         let Some(range) = superblock.block_instruction_range(block) else {
             continue;
         };
-        let mut anchor = None;
         for index in range {
-            if superblock.instructions.as_slice()[index].opcode() != Opcode::GuestAddress {
-                continue;
-            }
-            let Some(inst) = InstId::from_index(index) else {
-                continue;
-            };
-            let instruction = superblock.instructions[inst];
-            let Some(result) = superblock.result_id(inst, 0) else {
-                continue;
-            };
-            if superblock.is_state_bound(result) || superblock.use_count(result) == Some(0) {
-                continue;
-            }
-            let address = instruction.aux();
-            if let Some((base, base_address)) = anchor {
-                let offset = address.wrapping_sub(base_address) as i64;
-                let magnitude = offset.unsigned_abs();
-                if magnitude <= 0xfff || magnitude & 0xfff == 0 && magnitude >> 12 <= 0xfff {
-                    superblock.retain_value(base);
-                    superblock.instructions[inst] = Instruction::new(
-                        Opcode::AddConstant,
-                        &[base],
-                        1,
-                        0,
-                        result.index() as u32,
-                        instruction.source(),
-                        offset as u64,
-                    );
-                    continue;
+            let instruction = superblock.instructions.as_slice()[index];
+            match instruction.opcode() {
+                Opcode::GuestAddress => {
+                    let entry = (block_index as u32, index as u32);
+                    if inline_len < INLINE_ADDRESSES {
+                        inline_buf[inline_len] = entry;
+                        inline_len += 1;
+                    } else {
+                        if overflow.is_empty() {
+                            overflow.reserve(INLINE_ADDRESSES * 2);
+                            overflow.extend_from_slice(&inline_buf);
+                        }
+                        overflow.push(entry);
+                    }
                 }
+                Opcode::LoadMem | Opcode::StoreMem => {
+                    if let Some(inst) = InstId::from_index(index) {
+                        fold_memory_offset(superblock, inst, instruction);
+                    }
+                }
+                _ => {}
             }
-            // Keep one shared base rather than serializing every address ADD.
-            anchor = Some((result, address));
         }
+    }
+    let addresses: &[(u32, u32)] = if overflow.is_empty() {
+        &inline_buf[..inline_len]
+    } else {
+        &overflow
+    };
+    let mut current_block = u32::MAX;
+    let mut anchor = None;
+    for &(block_index, index) in addresses {
+        if block_index != current_block {
+            current_block = block_index;
+            anchor = None;
+        }
+        let Some(inst) = InstId::from_index(index as usize) else {
+            continue;
+        };
+        let instruction = superblock.instructions[inst];
+        if instruction.opcode() != Opcode::GuestAddress {
+            continue;
+        }
+        let Some(result) = superblock.result_id(inst, 0) else {
+            continue;
+        };
+        if superblock.is_state_bound(result) || superblock.use_count(result) == Some(0) {
+            continue;
+        }
+        let address = instruction.aux();
+        if let Some((base, base_address)) = anchor {
+            let offset = address.wrapping_sub(base_address) as i64;
+            let magnitude = offset.unsigned_abs();
+            if magnitude <= 0xfff || magnitude & 0xfff == 0 && magnitude >> 12 <= 0xfff {
+                superblock.retain_value(base);
+                superblock.values[result].clear_opcode_flags();
+                superblock.instructions[inst] = Instruction::new(
+                    Opcode::AddConstant,
+                    &[base],
+                    1,
+                    0,
+                    result.index() as u32,
+                    instruction.source(),
+                    offset as u64,
+                );
+                continue;
+            }
+        }
+        anchor = Some((result, address));
     }
     debug_assert!(
         crate::verify(superblock).is_ok(),
@@ -74,11 +104,11 @@ pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
     );
 }
 
-fn fold_memory_offset(superblock: &mut SuperBlock, inst: InstId) {
-    let Some(instruction) = superblock.instruction(inst).copied() else {
-        return;
-    };
-    let base = match (instruction.opcode(), superblock.operands(inst)) {
+fn fold_memory_offset(superblock: &mut SuperBlock, inst: InstId, instruction: Instruction) {
+    let base = match (
+        instruction.opcode(),
+        superblock.instruction_operands(&instruction),
+    ) {
         (Opcode::LoadMem, Some([base, index])) | (Opcode::StoreMem, Some([_, base, index]))
             if base == index =>
         {
@@ -86,14 +116,17 @@ fn fold_memory_offset(superblock: &mut SuperBlock, inst: InstId) {
         }
         _ => return,
     };
-    // Both address operands must be the only users of the unaliased value.
-    if superblock.resolve_alias(base) != Some(base)
-        || superblock.use_count(base) != Some(2)
-        || superblock.is_state_bound(base)
-    {
+    let Some(record) = superblock.value(base) else {
+        return;
+    };
+    if !record.is_guest_address() || record.use_count() != 2 || record.is_state_bound() {
         return;
     }
-    let Some((address_inst, 0)) = superblock.defining_instruction(base) else {
+    let crate::ValueDef::Instruction {
+        inst: address_inst,
+        result: 0,
+    } = record.definition()
+    else {
         return;
     };
     let Some(address_instruction) = superblock.instruction(address_inst) else {
