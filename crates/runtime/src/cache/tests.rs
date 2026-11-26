@@ -897,9 +897,18 @@ fn direct_link_filter_grows_without_false_negatives() {
         }
     }
     assert!(false_positives < 40);
+    let mut range_false_positives = 0_usize;
+    for i in 0..500_u64 {
+        let page_start = 0x9000_0000 + i * 4096;
+        if cache.may_have_direct_link_in_range(domain, page_start, page_start + 3840) {
+            range_false_positives += 1;
+        }
+    }
+    assert!(range_false_positives < 25);
     let _ = cache.invalidate_all_with(|_| {});
     assert!(!cache.direct_link_filter.may_contain_key(CacheKey {
         guest_rip: 0x10_0000,
         domain,
     }));
+    assert!(!cache.may_have_direct_link_in_range(domain, 0x10_0000, 0x10_0f00));
 }

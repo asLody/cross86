@@ -117,8 +117,7 @@ impl Layout {
             if instruction.operand_count() == 0 && !props.contains(OpProperties::MAY_FAULT) {
                 continue;
             }
-            let inst =
-                InstId::from_index(inst_index).ok_or(CompileError::CodeTooLarge)?;
+            let inst = InstId::from_index(inst_index).ok_or(CompileError::CodeTooLarge)?;
             let start =
                 u32::try_from(machine_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
             visit_machine_inputs(superblock, &representatives, inst, *instruction, |input| {
@@ -141,6 +140,8 @@ impl Layout {
         block_ranges.resize(block_count, (0, 0));
         let mut pending_source_faults = pool.take_bytes();
         pending_source_faults.reserve(superblock.instruction_count());
+        let all_values = superblock.value_slice();
+        let has_alias = superblock.has_alias();
         for &block in &blocks {
             let start =
                 u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
@@ -154,26 +155,38 @@ impl Layout {
                 if is_tombstone(opcode) {
                     continue;
                 }
-                let inst =
-                    InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
+                let inst = InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                 let props = opcode.properties();
                 let keep = match opcode {
-                    Opcode::Immediate => reusable_immediate(
-                        superblock,
-                        block,
-                        inst,
-                        instruction,
-                        mem_idx_bloom,
-                        has_signed_mul_rflags,
-                    ),
+                    Opcode::Immediate => {
+                        instruction.result_count() != 0
+                            && all_values
+                                .get(instruction.result_start() as usize)
+                                .is_some_and(|v| v.use_count() >= 2)
+                            && reusable_immediate(
+                                superblock,
+                                block,
+                                inst,
+                                instruction,
+                                mem_idx_bloom,
+                                has_signed_mul_rflags,
+                            )
+                    }
                     _ if props.contains(OpProperties::PURE) => {
                         let result_start = instruction.result_start() as usize;
                         let result_count = usize::from(instruction.result_count());
                         if result_count == 1 {
-                            uses[representatives[result_start].index()] != 0
-                        } else {
+                            let idx = if has_alias {
+                                representatives[result_start].index()
+                            } else {
+                                result_start
+                            };
+                            uses[idx] != 0
+                        } else if has_alias {
                             (0..result_count)
                                 .any(|r| uses[representatives[result_start + r].index()] != 0)
+                        } else {
+                            (0..result_count).any(|r| uses[result_start + r] != 0)
                         }
                     }
                     _ => true,

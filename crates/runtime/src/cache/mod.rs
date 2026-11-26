@@ -28,11 +28,13 @@ const MAX_SHARD_COUNT: usize = 1 << 16;
 const COMPILE_GATE_COUNT: usize = 1024;
 const DIRECT_LINK_LINE_SHIFT: u32 = 6;
 const DIRECT_LINK_LINE_MAX_SPAN: u64 = 8;
-const DIRECT_LINK_TIERS: [(usize, usize, usize); 4] = [
-    (1024, 2048, 24_576),
-    (16_384, 32_768, 131_072),
-    (131_072, 262_144, 524_288),
-    (524_288, 1_048_576, usize::MAX),
+const DIRECT_LINK_PAGE_SHIFT: u32 = 12;
+const DIRECT_LINK_PAGE_MAX_SPAN: u64 = 4;
+const DIRECT_LINK_TIERS: [(usize, usize, usize, usize); 4] = [
+    (256, 1024, 2048, 24_576),
+    (1024, 16_384, 32_768, 131_072),
+    (2048, 131_072, 262_144, 524_288),
+    (4096, 524_288, 1_048_576, usize::MAX),
 ];
 
 const _: () = {
@@ -41,14 +43,17 @@ const _: () = {
     while i < DIRECT_LINK_TIERS.len() {
         assert!(DIRECT_LINK_TIERS[i].0.is_power_of_two());
         assert!(DIRECT_LINK_TIERS[i].1.is_power_of_two());
+        assert!(DIRECT_LINK_TIERS[i].2.is_power_of_two());
         i += 1;
     }
 };
 
 #[derive(Debug)]
 struct DirectLinkTable {
+    page_bits: Box<[AtomicU64]>,
     line_bits: Box<[AtomicU64]>,
     key_bits: Box<[AtomicU64]>,
+    page_word_mask: usize,
     line_word_mask: usize,
     key_word_mask: usize,
     tier: usize,
@@ -56,8 +61,12 @@ struct DirectLinkTable {
 
 impl DirectLinkTable {
     fn new(tier: usize) -> Self {
-        let (line_words, key_words, _) = DIRECT_LINK_TIERS[tier];
+        let (page_words, line_words, key_words, _) = DIRECT_LINK_TIERS[tier];
         Self {
+            page_bits: (0..page_words)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             line_bits: (0..line_words)
                 .map(|_| AtomicU64::new(0))
                 .collect::<Vec<_>>()
@@ -66,6 +75,7 @@ impl DirectLinkTable {
                 .map(|_| AtomicU64::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            page_word_mask: page_words - 1,
             line_word_mask: line_words - 1,
             key_word_mask: key_words - 1,
             tier,
@@ -75,9 +85,18 @@ impl DirectLinkTable {
     #[inline]
     fn insert_unsync(&mut self, key: CacheKey) {
         let dh = DirectLinkFilter::domain_hash(key.domain);
-        let (lw, lm) =
-            DirectLinkFilter::slot(dh, key.guest_rip >> DIRECT_LINK_LINE_SHIFT, self.line_word_mask);
+        let (pw, pm) = DirectLinkFilter::slot(
+            dh,
+            key.guest_rip >> DIRECT_LINK_PAGE_SHIFT,
+            self.page_word_mask,
+        );
+        let (lw, lm) = DirectLinkFilter::slot(
+            dh,
+            key.guest_rip >> DIRECT_LINK_LINE_SHIFT,
+            self.line_word_mask,
+        );
         let (kw, km) = DirectLinkFilter::slot(dh, key.guest_rip, self.key_word_mask);
+        *self.page_bits[pw].get_mut() |= pm;
         *self.line_bits[lw].get_mut() |= lm;
         *self.key_bits[kw].get_mut() |= km;
     }
@@ -85,9 +104,18 @@ impl DirectLinkTable {
     #[inline]
     fn insert(&self, key: CacheKey) {
         let dh = DirectLinkFilter::domain_hash(key.domain);
-        let (lw, lm) =
-            DirectLinkFilter::slot(dh, key.guest_rip >> DIRECT_LINK_LINE_SHIFT, self.line_word_mask);
+        let (pw, pm) = DirectLinkFilter::slot(
+            dh,
+            key.guest_rip >> DIRECT_LINK_PAGE_SHIFT,
+            self.page_word_mask,
+        );
+        let (lw, lm) = DirectLinkFilter::slot(
+            dh,
+            key.guest_rip >> DIRECT_LINK_LINE_SHIFT,
+            self.line_word_mask,
+        );
         let (kw, km) = DirectLinkFilter::slot(dh, key.guest_rip, self.key_word_mask);
+        self.page_bits[pw].fetch_or(pm, AtomicOrdering::Relaxed);
         self.line_bits[lw].fetch_or(lm, AtomicOrdering::Relaxed);
         self.key_bits[kw].fetch_or(km, AtomicOrdering::Relaxed);
     }
@@ -126,7 +154,7 @@ impl Default for DirectLinkFilter {
         Self {
             active: AtomicPtr::new(Box::into_raw(table)),
             entry_count: AtomicUsize::new(0),
-            grow_threshold: AtomicUsize::new(DIRECT_LINK_TIERS[0].2),
+            grow_threshold: AtomicUsize::new(DIRECT_LINK_TIERS[0].3),
             retired: SpinMutex::new(Vec::new()),
         }
     }
@@ -208,7 +236,7 @@ impl DirectLinkFilter {
             table.insert_unsync(key);
             rebuilt += 1;
         }
-        let next_threshold = DIRECT_LINK_TIERS[next_tier].2;
+        let next_threshold = DIRECT_LINK_TIERS[next_tier].3;
         let new_ptr = Box::into_raw(table);
         let old_ptr = self.active.swap(new_ptr, AtomicOrdering::Release);
         self.retired.lock().push(old_ptr);
@@ -220,6 +248,9 @@ impl DirectLinkFilter {
 
     fn clear(&self) {
         let table = self.active_table();
+        for word in &table.page_bits {
+            word.store(0, AtomicOrdering::Relaxed);
+        }
         for word in &table.line_bits {
             word.store(0, AtomicOrdering::Relaxed);
         }
@@ -232,7 +263,24 @@ impl DirectLinkFilter {
     #[inline]
     fn may_contain_key(&self, key: CacheKey) -> bool {
         let table = self.active_table();
-        let (kw, km) = Self::slot(Self::domain_hash(key.domain), key.guest_rip, table.key_word_mask);
+        let dh = Self::domain_hash(key.domain);
+        let (pw, pm) = Self::slot(
+            dh,
+            key.guest_rip >> DIRECT_LINK_PAGE_SHIFT,
+            table.page_word_mask,
+        );
+        if table.page_bits[pw].load(AtomicOrdering::Relaxed) & pm != pm {
+            return false;
+        }
+        let (lw, lm) = Self::slot(
+            dh,
+            key.guest_rip >> DIRECT_LINK_LINE_SHIFT,
+            table.line_word_mask,
+        );
+        if table.line_bits[lw].load(AtomicOrdering::Relaxed) & lm != lm {
+            return false;
+        }
+        let (kw, km) = Self::slot(dh, key.guest_rip, table.key_word_mask);
         table.key_bits[kw].load(AtomicOrdering::Relaxed) & km == km
     }
 
@@ -241,13 +289,33 @@ impl DirectLinkFilter {
         if start >= end {
             return false;
         }
+        let table = self.active_table();
+        let dh = Self::domain_hash(domain);
+        let first_page = start >> DIRECT_LINK_PAGE_SHIFT;
+        let last_page = (end - 1) >> DIRECT_LINK_PAGE_SHIFT;
+        if last_page - first_page < DIRECT_LINK_PAGE_MAX_SPAN {
+            let mut page = first_page;
+            let mut any_page = false;
+            loop {
+                let (pw, pm) = Self::slot(dh, page, table.page_word_mask);
+                if table.page_bits[pw].load(AtomicOrdering::Relaxed) & pm == pm {
+                    any_page = true;
+                    break;
+                }
+                if page == last_page {
+                    break;
+                }
+                page += 1;
+            }
+            if !any_page {
+                return false;
+            }
+        }
         let first_line = start >> DIRECT_LINK_LINE_SHIFT;
         let last_line = (end - 1) >> DIRECT_LINK_LINE_SHIFT;
         if last_line - first_line >= DIRECT_LINK_LINE_MAX_SPAN {
             return true;
         }
-        let table = self.active_table();
-        let dh = Self::domain_hash(domain);
         let mut line = first_line;
         loop {
             let (lw, lm) = Self::slot(dh, line, table.line_word_mask);
@@ -859,8 +927,7 @@ impl BlockCache {
         let publication = order.as_mut().map_or(0, |order| order.next_publication());
         let mut units = self.units.lock();
         units.insert(unit_key, UnitRecord { unit, publication });
-        self.unit_count
-            .store(units.len(), AtomicOrdering::Release);
+        self.unit_count.store(units.len(), AtomicOrdering::Release);
         if let Some(order) = order.as_mut() {
             order.record(unit_key, publication, &units);
         }
@@ -1141,8 +1208,7 @@ impl BlockCache {
         unit_key: CacheKey,
     ) -> Option<CachedUnit> {
         let record = units.remove(&unit_key)?;
-        self.unit_count
-            .store(units.len(), AtomicOrdering::Release);
+        self.unit_count.store(units.len(), AtomicOrdering::Release);
         self.remove_cover_records_for_unit(unit_key.domain, &record.unit);
         for entry in record.unit.primary_entries() {
             let key = CacheKey {

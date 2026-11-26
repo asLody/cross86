@@ -497,10 +497,8 @@ impl Allocation {
         } = self;
         gprs.reset();
         vectors.reset();
-        let (live_in_start, live_in_end) = live_in_ranges
-            .get(block.index())
-            .copied()
-            .unwrap_or((0, 0));
+        let (live_in_start, live_in_end) =
+            live_in_ranges.get(block.index()).copied().unwrap_or((0, 0));
         let block_live_ins = &live_ins[live_in_start as usize..live_in_end as usize];
         BlockAllocator::new(
             superblock,
@@ -1205,6 +1203,7 @@ impl<'a> BlockAllocator<'a> {
             .ok_or(CompileError::InvalidBlock(self.block))?;
         self.reserve_live_ins();
         let all_instructions = self.superblock.instruction_slice();
+        let all_values = self.superblock.value_slice();
         if block_start + instructions.len() > self.state.static_accesses.len() {
             return Err(CompileError::CodeTooLarge);
         }
@@ -1286,7 +1285,9 @@ impl<'a> BlockAllocator<'a> {
                     let register = if let Some(register) = packed.physical_register() {
                         register
                     } else if (allocation.is_recovery() && packed.is_spill())
-                        || is_immediate(self.superblock, value)
+                        || all_values
+                            .get(value.index())
+                            .is_some_and(|record| record.is_immediate())
                     {
                         PhysicalRegister::NONE
                     } else {
@@ -1411,13 +1412,7 @@ impl<'a> BlockAllocator<'a> {
                 value_is_immediate,
             )
         } else if VectorClass::accepts(ty) {
-            self.allocate_vector_value(
-                storage,
-                inst,
-                instruction,
-                result_index,
-                value_is_immediate,
-            )
+            self.allocate_vector_value(storage, inst, instruction, result_index, value_is_immediate)
         } else {
             Ok(())
         }
@@ -1453,12 +1448,7 @@ impl<'a> BlockAllocator<'a> {
     #[inline(always)]
     fn release_value(&mut self, value: ValueId) {
         debug_assert_eq!(self.state.representatives[value.index()], value);
-        release_value_in(
-            self.state.current_locations,
-            self.gprs,
-            self.vectors,
-            value,
-        );
+        release_value_in(self.state.current_locations, self.gprs, self.vectors, value);
     }
 
     fn release_late(&mut self, start: usize, end: usize) {

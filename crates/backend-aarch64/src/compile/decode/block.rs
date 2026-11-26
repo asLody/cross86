@@ -338,6 +338,9 @@ impl<'source> BlockDecoder<'source> {
                     state.decode_rip.saturating_add(budget as u64),
                 );
 
+            let mut checked_line = u64::MAX;
+            let mut line_has_reuse = false;
+
             while decoder.can_decode()
                 && decoder.position() < chunk_limit
                 && instructions.len() - state.instruction_start < state.instruction_limit
@@ -348,12 +351,20 @@ impl<'source> BlockDecoder<'source> {
                     stop = Some(DecodeStop::Boundary);
                     break;
                 }
-                if check_reuse
-                    && instructions.len() != state.instruction_start
-                    && self.source.reuse_translation_at(decoder.ip())
-                {
-                    stop = Some(DecodeStop::ExternalFallthrough);
-                    break;
+                if check_reuse && instructions.len() != state.instruction_start {
+                    let ip = decoder.ip();
+                    let line = ip >> 6;
+                    if line != checked_line {
+                        checked_line = line;
+                        line_has_reuse = match ip.checked_add(64 - (ip & 63)) {
+                            Some(end) => self.source.may_reuse_translation_in(ip, end),
+                            None => true,
+                        };
+                    }
+                    if line_has_reuse && self.source.reuse_translation_at(ip) {
+                        stop = Some(DecodeStop::ExternalFallthrough);
+                        break;
+                    }
                 }
 
                 let instruction_offset = decoder.position();

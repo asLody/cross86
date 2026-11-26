@@ -37,8 +37,7 @@ impl OperandInfo {
             .resize(layout.instruction_count(), IndexRange::EMPTY);
         info.static_accesses
             .resize(layout.instruction_count(), None);
-        info.live_in_ranges
-            .resize(layout.blocks().len(), (0, 0));
+        info.live_in_ranges.resize(layout.blocks().len(), (0, 0));
         info.allocations.reserve(machine_inputs_len);
         info.next.clear();
         info.next.resize(machine_inputs_len, 0);
@@ -217,7 +216,8 @@ impl OperandInfo {
                             let role = match input.role {
                                 MachineInputRole::Input { late } => OperandRole::input(late),
                                 MachineInputRole::Recovery => {
-                                    if operands.dedup_recovery(input.value, recovery_early_clobber)
+                                    if operands
+                                        .dedup_recovery_ordered(input.value, recovery_early_clobber)
                                     {
                                         continue;
                                     }
@@ -667,6 +667,7 @@ impl<'a> InstructionOperands<'a> {
         self.push_unique(value, role);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn dedup_recovery(&mut self, value: ValueId, early_clobber: bool) -> bool {
         if let Some(operand) = self.allocations[self.start..]
@@ -679,6 +680,32 @@ impl<'a> InstructionOperands<'a> {
             return true;
         }
         false
+    }
+
+    #[inline(always)]
+    pub(super) fn dedup_recovery_ordered(&mut self, value: ValueId, early_clobber: bool) -> bool {
+        let last = self.value_state[value.index()].0;
+        let hit = if last != TERMINATOR_USE && (last as usize) > self.start {
+            let prev = &mut self.allocations[last as usize - 1];
+            if prev.is_recovery() {
+                debug_assert_eq!(prev.value(), value);
+                if early_clobber {
+                    prev.mark_late();
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        debug_assert_eq!(
+            hit,
+            self.allocations[self.start..]
+                .iter()
+                .any(|operand| operand.is_recovery() && operand.value() == value)
+        );
+        hit
     }
 
     #[inline(always)]

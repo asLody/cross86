@@ -69,8 +69,8 @@ pub(super) fn visit_inputs(
         .ok_or(CompileError::InvalidInstruction(inst))?;
     let opcode = instruction.opcode();
     let late_uses = opcode.late_uses();
+    let values = superblock.value_slice();
     if !needs_operand_selection(opcode) {
-        let values = superblock.value_slice();
         if late_uses == 0 {
             for &value in operands {
                 let record = values
@@ -98,6 +98,78 @@ pub(super) fn visit_inputs(
             }
         }
         return Ok(());
+    }
+
+    if late_uses == 0 {
+        match opcode {
+            Opcode::Add | Opcode::Sub | Opcode::And | Opcode::AndNot | Opcode::Or | Opcode::Xor => {
+                if let [lhs, rhs] = *operands
+                    && instruction.result_count() != 0
+                    && let Some(res) = values.get(instruction.result_start() as usize)
+                    && let (Some(l), Some(r)) = (values.get(lhs.index()), values.get(rhs.index()))
+                    && !l.needs_low_input_resolution()
+                    && !l.needs_read_view()
+                    && !r.needs_low_input_resolution()
+                    && !r.needs_read_view()
+                {
+                    let res_int = res.ty().is_integer() || res.ty().is_address();
+                    if !res_int
+                        || ((l.ty().is_integer() || l.ty().is_address())
+                            && (r.ty().is_integer() || r.ty().is_address()))
+                    {
+                        visit(representatives[lhs.index()], false);
+                        visit(representatives[rhs.index()], false);
+                        return Ok(());
+                    }
+                }
+            }
+            Opcode::StoreMem => {
+                if let [val, base, idx] = *operands
+                    && let (Some(v), Some(b), Some(i)) = (
+                        values.get(val.index()),
+                        values.get(base.index()),
+                        values.get(idx.index()),
+                    )
+                    && !matches!(v.ty(), Type::I8 | Type::I16)
+                    && !v.needs_read_view()
+                    && !b.needs_read_view()
+                    && !i.needs_read_view()
+                {
+                    visit(representatives[val.index()], false);
+                    visit(representatives[base.index()], false);
+                    visit(representatives[idx.index()], false);
+                    return Ok(());
+                }
+            }
+            Opcode::AddNzcv | Opcode::SubNzcv | Opcode::TestNz => {
+                if let [lhs, rhs] = *operands
+                    && IntegerSize::decode(instruction.aux()).is_some()
+                    && let (Some(l), Some(r)) = (values.get(lhs.index()), values.get(rhs.index()))
+                    && !l.needs_low_input_resolution()
+                    && !l.needs_read_view()
+                    && !r.needs_low_input_resolution()
+                    && !r.needs_read_view()
+                    && (l.ty().is_integer() || l.ty().is_address())
+                    && (r.ty().is_integer() || r.ty().is_address())
+                {
+                    visit(representatives[lhs.index()], false);
+                    visit(representatives[rhs.index()], false);
+                    return Ok(());
+                }
+            }
+            Opcode::ZeroExtend | Opcode::SignExtend => {
+                if let [input] = *operands
+                    && let Some(rec) = values.get(input.index())
+                    && !rec.is_view_op()
+                    && !rec.needs_read_view()
+                    && (rec.ty().is_integer() || rec.ty().is_address())
+                {
+                    visit(representatives[input.index()], false);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
     }
 
     visit_selected_inputs(
@@ -187,6 +259,7 @@ pub(super) fn visit_terminator_inputs(
     Ok(())
 }
 
+#[inline]
 pub(super) fn visit_machine_inputs(
     superblock: &SuperBlock,
     representatives: &[ValueId],
@@ -195,20 +268,54 @@ pub(super) fn visit_machine_inputs(
     mut visit: impl FnMut(MachineInput),
 ) -> Result<(), CompileError> {
     if instruction.operand_count() != 0 {
-        visit_inputs(superblock, representatives, inst, instruction, |value, late| {
-            visit(MachineInput {
-                value,
-                role: MachineInputRole::Input { late },
-            });
-        })?;
+        visit_inputs(
+            superblock,
+            representatives,
+            inst,
+            instruction,
+            |value, late| {
+                visit(MachineInput {
+                    value,
+                    role: MachineInputRole::Input { late },
+                });
+            },
+        )?;
     }
     if instruction
         .opcode()
         .properties()
         .contains(aarch64_ir::OpProperties::MAY_FAULT)
+        && let Some(source) = instruction.source()
     {
-        for value in superblock.instruction_recovery_inputs(instruction) {
-            let value = read_view(superblock, value)?;
+        let values = superblock.value_slice();
+        if let Some(flags) = superblock.instruction_recovery_flags(instruction) {
+            for value in flags.values().into_iter().flatten() {
+                let record = values
+                    .get(value.index())
+                    .ok_or(CompileError::InvalidValue(value))?;
+                let value = if record.needs_read_view() {
+                    read_view_for_record(superblock, value)?
+                } else {
+                    value
+                };
+                visit(MachineInput {
+                    value: representatives[value.index()],
+                    role: MachineInputRole::Recovery,
+                });
+            }
+        }
+        for rec_val in superblock.source_recovery_values(source) {
+            let Some(value) = rec_val.source().as_value() else {
+                continue;
+            };
+            let record = values
+                .get(value.index())
+                .ok_or(CompileError::InvalidValue(value))?;
+            let value = if record.needs_read_view() {
+                read_view_for_record(superblock, value)?
+            } else {
+                value
+            };
             visit(MachineInput {
                 value: representatives[value.index()],
                 role: MachineInputRole::Recovery,
@@ -461,9 +568,7 @@ fn visit_selected_inputs(
                 .map(|value| value.ty())
                 .ok_or(CompileError::InvalidInstruction(inst))?;
             match SelectPlan::choose(superblock, operands[taken_idx], operands[skipped_idx], ty) {
-                SelectPlan::Zero
-                | SelectPlan::Cset { .. }
-                | SelectPlan::Csetm { .. } => {}
+                SelectPlan::Zero | SelectPlan::Cset { .. } | SelectPlan::Csetm { .. } => {}
                 SelectPlan::CselZero {
                     value,
                     value_is_taken,
@@ -497,12 +602,28 @@ fn visit_selected_inputs(
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum SelectPlan {
     Zero,
-    Cset { invert: bool },
-    Csetm { invert: bool },
-    CselZero { value: ValueId, value_is_taken: bool },
-    CsincZero { value: ValueId, value_is_taken: bool },
-    CsinvZero { value: ValueId, value_is_taken: bool },
-    Csel { taken: ValueId, skipped: ValueId },
+    Cset {
+        invert: bool,
+    },
+    Csetm {
+        invert: bool,
+    },
+    CselZero {
+        value: ValueId,
+        value_is_taken: bool,
+    },
+    CsincZero {
+        value: ValueId,
+        value_is_taken: bool,
+    },
+    CsinvZero {
+        value: ValueId,
+        value_is_taken: bool,
+    },
+    Csel {
+        taken: ValueId,
+        skipped: ValueId,
+    },
 }
 
 impl SelectPlan {
@@ -642,10 +763,7 @@ pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<Value
 }
 
 #[inline]
-fn read_view_for_record(
-    superblock: &SuperBlock,
-    value: ValueId,
-) -> Result<ValueId, CompileError> {
+fn read_view_for_record(superblock: &SuperBlock, value: ValueId) -> Result<ValueId, CompileError> {
     let slice = BitSlice {
         value,
         lsb: 0,
@@ -1064,8 +1182,7 @@ fn w32_upper_bits_zero_inner(
         }
         Opcode::And => superblock.operands(inst).is_some_and(|ops| {
             ops.iter().any(|&op| {
-                immediate_value(superblock, op)
-                    .is_some_and(|imm| (imm as u64 & val_mask) < limit)
+                immediate_value(superblock, op).is_some_and(|imm| (imm as u64 & val_mask) < limit)
             })
         }),
         Opcode::ShiftRight => {
@@ -1395,8 +1512,7 @@ mod tests {
             let mask6 = block
                 .immediate(source, Type::I8, 6)
                 .unwrap_or_else(|error| panic!("mask6 must build: {error:?}"));
-            let range = BitRange::new(40, 8)
-                .unwrap_or_else(|| panic!("bit range must encode"));
+            let range = BitRange::new(40, 8).unwrap_or_else(|| panic!("bit range must encode"));
             let bits = block
                 .extract_bits(source, raw, Type::I64, range)
                 .unwrap_or_else(|error| panic!("extract_bits must build: {error:?}"));

@@ -242,9 +242,7 @@ impl<C: AllocClass> RegisterFile<C> {
             && !state.current_result_is_static_read(active.value)
             && !state.allows_fault_flag_preference(active.value);
         let preferred = self.preferred_register(state, active.value);
-        if !pending_same_source_fault
-            && let Some(register) = preferred
-        {
+        if !pending_same_source_fault && let Some(register) = preferred {
             if self.register_is_free_for(register, active.value) {
                 self.assign(state, active, register);
                 return Ok(());
@@ -432,23 +430,18 @@ impl<C: AllocClass> RegisterFile<C> {
         Ok(())
     }
 
+    #[inline(always)]
     fn preferred_register(
         &self,
         state: &AllocationState<'_>,
         value: ValueId,
     ) -> Option<Register<C>> {
-        state
-            .result
-            .filter(|(preferred, _)| *preferred == value)
-            .and_then(|(_, register)| C::register(register))
-            .or_else(|| {
-                state
-                    .preferences
-                    .get(value.index())
-                    .copied()
-                    .flatten()
-                    .and_then(C::static_register)
-            })
+        if let Some((preferred, register)) = state.result
+            && preferred == value
+        {
+            return C::register(register);
+        }
+        state.preferences[value.index()].and_then(C::static_register)
     }
 
     #[cold]
@@ -546,28 +539,31 @@ impl<C: AllocClass> RegisterFile<C> {
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Option<ValueId> {
-        let (def_instruction, result) =
-            if instruction.result_start() as usize + usize::from(result_index)
-                == active.value.index()
-            {
-                (instruction, result_index)
-            } else {
-                let ValueDef::Instruction { inst, result } =
-                    state.superblock.value(active.value)?.definition()
-                else {
-                    return None;
-                };
-                let result = u8::try_from(result).ok()?;
-                let instruction = *state.superblock.instruction(inst)?;
-                (instruction, result)
+        let (def_instruction, result) = if instruction.result_start() as usize
+            + usize::from(result_index)
+            == active.value.index()
+        {
+            (instruction, result_index)
+        } else {
+            let ValueDef::Instruction { inst, result } =
+                state.superblock.value(active.value)?.definition()
+            else {
+                return None;
             };
-        let operand = def_instruction.opcode().coalesced_operand(result).or_else(|| {
-            matches!(
-                def_instruction.opcode(),
-                Opcode::Truncate | Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Extract
-            )
-            .then_some(0)
-        })?;
+            let result = u8::try_from(result).ok()?;
+            let instruction = *state.superblock.instruction(inst)?;
+            (instruction, result)
+        };
+        let operand = def_instruction
+            .opcode()
+            .coalesced_operand(result)
+            .or_else(|| {
+                matches!(
+                    def_instruction.opcode(),
+                    Opcode::Truncate | Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Extract
+                )
+                .then_some(0)
+            })?;
         let input = state
             .superblock
             .instruction_operands(&def_instruction)?
