@@ -38,11 +38,61 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
     if superblock.has_hint(hints::BRANCH_EXIT) {
         dead_state::eliminate(superblock, pool, forward);
     }
-    if superblock.has_hint(hints::ADD_SUB) {
-        constant_offsets::combine(superblock);
+    let has_add_sub = superblock.has_hint(hints::ADD_SUB);
+    let has_sign_extend = superblock.has_hint(hints::SIGN_EXTEND);
+    if has_add_sub && has_sign_extend && blocks_in_instruction_order(superblock) {
+        combine_offsets_and_signed_loads(superblock);
+    } else {
+        if has_add_sub {
+            constant_offsets::combine(superblock);
+        }
+        if has_sign_extend {
+            signed_loads::combine(superblock);
+        }
     }
-    if superblock.has_hint(hints::SIGN_EXTEND) {
-        signed_loads::combine(superblock);
+}
+
+fn blocks_in_instruction_order(superblock: &SuperBlock) -> bool {
+    let mut prev = 0_u32;
+    for block in superblock.blocks.as_slice() {
+        if block.first_inst < prev {
+            return false;
+        }
+        prev = block.first_inst;
+    }
+    true
+}
+
+fn combine_offsets_and_signed_loads(superblock: &mut SuperBlock) {
+    let mut has_signed32_extend = false;
+    let block_count = superblock.blocks.len();
+    for block_index in 0..block_count {
+        let block = &superblock.blocks.as_slice()[block_index];
+        let start = block.first_inst as usize;
+        let end = start + block.inst_count as usize;
+        if end > superblock.instructions.len() {
+            continue;
+        }
+        let range = start..end;
+        for index in start..end {
+            let instruction = superblock.instructions.as_slice()[index];
+            match instruction.opcode() {
+                crate::Opcode::Add | crate::Opcode::Sub => {
+                    if let Some(inst) = crate::ArenaId::from_index(index) {
+                        constant_offsets::combine_at(superblock, inst, &range);
+                    }
+                }
+                crate::Opcode::SignExtend => {
+                    signed_loads::handle_sign_extend(superblock, index, &mut has_signed32_extend);
+                }
+                crate::Opcode::LoadMem | crate::Opcode::LoadSignedMem | crate::Opcode::StoreMem
+                    if has_signed32_extend =>
+                {
+                    signed_loads::fold_signed_register_offset(superblock, index, instruction);
+                }
+                _ => {}
+            }
+        }
     }
 }
 

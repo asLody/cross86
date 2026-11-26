@@ -102,6 +102,12 @@ impl<T, I: ArenaId> Arena<T, I> {
         &self.values
     }
 
+    #[must_use]
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.values
+    }
+
     #[inline]
     pub fn iter(&self) -> core::slice::Iter<'_, T> {
         self.values.iter()

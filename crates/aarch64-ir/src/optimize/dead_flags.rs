@@ -262,6 +262,14 @@ fn scan_block<const REVISIT: bool>(
     if range.end > superblock.instructions.len() {
         return required;
     }
+    let dead = if REVISIT {
+        if range.end > dead.len() {
+            return required;
+        }
+        &mut dead[..range.end]
+    } else {
+        dead
+    };
 
     for index in range.clone().rev() {
         if REVISIT && dead[index] {
@@ -284,7 +292,11 @@ fn scan_block<const REVISIT: bool>(
             required = required.union(flags.native_mask());
         }
         if info.is_inert() {
-            if info.is_removable_value() && results_unused_instruction(superblock, instruction) {
+            if !info.is_removable_value() {
+                if REVISIT && !info.may_fault() {
+                    dead[index] = true;
+                }
+            } else if results_unused_instruction(superblock, instruction) {
                 if REVISIT {
                     dead[index] = true;
                 }
@@ -296,16 +308,27 @@ fn scan_block<const REVISIT: bool>(
         }
         let inst = InstId::from_index(index)
             .unwrap_or_else(|| unreachable!("instruction indices are representable"));
-        if opcode == Opcode::SubNzcv {
+        let removable_value = if opcode == Opcode::SubNzcv {
             rewrite_narrow_zero_compare(superblock, &range, index, inst, required);
             widen_unsigned_compare(superblock, inst, required);
             instruction = superblock.instructions[inst];
-        }
+            FLAG_INFO[instruction.opcode() as usize].is_removable_value()
+        } else {
+            info.is_removable_value()
+        };
         let effects = classify_info(info, instruction.opcode(), instruction.aux());
-        let removable_value = FLAG_INFO[instruction.opcode() as usize].is_removable_value();
         let unused_write = effects.write.intersect(required).is_empty();
         let removable_flags = unused_write && (effects.is_removable() || effects.replacement.is_some());
-        let results_are_unused = (removable_value || removable_flags || !unused_write)
+        let can_discard = !unused_write
+            && matches!(
+                instruction.opcode(),
+                Opcode::AddWithFlags
+                    | Opcode::SubWithFlags
+                    | Opcode::AndWithFlags
+                    | Opcode::AdcWithFlags
+                    | Opcode::SbbWithFlags
+            );
+        let results_are_unused = (removable_value || removable_flags || can_discard)
             .then(|| results_unused_instruction(superblock, instruction));
         let result_is_dead =
             (removable_value || removable_flags) && results_are_unused == Some(true);
@@ -338,7 +361,7 @@ fn scan_block<const REVISIT: bool>(
                 }
                 current = superblock.instructions[inst];
             }
-        } else if results_are_unused == Some(true) {
+        } else if can_discard && results_are_unused == Some(true) {
             discard_flag_result(superblock, inst, instruction);
             current = superblock.instructions[inst];
         }

@@ -2,12 +2,13 @@ use aarch64_ir::{GuestSource, SourceId};
 use iced_x86::{Code, FlowControl, Instruction};
 
 use crate::support::{
-    instruction_class, is_next_ip_branch, static_trap, supports_instruction_with_class,
+    instruction_class, is_next_ip_branch, static_trap_with_class, supports_instruction_with_class,
 };
 use crate::{InstClass, LiftError};
 
 use super::BlockBuilder;
 
+#[inline]
 pub(super) fn add(
     block: &mut BlockBuilder<'_>,
     instruction: &Instruction,
@@ -36,7 +37,7 @@ pub(super) fn add(
         });
     }
     let class = instruction_class(instruction.code());
-    let has_static_trap = static_trap(instruction).is_some();
+    let has_static_trap = static_trap_with_class(instruction, class).is_some();
     if !supports_instruction_with_class(instruction, class, has_static_trap) {
         return Err(LiftError::UnsupportedInstruction {
             ip: instruction.ip(),

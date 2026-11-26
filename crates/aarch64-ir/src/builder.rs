@@ -1178,6 +1178,7 @@ impl<'a> BlockBuilder<'a, Open> {
         aux: u64,
     ) -> Result<AppendedValues, BuildError> {
         self.validate_append(opcode, source, operands, result_types)?;
+        let aux = immediate_aux(opcode, result_types, aux);
         self.append_ir(opcode, source, operands, result_types, aux)
     }
 
@@ -1192,18 +1193,22 @@ impl<'a> BlockBuilder<'a, Open> {
         self.validate_signature(opcode, operands, result_types)
     }
 
+    #[inline]
     fn validate_references(
         &self,
         source: Option<SourceId>,
         operands: &[ValueId],
     ) -> Result<(), BuildError> {
         if let Some(source) = source
-            && self.owner.superblock.sources.get(source).is_none()
+            && source.index() >= self.owner.superblock.sources.len()
         {
             return Err(BuildError::InvalidSource(source));
         }
+        let value_len = self.owner.superblock.values.len();
         for &value in operands {
-            self.owner.require_value(value)?;
+            if value.index() >= value_len {
+                return Err(BuildError::InvalidValue(value));
+            }
         }
         Ok(())
     }
@@ -1245,7 +1250,6 @@ impl<'a> BlockBuilder<'a, Open> {
         result_types: &[Type],
         aux: u64,
     ) -> Result<AppendedValues, BuildError> {
-        let aux = immediate_aux(opcode, result_types, aux);
         let result_count = result_types.len() as u8;
         let inst = self
             .owner
@@ -1289,30 +1293,19 @@ impl<'a> BlockBuilder<'a, Open> {
             aux,
         ))?;
         debug_assert_eq!(inserted, inst);
-        for (index, &ty) in result_types.iter().enumerate() {
-            self.owner
-                .superblock
-                .values
-                .push(Value::for_opcode(inst, index as u16, ty, opcode))?;
-        }
         if result_count == 1 {
-            if matches!(
+            self.owner.superblock.values.push(Value::for_opcode(
+                inst,
+                0,
+                result_types[0],
                 opcode,
-                Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
-            ) {
-                let value = ValueId::from_index(result_start as usize)
-                    .unwrap_or_else(|| unreachable!("appended expression must have a result"));
+            ))?;
+        } else {
+            for (index, &ty) in result_types.iter().enumerate() {
                 self.owner
-                    .expressions
-                    .record(opcode, operands, result_types[0], aux, value);
-            } else if matches!(opcode, Opcode::ZeroExtend | Opcode::SignExtend)
-                && let Some(&input) = operands.first()
-            {
-                let value = ValueId::from_index(result_start as usize)
-                    .unwrap_or_else(|| unreachable!("appended expression must have a result"));
-                self.owner
-                    .expressions
-                    .record_extend(opcode, input, result_types[0], value);
+                    .superblock
+                    .values
+                    .push(Value::for_opcode(inst, index as u16, ty, opcode))?;
             }
         }
         for &value in operands {
@@ -1324,22 +1317,44 @@ impl<'a> BlockBuilder<'a, Open> {
                 .update_source_recovery_uses::<true>(source);
         }
         let mut hint = hints::OPCODE_HINTS[opcode as usize];
-        if opcode == Opcode::WriteState {
-            if let Some(&value) = operands.first() {
+        match opcode {
+            Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
+                if result_count == 1 =>
+            {
+                let value = ValueId::from_index(result_start as usize)
+                    .unwrap_or_else(|| unreachable!("appended expression must have a result"));
                 self.owner
-                    .superblock
-                    .values
-                    .get_mut(value)
-                    .unwrap_or_else(|| unreachable!("operands were validated above"))
-                    .mark_state_bound();
+                    .expressions
+                    .record(opcode, operands, result_types[0], aux, value);
             }
-            if matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_))) {
-                hint |= hints::YMM_HIGH;
+            Opcode::ZeroExtend | Opcode::SignExtend if result_count == 1 => {
+                if let Some(&input) = operands.first() {
+                    let value = ValueId::from_index(result_start as usize)
+                        .unwrap_or_else(|| unreachable!("appended expression must have a result"));
+                    self.owner
+                        .expressions
+                        .record_extend(opcode, input, result_types[0], value);
+                }
             }
-        } else if opcode == Opcode::ReadState
-            && matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_)))
-        {
-            hint |= hints::YMM_HIGH;
+            Opcode::WriteState => {
+                if let Some(&value) = operands.first() {
+                    self.owner
+                        .superblock
+                        .values
+                        .get_mut(value)
+                        .unwrap_or_else(|| unreachable!("operands were validated above"))
+                        .mark_state_bound();
+                }
+                if matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_))) {
+                    hint |= hints::YMM_HIGH;
+                }
+            }
+            Opcode::ReadState => {
+                if matches!(StateSlot::decode(aux), Some(StateSlot::YmmHigh(_))) {
+                    hint |= hints::YMM_HIGH;
+                }
+            }
+            _ => {}
         }
         self.owner.superblock.hints |= hint;
         self.owner.superblock.blocks[self.block].inst_count += 1;

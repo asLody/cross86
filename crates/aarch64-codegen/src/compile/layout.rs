@@ -164,7 +164,12 @@ impl Layout {
                     _ if props.contains(OpProperties::PURE) => {
                         let result_start = instruction.result_start() as usize;
                         let result_count = usize::from(instruction.result_count());
-                        (0..result_count).any(|r| uses[representatives[result_start + r].index()] != 0)
+                        if result_count == 1 {
+                            uses[representatives[result_start].index()] != 0
+                        } else {
+                            (0..result_count)
+                                .any(|r| uses[representatives[result_start + r].index()] != 0)
+                        }
                     }
                     _ => true,
                 };
@@ -313,6 +318,7 @@ fn rotate_entry_loop(superblock: &SuperBlock, blocks: &mut [BlockId]) {
     }
 }
 
+#[inline(never)]
 fn reusable_immediate(
     superblock: &SuperBlock,
     block: BlockId,

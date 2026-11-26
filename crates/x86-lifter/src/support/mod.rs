@@ -276,7 +276,10 @@ pub fn has_static_trap(inst: &Instruction) -> bool {
 }
 
 #[inline]
-fn static_trap_with_class(inst: &Instruction, class: InstClass) -> Option<aarch64_ir::TrapKind> {
+pub(crate) fn static_trap_with_class(
+    inst: &Instruction,
+    class: InstClass,
+) -> Option<aarch64_ir::TrapKind> {
     if inst.code() == Code::Aam_imm8 && inst.immediate8() == 0 {
         return Some(aarch64_ir::TrapKind::DivideError);
     }

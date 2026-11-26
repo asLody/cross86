@@ -138,6 +138,7 @@ pub fn lift_pooled_timed(
     builder.set_primary_block(entry)?;
     let setup_at = read_counter(timer);
 
+    let mut state = GuestState::new(state_layout, FlagState::new());
     for block_index in 0..blocks.len() {
         let input = blocks[block_index];
         let instructions = input.instructions();
@@ -153,7 +154,11 @@ pub fn lift_pooled_timed(
             .with_memory_order(input.memory_order(instructions.len() - 1, options.memory_order));
 
         let flags = entry_flags[block_index].unwrap_or_else(FlagState::new);
-        let mut state = GuestState::new(state_layout, flags);
+        if block_index == 0 {
+            state.set_flags(flags);
+        } else {
+            state.reset(flags);
+        }
         state.seed_ymm_high_zeros(entry_ymm_zero[block_index]);
         let mut block = builder.block(body_blocks[block_index])?;
         let mut expected_ip = instructions[0].ip();

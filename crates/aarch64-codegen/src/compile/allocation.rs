@@ -1485,6 +1485,7 @@ fn release_value_in(
     }
 }
 
+#[inline(never)]
 fn static_access<B: StateBindings>(
     superblock: &SuperBlock,
     representatives: &[ValueId],
@@ -1546,6 +1547,8 @@ const fn is_static_access(opcode: Opcode) -> bool {
     static_access_kind(opcode).is_some()
 }
 
+#[cold]
+#[inline(never)]
 fn break_static_preference(
     preferences: &mut [Option<StaticRegister>],
     gprs: &mut [Option<ValueId>; 32],

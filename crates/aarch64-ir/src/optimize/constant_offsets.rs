@@ -1,14 +1,16 @@
 use crate::{ArenaId, InstId, Opcode, SuperBlock, Type};
 
 pub(super) fn combine(superblock: &mut SuperBlock) {
-    for block_index in 0..superblock.blocks().count() {
-        let Some(block) = crate::BlockId::from_index(block_index) else {
+    let block_count = superblock.blocks.len();
+    for block_index in 0..block_count {
+        let block = &superblock.blocks.as_slice()[block_index];
+        let start = block.first_inst as usize;
+        let end = start + block.inst_count as usize;
+        if end > superblock.instructions.len() {
             continue;
-        };
-        let Some(range) = superblock.block_instruction_range(block) else {
-            continue;
-        };
-        for index in range.clone() {
+        }
+        let range = start..end;
+        for index in start..end {
             let opcode = superblock.instructions.as_slice()[index].opcode();
             if !matches!(opcode, Opcode::Add | Opcode::Sub) {
                 continue;
@@ -21,7 +23,7 @@ pub(super) fn combine(superblock: &mut SuperBlock) {
     }
 }
 
-fn combine_at(superblock: &mut SuperBlock, inst: InstId, block: &core::ops::Range<usize>) {
+pub(super) fn combine_at(superblock: &mut SuperBlock, inst: InstId, block: &core::ops::Range<usize>) {
     let Some(instruction) = superblock.instruction(inst).copied() else {
         return;
     };

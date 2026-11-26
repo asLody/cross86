@@ -80,19 +80,20 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<Ownership, VerifyError> 
                 return Err(VerifyError::BadResultRange(inst));
             }
             let opcode = instruction.opcode();
+            let is_view_op = result == 0
+                && matches!(
+                    opcode,
+                    Opcode::Copy
+                        | Opcode::Truncate
+                        | Opcode::Extract
+                        | Opcode::ZeroExtend
+                        | Opcode::SignExtend
+                );
             if record.is_immediate() != (result == 0 && opcode == Opcode::Immediate)
                 || record.is_guest_address() != (result == 0 && opcode == Opcode::GuestAddress)
+                || record.is_view_op() != is_view_op
                 || record.needs_read_view()
-                    != (result == 0
-                        && matches!(record.ty(), crate::Type::I32 | crate::Type::Address32)
-                        && matches!(
-                            opcode,
-                            Opcode::Copy
-                                | Opcode::Truncate
-                                | Opcode::Extract
-                                | Opcode::ZeroExtend
-                                | Opcode::SignExtend
-                        ))
+                    != (is_view_op && matches!(record.ty(), crate::Type::I32 | crate::Type::Address32))
             {
                 return Err(VerifyError::BadResultRange(inst));
             }
@@ -104,7 +105,11 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<Ownership, VerifyError> 
         let ValueDef::Alias { value: source } = record.definition() else {
             continue;
         };
-        if record.is_immediate() || record.is_guest_address() || record.needs_read_view() {
+        if record.is_immediate()
+            || record.is_guest_address()
+            || record.needs_read_view()
+            || record.is_view_op()
+        {
             return Err(VerifyError::InvalidValue(value));
         }
         let Some(block) = value_blocks.get(source.index()).copied().flatten() else {

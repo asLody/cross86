@@ -110,8 +110,6 @@ impl OperandInfo {
                         info.first_next[idx] = value_state[idx].1;
                     }
                 }
-                let mut operands =
-                    InstructionOperands::new(&mut info.allocations, &mut value_state);
                 let props = instruction.properties();
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
@@ -143,39 +141,71 @@ impl OperandInfo {
                         }
                     }
                 }
-                for input in layout
+                let machine_inputs = layout
                     .machine_inputs(inst)
-                    .ok_or(CompileError::InvalidInstruction(inst))?
-                {
+                    .ok_or(CompileError::InvalidInstruction(inst))?;
+                let (input_start, input_end) = if machine_inputs.is_empty() {
+                    let start = info.allocations.len();
+                    (start, start)
+                } else if machine_inputs.len() == 1 {
+                    let input = machine_inputs[0];
                     let role = match input.role {
                         MachineInputRole::Input { late } => OperandRole::input(late),
-                        MachineInputRole::Recovery => {
-                            if operands.dedup_recovery(input.value, recovery_early_clobber) {
-                                continue;
-                            }
-                            OperandRole::recovery(recovery_early_clobber)
-                        }
+                        MachineInputRole::Recovery => OperandRole::recovery(recovery_early_clobber),
                     };
-                    operands.push_unique(input.value, role);
-                }
-                let (input_start, input_end) = operands.finish();
-                debug_assert!(input_end <= info.next.len());
-                let inst_allocs = &info.allocations[input_start..input_end];
-                let inst_next = &mut info.next[input_start..input_end];
-                for (&operand, next_slot) in inst_allocs.iter().zip(inst_next.iter_mut()).rev() {
-                    let value = operand.value();
-                    let next_use = &mut value_state[value.index()].1;
-                    *next_slot = *next_use;
-                    let lowering = (*next_use & HAS_LOWERING_USE)
+                    let start = info.allocations.len();
+                    let slot = &mut value_state[input.value.index()];
+                    let mut operand = AllocatedOperand::pending(input.value, role);
+                    operand.mark_kill_if(slot.0 == 0);
+                    info.allocations.push(operand);
+                    slot.0 = u32::try_from(start + 1)
+                        .unwrap_or_else(|_| unreachable!("operand index is representable"));
+                    info.next[start] = slot.1;
+                    let lowering = (slot.1 & HAS_LOWERING_USE)
                         | if operand.is_recovery() {
                             0
                         } else {
                             HAS_LOWERING_USE
                         };
-                    *next_use = next_position | lowering;
-                }
+                    slot.1 = next_position | lowering;
+                    (start, start + 1)
+                } else {
+                    let mut operands =
+                        InstructionOperands::new(&mut info.allocations, &mut value_state);
+                    for input in machine_inputs {
+                        let role = match input.role {
+                            MachineInputRole::Input { late } => OperandRole::input(late),
+                            MachineInputRole::Recovery => {
+                                if operands.dedup_recovery(input.value, recovery_early_clobber) {
+                                    continue;
+                                }
+                                OperandRole::recovery(recovery_early_clobber)
+                            }
+                        };
+                        operands.push_unique(input.value, role);
+                    }
+                    let (input_start, input_end) = operands.finish();
+                    debug_assert!(input_end <= info.next.len());
+                    let inst_allocs = &info.allocations[input_start..input_end];
+                    let inst_next = &mut info.next[input_start..input_end];
+                    for (&operand, next_slot) in inst_allocs.iter().zip(inst_next.iter_mut()).rev() {
+                        let value = operand.value();
+                        let next_use = &mut value_state[value.index()].1;
+                        *next_slot = *next_use;
+                        let lowering = (*next_use & HAS_LOWERING_USE)
+                            | if operand.is_recovery() {
+                                0
+                            } else {
+                                HAS_LOWERING_USE
+                            };
+                        *next_use = next_position | lowering;
+                    }
+                    (input_start, input_end)
+                };
                 next_position = next_position.saturating_add(1);
-                info.ranges[position] = IndexRange::new(input_start, input_end)?;
+                if input_start != input_end {
+                    info.ranges[position] = IndexRange::new(input_start, input_end)?;
+                }
                 if is_static_access(instruction.opcode()) {
                     info.static_accesses[position] = static_access(
                         superblock,

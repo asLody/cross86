@@ -947,29 +947,24 @@ pub(super) fn low_input(
     if !ty.is_integer() && !ty.is_address() {
         return Err(CompileError::UnsupportedType(ty));
     }
+    if !record.needs_low_input_resolution() {
+        return Ok(input);
+    }
+    low_input_slow(superblock, input, ty, bits)
+}
+
+#[cold]
+#[inline(never)]
+fn low_input_slow(
+    superblock: &SuperBlock,
+    input: ValueId,
+    ty: Type,
+    bits: u8,
+) -> Result<ValueId, CompileError> {
     let input_bits = ty
         .bit_width()
         .and_then(|width| u8::try_from(width).ok())
         .ok_or(CompileError::UnsupportedType(ty))?;
-    match record.definition() {
-        ValueDef::Instruction { inst, result: 0 } => {
-            let instruction = superblock
-                .instruction(inst)
-                .ok_or(CompileError::InvalidInstruction(inst))?;
-            if !matches!(
-                instruction.opcode(),
-                Opcode::Copy
-                    | Opcode::Truncate
-                    | Opcode::Extract
-                    | Opcode::ZeroExtend
-                    | Opcode::SignExtend
-            ) {
-                return Ok(input);
-            }
-        }
-        ValueDef::Instruction { .. } => return Ok(input),
-        ValueDef::Alias { .. } => {}
-    }
     let slice = BitSlice {
         value: input,
         lsb: 0,
@@ -983,6 +978,7 @@ pub(super) fn low_input(
     })
 }
 
+#[inline]
 pub(super) fn narrow_nzcv_input(
     superblock: &SuperBlock,
     input: ValueId,
@@ -991,14 +987,32 @@ pub(super) fn narrow_nzcv_input(
     let Some(record) = superblock.value(input) else {
         return Err(CompileError::InvalidValue(input));
     };
+    if !record.needs_low_input_resolution() {
+        let ty = record.ty();
+        if !ty.is_integer() && !ty.is_address() {
+            return Err(CompileError::UnsupportedType(ty));
+        }
+        return Ok(input);
+    }
+    narrow_nzcv_input_slow(superblock, input, *record, bits)
+}
+
+#[cold]
+#[inline(never)]
+fn narrow_nzcv_input_slow(
+    superblock: &SuperBlock,
+    input: ValueId,
+    record: aarch64_ir::Value,
+    bits: u8,
+) -> Result<ValueId, CompileError> {
     let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
-        return low_input(superblock, input, bits);
+        return low_input_slow(superblock, input, record.ty(), bits);
     };
     if superblock
         .instruction(inst)
         .is_none_or(|instruction| instruction.opcode() != Opcode::ZeroExtend)
     {
-        return low_input(superblock, input, bits);
+        return low_input_slow(superblock, input, record.ty(), bits);
     }
     let Some(source) = superblock
         .operands(inst)
@@ -1013,7 +1027,7 @@ pub(super) fn narrow_nzcv_input(
             .and_then(|value| value.ty().bit_width())
             != Some(bits.into())
     {
-        return low_input(superblock, input, bits);
+        return low_input_slow(superblock, input, record.ty(), bits);
     }
     Ok(source)
 }

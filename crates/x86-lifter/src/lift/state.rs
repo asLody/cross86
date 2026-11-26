@@ -56,6 +56,12 @@ pub(super) struct GuestState {
     layout: GuestStateLayout,
     source: Option<SourceId>,
     dirty: u64,
+    gprs_mask: u16,
+    subregisters_mask: u16,
+    value_homes_mask: u32,
+    vectors_mask: u16,
+    ymm_high_mask: u16,
+    vector_constants_mask: u16,
     pending: [Option<ValueId>; StateSlot::COUNT],
     gprs: [Option<ValueId>; 16],
     value_homes: [Option<(ValueId, u8)>; 32],
@@ -84,6 +90,12 @@ impl GuestState {
             layout,
             source: None,
             dirty: 0,
+            gprs_mask: 0,
+            subregisters_mask: 0,
+            value_homes_mask: 0,
+            vectors_mask: 0,
+            ymm_high_mask: 0,
+            vector_constants_mask: 0,
             pending: [None; StateSlot::COUNT],
             gprs: [None; 16],
             value_homes: [None; 32],
@@ -104,6 +116,76 @@ impl GuestState {
             direction_flag: None,
             direction_step: None,
             rflags_system: None,
+        }
+    }
+
+    pub(super) fn set_flags(&mut self, flags: FlagState) {
+        self.flags = flags;
+    }
+
+    pub(super) fn reset(&mut self, flags: FlagState) {
+        while self.dirty != 0 {
+            let index = self.dirty.trailing_zeros() as usize;
+            self.dirty &= self.dirty - 1;
+            self.pending[index] = None;
+        }
+        while self.gprs_mask != 0 {
+            let index = self.gprs_mask.trailing_zeros() as usize;
+            self.gprs_mask &= self.gprs_mask - 1;
+            self.gprs[index] = None;
+        }
+        while self.subregisters_mask != 0 {
+            let index = self.subregisters_mask.trailing_zeros() as usize;
+            self.subregisters_mask &= self.subregisters_mask - 1;
+            self.subregisters[index] = [None; 4];
+        }
+        while self.value_homes_mask != 0 {
+            let index = self.value_homes_mask.trailing_zeros() as usize;
+            self.value_homes_mask &= self.value_homes_mask - 1;
+            self.value_homes[index] = None;
+        }
+        while self.vectors_mask != 0 {
+            let index = self.vectors_mask.trailing_zeros() as usize;
+            self.vectors_mask &= self.vectors_mask - 1;
+            self.vectors[index] = None;
+        }
+        while self.ymm_high_mask != 0 {
+            let index = self.ymm_high_mask.trailing_zeros() as usize;
+            self.ymm_high_mask &= self.ymm_high_mask - 1;
+            self.ymm_high[index] = None;
+        }
+        while self.vector_constants_mask != 0 {
+            let index = self.vector_constants_mask.trailing_zeros() as usize;
+            self.vector_constants_mask &= self.vector_constants_mask - 1;
+            self.vector_constants[index] = None;
+        }
+        self.source = None;
+        self.written_subregisters = 0;
+        self.ymm_high_known_zero = 0;
+        self.zero_vector = None;
+        self.flags = flags;
+        self.mxcsr = None;
+        self.x87_control = None;
+        self.previous_x87_status = None;
+        self.next_x87_status = None;
+        self.fs_base = None;
+        self.gs_base = None;
+        self.direction_flag = None;
+        self.direction_step = None;
+        self.rflags_system = None;
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.pending.iter().all(Option::is_none));
+            debug_assert!(self.gprs.iter().all(Option::is_none));
+            debug_assert!(
+                self.subregisters
+                    .iter()
+                    .all(|slots| slots.iter().all(Option::is_none))
+            );
+            debug_assert!(self.value_homes.iter().all(Option::is_none));
+            debug_assert!(self.vectors.iter().all(Option::is_none));
+            debug_assert!(self.ymm_high.iter().all(Option::is_none));
+            debug_assert!(self.vector_constants.iter().all(Option::is_none));
         }
     }
 
@@ -361,6 +443,7 @@ impl GuestState {
             block.register_view(full, view.ty())?
         };
         self.subregisters[index][subregister] = Some(value);
+        self.subregisters_mask |= 1 << index;
         self.written_subregisters &= !written;
         Ok(value)
     }
@@ -419,6 +502,7 @@ impl GuestState {
         if let Some((subregister, value)) = cached {
             let index = usize::from(view.index());
             self.subregisters[index][subregister] = Some(value);
+            self.subregisters_mask |= 1 << index;
             self.written_subregisters |= 1_u64 << (index * 4 + subregister);
         }
         Ok(())
@@ -459,9 +543,14 @@ impl GuestState {
             self.flags.capture_gpr(view.index(), previous);
         }
         let index = view.index() as usize;
-        self.subregisters[index] = [None; 4];
-        self.written_subregisters &= !(0xf_u64 << (index * 4));
+        let sub_bit = 1_u16 << index;
+        if self.subregisters_mask & sub_bit != 0 {
+            self.subregisters[index] = [None; 4];
+            self.subregisters_mask &= !sub_bit;
+            self.written_subregisters &= !(0xf_u64 << (index * 4));
+        }
         self.gprs[index] = Some(value);
+        self.gprs_mask |= sub_bit;
         self.write_state(block, StateSlot::Gpr(view.index()), value)
     }
 
@@ -474,6 +563,7 @@ impl GuestState {
     fn remember_home(&mut self, value: ValueId, home: u8) {
         let index = value.index() & (self.value_homes.len() - 1);
         self.value_homes[index] = Some((value, home));
+        self.value_homes_mask |= 1_u32 << index;
     }
 
     fn forget_home(&mut self, value: ValueId) {
@@ -495,6 +585,7 @@ impl GuestState {
         }
         let value = self.read_state(block, StateSlot::Gpr(view.index()))?;
         self.gprs[index] = Some(value);
+        self.gprs_mask |= 1_u16 << index;
         self.remember_home(value, view.index());
         Ok(value)
     }
@@ -510,6 +601,7 @@ impl GuestState {
         }
         let value = self.read_state(block, StateSlot::Vector(view.index()))?;
         self.vectors[index] = Some(value);
+        self.vectors_mask |= 1_u16 << index;
         Ok(value)
     }
 
@@ -521,6 +613,7 @@ impl GuestState {
     ) -> Result<(), LiftError> {
         let index = view.index() as usize;
         self.vectors[index] = Some(value);
+        self.vectors_mask |= 1_u16 << index;
         self.write_state(block, StateSlot::Vector(view.index()), value)
     }
 
@@ -536,9 +629,11 @@ impl GuestState {
         }
         if self.ymm_high_is_zero(index) && self.zero_vector == Some(value) {
             self.ymm_high[index] = Some(value);
+            self.ymm_high_mask |= 1_u16 << index;
             return Ok(());
         }
         self.ymm_high[index] = Some(value);
+        self.ymm_high_mask |= 1_u16 << index;
         if self.zero_vector == Some(value) {
             self.ymm_high_known_zero |= 1 << index;
         } else {
@@ -562,10 +657,12 @@ impl GuestState {
                 .ok_or(LiftError::StateInvariant(StateSlot::YmmHigh(view.index())))?;
             let value = self.zero_vector(block, source)?;
             self.ymm_high[index] = Some(value);
+            self.ymm_high_mask |= 1_u16 << index;
             return Ok(value);
         }
         let value = self.read_state(block, StateSlot::YmmHigh(view.index()))?;
         self.ymm_high[index] = Some(value);
+        self.ymm_high_mask |= 1_u16 << index;
         Ok(value)
     }
 
@@ -593,6 +690,7 @@ impl GuestState {
             return Ok(());
         }
         self.ymm_high[index] = Some(zero);
+        self.ymm_high_mask |= 1_u16 << index;
         self.ymm_high_known_zero |= 1 << index;
         self.write_state(block, StateSlot::YmmHigh(view.index()), zero)
     }
@@ -647,12 +745,14 @@ impl GuestState {
         source: SourceId,
         kind: VectorConstantKind,
     ) -> Result<ValueId, LiftError> {
-        let slot = &mut self.vector_constants[kind.index()];
+        let kind_index = kind.index();
+        let slot = &mut self.vector_constants[kind_index];
         Ok(match *slot {
             Some(value) => value,
             None => {
                 let value = block.vector_constant(source, kind)?;
                 *slot = Some(value);
+                self.vector_constants_mask |= 1_u16 << kind_index;
                 value
             }
         })
@@ -666,6 +766,7 @@ impl GuestState {
     ) -> Result<(), LiftError> {
         let zero = self.zero_vector(block, source)?;
         for index in 0..count {
+            self.ymm_high_mask |= 1_u16 << index;
             if self.ymm_high_is_zero(index) {
                 self.ymm_high[index] = Some(zero);
                 continue;
@@ -685,15 +786,18 @@ impl GuestState {
     ) -> Result<(), LiftError> {
         let zero = self.zero_vector(block, source)?;
         for index in 0..count {
+            let bit = 1_u16 << index;
             if self.vectors[index] != Some(zero) {
                 self.vectors[index] = Some(zero);
+                self.vectors_mask |= bit;
                 self.write_state(block, StateSlot::Vector(index as u8), zero)?;
             }
+            self.ymm_high_mask |= bit;
             if self.ymm_high_is_zero(index) {
                 self.ymm_high[index] = Some(zero);
             } else {
                 self.ymm_high[index] = Some(zero);
-                self.ymm_high_known_zero |= 1 << index;
+                self.ymm_high_known_zero |= bit;
                 self.write_state(block, StateSlot::YmmHigh(index as u8), zero)?;
             }
         }

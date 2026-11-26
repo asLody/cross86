@@ -630,7 +630,9 @@ impl Value {
     const IMMEDIATE: u32 = 1 << 14;
     const GUEST_ADDRESS: u32 = 1 << 15;
     const I32_VIEW: u32 = 1 << 16;
-    const OPCODE_FLAGS: u32 = Self::IMMEDIATE | Self::GUEST_ADDRESS | Self::I32_VIEW;
+    const VIEW_OP: u32 = 1 << 17;
+    const OPCODE_FLAGS: u32 =
+        Self::IMMEDIATE | Self::GUEST_ADDRESS | Self::I32_VIEW | Self::VIEW_OP;
 
     #[must_use]
     #[inline(always)]
@@ -645,10 +647,12 @@ impl Value {
             | Opcode::Truncate
             | Opcode::Extract
             | Opcode::ZeroExtend
-            | Opcode::SignExtend
-                if matches!(ty, Type::I32 | Type::Address32) =>
-            {
-                Self::I32_VIEW
+            | Opcode::SignExtend => {
+                if matches!(ty, Type::I32 | Type::Address32) {
+                    Self::I32_VIEW | Self::VIEW_OP
+                } else {
+                    Self::VIEW_OP
+                }
             }
             _ => 0,
         }
@@ -741,6 +745,18 @@ impl Value {
     #[inline]
     pub const fn needs_read_view(self) -> bool {
         self.metadata & Self::I32_VIEW != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_view_op(self) -> bool {
+        self.metadata & Self::VIEW_OP != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn needs_low_input_resolution(self) -> bool {
+        self.metadata & (Self::VIEW_OP | Self::ALIAS) != 0
     }
 
     #[inline]
@@ -1284,20 +1300,33 @@ impl SuperBlock {
         if instruction.opcode() == Opcode::Nop {
             return;
         }
-        for index in 0..instruction.operand_count as usize {
-            let value = instruction
-                .operands(&self.operands)
-                .unwrap_or_else(|| unreachable!("removed instruction operands must exist"))[index];
-            self.release_value(value);
+        let operand_count = instruction.operand_count as usize;
+        if instruction.operand_start == Instruction::INLINE_OPERANDS {
+            for &value in &instruction.inline_operands[..operand_count] {
+                self.release_value(value);
+            }
+        } else {
+            let start = instruction.operand_start as usize;
+            for offset in 0..operand_count {
+                let value = self.operands[start + offset];
+                self.release_value(value);
+            }
         }
         if instruction.properties().contains(OpProperties::MAY_FAULT) {
             self.update_recovery_uses::<false>(inst);
         }
         let result_start = instruction.result_start as usize;
         let result_count = usize::from(instruction.result_count);
-        for offset in 0..result_count {
-            if let Some(id) = ValueId::from_index(result_start + offset) {
-                self.values[id].clear_opcode_flags();
+        let values = self.values.as_mut_slice();
+        if result_count == 1 {
+            if let Some(record) = values.get_mut(result_start) {
+                record.clear_opcode_flags();
+            }
+        } else if result_count != 0
+            && let Some(slice) = values.get_mut(result_start..result_start + result_count)
+        {
+            for record in slice {
+                record.clear_opcode_flags();
             }
         }
         self.instructions[inst].remove();

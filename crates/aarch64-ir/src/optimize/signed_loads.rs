@@ -12,16 +12,24 @@ pub(super) fn combine(superblock: &mut SuperBlock) {
         let instruction = superblock.instructions.as_slice()[index];
         match instruction.opcode() {
             Opcode::SignExtend => {
-                if !combine_signed_load(superblock, index) && is_signed32_extend(superblock, index)
-                {
-                    has_signed32_extend = true;
-                }
+                handle_sign_extend(superblock, index, &mut has_signed32_extend);
             }
             Opcode::LoadMem | Opcode::LoadSignedMem | Opcode::StoreMem if has_signed32_extend => {
                 fold_signed_register_offset(superblock, index, instruction);
             }
             _ => {}
         }
+    }
+}
+
+#[inline]
+pub(super) fn handle_sign_extend(
+    superblock: &mut SuperBlock,
+    index: usize,
+    has_signed32_extend: &mut bool,
+) {
+    if !combine_signed_load(superblock, index) && is_signed32_extend(superblock, index) {
+        *has_signed32_extend = true;
     }
 }
 
@@ -93,7 +101,7 @@ fn is_signed32_extend(superblock: &SuperBlock, index: usize) -> bool {
         .is_some_and(|value| value.ty() == Type::I32)
 }
 
-fn fold_signed_register_offset(
+pub(super) fn fold_signed_register_offset(
     superblock: &mut SuperBlock,
     index: usize,
     instruction: crate::Instruction,
