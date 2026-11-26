@@ -17,6 +17,7 @@ use crate::thread::CallbackGuard;
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_RELEASE: u32 = 0x8000;
+const MEM_TOP_DOWN: u32 = 0x0010_0000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_READWRITE: u32 = 0x04;
@@ -1295,19 +1296,41 @@ fn map_named_section(
     let mut address = ptr::null_mut();
     let mut view_size = len;
     let _notifications = memory_events::suppress();
-    let status = unsafe {
+    let mut status = unsafe {
         NtMapViewOfSectionEx(
             section.raw(),
             CURRENT_PROCESS,
             &mut address,
             ptr::null_mut(),
             &mut view_size,
-            0,
+            MEM_TOP_DOWN,
             protection,
             if ec_code { &parameter } else { ptr::null() },
             u32::from(ec_code),
         )
     };
+    if status < 0 || address.is_null() || view_size < len {
+        if !address.is_null() {
+            unsafe {
+                NtUnmapViewOfSection(CURRENT_PROCESS, address);
+            }
+        }
+        address = ptr::null_mut();
+        view_size = len;
+        status = unsafe {
+            NtMapViewOfSectionEx(
+                section.raw(),
+                CURRENT_PROCESS,
+                &mut address,
+                ptr::null_mut(),
+                &mut view_size,
+                0,
+                protection,
+                if ec_code { &parameter } else { ptr::null() },
+                u32::from(ec_code),
+            )
+        };
+    }
     if status < 0 || address.is_null() || view_size < len {
         if !address.is_null() {
             unsafe {

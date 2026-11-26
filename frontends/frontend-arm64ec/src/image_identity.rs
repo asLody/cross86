@@ -1,5 +1,6 @@
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use runtime::compile::{CodeImage, CodeImageId, GuestRange};
 use runtime::telemetry::Cross86Telemetry;
@@ -27,7 +28,7 @@ struct CacheEntry {
     executable_relocations: Vec<RelocationSite>,
     stable_ranges: Vec<(u64, u64)>,
     identity_ranges: Vec<(u64, u64)>,
-    stamp: u64,
+    stamp: AtomicU64,
 }
 
 struct ScannedImage {
@@ -39,10 +40,8 @@ struct ScannedImage {
 
 struct ImageCache {
     entries: Vec<CacheEntry>,
-    // Allocations whose image cannot be identified, until an invalidation of
-    // the allocation; without them every compile in the image rescans it.
     unavailable: Vec<(u64, u64)>,
-    clock: u64,
+    clock: AtomicU64,
 }
 
 impl ImageCache {
@@ -50,7 +49,7 @@ impl ImageCache {
         Self {
             entries: Vec::new(),
             unavailable: Vec::new(),
-            clock: 0,
+            clock: AtomicU64::new(0),
         }
     }
 
@@ -67,14 +66,17 @@ impl ImageCache {
         self.unavailable.push((start, end));
     }
 
-    fn find(&mut self, address: u64) -> Option<CodeImage> {
-        let index = self
+    fn find_entry(&self, address: u64) -> Option<&CacheEntry> {
+        let entry = self
             .entries
             .iter()
-            .position(|entry| entry.image.contains(address))?;
-        let stamp = self.next_stamp();
-        self.entries[index].stamp = stamp;
-        Some(self.entries[index].image)
+            .find(|entry| entry.image.contains(address))?;
+        entry.stamp.store(self.next_stamp(), Ordering::Relaxed);
+        Some(entry)
+    }
+
+    fn find(&mut self, address: u64) -> Option<CodeImage> {
+        self.find_entry(address).map(|entry| entry.image)
     }
 
     fn insert(&mut self, scanned: ScannedImage) {
@@ -85,7 +87,7 @@ impl ImageCache {
                 .entries
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, entry)| entry.stamp)
+                .min_by_key(|(_, entry)| entry.stamp.load(Ordering::Relaxed))
                 .map_or(0, |(index, _)| index);
             self.entries.swap_remove(victim);
         }
@@ -95,7 +97,7 @@ impl ImageCache {
             executable_relocations: scanned.executable_relocations,
             stable_ranges: scanned.stable_ranges,
             identity_ranges: scanned.identity_ranges,
-            stamp,
+            stamp: AtomicU64::new(stamp),
         });
     }
 
@@ -103,33 +105,7 @@ impl ImageCache {
         let Some(entry) = self.entries.iter().find(|entry| entry.image == image) else {
             return false;
         };
-        let Some(image_len) = image.end.checked_sub(image.base) else {
-            return false;
-        };
-        ranges.iter().all(|range| {
-            let Some(start) = range.start.checked_sub(image.base) else {
-                return false;
-            };
-            let Some(end) = range.end.checked_sub(image.base) else {
-                return false;
-            };
-            if start >= end
-                || end > image_len
-                || !entry
-                    .stable_ranges
-                    .iter()
-                    .any(|&(lo, hi)| lo <= range.start && range.end <= hi)
-            {
-                return false;
-            }
-            let first = entry.executable_relocations.partition_point(|site| {
-                u64::from(site.virtual_address).saturating_add(u64::from(site.width)) <= start
-            });
-            !entry
-                .executable_relocations
-                .get(first)
-                .is_some_and(|site| relocation_overlaps_range(*site, start, end))
-        })
+        entry_ranges_are_portable(entry, ranges)
     }
 
     fn invalidate(&mut self, range: Option<(u64, u64)>) {
@@ -149,9 +125,11 @@ impl ImageCache {
             });
     }
 
-    fn next_stamp(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1).max(1);
+    fn next_stamp(&self) -> u64 {
         self.clock
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1)
     }
 }
 
@@ -186,17 +164,58 @@ static CACHE: RwLock<ImageCache> = RwLock::new(ImageCache::new());
 static SCAN_GATES: [Mutex<()>; IMAGE_SCAN_GATE_COUNT] =
     [const { Mutex::new(()) }; IMAGE_SCAN_GATE_COUNT];
 
+fn entry_ranges_are_portable(entry: &CacheEntry, ranges: &[GuestRange]) -> bool {
+    let image = entry.image;
+    let Some(image_len) = image.end.checked_sub(image.base) else {
+        return false;
+    };
+    ranges.iter().all(|range| {
+        let Some(start) = range.start.checked_sub(image.base) else {
+            return false;
+        };
+        let Some(end) = range.end.checked_sub(image.base) else {
+            return false;
+        };
+        if start >= end
+            || end > image_len
+            || !entry
+                .stable_ranges
+                .iter()
+                .any(|&(lo, hi)| lo <= range.start && range.end <= hi)
+        {
+            return false;
+        }
+        let first = entry.executable_relocations.partition_point(|site| {
+            u64::from(site.virtual_address).saturating_add(u64::from(site.width)) <= start
+        });
+        !entry
+            .executable_relocations
+            .get(first)
+            .is_some_and(|site| relocation_overlaps_range(*site, start, end))
+    })
+}
+
 pub fn query(address: u64) -> Option<CodeImage> {
     let sequence = mapping_sequence();
-    let image = query_image(address)?;
     let end = address.checked_add(1)?;
-    (CACHE.read().ranges_are_portable(
-        image,
-        &[GuestRange {
-            start: address,
-            end,
-        }],
-    ) && mapping_sequence() == sequence)
+    let single = [GuestRange {
+        start: address,
+        end,
+    }];
+    {
+        let cache = CACHE.read();
+        if let Some(entry) = cache.find_entry(address) {
+            let portable = entry_ranges_are_portable(entry, &single);
+            if mapping_sequence() == sequence {
+                Cross86Telemetry.increment(&Cross86Telemetry.artifact_image_cache_hits);
+                return portable.then_some(entry.image);
+            }
+        } else if cache.is_unavailable(address) && mapping_sequence() == sequence {
+            return None;
+        }
+    }
+    let image = query_image(address)?;
+    (CACHE.read().ranges_are_portable(image, &single) && mapping_sequence() == sequence)
         .then_some(image)
 }
 
@@ -270,8 +289,10 @@ fn query_image(address: u64) -> Option<CodeImage> {
     None
 }
 
-pub fn invalidate(range: Option<(u64, u64)>) {
-    CACHE.write().invalidate(range);
+pub fn invalidate_under_lock(range: Option<(u64, u64)>, publish: impl FnOnce()) {
+    let mut cache = CACHE.write();
+    publish();
+    cache.invalidate(range);
 }
 
 pub fn ranges_are_portable(image: CodeImage, ranges: &[GuestRange]) -> bool {

@@ -24,6 +24,8 @@ const PERMISSION_CACHE_SIZE: usize = 256;
 const FAST_FORWARD_SEQUENCE: [u8; 10] =
     [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9];
 const NATIVE_LEAF_WORDS: usize = 1024;
+const NATIVE_LEAF_BACKWARD_WORDS: usize = 256;
+const NATIVE_LEAF_TOTAL_WORDS: usize = NATIVE_LEAF_WORDS + NATIVE_LEAF_BACKWARD_WORDS;
 const NATIVE_LEAF_PATHS: usize = 64;
 const NATIVE_LEAF_TRAMPOLINES: usize = 4;
 const TEB_REGISTER: u32 = 18;
@@ -321,6 +323,10 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"GetCurrentThread",
     b"GetCurrentThreadId",
     b"GetLastError",
+    b"RtlCompareMemory",
+    b"RtlCopyMemory",
+    b"RtlFillMemory",
+    b"RtlZeroMemory",
     b"SetLastError",
     b"TlsGetValue",
     b"_finite",
@@ -334,10 +340,16 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"strcmp",
     b"strlen",
     b"strncmp",
+    b"strnlen",
+    b"strrchr",
+    b"strstr",
     b"wcschr",
     b"wcscmp",
     b"wcslen",
     b"wcsncmp",
+    b"wcsnlen",
+    b"wcsrchr",
+    b"wcsstr",
 ];
 
 /// Whether `address` is the export of its image under a name in `LEAF_EXPORTS`.
@@ -425,18 +437,21 @@ fn walk_native_leaf(
             None => return false,
         }
     }
-    let mut visited = [0_u64; NATIVE_LEAF_WORDS / 64];
+    let mut visited = [0_u64; NATIVE_LEAF_TOTAL_WORDS / 64];
     let mut pending = [0_i64; NATIVE_LEAF_PATHS];
     let mut paths = 1;
     while paths > 0 {
         paths -= 1;
         let mut offset = pending[paths];
         loop {
-            let index = offset / 4;
-            if !(0..NATIVE_LEAF_WORDS as i64).contains(&index) {
+            let Some(index) = (offset / 4).checked_add(NATIVE_LEAF_BACKWARD_WORDS as i64) else {
+                return false;
+            };
+            if !(0..NATIVE_LEAF_TOTAL_WORDS as i64).contains(&index) {
                 return false;
             }
-            let (word, bit) = (index as usize / 64, 1_u64 << (index % 64));
+            let index = index as usize;
+            let (word, bit) = (index / 64, 1_u64 << (index & 63));
             if visited[word] & bit != 0 {
                 break;
             }
@@ -567,6 +582,16 @@ fn leaf_step(word: u32) -> LeafStep {
         );
     }
     // Logical shifted register, extract, conditional select, two sources.
+    if word & 0xffff_ffe0 == 0xaa12_03e0 {
+        return next(&[rd]);
+    }
+    if word & 0x3fe0_0410 == 0x3a40_0000 {
+        return if word & (1 << 11) != 0 {
+            next(&[rn])
+        } else {
+            next(&[rn, rm])
+        };
+    }
     if word & 0x1f00_0000 == 0x0a00_0000
         || word & 0x1f80_0000 == 0x1380_0000
         || word & 0x1fe0_0000 == 0x1a80_0000
@@ -803,14 +828,13 @@ fn copy_cached_code(address: u64, dst: &mut [u8]) -> bool {
 }
 
 pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
-    {
+    crate::image_identity::invalidate_under_lock(range, || {
         let mut cache = CODE_RANGE_CACHE.write();
         let mut permissions = PERMISSION_CACHE.write();
         CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
         cache.invalidate(range);
         permissions.invalidate(range);
-    }
-    crate::image_identity::invalidate(range);
+    });
 }
 
 pub(crate) fn invalidate_permission_cache(range: Option<(u64, u64)>) {
@@ -1151,6 +1175,24 @@ mod tests {
     fn native_leaf_terminates_on_loops() {
         // b.ne -0; ret
         assert!(is_leaf(&[0x5400_0001, 0xd65f_03c0]));
+    }
+
+    #[test]
+    fn native_leaf_accepts_mov_teb_ccmp_and_backward_tail() {
+        assert!(is_leaf(&[0xaa12_03e8, 0xb940_4900, 0xd65f_03c0]));
+        assert!(is_leaf(&[0xfa4a_9120, 0xfa48_9840, 0xd65f_03c0]));
+        assert_eq!(leaf_step(0xaa12_03f2), LeafStep::Reject);
+        assert_eq!(leaf_step(0xaa12_03f3), LeafStep::Reject);
+        assert_eq!(leaf_step(0xfa4a_9260), LeafStep::Reject);
+        assert_eq!(leaf_step(0xfa53_9120), LeafStep::Reject);
+        let words = [0xd65f_03c0_u32, 0xaa01_03e2, 0x17ff_fffe];
+        let read = |address: u64| {
+            words
+                .get(usize::try_from(address.checked_sub(0x1000)? / 4).ok()?)
+                .copied()
+        };
+        assert!(native_leaf_in(0x1004, &read));
+        assert!(leaf_holds_in(0x1004, 0x1000, &read));
     }
 
     #[test]

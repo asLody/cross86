@@ -17,6 +17,7 @@ use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifac
 use runtime::artifact_cache::{ArtifactLease, ArtifactRequirements, MappedArtifact};
 use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
 use runtime::sync::SpinMutex;
+use spin::RwLock;
 
 use crate::ntdll;
 
@@ -26,8 +27,8 @@ const LOCAL_CACHE_MIN_UNITS: usize = 16;
 #[derive(Debug)]
 pub(crate) struct NamedPipeConnector {
     compatible: AtomicBool,
-    archives: SpinMutex<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
-    shared_images: SpinMutex<BTreeMap<ArchiveMapKey, Vec<Arc<WindowsSharedOwner>>>>,
+    archives: RwLock<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
+    shared_images: RwLock<BTreeMap<ArchiveMapKey, Vec<Arc<WindowsSharedOwner>>>>,
     queried: SpinMutex<BTreeMap<SharedQueryKey, ()>>,
     queue: SpinMutex<Vec<QueuedArtifact>>,
     event: ntdll::OwnedHandle,
@@ -39,8 +40,8 @@ impl NamedPipeConnector {
     fn new() -> Option<Self> {
         Some(Self {
             compatible: AtomicBool::new(true),
-            archives: SpinMutex::new(BTreeMap::new()),
-            shared_images: SpinMutex::new(BTreeMap::new()),
+            archives: RwLock::new(BTreeMap::new()),
+            shared_images: RwLock::new(BTreeMap::new()),
             queried: SpinMutex::new(BTreeMap::new()),
             queue: SpinMutex::new(Vec::new()),
             event: ntdll::create_event()?,
@@ -95,7 +96,7 @@ struct WindowsArchiveEntry {
 #[derive(Debug)]
 struct WindowsSharedOwner {
     writable: ntdll::MappedSection,
-    executable: ntdll::MappedSection,
+    executable: Option<ntdll::MappedSection>,
     image: SharedImage,
     code: Range<usize>,
     execute_in_place: bool,
@@ -103,50 +104,23 @@ struct WindowsSharedOwner {
 }
 
 impl WindowsSharedOwner {
-    /// The view that entry code is read from: the executable view when entries
-    /// run in place, otherwise the writable view.
-    ///
-    /// TODO(shared-cache): Temporary workaround, remove with the proper fix.
-    /// Wine on macOS maps the PAGE_EXECUTE_WRITECOPY view as a private mapping
-    /// that keeps the section's content from mapping time, so entries written
-    /// later through the writable view read as zeros there. Wine also ignores
-    /// the EC code attribute for section views, so entries never run in place
-    /// and the engine copies their code from the writable view. Entries that
-    /// run in place are first copied into the executable view
-    /// (synchronize_executable): on Windows a page privatized by an in-place
-    /// link patch would miss later entries the same way. Those copies make the
-    /// pages private to the process and give up sharing them. The proper fix
-    /// maps the executable view read-only and shared and keeps per-process
-    /// link patches out of shared code (or gives Wine Windows write-copy
-    /// semantics and EC code section views).
     fn code_view(&self) -> &ntdll::MappedSection {
-        if self.execute_in_place {
-            &self.executable
-        } else {
-            &self.writable
-        }
+        self.executable.as_ref().unwrap_or(&self.writable)
     }
 
-    /// Makes the executable view hold an entry's code before it runs in place.
-    /// Part of the code_view workaround.
     fn synchronize_executable(&self, code: Range<usize>) {
+        let Some(executable) = self.executable.as_ref() else {
+            return;
+        };
         let source = &self.writable.bytes()[code.clone()];
         let (prefix, words, suffix) = unsafe { source.align_to::<u32>() };
         if !prefix.is_empty() || !suffix.is_empty() {
             unreachable!("shared code is aligned");
         }
-        let target = (self.executable.address() + code.start) as *mut u32;
-        // SAFETY: the range holds one published entry, which is immutable in the
-        // writable view, and lies inside the executable view.
-        let stale = words
-            .iter()
-            .enumerate()
-            .any(|(index, &word)| unsafe { target.add(index).read_volatile() } != word);
-        if stale {
+        let target = (executable.address() + code.start) as *mut u32;
+        {
             let _sync = self.executable_sync.lock();
             for (index, &word) in words.iter().enumerate() {
-                // SAFETY: executable_sync serializes writes through this view, and
-                // whole-word writes keep concurrently executed instructions intact.
                 unsafe {
                     let slot = target.add(index);
                     if slot.read_volatile() != word {
@@ -155,7 +129,7 @@ impl WindowsSharedOwner {
                 }
             }
         }
-        ntdll::flush_instruction_cache(self.executable.address() + code.start, code.len());
+        ntdll::flush_instruction_cache(executable.address() + code.start, code.len());
     }
 }
 
@@ -251,11 +225,10 @@ impl ArtifactLease for WindowsSharedLease {
         let Ok(code) = entry.code_range() else {
             return;
         };
-        if self.execute_in_place {
-            ntdll::flush_instruction_cache(
-                self.owner.executable.address() + code.start,
-                code.len(),
-            );
+        if self.execute_in_place
+            && let Some(executable) = self.owner.executable.as_ref()
+        {
+            ntdll::flush_instruction_cache(executable.address() + code.start, code.len());
         }
     }
 }
@@ -350,7 +323,7 @@ impl NamedPipeConnector {
         let map_key = archive_map_key(key, bases);
         if let Some(owner) = self
             .archives
-            .lock()
+            .read()
             .get(&map_key)
             .filter(|entry| entry.digest == archive.archive_digest)
             .map(|entry| Arc::clone(&entry.owner))
@@ -396,7 +369,7 @@ impl NamedPipeConnector {
             entries,
             relocation_lock: SpinMutex::new(()),
         });
-        self.archives.lock().insert(
+        self.archives.write().insert(
             map_key,
             ArchiveMapEntry {
                 digest: archive.archive_digest,
@@ -419,14 +392,14 @@ impl NamedPipeConnector {
         }
         let map_key = archive_map_key(key, bases);
         let generation = usize::try_from(archive.generation).ok()?;
-        if let Some(owners) = self
-            .shared_images
-            .lock()
-            .get(&map_key)
-            .filter(|owners| generation < owners.len())
-            .cloned()
         {
-            return shared_entry(&owners, key, bases, self.writer);
+            let images = self.shared_images.read();
+            if let Some(owners) = images
+                .get(&map_key)
+                .filter(|owners| generation < owners.len())
+            {
+                return shared_entry(owners, key, bases, self.writer);
+            }
         }
         let length = usize::try_from(archive.archive_len).ok()?;
         let basename = valid_section_basename(&archive.location)?;
@@ -444,16 +417,18 @@ impl NamedPipeConnector {
             .ok()?
         };
         let code = image.data_range();
+        let execute_in_place = ntdll::is_ec_code(executable.address() + code.start);
+        let executable = execute_in_place.then_some(executable);
         let owner = Arc::new(WindowsSharedOwner {
             writable,
-            execute_in_place: ntdll::is_ec_code(executable.address() + code.start),
+            execute_in_place,
             executable,
             image,
             code,
             executable_sync: SpinMutex::new(()),
         });
         let owners = {
-            let mut images = self.shared_images.lock();
+            let mut images = self.shared_images.write();
             let owners = images.entry(map_key).or_default();
             if generation > owners.len() {
                 return None;
@@ -467,20 +442,14 @@ impl NamedPipeConnector {
     }
 
     fn find_mapped(&self, key: ArtifactKey, bases: &RelocationBases) -> Option<ConnectorArtifact> {
-        if let Some(owners) = self
-            .shared_images
-            .lock()
-            .get(&archive_map_key(key, bases))
-            .cloned()
+        let map_key = archive_map_key(key, bases);
         {
-            return shared_entry(&owners, key, bases, self.writer);
+            let images = self.shared_images.read();
+            if let Some(owners) = images.get(&map_key) {
+                return shared_entry(owners, key, bases, self.writer);
+            }
         }
-        let owner = self
-            .archives
-            .lock()
-            .get(&archive_map_key(key, bases))?
-            .owner
-            .clone();
+        let owner = self.archives.read().get(&map_key)?.owner.clone();
         cached_entry(owner, key.digest(), bases)
     }
 
@@ -631,7 +600,7 @@ impl ArtifactConnector for NamedPipeConnector {
         let map_key = archive_map_key(key, bases);
         let generation = self
             .shared_images
-            .lock()
+            .read()
             .get(&map_key)
             .and_then(|owners| u32::try_from(owners.len()).ok())
             .unwrap_or(0);
@@ -680,7 +649,7 @@ impl ArtifactConnector for NamedPipeConnector {
 
     fn reject(&self, key: ArtifactKey, artifact_digest: Digest) {
         let shared_key = key.shared_entry_digest();
-        for (map_key, owners) in self.shared_images.lock().iter() {
+        for (map_key, owners) in self.shared_images.read().iter() {
             if map_key.namespace == key.namespace && map_key.image == key.image {
                 for owner in owners {
                     owner.image.reject(shared_key, artifact_digest);
@@ -688,7 +657,7 @@ impl ArtifactConnector for NamedPipeConnector {
             }
         }
         self.archives
-            .lock()
+            .write()
             .retain(|map_key, _| map_key.namespace != key.namespace || map_key.image != key.image);
         if let Some(mut client) = self.connect_client(key.namespace.digest()) {
             let _ = client.reject(key, artifact_digest);
