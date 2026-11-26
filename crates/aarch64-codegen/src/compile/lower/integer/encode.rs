@@ -460,6 +460,9 @@ pub(in crate::compile::lower) fn emit_extract(
     bits: u8,
     signed: bool,
 ) -> Result<(), AssembleError> {
+    if !signed && lsb == 0 && bits == 32 {
+        return jit!(writer; mov W(dst.index()), W(src.index()));
+    }
     let lsb = i64::from(lsb);
     let bits = i64::from(bits);
     match (signed, width) {

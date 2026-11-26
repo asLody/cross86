@@ -1467,6 +1467,11 @@ pub fn srshr_vec(q: u32, immh_immb: u32, rd: u32, rn: u32) -> u32 {
 }
 
 #[inline(always)]
+pub fn rshrn_vec(q: u32, immh_immb: u32, rd: u32, rn: u32) -> u32 {
+    (q << 30) | 0x0F008C00 | ((immh_immb & 0x7F) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
 pub fn sqshrn_vec(q: u32, immh_immb: u32, rd: u32, rn: u32) -> u32 {
     (q << 30) | 0x0F009400 | ((immh_immb & 0x7F) << 16) | (r(rn) << 5) | r(rd)
 }

@@ -49,10 +49,7 @@ pub(super) fn record_candidate(
     let Some(record) = superblock.values.as_slice().get(result_index) else {
         return;
     };
-    if !matches!(record.ty(), Type::I32 | Type::I64)
-        || record.use_count() == 0
-        || record.is_state_bound()
-    {
+    if !matches!(record.ty(), Type::I32 | Type::I64) || record.use_count() == 0 {
         return;
     }
     let Some([_, count]) = superblock.instruction_operands(&instruction) else {
@@ -162,7 +159,7 @@ fn match_pair(
         return None;
     }
     let resolved = resolve_same_type_alias(superblock, shifted, ty)?;
-    if superblock.use_count(resolved) != Some(1) || superblock.is_state_bound(resolved) {
+    if superblock.use_count(resolved) != Some(1) {
         return None;
     }
     let (shift_inst, 0) = superblock.defining_instruction(resolved)? else {
@@ -336,5 +333,51 @@ mod tests {
             inst.opcode(),
             Opcode::AddShift | Opcode::XorShift | Opcode::OrShift
         )));
+    }
+
+    #[test]
+    fn fuses_state_bound_single_use_shift_unless_observed_by_state_write() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let a = block.read_state(source, Type::I64, StateSlot::Gpr(0)).unwrap();
+        let b = block.read_state(source, Type::I64, StateSlot::Gpr(1)).unwrap();
+        let c5 = block.immediate(source, Type::I64, 5).unwrap();
+        let c9 = block.immediate(source, Type::I64, 9).unwrap();
+
+        let s_dead_state = block.shift_right(source, a, c5, Type::I64).unwrap();
+        block.mark_state_bound(s_dead_state).unwrap();
+        let r1 = block.xor(source, b, s_dead_state, Type::I64).unwrap();
+
+        let s_live_state = block.rotate_right(source, r1, c9, Type::I64).unwrap();
+        block.mark_state_bound(s_live_state).unwrap();
+        let r2 = block.xor(source, a, s_live_state, Type::I64).unwrap();
+
+        block
+            .write_state(source, s_live_state, StateSlot::Gpr(1))
+            .unwrap();
+        block
+            .write_state(source, r2, StateSlot::Gpr(0))
+            .unwrap();
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x1020))
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        optimize(&mut ir, false);
+        verify(&ir).unwrap();
+
+        let opcodes: alloc::vec::Vec<(Opcode, u64)> = ir
+            .instructions()
+            .filter(|(_, inst)| inst.opcode() != Opcode::Nop)
+            .map(|(_, inst)| (inst.opcode(), inst.aux()))
+            .collect();
+        assert!(opcodes.contains(&(
+            Opcode::XorShift,
+            Shift::new(ShiftType::Lsr, 5).unwrap().encode()
+        )));
+        assert_eq!(ir.use_count(s_dead_state), Some(0));
+        assert_eq!(ir.use_count(s_live_state), Some(2));
+        assert!(opcodes.iter().any(|(op, _)| *op == Opcode::RotateRight));
+        assert!(opcodes.iter().any(|(op, _)| *op == Opcode::Xor));
     }
 }

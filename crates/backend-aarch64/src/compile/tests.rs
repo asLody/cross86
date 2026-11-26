@@ -3532,15 +3532,30 @@ fn rdtsc_high_half_does_not_retruncate() {
         0x0f, 0x31, // rdtsc
         0xc3, // ret
     ]);
-    let registers = 0x1f | (0x1f << 5);
-    let low32 = enc::ubfm(1, 0, 0, 0, 31) & !registers;
+    let ubfm_registers = 0x1f | (0x1f << 5);
+    let ubfm_low32 = enc::ubfm(1, 0, 0, 0, 31) & !ubfm_registers;
+    let movw_registers = 0x1f | (0x1f << 16);
+    let movw_low32 = enc::orr_shifted(0, 0, 31, 0, 0, 0) & !movw_registers;
     let truncations = output
         .code_words()
         .iter()
-        .filter(|word| **word & !registers == low32)
+        .filter(|word| {
+            (**word & !ubfm_registers == ubfm_low32) || (**word & !movw_registers == movw_low32)
+        })
         .count();
 
     assert_eq!(truncations, 1, "only EAX needs an explicit low-32 extract");
+}
+
+#[test]
+fn pmulhrsw_lowers_with_rshrn() {
+    let output = compile(&[0x66, 0x0f, 0x38, 0x0b, 0xc1, 0xc3]);
+    let regs = 0x1f | (0x1f << 5);
+    let rshrn15 = enc::rshrn_vec(0, 17, 0, 0) & !regs;
+    let rshrn2_15 = enc::rshrn_vec(1, 17, 0, 0) & !regs;
+    let words = output.code_words();
+    assert_eq!(words.iter().filter(|w| **w & !regs == rshrn15).count(), 1);
+    assert_eq!(words.iter().filter(|w| **w & !regs == rshrn2_15).count(), 1);
 }
 
 #[test]

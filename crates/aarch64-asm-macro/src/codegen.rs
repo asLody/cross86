@@ -1704,6 +1704,9 @@ fn emit_simd_or_fp(inst: &Instruction, w: &syn::Ident, fixups: &mut Fixups) -> R
         ("usra", 3) if is_vreg(&ops[0]) => emit_vec_shift_imm("usra_vec", ops, w),
         ("sqshl", 3) if is_vreg(&ops[0]) => emit_vec_shift_imm("sqshl_vec", ops, w),
         ("srshr", 3) if is_vreg(&ops[0]) => emit_vec_shift_imm("srshr_vec", ops, w),
+        ("rshrn" | "rshrn2", 3) if is_vreg(&ops[0]) => {
+            emit_vec_shift_narrow("rshrn_vec", m, ops, w)
+        }
         ("sqshrn" | "sqshrn2", 3) if is_vreg(&ops[0]) => {
             emit_vec_shift_narrow("sqshrn_vec", m, ops, w)
         }

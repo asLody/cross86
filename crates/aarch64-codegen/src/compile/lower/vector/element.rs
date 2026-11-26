@@ -109,14 +109,8 @@ impl LowerCtx<'_, '_, '_> {
         let (dst, spill) = self.output_vector(result)?;
         let writer = &mut self.emitter.writer;
         match element {
-            ElementSize::I32 => jit!(writer;
-                eor V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16;
-                fmov S(dst.index()), W(input.index())
-            )?,
-            ElementSize::I64 => jit!(writer;
-                eor V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16;
-                fmov D(dst.index()), X(input.index())
-            )?,
+            ElementSize::I32 => jit!(writer; fmov S(dst.index()), W(input.index()))?,
+            ElementSize::I64 => jit!(writer; fmov D(dst.index()), X(input.index()))?,
             ElementSize::I8 | ElementSize::I16 => unreachable!(),
         }
         self.finish_vector(dst, spill)
@@ -135,23 +129,10 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input = self.input_vector(input)?;
         let (dst, spill) = self.output_vector(result)?;
-        let input = if dst == input {
-            let preserved = self.vector_scratch.take()?;
-            emit_move(self.writer(), preserved, input)?;
-            preserved
-        } else {
-            input
-        };
         let writer = &mut self.emitter.writer;
         match element {
-            ElementSize::I32 => jit!(writer;
-                eor V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16;
-                fmov S(dst.index()), S(input.index())
-            )?,
-            ElementSize::I64 => jit!(writer;
-                eor V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16;
-                fmov D(dst.index()), D(input.index())
-            )?,
+            ElementSize::I32 => jit!(writer; fmov S(dst.index()), S(input.index()))?,
+            ElementSize::I64 => jit!(writer; fmov D(dst.index()), D(input.index()))?,
             ElementSize::I8 | ElementSize::I16 => unreachable!(),
         }
         self.finish_vector(dst, spill)

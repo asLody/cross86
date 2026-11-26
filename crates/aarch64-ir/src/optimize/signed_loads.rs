@@ -43,7 +43,7 @@ fn combine_signed_load(superblock: &mut SuperBlock, index: usize) -> bool {
     let Some(value) = superblock.value(input).copied() else {
         return false;
     };
-    if value.use_count() != 1 || value.is_state_bound() {
+    if value.use_count() != 1 {
         return false;
     }
     let ValueDef::Instruction {

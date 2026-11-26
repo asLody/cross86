@@ -106,10 +106,8 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer();
             smull V(lower.index()).s4, V(lhs.index()).h4, V(rhs.index()).h4;
             smull2 V(upper.index()).s4, V(lhs.index()).h8, V(rhs.index()).h8;
-            srshr V(lower.index()).s4, V(lower.index()).s4, #15;
-            srshr V(upper.index()).s4, V(upper.index()).s4, #15;
-            xtn V(dst.index()).h4, V(lower.index()).s4;
-            xtn2 V(dst.index()).h8, V(upper.index()).s4
+            rshrn V(dst.index()).h4, V(lower.index()).s4, #15;
+            rshrn2 V(dst.index()).h8, V(upper.index()).s4, #15
         )?;
         self.finish_vector(dst, spill)
     }
