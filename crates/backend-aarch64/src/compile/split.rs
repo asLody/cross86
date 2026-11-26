@@ -3,6 +3,13 @@ use alloc::vec::Vec;
 use crate::link::PendingLink;
 
 const NOP_WORD: u32 = 0xD503_201F;
+const PC_REL_OP0_MASK: u32 = (1 << 0x10)
+    | (1 << 0x14)
+    | (1 << 0x15)
+    | (1 << 0x16)
+    | (1 << 0x17)
+    | (1 << 0x18)
+    | (1 << 0x1C);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SplitFixupKind {
@@ -73,8 +80,10 @@ impl SplitPlan {
             hot_code_end
         };
 
-        let mut veneer_data_words = Vec::with_capacity(pending_links.len());
-        for link in pending_links {
+        let mut prev_veneer = 0_usize;
+        let mut veneers_sorted = true;
+        let mut all_veneers_cold = true;
+        for (i, link) in pending_links.iter().enumerate() {
             if link.veneer_offset & 3 != 0 {
                 return None;
             }
@@ -82,99 +91,86 @@ impl SplitPlan {
             if base + 4 > words.len() {
                 return None;
             }
-            veneer_data_words.push(base + 2);
+            if base < split_words {
+                all_veneers_cold = false;
+            }
+            let data_word = base + 2;
+            if i > 0 && data_word < prev_veneer {
+                veneers_sorted = false;
+            }
+            prev_veneer = data_word;
         }
-        veneer_data_words.sort_unstable();
-        veneer_data_words.dedup();
 
-        let mut fixups = Vec::new();
-        let mut veneer_idx = 0_usize;
-        for (index, &word) in words.iter().enumerate() {
-            if index >= hot_code_end && index < split_words {
-                continue;
+        let mut fixups = Vec::with_capacity(pending_links.len().saturating_add(2).min(16));
+        if all_veneers_cold && veneers_sorted {
+            scan_range(
+                words,
+                0,
+                hot_code_end,
+                true,
+                split_words,
+                epilogue_offset,
+                trailing_nop_start,
+                &mut fixups,
+            )?;
+            let mut cursor = split_words;
+            for link in pending_links {
+                let data_word = (link.veneer_offset / 4) as usize + 2;
+                if data_word > cursor {
+                    scan_range(
+                        words,
+                        cursor,
+                        data_word.min(words.len()),
+                        false,
+                        split_words,
+                        epilogue_offset,
+                        trailing_nop_start,
+                        &mut fixups,
+                    )?;
+                }
+                cursor = cursor.max((data_word + 2).min(words.len()));
             }
-            while veneer_idx < veneer_data_words.len() && veneer_data_words[veneer_idx] + 2 <= index
-            {
-                veneer_idx += 1;
+            if cursor < words.len() {
+                scan_range(
+                    words,
+                    cursor,
+                    words.len(),
+                    false,
+                    split_words,
+                    epilogue_offset,
+                    trailing_nop_start,
+                    &mut fixups,
+                )?;
             }
-            if veneer_idx < veneer_data_words.len()
-                && index >= veneer_data_words[veneer_idx]
-                && index < veneer_data_words[veneer_idx] + 2
-            {
-                continue;
+        } else {
+            let mut veneer_data_words = Vec::with_capacity(pending_links.len());
+            for link in pending_links {
+                veneer_data_words.push((link.veneer_offset / 4) as usize + 2);
             }
-
-            if is_adrp(word) {
-                return None;
-            }
-
-            let in_hot = index < split_words;
-            if let Some(delta_words) = decode_branch26(word) {
-                let target = checked_word_target(index, delta_words, words.len())?;
-                if trailing_nop_start < split_words
-                    && target >= trailing_nop_start
-                    && target < split_words
-                {
-                    return None;
-                }
-                let target_in_hot = target < split_words;
-                if in_hot != target_in_hot {
-                    fixups.push(SplitFixup {
-                        word_index: u32::try_from(index).ok()?,
-                        kind: SplitFixupKind::Branch26,
-                        hot_to_cold: in_hot,
-                    });
-                }
-            } else if let Some(delta_words) = decode_branch19(word) {
-                let target = checked_word_target(index, delta_words, words.len())?;
-                if trailing_nop_start < split_words
-                    && target >= trailing_nop_start
-                    && target < split_words
-                {
-                    return None;
-                }
-                let target_in_hot = target < split_words;
-                if in_hot != target_in_hot {
-                    fixups.push(SplitFixup {
-                        word_index: u32::try_from(index).ok()?,
-                        kind: SplitFixupKind::Branch19,
-                        hot_to_cold: in_hot,
-                    });
-                }
-            } else if let Some(delta_bytes) = decode_adr(word) {
-                let site_bytes = i64::try_from(index.checked_mul(4)?).ok()?;
-                let target_bytes = site_bytes.checked_add(delta_bytes)?;
-                let total_bytes = i64::try_from(words.len().checked_mul(4)?).ok()?;
-                if target_bytes < 0 || target_bytes >= total_bytes {
-                    return None;
-                }
-                let target_in_hot = (target_bytes as u64) < u64::from(epilogue_offset);
-                if in_hot != target_in_hot {
-                    fixups.push(SplitFixup {
-                        word_index: u32::try_from(index).ok()?,
-                        kind: SplitFixupKind::Adr,
-                        hot_to_cold: in_hot,
-                    });
-                }
-            } else if let Some(delta_words) = decode_tbz_tbnz(word) {
-                let target = checked_word_target(index, delta_words, words.len())?;
-                if trailing_nop_start < split_words
-                    && target >= trailing_nop_start
-                    && target < split_words
-                {
-                    return None;
-                }
-                let target_in_hot = target < split_words;
-                if in_hot != target_in_hot {
-                    return None;
-                }
-            } else if let Some(delta_words) = decode_ldr_literal(word) {
-                let target = checked_word_target(index, delta_words, words.len())?;
-                let target_in_hot = target < split_words;
-                if in_hot != target_in_hot {
-                    return None;
-                }
-            }
+            veneer_data_words.sort_unstable();
+            veneer_data_words.dedup();
+            scan_range_skipping_veneers(
+                words,
+                0,
+                hot_code_end,
+                true,
+                split_words,
+                epilogue_offset,
+                trailing_nop_start,
+                &veneer_data_words,
+                &mut fixups,
+            )?;
+            scan_range_skipping_veneers(
+                words,
+                split_words,
+                words.len(),
+                false,
+                split_words,
+                epilogue_offset,
+                trailing_nop_start,
+                &veneer_data_words,
+                &mut fixups,
+            )?;
         }
 
         Some(Self {
@@ -313,6 +309,145 @@ fn relocate_word(
             encode_adr(word, old.checked_add(delta_bytes)?)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_range(
+    words: &[u32],
+    range_start: usize,
+    range_end: usize,
+    in_hot: bool,
+    split_words: usize,
+    epilogue_offset: u32,
+    trailing_nop_start: usize,
+    fixups: &mut Vec<SplitFixup>,
+) -> Option<()> {
+    let total_len = words.len();
+    for (offset, &word) in words[range_start..range_end].iter().enumerate() {
+        if (PC_REL_OP0_MASK >> ((word >> 24) & 0x1F)) & 1 == 0 {
+            continue;
+        }
+        let index = range_start + offset;
+        if is_adrp(word) {
+            return None;
+        }
+        if let Some(delta_words) = decode_branch26(word) {
+            let target = checked_word_target(index, delta_words, total_len)?;
+            if trailing_nop_start < split_words
+                && target >= trailing_nop_start
+                && target < split_words
+            {
+                return None;
+            }
+            let target_in_hot = target < split_words;
+            if in_hot != target_in_hot {
+                fixups.push(SplitFixup {
+                    word_index: u32::try_from(index).ok()?,
+                    kind: SplitFixupKind::Branch26,
+                    hot_to_cold: in_hot,
+                });
+            }
+        } else if let Some(delta_words) = decode_branch19(word) {
+            let target = checked_word_target(index, delta_words, total_len)?;
+            if trailing_nop_start < split_words
+                && target >= trailing_nop_start
+                && target < split_words
+            {
+                return None;
+            }
+            let target_in_hot = target < split_words;
+            if in_hot != target_in_hot {
+                fixups.push(SplitFixup {
+                    word_index: u32::try_from(index).ok()?,
+                    kind: SplitFixupKind::Branch19,
+                    hot_to_cold: in_hot,
+                });
+            }
+        } else if let Some(delta_bytes) = decode_adr(word) {
+            let site_bytes = i64::try_from(index.checked_mul(4)?).ok()?;
+            let target_bytes = site_bytes.checked_add(delta_bytes)?;
+            let total_bytes = i64::try_from(total_len.checked_mul(4)?).ok()?;
+            if target_bytes < 0 || target_bytes >= total_bytes {
+                return None;
+            }
+            let target_in_hot = (target_bytes as u64) < u64::from(epilogue_offset);
+            if in_hot != target_in_hot {
+                fixups.push(SplitFixup {
+                    word_index: u32::try_from(index).ok()?,
+                    kind: SplitFixupKind::Adr,
+                    hot_to_cold: in_hot,
+                });
+            }
+        } else if let Some(delta_words) = decode_tbz_tbnz(word) {
+            let target = checked_word_target(index, delta_words, total_len)?;
+            if trailing_nop_start < split_words
+                && target >= trailing_nop_start
+                && target < split_words
+            {
+                return None;
+            }
+            let target_in_hot = target < split_words;
+            if in_hot != target_in_hot {
+                return None;
+            }
+        } else if let Some(delta_words) = decode_ldr_literal(word) {
+            let target = checked_word_target(index, delta_words, total_len)?;
+            let target_in_hot = target < split_words;
+            if in_hot != target_in_hot {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_range_skipping_veneers(
+    words: &[u32],
+    range_start: usize,
+    range_end: usize,
+    in_hot: bool,
+    split_words: usize,
+    epilogue_offset: u32,
+    trailing_nop_start: usize,
+    veneer_data_words: &[usize],
+    fixups: &mut Vec<SplitFixup>,
+) -> Option<()> {
+    let mut cursor = range_start;
+    for &data_word in veneer_data_words {
+        if data_word + 2 <= cursor {
+            continue;
+        }
+        if data_word >= range_end {
+            break;
+        }
+        if data_word > cursor {
+            scan_range(
+                words,
+                cursor,
+                data_word,
+                in_hot,
+                split_words,
+                epilogue_offset,
+                trailing_nop_start,
+                fixups,
+            )?;
+        }
+        cursor = cursor.max((data_word + 2).min(range_end));
+    }
+    if cursor < range_end {
+        scan_range(
+            words,
+            cursor,
+            range_end,
+            in_hot,
+            split_words,
+            epilogue_offset,
+            trailing_nop_start,
+            fixups,
+        )?;
+    }
+    Some(())
 }
 
 fn checked_word_target(index: usize, delta_words: i64, len: usize) -> Option<usize> {
@@ -508,5 +643,21 @@ mod tests {
         let mut hot = words[..split_words].to_vec();
         let mut cold = words[split_words..].to_vec();
         assert!(plan.apply(&mut hot, &mut cold, 1024));
+    }
+
+    #[test]
+    fn pc_rel_op0_mask_covers_all_pc_relative_decoders() {
+        for top in 0_u32..=255 {
+            let word = top << 24;
+            let matches_any = is_adrp(word)
+                || decode_branch26(word).is_some()
+                || decode_branch19(word).is_some()
+                || decode_adr(word).is_some()
+                || decode_tbz_tbnz(word).is_some()
+                || decode_ldr_literal(word).is_some();
+            if matches_any {
+                assert_ne!((PC_REL_OP0_MASK >> ((word >> 24) & 0x1F)) & 1, 0);
+            }
+        }
     }
 }

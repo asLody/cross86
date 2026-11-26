@@ -22,6 +22,7 @@ use runtime::memory::{ExecutableRange, MemoryPerms, SmcWriteAlias};
 use crate::{abi, hostcalls};
 
 const PROC_SELF_MAPS_MAX_BYTES: usize = 2 * 1024 * 1024;
+const THP_PMD_BYTES: u64 = 2 * 1024 * 1024;
 
 const MM_STAGE_SET_BRK: u64 = 1;
 const MM_STAGE_UNMAP_OVERLAPS: u64 = 2;
@@ -827,6 +828,7 @@ impl GuestMemoryMap {
             return Ok(brk.current);
         }
 
+        let prev_mapped_end = brk.mapped_end;
         let new_mapped_end = align_up(new_end, self.page_size)?;
         if new_mapped_end > brk.mapped_end {
             self.map_fixed_anonymous_range(
@@ -837,6 +839,7 @@ impl GuestMemoryMap {
                 Some("[brk]".to_owned()),
             )?;
             brk.mapped_end = new_mapped_end;
+            self.promote_brk_hugepages(brk.start, prev_mapped_end, new_mapped_end);
         } else if new_mapped_end < brk.mapped_end {
             self.unmap_range(new_mapped_end, brk.mapped_end - new_mapped_end)?;
             brk.mapped_end = new_mapped_end;
@@ -1168,6 +1171,7 @@ impl GuestMemoryMap {
         let span = self.claim_map_span(guest_start, guest_len)?;
 
         self.map_fixed_anonymous_range(span.start, span.len, perms, shared, name)?;
+        self.advise_hugepage_interior(span.start, span.len, perms, shared);
         self.finish_map_span(span)?;
         Ok(span.start)
     }
@@ -1195,6 +1199,7 @@ impl GuestMemoryMap {
             name,
             backing: RegionBacking::Managed,
         })?;
+        self.advise_hugepage_interior(span.start, span.len, perms, shared);
         self.finish_map_span(span)?;
         Ok(span.start)
     }
@@ -2522,22 +2527,131 @@ impl GuestMemoryMap {
         guest_len: u64,
         limit: u64,
     ) -> Result<u64, MemoryOpError> {
-        const THP_ALIGN_BYTES: u64 = 2 * 1024 * 1024;
         if self.guest_mode == GuestMode::X86_64
-            && guest_len >= THP_ALIGN_BYTES
-            && self.page_size < THP_ALIGN_BYTES
-            && THP_ALIGN_BYTES.is_multiple_of(self.page_size)
+            && guest_len >= THP_PMD_BYTES
+            && self.page_size < THP_PMD_BYTES
+            && THP_PMD_BYTES.is_multiple_of(self.page_size)
         {
             if let Ok(addr) = self.find_free_guest_range_aligned(
                 search_start,
                 guest_len,
                 limit,
-                THP_ALIGN_BYTES,
+                THP_PMD_BYTES,
             ) {
                 return Ok(addr);
             }
         }
         self.find_free_guest_range_aligned(search_start, guest_len, limit, self.page_size)
+    }
+
+    fn range_is_private_rw_anonymous(&self, start: u64, end: u64) -> bool {
+        let mut cursor = start;
+        if let Some((_, region)) = self.regions.range(..=cursor).next_back() {
+            if region.guest_end() > cursor {
+                if region.shared
+                    || region.fd.is_some()
+                    || !matches!(region.backing, RegionBacking::Managed)
+                    || region.perms != (MappingPerms::READ | MappingPerms::WRITE)
+                {
+                    return false;
+                }
+                cursor = region.guest_end();
+            }
+        }
+        while cursor < end {
+            let Some((_, region)) = self.regions.range(cursor..).next() else {
+                return false;
+            };
+            if region.guest_start != cursor
+                || region.shared
+                || region.fd.is_some()
+                || !matches!(region.backing, RegionBacking::Managed)
+                || region.perms != (MappingPerms::READ | MappingPerms::WRITE)
+            {
+                return false;
+            }
+            cursor = region.guest_end();
+        }
+        true
+    }
+
+    fn advise_hugepage_interior(
+        &self,
+        guest_start: u64,
+        guest_len: u64,
+        perms: MappingPerms,
+        shared: bool,
+    ) {
+        if shared
+            || self.guest_mode != GuestMode::X86_64
+            || guest_len < THP_PMD_BYTES
+            || self.page_size >= THP_PMD_BYTES
+            || !THP_PMD_BYTES.is_multiple_of(self.page_size)
+            || perms != (MappingPerms::READ | MappingPerms::WRITE)
+        {
+            return;
+        }
+        let Ok(aligned_start) = align_up(guest_start, THP_PMD_BYTES) else {
+            return;
+        };
+        let aligned_end = guest_start.saturating_add(guest_len) & !(THP_PMD_BYTES - 1);
+        if aligned_end <= aligned_start {
+            return;
+        }
+        let len = aligned_end - aligned_start;
+        let Ok(host_addr) = self.guest_to_host_range(aligned_start, len) else {
+            return;
+        };
+        let Ok(host_len) = usize::try_from(len) else {
+            return;
+        };
+        let _ = hostcalls::madvise(
+            host_addr as *mut core::ffi::c_void,
+            host_len,
+            abi::MADV_HUGEPAGE,
+        );
+    }
+
+    fn promote_brk_hugepages(&self, brk_start: u64, prev_mapped_end: u64, new_mapped_end: u64) {
+        if self.guest_mode != GuestMode::X86_64
+            || self.page_size >= THP_PMD_BYTES
+            || !THP_PMD_BYTES.is_multiple_of(self.page_size)
+        {
+            return;
+        }
+        let Ok(min_pmd) = align_up(brk_start, THP_PMD_BYTES) else {
+            return;
+        };
+        let new_pmd_end = new_mapped_end & !(THP_PMD_BYTES - 1);
+        if new_pmd_end <= min_pmd {
+            return;
+        }
+        let prev_pmd_end = (prev_mapped_end & !(THP_PMD_BYTES - 1)).max(min_pmd);
+        if new_pmd_end <= prev_pmd_end {
+            return;
+        }
+        if !self.range_is_private_rw_anonymous(prev_pmd_end, new_pmd_end) {
+            return;
+        }
+        let len = new_pmd_end - prev_pmd_end;
+        let Ok(host_addr) = self.guest_to_host_range(prev_pmd_end, len) else {
+            return;
+        };
+        let Ok(host_len) = usize::try_from(len) else {
+            return;
+        };
+        let _ = hostcalls::madvise(
+            host_addr as *mut core::ffi::c_void,
+            host_len,
+            abi::MADV_HUGEPAGE,
+        );
+        if prev_mapped_end > prev_pmd_end {
+            let _ = hostcalls::madvise(
+                host_addr as *mut core::ffi::c_void,
+                THP_PMD_BYTES as usize,
+                abi::MADV_COLLAPSE,
+            );
+        }
     }
 
     fn find_free_guest_range_aligned(
