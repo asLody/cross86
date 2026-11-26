@@ -16,6 +16,7 @@ use crate::ret_cache::ReturnTargetCache;
 use crate::smc::{PendingCodeWrite, SmcTracker};
 use crate::sync::SpinMutex;
 use core::fmt;
+use core::sync::atomic::AtomicBool;
 
 mod compile;
 mod config;
@@ -229,6 +230,7 @@ pub struct Engine<B, F> {
     config: EngineConfig,
     smc_tracker: Option<SpinMutex<SmcTracker>>,
     reusable_code: SpinMutex<reusable_code::ReusableCode>,
+    reusable_code_non_empty: AtomicBool,
     ret_caches: SpinMutex<Vec<Weak<ReturnTargetCache>>>,
     callret_stacks: SpinMutex<Vec<CallRetStackHandle>>,
     helpers: HelperTable,
@@ -276,6 +278,7 @@ impl<B, F> Engine<B, F> {
             config,
             smc_tracker,
             reusable_code: SpinMutex::new(reusable_code::ReusableCode::default()),
+            reusable_code_non_empty: AtomicBool::new(false),
             ret_caches: SpinMutex::new(Vec::new()),
             callret_stacks: SpinMutex::new(Vec::new()),
             helpers: HelperTable::default(),
@@ -591,19 +594,19 @@ where
                             crate::backend::CodeValidation::None
                         }
                     });
-            self.reuse_smc_code(key, code_validation);
-
-            let (cached_entry, cache_stamp) = match strategy {
-                ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
-                ResolveStrategy::DirectLinkTarget => {
-                    self.cache.lookup_direct_link_target_stamped(key)
+            if self.reuse_smc_code(key, code_validation) {
+                let (cached_entry, cache_stamp) = match strategy {
+                    ResolveStrategy::ExactResume => self.cache.lookup_stamped(key),
+                    ResolveStrategy::DirectLinkTarget => {
+                        self.cache.lookup_direct_link_target_stamped(key)
+                    }
+                };
+                if self.cache.generation() != cache_generation {
+                    continue;
                 }
-            };
-            if self.cache.generation() != cache_generation {
-                continue;
-            }
-            if let Some(entry) = cached_entry {
-                return Ok(ResolvedBlock::cached(entry, cache_stamp));
+                if let Some(entry) = cached_entry {
+                    return Ok(ResolvedBlock::cached(entry, cache_stamp));
+                }
             }
             let track_large_executable = self.config.large_executable_entry_budget
                 && self.frontend.supplies_static_executable_ranges();

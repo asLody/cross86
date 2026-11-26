@@ -71,7 +71,7 @@ pub(super) fn visit_inputs(
                     .get(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
                 let value = if matches!(record.ty(), Type::I32 | Type::Address32) {
-                    read_view(superblock, value)?
+                    read_view_for_record(superblock, value, *record)?
                 } else {
                     value
                 };
@@ -83,7 +83,7 @@ pub(super) fn visit_inputs(
                     .get(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
                 let value = if matches!(record.ty(), Type::I32 | Type::Address32) {
-                    read_view(superblock, value)?
+                    read_view_for_record(superblock, value, *record)?
                 } else {
                     value
                 };
@@ -425,6 +425,15 @@ pub(super) fn read_view(superblock: &SuperBlock, value: ValueId) -> Result<Value
     if !matches!(record.ty(), Type::I32 | Type::Address32) {
         return Ok(value);
     }
+    read_view_for_record(superblock, value, *record)
+}
+
+#[inline]
+fn read_view_for_record(
+    superblock: &SuperBlock,
+    value: ValueId,
+    record: aarch64_ir::Value,
+) -> Result<ValueId, CompileError> {
     let ValueDef::Instruction { inst, result: 0 } = record.definition() else {
         return Ok(value);
     };

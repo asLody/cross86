@@ -278,6 +278,7 @@ fn scan_block<const REVISIT: bool>(
             continue;
         }
 
+        let mut current = instruction;
         if unused_write {
             if removable_flags && result_is_dead {
                 superblock.remove_instruction(inst);
@@ -296,12 +297,13 @@ fn scan_block<const REVISIT: bool>(
                 ) {
                     superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
                 }
+                current = superblock.instructions[inst];
             }
         } else if results_are_unused == Some(true) {
             discard_flag_result(superblock, inst, instruction);
+            current = superblock.instructions[inst];
         }
 
-        let current = superblock.instructions[inst];
         if (current.opcode() == Opcode::TestNz
             && required
                 .intersect(FlagMask::SF.union(FlagMask::CF))
@@ -309,9 +311,9 @@ fn scan_block<const REVISIT: bool>(
             || (REVISIT && current.opcode() == Opcode::TestZ)
         {
             rewrite_narrow_test(superblock, &range, index, inst, current);
+            current = superblock.instructions[inst];
         }
 
-        let current = superblock.instructions[inst];
         *has_parity |= current.opcode() == Opcode::Parity;
 
         if matches!(

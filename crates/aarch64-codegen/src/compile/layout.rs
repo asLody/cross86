@@ -136,6 +136,7 @@ impl Layout {
         block_ranges.resize(block_count, (0, 0));
         let mut block_has_fault = pool.take_bytes();
         block_has_fault.resize(block_count, 0);
+        let mut any_fault = false;
         for &block in &blocks {
             let start =
                 u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
@@ -146,6 +147,7 @@ impl Layout {
             for (offset, instruction) in block_instructions.iter().enumerate() {
                 let inst =
                     InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
+                let props = instruction.properties();
                 let keep = match instruction.opcode() {
                     opcode if is_tombstone(opcode) => false,
                     Opcode::Immediate => reusable_immediate(
@@ -156,47 +158,51 @@ impl Layout {
                         mem_idx_bloom,
                         has_signed_mul_rflags,
                     ),
-                    _ if instruction.properties().contains(OpProperties::PURE) => superblock
-                        .result_ids(inst)
-                        .is_some_and(|mut results| {
-                            results.any(|value| uses[representatives[value.index()].index()] != 0)
-                        }),
+                    _ if props.contains(OpProperties::PURE) => {
+                        let result_start = instruction.result_start() as usize;
+                        let result_count = usize::from(instruction.result_count());
+                        (0..result_count).any(|r| uses[representatives[result_start + r].index()] != 0)
+                    }
                     _ => true,
                 };
                 if keep {
                     instructions.push(inst);
-                    has_fault |= instruction.properties().contains(OpProperties::MAY_FAULT);
+                    has_fault |= props.contains(OpProperties::MAY_FAULT);
                 }
             }
             let end = u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
             block_ranges[block.index()] = (start, end);
             block_has_fault[block.index()] = u8::from(has_fault);
+            any_fault |= has_fault;
         }
 
         let mut pending_source_faults = pool.take_bytes();
         pending_source_faults.resize(instructions.len(), 0);
-        for &block in &blocks {
-            if block_has_fault[block.index()] == 0 {
-                continue;
-            }
-            let &(start, end) = block_ranges
-                .get(block.index())
-                .ok_or(CompileError::InvalidBlock(block))?;
-            let mut next_source = None;
-            let mut pending_fault = false;
-            for position in (start as usize..end as usize).rev() {
-                let inst = instructions[position];
-                let instruction = superblock
-                    .instruction(inst)
-                    .ok_or(CompileError::InvalidInstruction(inst))?;
-                let source = instruction.source();
-                if source.is_none() || source != next_source {
-                    pending_fault = false;
+        if any_fault {
+            for &block in &blocks {
+                if block_has_fault[block.index()] == 0 {
+                    continue;
                 }
-                pending_source_faults[position] = u8::from(pending_fault);
-                pending_fault |=
-                    source.is_some() && instruction.properties().contains(OpProperties::MAY_FAULT);
-                next_source = source;
+                let &(start, end) = block_ranges
+                    .get(block.index())
+                    .ok_or(CompileError::InvalidBlock(block))?;
+                let (first, block_instructions) = superblock
+                    .block_instruction_slice(block)
+                    .ok_or(CompileError::InvalidBlock(block))?;
+                let mut next_source = None;
+                let mut pending_fault = false;
+                for position in (start as usize..end as usize).rev() {
+                    let inst = instructions[position];
+                    let instruction = &block_instructions[inst.index() - first];
+                    let source = instruction.source();
+                    if source.is_none() || source != next_source {
+                        pending_fault = false;
+                    }
+                    pending_source_faults[position] = u8::from(pending_fault);
+                    pending_fault |=
+                        source.is_some() && instruction.properties().contains(OpProperties::MAY_FAULT);
+                    next_source = source;
+                }
             }
         }
         pool.give_bytes(block_has_fault);

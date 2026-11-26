@@ -570,7 +570,7 @@ impl Instruction {
     }
 
     #[must_use]
-    pub(crate) const fn result_start(self) -> u32 {
+    pub const fn result_start(self) -> u32 {
         self.result_start
     }
 
@@ -1137,7 +1137,9 @@ impl SuperBlock {
     #[inline]
     pub(crate) fn update_source_recovery_uses<const RETAIN: bool>(&mut self, source: SourceId) {
         let source_index = source.index();
-        if let Some(flags) = self.recoveries.get(source_index).copied().flatten() {
+        if let Some(flags) = self.recoveries.get(source_index).copied().flatten()
+            && !matches!(flags.recipe(), crate::RecoveryFlags::Native { .. })
+        {
             for value in flags.values().into_iter().flatten() {
                 if RETAIN {
                     self.retain_value(value);
@@ -1146,11 +1148,12 @@ impl SuperBlock {
                 }
             }
         }
-        if let Some((start, end)) = self
-            .recovery_ranges
-            .get(source_index)
-            .copied()
-            .and_then(RecoveryRange::indices)
+        if !self.recovery_values.is_empty()
+            && let Some((start, end)) = self
+                .recovery_ranges
+                .get(source_index)
+                .copied()
+                .and_then(RecoveryRange::indices)
             && end <= self.recovery_values.len()
         {
             for index in start..end {

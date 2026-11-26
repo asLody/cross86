@@ -87,11 +87,9 @@ impl OperandInfo {
                     .instruction(inst)
                     .ok_or(CompileError::InvalidInstruction(inst))?;
                 let result_count = instruction.result_count();
+                let result_start = instruction.result_start() as usize;
                 for result in 0..result_count {
-                    let value = superblock
-                        .result_id(inst, u16::from(result))
-                        .ok_or(CompileError::InvalidInstruction(inst))?;
-                    let value = representatives[value.index()];
+                    let value = representatives[result_start + usize::from(result)];
                     info.first_next[value.index()] = value_state[value.index()].1;
                 }
                 let mut operands =
@@ -138,9 +136,7 @@ impl OperandInfo {
                     operands.push(input.value, role);
                 }
                 let (input_start, input_end) = operands.finish();
-                if input_end > info.next.len() {
-                    info.next.resize(input_end, 0);
-                }
+                debug_assert!(input_end <= info.next.len());
                 for input in (input_start..input_end).rev() {
                     let operand = info.allocations[input];
                     let value = operand.value();
@@ -181,12 +177,12 @@ impl OperandInfo {
                     }
                 }
                 for result in 0..result_count {
-                    let value = superblock
-                        .result_id(inst, u16::from(result))
-                        .ok_or(CompileError::InvalidInstruction(inst))?;
-                    let Some(preferred) = info.preferences[value.index()] else {
+                    let value_index = result_start + usize::from(result);
+                    let Some(preferred) = info.preferences[value_index] else {
                         continue;
                     };
+                    let value = ValueId::from_index(value_index)
+                        .ok_or(CompileError::InvalidInstruction(inst))?;
                     let inherited =
                         inherited_preference
                             .take()

@@ -241,6 +241,10 @@ pub(super) struct ReusableCode {
 }
 
 impl ReusableCode {
+    pub(super) fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
     fn start_key(unit: &ReusableUnit) -> CacheKey {
         CacheKey {
             guest_rip: unit.cached.unit.guest_start(),

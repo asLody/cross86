@@ -557,22 +557,21 @@ impl<C: AllocClass> RegisterFile<C> {
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Option<ValueId> {
-        let (def_inst, def_instruction, result) = if state
-            .superblock
-            .result_id(inst, u16::from(result_index))
-            == Some(active.value)
-        {
-            (inst, instruction, result_index)
-        } else {
-            let ValueDef::Instruction { inst, result } =
-                state.superblock.value(active.value)?.definition()
-            else {
-                return None;
+        let (def_inst, def_instruction, result) =
+            if instruction.result_start() as usize + usize::from(result_index)
+                == active.value.index()
+            {
+                (inst, instruction, result_index)
+            } else {
+                let ValueDef::Instruction { inst, result } =
+                    state.superblock.value(active.value)?.definition()
+                else {
+                    return None;
+                };
+                let result = u8::try_from(result).ok()?;
+                let instruction = *state.superblock.instruction(inst)?;
+                (inst, instruction, result)
             };
-            let result = u8::try_from(result).ok()?;
-            let instruction = *state.superblock.instruction(inst)?;
-            (inst, instruction, result)
-        };
         let operand = def_instruction.opcode().coalesced_operand(result).or_else(|| {
             matches!(
                 def_instruction.opcode(),
@@ -613,7 +612,14 @@ impl<C: AllocClass> RegisterFile<C> {
             && self.live_in[index].is_none()
     }
 
+    #[inline(always)]
     fn register_is_free_for(&self, register: Register<C>, value: ValueId) -> bool {
+        if self.allocatable.contains(register)
+            && !self.occupied.contains(register)
+            && !self.static_occupied.contains(register)
+        {
+            return true;
+        }
         let index = register.index() as usize;
         self.assigned[index].is_none()
             && self.static_values[index].is_none()

@@ -6,6 +6,7 @@ use crate::cache::{CacheKey, CachedUnit};
 use crate::engine::Engine;
 use crate::telemetry::Cross86Telemetry;
 use alloc::{vec, vec::Vec};
+use core::sync::atomic::Ordering;
 
 impl<B, F> Engine<B, F>
 where
@@ -38,7 +39,11 @@ where
 
     #[inline]
     pub fn invalidate_all(&self) -> usize {
-        self.reusable_code.lock().clear();
+        if self.reusable_code_non_empty.load(Ordering::Acquire) {
+            let mut reusable = self.reusable_code.lock();
+            reusable.clear();
+            self.reusable_code_non_empty.store(false, Ordering::Release);
+        }
         self.clear_ret_caches();
         let removed = self.cache.invalidate_all_with(|unit| {
             self.retire_cached_unit(&unit);
@@ -54,9 +59,12 @@ where
 
     #[inline]
     pub fn invalidate_guest_range(&self, start: u64, end: u64) -> usize {
-        self.reusable_code
-            .lock()
-            .discard(&[GuestRange { start, end }]);
+        if self.reusable_code_non_empty.load(Ordering::Acquire) {
+            let mut reusable = self.reusable_code.lock();
+            reusable.discard(&[GuestRange { start, end }]);
+            self.reusable_code_non_empty
+                .store(!reusable.is_empty(), Ordering::Release);
+        }
         let removed = self.cache.invalidate_guest_range_with(start, end, |unit| {
             self.retire_cached_unit(&unit);
         });
@@ -78,7 +86,12 @@ where
     /// unchanged and can safely reuse their host code after validation.
     pub fn invalidate_guest_range_reusable(&self, start: u64, end: u64) -> usize {
         let range = GuestRange { start, end };
-        self.reusable_code.lock().discard(&[range]);
+        if self.reusable_code_non_empty.load(Ordering::Acquire) {
+            let mut reusable = self.reusable_code.lock();
+            reusable.discard(&[range]);
+            self.reusable_code_non_empty
+                .store(!reusable.is_empty(), Ordering::Release);
+        }
         let (retired, images) = self.cache.detach_selected_guest_ranges(
             || vec![range],
             |unit| self.detach_cached_unit(unit),
@@ -99,12 +112,16 @@ where
             tracker.lock().forget_code_range(start, end);
         }
         let removed = retired.len();
-        let mut reusable = self.reusable_code.lock();
-        for (unit, image) in retired.into_iter().zip(images) {
-            self.finish_retired_unit(&unit);
-            if let Some(image) = image {
-                reusable.remember(unit, image);
+        if !retired.is_empty() {
+            let mut reusable = self.reusable_code.lock();
+            for (unit, image) in retired.into_iter().zip(images) {
+                self.finish_retired_unit(&unit);
+                if let Some(image) = image {
+                    reusable.remember(unit, image);
+                }
             }
+            self.reusable_code_non_empty
+                .store(!reusable.is_empty(), Ordering::Release);
         }
         Cross86Telemetry.increment(&Cross86Telemetry.range_invalidate_requests);
         Cross86Telemetry.add(&Cross86Telemetry.range_invalidate_removed, removed);
@@ -177,7 +194,9 @@ where
         for (unit, image) in retired.into_iter().zip(images) {
             self.finish_retired_unit(&unit);
             if let Some(image) = image {
-                self.reusable_code.lock().remember(unit, image);
+                let mut reusable = self.reusable_code.lock();
+                reusable.remember(unit, image);
+                self.reusable_code_non_empty.store(true, Ordering::Release);
             }
         }
         handled.then_some(SmcFaultResult {
@@ -185,13 +204,19 @@ where
         })
     }
 
-    pub(super) fn reuse_smc_code(&self, key: CacheKey, validation: CodeValidation) {
-        let cached = self
-            .reusable_code
-            .lock()
-            .take_current(key, &self.frontend, validation);
+    pub(super) fn reuse_smc_code(&self, key: CacheKey, validation: CodeValidation) -> bool {
+        if !self.reusable_code_non_empty.load(Ordering::Acquire) {
+            return false;
+        }
+        let cached = {
+            let mut reusable = self.reusable_code.lock();
+            let cached = reusable.take_current(key, &self.frontend, validation);
+            self.reusable_code_non_empty
+                .store(!reusable.is_empty(), Ordering::Release);
+            cached
+        };
         let Some(cached) = cached else {
-            return;
+            return false;
         };
         Cross86Telemetry.increment(&Cross86Telemetry.smc_reused);
         let primary = cached.unit.primary_block();
@@ -210,6 +235,7 @@ where
                 }
             },
         );
+        true
     }
 
     pub(super) fn handle_code_mismatch(&self, guest_rip: u64) -> bool {
@@ -239,7 +265,9 @@ where
             let image = unit.unit.code_version().map(CodeImage::from_version);
             self.finish_retired_unit(&unit);
             if let Some(image) = image {
-                self.reusable_code.lock().remember(unit, image);
+                let mut reusable = self.reusable_code.lock();
+                reusable.remember(unit, image);
+                self.reusable_code_non_empty.store(true, Ordering::Release);
             }
         }
         true

@@ -69,6 +69,20 @@ impl PackedLocation {
             _ => unreachable!(),
         }
     }
+
+    #[inline(always)]
+    fn physical_register(self) -> Option<PhysicalRegister> {
+        match self.0 & 3 {
+            1 => Some(PhysicalRegister((self.0 >> 2) as u8 + 1)),
+            2 => Some(PhysicalRegister((self.0 >> 2) as u8 + 33)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn is_spill(self) -> bool {
+        self.0 & 3 == 3
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1224,22 +1238,19 @@ impl<'a> BlockAllocator<'a> {
             for index in input_start..input_end {
                 let allocation = self.state.allocated_operands[index];
                 let value = allocation.value();
-                let location = self.state.current_locations[value.index()].get();
-                let register = if allocation.is_recovery()
-                    && matches!(location, Some(Location::Spill(_)))
+                let packed = self.state.current_locations[value.index()];
+                let register = if let Some(register) = packed.physical_register() {
+                    register
+                } else if (allocation.is_recovery() && packed.is_spill())
+                    || is_immediate(self.superblock, value)
                 {
                     PhysicalRegister::NONE
                 } else {
-                    location
-                        .and_then(PhysicalRegister::new)
-                        .or_else(|| {
-                            is_immediate(self.superblock, value).then_some(PhysicalRegister::NONE)
-                        })
-                        .ok_or(CompileError::Allocation(AllocationError::InputPressure {
-                            inst,
-                            value,
-                            recovery: allocation.is_recovery(),
-                        }))?
+                    return Err(CompileError::Allocation(AllocationError::InputPressure {
+                        inst,
+                        value,
+                        recovery: allocation.is_recovery(),
+                    }));
                 };
                 self.state.allocated_operands[index].assign(register);
                 releases_late |= allocation.releases_late();
@@ -1256,10 +1267,9 @@ impl<'a> BlockAllocator<'a> {
                 self.gprs.verify(&self.state);
                 self.vectors.verify(&self.state);
             }
+            let result_start = instruction.result_start() as usize;
             for result in 0..instruction.result_count() {
-                let value = self
-                    .superblock
-                    .result_id(inst, u16::from(result))
+                let value = ValueId::from_index(result_start + usize::from(result))
                     .ok_or(CompileError::InvalidInstruction(inst))?;
                 self.allocate_value(value, inst, instruction, result)?;
                 self.state.record_result(value);
