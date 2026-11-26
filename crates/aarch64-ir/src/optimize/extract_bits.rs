@@ -45,7 +45,12 @@ fn match_extract(
     let bits = u8::try_from(mask.count_ones()).ok()?;
     let shifted = low_bits_input(superblock, shifted, bits)?;
     let (shift_inst, result) = superblock.defining_instruction(shifted)?;
-    if result != 0 || superblock.instruction(shift_inst)?.opcode() != Opcode::ShiftRight {
+    if result != 0
+        || !matches!(
+            superblock.instruction(shift_inst)?.opcode(),
+            Opcode::ShiftRight | Opcode::ShiftRightSigned
+        )
+    {
         return None;
     }
     let [input, count] = superblock.operands(shift_inst)? else {

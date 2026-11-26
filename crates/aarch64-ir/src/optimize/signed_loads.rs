@@ -1,6 +1,6 @@
 use crate::{
-    ArenaId, InstId, MemoryOffset, MemoryOperand, MemoryOrder, Opcode, SuperBlock, Type, ValueDef,
-    ValueId,
+    ArenaId, InstId, MemoryOffset, MemoryOperand, MemoryOrder, Opcode, Shift, ShiftType,
+    SuperBlock, Type, ValueDef, ValueId,
 };
 
 const SIGNED_OFFSET_WINDOW: usize = 24;
@@ -16,6 +16,11 @@ pub(super) fn combine(superblock: &mut SuperBlock) {
             }
             Opcode::LoadMem | Opcode::LoadSignedMem | Opcode::StoreMem if has_signed32_extend => {
                 fold_signed_register_offset(superblock, index, instruction);
+            }
+            Opcode::Add | Opcode::Sub | Opcode::AddShift | Opcode::SubShift
+                if has_signed32_extend =>
+            {
+                fold_signed_add_sub(superblock, index);
             }
             _ => {}
         }
@@ -199,6 +204,87 @@ fn signed32_extend_source(
         return None;
     }
     Some((ext_inst, resolved, src))
+}
+
+pub(super) fn fold_signed_add_sub(superblock: &mut SuperBlock, index: usize) {
+    let Some(inst) = InstId::from_index(index) else {
+        return;
+    };
+    let Some(instruction) = superblock.instruction(inst).copied() else {
+        return;
+    };
+    let (fused_opcode, shift, commutative) = match instruction.opcode() {
+        Opcode::Add => (Opcode::AddSigned32, 0_u64, true),
+        Opcode::Sub => (Opcode::SubSigned32, 0_u64, false),
+        Opcode::AddShift => {
+            let Some(shift) = Shift::decode(instruction.aux()) else {
+                return;
+            };
+            if shift.ty() != ShiftType::Lsl || shift.amount() > 4 {
+                return;
+            }
+            (Opcode::AddSigned32, u64::from(shift.amount()), false)
+        }
+        Opcode::SubShift => {
+            let Some(shift) = Shift::decode(instruction.aux()) else {
+                return;
+            };
+            if shift.ty() != ShiftType::Lsl || shift.amount() > 4 {
+                return;
+            }
+            (Opcode::SubSigned32, u64::from(shift.amount()), false)
+        }
+        _ => return,
+    };
+    let Some(result) = superblock.result_id(inst, 0) else {
+        return;
+    };
+    if superblock.value(result).map(|value| value.ty()) != Some(Type::I64) {
+        return;
+    }
+    let Some([lhs, rhs]) = superblock.operands(inst) else {
+        return;
+    };
+    let (lhs, rhs) = (*lhs, *rhs);
+    let (swap, base, ext_inst, ext_result, src) =
+        if let Some((ext_inst, ext_result, src)) = signed32_extend_source(superblock, rhs) {
+            (false, lhs, ext_inst, ext_result, src)
+        } else if commutative
+            && let Some((ext_inst, ext_result, src)) = signed32_extend_source(superblock, lhs)
+        {
+            (true, rhs, ext_inst, ext_result, src)
+        } else {
+            return;
+        };
+    if let Some(imm) = superblock.immediate_value(base) {
+        if imm == 0 {
+            return;
+        }
+        if shift == 0 {
+            let mag = (imm as i64).unsigned_abs();
+            if mag <= 0xfff || ((mag & 0xfff) == 0 && (mag >> 12) <= 0xfff) {
+                return;
+            }
+        }
+    }
+    if superblock.use_count(ext_result) != Some(1) {
+        return;
+    }
+    if swap {
+        if !superblock.replace_operand(inst, 0, base) {
+            return;
+        }
+        if !superblock.replace_operand(inst, 1, src) {
+            let _ = superblock.replace_operand(inst, 0, lhs);
+            return;
+        }
+    } else if !superblock.replace_operand(inst, 1, src) {
+        return;
+    }
+    superblock.instructions[inst].replace_opcode(fused_opcode, shift);
+    if superblock.use_count(ext_result) == Some(0) {
+        superblock.remove_instruction(ext_inst);
+    }
 }
 
 #[cfg(test)]
@@ -397,5 +483,39 @@ mod tests {
             MemoryOffset::Register { scaled: true }
         );
         assert_eq!(ir.instruction(ext_inst).unwrap().opcode(), Opcode::Nop);
+    }
+
+    #[test]
+    fn folds_single_use_sign_extend_into_add_and_add_shift() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let base = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap();
+        let idx64 = block
+            .read_state(source, Type::I64, StateSlot::Gpr(1))
+            .unwrap();
+        let idx = block.truncate(source, idx64, Type::I32).unwrap();
+        let ext = block.sign_extend(source, idx, Type::I64).unwrap();
+        let shift = Shift::new(ShiftType::Lsl, 2).unwrap();
+        let addr = block
+            .add_shift(source, base, ext, Type::I64, shift)
+            .unwrap();
+        block.write_state(source, addr, StateSlot::Gpr(2)).unwrap();
+        block
+            .exit(Some(source), ExitReason::Return, ExitTarget::None)
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        let (ext_inst, _) = ir.defining_instruction(ext).unwrap();
+        let (addr_inst, _) = ir.defining_instruction(addr).unwrap();
+        crate::optimize(&mut ir, false);
+        assert_eq!(ir.instruction(ext_inst).unwrap().opcode(), Opcode::Nop);
+        assert_eq!(
+            ir.instruction(addr_inst).unwrap().opcode(),
+            Opcode::AddSigned32
+        );
+        assert_eq!(ir.instruction(addr_inst).unwrap().aux(), 2);
+        assert_eq!(ir.operands(addr_inst).unwrap(), &[base, idx]);
     }
 }

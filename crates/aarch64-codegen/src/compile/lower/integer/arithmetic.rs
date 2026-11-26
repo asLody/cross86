@@ -1,4 +1,4 @@
-use aarch64_asm::jit;
+use aarch64_asm::{enc, jit};
 use aarch64_ir::{Opcode, Type, ValueId};
 
 use crate::compile::selection::narrow_nzcv_input;
@@ -871,6 +871,69 @@ impl LowerCtx<'_, '_, '_> {
             rhs,
             shift,
         )?;
+        self.finish(dst, spill)
+    }
+
+    pub(in crate::compile::lower) fn extended_signed32(
+        &mut self,
+        result: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        subtract: bool,
+    ) -> Result<(), CompileError> {
+        let shift = u32::try_from(self.aux())
+            .ok()
+            .filter(|&shift| shift <= 4)
+            .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let (dst, spill) = self.output(result)?;
+        let lhs = self.input(lhs, Width::X64)?;
+        let rhs = self.input(rhs, Width::W32)?;
+        let word = if subtract {
+            enc::sub_ext(
+                1,
+                dst.index().into(),
+                lhs.index().into(),
+                rhs.index().into(),
+                6,
+                shift,
+            )
+        } else {
+            enc::add_ext(
+                1,
+                dst.index().into(),
+                lhs.index().into(),
+                rhs.index().into(),
+                6,
+                shift,
+            )
+        };
+        self.emitter.writer.emit_word(word)?;
+        self.finish(dst, spill)
+    }
+
+    pub(in crate::compile::lower) fn abs(
+        &mut self,
+        result: ValueId,
+        input: ValueId,
+        from_nzcv: bool,
+    ) -> Result<(), CompileError> {
+        let ty = self.value_type(result)?;
+        let width = width(ty)?;
+        let (dst, spill) = self.output(result)?;
+        let src = self.input(input, width)?;
+        if !from_nzcv {
+            match width {
+                Width::W32 => jit!(self.writer(); cmp W(src.index()), #0)?,
+                Width::X64 => jit!(self.writer(); cmp X(src.index()), #0)?,
+            }
+        }
+        self.emitter.writer.emit_word(enc::csneg(
+            width.sf(),
+            dst.index().into(),
+            src.index().into(),
+            src.index().into(),
+            Cond::Pl as u32,
+        ))?;
         self.finish(dst, spill)
     }
 

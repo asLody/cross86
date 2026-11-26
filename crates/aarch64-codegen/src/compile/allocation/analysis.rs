@@ -544,23 +544,31 @@ fn nearby_rmw_flag_value(
         Opcode::StorePf => false,
         _ => return None,
     };
-    let value = superblock
-        .operands(store)?
-        .first()
-        .map(|value| representatives[value.index()])?;
+    let (input_start, input_end) = ranges[block_start + store_index].indices();
+    let value = allocations[input_start..input_end]
+        .iter()
+        .find(|operand| !operand.is_recovery())
+        .map(|operand| operand.value())
+        .or_else(|| {
+            superblock
+                .operands(store)
+                .and_then(|operands| operands.first())
+                .map(|value| representatives[value.index()])
+        })?;
     let ValueDef::Instruction {
         inst: definition, ..
     } = superblock.value(value)?.definition()
     else {
         return None;
     };
-    let window_start = store_index.saturating_sub(4);
+    let window_start = store_index.saturating_sub(6);
     let definition_index = window_start
         + instructions[window_start..store_index]
             .iter()
             .position(|&inst| inst == definition)?;
     let definition_opcode = superblock.instruction(definition)?.opcode();
-    if (stores_af && definition_opcode != Opcode::LoadMem)
+    let pure_af = stores_af && matches!(definition_opcode, Opcode::Xor | Opcode::Not);
+    if (stores_af && definition_opcode != Opcode::LoadMem && !pure_af)
         || (!stores_af
             && !matches!(
                 definition_opcode,
@@ -570,11 +578,17 @@ fn nearby_rmw_flag_value(
         return None;
     }
     let source = store_record.source()?;
+    let store_opcode = store_record.opcode();
     if !instructions[definition_index..=store_index]
         .iter()
-        .all(|&inst| {
+        .enumerate()
+        .all(|(offset, &inst)| {
+            let is_store = definition_index + offset == store_index;
             superblock.instruction(inst).is_some_and(|record| {
-                record.source() == Some(source) && rmw_flag_opcode(record.opcode())
+                record.source() == Some(source)
+                    && rmw_flag_opcode(record.opcode())
+                    && (is_store || record.opcode() != store_opcode)
+                    && (!pure_af || !record.properties().contains(OpProperties::MAY_FAULT))
             })
         })
     {
@@ -593,7 +607,6 @@ fn nearby_rmw_flag_value(
                 .any(|input| representatives[input.index()] == value)
         })
     } else {
-        let (input_start, input_end) = ranges[block_start + store_index].indices();
         allocations[input_start..input_end]
             .iter()
             .enumerate()
@@ -607,11 +620,18 @@ const fn rmw_flag_opcode(opcode: Opcode) -> bool {
         opcode,
         Opcode::Nop
             | Opcode::Immediate
+            | Opcode::Truncate
             | Opcode::LoadMem
             | Opcode::StoreMem
+            | Opcode::Xor
+            | Opcode::Not
+            | Opcode::Add
+            | Opcode::Sub
             | Opcode::AddWithFlags
             | Opcode::SubWithFlags
             | Opcode::AndWithFlags
+            | Opcode::AddNzcv
+            | Opcode::SubNzcv
             | Opcode::StoreAf
             | Opcode::StorePf
     )

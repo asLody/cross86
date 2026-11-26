@@ -529,6 +529,9 @@ impl Instruction {
             if matches!(self.opcode, Opcode::UnsignedDivideWide) && (self.aux & 1) != 0 {
                 return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
             }
+            if matches!(self.opcode, Opcode::Abs) && self.aux != 0 {
+                return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
+            }
         } else if matches!(self.opcode, Opcode::VectorBinary)
             && let Some(operation) = VectorBinaryOp::decode(self.aux)
             && operation.kind().is_commutative()
@@ -790,6 +793,10 @@ impl Value {
 
     pub(crate) fn mark_state_bound(&mut self) {
         self.metadata |= Self::STATE_BOUND;
+    }
+
+    pub(crate) fn mark_immediate(&mut self) {
+        self.metadata = (self.metadata & !Self::OPCODE_FLAGS) | Self::IMMEDIATE;
     }
 
     pub(crate) fn set_type(&mut self, ty: Type) {

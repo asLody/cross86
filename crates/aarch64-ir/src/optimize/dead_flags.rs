@@ -194,7 +194,10 @@ pub(super) fn eliminate(
         optimize_parity(superblock, predecessor_offsets, predecessors, pool);
     }
     if superblock.has_hint(hints::BRANCH) && superblock.has_hint(hints::AUX_FLAG_STORE) {
-        sink_path_flag_stores(superblock, &live_in);
+        sink_path_flag_stores(superblock, &live_in, precise_fault_flags);
+    }
+    if superblock.has_hint(hints::SHIFT) && superblock.has_hint(hints::ADD_SUB) {
+        fold_abs(superblock, &live_in, precise_fault_flags);
     }
     if let Some(dead) = removed {
         pool.give_flags(dead);
@@ -357,7 +360,22 @@ fn scan_block<const REVISIT: bool>(
                     instruction,
                     precise_fault_flags,
                 ) {
-                    superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
+                    if replacement == Opcode::Sub
+                        && let Some([lhs, rhs]) = superblock.operands(inst)
+                        && superblock.resolve_alias(*lhs) == superblock.resolve_alias(*rhs)
+                        && let Some(result) = superblock.result_id(inst, 0)
+                        && superblock
+                            .value(result)
+                            .is_some_and(|value| value.ty().is_integer())
+                    {
+                        let (lhs, rhs) = (*lhs, *rhs);
+                        superblock.release_value(lhs);
+                        superblock.release_value(rhs);
+                        superblock.instructions[inst].rewrite(Opcode::Immediate, 0, 0);
+                        superblock.values[result].mark_immediate();
+                    } else {
+                        superblock.instructions[inst].replace_opcode(replacement, instruction.aux());
+                    }
                 }
                 current = superblock.instructions[inst];
             }
@@ -898,7 +916,11 @@ fn internal_target_flags(target: BranchTarget, live_in: &[FlagMask]) -> FlagMask
 
 #[cold]
 #[inline(never)]
-fn sink_path_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+fn sink_path_flag_stores(
+    superblock: &mut SuperBlock,
+    live_in: &[FlagMask],
+    precise_fault_flags: bool,
+) {
     for index in 0..superblock.blocks().count() {
         let block = BlockId::from_index(index)
             .unwrap_or_else(|| unreachable!("block indices are representable"));
@@ -916,6 +938,10 @@ fn sink_path_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
         if matches!(condition, crate::BranchCondition::Constant(_)) {
             continue;
         }
+        let taken_is_backedge =
+            matches!(taken, BranchTarget::Block(edge) if edge.block().index() <= block.index());
+        let skipped_is_backedge =
+            matches!(skipped, BranchTarget::Block(edge) if edge.block().index() <= block.index());
         let taken_flags = target_flags(taken, live_in);
         let skipped_flags = target_flags(skipped, live_in);
         let mut movable = FlagMask::NONE;
@@ -923,6 +949,9 @@ fn sink_path_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             let taken_needs = taken_flags.contains(flag);
             let skipped_needs = skipped_flags.contains(flag);
             if taken_needs == skipped_needs {
+                continue;
+            }
+            if (taken_needs && taken_is_backedge) || (skipped_needs && skipped_is_backedge) {
                 continue;
             }
             movable = movable.union(flag);
@@ -983,6 +1012,12 @@ fn sink_path_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             }
 
             let effects = classify(instruction.opcode(), instruction.aux());
+            if precise_fault_flags
+                && effects.may_fault()
+                && let Some(flags) = superblock.instruction_recovery_flags(instruction)
+            {
+                movable = movable.without(flags.native_mask());
+            }
             movable = movable.without(effects.read.union(effects.write));
         }
     }
@@ -2482,6 +2517,96 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn folds_abs_diff_and_rejects_intervening_nzcv_clobber() {
+        for clobber in [false, true] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let mut block = builder.block(builder.entry()).unwrap();
+            let a64 = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap();
+            let b64 = block
+                .read_state(source, Type::I64, StateSlot::Gpr(1))
+                .unwrap();
+            let a = block.truncate(source, a64, Type::I32).unwrap();
+            let b = block.truncate(source, b64, Type::I32).unwrap();
+            let diff = block.sub_with_flags(source, a, b).unwrap();
+            let diff_view = block.register_view(diff, Type::I32).unwrap();
+            let shift_amt = block.immediate(source, Type::I8, 31).unwrap();
+            let mask = block
+                .shift_right_signed(source, diff_view, shift_amt, Type::I32)
+                .unwrap();
+            let mask_view = block.register_view(mask, Type::I32).unwrap();
+            if clobber {
+                let cmp = block
+                    .icmp(
+                        source,
+                        a,
+                        b,
+                        crate::NzcvControl::new(NzcvCondition::Equal),
+                    )
+                    .unwrap();
+                let cmp64 = block.zero_extend(source, cmp, Type::I64).unwrap();
+                block.write_state(source, cmp64, StateSlot::Gpr(3)).unwrap();
+            }
+            let xored = block.xor(source, diff_view, mask_view, Type::I32).unwrap();
+            let xored_view = block.register_view(xored, Type::I32).unwrap();
+            let abs = block.sub_with_flags(source, xored_view, mask_view).unwrap();
+            let abs64 = block.zero_extend(source, abs, Type::I64).unwrap();
+            block.write_state(source, abs64, StateSlot::Gpr(2)).unwrap();
+            block
+                .invalidate_flags(source, FlagMask::ARITHMETIC)
+                .unwrap();
+            block
+                .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+                .unwrap();
+            let mut ir = builder.finish().unwrap();
+            let (diff_inst, _) = ir.defining_instruction(diff).unwrap();
+            let (abs_inst, _) = ir.defining_instruction(abs).unwrap();
+            crate::optimize(&mut ir, false);
+            if clobber {
+                assert_eq!(ir.instruction(diff_inst).unwrap().opcode(), Opcode::Sub);
+                assert_eq!(ir.instruction(abs_inst).unwrap().opcode(), Opcode::Abs);
+                assert_eq!(ir.instruction(abs_inst).unwrap().aux(), 1);
+            } else {
+                assert_eq!(
+                    ir.instruction(diff_inst).unwrap().opcode(),
+                    Opcode::SubWithFlags
+                );
+                assert_eq!(ir.instruction(abs_inst).unwrap().opcode(), Opcode::AbsNzcv);
+            }
+        }
+    }
+
+    #[test]
+    fn rewrites_dead_flag_self_sub_to_immediate_zero() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+        let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+        let mut block = builder.block(builder.entry()).unwrap();
+        let a64 = block
+            .read_state(source, Type::I64, StateSlot::Gpr(0))
+            .unwrap();
+        let a = block.truncate(source, a64, Type::I32).unwrap();
+        let zero = block.sub_with_flags(source, a, a).unwrap();
+        let zero64 = block.zero_extend(source, zero, Type::I64).unwrap();
+        block.write_state(source, zero64, StateSlot::Gpr(0)).unwrap();
+        block
+            .invalidate_flags(source, FlagMask::ARITHMETIC)
+            .unwrap();
+        block
+            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .unwrap();
+        let mut ir = builder.finish().unwrap();
+        let (zero_inst, _) = ir.defining_instruction(zero).unwrap();
+        crate::optimize(&mut ir, false);
+        assert_eq!(
+            ir.instruction(zero_inst).unwrap().opcode(),
+            Opcode::Immediate
+        );
+        assert_eq!(ir.immediate_value(zero), Some(0));
+    }
 }
 
 const FLAG_INFO: [FlagInfo; Opcode::COUNT] = {
@@ -2583,13 +2708,221 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         | Opcode::RmifNzcv
         | Opcode::InvalidateFlags
         | Opcode::WriteRflags => FlagInfo::special(),
-        Opcode::Parity
+        Opcode::AbsNzcv => FlagInfo::read(FlagMask::SF),
+        Opcode::Abs
+        | Opcode::Parity
         | Opcode::Icmp
         | Opcode::SelectCmp
         | Opcode::SelectTest
         | Opcode::UnsignedDivideWide => FlagInfo::EMPTY,
         _ => FlagInfo::INERT,
     }
+}
+
+fn fold_abs(superblock: &mut SuperBlock, live_in: &[FlagMask], precise_fault_flags: bool) {
+    let block_count = superblock.blocks().count();
+    for block_index in 0..block_count {
+        let Some(block) = BlockId::from_index(block_index) else {
+            continue;
+        };
+        let Some(range) = superblock.block_instruction_range(block) else {
+            continue;
+        };
+        if range.end > superblock.instructions.len() {
+            continue;
+        }
+        let mut required = live_out(superblock, block, live_in);
+        for index in range.clone().rev() {
+            let instruction = superblock.instructions.as_slice()[index];
+            let opcode = instruction.opcode();
+            if opcode == Opcode::Nop {
+                continue;
+            }
+            let info = FLAG_INFO[opcode as usize];
+            if precise_fault_flags
+                && info.may_fault()
+                && let Some(flags) = superblock.instruction_recovery_flags(instruction)
+            {
+                required = required.union(flags.native_mask());
+            }
+            if matches!(opcode, Opcode::Sub | Opcode::Xor)
+                && required.intersect(NZCV).is_empty()
+            {
+                try_fold_abs_at(superblock, &range, index);
+            }
+            let current = superblock.instructions.as_slice()[index];
+            let current_op = current.opcode();
+            if current_op == Opcode::Nop {
+                continue;
+            }
+            let effects = classify(current_op, current.aux());
+            let definite_write = if current_op == Opcode::WriteRflags {
+                let Some(inst) = InstId::from_index(index) else {
+                    continue;
+                };
+                write_rflags_definite_write(superblock, inst, effects.write)
+            } else {
+                effects.write
+            };
+            required = required.without(definite_write).union(effects.read);
+        }
+    }
+}
+
+fn try_fold_abs_at(superblock: &mut SuperBlock, range: &core::ops::Range<usize>, index: usize) {
+    let Some(inst) = InstId::from_index(index) else {
+        return;
+    };
+    let Some(instruction) = superblock.instruction(inst).copied() else {
+        return;
+    };
+    let Some(result) = superblock.result_id(inst, 0) else {
+        return;
+    };
+    let Some(ty) = superblock.value(result).map(|value| value.ty()) else {
+        return;
+    };
+    let bits = match ty {
+        Type::I32 => 32_u64,
+        Type::I64 => 64_u64,
+        _ => return,
+    };
+    let Some([op0, op1]) = superblock.operands(inst) else {
+        return;
+    };
+    let (op0, op1) = (*op0, *op1);
+    let matched = match instruction.opcode() {
+        Opcode::Sub => match_abs_pair(superblock, range, index, op0, op1, Opcode::Xor, ty, bits),
+        Opcode::Xor => match_abs_pair(superblock, range, index, op0, op1, Opcode::Add, ty, bits)
+            .or_else(|| match_abs_pair(superblock, range, index, op1, op0, Opcode::Add, ty, bits)),
+        _ => None,
+    };
+    let Some((x, tmp_inst, mask_val, mask_inst)) = matched else {
+        return;
+    };
+    let Some(x_resolved) = superblock.resolve_alias(x) else {
+        return;
+    };
+    let mut fused_producer = None;
+    if let Some((def_inst, 0)) = superblock.defining_instruction(x_resolved)
+        && range.contains(&def_inst.index())
+        && def_inst.index() < index
+        && let Some(def_op) = superblock.instruction(def_inst).map(|i| i.opcode())
+        && matches!(def_op, Opcode::Add | Opcode::Sub)
+        && superblock.value(x_resolved).map(|v| v.ty()) == Some(ty)
+    {
+        let safe = ((def_inst.index() + 1)..index).all(|mid_index| {
+            if mid_index == tmp_inst.index() {
+                return true;
+            }
+            let mid = superblock.instructions.as_slice()[mid_index];
+            let mid_op = mid.opcode();
+            if mid_op == Opcode::Nop {
+                return true;
+            }
+            let mid_info = classify(mid_op, mid.aux());
+            mid_info.read.intersect(NZCV).is_empty()
+                && mid_info.write.intersect(NZCV).is_empty()
+                && !mid_info.may_fault()
+                && !mid_op
+                    .properties()
+                    .contains(crate::OpProperties::IMPLICIT_NZCV_CLOBBER)
+        });
+        if safe {
+            fused_producer = Some((
+                def_inst,
+                if def_op == Opcode::Sub {
+                    Opcode::SubWithFlags
+                } else {
+                    Opcode::AddWithFlags
+                },
+            ));
+        }
+    }
+    if let Some((def_inst, flagged_op)) = fused_producer {
+        if !superblock.replace_operand(inst, 0, x) {
+            return;
+        }
+        superblock.release_value(op1);
+        superblock.instructions[def_inst].replace_opcode(flagged_op, 0);
+        superblock.instructions[inst].rewrite(Opcode::AbsNzcv, 1, 0);
+        superblock.remove_instruction(tmp_inst);
+        if superblock.use_count(mask_val) == Some(0) {
+            superblock.remove_instruction(mask_inst);
+        }
+    } else if superblock.use_count(mask_val) == Some(2) {
+        if !superblock.replace_operand(inst, 0, x) {
+            return;
+        }
+        superblock.release_value(op1);
+        superblock.instructions[inst].rewrite(Opcode::Abs, 1, 1);
+        superblock.remove_instruction(tmp_inst);
+        if superblock.use_count(mask_val) == Some(0) {
+            superblock.remove_instruction(mask_inst);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_abs_pair(
+    superblock: &SuperBlock,
+    range: &core::ops::Range<usize>,
+    index: usize,
+    tmp_val: ValueId,
+    mask_val: ValueId,
+    tmp_opcode: Opcode,
+    ty: Type,
+    bits: u64,
+) -> Option<(ValueId, InstId, ValueId, InstId)> {
+    let tmp_raw = superblock.resolve_alias(tmp_val)?;
+    let mask_raw = superblock.resolve_alias(mask_val)?;
+    if superblock.use_count(tmp_raw) != Some(1) {
+        return None;
+    }
+    let (tmp_inst, 0) = superblock.defining_instruction(tmp_raw)? else {
+        return None;
+    };
+    if !range.contains(&tmp_inst.index()) || tmp_inst.index() >= index {
+        return None;
+    }
+    if superblock.instruction(tmp_inst)?.opcode() != tmp_opcode {
+        return None;
+    }
+    let [t0, t1] = superblock.operands(tmp_inst)? else {
+        return None;
+    };
+    let x = if superblock.resolve_alias(*t0) == Some(mask_raw) {
+        *t1
+    } else if superblock.resolve_alias(*t1) == Some(mask_raw) {
+        *t0
+    } else {
+        return None;
+    };
+    if superblock.value(x)?.ty() != ty {
+        return None;
+    }
+    let (mask_inst, 0) = superblock.defining_instruction(mask_raw)? else {
+        return None;
+    };
+    if !range.contains(&mask_inst.index()) || mask_inst.index() >= tmp_inst.index() {
+        return None;
+    }
+    if superblock.instruction(mask_inst)?.opcode() != Opcode::ShiftRightSigned {
+        return None;
+    }
+    let [mx, mc] = superblock.operands(mask_inst)? else {
+        return None;
+    };
+    if superblock.resolve_alias(*mx) != superblock.resolve_alias(x) {
+        return None;
+    }
+    if superblock.value(*mx)?.ty() != ty {
+        return None;
+    }
+    if superblock.immediate_value(*mc) != Some(bits - 1) {
+        return None;
+    }
+    Some((x, tmp_inst, mask_raw, mask_inst))
 }
 
 #[inline]

@@ -260,6 +260,10 @@ const fn needs_operand_selection(opcode: Opcode) -> bool {
             | Opcode::PopulationCount
             | Opcode::ShiftFlags
             | Opcode::StoreMem
+            | Opcode::Select
+            | Opcode::SelectCmp
+            | Opcode::SelectTest
+            | Opcode::SelectNzcv
     )
 }
 
@@ -418,9 +422,128 @@ fn visit_selected_inputs(
                 selected(3, *previous_pf)?;
             }
         }
+        Opcode::Select | Opcode::SelectCmp | Opcode::SelectTest | Opcode::SelectNzcv => {
+            let (taken_idx, skipped_idx) = match instruction.opcode() {
+                Opcode::Select => {
+                    let [condition, _, _] = operands else {
+                        return Err(CompileError::InvalidInstruction(inst));
+                    };
+                    selected(0, *condition)?;
+                    (1, 2)
+                }
+                Opcode::SelectCmp | Opcode::SelectTest => {
+                    let [lhs, rhs, _, _] = operands else {
+                        return Err(CompileError::InvalidInstruction(inst));
+                    };
+                    selected(0, *lhs)?;
+                    selected(1, *rhs)?;
+                    (2, 3)
+                }
+                Opcode::SelectNzcv => {
+                    if operands.len() != 2 {
+                        return Err(CompileError::InvalidInstruction(inst));
+                    }
+                    (0, 1)
+                }
+                _ => unreachable!(),
+            };
+            let ty = superblock
+                .result_id(inst, 0)
+                .and_then(|value| superblock.value(value))
+                .map(|value| value.ty())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            match SelectPlan::choose(superblock, operands[taken_idx], operands[skipped_idx], ty) {
+                SelectPlan::Zero
+                | SelectPlan::Cset { .. }
+                | SelectPlan::Csetm { .. } => {}
+                SelectPlan::CselZero {
+                    value,
+                    value_is_taken,
+                }
+                | SelectPlan::CsincZero {
+                    value,
+                    value_is_taken,
+                }
+                | SelectPlan::CsinvZero {
+                    value,
+                    value_is_taken,
+                } => {
+                    let idx = if value_is_taken {
+                        taken_idx
+                    } else {
+                        skipped_idx
+                    };
+                    selected(idx, value)?;
+                }
+                SelectPlan::Csel { taken, skipped } => {
+                    selected(taken_idx, taken)?;
+                    selected(skipped_idx, skipped)?;
+                }
+            }
+        }
         _ => unreachable!("direct operands bypass selection"),
     }
     Ok(())
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum SelectPlan {
+    Zero,
+    Cset { invert: bool },
+    Csetm { invert: bool },
+    CselZero { value: ValueId, value_is_taken: bool },
+    CsincZero { value: ValueId, value_is_taken: bool },
+    CsinvZero { value: ValueId, value_is_taken: bool },
+    Csel { taken: ValueId, skipped: ValueId },
+}
+
+impl SelectPlan {
+    pub(super) fn choose(
+        superblock: &SuperBlock,
+        taken: ValueId,
+        skipped: ValueId,
+        ty: Type,
+    ) -> Self {
+        let Some(bits) = ty.bit_width().filter(|&b| (1..=64).contains(&b)) else {
+            return Self::Csel { taken, skipped };
+        };
+        let mask = bit_mask(bits as u8);
+        let allow_all_ones = matches!(bits, 32 | 64);
+        let taken_imm = immediate_value(superblock, taken).map(|v| (v as u64) & mask);
+        let skipped_imm = immediate_value(superblock, skipped).map(|v| (v as u64) & mask);
+        match (taken_imm, skipped_imm) {
+            (Some(0), Some(0)) => Self::Zero,
+            (Some(1), Some(0)) => Self::Cset { invert: false },
+            (Some(0), Some(1)) => Self::Cset { invert: true },
+            (Some(v), Some(0)) if allow_all_ones && v == mask => Self::Csetm { invert: false },
+            (Some(0), Some(v)) if allow_all_ones && v == mask => Self::Csetm { invert: true },
+            (_, Some(0)) => Self::CselZero {
+                value: taken,
+                value_is_taken: true,
+            },
+            (Some(0), _) => Self::CselZero {
+                value: skipped,
+                value_is_taken: false,
+            },
+            (_, Some(1)) => Self::CsincZero {
+                value: taken,
+                value_is_taken: true,
+            },
+            (Some(1), _) => Self::CsincZero {
+                value: skipped,
+                value_is_taken: false,
+            },
+            (_, Some(v)) if allow_all_ones && v == mask => Self::CsinvZero {
+                value: taken,
+                value_is_taken: true,
+            },
+            (Some(v), _) if allow_all_ones && v == mask => Self::CsinvZero {
+                value: skipped,
+                value_is_taken: false,
+            },
+            _ => Self::Csel { taken, skipped },
+        }
+    }
 }
 
 /// Selects the physical value that can provide a read-only scalar view.

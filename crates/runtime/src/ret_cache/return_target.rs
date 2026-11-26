@@ -9,7 +9,7 @@ use crate::sync::SpinMutex;
 
 use super::{
     AtomicRetCacheBucket, RET_CACHE_BUCKET_SHIFT, RET_CACHE_GUEST_SHIFT, RET_CACHE_INDEX_BITS,
-    RET_CACHE_WAYS, RetCacheBucket,
+    RetCacheBucket,
 };
 #[cfg(test)]
 use super::{AtomicRetCacheEntry, RetCacheEntry};
@@ -17,7 +17,7 @@ use super::{AtomicRetCacheEntry, RetCacheEntry};
 // Initial buckets per cache. Every guest thread owns one, and most game
 // threads rarely run translated returns: start small and let conflict
 // sampling grow the caches of the threads that need more.
-pub const RET_CACHE_SIZE: usize = 4_096;
+pub const RET_CACHE_SIZE: usize = 8_192;
 const RET_CACHE_MAX_SIZE: usize = 1_048_576;
 const SAMPLE_MISSES: u32 = 4_096;
 const CONFLICT_RATIO: u32 = 4;
@@ -72,19 +72,33 @@ impl CacheTable {
     fn update(&self, guest_rip: u64, host_chained_entry: u64) {
         let index = index_with_mask(guest_rip, self.mask());
         let ways = self.buckets[index].ways();
-        for way in ways {
-            let tag = way.tag();
-            if guest_rip == 0 || tag == 0 || tag == guest_rip {
-                way.publish(guest_rip, host_chained_entry);
-                return;
-            }
+        if guest_rip == 0 {
+            ways[0].publish(0, host_chained_entry);
+            return;
         }
-        ways[RET_CACHE_WAYS - 1].publish(guest_rip, host_chained_entry);
+        let empty_tag = if index == 0 {
+            RET_CACHE_ZERO_MISS_TAG
+        } else {
+            0
+        };
+        let prev0 = ways[0].read();
+        if prev0.guest_rip == guest_rip {
+            ways[0].publish(guest_rip, host_chained_entry);
+            return;
+        }
+        if prev0.guest_rip != 0 && prev0.guest_rip != RET_CACHE_ZERO_MISS_TAG {
+            ways[1].retag(empty_tag);
+            ways[1].publish(prev0.guest_rip, prev0.host_chained_entry);
+        } else if ways[1].tag() == guest_rip {
+            ways[1].retag(empty_tag);
+        }
+        ways[0].retag(empty_tag);
+        ways[0].publish(guest_rip, host_chained_entry);
     }
 
     fn copy_entries_to(&self, next: &Self) {
         for bucket in &self.buckets {
-            for way in bucket.ways() {
+            for way in bucket.ways().iter().rev() {
                 let entry = way.read();
                 if entry.guest_rip != 0 && entry.guest_rip != RET_CACHE_ZERO_MISS_TAG {
                     next.update(entry.guest_rip, entry.host_chained_entry);
@@ -126,6 +140,7 @@ impl ReturnTargetCache {
 
     #[inline]
     pub fn update(&self, guest_rip: u64, host_chained_entry: u64) {
+        let _growth = self.growth.lock();
         self.active().update(guest_rip, host_chained_entry);
     }
 
@@ -134,23 +149,29 @@ impl ReturnTargetCache {
         let _growth = self.growth.lock();
         let active = self.active();
         let index = index_with_mask(guest_rip, active.mask());
+        let empty_tag = if index == 0 {
+            RET_CACHE_ZERO_MISS_TAG
+        } else {
+            0
+        };
         for way in active.buckets[index].ways() {
-            way.invalidate(guest_rip);
-        }
-        if guest_rip == 0 {
-            self.mark_zero_miss();
+            way.invalidate_with_tag(guest_rip, empty_tag);
         }
     }
 
     #[inline]
     pub fn clear(&self) {
         let _growth = self.growth.lock();
-        for bucket in &self.active().buckets {
+        let active = self.active();
+        for way in active.buckets[0].ways() {
+            way.retag(RET_CACHE_ZERO_MISS_TAG);
+            way.publish(RET_CACHE_ZERO_MISS_TAG, 0);
+        }
+        for bucket in &active.buckets[1..] {
             for way in bucket.ways() {
                 way.clear();
             }
         }
-        self.mark_zero_miss();
     }
 
     #[must_use]
@@ -319,14 +340,15 @@ mod tests {
         cache.update(guest_rip, 0x5550);
         cache.update(conflict, 0x7770);
         let index = cache.index(guest_rip);
-        assert_eq!(cache.active().buckets[index].ways()[1].tag(), conflict);
+        assert_eq!(cache.active().buckets[index].ways()[0].tag(), conflict);
+        assert_eq!(cache.active().buckets[index].ways()[1].tag(), guest_rip);
         cache.invalidate(guest_rip.wrapping_add(2));
-        assert_eq!(cache.active().buckets[index].ways()[0].tag(), guest_rip);
+        assert_eq!(cache.active().buckets[index].ways()[1].tag(), guest_rip);
         cache.invalidate(conflict);
-        assert_eq!(cache.active().buckets[index].ways()[1].tag(), 0);
-        assert_eq!(cache.active().buckets[index].ways()[0].tag(), guest_rip);
-        cache.invalidate(guest_rip);
         assert_eq!(cache.active().buckets[index].ways()[0].tag(), 0);
+        assert_eq!(cache.active().buckets[index].ways()[1].tag(), guest_rip);
+        cache.invalidate(guest_rip);
+        assert_eq!(cache.active().buckets[index].ways()[1].tag(), 0);
     }
 
     #[test]
@@ -415,5 +437,19 @@ mod tests {
         cache.update(guest_rip, 0x2000);
         assert_eq!(cache.entry_at(guest_rip).guest_rip, guest_rip);
         assert_eq!(cache.entry_at(guest_rip).host_chained_entry, 0x2000);
+    }
+
+    #[test]
+    fn bucket_zero_invalidation_preserves_zero_miss_sentinel() {
+        let cache = ReturnTargetCache::new_boxed();
+        let stride = 1_u64 << (RET_CACHE_INDEX_BITS + RET_CACHE_GUEST_SHIFT);
+        assert_eq!(cache.index(stride), 0);
+        cache.update(stride, 0x9990);
+        cache.invalidate(stride);
+        let entry = cache.entry_at(0);
+        assert_ne!(entry.guest_rip, 0);
+        for way in cache.active().buckets[0].ways() {
+            assert_ne!(way.tag(), 0);
+        }
     }
 }

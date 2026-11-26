@@ -100,8 +100,12 @@ pub(super) fn emit_instruction<B: StateBindings>(
             Add(lhs, rhs) -> (value) { ctx.binary(integer::AluOp::Add, value, lhs, rhs) }
             AddConstant(base) -> (value) { ctx.add_constant(value, base) }
             AddShift(lhs, rhs) -> (value) { ctx.shifted(value, lhs, rhs) }
+            AddSigned32(lhs, rhs) -> (value) { ctx.extended_signed32(value, lhs, rhs, false) }
             Sub(lhs, rhs) -> (value) { ctx.binary(integer::AluOp::Sub, value, lhs, rhs) }
             SubShift(lhs, rhs) -> (value) { ctx.shifted(value, lhs, rhs) }
+            SubSigned32(lhs, rhs) -> (value) { ctx.extended_signed32(value, lhs, rhs, true) }
+            Abs(input) -> (value) { ctx.abs(value, input, false) }
+            AbsNzcv(input) -> (value) { ctx.abs(value, input, true) }
             Mul(lhs, rhs) -> (value) { ctx.multiply(value, lhs, rhs) }
             Crc32(checksum, input) -> (value) { ctx.crc32(value, checksum, input) }
             UnsignedMulWide(lhs, rhs) -> (low, high) {

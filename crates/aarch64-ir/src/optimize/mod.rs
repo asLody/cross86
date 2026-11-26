@@ -25,6 +25,7 @@ const PASS_AND: u8 = 1 << 2;
 const PASS_OR_XOR: u8 = 1 << 3;
 const PASS_SIGN_EXTEND: u8 = 1 << 4;
 const PASS_MEM_OFFSET: u8 = 1 << 5;
+const PASS_SHIFTED_ADD_SUB: u8 = 1 << 6;
 
 const PASS_TABLE: [u8; crate::Opcode::COUNT] = {
     let mut table = [0_u8; crate::Opcode::COUNT];
@@ -38,6 +39,7 @@ const PASS_TABLE: [u8; crate::Opcode::COUNT] = {
             | crate::Opcode::RotateLeft
             | crate::Opcode::RotateRight => PASS_SHIFT,
             crate::Opcode::Add | crate::Opcode::Sub => PASS_ADD_SUB,
+            crate::Opcode::AddShift | crate::Opcode::SubShift => PASS_SHIFTED_ADD_SUB,
             crate::Opcode::And => PASS_AND,
             crate::Opcode::Or | crate::Opcode::Xor => PASS_OR_XOR,
             crate::Opcode::SignExtend => PASS_SIGN_EXTEND,
@@ -182,6 +184,12 @@ fn combine_block_passes(
                     if !combined_offset && shift_bloom != 0 {
                         shift_alu::combine_at(superblock, index, instruction, &range, shift_bloom);
                     }
+                    if has_signed32_extend {
+                        signed_loads::fold_signed_add_sub(superblock, index);
+                    }
+                }
+                PASS_SHIFTED_ADD_SUB => {
+                    signed_loads::fold_signed_add_sub(superblock, index);
                 }
                 PASS_AND => {
                     let mut extracted = false;
@@ -205,8 +213,8 @@ fn combine_block_passes(
                 PASS_SIGN_EXTEND => {
                     signed_loads::handle_sign_extend(superblock, index, &mut has_signed32_extend);
                     if has_signed32_extend {
-                        base_active |= PASS_MEM_OFFSET;
-                        active |= PASS_MEM_OFFSET;
+                        base_active |= PASS_MEM_OFFSET | PASS_ADD_SUB | PASS_SHIFTED_ADD_SUB;
+                        active |= PASS_MEM_OFFSET | PASS_ADD_SUB | PASS_SHIFTED_ADD_SUB;
                     }
                 }
                 PASS_MEM_OFFSET => {

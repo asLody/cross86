@@ -144,6 +144,9 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 instruction.aux(),
                 false,
             ),
+            Opcode::AddSigned32 | Opcode::SubSigned32 => instruction.aux() <= 4,
+            Opcode::Abs => instruction.aux() <= 1,
+            Opcode::AbsNzcv => true,
             Opcode::AndShift | Opcode::OrShift | Opcode::XorShift => shifted_binary(
                 operand_types(0),
                 operand_types(1),

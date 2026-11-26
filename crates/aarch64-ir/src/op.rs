@@ -1815,12 +1815,34 @@ aarch64_ir_macros::define_ops! {
 
     #[pure]
     #[coalesce(value: lhs)]
+    #[aux(shift: u64)]
+    AddSigned32(lhs: I64, rhs: I32) -> (value: I64);
+
+    #[pure]
+    #[coalesce(value: lhs)]
     Sub(lhs, rhs) -> (value);
 
     #[pure]
     #[coalesce(value: lhs)]
     #[aux(shift: crate::Shift)]
     SubShift(lhs, rhs) -> (value);
+
+    #[pure]
+    #[coalesce(value: lhs)]
+    #[aux(shift: u64)]
+    SubSigned32(lhs: I64, rhs: I32) -> (value: I64);
+
+    #[pure]
+    #[implicit_nzcv_clobber]
+    #[coalesce(value: input)]
+    #[typevar(T: I32 | I64)]
+    #[aux(discard_nzcv: u64)]
+    Abs(input: T) -> (value: T);
+
+    #[pure]
+    #[coalesce(value: input)]
+    #[typevar(T: I32 | I64)]
+    AbsNzcv(input: T) -> (value: T);
 
     #[pure]
     #[commutative]

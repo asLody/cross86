@@ -7,7 +7,9 @@ use super::super::CompileError;
 use super::super::allocation::{Location, SpillSlot};
 use super::super::condition::{Cond, SelectCondition};
 use super::super::output::GuestAddressSlot;
-use super::super::selection::{BitSlice, has_zero_upper, immediate_value, low_input, word_input};
+use super::super::selection::{
+    BitSlice, SelectPlan, has_zero_upper, immediate_value, low_input, word_input,
+};
 use super::{Emitter, LowerCtx};
 
 mod arithmetic;
@@ -55,7 +57,7 @@ impl Width {
         }
     }
 
-    const fn sf(self) -> u32 {
+    pub(super) const fn sf(self) -> u32 {
         match self {
             Self::W32 => 0,
             Self::X64 => 1,
@@ -355,22 +357,18 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let ty = self.value_type(result)?;
         let result_width = width(ty)?;
-        if let SelectCondition::Pstate(mut predicate) = condition {
-            let taken = immediate(self.emitter.superblock, taken);
-            let skipped = immediate(self.emitter.superblock, skipped);
-            if matches!((taken, skipped), (Some(1), Some(0)) | (Some(0), Some(1))) {
-                if taken == Some(0) {
-                    predicate = predicate.inverted();
-                }
-                let (dst, spill) = self.output(result)?;
-                jit!(self.writer(); cset W(dst.index()), Cond(predicate as u8))?;
-                return self.finish(dst, spill);
-            }
-        }
-
+        let plan = SelectPlan::choose(self.emitter.superblock, taken, skipped, ty);
         let (dst, spill) = self.output(result)?;
-        let taken = self.input(taken, result_width)?;
-        let skipped = self.input(skipped, result_width)?;
+        let single_or_pair = match plan {
+            SelectPlan::Zero | SelectPlan::Cset { .. } | SelectPlan::Csetm { .. } => None,
+            SelectPlan::CselZero { value, .. }
+            | SelectPlan::CsincZero { value, .. }
+            | SelectPlan::CsinvZero { value, .. } => Some((self.input(value, result_width)?, None)),
+            SelectPlan::Csel { taken, skipped } => Some((
+                self.input(taken, result_width)?,
+                Some(self.input(skipped, result_width)?),
+            )),
+        };
         let predicate = match condition {
             SelectCondition::Compare {
                 lhs,
@@ -403,15 +401,87 @@ impl LowerCtx<'_, '_, '_> {
                 Cond::Ne
             }
         };
-        {
-            let writer = &mut self.emitter.writer;
-            match result_width {
-                Width::W32 => jit!(writer;
-                    csel W(dst.index()), W(taken.index()), W(skipped.index()), Cond(predicate as u8)
-                )?,
-                Width::X64 => jit!(writer;
-                    csel X(dst.index()), X(taken.index()), X(skipped.index()), Cond(predicate as u8)
-                )?,
+        let sf = result_width.sf();
+        let rd = u32::from(dst.index());
+        match plan {
+            SelectPlan::Zero => {
+                emit_constant(&mut self.emitter.writer, result_width, dst, 0)?;
+            }
+            SelectPlan::Cset { invert } => {
+                let cond = if invert {
+                    predicate
+                } else {
+                    predicate.inverted()
+                };
+                self.emitter
+                    .writer
+                    .emit_word(enc::csinc(0, rd, 31, 31, cond as u32))?;
+            }
+            SelectPlan::Csetm { invert } => {
+                let cond = if invert {
+                    predicate
+                } else {
+                    predicate.inverted()
+                };
+                self.emitter
+                    .writer
+                    .emit_word(enc::csinv(sf, rd, 31, 31, cond as u32))?;
+            }
+            SelectPlan::CselZero { value_is_taken, .. } => {
+                let (val, _) = single_or_pair.unwrap_or_else(|| unreachable!());
+                let (rn, rm) = if value_is_taken {
+                    (u32::from(val.index()), 31)
+                } else {
+                    (31, u32::from(val.index()))
+                };
+                self.emitter
+                    .writer
+                    .emit_word(enc::csel(sf, rd, rn, rm, predicate as u32))?;
+            }
+            SelectPlan::CsincZero { value_is_taken, .. } => {
+                let (val, _) = single_or_pair.unwrap_or_else(|| unreachable!());
+                let cond = if value_is_taken {
+                    predicate
+                } else {
+                    predicate.inverted()
+                };
+                self.emitter.writer.emit_word(enc::csinc(
+                    sf,
+                    rd,
+                    u32::from(val.index()),
+                    31,
+                    cond as u32,
+                ))?;
+            }
+            SelectPlan::CsinvZero { value_is_taken, .. } => {
+                let (val, _) = single_or_pair.unwrap_or_else(|| unreachable!());
+                let cond = if value_is_taken {
+                    predicate
+                } else {
+                    predicate.inverted()
+                };
+                self.emitter.writer.emit_word(enc::csinv(
+                    sf,
+                    rd,
+                    u32::from(val.index()),
+                    31,
+                    cond as u32,
+                ))?;
+            }
+            SelectPlan::Csel { .. } => {
+                let (taken, skipped) = match single_or_pair {
+                    Some((taken, Some(skipped))) => (taken, skipped),
+                    _ => unreachable!(),
+                };
+                let writer = &mut self.emitter.writer;
+                match result_width {
+                    Width::W32 => jit!(writer;
+                        csel W(dst.index()), W(taken.index()), W(skipped.index()), Cond(predicate as u8)
+                    )?,
+                    Width::X64 => jit!(writer;
+                        csel X(dst.index()), X(taken.index()), X(skipped.index()), Cond(predicate as u8)
+                    )?,
+                }
             }
         }
         self.finish(dst, spill)

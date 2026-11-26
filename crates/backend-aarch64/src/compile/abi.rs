@@ -72,7 +72,7 @@ const SCRATCH_GPRS: u32 = JIT_ABI.codegen.scratch_gprs;
 const INLINE_CACHE_PATCH_WORDS: u8 = 7;
 // ARM64EC keeps dynamic calls on the cold ABI path; only its redirect branch
 // occupies the body. Other targets retain room for the inline cache and call.
-const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 1 } else { 11 };
+const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 1 } else { 10 };
 const INLINE_DIRECT_CALL_PATCH_WORDS: u8 = 4;
 const INLINE_RETURN_PATCH_WORDS: u8 = 5;
 const MAX_INLINE_PATCH_WORDS: usize = 32;

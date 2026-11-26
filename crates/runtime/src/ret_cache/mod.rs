@@ -6,7 +6,7 @@ pub use return_target::{RET_CACHE_SIZE, ReturnTargetCache, target_cache_index};
 pub const RET_CACHE_INDEX_BITS: u32 = RET_CACHE_SIZE.trailing_zeros();
 pub const RET_CACHE_WAYS: usize = 2;
 pub const RET_CACHE_BUCKET_SHIFT: u32 = core::mem::size_of::<RetCacheBucket>().trailing_zeros();
-pub const RET_CACHE_GUEST_SHIFT: u32 = 3;
+pub const RET_CACHE_GUEST_SHIFT: u32 = 4;
 pub const RET_CACHE_NATIVE_TARGET_TAG: u64 = 1;
 /// Set with `RET_CACHE_NATIVE_TARGET_TAG` when the native target is not a pure
 /// integer leaf, so a call to it must leave through the full native exit.
@@ -22,25 +22,25 @@ const _: () = {
 };
 
 #[derive(Copy, Clone, Default)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct RetCacheEntry {
     pub guest_rip: u64,
     pub host_chained_entry: u64,
 }
 
 #[derive(Copy, Clone, Default)]
-#[repr(C)]
+#[repr(C, align(32))]
 pub struct RetCacheBucket {
     pub ways: [RetCacheEntry; RET_CACHE_WAYS],
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 pub(crate) struct AtomicRetCacheEntry {
     guest_rip: AtomicU64,
     host_chained_entry: AtomicU64,
 }
 
-#[repr(C)]
+#[repr(C, align(32))]
 pub(crate) struct AtomicRetCacheBucket {
     ways: [AtomicRetCacheEntry; RET_CACHE_WAYS],
 }
@@ -80,9 +80,9 @@ impl AtomicRetCacheEntry {
     }
 
     #[inline]
-    pub(crate) fn invalidate(&self, guest_rip: u64) {
+    pub(crate) fn invalidate_with_tag(&self, guest_rip: u64, empty_tag: u64) {
         if self.guest_rip.load(Ordering::Acquire) == guest_rip {
-            self.guest_rip.store(0, Ordering::Release);
+            self.guest_rip.store(empty_tag, Ordering::Release);
         }
     }
 

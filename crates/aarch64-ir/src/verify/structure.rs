@@ -267,6 +267,8 @@ fn verify_aux(superblock: &SuperBlock, inst: InstId) -> Result<(), VerifyError> 
             crate::Alignment::decode(instruction.aux()),
             Some(crate::Alignment::Known(_))
         ),
+        Opcode::AddSigned32 | Opcode::SubSigned32 => instruction.aux() <= 4,
+        Opcode::Abs => instruction.aux() <= 1,
         Opcode::UnsignedDivideWide => instruction.aux() <= 3,
         _ => true,
     };
