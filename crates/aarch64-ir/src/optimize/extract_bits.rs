@@ -10,21 +10,27 @@ pub(super) fn combine(superblock: &mut SuperBlock) {
         let Some(inst) = InstId::from_index(index) else {
             continue;
         };
-        let Some([lhs, rhs]) = superblock.operands(inst) else {
-            continue;
-        };
-        let (lhs, rhs) = (*lhs, *rhs);
-        let Some((input, range)) =
-            match_extract(superblock, lhs, rhs).or_else(|| match_extract(superblock, rhs, lhs))
-        else {
-            continue;
-        };
-        if !superblock.replace_operand(inst, 0, input) {
-            continue;
-        }
-        superblock.release_value(rhs);
-        superblock.instructions[inst].rewrite(Opcode::ExtractBits, 1, range.encode());
+        combine_at(superblock, inst);
     }
+}
+
+#[inline]
+pub(super) fn combine_at(superblock: &mut SuperBlock, inst: InstId) -> bool {
+    let Some([lhs, rhs]) = superblock.operands(inst) else {
+        return false;
+    };
+    let (lhs, rhs) = (*lhs, *rhs);
+    let Some((input, range)) =
+        match_extract(superblock, lhs, rhs).or_else(|| match_extract(superblock, rhs, lhs))
+    else {
+        return false;
+    };
+    if !superblock.replace_operand(inst, 0, input) {
+        return false;
+    }
+    superblock.release_value(rhs);
+    superblock.instructions[inst].rewrite(Opcode::ExtractBits, 1, range.encode());
+    true
 }
 
 fn match_extract(

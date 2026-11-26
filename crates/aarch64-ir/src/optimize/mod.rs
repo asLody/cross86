@@ -4,6 +4,7 @@ mod dead_flags;
 mod dead_state;
 mod extract_bits;
 mod guest_addresses;
+mod shift_alu;
 mod signed_loads;
 mod vector_zero;
 mod x87_stack;
@@ -18,7 +19,38 @@ pub fn optimize(superblock: &mut SuperBlock, precise_fault_flags: bool) {
     optimize_pooled(superblock, &BufferPool::default(), precise_fault_flags)
 }
 
-/// Canonicalizes and removes dead operations, taking temporary storage from `pool`.
+const PASS_SHIFT: u8 = 1 << 0;
+const PASS_ADD_SUB: u8 = 1 << 1;
+const PASS_AND: u8 = 1 << 2;
+const PASS_OR_XOR: u8 = 1 << 3;
+const PASS_SIGN_EXTEND: u8 = 1 << 4;
+const PASS_MEM_OFFSET: u8 = 1 << 5;
+
+const PASS_TABLE: [u8; crate::Opcode::COUNT] = {
+    let mut table = [0_u8; crate::Opcode::COUNT];
+    let mut index = 0;
+    while index < crate::Opcode::COUNT {
+        let opcode = crate::Opcode::ALL[index];
+        table[opcode as usize] = match opcode {
+            crate::Opcode::ShiftLeft
+            | crate::Opcode::ShiftRight
+            | crate::Opcode::ShiftRightSigned
+            | crate::Opcode::RotateLeft
+            | crate::Opcode::RotateRight => PASS_SHIFT,
+            crate::Opcode::Add | crate::Opcode::Sub => PASS_ADD_SUB,
+            crate::Opcode::And => PASS_AND,
+            crate::Opcode::Or | crate::Opcode::Xor => PASS_OR_XOR,
+            crate::Opcode::SignExtend => PASS_SIGN_EXTEND,
+            crate::Opcode::LoadMem | crate::Opcode::LoadSignedMem | crate::Opcode::StoreMem => {
+                PASS_MEM_OFFSET
+            }
+            _ => 0,
+        };
+        index += 1;
+    }
+    table
+};
+
 pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_fault_flags: bool) {
     debug_assert!(crate::verify(superblock).is_ok());
     let forward = has_only_forward_edges(superblock);
@@ -32,17 +64,31 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
         vector_zero::forward(superblock, pool);
     }
     dead_flags::eliminate(superblock, pool, forward, precise_fault_flags);
-    if superblock.has_hint(hints::AND) {
-        extract_bits::combine(superblock);
-    }
     if superblock.has_hint(hints::BRANCH_EXIT) {
         dead_state::eliminate(superblock, pool, forward);
     }
+    let has_shift = superblock.has_hint(hints::SHIFT);
+    let has_extract = has_shift && superblock.has_hint(hints::AND);
     let has_add_sub = superblock.has_hint(hints::ADD_SUB);
     let has_sign_extend = superblock.has_hint(hints::SIGN_EXTEND);
-    if has_add_sub && has_sign_extend && blocks_in_instruction_order(superblock) {
-        combine_offsets_and_signed_loads(superblock);
+    if !(has_shift || has_add_sub || has_sign_extend) {
+        return;
+    }
+    if blocks_in_instruction_order(superblock) {
+        combine_block_passes(
+            superblock,
+            has_extract,
+            has_shift,
+            has_add_sub,
+            has_sign_extend,
+        );
     } else {
+        if has_extract {
+            extract_bits::combine(superblock);
+        }
+        if has_shift {
+            shift_alu::combine(superblock);
+        }
         if has_add_sub {
             constant_offsets::combine(superblock);
         }
@@ -63,8 +109,29 @@ fn blocks_in_instruction_order(superblock: &SuperBlock) -> bool {
     true
 }
 
-fn combine_offsets_and_signed_loads(superblock: &mut SuperBlock) {
+#[inline(never)]
+fn combine_block_passes(
+    superblock: &mut SuperBlock,
+    has_extract: bool,
+    has_shift: bool,
+    has_add_sub: bool,
+    has_sign_extend: bool,
+) {
+    let mut base_active = 0_u8;
+    if has_shift {
+        base_active |= PASS_SHIFT;
+    }
+    if has_add_sub {
+        base_active |= PASS_ADD_SUB;
+    }
+    if has_extract {
+        base_active |= PASS_AND;
+    }
+    if has_sign_extend {
+        base_active |= PASS_SIGN_EXTEND;
+    }
     let mut has_signed32_extend = false;
+    let has_alias = has_shift && superblock.has_alias();
     let block_count = superblock.blocks.len();
     for block_index in 0..block_count {
         let block = &superblock.blocks.as_slice()[block_index];
@@ -74,24 +141,80 @@ fn combine_offsets_and_signed_loads(superblock: &mut SuperBlock) {
             continue;
         }
         let range = start..end;
-        for index in start..end {
-            let instruction = superblock.instructions.as_slice()[index];
-            match instruction.opcode() {
-                crate::Opcode::Add | crate::Opcode::Sub => {
-                    if let Some(inst) = crate::ArenaId::from_index(index) {
-                        constant_offsets::combine_at(superblock, inst, &range);
+        let mut shift_bloom = 0_u64;
+        let mut active = base_active;
+        let mut index = start;
+        loop {
+            let insts = &superblock.instructions.as_slice()[..end];
+            while index < end && PASS_TABLE[insts[index].opcode() as usize] & active == 0 {
+                index += 1;
+            }
+            if index >= end {
+                break;
+            }
+            let instruction = insts[index];
+            let opcode = instruction.opcode();
+            let tag = PASS_TABLE[opcode as usize];
+            match tag {
+                PASS_SHIFT => {
+                    shift_alu::record_candidate(
+                        superblock,
+                        index,
+                        instruction,
+                        has_alias,
+                        &mut shift_bloom,
+                    );
+                    if shift_bloom != 0 {
+                        active |= PASS_ADD_SUB | PASS_AND | PASS_OR_XOR;
                     }
                 }
-                crate::Opcode::SignExtend => {
-                    signed_loads::handle_sign_extend(superblock, index, &mut has_signed32_extend);
+                PASS_ADD_SUB => {
+                    let mut combined_offset = false;
+                    if has_add_sub
+                        && let Some([_, rhs]) = superblock.instruction_operands(&instruction)
+                        && let Some(rhs_rec) = superblock.values.get(*rhs)
+                        && (rhs_rec.is_immediate() || rhs_rec.is_alias())
+                        && let Some(inst) = crate::ArenaId::from_index(index)
+                    {
+                        constant_offsets::combine_at(superblock, inst, &range);
+                        combined_offset = superblock.instructions.as_slice()[index].opcode() != opcode;
+                    }
+                    if !combined_offset && shift_bloom != 0 {
+                        shift_alu::combine_at(superblock, index, instruction, &range, shift_bloom);
+                    }
                 }
-                crate::Opcode::LoadMem | crate::Opcode::LoadSignedMem | crate::Opcode::StoreMem
-                    if has_signed32_extend =>
-                {
+                PASS_AND => {
+                    let mut extracted = false;
+                    if has_extract
+                        && instruction.result_count() == 1
+                        && let Some([lhs, rhs]) = superblock.instruction_operands(&instruction)
+                        && let (Some(l), Some(r)) =
+                            (superblock.values.get(*lhs), superblock.values.get(*rhs))
+                        && (l.is_immediate() || l.is_alias() || r.is_immediate() || r.is_alias())
+                        && let Some(inst) = crate::ArenaId::from_index(index)
+                    {
+                        extracted = extract_bits::combine_at(superblock, inst);
+                    }
+                    if !extracted && shift_bloom != 0 {
+                        shift_alu::combine_at(superblock, index, instruction, &range, shift_bloom);
+                    }
+                }
+                PASS_OR_XOR => {
+                    shift_alu::combine_at(superblock, index, instruction, &range, shift_bloom);
+                }
+                PASS_SIGN_EXTEND => {
+                    signed_loads::handle_sign_extend(superblock, index, &mut has_signed32_extend);
+                    if has_signed32_extend {
+                        base_active |= PASS_MEM_OFFSET;
+                        active |= PASS_MEM_OFFSET;
+                    }
+                }
+                PASS_MEM_OFFSET => {
                     signed_loads::fold_signed_register_offset(superblock, index, instruction);
                 }
                 _ => {}
             }
+            index += 1;
         }
     }
 }

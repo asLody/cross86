@@ -4,6 +4,8 @@ use crate::{Alignment, BufferPool, InstId, Opcode, SuperBlock, Type, ValueDef, V
 
 const UNKNOWN: u8 = 0;
 
+#[cold]
+#[inline(never)]
 pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool) {
     if !superblock
         .instructions()

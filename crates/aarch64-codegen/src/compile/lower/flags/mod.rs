@@ -2,11 +2,13 @@ use aarch64_asm::{BranchRelocKind, CodeWriter, enc, jit, patch_relocation};
 use aarch64_ir::{FlagMask, IntegerSize, NzcvCondition, ParityControl, RmifControl, ValueId};
 
 use crate::Gpr;
-use crate::compile::condition::MulExpr;
+use crate::compile::condition::{Cond, MulExpr};
+use crate::compile::selection::w32_upper_bits_zero;
 use crate::compile::{Aarch64Features, CompileError};
 
 use super::integer::{
-    AluOp, Operand, Scratch, Width, emit_move, emit_nzcv, immediate, integer_bits, width,
+    AluOp, Operand, Scratch, Width, emit_extract, emit_move, emit_nzcv, immediate, integer_bits,
+    width,
 };
 use super::{Emitter, LowerCtx};
 
@@ -192,7 +194,13 @@ impl LowerCtx<'_, '_, '_> {
         let condition = aarch64_ir::NzcvControl::decode(self.aux())
             .map(aarch64_ir::NzcvControl::condition)
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
-        emit_compare(self.emitter, self.scratch, lhs, rhs)?;
+        emit_compare(
+            self.emitter,
+            self.scratch,
+            lhs,
+            rhs,
+            Cond::from_nzcv(condition),
+        )?;
         let (dst, spill) = self.output(result)?;
         jit!(self.writer(); cset W(dst.index()), Cond(condition as u8))?;
         self.finish(dst, spill)
@@ -420,7 +428,7 @@ struct FlagEmitter<'a, 'ir, 'code> {
 }
 
 impl FlagEmitter<'_, '_, '_> {
-    fn compare(&mut self, lhs: ValueId, rhs: ValueId) -> Result<(), CompileError> {
+    fn compare(&mut self, lhs: ValueId, rhs: ValueId, condition: Cond) -> Result<(), CompileError> {
         let ty = self
             .emitter
             .superblock
@@ -429,7 +437,7 @@ impl FlagEmitter<'_, '_, '_> {
             .ok_or(CompileError::InvalidValue(lhs))?;
         let bits = integer_bits(ty)?;
         if bits < 32 {
-            return self.compare_narrow(lhs, rhs, bits);
+            return self.compare_narrow(lhs, rhs, bits, condition);
         }
         let width = width(ty)?;
         let lhs = self.input(lhs, width)?;
@@ -443,17 +451,65 @@ impl FlagEmitter<'_, '_, '_> {
         Ok(())
     }
 
-    fn compare_narrow(&mut self, lhs: ValueId, rhs: ValueId, bits: u8) -> Result<(), CompileError> {
+    fn compare_narrow(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        bits: u8,
+        condition: Cond,
+    ) -> Result<(), CompileError> {
         let shift = 32 - bits;
+        let lhs_id = lhs;
         let lhs = self.input(lhs, Width::W32)?;
-        let aligned_lhs = self.scratch.take()?;
-        jit!(self.writer();
-            lsl W(aligned_lhs.index()), W(lhs.index()), #shift
-        )?;
 
-        if let Some(rhs) = immediate(self.emitter.superblock, rhs) {
+        if let Some(rhs_imm) = immediate(self.emitter.superblock, rhs) {
             let mask = (1_u64 << bits) - 1;
-            let aligned_rhs = ((rhs as u64 & mask) << shift) as i64;
+            match condition {
+                Cond::Eq | Cond::Ne | Cond::Cs | Cond::Cc | Cond::Hi | Cond::Ls => {
+                    let rhs_unsigned = (rhs_imm as u64 & mask) as i64;
+                    if let Some((AluOp::Sub, encoded)) =
+                        AluOp::Sub.select_immediate(Width::W32, rhs_unsigned)
+                    {
+                        let target = if w32_upper_bits_zero(self.emitter.superblock, lhs_id, bits)? {
+                            lhs
+                        } else {
+                            let work = self.scratch.take()?;
+                            emit_extract(self.writer(), work, lhs, Width::W32, 0, bits, false)?;
+                            work
+                        };
+                        emit_nzcv(
+                            self.writer(),
+                            AluOp::Sub,
+                            Width::W32,
+                            target,
+                            Operand::Immediate(encoded),
+                        )?;
+                        return Ok(());
+                    }
+                }
+                Cond::Lt | Cond::Ge | Cond::Le | Cond::Gt => {
+                    let rhs_signed = i64::from(((rhs_imm as u32) << shift) as i32 >> shift);
+                    if let Some((op, encoded)) = AluOp::Sub.select_immediate(Width::W32, rhs_signed)
+                    {
+                        let work = self.scratch.take()?;
+                        emit_extract(self.writer(), work, lhs, Width::W32, 0, bits, true)?;
+                        emit_nzcv(
+                            self.writer(),
+                            op,
+                            Width::W32,
+                            work,
+                            Operand::Immediate(encoded),
+                        )?;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+            let aligned_lhs = self.scratch.take()?;
+            jit!(self.writer();
+                lsl W(aligned_lhs.index()), W(lhs.index()), #shift
+            )?;
+            let aligned_rhs = ((rhs_imm as u64 & mask) << shift) as i64;
             if let Some((AluOp::Sub, immediate)) =
                 AluOp::Sub.select_immediate(Width::W32, aligned_rhs)
             {
@@ -477,6 +533,10 @@ impl FlagEmitter<'_, '_, '_> {
             return Ok(());
         }
 
+        let aligned_lhs = self.scratch.take()?;
+        jit!(self.writer();
+            lsl W(aligned_lhs.index()), W(lhs.index()), #shift
+        )?;
         let rhs = self.input(rhs, Width::W32)?;
         jit!(self.writer();
             subs WZR, W(aligned_lhs.index()), W(rhs.index()), lsl #shift
@@ -490,8 +550,9 @@ pub(super) fn emit_compare(
     scratch: Scratch,
     lhs: ValueId,
     rhs: ValueId,
+    condition: Cond,
 ) -> Result<(), CompileError> {
-    FlagEmitter::new(emitter, scratch).compare(lhs, rhs)
+    FlagEmitter::new(emitter, scratch).compare(lhs, rhs, condition)
 }
 
 impl<'a, 'ir, 'code> FlagEmitter<'a, 'ir, 'code> {

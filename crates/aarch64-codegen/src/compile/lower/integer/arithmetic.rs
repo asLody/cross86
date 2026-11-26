@@ -479,6 +479,7 @@ impl LowerCtx<'_, '_, '_> {
         };
         if size.bits() < 32 {
             let shift = i64::from(32 - size.bits());
+            let mask = (1_u64 << size.bits()) - 1;
             let same_input = lhs == rhs;
             if op == AluOp::Sub && immediate(self.emitter.superblock, lhs) == Some(0) {
                 let rhs = self.input(rhs, Width::W32)?;
@@ -486,6 +487,57 @@ impl LowerCtx<'_, '_, '_> {
                     subs WZR, WZR, W(rhs.index()), lsl #shift
                 )?;
                 return Ok(());
+            }
+            if !same_input && let Some(rhs_imm) = immediate(self.emitter.superblock, rhs) {
+                match op {
+                    AluOp::Add | AluOp::Sub => {
+                        let aligned_rhs = ((rhs_imm as u64 & mask) << shift) as i64;
+                        if let Some((selected_op, encoded)) =
+                            op.select_immediate(Width::W32, aligned_rhs)
+                            && selected_op == op
+                        {
+                            let lhs = self.input(lhs, Width::W32)?;
+                            let work = self.scratch.take()?;
+                            jit!(self.writer();
+                                lsl W(work.index()), W(lhs.index()), #shift
+                            )?;
+                            emit_nzcv(
+                                self.writer(),
+                                op,
+                                Width::W32,
+                                work,
+                                Operand::Immediate(encoded),
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                    AluOp::And => {
+                        let masked = (rhs_imm as u64 & mask) as i64;
+                        if masked == 0 {
+                            jit!(self.writer(); adds WZR, WZR, #0)?;
+                            return Ok(());
+                        }
+                        if let Some((AluOp::And, encoded)) =
+                            AluOp::And.select_immediate(Width::W32, masked)
+                        {
+                            let lhs = self.input(lhs, Width::W32)?;
+                            let work = self.scratch.take()?;
+                            emit_binary(
+                                self.writer(),
+                                AluOp::And,
+                                Width::W32,
+                                work,
+                                lhs,
+                                Operand::Immediate(encoded),
+                            )?;
+                            jit!(self.writer();
+                                adds WZR, WZR, W(work.index()), lsl #shift
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
             }
             let lhs = self.input(lhs, Width::W32)?;
             let rhs = self.input(rhs, Width::W32)?;

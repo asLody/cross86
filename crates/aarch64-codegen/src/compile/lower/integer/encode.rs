@@ -451,7 +451,7 @@ pub(super) fn emit_resize(
     Ok(())
 }
 
-pub(super) fn emit_extract(
+pub(in crate::compile::lower) fn emit_extract(
     writer: &mut CodeWriter<'_>,
     dst: Gpr,
     src: Gpr,

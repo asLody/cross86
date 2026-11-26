@@ -140,6 +140,7 @@ mod tests {
     }
 }
 
+#[inline(never)]
 pub(super) fn eliminate(superblock: &mut SuperBlock, pool: &BufferPool, forward: bool) {
     if !has_sinkable_branch_exit(superblock) {
         return;

@@ -28,6 +28,7 @@ pub(crate) mod hints {
     pub(crate) const WORD_OVERHEAD: u32 = 1 << 12;
     pub(crate) const SIGNED_MUL_RFLAGS: u32 = 1 << 13;
     pub(crate) const ALIAS: u32 = 1 << 14;
+    pub(crate) const SHIFT: u32 = 1 << 15;
 
     pub(crate) const OPCODE_HINTS: [u32; Opcode::COUNT] = {
         let mut table = [0_u32; Opcode::COUNT];
@@ -85,6 +86,11 @@ pub(crate) mod hints {
                 Opcode::SignExtend => SIGN_EXTEND,
                 Opcode::CarryInvert => CARRY_INVERT,
                 Opcode::StorePf | Opcode::StoreAf => AUX_FLAG_STORE,
+                Opcode::ShiftLeft
+                | Opcode::ShiftRight
+                | Opcode::ShiftRightSigned
+                | Opcode::RotateLeft
+                | Opcode::RotateRight => SHIFT,
                 _ => 0,
             };
             index += 1;

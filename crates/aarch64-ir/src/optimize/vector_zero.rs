@@ -1,6 +1,8 @@
 use crate::pool::BufferPool;
 use crate::{ArenaId, BlockId, InstId, Opcode, StateSlot, SuperBlock};
 
+#[cold]
+#[inline(never)]
 pub(super) fn forward(superblock: &mut SuperBlock, pool: &BufferPool) {
     let block_count = superblock.blocks().count();
     if block_count == 0 {

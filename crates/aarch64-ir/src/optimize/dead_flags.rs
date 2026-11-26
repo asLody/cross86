@@ -1,8 +1,8 @@
 use crate::superblock::hints;
 use crate::{
-    ArenaId, BlockId, BranchTarget, FlagMask, FlagRecovery, FlagValue, InstId, IntegerSize,
-    NzcvCondition, Opcode, ParityControl, RecoveryFlags, RmifControl, SuperBlock, TerminatorKind,
-    ValueId, op::AuxValue, pool::BufferPool,
+    ArenaId, BitRange, BlockId, BranchTarget, FlagMask, FlagRecovery, FlagValue, InstId,
+    IntegerSize, NzcvCondition, Opcode, ParityControl, RecoveryFlags, RmifControl, SuperBlock,
+    TerminatorKind, Type, ValueId, op::AuxValue, pool::BufferPool,
 };
 
 const NZCV: FlagMask = FlagMask::NZCV;
@@ -688,6 +688,7 @@ fn match_single_use_narrow_and_imm(
     }
 }
 
+#[inline(never)]
 fn widen_unsigned_compare(superblock: &mut SuperBlock, inst: InstId, required: FlagMask) {
     let instruction = superblock.instructions[inst];
     if instruction.opcode() != Opcode::SubNzcv
@@ -703,28 +704,81 @@ fn widen_unsigned_compare(superblock: &mut SuperBlock, inst: InstId, required: F
     let Some(operands) = superblock.operands(inst) else {
         return;
     };
-    // Widen only values already represented without a separate zero extension.
-    // Unsigned subtraction preserves C/Z, but not the narrow signed flags.
     if operands.iter().all(|&value| {
-        let Some(value) = superblock.resolve_alias(value) else {
-            return false;
-        };
-        let Some((definition, 0)) = superblock.defining_instruction(value) else {
-            return false;
-        };
-        let Some(producer) = superblock.instruction(definition) else {
-            return false;
-        };
-        match producer.opcode() {
-            Opcode::Immediate => producer.aux() < (1_u64 << size.bits()),
-            Opcode::LoadMem | Opcode::Extract | Opcode::Truncate => superblock
-                .value(value)
-                .and_then(|record| record.ty().bit_width())
-                .is_some_and(|bits| bits <= u16::from(size.bits())),
-            _ => false,
-        }
+        superblock
+            .value(value)
+            .and_then(|record| record.ty().bit_width())
+            .is_some_and(|bits| bits >= 32)
+            && is_zero_extended_to_width(superblock, value, size.bits(), 0)
     }) {
         superblock.instructions[inst].replace_opcode(Opcode::SubNzcv, IntegerSize::I32.encode());
+    }
+}
+
+#[inline(never)]
+fn is_zero_extended_to_width(
+    superblock: &SuperBlock,
+    value: ValueId,
+    bits: u8,
+    depth: u8,
+) -> bool {
+    if depth >= 6 || bits >= 32 {
+        return false;
+    }
+    let Some(resolved) = superblock.resolve_alias(value) else {
+        return false;
+    };
+    let Some(resolved_bits) = superblock
+        .value(resolved)
+        .and_then(|record| record.ty().bit_width())
+    else {
+        return false;
+    };
+    let Some((definition, 0)) = superblock.defining_instruction(resolved) else {
+        return false;
+    };
+    let Some(producer) = superblock.instruction(definition) else {
+        return false;
+    };
+    let limit = 1_u64 << bits;
+    let resolved_mask = if resolved_bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << resolved_bits) - 1
+    };
+    match producer.opcode() {
+        Opcode::Immediate => (producer.aux() & resolved_mask) < limit,
+        Opcode::LoadMem | Opcode::Extract | Opcode::Truncate => resolved_bits <= u16::from(bits),
+        Opcode::Copy => superblock
+            .operands(definition)
+            .and_then(|ops| ops.first())
+            .copied()
+            .is_some_and(|src| is_zero_extended_to_width(superblock, src, bits, depth + 1)),
+        Opcode::ExtractBits => {
+            BitRange::decode(producer.aux()).is_some_and(|range| range.bits() <= bits)
+        }
+        Opcode::And => superblock.operands(definition).is_some_and(|ops| {
+            ops.iter().any(|&op| {
+                superblock
+                    .immediate_value(op)
+                    .is_some_and(|imm| (imm & resolved_mask) < limit)
+            })
+        }),
+        Opcode::ShiftRight => {
+            resolved_bits <= 32
+                && superblock.operands(definition).is_some_and(|ops| {
+                    ops.get(1)
+                        .and_then(|&count| superblock.immediate_value(count))
+                        .is_some_and(|count| {
+                            count < u64::from(resolved_bits)
+                                && resolved_bits - count as u16 <= u16::from(bits)
+                        })
+                })
+        }
+        Opcode::NzcvSelect | Opcode::Icmp => true,
+        Opcode::Parity => ParityControl::decode(producer.aux())
+            .is_some_and(|control| control.mask() && !control.boolean_input()),
+        _ => false,
     }
 }
 
@@ -753,6 +807,8 @@ fn discard_flag_result(superblock: &mut SuperBlock, inst: InstId, instruction: c
     superblock.instructions[inst].discard_results(opcode, size.encode());
 }
 
+#[cold]
+#[inline(never)]
 fn sink_exit_carry_inverts(
     superblock: &mut SuperBlock,
     live_in: &[FlagMask],
@@ -840,6 +896,8 @@ fn internal_target_flags(target: BranchTarget, live_in: &[FlagMask]) -> FlagMask
     }
 }
 
+#[cold]
+#[inline(never)]
 fn sink_path_flag_stores(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
     for index in 0..superblock.blocks().count() {
         let block = BlockId::from_index(index)
@@ -1019,6 +1077,8 @@ impl ProducerRewrite {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn use_native_multiply_recovery(superblock: &mut SuperBlock) {
     for index in 0..superblock.recoveries.len() {
         let Some(recovery) = superblock.recoveries[index] else {
@@ -1048,6 +1108,8 @@ fn use_native_multiply_recovery(superblock: &mut SuperBlock) {
 ///
 /// The block state is initialized conservatively so backedges retain the full
 /// reduction. Forward acyclic paths can propagate the cheaper Boolean form.
+#[cold]
+#[inline(never)]
 fn optimize_parity(
     superblock: &mut SuperBlock,
     predecessor_offsets: &[u32],
@@ -1104,6 +1166,7 @@ fn optimize_parity(
     pool.give_flags(full);
 }
 
+#[inline(never)]
 fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
     for index in 0..superblock.blocks().count() {
         let block = BlockId::from_index(index)
@@ -1164,18 +1227,83 @@ fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             superblock.remove_instruction(producer);
             continue;
         }
-        if !matches!(instruction.opcode(), Opcode::SubWithFlags | Opcode::SubNzcv) {
+        if matches!(instruction.opcode(), Opcode::TestNz | Opcode::TestZ)
+            && matches!(condition, NzcvCondition::Equal | NzcvCondition::NotEqual)
+        {
+            let Some([lhs, rhs]) = superblock.operands(producer) else {
+                continue;
+            };
+            let (lhs, rhs) = (*lhs, *rhs);
+            let Some(size) = IntegerSize::decode(instruction.aux()) else {
+                continue;
+            };
+            let Some(lhs_ty) = superblock.value(lhs).map(|record| record.ty()) else {
+                continue;
+            };
+            let lhs_bits = match lhs_ty {
+                Type::I32 => 32_u8,
+                Type::I64 => 64_u8,
+                _ => continue,
+            };
+            let exact_zero_test = superblock.immediate_value(lhs).is_none()
+                && superblock.resolve_alias(lhs).is_some()
+                && superblock.resolve_alias(lhs) == superblock.resolve_alias(rhs)
+                && (size.bits() == lhs_bits
+                    || (size.bits() < 32
+                        && lhs_ty == Type::I32
+                        && is_zero_extended_to_width(superblock, lhs, size.bits(), 0)));
+            let both_exits = matches!(taken, BranchTarget::Exit { .. })
+                && matches!(skipped, BranchTarget::Exit { .. });
+            let can_swap = condition == NzcvCondition::NotEqual
+                || (superblock.branch_flags(block, true).next().is_none()
+                    && superblock.branch_flags(block, false).next().is_none());
+            if !exact_zero_test
+                || !can_swap
+                || (both_exits && !superblock.exit_state(block).is_empty())
+            {
+                continue;
+            }
+            superblock.retain_value(lhs);
+            let Some(terminator) = superblock
+                .blocks
+                .get_mut(block)
+                .and_then(|record| record.terminator.as_mut())
+            else {
+                continue;
+            };
+            let TerminatorKind::Branch {
+                condition: branch_condition,
+                taken: branch_taken,
+                skipped: branch_skipped,
+            } = terminator.kind_mut()
+            else {
+                continue;
+            };
+            if condition == NzcvCondition::Equal {
+                core::mem::swap(branch_taken, branch_skipped);
+            }
+            *branch_condition = crate::BranchCondition::Value(lhs);
+            superblock.remove_instruction(producer);
             continue;
         }
-        if instruction.opcode() == Opcode::SubNzcv
-            && IntegerSize::decode(instruction.aux()).is_none_or(|size| size.bits() < 32)
-        {
+        if !matches!(instruction.opcode(), Opcode::SubWithFlags | Opcode::SubNzcv) {
             continue;
         }
         let Some([lhs, rhs]) = superblock.operands(producer) else {
             continue;
         };
         let (lhs, rhs) = (*lhs, *rhs);
+        if instruction.opcode() == Opcode::SubNzcv {
+            let Some(size) = IntegerSize::decode(instruction.aux()) else {
+                continue;
+            };
+            let lhs_bits = superblock
+                .value(lhs)
+                .and_then(|record| record.ty().bit_width());
+            if size.bits() < 32 && lhs_bits != Some(u16::from(size.bits())) {
+                continue;
+            }
+        }
         if instruction.result_count() != 0 && !results_unused(superblock, producer) {
             continue;
         }
@@ -2256,6 +2384,103 @@ mod tests {
             .find(|(_, instruction)| instruction.opcode() == Opcode::UnsignedDivideWide)
             .unwrap_or_else(|| panic!("divide must remain"));
         assert_eq!(inst.aux(), 2);
+    }
+
+    #[test]
+    fn widen_unsigned_compare_checks_shift_bounds_and_masks() {
+        for (shift_count, widened) in [(24, true), (23, false), (32, false)] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let mut block = builder.block(builder.entry()).unwrap();
+            let gpr = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap();
+            let low32 = block.truncate(source, gpr, Type::I32).unwrap();
+            let cnt = block.immediate(source, Type::I32, shift_count).unwrap();
+            let shifted = block.shift_right(source, low32, cnt, Type::I32).unwrap();
+            let rhs = block.immediate(source, Type::I32, 2).unwrap();
+            block
+                .sub_nzcv(source, shifted, rhs, IntegerSize::I8)
+                .unwrap();
+            block
+                .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                .unwrap();
+            let mut ir = builder.finish().unwrap();
+            let inst = ir
+                .instructions()
+                .find(|(_, instruction)| instruction.opcode() == Opcode::SubNzcv)
+                .unwrap()
+                .0;
+            widen_unsigned_compare(&mut ir, inst, FlagMask::ZF);
+            assert_eq!(
+                IntegerSize::decode(ir.instructions[inst].aux()),
+                Some(if widened {
+                    IntegerSize::I32
+                } else {
+                    IntegerSize::I8
+                }),
+                "shift_count={shift_count}"
+            );
+            verify(&ir).unwrap();
+        }
+    }
+
+    #[test]
+    fn fold_branches_folds_self_test_and_skips_immediate() {
+        for (is_imm, cond, expect_value) in [
+            (false, NzcvCondition::NotEqual, true),
+            (false, NzcvCondition::Equal, true),
+            (true, NzcvCondition::NotEqual, false),
+        ] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
+            let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
+            let entry = builder.entry();
+            let b_taken = builder.create_block().unwrap();
+            let b_skipped = builder.create_block().unwrap();
+            {
+                let mut block = builder.block(entry).unwrap();
+                let val = if is_imm {
+                    block.immediate(source, Type::I32, 7).unwrap()
+                } else {
+                    let gpr = block
+                        .read_state(source, Type::I64, StateSlot::Gpr(0))
+                        .unwrap();
+                    block.truncate(source, gpr, Type::I32).unwrap()
+                };
+                block.test_nz(source, val, val, IntegerSize::I32).unwrap();
+                let e_t = block.edge(b_taken).unwrap();
+                let e_s = block.edge(b_skipped).unwrap();
+                block
+                    .branch(
+                        Some(source),
+                        crate::BranchCondition::Nzcv(cond),
+                        e_t,
+                        e_s,
+                    )
+                    .unwrap();
+            }
+            for target_block in [b_taken, b_skipped] {
+                let mut block = builder.block(target_block).unwrap();
+                block
+                    .invalidate_flags(source, FlagMask::ARITHMETIC)
+                    .unwrap();
+                block
+                    .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+                    .unwrap();
+            }
+            let mut ir = builder.finish().unwrap();
+            crate::optimize(&mut ir, false);
+            verify(&ir).unwrap();
+            let term = ir.block(entry).unwrap().terminator().unwrap();
+            let TerminatorKind::Branch { condition, .. } = term.kind() else {
+                panic!("expected branch");
+            };
+            assert_eq!(
+                matches!(condition, crate::BranchCondition::Value(_)),
+                expect_value,
+                "is_imm={is_imm}, cond={cond:?}"
+            );
+        }
     }
 }
 

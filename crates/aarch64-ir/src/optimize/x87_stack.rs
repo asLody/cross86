@@ -17,6 +17,8 @@ struct StackValue {
 /// The x87 stack remains materialized at every externally observable boundary.
 /// Between boundaries, arithmetic results stay in SSA values and only the last
 /// producer for each logical stack slot commits to the runtime state.
+#[cold]
+#[inline(never)]
 pub(super) fn forward(superblock: &mut SuperBlock) {
     let block_count = superblock.blocks().count();
     for index in 0..block_count {

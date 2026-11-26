@@ -12,7 +12,7 @@ use super::super::allocation::Location;
 use super::super::condition::Cond;
 use super::super::output::CompiledBlockEntry;
 use super::super::scratch::BufferPool;
-use super::super::selection::{BitSlice, constant_compare, zero_test};
+use super::super::selection::{BitSlice, constant_compare, upper_bits_are_zero, zero_test};
 use super::super::{CompileError, CompiledExit, CompiledExitTarget, LoweringSite, StateBindings};
 use super::Emitter;
 use super::copies::ParallelCopy;
@@ -353,8 +353,9 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
         }
 
         let scratch = Scratch::new(self.emitter.config.gprs.scratch);
-        flags::emit_compare(self.emitter, scratch, lhs, rhs)?;
-        Ok(Branch::Conditional(Cond::from_nzcv(condition)))
+        let cond = Cond::from_nzcv(condition);
+        flags::emit_compare(self.emitter, scratch, lhs, rhs, cond)?;
+        Ok(Branch::Conditional(cond))
     }
 
     fn emit_block_branch(
@@ -629,8 +630,11 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
             None => return Err(CompileError::InvalidValue(value)),
         };
         let value_bits = ty.bit_width().unwrap_or(32) as u8;
-        let direct =
-            slice.lsb() == 0 && (slice.bits() == value_bits || matches!(slice.bits(), 32 | 64));
+        let direct = slice.lsb() == 0
+            && (slice.bits() == value_bits
+                || matches!(slice.bits(), 32 | 64)
+                || (value_bits <= 32
+                    && upper_bits_are_zero(self.emitter.superblock, value, slice.bits())?));
         let mask = (!0_u64 >> (64 - slice.bits())) << slice.lsb();
         Ok(BranchTest {
             register,

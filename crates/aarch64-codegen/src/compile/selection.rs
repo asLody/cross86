@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 
 use aarch64_ir::{
-    ArenaId, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget, InstId, IntegerSize,
-    MemoryAccess, NzcvCondition, Opcode, SuperBlock, TerminatorKind, Type, ValueDef, ValueId,
-    VectorLane,
+    ArenaId, BitRange, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget, InstId,
+    IntegerSize, MemoryAccess, NzcvCondition, Opcode, ParityControl, SuperBlock, TerminatorKind,
+    Type, ValueDef, ValueId, VectorLane,
 };
 
 use super::CompileError;
@@ -651,9 +651,17 @@ fn known_bits(
         .ok_or(CompileError::InvalidValue(value))?;
     let inst = match record.definition() {
         ValueDef::Alias { value: source } => {
+            let source_bits = value_bits(superblock, source)?;
             let facts = known_bits(superblock, source, depth + 1)?;
+            let mut zero = facts.zero;
+            if source_bits < bits
+                && source_bits <= 32
+                && w32_upper_bits_zero_inner(superblock, source, source_bits, depth + 1)?
+            {
+                zero |= mask & !bit_mask(source_bits);
+            }
             return Ok(KnownBits {
-                zero: facts.zero & mask,
+                zero: zero & mask,
                 one: facts.one & mask,
             });
         }
@@ -689,10 +697,29 @@ fn known_bits(
     let next = depth + 1;
     let facts = match instruction.opcode() {
         Opcode::Copy | Opcode::Truncate => known_bits(superblock, unary()?, next)?,
-        Opcode::NzcvSelect => KnownBits {
+        Opcode::NzcvSelect | Opcode::Icmp => KnownBits {
             zero: mask & !1,
             one: 0,
         },
+        Opcode::Parity
+            if ParityControl::decode(instruction.aux())
+                .is_some_and(|control| control.mask() && !control.boolean_input()) =>
+        {
+            KnownBits {
+                zero: mask & !1,
+                one: 0,
+            }
+        }
+        Opcode::ExtractBits => {
+            if let Some(range) = BitRange::decode(instruction.aux()) {
+                KnownBits {
+                    zero: mask & !bit_mask(range.bits().min(bits)),
+                    one: 0,
+                }
+            } else {
+                KnownBits::default()
+            }
+        }
         Opcode::ZeroExtend => {
             let input = unary()?;
             let input_bits = value_bits(superblock, input)?;
@@ -769,6 +796,84 @@ fn known_bits(
         zero: facts.zero & mask,
         one: facts.one & mask,
     })
+}
+
+pub(super) fn w32_upper_bits_zero(
+    superblock: &SuperBlock,
+    value: ValueId,
+    bits: u8,
+) -> Result<bool, CompileError> {
+    if bits >= 32 {
+        return Ok(true);
+    }
+    w32_upper_bits_zero_inner(superblock, value, bits, 0)
+}
+
+fn w32_upper_bits_zero_inner(
+    superblock: &SuperBlock,
+    value: ValueId,
+    bits: u8,
+    depth: u8,
+) -> Result<bool, CompileError> {
+    if depth >= 6 || bits >= 32 {
+        return Ok(bits >= 32);
+    }
+    let record = superblock
+        .value(value)
+        .ok_or(CompileError::InvalidValue(value))?;
+    let val_bits = value_bits(superblock, value)?;
+    let inst = match record.definition() {
+        ValueDef::Alias { value: source } => {
+            return w32_upper_bits_zero_inner(superblock, source, bits, depth + 1);
+        }
+        ValueDef::Instruction { inst, result: 0 } => inst,
+        ValueDef::Instruction { .. } => return Ok(false),
+    };
+    let instruction = superblock
+        .instruction(inst)
+        .ok_or(CompileError::InvalidInstruction(inst))?;
+    let limit = 1_u64 << bits;
+    let val_mask = bit_mask(val_bits);
+    let result = match instruction.opcode() {
+        Opcode::Immediate => (instruction.aux() & val_mask) < limit,
+        Opcode::LoadMem | Opcode::Extract | Opcode::Truncate => val_bits <= bits,
+        Opcode::ZeroExtend => superblock
+            .operands(inst)
+            .and_then(|ops| ops.first())
+            .and_then(|&src| superblock.value(src))
+            .and_then(|record| record.ty().bit_width())
+            .is_some_and(|src_bits| src_bits <= u16::from(bits)),
+        Opcode::Copy => {
+            if let Some(&src) = superblock.operands(inst).and_then(|ops| ops.first()) {
+                w32_upper_bits_zero_inner(superblock, src, bits, depth + 1)?
+            } else {
+                false
+            }
+        }
+        Opcode::ExtractBits => {
+            BitRange::decode(instruction.aux()).is_some_and(|range| range.bits() <= bits)
+        }
+        Opcode::And => superblock.operands(inst).is_some_and(|ops| {
+            ops.iter().any(|&op| {
+                immediate_value(superblock, op)
+                    .is_some_and(|imm| (imm as u64 & val_mask) < limit)
+            })
+        }),
+        Opcode::ShiftRight => {
+            val_bits <= 32
+                && superblock.operands(inst).is_some_and(|ops| {
+                    ops.get(1)
+                        .and_then(|&count| immediate_value(superblock, count))
+                        .and_then(|count| u8::try_from(count).ok())
+                        .is_some_and(|count| count < val_bits && val_bits - count <= bits)
+                })
+        }
+        Opcode::NzcvSelect | Opcode::Icmp => true,
+        Opcode::Parity => ParityControl::decode(instruction.aux())
+            .is_some_and(|control| control.mask() && !control.boolean_input()),
+        _ => false,
+    };
+    Ok(result)
 }
 
 /// Proves that a narrow definition wrote its backing W register.

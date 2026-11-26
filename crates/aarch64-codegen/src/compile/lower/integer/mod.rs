@@ -18,10 +18,10 @@ mod funnel;
 mod rotate;
 mod shift;
 
-pub(super) use encode::{Operand, emit_binary, emit_nzcv};
+pub(super) use encode::{Operand, emit_binary, emit_extract, emit_nzcv};
 use encode::{
-    canonicalize, emit_carry, emit_extract, emit_flagged, emit_insert, emit_negate, emit_resize,
-    emit_shifted, emit_unary,
+    canonicalize, emit_carry, emit_flagged, emit_insert, emit_negate, emit_resize, emit_shifted,
+    emit_unary,
 };
 use shift::{ImmediateShift, slice_width};
 
@@ -377,7 +377,7 @@ impl LowerCtx<'_, '_, '_> {
                 rhs,
                 condition,
             } => {
-                super::flags::emit_compare(self.emitter, self.scratch, lhs, rhs)?;
+                super::flags::emit_compare(self.emitter, self.scratch, lhs, rhs, condition)?;
                 condition
             }
             SelectCondition::Test {
