@@ -2522,8 +2522,32 @@ impl GuestMemoryMap {
         guest_len: u64,
         limit: u64,
     ) -> Result<u64, MemoryOpError> {
-        let mut candidate = search_start;
-        candidate = align_up(candidate, self.page_size)?;
+        const THP_ALIGN_BYTES: u64 = 2 * 1024 * 1024;
+        if self.guest_mode == GuestMode::X86_64
+            && guest_len >= THP_ALIGN_BYTES
+            && self.page_size < THP_ALIGN_BYTES
+            && THP_ALIGN_BYTES.is_multiple_of(self.page_size)
+        {
+            if let Ok(addr) = self.find_free_guest_range_aligned(
+                search_start,
+                guest_len,
+                limit,
+                THP_ALIGN_BYTES,
+            ) {
+                return Ok(addr);
+            }
+        }
+        self.find_free_guest_range_aligned(search_start, guest_len, limit, self.page_size)
+    }
+
+    fn find_free_guest_range_aligned(
+        &self,
+        search_start: u64,
+        guest_len: u64,
+        limit: u64,
+        align: u64,
+    ) -> Result<u64, MemoryOpError> {
+        let mut candidate = align_up(search_start, align)?;
 
         loop {
             let candidate_end = candidate
@@ -2538,14 +2562,14 @@ impl GuestMemoryMap {
 
             if let Some((_, prev)) = self.regions.range(..=candidate).next_back() {
                 if prev.guest_end() > candidate {
-                    candidate = align_up(prev.guest_end(), self.page_size)?;
+                    candidate = align_up(prev.guest_end(), align)?;
                     continue;
                 }
             }
 
             if let Some((_, next)) = self.regions.range(candidate..).next() {
                 if next.guest_start < candidate_end {
-                    candidate = align_up(next.guest_end(), self.page_size)?;
+                    candidate = align_up(next.guest_end(), align)?;
                     continue;
                 }
             }
@@ -2553,7 +2577,7 @@ impl GuestMemoryMap {
             if self.host_range_is_free(candidate, guest_len)? {
                 return Ok(candidate);
             }
-            candidate = align_up(candidate_end, self.page_size)?;
+            candidate = align_up(candidate_end, align)?;
         }
     }
 

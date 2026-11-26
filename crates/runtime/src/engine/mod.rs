@@ -455,13 +455,10 @@ impl<B: Backend, F> Engine<B, F> {
 }
 
 const OVERLAPPING_ENTRY_BUDGET: BlockBudget = BlockBudget {
-    instruction_limit: 16,
-    block_limit: 4,
+    instruction_limit: 128,
+    block_limit: 24,
 };
-const FRAGMENTED_ENTRY_BUDGET: BlockBudget = BlockBudget {
-    instruction_limit: 256,
-    block_limit: 64,
-};
+const FRAGMENTED_ENTRY_BUDGET: BlockBudget = BlockBudget::DEFAULT;
 const LARGE_EXECUTABLE_ENTRY_BUDGET: BlockBudget = BlockBudget {
     instruction_limit: 8,
     block_limit: 2,

@@ -2550,7 +2550,7 @@ fn interior_overlap_uses_a_bounded_compilation_budget() {
         engine.backend.limits(),
         vec![
             BlockBudget::DEFAULT.instruction_limit,
-            16,
+            super::OVERLAPPING_ENTRY_BUDGET.instruction_limit,
             BlockBudget::DEFAULT.instruction_limit,
         ]
     );
@@ -2602,7 +2602,13 @@ fn large_executable_scattered_entries_use_a_small_budget() {
 
     let limits = engine.backend.limits();
     for pair in limits[..super::LARGE_EXECUTABLE_INTERIOR_PAGE_LIMIT * 2].chunks_exact(2) {
-        assert_eq!(pair, [BlockBudget::DEFAULT.instruction_limit, 16]);
+        assert_eq!(
+            pair,
+            [
+                BlockBudget::DEFAULT.instruction_limit,
+                super::OVERLAPPING_ENTRY_BUDGET.instruction_limit,
+            ]
+        );
     }
     assert_eq!(limits.last(), Some(&8));
 
@@ -2682,7 +2688,11 @@ fn fragmented_guest_page_preserves_the_regular_budget() {
         }
 
         let mut expected = vec![budget.instruction_limit; super::FRAGMENTED_PAGE_ROOT_LIMIT];
-        expected.push(budget.instruction_limit.min(256));
+        expected.push(
+            budget
+                .instruction_limit
+                .min(super::FRAGMENTED_ENTRY_BUDGET.instruction_limit),
+        );
         assert_eq!(engine.backend.limits(), expected);
     }
 }
@@ -2703,8 +2713,10 @@ fn fragmented_page_limits_keep_both_requested_bounds() {
         assert_eq!(
             bounded_entry_budget(budget, FRAGMENTED_ENTRY_BUDGET),
             BlockBudget {
-                instruction_limit: budget.instruction_limit.min(256),
-                block_limit: budget.block_limit.min(64),
+                instruction_limit: budget
+                    .instruction_limit
+                    .min(FRAGMENTED_ENTRY_BUDGET.instruction_limit),
+                block_limit: budget.block_limit.min(FRAGMENTED_ENTRY_BUDGET.block_limit),
             }
         );
     }

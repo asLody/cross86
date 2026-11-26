@@ -329,8 +329,8 @@ pub struct BlockBudget {
 
 impl BlockBudget {
     pub const DEFAULT: Self = Self {
-        instruction_limit: 256,
-        block_limit: 64,
+        instruction_limit: 640,
+        block_limit: 96,
     };
 
     pub const SINGLE: Self = Self {

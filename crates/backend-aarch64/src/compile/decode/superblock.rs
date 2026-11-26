@@ -16,7 +16,7 @@ use super::address_set::AddressSet;
 use super::block::{BlockDecoder, BlockStep, DecodeStop, DecodedBlock, PartialBlock};
 
 const MAX_FORWARD_BRANCH_DISTANCE: u64 = 16 * 1024;
-const MAX_BACKEDGE_DISTANCE: u64 = 128;
+const MAX_BACKEDGE_DISTANCE: u64 = 512;
 const MAX_SPARSE_DIRECT_BRANCHES: usize = 8;
 const MAX_SPARSE_DIRECT_SOURCE_INSTRUCTIONS: usize = 4;
 const MAX_LEAF_INLINE_INSTRUCTIONS: usize = 12;
