@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::iter::FusedIterator;
 
 use aarch64_ir::GuestMode;
@@ -39,7 +39,7 @@ pub struct CompiledSourceMap {
     first_word: u32,
     count: u32,
     first_guest: u64,
-    entries: Box<[u32]>,
+    entries: Vec<u32>,
 }
 
 impl Default for CompiledSourceMap {
@@ -50,7 +50,7 @@ impl Default for CompiledSourceMap {
             first_word: 0,
             count: 0,
             first_guest: 0,
-            entries: Box::default(),
+            entries: Vec::new(),
         }
     }
 }
@@ -146,6 +146,11 @@ impl CompiledSourceMap {
     #[must_use]
     pub fn entries(&self) -> &[u32] {
         &self.entries
+    }
+
+    #[must_use]
+    pub fn into_entries(self) -> Vec<u32> {
+        self.entries
     }
 
     #[must_use]
@@ -247,7 +252,7 @@ impl<'a> SourceMapView<'a> {
             first_word: self.header.first_word,
             count: self.header.count,
             first_guest: self.header.first_guest,
-            entries: self.entries.into(),
+            entries: self.entries.to_vec(),
         }
     }
 
@@ -321,13 +326,19 @@ pub(super) struct SourceMapBuilder {
 }
 
 impl SourceMapBuilder {
+    #[cfg(test)]
     pub(super) fn with_capacity(mode: GuestMode, capacity: usize) -> Self {
+        Self::from_buffer(mode, Vec::with_capacity(capacity.saturating_sub(1)))
+    }
+
+    pub(super) fn from_buffer(mode: GuestMode, mut entries: Vec<u32>) -> Self {
+        entries.clear();
         Self {
             map: CompiledSourceMap {
                 mode,
                 ..CompiledSourceMap::default()
             },
-            entries: Vec::with_capacity(capacity.saturating_sub(1)),
+            entries,
             last_guest: 0,
         }
     }
@@ -384,7 +395,7 @@ impl SourceMapBuilder {
     }
 
     pub(super) fn finish(mut self) -> CompiledSourceMap {
-        self.map.entries = self.entries.into_boxed_slice();
+        self.map.entries = self.entries;
         self.map
     }
 }

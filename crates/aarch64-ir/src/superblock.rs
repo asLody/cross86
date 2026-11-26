@@ -985,7 +985,7 @@ impl SuperBlock {
 
     #[must_use]
     #[inline]
-    pub(crate) fn source_recovery_values(&self, source: SourceId) -> &[RecoveryValue] {
+    pub fn source_recovery_values(&self, source: SourceId) -> &[RecoveryValue] {
         let Some(range) = self.recovery_ranges.get(source.index()).copied() else {
             return &[];
         };

@@ -1,7 +1,6 @@
 //! Adapter from [`Aarch64Backend`] to the runtime crate's backend trait.
 
 use code_cache::{GuestCodeRange, PortableArtifact};
-use core::mem;
 use runtime::artifact_cache::ArtifactRequirements;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
@@ -147,15 +146,13 @@ impl Backend for Aarch64Backend {
         publish_exceptions(self, output, entry_addr);
     }
 
-    fn on_block_published(&self, mut output: Self::Output, _entry_addr: u64) {
-        self.ctx
-            .recycle_code(mem::take(&mut output.code_words), output.code_storage);
+    fn on_block_published(&self, output: Self::Output, _entry_addr: u64) {
+        self.ctx.recycle_output(output);
     }
 
     fn on_ephemeral_block_published(&self, mut output: Self::Output, entry_addr: u64) {
         publish_exceptions(self, &mut output, entry_addr);
-        self.ctx
-            .recycle_code(mem::take(&mut output.code_words), output.code_storage);
+        self.ctx.recycle_output(output);
     }
 
     fn on_block_invalidated(&self, block: CompiledBlock) {

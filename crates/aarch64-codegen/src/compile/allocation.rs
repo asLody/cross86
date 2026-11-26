@@ -1181,6 +1181,9 @@ impl<'a> BlockAllocator<'a> {
             .ok_or(CompileError::InvalidBlock(self.block))?;
         self.reserve_live_ins();
         let all_instructions = self.superblock.instruction_slice();
+        if block_start + instructions.len() > self.state.static_accesses.len() {
+            return Err(CompileError::CodeTooLarge);
+        }
         for (offset, &inst) in instructions.iter().enumerate() {
             let position = block_start + offset;
             let instruction = *all_instructions
@@ -1203,36 +1206,39 @@ impl<'a> BlockAllocator<'a> {
             }
             self.state
                 .begin_instruction(position, inst, input_start, input_end, protected_gprs);
-            self.state.advance_next_uses(input_start, input_end);
             let static_access = self.state.static_accesses[position];
-            if let Some(access) = static_access {
-                match access.register {
-                    StaticRegister::Gpr(_) => {
-                        self.gprs
-                            .prepare_static_access(&mut self.state, access, inst)?;
-                    }
-                    StaticRegister::Vector(_) => {
-                        self.vectors
-                            .prepare_static_access(&mut self.state, access, inst)?;
+            let fused_next_uses = static_access.is_none() && !self.state.any_spilled;
+            if !fused_next_uses {
+                self.state.advance_next_uses(input_start, input_end);
+                if let Some(access) = static_access {
+                    match access.register {
+                        StaticRegister::Gpr(_) => {
+                            self.gprs
+                                .prepare_static_access(&mut self.state, access, inst)?;
+                        }
+                        StaticRegister::Vector(_) => {
+                            self.vectors
+                                .prepare_static_access(&mut self.state, access, inst)?;
+                        }
                     }
                 }
-            }
-            if self.state.any_spilled {
-                for index in input_start..input_end {
-                    let operand = self.state.allocated_operands[index];
-                    if operand.is_recovery() {
-                        continue;
-                    }
-                    let value = operand.value();
-                    let ty = self
-                        .superblock
-                        .value(self.state.representatives[value.index()])
-                        .map(|value| value.ty())
-                        .ok_or(CompileError::InvalidValue(value))?;
-                    if GprClass::accepts(ty) {
-                        self.gprs.fill_operand(&mut self.state, value, inst)?;
-                    } else if VectorClass::accepts(ty) {
-                        self.vectors.fill_operand(&mut self.state, value, inst)?;
+                if self.state.any_spilled {
+                    for index in input_start..input_end {
+                        let operand = self.state.allocated_operands[index];
+                        if operand.is_recovery() {
+                            continue;
+                        }
+                        let value = operand.value();
+                        let ty = self
+                            .superblock
+                            .value(self.state.representatives[value.index()])
+                            .map(|value| value.ty())
+                            .ok_or(CompileError::InvalidValue(value))?;
+                        if GprClass::accepts(ty) {
+                            self.gprs.fill_operand(&mut self.state, value, inst)?;
+                        } else if VectorClass::accepts(ty) {
+                            self.vectors.fill_operand(&mut self.state, value, inst)?;
+                        }
                     }
                 }
             }
@@ -1244,6 +1250,9 @@ impl<'a> BlockAllocator<'a> {
             for index in input_start..input_end {
                 let allocation = self.state.allocated_operands[index];
                 let value = allocation.value();
+                if fused_next_uses {
+                    self.state.next_uses[value.index()] = self.state.input_next[index];
+                }
                 let packed = self.state.current_locations[value.index()];
                 let register = if let Some(register) = packed.physical_register() {
                     register

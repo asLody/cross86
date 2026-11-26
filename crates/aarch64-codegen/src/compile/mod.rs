@@ -1130,6 +1130,7 @@ pub fn compile_value<B: StateBindings>(
         config,
         &mut words[reserved_body_word_offset..],
         lower::AllocationMode::Ready,
+        None,
     )
     .compile_value(bindings, root)?;
     let spill_bytes = allocation.spill_bytes();
@@ -1140,7 +1141,6 @@ pub fn compile_value<B: StateBindings>(
     Ok(emission.into_code(words, code_word_offset, body_word_offset, spill_bytes, None))
 }
 
-/// Compiles a complete SSA superblock directly to AArch64 instructions.
 pub fn compile<B: StateBindings>(
     superblock: &SuperBlock,
     bindings: &B,
@@ -1149,7 +1149,6 @@ pub fn compile<B: StateBindings>(
     compile_with(superblock, bindings, config, &BufferPool::default())
 }
 
-/// Compiles a superblock, recycling analysis buffers through `scratch`.
 pub fn compile_with<B: StateBindings>(
     superblock: &SuperBlock,
     bindings: &B,
@@ -1188,13 +1187,21 @@ pub fn compile_with<B: StateBindings>(
         fast_config,
         &mut words[reserved_body_word_offset..capacity],
         lower::AllocationMode::BlockLocal,
+        Some(pool),
     )
     .compile_superblock(bindings, pool)?;
     let spill_bytes = allocation.spill_bytes();
     let (emission, allocation, config) = if spill_bytes == 0 {
         (emission, allocation, fast_config)
     } else {
-        drop(emission);
+        pool.recycle_metadata(
+            emission.faults,
+            emission.statepoints,
+            emission.recovery_values,
+            emission.flag_recipes,
+            emission.recovery_immediates,
+            emission.source_map.into_entries(),
+        );
         allocation.recycle(pool);
         let mut allocation =
             Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
@@ -1208,6 +1215,7 @@ pub fn compile_with<B: StateBindings>(
             config,
             &mut words[reserved_body_word_offset..capacity],
             lower::AllocationMode::Ready,
+            Some(pool),
         )
         .compile_superblock(bindings, pool)?;
         (emission, allocation, config)

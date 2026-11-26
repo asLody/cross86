@@ -8,25 +8,23 @@ use super::allocation::{
     StaticRegister,
 };
 use super::lower::control::{EdgeStub, ExitStub, Fixup};
+use super::output::{
+    CompiledFault, CompiledFlags, CompiledRecoveryValue, CompiledStatepoint, RecoveryImmediate,
+};
 use super::selection::MachineInput;
 
-/// Buffers recycled across compilations.
-///
-/// Compiling one unit allocates a few hundred short-lived vectors, and units
-/// are small, so the allocator dominates compile time. A pool hands those
-/// vectors back instead of returning them to the allocator.
-///
-/// `take` always yields an empty vector, because `give` clears before pooling.
-/// A site that takes and resizes therefore behaves exactly as if it had built a
-/// fresh vector, and a site that forgets to give one back only loses the reuse.
-/// Pools are held behind `RefCell` so a shared reference threads through the
-/// pipeline without competing with the borrows the analyses already hold.
 macro_rules! pools {
     ($(($field:ident, $take:ident, $give:ident, $ty:ty)),* $(,)?) => {
         #[derive(Debug, Default)]
         pub struct BufferPool {
             $($field: RefCell<Vec<Vec<$ty>>>,)*
             code: RefCell<Vec<u32>>,
+            faults: RefCell<Vec<CompiledFault>>,
+            statepoints: RefCell<Vec<CompiledStatepoint>>,
+            recovery_values: RefCell<Vec<CompiledRecoveryValue>>,
+            flag_recipes: RefCell<Vec<CompiledFlags>>,
+            recovery_immediates: RefCell<Vec<RecoveryImmediate>>,
+            source_map_entries: RefCell<Vec<u32>>,
         }
 
         impl BufferPool {
@@ -84,12 +82,6 @@ pools! {
 }
 
 impl BufferPool {
-    /// Scratch the emitter writes machine words into.
-    ///
-    /// Unlike the pools above this one keeps its length rather than being
-    /// cleared, because the emitter needs an initialized slice to write over.
-    /// Holding the high-water length means a reuse costs neither an allocation
-    /// nor a zero fill; only a unit larger than every unit before it grows it.
     pub(super) fn take_code(&self, len: usize) -> Vec<u32> {
         let mut code = core::mem::take(&mut *self.code.borrow_mut());
         if code.len() < len {
@@ -102,14 +94,92 @@ impl BufferPool {
         *self.code.borrow_mut() = code;
     }
 
-    /// Drops every pooled buffer.
-    ///
-    /// Pools grow to the largest unit compiled so far and stay there, so a
-    /// long-lived backend can release them when it no longer expects to
-    /// compile.
+    pub(super) fn take_faults(&self) -> Vec<CompiledFault> {
+        let mut buf = core::mem::take(&mut *self.faults.borrow_mut());
+        buf.clear();
+        buf
+    }
+
+    pub(super) fn take_statepoints(&self) -> Vec<CompiledStatepoint> {
+        let mut buf = core::mem::take(&mut *self.statepoints.borrow_mut());
+        buf.clear();
+        buf
+    }
+
+    pub(super) fn take_recovery_values(&self) -> Vec<CompiledRecoveryValue> {
+        let mut buf = core::mem::take(&mut *self.recovery_values.borrow_mut());
+        buf.clear();
+        buf
+    }
+
+    pub(super) fn take_flag_recipes(&self) -> Vec<CompiledFlags> {
+        let mut buf = core::mem::take(&mut *self.flag_recipes.borrow_mut());
+        buf.clear();
+        buf
+    }
+
+    pub(super) fn take_recovery_immediates(&self) -> Vec<RecoveryImmediate> {
+        let mut buf = core::mem::take(&mut *self.recovery_immediates.borrow_mut());
+        buf.clear();
+        buf
+    }
+
+    pub(super) fn take_source_map_entries(&self) -> Vec<u32> {
+        let mut buf = core::mem::take(&mut *self.source_map_entries.borrow_mut());
+        buf.clear();
+        buf
+    }
+
+    pub fn recycle_metadata(
+        &self,
+        mut faults: Vec<CompiledFault>,
+        mut statepoints: Vec<CompiledStatepoint>,
+        mut recovery_values: Vec<CompiledRecoveryValue>,
+        mut flag_recipes: Vec<CompiledFlags>,
+        mut recovery_immediates: Vec<RecoveryImmediate>,
+        mut source_map_entries: Vec<u32>,
+    ) {
+        if faults.capacity() != 0 {
+            faults.clear();
+            *self.faults.borrow_mut() = faults;
+        }
+        if statepoints.capacity() != 0 {
+            statepoints.clear();
+            *self.statepoints.borrow_mut() = statepoints;
+        }
+        if recovery_values.capacity() != 0 {
+            recovery_values.clear();
+            *self.recovery_values.borrow_mut() = recovery_values;
+        }
+        if flag_recipes.capacity() != 0 {
+            flag_recipes.clear();
+            *self.flag_recipes.borrow_mut() = flag_recipes;
+        }
+        if recovery_immediates.capacity() != 0 {
+            recovery_immediates.clear();
+            *self.recovery_immediates.borrow_mut() = recovery_immediates;
+        }
+        if source_map_entries.capacity() != 0 {
+            source_map_entries.clear();
+            *self.source_map_entries.borrow_mut() = source_map_entries;
+        }
+    }
+
     pub fn clear(&self) {
         self.code.borrow_mut().clear();
         self.code.borrow_mut().shrink_to_fit();
+        self.faults.borrow_mut().clear();
+        self.faults.borrow_mut().shrink_to_fit();
+        self.statepoints.borrow_mut().clear();
+        self.statepoints.borrow_mut().shrink_to_fit();
+        self.recovery_values.borrow_mut().clear();
+        self.recovery_values.borrow_mut().shrink_to_fit();
+        self.flag_recipes.borrow_mut().clear();
+        self.flag_recipes.borrow_mut().shrink_to_fit();
+        self.recovery_immediates.borrow_mut().clear();
+        self.recovery_immediates.borrow_mut().shrink_to_fit();
+        self.source_map_entries.borrow_mut().clear();
+        self.source_map_entries.borrow_mut().shrink_to_fit();
         self.positions.borrow_mut().clear();
         self.bytes.borrow_mut().clear();
         self.blocks.borrow_mut().clear();

@@ -94,20 +94,33 @@ struct EmissionMetadata {
 }
 
 impl EmissionMetadata {
-    fn new(superblock: &SuperBlock) -> Self {
-        Self {
-            faults: Vec::new(),
-            atomic_slow_paths: Vec::new(),
-            tso_patches: Vec::new(),
-            statepoints: Vec::new(),
-            recovery_values: Vec::new(),
-            flag_recipes: Vec::new(),
-            recovery_immediates: Vec::new(),
-            guest_address_slots: Vec::new(),
-            source_map: SourceMapBuilder::with_capacity(
-                superblock.mode(),
-                superblock.source_count().min(16),
-            ),
+    fn new(superblock: &SuperBlock, pool: Option<&super::scratch::BufferPool>) -> Self {
+        match pool {
+            Some(pool) => Self {
+                faults: pool.take_faults(),
+                atomic_slow_paths: Vec::new(),
+                tso_patches: Vec::new(),
+                statepoints: pool.take_statepoints(),
+                recovery_values: pool.take_recovery_values(),
+                flag_recipes: pool.take_flag_recipes(),
+                recovery_immediates: pool.take_recovery_immediates(),
+                guest_address_slots: Vec::new(),
+                source_map: SourceMapBuilder::from_buffer(
+                    superblock.mode(),
+                    pool.take_source_map_entries(),
+                ),
+            },
+            None => Self {
+                faults: Vec::new(),
+                atomic_slow_paths: Vec::new(),
+                tso_patches: Vec::new(),
+                statepoints: Vec::new(),
+                recovery_values: Vec::new(),
+                flag_recipes: Vec::new(),
+                recovery_immediates: Vec::new(),
+                guest_address_slots: Vec::new(),
+                source_map: SourceMapBuilder::from_buffer(superblock.mode(), Vec::new()),
+            },
         }
     }
 
@@ -261,6 +274,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
         config: CompileConfig,
         code: &'code mut [u32],
         allocation_mode: AllocationMode,
+        pool: Option<&super::scratch::BufferPool>,
     ) -> Self {
         Self {
             superblock,
@@ -268,7 +282,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             allocation,
             config,
             writer: CodeWriter::with_literal_pool(code),
-            metadata: EmissionMetadata::new(superblock),
+            metadata: EmissionMetadata::new(superblock, pool),
             atomic_fallbacks: Vec::new(),
             poll_traps: Vec::new(),
             point: EmissionPoint::None,

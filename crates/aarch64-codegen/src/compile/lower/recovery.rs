@@ -13,16 +13,20 @@ pub(super) fn record(
 ) -> Result<(), CompileError> {
     let word_offset =
         u32::try_from(ctx.emitter.writer.pos()).map_err(|_| CompileError::CodeTooLarge)?;
-    let guest_ip = ctx
+    let source = ctx
         .instruction
         .source()
-        .and_then(|source| ctx.emitter.superblock.source(source))
+        .ok_or(CompileError::InvalidInstruction(ctx.inst))?;
+    let guest_ip = ctx
+        .emitter
+        .superblock
+        .source(source)
         .map(|source| source.ip())
         .ok_or(CompileError::InvalidInstruction(ctx.inst))?;
     let flags = compile_flags(ctx, flags.recipe())?;
-    let recovery_count = ctx.emitter.superblock.recovery_values(ctx.inst).len();
+    let recovery_count = ctx.emitter.superblock.source_recovery_values(source).len();
     for index in 0..recovery_count {
-        let recovery = ctx.emitter.superblock.recovery_values(ctx.inst)[index];
+        let recovery = ctx.emitter.superblock.source_recovery_values(source)[index];
         let value = match recovery.source() {
             RecoverySource::Value(value) => match ctx.value_type(value)? {
                 Type::V128 => vector(ctx, value)?,

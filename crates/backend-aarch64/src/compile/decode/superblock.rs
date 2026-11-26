@@ -426,9 +426,16 @@ impl<'source, 'buffer, 'instructions, 'code>
 
     fn decode(mut self) -> Result<DecodedSuperBlock, BackendError> {
         while let Some(guest_rip) = self.pending.pop_first() {
-            if self.has_block(guest_rip) || self.rejected.contains(guest_rip) {
+            if self.rejected.contains(guest_rip) {
                 continue;
             }
+            let Ok(insert_idx) = self
+                .blocks
+                .binary_search_by_key(&guest_rip, DecodedBlock::start)
+                .map_or_else(Ok, |_| Err(()))
+            else {
+                continue;
+            };
             if guest_rip != self.request.guest_rip
                 && self.request.code_validation == CodeValidation::None
                 && self.block_decoder.reuse_translation_at(guest_rip)
@@ -436,7 +443,7 @@ impl<'source, 'buffer, 'instructions, 'code>
                 self.reject(guest_rip);
                 continue;
             }
-            if self.split_block(guest_rip) {
+            if self.split_block_at(insert_idx, guest_rip) {
                 continue;
             }
             if self.blocks.len() >= self.block_limit
@@ -447,7 +454,7 @@ impl<'source, 'buffer, 'instructions, 'code>
             }
 
             let remaining = self.instruction_limit - self.instruction_count;
-            let next_boundary = self.next_boundary(guest_rip);
+            let next_boundary = self.next_boundary_at(insert_idx, guest_rip);
             let instruction_start = self.instructions.len();
             let code_start = self.code.len();
             let decoded = self.block_decoder.decode(
@@ -483,12 +490,12 @@ impl<'source, 'buffer, 'instructions, 'code>
                 self.primary_range = self.block_decoder.cached_range();
             }
             self.instruction_count += block.instructions(&self.instructions).len();
-            let index = self.insert(block);
-            if self.blocks[index].stop() == DecodeStop::Budget {
+            self.blocks.insert(insert_idx, block);
+            if self.blocks[insert_idx].stop() == DecodeStop::Budget {
                 self.cut_at_budget = true;
             } else if !self.request.single_instruction {
                 self.discover_successors(
-                    index,
+                    insert_idx,
                     self.request.code_validation == CodeValidation::None,
                 );
             }
@@ -500,7 +507,7 @@ impl<'source, 'buffer, 'instructions, 'code>
         if !self.pending.is_empty() {
             self.cut_at_budget = true;
         }
-        self.blocks.sort_unstable_by_key(DecodedBlock::start);
+        debug_assert!(self.blocks.is_sorted_by_key(DecodedBlock::start));
         if self.request.code_validation == CodeValidation::None {
             for block in &self.blocks {
                 let Some(last) = block.instructions(&self.instructions).last() else {
@@ -509,22 +516,23 @@ impl<'source, 'buffer, 'instructions, 'code>
                 let target = last.near_branch_target();
                 if last.flow_control() == FlowControl::ConditionalBranch
                     && target < last.next_ip()
-                    && self.blocks.iter().any(|block| block.start() == target)
+                    && self
+                        .blocks
+                        .binary_search_by_key(&target, DecodedBlock::start)
+                        .is_ok()
                     && !self.instructions.iter().any(|instruction| {
                         instruction.ip() < target && instruction.encoding() != EncodingKind::Legacy
                     })
                 {
-                    // A separate entry must not discard a preceding VEX value's
-                    // known high-half state on the original loop path.
                     self.entrypoints.insert(target);
                 }
             }
         }
         let covered_ranges = covered_ranges(&self.blocks, &self.inlined_callees, None);
-        if !self
+        if self
             .blocks
-            .iter()
-            .any(|block| block.start() == self.request.guest_rip)
+            .binary_search_by_key(&self.request.guest_rip, DecodedBlock::start)
+            .is_err()
         {
             return Err(BackendError::EmptyBlock);
         }
@@ -552,44 +560,27 @@ impl<'source, 'buffer, 'instructions, 'code>
         })
     }
 
-    fn insert(&mut self, block: DecodedBlock) -> usize {
-        let start = block.start();
-        let index = self
-            .blocks
-            .binary_search_by_key(&start, DecodedBlock::start)
-            .unwrap_or_else(|index| index);
-        self.blocks.insert(index, block);
-        index
-    }
-
     fn has_block(&self, guest_rip: u64) -> bool {
         self.blocks
             .binary_search_by_key(&guest_rip, DecodedBlock::start)
             .is_ok()
     }
 
-    fn next_boundary(&self, guest_rip: u64) -> u64 {
+    fn next_boundary_at(&self, insert_idx: usize, guest_rip: u64) -> u64 {
         let pending = self.pending.first().filter(|&target| target > guest_rip);
-        let index = self
-            .blocks
-            .partition_point(|block| block.start() <= guest_rip);
-        let decoded = self.blocks.get(index).map(DecodedBlock::start);
+        let decoded = self.blocks.get(insert_idx).map(DecodedBlock::start);
         pending.into_iter().chain(decoded).min().unwrap_or(u64::MAX)
     }
 
-    fn split_block(&mut self, guest_rip: u64) -> bool {
-        let Some(index) = self
-            .blocks
-            .partition_point(|block| block.start() < guest_rip)
-            .checked_sub(1)
-        else {
+    fn split_block_at(&mut self, insert_idx: usize, guest_rip: u64) -> bool {
+        let Some(index) = insert_idx.checked_sub(1) else {
             return false;
         };
         if !self.blocks[index].contains(guest_rip) {
             return false;
         }
         match self.blocks[index].split(&self.instructions, guest_rip) {
-            Some(block) => self.blocks.insert(index + 1, block),
+            Some(block) => self.blocks.insert(insert_idx, block),
             None => self.reject(guest_rip),
         }
         true

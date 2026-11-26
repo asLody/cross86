@@ -1,7 +1,7 @@
 use crate::config::{HostFeatures, RegisterConstraints, TranslationOptions};
 use crate::exception::ExceptionTable;
 use crate::link::LinkIndex;
-use aarch64_codegen::{BufferPool, CodeBufferState};
+use aarch64_codegen::BufferPool;
 use alloc::vec::Vec;
 use runtime::code::CodeHeapPlatform;
 use runtime::sync::{SpinMutex, SpinMutexGuard};
@@ -41,16 +41,22 @@ impl BackendContext {
     }
 
     #[allow(unsafe_code)]
-    pub(crate) fn recycle_code(&self, mut code: Vec<u32>, storage: CodeBufferState) {
-        let reusable_len = storage.reusable_len(&code, code.capacity());
+    pub(crate) fn recycle_output(&self, output: crate::compile::output::Aarch64CompileOutput) {
+        let mut code = output.code_words;
+        let reusable_len = output.code_storage.reusable_len(&code, code.capacity());
         if reusable_len > code.len() {
-            // SAFETY: CodeBufferState only returns a larger length when it was
-            // captured from this allocation while that suffix held initialized
-            // u32 values. Truncation does not invalidate a Copy value.
             unsafe { code.set_len(reusable_len) };
         }
         if let Some(buffers) = self.compilation_buffers() {
             buffers.codegen.recycle_code(code);
+            buffers.codegen.recycle_metadata(
+                output.faults,
+                output.statepoints,
+                output.recovery_values,
+                output.flag_recipes,
+                output.recovery_immediates,
+                output.source_map.into_entries(),
+            );
         }
     }
 
