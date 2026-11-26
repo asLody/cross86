@@ -119,7 +119,7 @@ pub fn lift_pooled_timed(
     let mut predecessor_counts = pool.take_shorts();
     predecessor_counts.resize(blocks.len(), 0);
     fill_predecessor_counts(cfg.flows(), &mut predecessor_counts);
-    let mut entry_flags_inline = [None; 32];
+    let mut entry_flags_inline = [None; 8];
     let mut entry_flags_heap = if blocks.len() > entry_flags_inline.len() {
         vec![None; blocks.len()]
     } else {

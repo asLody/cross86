@@ -59,6 +59,16 @@ fn main() {
 }
 
 fn emit_build_fingerprint() {
+    println!("cargo:rerun-if-env-changed=CROSS86_BUILD_FINGERPRINT");
+    if let Ok(fingerprint) = env::var("CROSS86_BUILD_FINGERPRINT")
+        && !fingerprint.trim().is_empty()
+    {
+        println!(
+            "cargo:rustc-env=CROSS86_BUILD_FINGERPRINT={}",
+            fingerprint.trim()
+        );
+        return;
+    }
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let Some(root) = manifest.parent().and_then(Path::parent) else {
         return;
