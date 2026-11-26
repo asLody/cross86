@@ -349,38 +349,46 @@ impl<'source> BlockDecoder<'source> {
 
                 let instruction_offset = decoder.position();
                 let candidate = decode_instruction(decoder, window, self.bitness);
-                let supported = candidate
-                    .as_ref()
-                    .is_ok_and(|instruction| x86_lifter::supports_in_mode(self.mode, instruction));
-                if !supported && instructions.len() != state.instruction_start {
-                    stop = Some(DecodeStop::ExternalFallthrough);
-                    break;
-                }
-                let (instruction, spanning) = match candidate {
-                    Err(BackendError::Decode {
-                        rip,
-                        error: DecoderError::NoMoreBytes,
-                    }) => {
-                        let (instruction, bytes) =
-                            self.decode_spanning_instruction(rip, state.range.end)?;
-                        (instruction, Some(bytes))
+                let (instruction, info, spanning) = match candidate {
+                    Ok(instruction) => {
+                        let info = x86_lifter::classify_decode(self.mode, &instruction);
+                        if !info.supported && instructions.len() != state.instruction_start {
+                            stop = Some(DecodeStop::ExternalFallthrough);
+                            break;
+                        }
+                        (instruction, info, None)
                     }
-                    candidate => (candidate?, None),
+                    Err(error) => {
+                        if instructions.len() != state.instruction_start {
+                            stop = Some(DecodeStop::ExternalFallthrough);
+                            break;
+                        }
+                        match error {
+                            BackendError::Decode {
+                                rip,
+                                error: DecoderError::NoMoreBytes,
+                            } => {
+                                let (instruction, bytes) =
+                                    self.decode_spanning_instruction(rip, state.range.end)?;
+                                let info = x86_lifter::classify_decode(self.mode, &instruction);
+                                (instruction, info, Some(bytes))
+                            }
+                            error => return Err(error),
+                        }
+                    }
                 };
                 if instruction.next_ip() > state.next_boundary {
                     stop = Some(DecodeStop::Boundary);
                     break;
                 }
-                if instructions.len() != state.instruction_start
-                    && x86_lifter::starts_block(instruction.code())
-                {
+                if instructions.len() != state.instruction_start && info.starts_block {
                     stop = Some(DecodeStop::ExternalFallthrough);
                     break;
                 }
 
-                let control = instruction.flow_control() != FlowControl::Next
-                    && !x86_lifter::is_next_ip_branch(&instruction);
-                let semantic = x86_lifter::ends_block(&instruction);
+                let control =
+                    instruction.flow_control() != FlowControl::Next && !info.is_next_ip_branch;
+                let semantic = info.ends_block;
                 if state.code_start.is_some() {
                     code.extend_from_slice(match &spanning {
                         Some(bytes) => &bytes[..instruction.len()],
@@ -516,9 +524,8 @@ impl<'source> BlockDecoder<'source> {
             if decoder.position() > end_pos {
                 return None;
             }
-            if x86_lifter::has_static_trap(&instruction)
-                || !x86_lifter::supports_in_mode(self.mode, &instruction)
-            {
+            let info = x86_lifter::classify_decode(self.mode, &instruction);
+            if info.has_static_trap || !info.supported {
                 return None;
             }
             if instruction.flow_control() == FlowControl::Return {
@@ -540,8 +547,8 @@ impl<'source> BlockDecoder<'source> {
                 return Some((start_len..instructions.len(), target, end));
             }
             if instruction.flow_control() != FlowControl::Next
-                || x86_lifter::starts_block(instruction.code())
-                || x86_lifter::ends_block(&instruction)
+                || info.starts_block
+                || info.ends_block
             {
                 return None;
             }

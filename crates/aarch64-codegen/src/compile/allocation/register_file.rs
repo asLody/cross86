@@ -93,6 +93,7 @@ impl<C: AllocClass> RegisterFile<C> {
         self.refresh_occupied(register);
     }
 
+    #[inline(never)]
     pub(super) fn commit_static_write(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -150,7 +151,7 @@ impl<C: AllocClass> RegisterFile<C> {
             }
             return Ok(());
         }
-        if state.current_locations[value.index()].get().is_some() {
+        if state.current_locations[value.index()] != PackedLocation::NONE {
             return Ok(());
         }
         let active = ActiveValue { value };
@@ -160,6 +161,7 @@ impl<C: AllocClass> RegisterFile<C> {
         self.allocate(state, active, inst, instruction, result_index)
     }
 
+    #[inline(never)]
     pub(super) fn prepare_static_access(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -255,7 +257,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         if !pending_same_source_fault
             && let Some(register) =
-                self.coalesced_register(state, active, preferred, inst, instruction, result_index)
+                self.coalesced_register(state, active, preferred, instruction, result_index)
         {
             self.assign(state, active, register);
             return Ok(());
@@ -272,6 +274,7 @@ impl<C: AllocClass> RegisterFile<C> {
         Ok(())
     }
 
+    #[inline(never)]
     fn claim_preferred(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -298,7 +301,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         if self.assigned[index].is_none()
             && state.current_locations[resident.value.index()].get() != Some(C::location(register))
-            && self.coalesced_input(state, active, inst, instruction, result_index)
+            && self.coalesced_input(state, active, instruction, result_index)
                 == Some(resident.value)
             && state.assign_input_alias(resident.value, C::location(register))
         {
@@ -313,6 +316,7 @@ impl<C: AllocClass> RegisterFile<C> {
         Ok(true)
     }
 
+    #[inline(never)]
     fn evict_fixed(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -333,6 +337,7 @@ impl<C: AllocClass> RegisterFile<C> {
         self.relocate(state, resident, register, inst)
     }
 
+    #[inline(never)]
     fn relocate(
         &mut self,
         state: &mut AllocationState<'_>,
@@ -521,11 +526,10 @@ impl<C: AllocClass> RegisterFile<C> {
         state: &AllocationState<'_>,
         active: ActiveValue,
         preferred: Option<Register<C>>,
-        inst: aarch64_ir::InstId,
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Option<Register<C>> {
-        let input = self.coalesced_input(state, active, inst, instruction, result_index)?;
+        let input = self.coalesced_input(state, active, instruction, result_index)?;
         let register = state.current_locations[input.index()]
             .get()
             .and_then(C::register)?;
@@ -539,15 +543,14 @@ impl<C: AllocClass> RegisterFile<C> {
         &self,
         state: &AllocationState<'_>,
         active: ActiveValue,
-        inst: aarch64_ir::InstId,
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Option<ValueId> {
-        let (def_inst, def_instruction, result) =
+        let (def_instruction, result) =
             if instruction.result_start() as usize + usize::from(result_index)
                 == active.value.index()
             {
-                (inst, instruction, result_index)
+                (instruction, result_index)
             } else {
                 let ValueDef::Instruction { inst, result } =
                     state.superblock.value(active.value)?.definition()
@@ -556,7 +559,7 @@ impl<C: AllocClass> RegisterFile<C> {
                 };
                 let result = u8::try_from(result).ok()?;
                 let instruction = *state.superblock.instruction(inst)?;
-                (inst, instruction, result)
+                (instruction, result)
             };
         let operand = def_instruction.opcode().coalesced_operand(result).or_else(|| {
             matches!(
@@ -567,7 +570,7 @@ impl<C: AllocClass> RegisterFile<C> {
         })?;
         let input = state
             .superblock
-            .operands(def_inst)?
+            .instruction_operands(&def_instruction)?
             .get(operand as usize)
             .copied()?;
         Some(state.representatives[input.index()])
@@ -659,7 +662,9 @@ impl<C: AllocClass> RegisterFile<C> {
             self.static_values[index] = Some(active.value);
             self.static_occupied.insert(register);
         }
-        self.refresh_occupied(register);
+        if self.allocatable.contains(register) {
+            self.occupied.insert(register);
+        }
     }
 
     pub(super) fn unassign(&mut self, register: Register<C>, value: ValueId) {

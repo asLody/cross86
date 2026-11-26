@@ -393,10 +393,17 @@ impl<'a, 'code> Emitter<'a, 'code> {
         }
     }
 
+    #[inline]
     fn emit_allocation_moves(&mut self, position: usize) -> Result<(), CompileError> {
         if !self.allocation.has_moves_before(position) {
             return Ok(());
         }
+        self.emit_allocation_moves_slow(position)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_allocation_moves_slow(&mut self, position: usize) -> Result<(), CompileError> {
         let site = self.layout.instruction(position).and_then(|inst| {
             self.superblock
                 .instruction(inst)
@@ -594,11 +601,13 @@ fn emit_block_instructions<B: StateBindings>(
             idx += skipped + 1;
             continue;
         }
-        let start_nzcv = nzcv.is_none();
-        if start_nzcv {
-            nzcv = nzcv_interval(emitter, block, position, instruction);
-        }
-        if start_nzcv && let Some(interval) = nzcv {
+        if nzcv.is_none()
+            && instruction
+                .properties()
+                .contains(OpProperties::IMPLICIT_NZCV_CLOBBER)
+            && let Some(interval) = nzcv_interval(emitter, block, position, instruction)
+        {
+            nzcv = Some(interval);
             emitter.mark_source(instruction.source())?;
             jit!(
                 &mut emitter.writer;
@@ -642,51 +651,76 @@ fn emit_block_instructions<B: StateBindings>(
             continue;
         }
 
-        let mut stack_writes = [(position, inst); 32];
-        let mut stack_len = 1_usize;
-        let mut overflow_writes: Option<Vec<(usize, InstId)>> = None;
-        while idx < insts.len() {
-            let next_position = block_start + idx;
-            let next_inst = insts[idx];
-            if emitter.allocation.has_moves_before(next_position)
-                || emitter.allocation.is_redundant_state_access(next_position)
-            {
-                break;
-            }
-            let next_instruction = *emitter
-                .superblock
-                .instruction(next_inst)
-                .unwrap_or_else(|| unreachable!("layout instructions must exist"));
-            if next_instruction.opcode() != instruction.opcode()
-                || next_instruction.source() != instruction.source()
-            {
-                break;
-            }
-            idx += 1;
-            if let Some(vec) = overflow_writes.as_mut() {
-                vec.push((next_position, next_inst));
-            } else if stack_len < stack_writes.len() {
-                stack_writes[stack_len] = (next_position, next_inst);
-                stack_len += 1;
-            } else {
-                let mut vec = Vec::with_capacity(stack_writes.len() * 2);
-                vec.extend_from_slice(&stack_writes);
-                vec.push((next_position, next_inst));
-                overflow_writes = Some(vec);
-            }
-        }
-        emitter.mark_source(instruction.source())?;
-        let slice = overflow_writes
-            .as_deref()
-            .unwrap_or(&stack_writes[..stack_len]);
-        if instruction.opcode() == Opcode::ReadState {
-            state::read_batch(emitter, bindings, slice)?;
-        } else {
-            state::write_batch(emitter, bindings, slice)?;
-        }
+        idx = emit_grouped_state_access(
+            emitter,
+            bindings,
+            block_start,
+            insts,
+            idx,
+            position,
+            inst,
+            instruction,
+        )?;
     }
     debug_assert!(nzcv.is_none());
     Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn emit_grouped_state_access<B: StateBindings>(
+    emitter: &mut Emitter<'_, '_>,
+    bindings: &B,
+    block_start: usize,
+    insts: &[InstId],
+    mut idx: usize,
+    position: usize,
+    inst: InstId,
+    instruction: Instruction,
+) -> Result<usize, CompileError> {
+    let mut stack_writes = [(position, inst); 32];
+    let mut stack_len = 1_usize;
+    let mut overflow_writes: Option<Vec<(usize, InstId)>> = None;
+    while idx < insts.len() {
+        let next_position = block_start + idx;
+        let next_inst = insts[idx];
+        if emitter.allocation.has_moves_before(next_position)
+            || emitter.allocation.is_redundant_state_access(next_position)
+        {
+            break;
+        }
+        let next_instruction = *emitter
+            .superblock
+            .instruction(next_inst)
+            .unwrap_or_else(|| unreachable!("layout instructions must exist"));
+        if next_instruction.opcode() != instruction.opcode()
+            || next_instruction.source() != instruction.source()
+        {
+            break;
+        }
+        idx += 1;
+        if let Some(vec) = overflow_writes.as_mut() {
+            vec.push((next_position, next_inst));
+        } else if stack_len < stack_writes.len() {
+            stack_writes[stack_len] = (next_position, next_inst);
+            stack_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(stack_writes.len() * 2);
+            vec.extend_from_slice(&stack_writes);
+            vec.push((next_position, next_inst));
+            overflow_writes = Some(vec);
+        }
+    }
+    emitter.mark_source(instruction.source())?;
+    let slice = overflow_writes
+        .as_deref()
+        .unwrap_or(&stack_writes[..stack_len]);
+    if instruction.opcode() == Opcode::ReadState {
+        state::read_batch(emitter, bindings, slice)?;
+    } else {
+        state::write_batch(emitter, bindings, slice)?;
+    }
+    Ok(idx)
 }
 
 fn detect_x87_copy_pop_pair(
@@ -779,6 +813,7 @@ fn emit_x87_copy_pop_pair<B: StateBindings>(
     Ok(true)
 }
 
+#[inline(never)]
 fn nzcv_interval(
     emitter: &Emitter<'_, '_>,
     block: BlockId,
@@ -949,22 +984,23 @@ impl<'a, 'ir, 'code> LowerCtx<'a, 'ir, 'code> {
         self.instruction.aux()
     }
 
+    #[inline]
     fn operands<const N: usize>(&self) -> Result<[ValueId; N], CompileError> {
         self.emitter
             .superblock
-            .operands(self.inst)
+            .instruction_operands(&self.instruction)
             .and_then(|operands| operands.try_into().ok())
             .ok_or(CompileError::InvalidInstruction(self.inst))
     }
 
+    #[inline]
     fn results<const N: usize>(&self) -> Result<[ValueId; N], CompileError> {
         if usize::from(self.instruction.result_count()) != N {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
+        let start = self.instruction.result_start() as usize;
         Ok(core::array::from_fn(|index| {
-            self.emitter
-                .superblock
-                .result_id(self.inst, index as u16)
+            aarch64_ir::ArenaId::from_index(start + index)
                 .unwrap_or_else(|| unreachable!("verified result range must exist"))
         }))
     }

@@ -425,10 +425,12 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidValue(value))
     }
 
+    #[inline]
     pub(super) fn input(&mut self, value: ValueId, width: Width) -> Result<Gpr, CompileError> {
         self.gpr_input(value, width).map(GprInput::register)
     }
 
+    #[inline]
     pub(super) fn gpr_input(
         &mut self,
         value: ValueId,
@@ -436,6 +438,23 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<GprInput, CompileError> {
         let value = self.emitter.storage(value);
         match self.input_location(value) {
+            Some(Location::Gpr(register)) => Ok(GprInput {
+                register,
+                temporary: false,
+            }),
+            other => self.gpr_input_slow(value, width, other),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gpr_input_slow(
+        &mut self,
+        value: ValueId,
+        width: Width,
+        location: Option<Location>,
+    ) -> Result<GprInput, CompileError> {
+        match location {
             Some(Location::Gpr(register)) => Ok(GprInput {
                 register,
                 temporary: false,
@@ -468,6 +487,7 @@ impl LowerCtx<'_, '_, '_> {
         }
     }
 
+    #[inline]
     pub(super) fn output(
         &mut self,
         value: ValueId,
@@ -480,6 +500,7 @@ impl LowerCtx<'_, '_, '_> {
         }
     }
 
+    #[inline]
     pub(super) fn output_or_scratch(
         &mut self,
         value: ValueId,
@@ -491,6 +512,7 @@ impl LowerCtx<'_, '_, '_> {
         }
     }
 
+    #[inline]
     pub(super) fn finish(
         &mut self,
         register: Gpr,
@@ -513,6 +535,8 @@ pub(super) const fn sign_extend(value: i64, bits: u8) -> i64 {
     (value << shift) >> shift
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn emit_spill_load(
     writer: &mut CodeWriter<'_>,
     base_offset: u32,
@@ -524,6 +548,8 @@ pub(super) fn emit_spill_load(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn emit_spill_store(
     writer: &mut CodeWriter<'_>,
     base_offset: u32,

@@ -24,27 +24,29 @@ pub(super) fn record(
         .map(|source| source.ip())
         .ok_or(CompileError::InvalidInstruction(ctx.inst))?;
     let flags = compile_flags(ctx, flags.recipe())?;
-    let recovery_count = ctx.emitter.superblock.source_recovery_values(source).len();
-    for index in 0..recovery_count {
-        let recovery = ctx.emitter.superblock.source_recovery_values(source)[index];
-        let value = match recovery.source() {
-            RecoverySource::Value(value) => match ctx.value_type(value)? {
-                Type::V128 => vector(ctx, value)?,
-                _ => scalar(ctx, value)?,
-            },
-            RecoverySource::State(StateSlot::Gpr(index)) => RecoveryScalar::guest_gpr(index),
-            RecoverySource::State(_) | RecoverySource::Immediate { .. } => {
-                return Err(CompileError::InvalidInstruction(ctx.inst));
-            }
-        };
-        ctx.emitter
-            .metadata
-            .recovery_values
-            .push(CompiledRecoveryValue::new(
-                word_offset,
-                recovery.slot(),
-                value,
-            ));
+    let recoveries = ctx.emitter.superblock.source_recovery_values(source);
+    if !recoveries.is_empty() {
+        ctx.emitter.metadata.recovery_values.reserve(recoveries.len());
+        for &recovery in recoveries {
+            let value = match recovery.source() {
+                RecoverySource::Value(value) => match ctx.value_type(value)? {
+                    Type::V128 => vector(ctx, value)?,
+                    _ => scalar(ctx, value)?,
+                },
+                RecoverySource::State(StateSlot::Gpr(index)) => RecoveryScalar::guest_gpr(index),
+                RecoverySource::State(_) | RecoverySource::Immediate { .. } => {
+                    return Err(CompileError::InvalidInstruction(ctx.inst));
+                }
+            };
+            ctx.emitter
+                .metadata
+                .recovery_values
+                .push(CompiledRecoveryValue::new(
+                    word_offset,
+                    recovery.slot(),
+                    value,
+                ));
+        }
     }
     let point = CompiledStatepoint::new(
         word_offset,

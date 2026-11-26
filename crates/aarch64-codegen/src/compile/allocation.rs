@@ -644,17 +644,20 @@ impl Allocation {
         self.moves[start..end].iter().copied()
     }
 
+    #[inline]
     pub(super) fn has_moves_before(&self, position: usize) -> bool {
         let (start, end) = self.move_range(position);
         start != end
     }
 
+    #[inline]
     pub(super) fn is_redundant_state_access(&self, position: usize) -> bool {
         self.static_accesses
             .get(position)
             .is_some_and(Option::is_some)
     }
 
+    #[inline]
     fn move_range(&self, position: usize) -> (usize, usize) {
         self.move_ranges[position].indices()
     }
@@ -677,6 +680,7 @@ impl Allocation {
         self.retained_count
     }
 
+    #[inline]
     pub(super) fn scratch_gprs(
         &self,
         inst: aarch64_ir::InstId,
@@ -691,6 +695,7 @@ impl Allocation {
         config.gprs.scratch.union(available)
     }
 
+    #[inline]
     pub(super) fn scratch_vectors(
         &self,
         inst: aarch64_ir::InstId,
@@ -1265,33 +1270,43 @@ impl<'a> BlockAllocator<'a> {
             let may_have_late = instruction.opcode().late_uses() != 0
                 || props.contains(OpProperties::FAULT_EARLY_CLOBBER);
             let mut releases_late = false;
-            for index in input_start..input_end {
-                let allocation = self.state.allocated_operands[index];
-                let value = allocation.value();
-                if fused_next_uses {
-                    self.state.next_uses[value.index()] = self.state.input_next[index];
-                }
-                let packed = self.state.current_locations[value.index()];
-                let register = if let Some(register) = packed.physical_register() {
-                    register
-                } else if (allocation.is_recovery() && packed.is_spill())
-                    || is_immediate(self.superblock, value)
-                {
-                    PhysicalRegister::NONE
-                } else {
-                    return Err(CompileError::Allocation(AllocationError::InputPressure {
-                        inst,
-                        value,
-                        recovery: allocation.is_recovery(),
-                    }));
-                };
-                self.state.allocated_operands[index].assign(register);
-                releases_late |= allocation.releases_late();
-                if allocation.kills()
-                    && !allocation.is_late()
-                    && (!may_have_late || !self.state.is_late_input(value))
-                {
-                    self.release_value(value);
+            {
+                let allocated = &mut self.state.allocated_operands[input_start..input_end];
+                let input_next = &self.state.input_next[input_start..input_end];
+                let current_locations = &*self.state.current_locations;
+                let next_uses = &mut *self.state.next_uses;
+                for index in 0..allocated.len() {
+                    let allocation = allocated[index];
+                    let value = allocation.value();
+                    if fused_next_uses {
+                        next_uses[value.index()] = input_next[index];
+                    }
+                    let packed = current_locations[value.index()];
+                    let register = if let Some(register) = packed.physical_register() {
+                        register
+                    } else if (allocation.is_recovery() && packed.is_spill())
+                        || is_immediate(self.superblock, value)
+                    {
+                        PhysicalRegister::NONE
+                    } else {
+                        return Err(CompileError::Allocation(AllocationError::InputPressure {
+                            inst,
+                            value,
+                            recovery: allocation.is_recovery(),
+                        }));
+                    };
+                    allocated[index].assign(register);
+                    releases_late |= allocation.releases_late();
+                    if allocation.kills()
+                        && !allocation.is_late()
+                        && (!may_have_late
+                            || !allocated
+                                .iter()
+                                .any(|operand| operand.is_late() && operand.value() == value))
+                    {
+                        debug_assert_eq!(self.state.representatives[value.index()], value);
+                        release_value_in(current_locations, self.gprs, self.vectors, value);
+                    }
                 }
             }
             #[cfg(debug_assertions)]
@@ -1300,12 +1315,20 @@ impl<'a> BlockAllocator<'a> {
                 self.gprs.verify(&self.state);
                 self.vectors.verify(&self.state);
             }
-            let result_start = instruction.result_start() as usize;
-            for result in 0..instruction.result_count() {
-                let value = ValueId::from_index(result_start + usize::from(result))
+            let result_count = instruction.result_count();
+            if result_count == 1 {
+                let value = ValueId::from_index(instruction.result_start() as usize)
                     .ok_or(CompileError::InvalidInstruction(inst))?;
-                self.allocate_value(value, inst, instruction, result)?;
+                self.allocate_value(value, inst, instruction, 0)?;
                 self.state.record_result(value);
+            } else if result_count > 1 {
+                let result_start = instruction.result_start() as usize;
+                for result in 0..result_count {
+                    let value = ValueId::from_index(result_start + usize::from(result))
+                        .ok_or(CompileError::InvalidInstruction(inst))?;
+                    self.allocate_value(value, inst, instruction, result)?;
+                    self.state.record_result(value);
+                }
             }
             if releases_late {
                 self.release_late(input_start, input_end);
@@ -1387,8 +1410,7 @@ impl<'a> BlockAllocator<'a> {
                 value_is_immediate,
             )
         } else if VectorClass::accepts(ty) {
-            self.vectors.allocate_value(
-                &mut self.state,
+            self.allocate_vector_value(
                 storage,
                 inst,
                 instruction,
@@ -1398,6 +1420,25 @@ impl<'a> BlockAllocator<'a> {
         } else {
             Ok(())
         }
+    }
+
+    #[inline(never)]
+    fn allocate_vector_value(
+        &mut self,
+        storage: ValueId,
+        inst: aarch64_ir::InstId,
+        instruction: aarch64_ir::Instruction,
+        result_index: u8,
+        value_is_immediate: bool,
+    ) -> Result<(), CompileError> {
+        self.vectors.allocate_value(
+            &mut self.state,
+            storage,
+            inst,
+            instruction,
+            result_index,
+            value_is_immediate,
+        )
     }
 
     fn input_range(&self, position: usize) -> Result<(usize, usize), CompileError> {
@@ -1411,11 +1452,12 @@ impl<'a> BlockAllocator<'a> {
     #[inline(always)]
     fn release_value(&mut self, value: ValueId) {
         debug_assert_eq!(self.state.representatives[value.index()], value);
-        match self.state.current_locations[value.index()].get() {
-            Some(Location::Gpr(register)) => self.gprs.unassign(register, value),
-            Some(Location::Vector(register)) => self.vectors.unassign(register, value),
-            Some(Location::Spill(_)) | None => {}
-        }
+        release_value_in(
+            self.state.current_locations,
+            self.gprs,
+            self.vectors,
+            value,
+        );
     }
 
     fn release_late(&mut self, start: usize, end: usize) {
@@ -1426,6 +1468,20 @@ impl<'a> BlockAllocator<'a> {
             let value = self.state.allocated_operands[index].value();
             self.release_value(value);
         }
+    }
+}
+
+#[inline(always)]
+fn release_value_in(
+    current_locations: &[PackedLocation],
+    gprs: &mut RegisterFile<GprClass>,
+    vectors: &mut RegisterFile<VectorClass>,
+    value: ValueId,
+) {
+    match current_locations[value.index()].get() {
+        Some(Location::Gpr(register)) => gprs.unassign(register, value),
+        Some(Location::Vector(register)) => vectors.unassign(register, value),
+        Some(Location::Spill(_)) | None => {}
     }
 }
 

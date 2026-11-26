@@ -76,7 +76,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
         if instruction
             .properties()
             .contains(aarch64_ir::OpProperties::MAY_FAULT)
-            && let Some(flags) = ctx.emitter.superblock.recovery_flags(inst)
+            && let Some(flags) = ctx.emitter.superblock.instruction_recovery_flags(instruction)
         {
             recovery::record(&mut ctx, flags)?;
             ctx.rewind_inputs();

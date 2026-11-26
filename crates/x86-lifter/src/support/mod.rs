@@ -6,6 +6,55 @@ use aarch64_ir::GuestMode;
 
 use crate::{BinarySem, BitTestSem, CODE_CLASSES, InstClass};
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DecodeInfo {
+    pub supported: bool,
+    pub starts_block: bool,
+    pub is_next_ip_branch: bool,
+    pub ends_block: bool,
+    pub has_static_trap: bool,
+}
+
+#[must_use]
+#[inline]
+pub fn classify_decode(mode: GuestMode, inst: &Instruction) -> DecodeInfo {
+    let code = inst.code();
+    let class = instruction_class(code);
+    let has_lock = inst.has_lock_prefix();
+    let valid_lock = !has_lock || supports_lock_with_class(inst, class);
+    let has_static_trap = (code == Code::Aam_imm8 && inst.immediate8() == 0)
+        || (code == Code::Ud2 && inst.len() == 2)
+        || !valid_lock;
+    let supported = (has_static_trap
+        || match class {
+            InstClass::EnvironmentCall => inst.len() == 3 && inst.immediate8() != 0,
+            InstClass::Unsupported => false,
+            _ => valid_lock,
+        })
+        && match code {
+            Code::Iretd => mode == GuestMode::X86,
+            Code::Iretq => mode == GuestMode::X86_64,
+            _ => true,
+        };
+    let starts_block = matches!(class, InstClass::LoadMxcsr | InstClass::StoreMxcsr);
+    let is_next_ip_branch = (matches!(class, InstClass::DirectJump) || inst.is_jcc_short_or_near())
+        && inst.near_branch_target() == inst.next_ip();
+    let ends_block = !is_next_ip_branch
+        && (has_static_trap
+            || class.is_control()
+            || matches!(
+                class,
+                InstClass::LoadMxcsr | InstClass::PopFlags | InstClass::PopSegmentExit(_)
+            ));
+    DecodeInfo {
+        supported,
+        starts_block,
+        is_next_ip_branch,
+        ends_block,
+        has_static_trap,
+    }
+}
+
 #[must_use]
 #[inline]
 pub(crate) fn requires_statepoint_with_class(
@@ -138,16 +187,13 @@ pub(crate) fn supports_instruction_with_class(
     if !inst.has_lock_prefix() {
         return !matches!(class, InstClass::Unsupported);
     }
-    supports_lock(inst)
+    supports_lock_with_class(inst, class)
 }
 
 #[must_use]
 pub fn supports_instruction(inst: &Instruction) -> bool {
-    supports_instruction_with_class(
-        inst,
-        instruction_class(inst.code()),
-        static_trap(inst).is_some(),
-    )
+    let class = instruction_class(inst.code());
+    supports_instruction_with_class(inst, class, static_trap_with_class(inst, class).is_some())
 }
 
 #[must_use]
@@ -160,10 +206,11 @@ pub fn supports_in_mode(mode: GuestMode, inst: &Instruction) -> bool {
         }
 }
 
-fn supports_lock(inst: &Instruction) -> bool {
+#[inline]
+fn supports_lock_with_class(inst: &Instruction, class: InstClass) -> bool {
     inst.op_kind(0) == OpKind::Memory
         && matches!(
-            instruction_class(inst.code()),
+            class,
             InstClass::Binary(
                 BinarySem::Add
                     | BinarySem::Adc
@@ -183,11 +230,14 @@ fn supports_lock(inst: &Instruction) -> bool {
 
 #[must_use]
 pub fn ends_block(inst: &Instruction) -> bool {
-    if is_next_ip_branch(inst) {
+    let class = instruction_class(inst.code());
+    if (matches!(class, InstClass::DirectJump) || inst.is_jcc_short_or_near())
+        && inst.near_branch_target() == inst.next_ip()
+    {
         return false;
     }
-    let class = instruction_class(inst.code());
-    is_terminator(inst)
+    static_trap_with_class(inst, class).is_some()
+        || class.is_control()
         || matches!(
             class,
             InstClass::LoadMxcsr | InstClass::PopFlags | InstClass::PopSegmentExit(_)
@@ -195,16 +245,17 @@ pub fn ends_block(inst: &Instruction) -> bool {
 }
 
 #[must_use]
+#[inline]
 pub fn is_next_ip_branch(inst: &Instruction) -> bool {
-    if inst.near_branch_target() != inst.next_ip() {
-        return false;
-    }
-    matches!(instruction_class(inst.code()), InstClass::DirectJump) || inst.is_jcc_short_or_near()
+    (matches!(instruction_class(inst.code()), InstClass::DirectJump)
+        || inst.is_jcc_short_or_near())
+        && inst.near_branch_target() == inst.next_ip()
 }
 
 #[must_use]
 pub(crate) fn is_terminator(inst: &Instruction) -> bool {
-    static_trap(inst).is_some() || instruction_class(inst.code()).is_control()
+    let class = instruction_class(inst.code());
+    static_trap_with_class(inst, class).is_some() || class.is_control()
 }
 
 #[must_use]
@@ -224,16 +275,21 @@ pub fn has_static_trap(inst: &Instruction) -> bool {
     static_trap(inst).is_some()
 }
 
-pub(crate) fn static_trap(inst: &Instruction) -> Option<aarch64_ir::TrapKind> {
+#[inline]
+fn static_trap_with_class(inst: &Instruction, class: InstClass) -> Option<aarch64_ir::TrapKind> {
     if inst.code() == Code::Aam_imm8 && inst.immediate8() == 0 {
         return Some(aarch64_ir::TrapKind::DivideError);
     }
     if (inst.code() == Code::Ud2 && inst.len() == 2)
-        || (inst.has_lock_prefix() && !supports_lock(inst))
+        || (inst.has_lock_prefix() && !supports_lock_with_class(inst, class))
     {
         return Some(aarch64_ir::TrapKind::InvalidOpcode);
     }
     None
+}
+
+pub(crate) fn static_trap(inst: &Instruction) -> Option<aarch64_ir::TrapKind> {
+    static_trap_with_class(inst, instruction_class(inst.code()))
 }
 
 #[cfg(test)]
