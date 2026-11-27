@@ -30,6 +30,8 @@ use self::return_templates::{
 };
 use crate::api::{CompileObserver, CompileRecord, CompileTiming};
 
+pub(crate) const X87_REDUCED_PRECISION_CONTEXT: u64 = 1;
+
 pub struct BlockCompiler<'ctx> {
     context: &'ctx BackendContext,
     observer: Option<&'ctx dyn CompileObserver>,
@@ -150,14 +152,20 @@ impl<'ctx> BlockCompiler<'ctx> {
         } else {
             address_mode
         };
-        let (mut ir, lift_timing) =
-            match self.lift_with_pruning(request, &mut decoded, decode_frontend, buffers, timed) {
-                Ok(result) => result,
-                Err(error) => {
-                    recycle_decoded(decoded, buffers);
-                    return Err(error);
-                }
-            };
+        let (mut ir, lift_timing) = match self.lift_with_pruning(
+            request,
+            &mut decoded,
+            decode_frontend,
+            context,
+            buffers,
+            timed,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                recycle_decoded(decoded, buffers);
+                return Err(error);
+            }
+        };
         let lifted_at = read_counter(timed);
         let result = (|| {
             if address_mode == AddressMode::Compact {
@@ -177,7 +185,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 AddressMode::Compact | AddressMode::Template => false,
             };
             let compile_config = self
-                .codegen_config(guard_words, timed)
+                .codegen_config(guard_words, timed, context)
                 .with_eager_tso_fallbacks(eager_tso)
                 .with_guest_address_slots(address_mode.records_body_addresses());
             let code = aarch64_codegen::compile_with(
@@ -326,7 +334,14 @@ impl<'ctx> BlockCompiler<'ctx> {
         };
         let mut decoded = self.decode(request, source, buffers)?;
         let ir = self
-            .lift_with_pruning(request, &mut decoded, source, buffers, false)
+            .lift_with_pruning(
+                request,
+                &mut decoded,
+                source,
+                TranslationContext::BASELINE,
+                buffers,
+                false,
+            )
             .map(|(ir, _)| ir);
         recycle_decoded(decoded, buffers);
         ir
@@ -352,6 +367,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         request: CompileRequest,
         decoded: &DecodedSuperBlock,
         source: &dyn CodeSource,
+        context: TranslationContext,
         buffers: &mut CompilationBuffers,
         timed: bool,
     ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
@@ -367,6 +383,9 @@ impl<'ctx> BlockCompiler<'ctx> {
         let inlined_calls = decoded.lift_inlined_calls(&buffers.instruction_memory_orders);
         let blocks = decoded.lift_blocks(&buffers.instruction_memory_orders, &inlined_calls);
         let options = self.context.translation_options();
+        let dynamic_x87 = options.x87_precision == crate::X87Precision::Extended
+            && !options.semantics.precise_faults;
+        let reduced_x87 = dynamic_x87 && (context.value() & X87_REDUCED_PRECISION_CONTEXT != 0);
         x86_lifter::lift_pooled_timed(
             guest_mode(request.guest_mode),
             x86_lifter::LiftOptions {
@@ -384,6 +403,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                         x86_lifter::SoftwareInterruptAbi::Windows
                     }
                 },
+                x87_precision_guard: dynamic_x87.then_some(!reduced_x87),
             },
             blocks.as_slice(),
             &buffers.ir,
@@ -412,11 +432,12 @@ impl<'ctx> BlockCompiler<'ctx> {
         request: CompileRequest,
         decoded: &mut DecodedSuperBlock,
         source: &dyn CodeSource,
+        context: TranslationContext,
         buffers: &mut CompilationBuffers,
         timed: bool,
     ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
         loop {
-            match self.lift_decoded(request, decoded, source, buffers, timed) {
+            match self.lift_decoded(request, decoded, source, context, buffers, timed) {
                 Ok(lifted) => return Ok(lifted),
                 Err(error) if remove_failed_lift_block(decoded, &error) => {}
                 Err(error) => return Err(error),
@@ -438,11 +459,24 @@ impl<'ctx> BlockCompiler<'ctx> {
         RuntimeAbi::entry_guard(version).map(Some)
     }
 
-    fn codegen_config(&self, guard_words: usize, timed: bool) -> CompileConfig {
+    fn codegen_config(
+        &self,
+        guard_words: usize,
+        timed: bool,
+        context: TranslationContext,
+    ) -> CompileConfig {
         let options = self.context.translation_options();
+        let x87_precision = if options.x87_precision == crate::X87Precision::Extended
+            && !options.semantics.precise_faults
+            && (context.value() & X87_REDUCED_PRECISION_CONTEXT != 0)
+        {
+            crate::X87Precision::Double
+        } else {
+            options.x87_precision
+        };
         RuntimeAbi::compile_config(
             self.context.host_features(),
-            options.x87_precision,
+            x87_precision,
             options.runtime_capabilities.interrupt_polling,
             options.runtime_capabilities.callret_guard_pages,
             options.guest_abi.string_faults,

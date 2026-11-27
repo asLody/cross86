@@ -324,6 +324,7 @@ mod tests {
                 strict_simd_alignment: false,
                 interrupt_polling: false,
                 software_interrupt_abi: SoftwareInterruptAbi::Linux,
+                x87_precision_guard: None,
             },
             &blocks,
         )

@@ -12,10 +12,14 @@ mod state;
 use alloc::vec;
 
 use aarch64_ir::BufferPool;
-use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuilder};
+use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuilder, Type};
+use iced_x86::{OpKind, Register};
 
-use crate::LiftError;
-use crate::support::{StatepointMode, is_terminator, statepoint_mode_with_class};
+use crate::gpr::GprView;
+use crate::support::{
+    StatepointMode, instruction_class, is_terminator, statepoint_mode_with_class,
+};
+use crate::{BinarySem, InstClass, LiftError};
 
 use cfg::{Cfg, ExitValue, Flow, Target, Transfer};
 use context::LiftCtx;
@@ -42,6 +46,7 @@ pub struct LiftOptions {
     pub strict_simd_alignment: bool,
     pub interrupt_polling: bool,
     pub software_interrupt_abi: SoftwareInterruptAbi,
+    pub x87_precision_guard: Option<bool>,
 }
 
 impl LiftOptions {
@@ -134,6 +139,9 @@ pub fn lift_pooled_timed(
     entry_ymm_zero.resize(blocks.len(), 0);
     let mut entry_stack_derived = pool.take_shorts();
     entry_stack_derived.resize(blocks.len(), 1_u16 << 4);
+    if options.relax_stack_memory && blocks.len() > 1 {
+        compute_entry_stack_derived(mode, blocks, cfg.flows(), primary_index, &mut entry_stack_derived);
+    }
 
     let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
     let state_layout = GuestStateLayout::new(mode);
@@ -173,6 +181,20 @@ pub fn lift_pooled_timed(
         }
         state.seed_ymm_high_zeros(entry_ymm_zero[block_index]);
         state.seed_stack_derived(entry_stack_derived[block_index]);
+        let mut guard_blocks = alloc::vec::Vec::new();
+        if let Some(expect_extended) = options.x87_precision_guard {
+            for instruction in &instructions[..body_len] {
+                let class = instruction_class(instruction.code());
+                if matches!(
+                    class,
+                    InstClass::LoadX87Control | InstClass::LoadX87Environment
+                ) || (class == InstClass::InitializeX87 && !expect_extended)
+                {
+                    guard_blocks.push(builder.create_block()?);
+                }
+            }
+        }
+        let mut guard_cursor = 0_usize;
         let mut block = builder.block(body_blocks[block_index])?;
         let mut expected_ip = instructions[0].ip();
         let mut last_source = None;
@@ -214,6 +236,48 @@ pub fn lift_pooled_timed(
             );
             instruction::lift(&mut ctx, class)?;
             block.clear_statepoint();
+            if let Some(expect_extended) = options.x87_precision_guard
+                && (matches!(
+                    class,
+                    InstClass::LoadX87Control | InstClass::LoadX87Environment
+                ) || (class == InstClass::InitializeX87 && !expect_extended))
+            {
+                let condition = if class == InstClass::InitializeX87 {
+                    aarch64_ir::BranchCondition::Constant(true)
+                } else {
+                    let control = state.x87_control(&mut block)?;
+                    let control = block.zero_extend(source, control, Type::I32)?;
+                    let mismatch = if expect_extended {
+                        let mask = block.immediate(source, Type::I32, 0x0300)?;
+                        let pc = block.and(source, control, mask, Type::I32)?;
+                        block.xor(source, pc, mask, Type::I32)?
+                    } else {
+                        let doubled = block.add(source, control, control, Type::I32)?;
+                        let both = block.and(source, control, doubled, Type::I32)?;
+                        let bit9 = block.immediate(source, Type::I32, 0x0200)?;
+                        block.and(source, both, bit9, Type::I32)?
+                    };
+                    aarch64_ir::BranchCondition::Value(mismatch)
+                };
+                state.flags_mut().finish(&mut block, source)?;
+                state.flush(&mut block)?;
+                let edge_flags = state.edge_flags(&block);
+                let saved_ymm = state.ymm_high_zero_mask();
+                let saved_stack = state.stack_derived_mask();
+                let cont_id = guard_blocks[guard_cursor];
+                guard_cursor += 1;
+                let cont_edge = block.edge(cont_id)?;
+                let taken = aarch64_ir::BranchTarget::Exit {
+                    reason: aarch64_ir::ExitReason::StateChange,
+                    target: ExitTarget::Guest(instruction.next_ip()),
+                };
+                let skipped = aarch64_ir::BranchTarget::Block(cont_edge);
+                block.branch_targets(Some(source), condition, taken, skipped)?;
+                block = builder.block(cont_id)?;
+                state.reset(edge_flags.unwrap_or_else(FlagState::new));
+                state.seed_ymm_high_zeros(saved_ymm);
+                state.seed_stack_derived(saved_stack);
+            }
         }
 
         let (source, last_statepoint, last_class) = if body_len == instructions.len() {
@@ -277,7 +341,6 @@ pub fn lift_pooled_timed(
                 &predecessor_counts,
                 entry_flags,
                 &mut entry_ymm_zero,
-                &mut entry_stack_derived,
             )?;
             continue;
         }
@@ -313,14 +376,6 @@ pub fn lift_pooled_timed(
                     blocks,
                     &predecessor_counts,
                     &mut entry_ymm_zero,
-                );
-                propagate_stack_derived(
-                    block_index,
-                    flow,
-                    state.stack_derived_mask(),
-                    blocks,
-                    &predecessor_counts,
-                    &mut entry_stack_derived,
                 );
                 block.clear_statepoint();
                 match target {
@@ -366,14 +421,6 @@ pub fn lift_pooled_timed(
                     blocks,
                     &predecessor_counts,
                     &mut entry_ymm_zero,
-                );
-                propagate_stack_derived(
-                    block_index,
-                    flow,
-                    state.stack_derived_mask(),
-                    blocks,
-                    &predecessor_counts,
-                    &mut entry_stack_derived,
                 );
                 block.clear_statepoint();
                 let taken = branch_target(&mut block, taken, transfer_value)?;
@@ -517,37 +564,362 @@ fn propagate_ymm_zero(
     }
 }
 
-fn propagate_stack_derived(
-    source: usize,
-    flow: Flow,
-    mask: u16,
+fn compute_entry_stack_derived(
+    mode: GuestMode,
     blocks: &[DecodedBlock<'_>],
-    predecessor_counts: &[u16],
+    flows: &[Flow],
+    primary_index: usize,
     entry_stack_derived: &mut [u16],
 ) {
-    if mask == (1_u16 << 4) {
-        return;
+    const RSP_ONLY: u16 = 1_u16 << 4;
+    let block_count = blocks.len();
+    for index in 0..block_count {
+        entry_stack_derived[index] =
+            if index == primary_index || blocks[index].is_entrypoint() {
+                RSP_ONLY
+            } else {
+                u16::MAX
+            };
     }
-    let mut propagate = |target| {
-        let Target::Block(target) = target else {
-            return;
-        };
-        if target > source && predecessor_counts[target] == 1 && !blocks[target].is_entrypoint() {
-            entry_stack_derived[target] = mask;
-        }
-    };
 
-    match flow {
-        Flow::Jump {
-            target,
-            transfer: Transfer::None,
-        } => propagate(target),
-        Flow::Branch { taken, skipped } => {
-            propagate(taken);
-            propagate(skipped);
+    let mut changed = true;
+    let mut iterations = 0;
+    while changed && iterations < 16 {
+        changed = false;
+        iterations += 1;
+        for block_index in 0..block_count {
+            let input_mask = entry_stack_derived[block_index];
+            if input_mask == u16::MAX {
+                continue;
+            }
+            let block = blocks[block_index];
+            let mut out_mask = transfer_instructions_stack_derived(
+                mode,
+                block.instructions(),
+                input_mask,
+            );
+            if let Some(inlined) = block.inlined_call() {
+                out_mask = transfer_instructions_stack_derived(
+                    mode,
+                    inlined.instructions(),
+                    out_mask,
+                );
+            }
+            let mut propagate = |target: Target| {
+                let Target::Block(target) = target else {
+                    return;
+                };
+                if blocks[target].is_entrypoint() {
+                    return;
+                }
+                let updated = (entry_stack_derived[target] & out_mask) | RSP_ONLY;
+                if updated != entry_stack_derived[target] {
+                    entry_stack_derived[target] = updated;
+                    changed = true;
+                }
+            };
+            match flows[block_index] {
+                Flow::Jump {
+                    target,
+                    transfer: Transfer::None,
+                } => propagate(target),
+                Flow::Branch { taken, skipped } => {
+                    propagate(taken);
+                    propagate(skipped);
+                }
+                Flow::Jump { .. } => {}
+            }
         }
-        Flow::Jump { .. } => {}
     }
+
+    for slot in entry_stack_derived.iter_mut() {
+        if *slot == u16::MAX {
+            *slot = RSP_ONLY;
+        }
+    }
+}
+
+fn transfer_instructions_stack_derived(
+    mode: GuestMode,
+    instructions: &[iced_x86::Instruction],
+    mut mask: u16,
+) -> u16 {
+    const RSP_ONLY: u16 = 1_u16 << 4;
+    let ptr_ty = match mode {
+        GuestMode::X86 => Type::I32,
+        GuestMode::X86_64 => Type::I64,
+    };
+    for inst in instructions {
+        let class = instruction_class(inst.code());
+        match class {
+            InstClass::Nop
+            | InstClass::Wait
+            | InstClass::ProcessorYield
+            | InstClass::Fence(_)
+            | InstClass::CacheLine(_)
+            | InstClass::Prefetch(_)
+            | InstClass::DirectJump
+            | InstClass::ConditionalJump
+            | InstClass::Push
+            | InstClass::PushFlags
+            | InstClass::PushSegment(_)
+            | InstClass::StoreMxcsr
+            | InstClass::LoadMxcsr
+            | InstClass::StoreX87Control
+            | InstClass::LoadX87Control
+            | InstClass::StoreX87Environment
+            | InstClass::LoadX87Environment
+            | InstClass::X87Load(_)
+            | InstClass::X87LoadInteger
+            | InstClass::X87Binary(_)
+            | InstClass::X87IntegerBinary(_)
+            | InstClass::X87Compare(_)
+            | InstClass::X87StatusCompare(_)
+            | InstClass::X87IntegerStatusCompare(_)
+            | InstClass::X87Store(_)
+            | InstClass::X87StoreInteger(_)
+            | InstClass::X87Unary(_)
+            | InstClass::X87Test
+            | InstClass::ClearX87Exceptions
+            | InstClass::InitializeX87
+            | InstClass::X87ConditionalMove(_)
+            | InstClass::X87Stack(_)
+            | InstClass::X87Complex(_)
+            | InstClass::ClearCarry
+            | InstClass::SetCarry
+            | InstClass::ComplementCarry
+            | InstClass::ClearDirection
+            | InstClass::SetDirection
+            | InstClass::Sahf
+            | InstClass::StoreNonTemporal
+            | InstClass::VectorLoadNonTemporal
+            | InstClass::VectorStoreNonTemporal
+            | InstClass::VectorZeroAll
+            | InstClass::VectorZeroUpper
+            | InstClass::ClearMmxState
+            | InstClass::Umonitor
+            | InstClass::Umwait
+            | InstClass::Tpause => {}
+            InstClass::Mov => {
+                if inst.op_count() >= 2
+                    && inst.op_kind(0) == OpKind::Register
+                    && let Some(dst) = GprView::from_register(mode, inst.op_register(0))
+                {
+                    let keep = inst.op_kind(1) == OpKind::Register
+                        && dst.ty() == ptr_ty
+                        && GprView::from_register(mode, inst.op_register(1))
+                            .is_some_and(|src| mask & (1_u16 << src.index()) != 0);
+                    if keep {
+                        mask |= 1_u16 << dst.index();
+                    } else if dst.index() != 4 {
+                        mask &= !(1_u16 << dst.index());
+                    }
+                }
+            }
+            InstClass::Lea => {
+                if inst.op_count() >= 2
+                    && inst.op_kind(0) == OpKind::Register
+                    && let Some(dst) = GprView::from_register(mode, inst.op_register(0))
+                {
+                    let keep = dst.ty() == ptr_ty
+                        && inst.memory_index() == Register::None
+                        && GprView::from_register(mode, inst.memory_base())
+                            .is_some_and(|base| mask & (1_u16 << base.index()) != 0);
+                    if keep {
+                        mask |= 1_u16 << dst.index();
+                    } else if dst.index() != 4 {
+                        mask &= !(1_u16 << dst.index());
+                    }
+                }
+            }
+            InstClass::Binary(op) => {
+                if !matches!(op, BinarySem::Cmp | BinarySem::Test)
+                    && inst.op_count() >= 2
+                    && inst.op_kind(0) == OpKind::Register
+                    && let Some(dst) = GprView::from_register(mode, inst.op_register(0))
+                {
+                    let was_stack = dst.ty() == ptr_ty && mask & (1_u16 << dst.index()) != 0;
+                    let imm = match inst.op_kind(1) {
+                        OpKind::Immediate8 => Some(i64::from(inst.immediate8())),
+                        OpKind::Immediate8to16 => Some(i64::from(inst.immediate8to16())),
+                        OpKind::Immediate8to32 => Some(i64::from(inst.immediate8to32())),
+                        OpKind::Immediate8to64 => Some(inst.immediate8to64()),
+                        OpKind::Immediate16 => Some(i64::from(inst.immediate16())),
+                        OpKind::Immediate32 => Some(i64::from(inst.immediate32())),
+                        OpKind::Immediate32to64 => Some(inst.immediate32to64()),
+                        OpKind::Immediate64 => Some(inst.immediate64() as i64),
+                        _ => None,
+                    };
+                    let keep = was_stack
+                        && match (op, imm) {
+                            (BinarySem::Add | BinarySem::Sub, Some(_)) => true,
+                            (BinarySem::And, Some(m)) => (-4096..0).contains(&m),
+                            _ => false,
+                        };
+                    if !keep && dst.index() != 4 {
+                        mask &= !(1_u16 << dst.index());
+                    }
+                }
+            }
+            InstClass::Adx(_)
+            | InstClass::Unary(_)
+            | InstClass::SignExtend
+            | InstClass::ZeroExtend
+            | InstClass::Shift(_)
+            | InstClass::FunnelShift(_)
+            | InstClass::VariableShift(_)
+            | InstClass::Rotate(_)
+            | InstClass::LowestBit(_)
+            | InstClass::SetCondition
+            | InstClass::ConditionalMove
+            | InstClass::Imul
+            | InstClass::Pop
+            | InstClass::Bswap
+            | InstClass::Movbe
+            | InstClass::BitTest(_)
+            | InstClass::Rorx
+            | InstClass::Andn
+            | InstClass::Bzhi
+            | InstClass::Bextr
+            | InstClass::ParallelBitDeposit
+            | InstClass::ParallelBitExtract
+            | InstClass::BitScan(_)
+            | InstClass::ZeroCount(_)
+            | InstClass::PopulationCount
+            | InstClass::Crc32
+            | InstClass::Random(_)
+            | InstClass::ReadSegmentSelector
+            | InstClass::LoadSegmentLimit
+            | InstClass::ReadSegmentBase(_)
+            | InstClass::X87StoreStatus
+            | InstClass::VectorHalfMove(_)
+            | InstClass::VectorDuplicate(_)
+            | InstClass::VectorByteMask
+            | InstClass::VectorSignMask(_)
+            | InstClass::VectorByteShuffle
+            | InstClass::VectorExtract128
+            | InstClass::VectorInsert128
+            | InstClass::VectorBitExtract
+            | InstClass::VectorBitInsert
+            | InstClass::InsertPs
+            | InstClass::VectorPermute128
+            | InstClass::VectorPermuteDwords
+            | InstClass::VectorPermuteQwords
+            | InstClass::VectorShuffle2(_)
+            | InstClass::VectorBroadcast128
+            | InstClass::VectorShuffle(_)
+            | InstClass::VectorBlend(_)
+            | InstClass::VectorVariableBlend(_)
+            | InstClass::VectorMove256
+            | InstClass::VectorMaskedMove(_)
+            | InstClass::VectorGather(_)
+            | InstClass::VectorLogic(_)
+            | InstClass::VectorTest(_)
+            | InstClass::VectorSumAbsoluteDifferences
+            | InstClass::VectorMinPosition
+            | InstClass::VectorWindowedSad
+            | InstClass::VectorBinary(_)
+            | InstClass::VectorFpBinary(_)
+            | InstClass::VectorFpAddSub(_)
+            | InstClass::VectorFpHorizontal(_)
+            | InstClass::VectorFpDot(_)
+            | InstClass::VectorFpFma132(_)
+            | InstClass::VectorFpFma213(_)
+            | InstClass::VectorFpFma231(_)
+            | InstClass::ScalarFpFma132(_)
+            | InstClass::ScalarFpFma213(_)
+            | InstClass::ScalarFpFma231(_)
+            | InstClass::VectorFpSqrt(_)
+            | InstClass::ScalarFpSqrt(_)
+            | InstClass::VectorFpEstimate(_)
+            | InstClass::ScalarFpEstimate(_)
+            | InstClass::VectorFpRound(_)
+            | InstClass::ScalarFpRound(_)
+            | InstClass::VectorFpToSigned(_)
+            | InstClass::VectorFpToSignedPair(_)
+            | InstClass::VectorSignedToFp(_)
+            | InstClass::VectorSignedToFpPair(_)
+            | InstClass::VectorFpConvert(_)
+            | InstClass::VectorFp16ToFp32
+            | InstClass::VectorFp32ToFp16
+            | InstClass::ScalarFpConvert(_)
+            | InstClass::ScalarSignedToFp(_)
+            | InstClass::ScalarFpToSigned(_)
+            | InstClass::ScalarFpCompare(_)
+            | InstClass::ScalarFpMaskCompare(_)
+            | InstClass::VectorFpMaskCompare(_)
+            | InstClass::ScalarFpMove(_)
+            | InstClass::VectorUnary(_)
+            | InstClass::VectorNarrow(_)
+            | InstClass::VectorExtend(_)
+            | InstClass::VectorHorizontal(_)
+            | InstClass::VectorMultiply(_)
+            | InstClass::VectorSign(_)
+            | InstClass::VectorPermute(_)
+            | InstClass::VectorBroadcast(_)
+            | InstClass::VectorPermuteElements(_)
+            | InstClass::VectorScalarMove(_)
+            | InstClass::VectorInsertElement(_)
+            | InstClass::VectorExtractElement(_)
+            | InstClass::VectorShift(_)
+            | InstClass::VectorVariableShift(_)
+            | InstClass::PolynomialMultiply
+            | InstClass::AesRound(_)
+            | InstClass::AesInverseMixColumns
+            | InstClass::AesKeyGenAssist
+            | InstClass::Sha1Next
+            | InstClass::Sha1Message1
+            | InstClass::Sha1Message2
+            | InstClass::Sha1Rounds4
+            | InstClass::Sha256Message1
+            | InstClass::Sha256Message2
+            | InstClass::Sha256Rounds2 => {
+                if inst.op_count() > 0
+                    && inst.op_kind(0) == OpKind::Register
+                    && let Some(dst) = GprView::from_register(mode, inst.op_register(0))
+                    && dst.index() != 4
+                {
+                    mask &= !(1_u16 << dst.index());
+                }
+            }
+            InstClass::Exchange | InstClass::ExchangeAdd => {
+                for op_idx in 0..inst.op_count().min(2) {
+                    if inst.op_kind(op_idx) == OpKind::Register
+                        && let Some(dst) = GprView::from_register(mode, inst.op_register(op_idx))
+                        && dst.index() != 4
+                    {
+                        mask &= !(1_u16 << dst.index());
+                    }
+                }
+            }
+            InstClass::CompareExchange => {
+                mask &= !1_u16;
+                if inst.op_count() > 0 && inst.op_kind(0) == OpKind::Register
+                    && let Some(dst) = GprView::from_register(mode, inst.op_register(0))
+                    && dst.index() != 4
+                {
+                    mask &= !(1_u16 << dst.index());
+                }
+            }
+            InstClass::CompareExchangePair => {
+                mask &= !(1_u16 | (1_u16 << 2));
+            }
+            InstClass::Cbw | InstClass::Cwde | InstClass::Cdqe | InstClass::Lahf => {
+                mask &= !1_u16;
+            }
+            InstClass::Cwd | InstClass::Cdq | InstClass::Cqo => {
+                mask &= !(1_u16 << 2);
+            }
+            InstClass::Leave => {
+                mask &= !(1_u16 << 5);
+            }
+            InstClass::Return => {}
+            _ => {
+                mask = RSP_ONLY;
+            }
+        }
+    }
+    mask | RSP_ONLY
 }
 
 #[cold]
@@ -569,7 +941,6 @@ fn lift_inlined_call<'a>(
     predecessor_counts: &[u16],
     entry_flags: &mut [Option<FlagState>],
     entry_ymm_zero: &mut [u16],
-    entry_stack_derived: &mut [u16],
 ) -> Result<(), LiftError> {
     let return_address = {
         let mut ctx = LiftCtx::new(&mut block, state, last, source, mode, last_options);
@@ -694,14 +1065,6 @@ fn lift_inlined_call<'a>(
         predecessor_counts,
         entry_ymm_zero,
     );
-    propagate_stack_derived(
-        block_index,
-        flow,
-        state.stack_derived_mask(),
-        blocks,
-        predecessor_counts,
-        entry_stack_derived,
-    );
     block.clear_statepoint();
     let Terminator::Branch { taken, skipped } = resolve_flow(body_blocks, flow) else {
         return Err(LiftError::MissingTransferValue);
@@ -768,6 +1131,7 @@ mod tests {
             strict_simd_alignment: false,
             interrupt_polling: false,
             software_interrupt_abi: SoftwareInterruptAbi::Linux,
+            x87_precision_guard: None,
         }
     }
 

@@ -193,11 +193,11 @@ impl Process {
                 }
             }
             PendingInvalidationAction::MetadataAll(kind) => {
-                apply_metadata_update(kind, None);
+                self.apply_metadata_update(kind, None);
             }
             PendingInvalidationAction::MetadataUpdates(updates) => {
                 for update in updates {
-                    apply_metadata_update(
+                    self.apply_metadata_update(
                         update.kind,
                         Some(crate::volatile_metadata::AddressRange {
                             start: update.start,
@@ -260,15 +260,19 @@ impl Process {
         let handler = self.continue_handler.swap(0, Ordering::AcqRel);
         crate::exception::remove_continue_handler(handler);
     }
-}
-
-fn apply_metadata_update(
-    kind: MetadataUpdateKind,
-    range: Option<crate::volatile_metadata::AddressRange>,
-) {
-    match kind {
-        MetadataUpdateKind::Remove => crate::volatile_metadata::remove_mapping(range),
-        MetadataUpdateKind::Poison => crate::volatile_metadata::poison(range),
+    fn apply_metadata_update(
+        &self,
+        kind: MetadataUpdateKind,
+        range: Option<crate::volatile_metadata::AddressRange>,
+    ) {
+        match kind {
+            MetadataUpdateKind::Remove => crate::volatile_metadata::remove_mapping(range),
+            MetadataUpdateKind::Poison => {
+                for mapping in crate::volatile_metadata::poison(range) {
+                    self.invalidate_code_reusable(mapping.start, mapping.end);
+                }
+            }
+        }
     }
 }
 

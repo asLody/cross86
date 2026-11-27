@@ -280,15 +280,17 @@ impl LiftCtx<'_, '_> {
                     return Ok(());
                 }
                 4 => {
+                    let order = self.memory_order_for_operand();
                     self.block.x87_store_memory(
                         self.source,
                         address,
-                        X87FloatStoreOp::new(AccessSize::Dword, pop_count, self.order),
+                        X87FloatStoreOp::new(AccessSize::Dword, pop_count, order),
                     )?;
                     return Ok(());
                 }
                 8 => {
                     let destination = self.destination(0)?;
+                    let order = self.memory_order_for_operand();
                     if destination.ty() != Type::I64 {
                         return self.unsupported_operand(0);
                     }
@@ -300,7 +302,7 @@ impl LiftCtx<'_, '_> {
                     self.block.x87_store_memory(
                         self.source,
                         address,
-                        X87FloatStoreOp::new(AccessSize::Qword, pop_count, self.order),
+                        X87FloatStoreOp::new(AccessSize::Qword, pop_count, order),
                     )?;
                     return Ok(());
                 }

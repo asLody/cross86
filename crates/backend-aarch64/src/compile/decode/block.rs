@@ -555,7 +555,16 @@ impl<'source> BlockDecoder<'source> {
                 return None;
             }
             let info = x86_lifter::classify_decode(self.mode, &instruction);
-            if info.has_static_trap || !info.supported {
+            if info.has_static_trap
+                || !info.supported
+                || matches!(
+                    instruction.mnemonic(),
+                    iced_x86::Mnemonic::Fldcw
+                        | iced_x86::Mnemonic::Fldenv
+                        | iced_x86::Mnemonic::Fninit
+                        | iced_x86::Mnemonic::Finit
+                )
+            {
                 return None;
             }
             if instruction.flow_control() == FlowControl::Return {

@@ -183,6 +183,16 @@ pub extern "C" fn BTCpuNotifyMemoryProtect(
     status: u32,
 ) {
     if after != 0 && status == 0 {
+        let start = address as u64;
+        let end = start.saturating_add(size as u64);
+        if start < end {
+            let affected = crate::memory::poison_read_only(start, end);
+            if let Some(process) = process::get() {
+                for (m_start, m_end) in affected {
+                    process.engine.invalidate_guest_range(m_start, m_end);
+                }
+            }
+        }
         invalidate(address, size);
     }
 }
@@ -196,6 +206,11 @@ pub extern "C" fn BTCpuNotifyMemoryFree(
     status: u32,
 ) {
     if after != 0 && status == 0 {
+        let start = address as u64;
+        let end = start.saturating_add(size as u64);
+        if start < end {
+            crate::memory::remove_read_only(start, end);
+        }
         invalidate(address, size);
     }
 }
@@ -209,6 +224,11 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
     _allocation_type: u32,
     _protection: u32,
 ) -> NtStatus {
+    let start = address as u64;
+    let end = start.saturating_add(size as u64);
+    if start < end {
+        crate::memory::remove_read_only(start, end);
+    }
     invalidate(address, size);
     STATUS_SUCCESS
 }
@@ -216,6 +236,13 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyUnmapViewOfSection(address: *mut c_void, after: i32, status: u32) {
     if after == 0 || status == 0 {
+        if let Ok(info) = ntdll::query(address as u64) {
+            let start = info.allocation_base as u64;
+            let end = start.saturating_add(info.region_size as u64);
+            if start < end {
+                crate::memory::remove_read_only(start, end);
+            }
+        }
         invalidate_containing(address);
     }
 }

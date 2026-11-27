@@ -3,6 +3,7 @@ use core::ops::Range;
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind,
+    Register,
 };
 use runtime::code::{CodeRange, CodeVersion};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, MemoryOrderOverride};
@@ -144,16 +145,28 @@ impl DecodedSuperBlock {
     ) {
         orders.clear();
         let has_overrides = source.has_memory_order_overrides();
-        if !has_overrides && inherited == vector {
+        let check_read_only = source.has_read_only_data()
+            && (inherited == aarch64_ir::MemoryOrder::AcqRel
+                || vector == aarch64_ir::MemoryOrder::AcqRel);
+        if !has_overrides && !check_read_only && inherited == vector {
             orders.resize(self.instructions.len(), inherited);
             return;
         }
         if !has_overrides {
             orders.extend(self.instructions.iter().map(|instruction| {
-                if has_vector_operands(instruction) {
+                let order = if has_vector_operands(instruction) {
                     vector
                 } else {
                     inherited
+                };
+                if check_read_only
+                    && order == aarch64_ir::MemoryOrder::AcqRel
+                    && static_read_only_load_address(instruction, self.guest_mode)
+                        .is_some_and(|address| source.is_read_only_data(address))
+                {
+                    aarch64_ir::MemoryOrder::Relaxed
+                } else {
+                    order
                 }
             }));
             return;
@@ -163,24 +176,26 @@ impl DecodedSuperBlock {
         overrides.clear();
         overrides.resize(ips.len(), MemoryOrderOverride::Inherit);
         source.fill_memory_order_overrides(ips, overrides);
-        if inherited == vector {
-            orders.extend(
-                overrides.iter().map(|&override_order| {
-                    resolve_memory_order(override_order, inherited, ordered)
-                }),
-            );
-        } else {
-            orders.extend(self.instructions.iter().zip(overrides.iter()).map(
-                |(instruction, &override_order)| {
-                    let base = if has_vector_operands(instruction) {
-                        vector
-                    } else {
-                        inherited
-                    };
-                    resolve_memory_order(override_order, base, ordered)
-                },
-            ));
-        }
+        orders.extend(self.instructions.iter().zip(overrides.iter()).map(
+            |(instruction, &override_order)| {
+                let base = if inherited == vector || !has_vector_operands(instruction) {
+                    inherited
+                } else {
+                    vector
+                };
+                let order = resolve_memory_order(override_order, base, ordered);
+                if check_read_only
+                    && order == aarch64_ir::MemoryOrder::AcqRel
+                    && override_order != MemoryOrderOverride::Ordered
+                    && static_read_only_load_address(instruction, self.guest_mode)
+                        .is_some_and(|address| source.is_read_only_data(address))
+                {
+                    aarch64_ir::MemoryOrder::Relaxed
+                } else {
+                    order
+                }
+            },
+        ));
     }
 
     pub(in crate::compile) fn guest_start(&self) -> u64 {
@@ -356,6 +371,93 @@ impl DecodedSuperBlock {
         guest_rip
             .and_then(|guest_rip| self.instruction(guest_rip))
             .map_or(FlowControl::Next, Instruction::flow_control)
+    }
+}
+
+fn static_read_only_load_address(instruction: &Instruction, mode: GuestMode) -> Option<u64> {
+    if instruction.has_lock_prefix()
+        || matches!(instruction.memory_segment(), Register::FS | Register::GS)
+        || instruction.memory_index() != Register::None
+    {
+        return None;
+    }
+    let has_memory = (0..instruction.op_count())
+        .any(|index| instruction.op_kind(index) == OpKind::Memory);
+    if !has_memory {
+        return None;
+    }
+    if matches!(
+        instruction.mnemonic(),
+        Mnemonic::Lea
+            | Mnemonic::Xchg
+            | Mnemonic::Prefetch
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetchnta
+            | Mnemonic::Prefetchw
+            | Mnemonic::Clflush
+            | Mnemonic::Clflushopt
+            | Mnemonic::Clwb
+            | Mnemonic::Fxsave
+            | Mnemonic::Fxsave64
+            | Mnemonic::Xsave
+            | Mnemonic::Xsave64
+            | Mnemonic::Xsaveopt
+            | Mnemonic::Xsaveopt64
+            | Mnemonic::Xsavec
+            | Mnemonic::Xsavec64
+            | Mnemonic::Fstenv
+            | Mnemonic::Fnstenv
+            | Mnemonic::Fsave
+            | Mnemonic::Fnsave
+            | Mnemonic::Fstcw
+            | Mnemonic::Fnstcw
+            | Mnemonic::Fstsw
+            | Mnemonic::Fnstsw
+            | Mnemonic::Stmxcsr
+            | Mnemonic::Vstmxcsr
+            | Mnemonic::Sgdt
+            | Mnemonic::Sidt
+            | Mnemonic::Sldt
+            | Mnemonic::Str
+            | Mnemonic::Smsw
+            | Mnemonic::Push
+            | Mnemonic::Pop
+    ) {
+        return None;
+    }
+    if instruction.op_kind(0) == OpKind::Memory
+        && !matches!(
+            instruction.mnemonic(),
+            Mnemonic::Cmp
+                | Mnemonic::Test
+                | Mnemonic::Bt
+                | Mnemonic::Comiss
+                | Mnemonic::Comisd
+                | Mnemonic::Ucomiss
+                | Mnemonic::Ucomisd
+                | Mnemonic::Vcomiss
+                | Mnemonic::Vcomisd
+                | Mnemonic::Vucomiss
+                | Mnemonic::Vucomisd
+                | Mnemonic::Ptest
+                | Mnemonic::Vptest
+                | Mnemonic::Vtestps
+                | Mnemonic::Vtestpd
+                | Mnemonic::Call
+                | Mnemonic::Jmp
+        )
+    {
+        return None;
+    }
+    match mode {
+        GuestMode::X86_64 => {
+            (instruction.memory_base() == Register::RIP).then_some(instruction.memory_displacement64())
+        }
+        GuestMode::X86 => {
+            (instruction.memory_base() == Register::None).then_some(instruction.memory_displacement64())
+        }
     }
 }
 

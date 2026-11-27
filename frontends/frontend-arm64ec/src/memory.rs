@@ -275,6 +275,14 @@ impl CodeSource for Arm64EcFrontend {
     fn fill_memory_order_overrides(&self, guest_rips: &[u64], out: &mut [MemoryOrderOverride]) {
         crate::volatile_metadata::fill_memory_order_overrides(guest_rips, out);
     }
+
+    fn has_read_only_data(&self) -> bool {
+        true
+    }
+
+    fn is_read_only_data(&self, guest_address: u64) -> bool {
+        crate::volatile_metadata::is_read_only_data(guest_address)
+    }
 }
 
 impl Frontend for Arm64EcFrontend {

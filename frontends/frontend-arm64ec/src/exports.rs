@@ -586,7 +586,14 @@ fn update_cached_metadata(range: Option<MemoryRange>, kind: MetadataUpdateKind) 
     let range = range.map(metadata_range);
     match kind {
         MetadataUpdateKind::Remove => crate::volatile_metadata::remove_mapping(range),
-        MetadataUpdateKind::Poison => crate::volatile_metadata::poison(range),
+        MetadataUpdateKind::Poison => {
+            let affected = crate::volatile_metadata::poison(range);
+            if let Some(process) = process::get() {
+                for mapping in affected {
+                    process.invalidate_code_reusable(mapping.start, mapping.end);
+                }
+            }
+        }
     }
 }
 

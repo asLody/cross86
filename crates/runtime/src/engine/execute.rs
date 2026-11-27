@@ -339,6 +339,7 @@ where
         let context = self.engine.backend.context(guest_context);
         if context != self.translation_context {
             self.clear_fast_transfer_caches();
+            self.reset_callret_stack();
             self.translation_context = context;
         }
         context

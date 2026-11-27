@@ -306,12 +306,11 @@ impl LowerCtx<'_, '_, '_> {
             Width::X64 => jit!(writer; cbz X(count_out.index()), 0_i64)?,
         }
         let value = self.input(value, value_width)?;
-        let wide_done = if size == ScalarSize::Byte
-            && address_width == Width::X64
+        let wide_done = if address_width == Width::X64
             && !self.scratch.checkpoint().is_empty()
             && !self.vector_scratch.checkpoint().is_empty()
         {
-            Some(self.emit_wide_byte_store(access, address_out, count_out, value, step_reg)?)
+            Some(self.emit_wide_store(size, access, address_out, count_out, value, step_reg)?)
         } else {
             None
         };
@@ -363,8 +362,9 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(count_out, count_spill)
     }
 
-    fn emit_wide_byte_store(
+    fn emit_wide_store(
         &mut self,
+        size: ScalarSize,
         access: MemoryAccess,
         address: Gpr,
         count: Gpr,
@@ -380,20 +380,42 @@ impl LowerCtx<'_, '_, '_> {
             (StateSlot::Gpr(1), count, Width::X64),
         ];
 
+        let elem_bytes = i64::from(size.access_size().bytes());
+        let shift = elem_bytes.trailing_zeros() as i64;
+        let count_shift = 5 - shift;
+        let elems_per_32 = 32 >> shift;
+        let elems_per_16 = 16 >> shift;
+        let elems_per_8 = 8 >> shift;
+
         let backward = self.writer().pos();
         self.writer()
             .emit_word(enc::tbnz(1, 31, u32::from(step.index()), 0))?;
-        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), 5_i64)?;
+        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), count_shift)?;
         let short = self.writer().pos();
         jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
+
+        let unaligned = if elem_bytes > 1 {
+            let align_mask = elem_bytes - 1;
+            jit!(self.writer(); and X(tmp.index()), X(address.index()), align_mask)?;
+            let branch = self.writer().pos();
+            jit!(self.writer(); cbnz X(tmp.index()), 0_i64)?;
+            Some(branch)
+        } else {
+            None
+        };
 
         if access.order() != MemoryOrder::Relaxed {
             jit!(self.writer(); dmb 0xb_i64)?;
         }
-        jit!(self.writer(); dup V(vec.index()).b16, W(value.index()))?;
+        match size {
+            ScalarSize::Byte => jit!(self.writer(); dup V(vec.index()).b16, W(value.index()))?,
+            ScalarSize::Word => jit!(self.writer(); dup V(vec.index()).h8, W(value.index()))?,
+            ScalarSize::Dword => jit!(self.writer(); dup V(vec.index()).s4, W(value.index()))?,
+            ScalarSize::Qword => jit!(self.writer(); dup V(vec.index()).d2, X(value.index()))?,
+        }
 
-        let byte_access = MemoryAccess::temporal(
-            AccessSize::Byte,
+        let elem_access = MemoryAccess::temporal(
+            size.access_size(),
             Alignment::Unknown,
             MemoryOrder::Relaxed,
             access.fault(),
@@ -416,7 +438,6 @@ impl LowerCtx<'_, '_, '_> {
             access.restart(),
         )
         .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
-
         let vec256_access = MemoryAccess::temporal(
             AccessSize::Vec256,
             Alignment::Known(5),
@@ -431,20 +452,22 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
 
         let align_loop = self.writer().pos();
+        let align_word = size.store(value.into(), HostAddress::base(address));
         self.emit_atomic_store_step(
             address,
             count,
             tmp,
             step,
+            elem_bytes,
             1,
-            byte_access,
-            |ctx| jit!(ctx.writer(); strb W(value.index()), [X(address.index())]).map_err(Into::into),
+            elem_access,
+            |ctx| ctx.writer().emit_word(align_word).map_err(Into::into),
         )?;
         jit!(self.writer(); and X(tmp.index()), X(address.index()), 31_i64)?;
         let more_align = self.writer().pos();
         jit!(self.writer(); cbnz X(tmp.index()), 0_i64)?;
         patch_relocation(self.writer(), more_align, align_loop, BranchRelocKind::Cbz19)?;
-        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), 5_i64)?;
+        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), count_shift)?;
         let skip_loop32 = self.writer().pos();
         jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
 
@@ -461,13 +484,14 @@ impl LowerCtx<'_, '_, '_> {
             tmp,
             step,
             32,
+            elems_per_32,
             vec256_access,
             |ctx| {
                 jit!(ctx.writer(); stp Q(vec.index()), Q(vec.index()), [X(address.index())])
                     .map_err(Into::into)
             },
         )?;
-        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), 5_i64)?;
+        jit!(self.writer(); lsr X(tmp.index()), X(count.index()), count_shift)?;
         let more32 = self.writer().pos();
         jit!(self.writer(); cbnz X(tmp.index()), 0_i64)?;
         patch_relocation(self.writer(), more32, loop32, BranchRelocKind::Cbz19)?;
@@ -476,13 +500,14 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(self.writer(), skip_loop32, tail16, BranchRelocKind::Cbz19)?;
         let skip_tail16 = self.writer().pos();
         self.writer()
-            .emit_word(enc::tbz(0, 4, u32::from(count.index()), 0))?;
+            .emit_word(enc::tbz(0, (4 - shift) as u32, u32::from(count.index()), 0))?;
         self.emit_atomic_store_step(
             address,
             count,
             tmp,
             step,
             16,
+            elems_per_16,
             vec_access,
             |ctx| jit!(ctx.writer(); str Q(vec.index()), [X(address.index())]).map_err(Into::into),
         )?;
@@ -491,47 +516,52 @@ impl LowerCtx<'_, '_, '_> {
         patch_relocation(self.writer(), skip_tail16, tail8, BranchRelocKind::Tbz14)?;
         let skip_tail8 = self.writer().pos();
         self.writer()
-            .emit_word(enc::tbz(0, 3, u32::from(count.index()), 0))?;
+            .emit_word(enc::tbz(0, (3 - shift) as u32, u32::from(count.index()), 0))?;
         self.emit_atomic_store_step(
             address,
             count,
             tmp,
             step,
             8,
+            elems_per_8,
             qword_access,
             |ctx| jit!(ctx.writer(); str D(vec.index()), [X(address.index())]).map_err(Into::into),
         )?;
 
-        let tail_bytes = self.writer().pos();
-        patch_relocation(self.writer(), skip_tail8, tail_bytes, BranchRelocKind::Tbz14)?;
-        let no_tail_bytes = self.writer().pos();
-        jit!(self.writer(); cbz X(count.index()), 0_i64)?;
-        let tail_byte_loop = self.writer().pos();
-        self.emit_atomic_store_step(
-            address,
-            count,
-            tmp,
-            step,
-            1,
-            byte_access,
-            |ctx| jit!(ctx.writer(); strb W(value.index()), [X(address.index())]).map_err(Into::into),
-        )?;
-        let more_tail_bytes = self.writer().pos();
-        jit!(self.writer(); cbnz X(count.index()), 0_i64)?;
-        patch_relocation(
-            self.writer(),
-            more_tail_bytes,
-            tail_byte_loop,
-            BranchRelocKind::Cbz19,
-        )?;
+        let tail_elems = self.writer().pos();
+        patch_relocation(self.writer(), skip_tail8, tail_elems, BranchRelocKind::Tbz14)?;
+        let no_tail_elems = if size != ScalarSize::Qword {
+            let branch = self.writer().pos();
+            jit!(self.writer(); cbz X(count.index()), 0_i64)?;
+            let tail_elem_loop = self.writer().pos();
+            let tail_word = size.store(value.into(), HostAddress::base(address));
+            self.emit_atomic_store_step(
+                address,
+                count,
+                tmp,
+                step,
+                elem_bytes,
+                1,
+                elem_access,
+                |ctx| ctx.writer().emit_word(tail_word).map_err(Into::into),
+            )?;
+            let more_tail_elems = self.writer().pos();
+            jit!(self.writer(); cbnz X(count.index()), 0_i64)?;
+            patch_relocation(
+                self.writer(),
+                more_tail_elems,
+                tail_elem_loop,
+                BranchRelocKind::Cbz19,
+            )?;
+            Some(branch)
+        } else {
+            None
+        };
 
         let bulk_done = self.writer().pos();
-        patch_relocation(
-            self.writer(),
-            no_tail_bytes,
-            bulk_done,
-            BranchRelocKind::Cbz19,
-        )?;
+        if let Some(branch) = no_tail_elems {
+            patch_relocation(self.writer(), branch, bulk_done, BranchRelocKind::Cbz19)?;
+        }
         if access.order() == MemoryOrder::AcqRel {
             jit!(self.writer(); dmb 0xb_i64)?;
         }
@@ -543,6 +573,9 @@ impl LowerCtx<'_, '_, '_> {
         self.record_string_statepoint(scalar_offset, false, &committed_progress)?;
         patch_relocation(self.writer(), backward, scalar, BranchRelocKind::Tbz14)?;
         patch_relocation(self.writer(), short, scalar, BranchRelocKind::Cbz19)?;
+        if let Some(branch) = unaligned {
+            patch_relocation(self.writer(), branch, scalar, BranchRelocKind::Cbz19)?;
+        }
         self.vector_scratch.restore(vector_checkpoint);
         self.scratch.restore(checkpoint);
         Ok(done_jump)
@@ -556,6 +589,7 @@ impl LowerCtx<'_, '_, '_> {
         next_address: Gpr,
         next_count: Gpr,
         bytes: i64,
+        elems: i64,
         store_access: MemoryAccess,
         emit_store: impl FnOnce(&mut Self) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
@@ -567,7 +601,7 @@ impl LowerCtx<'_, '_, '_> {
         self.record_string_statepoint(step_start, false, &before_progress)?;
         jit!(self.writer();
             add X(next_address.index()), X(address.index()), bytes;
-            sub X(next_count.index()), X(count.index()), bytes
+            sub X(next_count.index()), X(count.index()), elems
         )?;
         let fault = self.position()?;
         emit_store(self)?;
@@ -585,7 +619,7 @@ impl LowerCtx<'_, '_, '_> {
             false,
             &[
                 (StateSlot::Gpr(7), next_address, Width::X64),
-                (StateSlot::Gpr(1), next_count, Width::X64),
+                (StateSlot::Gpr(1), count, Width::X64),
             ],
         )?;
         jit!(self.writer(); mov X(address.index()), X(next_address.index()))?;

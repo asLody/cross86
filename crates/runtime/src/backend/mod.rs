@@ -639,6 +639,16 @@ pub trait CodeSource: Sync {
     }
 
     #[inline]
+    fn has_read_only_data(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn is_read_only_data(&self, _guest_address: u64) -> bool {
+        false
+    }
+
+    #[inline]
     fn target_requires_code_validation(&self, _guest_rip: u64) -> bool {
         false
     }

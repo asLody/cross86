@@ -83,8 +83,16 @@ impl Compiler for Aarch64Backend {
         Aarch64CompileOutput::decode_mapped_cache_metadata(code, metadata, image).ok()
     }
 
-    fn context(&self, _guest_context: &GuestContext) -> TranslationContext {
-        TranslationContext::new(0)
+    fn context(&self, guest_context: &GuestContext) -> TranslationContext {
+        let options = self.ctx.translation_options();
+        if options.x87_precision == crate::X87Precision::Extended
+            && !options.semantics.precise_faults
+            && (guest_context.guest.fp_control & 0x0300) != 0x0300
+        {
+            TranslationContext::new(crate::compile::X87_REDUCED_PRECISION_CONTEXT)
+        } else {
+            TranslationContext::BASELINE
+        }
     }
 
     fn execution_fault(&self, error: &Self::Error) -> Option<ExecutionFault> {

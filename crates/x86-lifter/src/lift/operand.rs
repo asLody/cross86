@@ -748,7 +748,7 @@ impl LiftCtx<'_, '_> {
         self.memory_value_unchecked(operand)
     }
 
-    fn memory_order_for_operand(&self) -> MemoryOrder {
+    pub(super) fn memory_order_for_operand(&self) -> MemoryOrder {
         if self.relax_stack_memory
             && self.order == MemoryOrder::AcqRel
             && !matches!(self.inst.memory_segment(), Register::FS | Register::GS)

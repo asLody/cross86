@@ -6351,3 +6351,196 @@ fn stack_derived_frame_pointers_relax_stack_memory() {
     );
     assert!(out_precise.code_words().contains(&0xd503_3bbf));
 }
+
+#[test]
+fn acqrel_rep_stosd_and_stosq_vectorize_with_dmb() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    let dmb_ish = 0xd503_3bbf_u32;
+    for bytes in [&[0xf3, 0xab, 0xc3][..], &[0xf3, 0x48, 0xab, 0xc3][..]] {
+        let out = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+            options,
+        );
+        let words = out.code_words();
+        assert!(words.iter().any(|&w| w & 0xffc0_0000 == 0xad00_0000));
+        assert!(words.iter().filter(|&&w| w == dmb_ish).count() >= 2);
+    }
+}
+
+#[test]
+fn relaxed_stack_load_store_forwarding_eliminates_reloads() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    let code = &[
+        0x48, 0x89, 0x04, 0x24,
+        0x48, 0x89, 0x54, 0x24, 0x08,
+        0x4c, 0x8b, 0x04, 0x24,
+        0x4c, 0x8b, 0x4c, 0x24, 0x08,
+        0x4c, 0x01, 0xc0,
+        0x4c, 0x01, 0xc8,
+        0xc3,
+    ];
+    let out = compile_with(
+        code,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        options,
+    );
+    let words = out.code_words();
+    let ldr_x8 = words
+        .iter()
+        .filter(|&&w| (w & 0xffc0_03e0) == 0xf940_0100)
+        .count();
+    assert_eq!(ldr_x8, 0);
+}
+
+#[test]
+fn read_only_data_relaxes_rip_relative_loads_only() {
+    struct RoCode<'a> {
+        rip: u64,
+        bytes: &'a [u8],
+        ro_start: u64,
+        ro_end: u64,
+    }
+    impl CodeSource for RoCode<'_> {
+        fn query_executable_range(
+            &self,
+            guest_rip: u64,
+        ) -> Result<ExecutableRange, FrontendMemoryError> {
+            let end = self.rip + self.bytes.len() as u64;
+            if (self.rip..end).contains(&guest_rip) {
+                Ok(ExecutableRange {
+                    start: self.rip,
+                    end,
+                })
+            } else {
+                Err(FrontendMemoryError::Unmapped)
+            }
+        }
+        fn read_code(&self, guest_rip: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+            let offset = (guest_rip - self.rip) as usize;
+            dst.copy_from_slice(&self.bytes[offset..offset + dst.len()]);
+            Ok(())
+        }
+        fn has_read_only_data(&self) -> bool {
+            true
+        }
+        fn is_read_only_data(&self, guest_address: u64) -> bool {
+            (self.ro_start..self.ro_end).contains(&guest_address)
+        }
+    }
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    let backend = Aarch64Backend::new(
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        options,
+        runtime::platform::native_platform(),
+    );
+    let ro_load = &[0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00, 0xc3];
+    let src = RoCode {
+        rip: 0x1000,
+        bytes: ro_load,
+        ro_start: 0x2000,
+        ro_end: 0x3000,
+    };
+    let out_ro = backend
+        .compiler()
+        .compile(CompileRequest::new(0x1000), &src)
+        .unwrap();
+    assert!(
+        out_ro
+            .code_words()
+            .iter()
+            .all(|&w| (w & 0xffe0_0c00) != 0xd940_0000 && (w & 0xbfe0_fc00) != 0x88bf_c000)
+    );
+    let src_rw = RoCode {
+        rip: 0x1000,
+        bytes: ro_load,
+        ro_start: 0x5000,
+        ro_end: 0x6000,
+    };
+    let out_rw = backend
+        .compiler()
+        .compile(CompileRequest::new(0x1000), &src_rw)
+        .unwrap();
+    assert!(
+        out_rw
+            .code_words()
+            .iter()
+            .any(|&w| (w & 0xffe0_0c00) == 0xd940_0000 || (w & 0xbfe0_fc00) == 0x88bf_c000)
+    );
+}
+
+#[test]
+fn dynamic_x87_context_switches_on_fcw_precision_bits() {
+    use runtime::compile::Compiler;
+    let backend = Aarch64Backend::new(
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let mut ctx = runtime::context::GuestContext::default();
+    ctx.guest.fp_control = 0x037f;
+    assert_eq!(backend.context(&ctx), TranslationContext::BASELINE);
+    ctx.guest.fp_control = 0x027f;
+    let reduced = backend.context(&ctx);
+    assert_ne!(reduced, TranslationContext::BASELINE);
+    ctx.guest.fp_control = 0x007f;
+    assert_eq!(backend.context(&ctx), reduced);
+
+    let x87_add = &[0xd8, 0xc1, 0xc3];
+    let ext_out = backend
+        .compiler()
+        .compile_in(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: x87_add,
+            },
+            TranslationContext::BASELINE,
+        )
+        .unwrap();
+    let dbl_out = backend
+        .compiler()
+        .compile_in(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: x87_add,
+            },
+            reduced,
+        )
+        .unwrap();
+    assert!(dbl_out.code_words().iter().any(|&w| (w & 0xffe0_fc00) == 0x1e60_2800));
+    assert!(dbl_out.code_words().len() <= ext_out.code_words().len());
+
+    let ftol2_32 = &[
+        0xd9, 0x3c, 0x24,
+        0x66, 0x8b, 0x04, 0x24,
+        0x66, 0x0d, 0x00, 0x0c,
+        0x66, 0x89, 0x44, 0x24, 0x02,
+        0xd9, 0x6c, 0x24, 0x02,
+        0xdb, 0x5c, 0x24, 0x04,
+        0xd9, 0x2c, 0x24,
+        0x8b, 0x44, 0x24, 0x04,
+        0xc3,
+    ];
+    for context in [TranslationContext::BASELINE, reduced] {
+        let out = backend
+            .compiler()
+            .compile_in(
+                CompileRequest::new(0x2000).with_guest_mode(runtime::frontend::GuestMode::X86),
+                &Code {
+                    rip: 0x2000,
+                    bytes: ftol2_32,
+                },
+                context,
+            )
+            .unwrap();
+        assert!(out.exit_count >= 3);
+        assert!(out.code_words().iter().any(|&w| (w & 0xff00_0000) == 0x3500_0000));
+    }
+}

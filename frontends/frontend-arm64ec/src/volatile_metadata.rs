@@ -10,6 +10,7 @@ use spin::{Once, RwLock};
 use crate::{memory, ntdll};
 
 const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
+const IMAGE_DIRECTORY_ENTRY_IAT: usize = 12;
 const PE32_PLUS_OPTIONAL_HEADER_MAGIC: u16 = 0x20b;
 const PE32_PLUS_DATA_DIRECTORY_OFFSET: usize = 112;
 const IMAGE_EXPORT_DIRECTORY_SIZE: usize = 40;
@@ -19,6 +20,7 @@ const VOLATILE_METADATA_HEADER_SIZE: usize = 0x18;
 const MAX_METADATA_TABLE_BYTES: usize = 64 * 1024 * 1024;
 const IMAGE_SECTION_HEADER_SIZE: usize = 40;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const MAX_PE_SECTIONS: usize = 96;
 const MAX_UNITY_EXECUTABLE_BYTES: usize = 256 * 1024 * 1024;
 const UNITY_SCAN_CHUNK_BYTES: usize = 1024 * 1024;
@@ -46,6 +48,7 @@ struct PeImage {
     section_count: usize,
     image_size: u64,
     export_directory: Option<u64>,
+    iat_range: Option<AddressRange>,
 }
 
 enum PeMetadata {
@@ -58,6 +61,7 @@ struct ModuleMetadata {
     mapping: AddressRange,
     accesses: Box<[u64]>,
     coverage: MetadataCoverage,
+    read_only_ranges: Box<[AddressRange]>,
     guest_profile: Once<u64>,
 }
 
@@ -72,8 +76,24 @@ impl ModuleMetadata {
             mapping,
             accesses,
             coverage,
+            read_only_ranges: Box::default(),
             guest_profile: Once::new(),
         }
+    }
+
+    fn with_read_only_ranges(mut self, read_only_ranges: Box<[AddressRange]>) -> Self {
+        self.read_only_ranges = read_only_ranges;
+        self
+    }
+
+    fn is_read_only(&self, address: u64) -> bool {
+        let index = self
+            .read_only_ranges
+            .partition_point(|range| range.start <= address);
+        index
+            .checked_sub(1)
+            .and_then(|i| self.read_only_ranges.get(i))
+            .is_some_and(|range| range.contains(address))
     }
 
     fn order(&self, address: u64) -> MemoryOrderOverride {
@@ -219,6 +239,14 @@ impl ModuleMetadata {
                 }
             }
         }
+        if !self.read_only_ranges.is_empty() {
+            hasher.update(b"ro-v1\0");
+            hasher.update(&(self.read_only_ranges.len() as u64).to_le_bytes());
+            for range in &self.read_only_ranges {
+                hasher.update(&(range.start - self.mapping.start).to_le_bytes());
+                hasher.update(&(range.end - range.start).to_le_bytes());
+            }
+        }
         let mut bytes = [0; 8];
         bytes.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
         u64::from_le_bytes(bytes).max(1)
@@ -308,9 +336,20 @@ impl MetadataCache {
         None
     }
 
-    fn poison(&mut self, range: AddressRange) {
+    fn poison(&mut self, range: AddressRange) -> Vec<AddressRange> {
         if range.start >= range.end {
-            return;
+            return Vec::new();
+        }
+        let mut affected = Vec::new();
+        for module in &self.modules {
+            if !module.mapping.overlaps(range) || module.read_only_ranges.is_empty() {
+                continue;
+            }
+            if module.read_only_ranges.iter().any(|ro| {
+                ro.overlaps(range) && !self.is_poisoned(ro.start.max(range.start))
+            }) {
+                affected.push(module.mapping);
+            }
         }
         let mut merged = range;
         self.poisoned.retain(|cached| {
@@ -326,6 +365,7 @@ impl MetadataCache {
             .poisoned
             .partition_point(|cached| cached.start < merged.start);
         self.poisoned.insert(index, merged);
+        affected
     }
 
     fn remove_mapping(&mut self, range: Option<AddressRange>) {
@@ -357,12 +397,23 @@ impl MetadataCache {
         }
     }
 
-    fn poison_all_modules(&mut self) {
-        let mappings: Vec<_> = self.modules.iter().map(|module| module.mapping).collect();
+    fn poison_all_modules(&mut self) -> Vec<AddressRange> {
+        let mut affected = Vec::new();
+        let mappings: Vec<_> = self
+            .modules
+            .iter()
+            .map(|module| {
+                if !module.read_only_ranges.is_empty() {
+                    affected.push(module.mapping);
+                }
+                module.mapping
+            })
+            .collect();
         self.modules.clear();
         for mapping in mappings {
-            self.poison(mapping);
+            let _ = self.poison(mapping);
         }
+        affected
     }
 }
 
@@ -429,6 +480,26 @@ fn advance_access_cursor(accesses: &[u64], mut cursor: usize, target: u64) -> us
     }
 }
 
+pub(crate) fn is_read_only_data(address: u64) -> bool {
+    {
+        let cache = CACHE.read();
+        if cache.is_poisoned(address) {
+            return false;
+        }
+        if let Some(module) = cache.module(address) {
+            return module.is_read_only(address);
+        }
+    }
+    let _ = load_module(address);
+    let cache = CACHE.read();
+    if cache.is_poisoned(address) {
+        return false;
+    }
+    cache
+        .module(address)
+        .is_some_and(|module| module.is_read_only(address))
+}
+
 pub(crate) fn cache_guest_profile(image: CodeImage) -> Option<u64> {
     let _ = memory_order_override(image.base);
     let cache = CACHE.read();
@@ -440,7 +511,7 @@ pub(crate) fn cache_guest_profile(image: CodeImage) -> Option<u64> {
         .then(|| module.cache_guest_profile())
 }
 
-pub(crate) fn poison(range: Option<AddressRange>) {
+pub(crate) fn poison(range: Option<AddressRange>) -> Vec<AddressRange> {
     let mut cache = CACHE.write();
     match range {
         Some(range) => cache.poison(range),
@@ -495,17 +566,18 @@ fn load_module(address: u64) -> MemoryOrderOverride {
 }
 
 fn parse_module(mapping: AddressRange) -> ModuleMetadata {
+    let ro = read_only_data_ranges(mapping);
     match pe_volatile_metadata(mapping) {
-        PeMetadata::Present(metadata) => return metadata,
-        PeMetadata::Invalid => return empty_metadata(mapping),
+        PeMetadata::Present(metadata) => return metadata.with_read_only_ranges(ro),
+        PeMetadata::Invalid => return empty_metadata(mapping).with_read_only_ranges(ro),
         PeMetadata::Absent => {}
     }
     if ntdll::module_basename_eq(mapping.start as usize, b"UnityPlayer.dll")
         || image_export_name_eq(mapping, b"UnityPlayer.dll")
     {
-        return synthetic_unity_metadata(mapping);
+        return synthetic_unity_metadata(mapping).with_read_only_ranges(ro);
     }
-    empty_metadata(mapping)
+    empty_metadata(mapping).with_read_only_ranges(ro)
 }
 
 fn empty_metadata(mapping: AddressRange) -> ModuleMetadata {
@@ -747,6 +819,69 @@ fn executable_ranges(mapping: AddressRange) -> Option<Vec<AddressRange>> {
     Some(ranges)
 }
 
+fn read_only_data_ranges(mapping: AddressRange) -> Box<[AddressRange]> {
+    let Some(image) = pe_image(mapping) else {
+        return Box::default();
+    };
+    let mut ranges = Vec::new();
+    for index in 0..image.section_count {
+        let Some(address) = image
+            .section_table
+            .checked_add((index * IMAGE_SECTION_HEADER_SIZE) as u64)
+        else {
+            return Box::default();
+        };
+        let Some(section) = read_bytes::<IMAGE_SECTION_HEADER_SIZE>(address) else {
+            return Box::default();
+        };
+        let chars = u32_at(&section, 36);
+        if chars & IMAGE_SCN_MEM_WRITE != 0 {
+            continue;
+        }
+        let virtual_size = u32_at(&section, 8) as u64;
+        let raw_size = u32_at(&section, 16) as u64;
+        let size = if virtual_size == 0 {
+            raw_size
+        } else {
+            virtual_size
+        };
+        let start_rva = u32_at(&section, 12) as u64;
+        let Some(end_rva) = start_rva.checked_add(size) else {
+            return Box::default();
+        };
+        if size == 0 || end_rva > image.image_size {
+            continue;
+        }
+        let (Some(start), Some(end)) = (
+            mapping.start.checked_add(start_rva),
+            mapping.start.checked_add(end_rva),
+        ) else {
+            continue;
+        };
+        if let Some(iat) = image.iat_range
+            && start < iat.end
+            && iat.start < end
+        {
+            if start < iat.start {
+                ranges.push(AddressRange {
+                    start,
+                    end: iat.start,
+                });
+            }
+            if iat.end < end {
+                ranges.push(AddressRange {
+                    start: iat.end,
+                    end,
+                });
+            }
+        } else {
+            ranges.push(AddressRange { start, end });
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    exclude_writable_ranges(&ranges).into_boxed_slice()
+}
+
 fn pe_image(mapping: AddressRange) -> Option<PeImage> {
     if !contains_bytes(mapping, mapping.start, 64) {
         return None;
@@ -802,11 +937,29 @@ fn pe_image(mapping: AddressRange) -> Option<PeImage> {
         } else {
             None
         };
+    let iat_offset = PE32_PLUS_DATA_DIRECTORY_OFFSET + IMAGE_DIRECTORY_ENTRY_IAT * 8;
+    let iat_range = if directory_count > IMAGE_DIRECTORY_ENTRY_IAT && optional_size >= iat_offset + 8
+    {
+        let rva = u32_at(&optional, iat_offset) as u64;
+        let size = u32_at(&optional, iat_offset + 4) as u64;
+        let end_rva = rva.checked_add(size)?;
+        if rva != 0 && size != 0 && end_rva <= image_size {
+            Some(AddressRange {
+                start: mapping.start.checked_add(rva)?,
+                end: mapping.start.checked_add(end_rva)?,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(PeImage {
         section_table,
         section_count,
         image_size,
         export_directory,
+        iat_range,
     })
 }
 

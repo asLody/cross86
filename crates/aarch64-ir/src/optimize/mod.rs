@@ -4,6 +4,7 @@ mod dead_flags;
 mod dead_state;
 mod extract_bits;
 mod guest_addresses;
+mod memory_forward;
 mod shift_alu;
 mod signed_loads;
 mod vector_zero;
@@ -73,31 +74,31 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
     let has_extract = has_shift && superblock.has_hint(hints::AND);
     let has_add_sub = superblock.has_hint(hints::ADD_SUB);
     let has_sign_extend = superblock.has_hint(hints::SIGN_EXTEND);
-    if !(has_shift || has_add_sub || has_sign_extend) {
-        return;
+    if has_shift || has_add_sub || has_sign_extend {
+        if blocks_in_instruction_order(superblock) {
+            combine_block_passes(
+                superblock,
+                has_extract,
+                has_shift,
+                has_add_sub,
+                has_sign_extend,
+            );
+        } else {
+            if has_extract {
+                extract_bits::combine(superblock);
+            }
+            if has_shift {
+                shift_alu::combine(superblock);
+            }
+            if has_add_sub {
+                constant_offsets::combine(superblock);
+            }
+            if has_sign_extend {
+                signed_loads::combine(superblock);
+            }
+        }
     }
-    if blocks_in_instruction_order(superblock) {
-        combine_block_passes(
-            superblock,
-            has_extract,
-            has_shift,
-            has_add_sub,
-            has_sign_extend,
-        );
-    } else {
-        if has_extract {
-            extract_bits::combine(superblock);
-        }
-        if has_shift {
-            shift_alu::combine(superblock);
-        }
-        if has_add_sub {
-            constant_offsets::combine(superblock);
-        }
-        if has_sign_extend {
-            signed_loads::combine(superblock);
-        }
-    }
+    memory_forward::forward(superblock);
 }
 
 fn blocks_in_instruction_order(superblock: &SuperBlock) -> bool {
