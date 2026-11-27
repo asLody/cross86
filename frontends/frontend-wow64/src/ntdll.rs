@@ -213,6 +213,22 @@ pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
     if status < 0 { Err(status) } else { Ok(info) }
 }
 
+pub fn is_writable_memory(address: u64) -> bool {
+    let Ok(info) = query(address) else {
+        return false;
+    };
+    info.state == MEM_COMMIT
+        && (info.protect & PAGE_GUARD) == 0
+        && crate::memory::memory_perms(info.protect).contains(MemoryPerms::WRITE)
+}
+
+pub fn delay(milliseconds: u32) {
+    let interval = -i64::from(milliseconds).saturating_mul(10_000);
+    unsafe {
+        NtDelayExecution(0, &interval);
+    }
+}
+
 pub fn read_memory(address: u64, bytes: &mut [u8]) -> Result<(), NtStatus> {
     let mut read = 0;
     let status = unsafe {
@@ -521,6 +537,7 @@ unsafe extern "system" {
     fn RtlWow64SetThreadContext(thread: Handle, context: *const Wow64Context) -> NtStatus;
     fn RtlFindExportedRoutineByName(module: *mut c_void, name: *const c_char) -> *mut c_void;
 
+    fn NtDelayExecution(alertable: u8, delay_interval: *const i64) -> NtStatus;
     fn Wow64SystemServiceEx(number: u32, args: *const u32) -> u32;
     fn Wow64ProcessPendingCrossProcessItems();
 }

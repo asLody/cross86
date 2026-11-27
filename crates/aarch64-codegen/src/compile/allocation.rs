@@ -674,8 +674,13 @@ impl Allocation {
     }
 
     #[inline]
-    fn move_range(&self, position: usize) -> (usize, usize) {
+    pub(super) fn move_range(&self, position: usize) -> (usize, usize) {
         self.move_ranges[position].indices()
+    }
+
+    #[inline]
+    pub(super) fn move_at(&self, index: usize) -> AllocationMove {
+        self.moves[index]
     }
 
     pub(super) const fn spill_bytes(&self) -> u32 {

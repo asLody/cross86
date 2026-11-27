@@ -16,5 +16,6 @@ mod memory;
 mod ntdll;
 mod process;
 mod thread;
+mod xstate;
 
 pub use exports::*;

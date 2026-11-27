@@ -120,6 +120,70 @@ impl ParallelCopy {
     }
 }
 
+pub(super) fn emit_sequential_move(
+    emitter: &mut Emitter<'_, '_>,
+    source: Location,
+    destination: Location,
+    ty: Type,
+) -> Result<(), CompileError> {
+    emit_sequential_move_to_writer(&mut emitter.writer, emitter.config, source, destination, ty)
+}
+
+fn emit_sequential_move_to_writer(
+    writer: &mut CodeWriter<'_>,
+    config: crate::compile::CompileConfig,
+    source: Location,
+    destination: Location,
+    ty: Type,
+) -> Result<(), CompileError> {
+    if source == destination {
+        return Ok(());
+    }
+    let spill_offset = config.spill_offset;
+    if uses_vector_register(ty) {
+        match (source, destination) {
+            (Location::Vector(src), Location::Vector(dst)) => vector::emit_move(writer, dst, src),
+            (Location::Vector(src), Location::Spill(dst)) => {
+                vector::emit_spill_store(writer, spill_offset, src, dst)
+            }
+            (Location::Spill(src), Location::Vector(dst)) => {
+                vector::emit_spill_load(writer, spill_offset, dst, src)
+            }
+            (Location::Spill(src), Location::Spill(dst)) => {
+                let temp = config
+                    .vectors
+                    .scratch
+                    .first()
+                    .ok_or_else(CompileError::insufficient_scratch)?;
+                vector::emit_spill_load(writer, spill_offset, temp, src)?;
+                vector::emit_spill_store(writer, spill_offset, temp, dst)
+            }
+            _ => Err(CompileError::UnsupportedType(ty)),
+        }
+    } else {
+        match (source, destination) {
+            (Location::Gpr(src), Location::Gpr(dst)) => emit_move(writer, gpr_width(ty)?, dst, src),
+            (Location::Gpr(src), Location::Spill(dst)) => {
+                emit_spill_store(writer, spill_offset, src, dst)
+            }
+            (Location::Spill(src), Location::Gpr(dst)) => {
+                emit_spill_load(writer, spill_offset, dst, src)
+            }
+            (Location::Spill(src), Location::Spill(dst)) => {
+                let temp = config
+                    .gprs
+                    .scratch
+                    .with(config.result)
+                    .first()
+                    .ok_or_else(CompileError::insufficient_scratch)?;
+                emit_spill_load(writer, spill_offset, temp, src)?;
+                emit_spill_store(writer, spill_offset, temp, dst)
+            }
+            _ => Err(CompileError::UnsupportedType(ty)),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct Move {
     destination: Location,
@@ -895,6 +959,48 @@ mod tests {
                 enc::orr_vec(1, 9, 8, 8),
                 enc::orr_vec(1, 8, 1, 1),
                 enc::orr_vec(1, 1, 9, 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn sequential_allocation_moves_preserve_chain_and_overwrite_order() {
+        let mut words = [0; 8];
+        let mut writer = CodeWriter::new(&mut words);
+        let config = config();
+
+        emit_sequential_move_to_writer(
+            &mut writer,
+            config,
+            Location::Gpr(gpr(1)),
+            Location::Gpr(gpr(2)),
+            Type::I32,
+        )
+        .unwrap();
+        emit_sequential_move_to_writer(
+            &mut writer,
+            config,
+            Location::Gpr(gpr(2)),
+            Location::Spill(SpillSlot::new(0)),
+            Type::I32,
+        )
+        .unwrap();
+        emit_sequential_move_to_writer(
+            &mut writer,
+            config,
+            Location::Spill(SpillSlot::new(8)),
+            Location::Gpr(gpr(2)),
+            Type::I32,
+        )
+        .unwrap();
+
+        let emitted = writer.pos();
+        assert_eq!(
+            &words[..emitted],
+            [
+                enc::orr_shifted(0, 2, 31, 1, 0, 0),
+                enc::str_uoff(1, 2, 31, 0),
+                enc::ldr_uoff(1, 2, 31, 1),
             ]
         );
     }

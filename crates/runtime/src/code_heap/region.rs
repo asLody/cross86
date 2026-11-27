@@ -37,6 +37,36 @@ pub(super) fn stub_pool_bytes_for(
     (aligned, watermark)
 }
 
+pub(super) fn capacity_for_code_with_stub_pool(
+    page: usize,
+    min_code_bytes: usize,
+    entry_align: usize,
+) -> usize {
+    if page < 4096 {
+        return min_code_bytes;
+    }
+    let Some(code_aligned) = align_up(min_code_bytes, page) else {
+        return min_code_bytes;
+    };
+    let est_stub = (code_aligned / (STUB_POOL_DIVISOR - 1)).max(STUB_POOL_MIN_BYTES);
+    let Some(stub_aligned) = align_up(est_stub, page) else {
+        return min_code_bytes;
+    };
+    let Some(base) = code_aligned.checked_add(stub_aligned) else {
+        return min_code_bytes;
+    };
+    let candidate = base.max(page.saturating_mul(16));
+    if stub_pool_bytes_for(page, candidate, min_code_bytes, entry_align).0 > 0 {
+        return candidate;
+    }
+    if let Some(bumped) = candidate.checked_add(page)
+        && stub_pool_bytes_for(page, bumped, min_code_bytes, entry_align).0 > 0
+    {
+        return bumped;
+    }
+    min_code_bytes
+}
+
 #[derive(Debug)]
 pub(super) struct SplitSlab {
     pub(super) base_addr: usize,

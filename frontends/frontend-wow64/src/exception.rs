@@ -9,9 +9,11 @@ use crate::abi::{ExceptionRecord, NativeContext};
 use crate::{process, thread};
 
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xc000_0005;
+const EXCEPTION_IN_PAGE_ERROR: u32 = 0xc000_0006;
 const EXCEPTION_ARRAY_BOUNDS_EXCEEDED: u32 = 0xc000_008c;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 const EXCEPTION_FLT_DENORMAL_OPERAND: u32 = 0xc000_008d;
 const EXCEPTION_FLT_DIVIDE_BY_ZERO: u32 = 0xc000_008e;
 const EXCEPTION_FLT_INEXACT_RESULT: u32 = 0xc000_008f;
@@ -25,8 +27,44 @@ const EXCEPTION_INT_OVERFLOW: u32 = 0xc000_0095;
 const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xc000_0096;
 const EXCEPTION_STACK_OVERFLOW: u32 = 0xc000_00fd;
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
+const EXCEPTION_READ_FAULT: usize = 0;
+const EXCEPTION_WRITE_FAULT: usize = 1;
+const EXCEPTION_EXECUTE_FAULT: usize = 8;
 const GUEST_FAULT_TRAP: u32 = 0xd420_0000 | (0xc0df << 5);
 const INTERRUPT_POLL: u32 = 0xd420_0000 | (0xcafe << 5);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct HostException {
+    pub code: u32,
+    pub number_parameters: u32,
+    pub information: [usize; 15],
+}
+
+impl HostException {
+    pub fn from_memory_fault(exception: &ExceptionRecord, write: bool) -> Self {
+        let mut information = exception.exception_information;
+        let mut number_parameters = exception.number_parameters.min(15);
+        if matches!(
+            exception.exception_code,
+            EXCEPTION_ACCESS_VIOLATION
+                | STATUS_GUARD_PAGE_VIOLATION
+                | EXCEPTION_STACK_OVERFLOW
+                | EXCEPTION_IN_PAGE_ERROR
+        ) {
+            number_parameters = number_parameters.max(2);
+            information[0] = if write {
+                EXCEPTION_WRITE_FAULT
+            } else {
+                EXCEPTION_READ_FAULT
+            };
+        }
+        Self {
+            code: exception.exception_code,
+            number_parameters,
+            information,
+        }
+    }
+}
 
 struct NativeMachine<'a> {
     context: &'a NativeContext,
@@ -96,10 +134,12 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
             FaultAction::Recover { state_pc } => break state_pc,
             FaultAction::Busy => spin_loop(),
             FaultAction::Unhandled => {
-                if exception.exception_code == EXCEPTION_ILLEGAL_INSTRUCTION
-                    && unsafe { (native.pc as *const u32).read() } == GUEST_FAULT_TRAP
+                if matches!(
+                    exception.exception_code,
+                    EXCEPTION_BREAKPOINT | EXCEPTION_ILLEGAL_INSTRUCTION
+                ) && unsafe { (native.pc as *const u32).read() } == GUEST_FAULT_TRAP
                 {
-                    publish_guest_exception(exception, &state.context);
+                    publish_guest_exception(exception, &state.context, state.host_exception.take());
                     let entry = thread::entry_context();
                     if entry.is_null() {
                         return false;
@@ -152,6 +192,7 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
         && matches!(site.kind, FaultKind::Memory { write: true, .. })
     {
         let fault_address = exception.exception_information[1] as u64;
+        state.host_exception = None;
         state.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::WriteFault, site.guest_ip);
         state.context.runtime.exit.arg0 = fault_address;
         state.context.runtime.fault =
@@ -163,6 +204,7 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
     state.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, site.guest_ip);
     state.context.runtime.fault = match site.kind {
         FaultKind::Memory { write, .. } => {
+            state.host_exception = Some(HostException::from_memory_fault(exception, write));
             state.context.runtime.exit.arg0 = exception.exception_information[1] as u64;
             SynchronousFault::with_cause(
                 TrapVector::Pf,
@@ -170,8 +212,14 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
                 1 | (u16::from(write) << 1) | (1 << 2),
             )
         }
-        FaultKind::FloatingPoint { active } => SynchronousFault::simd_fp(active),
-        FaultKind::Trap(fault) => fault,
+        FaultKind::FloatingPoint { active } => {
+            state.host_exception = None;
+            SynchronousFault::simd_fp(active)
+        }
+        FaultKind::Trap(fault) => {
+            state.host_exception = None;
+            fault
+        }
     };
     native.pc = site.host_return;
     true
@@ -184,10 +232,21 @@ pub fn raise_guest_fault() -> ! {
     unreachable!()
 }
 
-fn publish_guest_exception(record: &mut ExceptionRecord, context: &GuestContext) {
+fn publish_guest_exception(
+    record: &mut ExceptionRecord,
+    context: &GuestContext,
+    host_exception: Option<HostException>,
+) {
+    record.exception_flags = 0;
+    if let Some(host) = host_exception {
+        record.exception_code = host.code;
+        record.exception_address = context.rip as usize as *mut core::ffi::c_void;
+        record.number_parameters = host.number_parameters;
+        record.exception_information = host.information;
+        return;
+    }
     let fault = context.runtime.fault;
     let vector = fault.trap_vector().unwrap_or(TrapVector::Ud);
-    record.exception_flags = 0;
     let address = match vector {
         TrapVector::Bp => context.rip.wrapping_sub(1),
         _ => context.rip,
@@ -210,8 +269,20 @@ fn publish_guest_exception(record: &mut ExceptionRecord, context: &GuestContext)
         TrapVector::Gp => EXCEPTION_PRIV_INSTRUCTION,
         TrapVector::Pf => {
             record.number_parameters = 2;
-            record.exception_information[0] = usize::from(fault.error_code & (1 << 1) != 0);
-            record.exception_information[1] = context.runtime.exit.arg0 as usize;
+            let access = if fault.error_code & (1 << 1) != 0 {
+                EXCEPTION_WRITE_FAULT
+            } else if fault.error_code & (1 << 4) != 0 {
+                EXCEPTION_EXECUTE_FAULT
+            } else {
+                EXCEPTION_READ_FAULT
+            };
+            record.exception_information[0] = access;
+            record.exception_information[1] =
+                if access == EXCEPTION_EXECUTE_FAULT && context.runtime.exit.arg0 == 0 {
+                    context.rip as usize
+                } else {
+                    context.runtime.exit.arg0 as usize
+                };
             EXCEPTION_ACCESS_VIOLATION
         }
         TrapVector::Mf => match fault.exception_cause() {
@@ -247,4 +318,73 @@ fn floating_exception(cause: Option<ExceptionCause>) -> u32 {
 
 unsafe extern "C" {
     fn cross86_wow64_raise_fault();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_record() -> ExceptionRecord {
+        ExceptionRecord {
+            exception_code: 0,
+            exception_flags: 0,
+            exception_record: core::ptr::null_mut(),
+            exception_address: core::ptr::null_mut(),
+            number_parameters: 0,
+            exception_information: [0; 15],
+        }
+    }
+
+    #[test]
+    fn preserves_stack_overflow_and_guard_page_host_exceptions() {
+        let mut context = GuestContext::default();
+        context.rip = 0x1000_4321;
+
+        for (code, write, addr) in [
+            (EXCEPTION_STACK_OVERFLOW, true, 0x0003_1e20_usize),
+            (STATUS_GUARD_PAGE_VIOLATION, false, 0x0040_0000_usize),
+            (EXCEPTION_IN_PAGE_ERROR, false, 0x0050_1000_usize),
+        ] {
+            let mut incoming = empty_record();
+            incoming.exception_code = code;
+            incoming.number_parameters = if code == EXCEPTION_IN_PAGE_ERROR {
+                3
+            } else {
+                2
+            };
+            incoming.exception_information[0] = usize::from(!write);
+            incoming.exception_information[1] = addr;
+            incoming.exception_information[2] = 0xc000_009c;
+
+            let host = HostException::from_memory_fault(&incoming, write);
+            let mut out = empty_record();
+            publish_guest_exception(&mut out, &context, Some(host));
+
+            assert_eq!(out.exception_code, code);
+            assert_eq!(out.exception_address as usize, 0x1000_4321);
+            assert_eq!(out.exception_information[0], usize::from(write));
+            assert_eq!(out.exception_information[1], addr);
+            if code == EXCEPTION_IN_PAGE_ERROR {
+                assert_eq!(out.number_parameters, 3);
+                assert_eq!(out.exception_information[2], 0xc000_009c);
+            }
+        }
+    }
+
+    #[test]
+    fn generated_execute_page_fault_reports_execute_access_and_rip() {
+        let mut context = GuestContext::default();
+        context.rip = 0x1234_5678;
+        context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, context.rip);
+        context.runtime.fault =
+            SynchronousFault::with_cause(TrapVector::Pf, ExceptionCause::MemoryProtection, 1 << 4);
+
+        let mut out = empty_record();
+        publish_guest_exception(&mut out, &context, None);
+
+        assert_eq!(out.exception_code, EXCEPTION_ACCESS_VIOLATION);
+        assert_eq!(out.number_parameters, 2);
+        assert_eq!(out.exception_information[0], EXCEPTION_EXECUTE_FAULT);
+        assert_eq!(out.exception_information[1], 0x1234_5678);
+    }
 }

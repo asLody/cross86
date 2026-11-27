@@ -19,6 +19,7 @@ use crate::abi::{
     NativeContext, UnixCallFrame, WOW64_CONTEXT_CONTROL, WOW64_CONTEXT_EXTENDED_REGISTERS,
     WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER, WOW64_CONTEXT_SEGMENTS, Wow64Context,
 };
+use crate::exception::HostException;
 use crate::memory::Wow64Frontend;
 use crate::ntdll;
 use crate::process::{Backend, Process};
@@ -26,6 +27,7 @@ use crate::process::{Backend, Process};
 const TLS_CACHED_CALLRET: usize = 15;
 const TLS_THREAD_STATE: usize = 16;
 const TLS_ENTRY_CONTEXT: usize = 18;
+const STALE_WRITE_FAULT_RETRIES: u32 = 64;
 
 type JitThread = EngineThread<'static, Backend, Wow64Frontend, Wow64Thread>;
 
@@ -135,6 +137,7 @@ pub struct ThreadState {
     control: Arc<ThreadControl>,
     runner: JitThread,
     pub context: Box<GuestContext>,
+    pub host_exception: Option<HostException>,
 }
 
 impl ThreadState {
@@ -158,6 +161,7 @@ impl ThreadState {
             control,
             runner,
             context,
+            host_exception: None,
         }
     }
 
@@ -188,19 +192,9 @@ impl ThreadState {
             self.context.gs_base = 0;
             self.context.segment_base_dirty = 0;
         }
-        if flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT
-            || flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS
-        {
-            unsafe {
-                restore_legacy_state(
-                    &mut *self.context,
-                    source.extended_registers.as_ptr() as u64,
-                    LegacyStateFormat::Fx,
-                    8,
-                );
-            }
-        }
+        load_floating_state(&mut self.context, source, flags);
         self.context.runtime.fault = Default::default();
+        self.host_exception = None;
     }
 
     pub fn store(&mut self, target: &mut Wow64Context) {
@@ -227,21 +221,17 @@ impl ThreadState {
             target.seg_es = u32::from(self.context.es);
             target.seg_ds = u32::from(self.context.ds);
         }
-        if flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT
-            || flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS
-        {
-            unsafe {
-                save_legacy_state(
-                    &mut *self.context,
-                    target.extended_registers.as_mut_ptr() as u64,
-                    LegacyStateFormat::Fx,
-                    8,
-                );
+        store_floating_state(&mut self.context, target, flags);
+    }
+
+    fn settle_write_fault(&self, fault_addr: u64) -> bool {
+        for _ in 0..STALE_WRITE_FAULT_RETRIES {
+            ntdll::delay(0);
+            if self.runner.handle_smc_fault(fault_addr) || ntdll::is_writable_memory(fault_addr) {
+                return true;
             }
-            target.float_save.control_word = u32::from(self.context.fp_control);
-            target.float_save.status_word = u32::from(self.context.fp_status);
-            target.float_save.cr0_npx_state = target.float_save.status_word | 0xffff_0000;
         }
+        false
     }
 
     pub fn simulate(&mut self, cpu_area: &mut Wow64Context, entry: *mut NativeContext) {
@@ -253,9 +243,8 @@ impl ThreadState {
             );
         }
         loop {
-            // Native SEH can unwind a nested callback without running its Rust
-            // guard. Rebind the still-active frame before translated execution.
             set_entry_context(entry);
+            self.host_exception = None;
             let code_write_retry = self.runner.code_write_retry_pending();
             let trap_flag_single_step = self.context.rflags_system & RFLAGS_TF != 0;
             let execution = if code_write_retry {
@@ -265,7 +254,13 @@ impl ThreadState {
             } else {
                 self.runner.run_block(&mut self.context)
             }
-            .unwrap_or_else(|_| panic!("WoW64 translated execution failed"));
+            .unwrap_or_else(|error| {
+                ntdll::debug_print(&alloc::format!(
+                    "WoW64 fatal engine error at eip={:#x}: {error}",
+                    self.context.rip
+                ));
+                ntdll::terminate_process(0xe086_0001)
+            });
             if code_write_retry {
                 self.runner
                     .pending_code_write()
@@ -343,41 +338,44 @@ impl ThreadState {
                 }
                 !self.context.runtime.fault.is_generated()
             }
-            Some(ExitTag::StateSave | ExitTag::StateRestore) => self.handle_legacy_state(exit),
+            Some(ExitTag::Xsave | ExitTag::Xrstor | ExitTag::StateSave | ExitTag::StateRestore) => {
+                if !crate::xstate::execute(&mut self.context, exit) {
+                    return false;
+                }
+                self.context.runtime.exit.exit_tag() != Some(ExitTag::Trap)
+            }
             Some(ExitTag::Trap) => {
                 let Some(fault) = synchronous_fault else {
                     return false;
                 };
                 self.context.rip = exit.rip;
-                // The engine consumes the exit record before returning. Exception
-                // delivery still needs its fault address and trap arguments.
                 self.context.runtime.exit = exit;
                 self.context.runtime.fault = fault;
                 false
             }
             Some(ExitTag::WriteFault) => {
                 self.context.runtime.exit = exit;
-                if self.runner.handle_smc_fault(exit.arg0) {
-                    self.context.runtime.fault = Default::default();
-                    true
-                } else {
-                    // Another thread may have opened this page and retired its
-                    // SMC record after the host fault was raised. Retry while
-                    // the guest still permits the write; never relax permissions.
-                    let writable = process()
-                        .engine
-                        .query_memory_perms(exit.arg0)
-                        .is_ok_and(|perms| perms.contains(runtime::memory::MemoryPerms::WRITE));
-                    if writable {
-                        self.runner.pending_code_write().request_instruction_retry();
-                        self.context.runtime.fault = Default::default();
-                        return true;
+                let handled = self.runner.handle_smc_fault(exit.arg0)
+                    || ntdll::is_writable_memory(exit.arg0)
+                    || self.settle_write_fault(exit.arg0);
+                if handled {
+                    if !self.runner.code_write_retry_pending() {
+                        let writable = process()
+                            .engine
+                            .query_memory_perms(exit.arg0)
+                            .is_ok_and(|perms| perms.contains(runtime::memory::MemoryPerms::WRITE));
+                        if writable {
+                            self.runner.pending_code_write().request_instruction_retry();
+                        }
                     }
-                    false
+                    self.context.runtime.fault = Default::default();
+                    self.host_exception = None;
+                    return true;
                 }
+                let _ = self.runner.shared().guard_code_write_fault(exit.arg0);
+                false
             }
-            Some(ExitTag::Debug | ExitTag::EnvironmentCall | ExitTag::Xsave | ExitTag::Xrstor)
-            | None => false,
+            Some(ExitTag::Debug | ExitTag::EnvironmentCall) | None => false,
         }
     }
 
@@ -437,33 +435,77 @@ impl ThreadState {
             self.context.runtime.callret_stack_ptr = cached;
         }
     }
+}
 
-    fn handle_legacy_state(&mut self, exit: runtime::execution::ExitRecord) -> bool {
-        let Some(format) = LegacyStateFormat::decode(exit.reserved) else {
-            return false;
-        };
-        let Ok(size) = usize::try_from(format.size()) else {
-            return false;
-        };
-        let mut bytes = alloc::vec![0_u8; size];
-        match exit.exit_tag() {
-            Some(ExitTag::StateSave) => {
-                unsafe {
-                    save_legacy_state(&mut *self.context, bytes.as_mut_ptr() as u64, format, 8);
-                }
-                ntdll::write_memory(exit.arg1, &bytes).is_ok()
-            }
-            Some(ExitTag::StateRestore) => {
-                if ntdll::read_memory(exit.arg1, &mut bytes).is_err() {
-                    return false;
-                }
-                unsafe {
-                    restore_legacy_state(&mut *self.context, bytes.as_ptr() as u64, format, 8);
-                }
-                !self.context.runtime.fault.is_generated()
-            }
-            _ => false,
+fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, flags: u32) {
+    let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
+    let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
+    if has_ext {
+        unsafe {
+            restore_legacy_state(
+                context,
+                ptr::addr_of!(source.extended_registers) as u64,
+                LegacyStateFormat::Fx,
+                8,
+            );
         }
+    } else if has_fp {
+        let mut fsave = [0_u8; 108];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                ptr::addr_of!(source.float_save).cast::<u8>(),
+                fsave.as_mut_ptr(),
+                fsave.len(),
+            );
+            restore_legacy_state(
+                context,
+                fsave.as_ptr() as u64,
+                LegacyStateFormat::X87Dword,
+                8,
+            );
+        }
+    }
+}
+
+fn store_floating_state(context: &mut GuestContext, target: &mut Wow64Context, flags: u32) {
+    let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
+    let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
+    if has_ext {
+        unsafe {
+            save_legacy_state(
+                context,
+                ptr::addr_of_mut!(target.extended_registers) as u64,
+                LegacyStateFormat::Fx,
+                8,
+            );
+        }
+    }
+    if has_fp {
+        let saved_control = context.fp_control;
+        let saved_status = context.fp_status;
+        let saved_top = context.x87_top;
+        let saved_tag = context.x87_tag_abridged;
+        let saved_precise = context.x87_precise_valid;
+        let mut fsave = [0_u8; 108];
+        unsafe {
+            save_legacy_state(
+                context,
+                fsave.as_mut_ptr() as u64,
+                LegacyStateFormat::X87Dword,
+                8,
+            );
+            ptr::copy_nonoverlapping(
+                fsave.as_ptr(),
+                ptr::addr_of_mut!(target.float_save).cast::<u8>(),
+                fsave.len(),
+            );
+        }
+        context.fp_control = saved_control;
+        context.fp_status = saved_status;
+        context.x87_top = saved_top;
+        context.x87_tag_abridged = saved_tag;
+        context.x87_precise_valid = saved_precise;
+        target.float_save.cr0_npx_state = u32::from(saved_status) | 0xffff_0000;
     }
 }
 
@@ -571,5 +613,46 @@ unsafe fn read_tls(index: usize) -> usize {
 unsafe fn write_tls(index: usize, value: usize) {
     unsafe {
         tls_slot(index).write(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_point_only_context_preserves_xmm_and_roundtrips_x87() {
+        let mut guest = GuestContext::default();
+        guest.fp_control = 0x027f;
+        guest.x87_top = 7;
+        guest.fp_status = 7 << 11;
+        guest.x87_tag_abridged = 1 << 7;
+        guest.x87_stack[7] = 3.5_f64.to_bits();
+        guest.xmm[0] = [0x11; 16];
+        guest.set_mxcsr(0x1f80);
+
+        let mut saved = Wow64Context::default();
+        saved.context_flags = WOW64_CONTEXT_FLOATING_POINT;
+        saved.extended_registers = [0xff; 512];
+        store_floating_state(&mut guest, &mut saved, WOW64_CONTEXT_FLOATING_POINT);
+
+        assert_eq!(guest.fp_control, 0x027f);
+        assert_eq!(guest.x87_top, 7);
+        assert_eq!(guest.x87_tag_abridged, 1 << 7);
+        assert_eq!(saved.extended_registers, [0xff; 512]);
+        let control_word = { saved.float_save.control_word };
+        assert_eq!(control_word & 0xffff, 0x027f);
+
+        let mut restored = GuestContext::default();
+        restored.xmm[0] = [0x5a; 16];
+        restored.set_mxcsr(0x1f80);
+        load_floating_state(&mut restored, &saved, WOW64_CONTEXT_FLOATING_POINT);
+
+        assert_eq!(restored.xmm[0], [0x5a; 16]);
+        assert_eq!(restored.mxcsr, 0x1f80);
+        assert_eq!(restored.fp_control, 0x027f);
+        assert_eq!(restored.x87_top, 7);
+        assert_eq!(restored.x87_tag_abridged, 1 << 7);
+        assert_eq!(restored.x87_stack[7], 3.5_f64.to_bits());
     }
 }

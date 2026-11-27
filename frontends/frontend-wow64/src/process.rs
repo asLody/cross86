@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use backend_aarch64::Aarch64Backend;
-use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
+use backend_aarch64::cpuid::{CpuidFeatureOverrides, CpuidTable, cross86_cpuid_helper};
 use runtime::Engine;
 use runtime::code::CodeHeap;
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
@@ -64,7 +64,14 @@ pub fn initialize() -> &'static Process {
         }
         ntdll::flush_instruction_cache(bop, 4);
 
-        let cpuid = CpuidTable::new(features, 1, options.tsc);
+        let cpuid_overrides =
+            windows_aarch64::config::environment_variable_ascii(b"CROSS86_GUEST_FEATURES")
+                .and_then(|value| {
+                    let text = alloc::string::String::from_utf16_lossy(&value);
+                    CpuidFeatureOverrides::parse(text.as_bytes()).ok()
+                })
+                .unwrap_or_default();
+        let cpuid = CpuidTable::new_with_overrides(features, cpuid_overrides, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         Process {
             backend,

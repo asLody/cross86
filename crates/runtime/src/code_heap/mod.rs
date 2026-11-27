@@ -571,10 +571,19 @@ impl CodeHeap {
         }
 
         let old_capacity = current.usable_bytes;
-        let new_capacity = old_capacity
+        let page = (self.platform.page_size)().max(1);
+        let min_with_stub = region::capacity_for_code_with_stub_pool(
+            page,
+            min_bytes,
+            self.config.entry_align_bytes,
+        );
+        let mut new_capacity = old_capacity
             .saturating_mul(2)
             .min(self.config.max_capacity_bytes)
             .max(min_bytes);
+        if new_capacity < min_with_stub {
+            new_capacity = min_with_stub.min(self.config.max_capacity_bytes);
+        }
         if new_capacity > self.config.max_capacity_bytes {
             return Err(self.block_too_large(min_bytes));
         }
@@ -1251,5 +1260,36 @@ mod tests {
             assert!(!pair[0].contains_pc(pair[1].hot_base.get()));
             assert!(!pair[0].contains_pc(pair[1].cold_base_addr().unwrap_or(0)));
         }
+    }
+
+    #[test]
+    fn publish_split_rotation_from_small_region_preserves_stub_pool() {
+        let mut platform = test_platform();
+        platform.page_size = || 4096;
+        let config = CodeHeapConfig {
+            initial_capacity_bytes: 64 * 1024,
+            max_capacity_bytes: 1024 * 1024,
+            entry_align_bytes: 16,
+        };
+        let heap = CodeHeap::new(config, platform);
+        let mut pools = Vec::new();
+        heap.register_stub_pools(|pool| pools.push(pool));
+        assert_eq!(pools.len(), 1);
+
+        let hot = vec![0xD503_201F_u32; 8];
+        let cold = vec![0xD65F_03C0_u32; 8];
+        let (layout, generation) = heap
+            .publish_split(&hot, &cold, |_, _, _| true)
+            .unwrap_or_else(|err| panic!("split publish rotation failed: {err:?}"));
+        assert!(layout.is_split());
+        assert_eq!(generation, 2);
+
+        heap.register_stub_pools(|pool| pools.push(pool));
+        assert_eq!(pools.len(), 2);
+        let rotated = pools[1];
+        assert_eq!(rotated.generation, 2);
+        assert!(rotated.stub_len >= 16 * 1024);
+        assert!(layout.hot_base.get() >= rotated.region_start);
+        assert!(layout.hot_base.get() < rotated.region_end);
     }
 }

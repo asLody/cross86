@@ -349,7 +349,7 @@ impl<C: AllocClass> RegisterFile<C> {
         register: Register<C>,
         inst: Option<aarch64_ir::InstId>,
     ) -> Result<(), CompileError> {
-        if inst.is_none() {
+        if is_immediate(state.superblock, resident.value) || inst.is_none() {
             state.spill_new::<C>(resident.value)?;
             return Ok(());
         }
@@ -380,12 +380,18 @@ impl<C: AllocClass> RegisterFile<C> {
                 }
                 let candidate = self
                     .allocatable
-                    .difference(self.occupied.union(self.static_occupied).union(input_used))
+                    .difference(
+                        self.occupied
+                            .union(self.static_occupied)
+                            .union(C::protected_set(state))
+                            .union(input_used),
+                    )
                     .first();
                 #[cfg(debug_assertions)]
                 {
                     let expected = self.allocatable.iter().find(|&candidate| {
                         self.register_is_free(candidate)
+                            && !C::protected(state, candidate)
                             && !state.current_input_uses(C::location(candidate))
                     });
                     debug_assert_eq!(candidate, expected);

@@ -414,22 +414,30 @@ impl<'a, 'code> Emitter<'a, 'code> {
     #[cold]
     #[inline(never)]
     fn emit_allocation_moves_slow(&mut self, position: usize) -> Result<(), CompileError> {
-        let site = self.layout.instruction(position).and_then(|inst| {
-            self.superblock
-                .instruction(inst)
-                .map(|instruction| LoweringSite::Instruction {
-                    inst,
-                    opcode: instruction.opcode(),
-                })
-        });
-        let mut copies = copies::ParallelCopy::new();
-        for movement in self.allocation.moves_before(position) {
-            copies.push_location(movement.source, movement.destination, movement.ty);
+        let (start, end) = self.allocation.move_range(position);
+        for index in start..end {
+            let movement = self.allocation.move_at(index);
+            if let Err(error) = copies::emit_sequential_move(
+                self,
+                movement.source,
+                movement.destination,
+                movement.ty,
+            ) {
+                let site = self.layout.instruction(position).and_then(|inst| {
+                    self.superblock
+                        .instruction(inst)
+                        .map(|instruction| LoweringSite::Instruction {
+                            inst,
+                            opcode: instruction.opcode(),
+                        })
+                });
+                return Err(match site {
+                    Some(site) => error.at(site),
+                    None => error,
+                });
+            }
         }
-        copies.emit(self).map_err(|error| match site {
-            Some(site) => error.at(site),
-            None => error,
-        })
+        Ok(())
     }
 
     fn has_effective_moves_before(&self, position: usize) -> bool {
