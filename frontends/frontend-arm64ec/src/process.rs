@@ -1,4 +1,4 @@
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,15 +14,16 @@ use runtime::frontend::GuestMode;
 use runtime::{Engine, EngineConfig};
 use spin::{Mutex, Once};
 use translator_config::{
-    ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramDescriptor, ProgramPlatform,
+    FrontendCapabilities, ProcessConfig, ProgramArch, ProgramFrontend, ResolvedProcessConfig,
 };
+use windows_aarch64::config::{self as config_file, WindowsResolveRequest};
 
 use crate::cpu::{ProcessorInfo, host_features};
 use crate::deferred_invalidation::{
     InvalidationKind, MetadataUpdateKind, PendingInvalidationAction, PendingInvalidations,
 };
 use crate::memory::Arm64EcFrontend;
-use crate::{config_file, failure, ntdll};
+use crate::{failure, ntdll};
 
 const ARM64EC_WINE_INITIAL_CODE_HEAP_REGION_BYTES: usize = 4 * 1024 * 1024;
 const ARM64EC_WINE_MAX_CODE_HEAP_REGION_BYTES: usize = 64 * 1024 * 1024;
@@ -102,7 +103,7 @@ pub fn initialize() -> &'static Process {
             engine = engine.with_artifact_cache(Arc::new(cache));
         }
         engine.set_cpuid_helper(cross86_cpuid_helper);
-        let cpuid = CpuidTable::new(features, 1, options.tsc);
+        let cpuid = CpuidTable::new_with_overrides(features, config.guest_features, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         let exception_dispatcher =
             crate::call_checker::native_ntdll_export(b"KiUserExceptionDispatcher").unwrap_or(0);
@@ -300,61 +301,25 @@ const fn block_budget_for_platform(is_wine: bool) -> BlockBudget {
     }
 }
 
-fn resolve_process_config(
-    is_wine: bool,
-) -> Result<translator_config::ResolvedProcessConfig, String> {
-    let base = platform_process_config(is_wine);
+fn resolve_process_config(is_wine: bool) -> Result<ResolvedProcessConfig, String> {
     let path = ntdll::main_module_path()
+        .or_else(config_file::main_module_path)
         .ok_or_else(|| String::from("failed to identify the process main module"))?;
-    let mut program = ProgramDescriptor::from_path(
-        String::from_utf16_lossy(&path),
-        if is_wine {
-            ProgramPlatform::Wine
-        } else {
-            ProgramPlatform::Windows
-        },
-    );
-    if let Some(steam_app_id) = ntdll::environment_variable_ascii(b"SteamAppId") {
-        program = program.with_steam_app_id(String::from_utf16_lossy(&steam_app_id));
-    }
-
-    let mut resolver = ConfigResolver::new(base);
-    for layer in config_file::load()? {
-        resolver
-            .push_document(layer.source, layer.document)
-            .map_err(|error| error.to_string())?;
-    }
-    let mut environment = ProcessConfigPatch::default();
-    environment.diagnostics.perf_map =
-        ntdll::environment_variable_is_one_ascii(b"CROSS86_PERF_MAP").then_some(true);
-    environment.diagnostics.transfer_log =
-        ntdll::environment_variable_is_one_ascii(b"CROSS86_TRANSFER_LOG").then_some(true);
-    environment.diagnostics.telemetry =
-        ntdll::environment_variable_is_one_ascii(b"CROSS86_TELEMETRY").then_some(true);
-    let mut resolved = resolver
-        .resolve(
-            &program,
-            config_file::forced_profile()?.as_deref(),
-            &[("environment", &environment)],
-        )
-        .map_err(|error| error.to_string())?;
-    if resolved.config.diagnostics.dump_compiles
-        || resolved.config.diagnostics.compile_stats
-        || resolved.config.diagnostics.jit_map
-        || resolved.config.diagnostics.translation_trace.is_some()
-    {
-        return Err("selected diagnostics are not supported by the ARM64EC frontend".into());
-    }
-    resolved.config.translation.tsc = configured_tsc_clock(resolved.config.scale_small_tsc);
-    let hardware_tso = resolved.config.translation.use_hardware_tso && ntdll::enable_hardware_tso();
-    resolved.config.translation = resolved
-        .config
-        .translation
-        .with_hardware_tso_enabled(hardware_tso);
+    let mut resolved = config_file::resolve_process_config(WindowsResolveRequest {
+        base: platform_process_config(is_wine),
+        main_module_path: &path,
+        is_wine,
+        arch: ProgramArch::X86_64,
+        frontend: ProgramFrontend::Arm64ec,
+        capabilities: FrontendCapabilities::ARM64EC,
+        expose_unscaled_tsc_cpuid: true,
+        enable_hardware_tso: ntdll::enable_hardware_tso,
+    })?;
     resolved.config.engine = resolved
         .config
         .engine
         .with_smc_platform(ntdll::smc_platform());
+    config_file::log_resolved_config("ARM64EC", &path, &resolved, ntdll::debug_print);
     Ok(resolved)
 }
 
@@ -378,28 +343,6 @@ fn platform_process_config(is_wine: bool) -> ProcessConfig {
         code_heap: code_heap_config_for_platform(is_wine),
         ..ProcessConfig::default()
     }
-}
-
-fn configured_tsc_clock(scale_small: bool) -> TscClock {
-    let counter_hz = read_host_counter_hz();
-    if scale_small {
-        TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
-    } else {
-        TscClock::calibrated(counter_hz, counter_hz)
-    }
-}
-
-#[inline]
-fn read_host_counter_hz() -> u32 {
-    let value: u64;
-    unsafe {
-        core::arch::asm!(
-            "mrs {value}, cntfrq_el0",
-            value = out(reg) value,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    value.min(u32::MAX as u64) as u32
 }
 
 #[cfg(test)]

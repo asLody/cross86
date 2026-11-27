@@ -55,12 +55,6 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const SECTION_MAP_WRITE: u32 = 0x0002;
 const SECTION_MAP_READ: u32 = 0x0004;
 const SECTION_MAP_EXECUTE: u32 = 0x0008;
-const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
-const STATUS_END_OF_FILE: i32 = 0xc000_0011_u32 as i32;
-const STATUS_BUFFER_TOO_SMALL: i32 = 0xc000_0023_u32 as i32;
-const STATUS_NO_SUCH_FILE: i32 = 0xc000_000f_u32 as i32;
-const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xc000_0034_u32 as i32;
-const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xc000_003a_u32 as i32;
 const PEB_LDR_OFFSET: usize = 0x18;
 const LDR_LOAD_ORDER_LIST_OFFSET: usize = 0x10;
 
@@ -211,23 +205,6 @@ struct RtlUserProcessInformation {
     thread: *mut c_void,
     client_id: [*mut c_void; 2],
     image_information: [u8; 64],
-}
-
-#[repr(C)]
-struct FileStandardInformation {
-    allocation_size: i64,
-    end_of_file: i64,
-    number_of_links: u32,
-    delete_pending: u8,
-    directory: u8,
-    _padding: [u8; 2],
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ReadFileError {
-    InvalidPath,
-    TooLarge,
-    NtStatus(i32),
 }
 
 pub(crate) struct PerfMapFile(usize);
@@ -823,9 +800,9 @@ impl Drop for PerfMapFile {
 
 pub(crate) fn write_failure_log(bytes: &[u8]) -> Option<Vec<u16>> {
     let thread = current_thread_info().ok();
-    let mut path = environment_variable_ascii(b"TEMP")
-        .or_else(|| environment_variable_ascii(b"TMP"))
-        .or_else(|| environment_variable_ascii(b"LOCALAPPDATA"))?;
+    let mut path = windows_aarch64::config::environment_variable_ascii(b"TEMP")
+        .or_else(|| windows_aarch64::config::environment_variable_ascii(b"TMP"))
+        .or_else(|| windows_aarch64::config::environment_variable_ascii(b"LOCALAPPDATA"))?;
     if !path.ends_with(&[b'\\' as u16]) && !path.ends_with(&[b'/' as u16]) {
         path.push(b'\\' as u16);
     }
@@ -858,61 +835,6 @@ fn push_hex_utf16(dst: &mut Vec<u16>, mut value: usize) {
         }
     }
     dst[start..].reverse();
-}
-
-pub fn environment_variable_is_one(name: &[u16]) -> bool {
-    let Some(name) = make_unicode_string(name) else {
-        return false;
-    };
-    let mut buffer = [0_u16; 1];
-    let mut value = UnicodeString {
-        length: 0,
-        capacity: size_of_val(&buffer) as u16,
-        buffer: buffer.as_mut_ptr(),
-    };
-    unsafe {
-        RtlQueryEnvironmentVariable_U(core::ptr::null_mut(), &name, &mut value) == 0
-            && value.length == size_of::<u16>() as u16
-            && buffer[0] == u16::from(b'1')
-    }
-}
-
-pub fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
-    let name = make_unicode_string(name)?;
-    let mut value = UnicodeString {
-        length: 0,
-        capacity: 0,
-        buffer: ptr::null(),
-    };
-    let mut status = unsafe { RtlQueryEnvironmentVariable_U(ptr::null_mut(), &name, &mut value) };
-    if status == 0 {
-        return Some(Vec::new());
-    }
-    while status == STATUS_BUFFER_TOO_SMALL {
-        if value.length % size_of::<u16>() as u16 != 0 {
-            return None;
-        }
-        let mut buffer = vec![0_u16; usize::from(value.length) / size_of::<u16>()];
-        value.capacity = value.length;
-        value.length = 0;
-        value.buffer = buffer.as_mut_ptr();
-        status = unsafe { RtlQueryEnvironmentVariable_U(ptr::null_mut(), &name, &mut value) };
-        if status == 0 {
-            buffer.truncate(usize::from(value.length) / size_of::<u16>());
-            return Some(buffer);
-        }
-    }
-    None
-}
-
-pub fn environment_variable_ascii(name: &[u8]) -> Option<Vec<u16>> {
-    let name = name.iter().copied().map(u16::from).collect::<Vec<_>>();
-    environment_variable(&name)
-}
-
-pub fn environment_variable_is_one_ascii(name: &[u8]) -> bool {
-    let name = name.iter().copied().map(u16::from).collect::<Vec<_>>();
-    environment_variable_is_one(&name)
 }
 
 pub fn debug_print(message: &str) {
@@ -1004,105 +926,6 @@ pub(crate) fn module_path_for_address(address: *const c_void) -> Option<Vec<u16>
         return None;
     }
     unicode_string(unsafe { &(*entry).full_dll_name })
-}
-
-pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFileError> {
-    let path = nt_path(path).ok_or(ReadFileError::InvalidPath)?;
-    let name = make_unicode_string(&path).ok_or(ReadFileError::TooLarge)?;
-    let attributes = object_attributes(&name);
-    let mut handle = ptr::null_mut();
-    let mut status = IoStatusBlock {
-        status: 0,
-        information: 0,
-    };
-    let result = unsafe {
-        NtCreateFile(
-            &mut handle,
-            GENERIC_READ | SYNCHRONIZE,
-            &attributes,
-            &mut status,
-            ptr::null(),
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-            ptr::null(),
-            0,
-        )
-    };
-    if matches!(
-        result,
-        STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
-    ) {
-        return Ok(None);
-    }
-    if result < 0 || handle.is_null() {
-        return Err(ReadFileError::NtStatus(result));
-    }
-    let handle = OwnedHandle(handle);
-    let mut information = FileStandardInformation {
-        allocation_size: 0,
-        end_of_file: 0,
-        number_of_links: 0,
-        delete_pending: 0,
-        directory: 0,
-        _padding: [0; 2],
-    };
-    let result = unsafe {
-        NtQueryInformationFile(
-            handle.raw(),
-            &mut status,
-            ptr::from_mut(&mut information).cast(),
-            size_of::<FileStandardInformation>() as u32,
-            FILE_STANDARD_INFORMATION_CLASS,
-        )
-    };
-    if result < 0 {
-        return Err(ReadFileError::NtStatus(result));
-    }
-    let size = usize::try_from(information.end_of_file).map_err(|_| ReadFileError::TooLarge)?;
-    if size > max_bytes {
-        return Err(ReadFileError::TooLarge);
-    }
-    // Files such as /proc/cpuinfo report size zero despite containing data.
-    let mut bytes = Vec::with_capacity(size);
-    let mut buffer = [0_u8; 4096];
-    loop {
-        let length = max_bytes
-            .saturating_sub(bytes.len())
-            .saturating_add(1)
-            .min(buffer.len());
-        let result = unsafe {
-            NtReadFile(
-                handle.raw(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut status,
-                buffer.as_mut_ptr().cast(),
-                length as u32,
-                ptr::null(),
-                ptr::null(),
-            )
-        };
-        if result == STATUS_END_OF_FILE {
-            break;
-        }
-        if result < 0 {
-            return Err(ReadFileError::NtStatus(result));
-        }
-        if status.information == 0 {
-            break;
-        }
-        if status.information > length {
-            return Err(ReadFileError::NtStatus(STATUS_UNSUCCESSFUL));
-        }
-        if status.information > max_bytes - bytes.len() {
-            return Err(ReadFileError::TooLarge);
-        }
-        bytes.extend_from_slice(&buffer[..status.information]);
-    }
-    Ok(Some(bytes))
 }
 
 fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
@@ -2174,11 +1997,6 @@ unsafe extern "system" {
     ) -> i32;
     fn LdrFindEntryForAddress(address: *const c_void, entry: *mut *const LdrDataTableEntry) -> i32;
     fn ProcessPendingCrossProcessEmulatorWork();
-    fn RtlQueryEnvironmentVariable_U(
-        environment: *mut c_void,
-        name: *const UnicodeString,
-        value: *mut UnicodeString,
-    ) -> i32;
     fn RtlImageDirectoryEntryToData(
         module: *mut c_void,
         mapped_as_image: u8,
@@ -2325,13 +2143,6 @@ unsafe extern "system" {
         length: u32,
         byte_offset: *const i64,
         key: *const u32,
-    ) -> i32;
-    fn NtQueryInformationFile(
-        file: *mut c_void,
-        io_status: *mut IoStatusBlock,
-        information: *mut c_void,
-        length: u32,
-        information_class: u32,
     ) -> i32;
     fn NtReadVirtualMemory(
         process: *mut c_void,

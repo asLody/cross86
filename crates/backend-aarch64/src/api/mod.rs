@@ -19,7 +19,7 @@ use crate::context::BackendContext;
 use crate::exception::{FaultAction, HostFaultKind};
 use crate::recovery::{FaultSite, MachineState, RecoveryError, SignalSite};
 pub use crate::shared::error::BackendError;
-use alloc::{format, sync::Arc};
+use alloc::sync::Arc;
 use code_cache::{ArtifactNamespace, Digest, GuestMode as CacheGuestMode};
 use core::mem::size_of;
 use runtime::code::{CodeHeapPlatform, CompiledBlock};
@@ -105,14 +105,17 @@ struct CacheNamespaces {
 
 impl CacheNamespaces {
     fn new(ctx: &BackendContext, build: &str) -> Self {
-        let config = format!(
-            "options={:?};registers={:?}",
-            ctx.translation_options(),
-            ctx.register_constraints()
-        );
+        let options_key = ctx.translation_options().encode_cache_key();
+        let registers = ctx.register_constraints();
+        let mut key = [0_u8; 57];
+        key[0..41].copy_from_slice(&options_key);
+        key[41..45].copy_from_slice(&registers.gpr_mask().to_le_bytes());
+        key[45..49].copy_from_slice(&registers.vector_mask().to_le_bytes());
+        key[49..53].copy_from_slice(&registers.scratch_gpr_mask().to_le_bytes());
+        key[53..57].copy_from_slice(&registers.scratch_vector_mask().to_le_bytes());
         let engine_build = Digest::hash(build.as_bytes());
-        let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v2");
-        let config_profile = Digest::hash(config.as_bytes());
+        let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v3");
+        let config_profile = Digest::hash(&key);
         let required_host_features = ctx.host_features().bits();
         let translation_profile = cache_profile(config_profile, TranslationContext::BASELINE);
         let make = |guest_mode| ArtifactNamespace {
@@ -358,5 +361,30 @@ mod tests {
             TranslationContext::BASELINE,
         );
         assert_ne!(namespace.guest_mode, different_mode.guest_mode);
+
+        let mut cpuid_only_tsc = TranslationOptions::default();
+        cpuid_only_tsc.tsc = crate::TscClock::calibrated(24_000_000, 24_000_000);
+        let same_codegen = backend(HostFeatures::REQUIRED, cpuid_only_tsc)
+            .cache_namespace_for_build(
+                "build-a",
+                runtime::frontend::GuestMode::X86_64,
+                TranslationContext::BASELINE,
+            );
+        assert_eq!(
+            namespace.translation_profile,
+            same_codegen.translation_profile
+        );
+
+        let mut scaled_tsc = TranslationOptions::default();
+        scaled_tsc.tsc = crate::TscClock::scaled_minimum(24_000_000, 1_000_000_000);
+        let different_tsc = backend(HostFeatures::REQUIRED, scaled_tsc).cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.translation_profile,
+            different_tsc.translation_profile
+        );
     }
 }

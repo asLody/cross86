@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 
 use backend_aarch64::{HostFeatures, TscClock, cpuid::CpuidFeatureOverrides};
 use translator_config::{
-    ConfigDocument, ConfigResolver, ProcessConfig, ProcessConfigPatch, ProgramDescriptor,
-    ResolvedProcessConfig,
+    ConfigDocument, ConfigResolver, EnvironmentOverrides, FrontendCapabilities, ProcessConfig,
+    ProcessConfigPatch, ProgramDescriptor, ResolvedProcessConfig,
 };
 
 use crate::config_file::LoadedConfigLayer;
@@ -18,7 +18,7 @@ pub struct LinuxLaunchConfig {
     pub(crate) guest_root_prefix: Option<Vec<u8>>,
     config_layers: Vec<LoadedConfigLayer>,
     forced_profile: Option<String>,
-    environment_overrides: ProcessConfigPatch,
+    environment_overrides: EnvironmentOverrides,
     gdb_runtime_breaks: bool,
 }
 
@@ -31,7 +31,7 @@ impl Default for LinuxLaunchConfig {
             guest_root_prefix: None,
             config_layers: Vec::new(),
             forced_profile: None,
-            environment_overrides: ProcessConfigPatch::default(),
+            environment_overrides: EnvironmentOverrides::default(),
             gdb_runtime_breaks: false,
         }
     }
@@ -58,9 +58,6 @@ impl LinuxLaunchConfig {
         if self.host_features.is_none() {
             self.host_features = Some(host_features_from_env(environment)?);
         }
-        if let Some(value) = config_environment::value(environment, b"CROSS86_GUEST_FEATURES") {
-            self.cpuid_overrides = CpuidFeatureOverrides::parse(value)?;
-        }
         if let Some(value) = config_environment::value(environment, b"CROSS86_ROOTFS") {
             let Some(root_prefix) = crate::guest_path::guest_root_prefix_from_path(value) else {
                 return Err("CROSS86_ROOTFS must name an absolute Linux rootfs".to_string());
@@ -78,6 +75,9 @@ impl LinuxLaunchConfig {
             .transpose()?
             .filter(|profile| !profile.is_empty());
         self.environment_overrides = config_environment::process_overrides(environment)?;
+        if let Some(guest_features) = self.environment_overrides.patch.guest_features {
+            self.cpuid_overrides = guest_features;
+        }
         Ok(self)
     }
 
@@ -85,7 +85,11 @@ impl LinuxLaunchConfig {
         &self,
         program: &ProgramDescriptor,
     ) -> Result<ResolvedProcessConfig, String> {
-        let mut resolver = ConfigResolver::new(self.process_config.clone());
+        let mut base = self.process_config.clone();
+        if base.guest_features.is_empty() && !self.cpuid_overrides.is_empty() {
+            base.guest_features = self.cpuid_overrides;
+        }
+        let mut resolver = ConfigResolver::new(base);
         for layer in &self.config_layers {
             resolver
                 .push_document(layer.source.clone(), layer.document.clone())
@@ -95,45 +99,26 @@ impl LinuxLaunchConfig {
         let mut debugger_override = ProcessConfigPatch::default();
         debugger_override.engine.block_linking = self.gdb_runtime_breaks.then_some(false);
         let mut overrides = Vec::with_capacity(2);
-        overrides.push(("environment", &self.environment_overrides));
+        overrides.push(("environment", &self.environment_overrides.patch));
         if self.gdb_runtime_breaks {
             overrides.push(("debugger", &debugger_override));
         }
         let mut resolved = resolver
-            .resolve(program, self.forced_profile.as_deref(), &overrides)
+            .resolve_for_frontend(
+                program,
+                self.forced_profile.as_deref(),
+                &overrides,
+                Some(FrontendCapabilities::LINUX),
+                self.environment_overrides.strict,
+            )
             .map_err(|error| error.to_string())?;
-        if resolved.config.diagnostics.perf_map
-            || resolved.config.diagnostics.transfer_log
-            || resolved.config.diagnostics.telemetry
-        {
-            return Err("selected diagnostics are not supported by the Linux frontend".to_string());
-        }
-        resolved.config.translation.tsc = configured_tsc_clock(resolved.config.scale_small_tsc);
+        resolved.config.translation.tsc = TscClock::for_host_counter(
+            TscClock::read_host_counter_hz(),
+            resolved.config.scale_small_tsc,
+            true,
+        );
         Ok(resolved)
     }
-}
-
-fn configured_tsc_clock(scale_small: bool) -> TscClock {
-    let counter_hz = read_host_counter_hz();
-    if scale_small {
-        TscClock::scaled_minimum(counter_hz, TscClock::DEFAULT_GUEST_HZ)
-    } else {
-        TscClock::calibrated(counter_hz, counter_hz)
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn read_host_counter_hz() -> u32 {
-    let value: u64;
-    unsafe {
-        core::arch::asm!("mrs {out}, cntfrq_el0", out = out(reg) value, options(nomem, nostack, preserves_flags));
-    }
-    value.min(u32::MAX as u64) as u32
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn read_host_counter_hz() -> u32 {
-    0
 }
 
 #[cfg(test)]
@@ -141,7 +126,7 @@ mod tests {
     use alloc::vec;
 
     use backend_aarch64::{SemanticPolicy, X87ExceptionMode};
-    use translator_config::{ProgramDescriptor, ProgramPlatform};
+    use translator_config::{ProgramArch, ProgramDescriptor, ProgramFrontend, ProgramPlatform};
 
     use super::*;
 
@@ -169,7 +154,9 @@ mod tests {
             Ok(config) => config,
             Err(error) => panic!("failed to apply environment: {error}"),
         };
-        let program = ProgramDescriptor::from_path("/bin/demo", ProgramPlatform::Linux);
+        let program = ProgramDescriptor::from_path("/bin/demo", ProgramPlatform::Linux)
+            .with_arch(ProgramArch::X86_64)
+            .with_frontend(ProgramFrontend::Linux);
         let resolved = match config.resolve_process_config(&program) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve process config: {error}"),
@@ -211,7 +198,9 @@ mod tests {
             Ok(config) => config,
             Err(error) => panic!("failed to load temporary config: {error}"),
         };
-        let program = ProgramDescriptor::from_path("/games/demo", ProgramPlatform::Linux);
+        let program = ProgramDescriptor::from_path("/games/demo", ProgramPlatform::Linux)
+            .with_arch(ProgramArch::X86_64)
+            .with_frontend(ProgramFrontend::Linux);
         let resolved = match config.resolve_process_config(&program) {
             Ok(resolved) => resolved,
             Err(error) => panic!("failed to resolve temporary config: {error}"),
@@ -229,5 +218,29 @@ mod tests {
                 .iter()
                 .any(|source| source.layer == "environment")
         );
+    }
+
+    #[test]
+    fn unsupported_windows_diagnostics_warn_on_linux_without_failing() {
+        let mut config = LinuxLaunchConfig {
+            host_features: Some(HostFeatures::empty()),
+            ..LinuxLaunchConfig::default()
+        };
+        let document = match ConfigDocument::from_json(
+            br#"{"version":1,"defaults":{"diagnostics":{"telemetry":true}}}"#,
+        ) {
+            Ok(document) => document,
+            Err(error) => panic!("failed to parse config: {error}"),
+        };
+        config.add_config_document("shared", document);
+        let program = ProgramDescriptor::from_path("/bin/demo", ProgramPlatform::Linux)
+            .with_arch(ProgramArch::X86_64)
+            .with_frontend(ProgramFrontend::Linux);
+        let resolved = match config.resolve_process_config(&program) {
+            Ok(resolved) => resolved,
+            Err(error) => panic!("expected graceful degradation on Linux: {error}"),
+        };
+        assert!(!resolved.config.diagnostics.telemetry);
+        assert_eq!(resolved.warnings.len(), 1);
     }
 }

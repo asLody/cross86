@@ -76,7 +76,7 @@ fn load_path(
     let result = read_config(fd, &display);
     hostcalls::close_quietly(fd);
     let bytes = result?;
-    let document = ConfigDocument::from_json(&bytes)
+    let document = ConfigDocument::from_json_with_source(&display, &bytes)
         .map_err(|error| alloc::format!("failed to parse config {display}: {error}"))?;
     layers.push(LoadedConfigLayer {
         source: display.into_owned(),

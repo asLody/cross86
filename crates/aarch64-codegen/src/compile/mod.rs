@@ -500,6 +500,16 @@ pub enum StringFaultSemantics {
     Windows,
 }
 
+impl StringFaultSemantics {
+    #[must_use]
+    pub const fn reflect_name(self) -> &'static str {
+        match self {
+            Self::Architectural => "Architectural",
+            Self::Windows => "Windows",
+        }
+    }
+}
+
 /// Precision retained by the register-resident x87 stack.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]

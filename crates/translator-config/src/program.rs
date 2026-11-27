@@ -1,40 +1,122 @@
+use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-use serde::Deserialize;
+use serde_json::{Map, Value};
 
-/// Host environment in which the guest process is being translated.
-#[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+use crate::{ConfigError, ConfigWarning};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ProgramPlatform {
-    /// Native Linux frontend.
     Linux,
-    /// Native Windows ARM64EC frontend.
     Windows,
-    /// ARM64EC frontend hosted by Wine.
     Wine,
 }
 
 impl ProgramPlatform {
+    #[must_use]
+    pub fn parse_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("linux") {
+            Some(Self::Linux)
+        } else if name.eq_ignore_ascii_case("windows") {
+            Some(Self::Windows)
+        } else if name.eq_ignore_ascii_case("wine") {
+            Some(Self::Wine)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn reflect_name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Wine => "wine",
+        }
+    }
+
     const fn path_is_case_insensitive(self) -> bool {
         matches!(self, Self::Windows | Self::Wine)
     }
 }
 
-/// Stable program used to select process configuration profiles.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ProgramArch {
+    X86,
+    X86_64,
+}
+
+impl ProgramArch {
+    #[must_use]
+    pub fn parse_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("x86")
+            || name.eq_ignore_ascii_case("i386")
+            || name.eq_ignore_ascii_case("32")
+        {
+            Some(Self::X86)
+        } else if name.eq_ignore_ascii_case("x86_64")
+            || name.eq_ignore_ascii_case("x64")
+            || name.eq_ignore_ascii_case("amd64")
+            || name.eq_ignore_ascii_case("64")
+        {
+            Some(Self::X86_64)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn reflect_name(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X86_64 => "x86_64",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ProgramFrontend {
+    Linux,
+    Arm64ec,
+    Wow64,
+}
+
+impl ProgramFrontend {
+    #[must_use]
+    pub fn parse_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("linux") {
+            Some(Self::Linux)
+        } else if name.eq_ignore_ascii_case("arm64ec") {
+            Some(Self::Arm64ec)
+        } else if name.eq_ignore_ascii_case("wow64") {
+            Some(Self::Wow64)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn reflect_name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Arm64ec => "arm64ec",
+            Self::Wow64 => "wow64",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProgramDescriptor {
-    /// Basename of the actual guest executable.
     pub executable: String,
-    /// Full guest-visible executable path.
     pub path: String,
-    /// Steam application identifier, when supplied by the launcher.
     pub steam_app_id: Option<String>,
-    /// Environment hosting the translated process.
     pub platform: ProgramPlatform,
+    pub arch: Option<ProgramArch>,
+    pub frontend: Option<ProgramFrontend>,
 }
 
 impl ProgramDescriptor {
-    /// Construct an program and derive its executable basename from a path.
     #[must_use]
     pub fn from_path(path: impl Into<String>, platform: ProgramPlatform) -> Self {
         let path = path.into();
@@ -48,47 +130,60 @@ impl ProgramDescriptor {
             path,
             steam_app_id: None,
             platform,
+            arch: None,
+            frontend: None,
         }
     }
 
-    /// Attach an optional Steam application identifier.
     #[must_use]
     pub fn with_steam_app_id(mut self, steam_app_id: impl Into<String>) -> Self {
         self.steam_app_id = Some(steam_app_id.into());
         self
     }
+
+    #[must_use]
+    pub const fn with_arch(mut self, arch: ProgramArch) -> Self {
+        self.arch = Some(arch);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_frontend(mut self, frontend: ProgramFrontend) -> Self {
+        self.frontend = Some(frontend);
+        self
+    }
 }
 
-/// All populated selector fields must match a process program.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProgramSelector {
-    /// ASCII wildcard pattern matched against the executable basename.
     pub executable: Option<String>,
-    /// ASCII wildcard pattern matched against the complete executable path.
     pub path: Option<String>,
-    /// Exact Steam application identifier.
     pub steam_app_id: Option<String>,
-    /// Required host environment.
     pub platform: Option<ProgramPlatform>,
+    pub arch: Option<ProgramArch>,
+    pub frontend: Option<ProgramFrontend>,
 }
 
 impl ProgramSelector {
-    /// Return whether this selector imposes no constraints.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.executable.is_none()
             && self.path.is_none()
             && self.steam_app_id.is_none()
             && self.platform.is_none()
+            && self.arch.is_none()
+            && self.frontend.is_none()
     }
 
-    /// Return whether all populated fields match an program.
     #[must_use]
     pub fn matches(&self, program: &ProgramDescriptor) -> bool {
         let ignore_case = program.platform.path_is_case_insensitive();
         self.platform
             .is_none_or(|platform| platform == program.platform)
+            && self.arch.is_none_or(|arch| program.arch == Some(arch))
+            && self
+                .frontend
+                .is_none_or(|frontend| program.frontend == Some(frontend))
             && self
                 .executable
                 .as_ref()
@@ -111,7 +206,10 @@ impl ProgramSelector {
             self.path.as_deref(),
             self.steam_app_id.as_deref(),
         ];
-        let fields = patterns.iter().flatten().count() + usize::from(self.platform.is_some());
+        let fields = patterns.iter().flatten().count()
+            + usize::from(self.platform.is_some())
+            + usize::from(self.arch.is_some())
+            + usize::from(self.frontend.is_some());
         let literal_bytes = patterns
             .iter()
             .flatten()
@@ -124,6 +222,69 @@ impl ProgramSelector {
             .sum();
         (fields as u8, literal_bytes)
     }
+
+    pub(crate) fn parse_object(
+        source: &str,
+        path: &str,
+        object: &Map<String, Value>,
+        warnings: &mut Vec<ConfigWarning>,
+    ) -> Result<Self, ConfigError> {
+        let mut selector = Self::default();
+        for (key, value) in object {
+            if value.is_null() {
+                continue;
+            }
+            match key.as_str() {
+                "executable" => {
+                    selector.executable = Some(expect_string(path, key, value)?.to_string());
+                }
+                "path" => {
+                    selector.path = Some(expect_string(path, key, value)?.to_string());
+                }
+                "steam_app_id" => {
+                    selector.steam_app_id = Some(expect_string(path, key, value)?.to_string());
+                }
+                "platform" => {
+                    let raw = expect_string(path, key, value)?;
+                    selector.platform = Some(ProgramPlatform::parse_name(raw).ok_or_else(|| {
+                        ConfigError::InvalidJson(format!(
+                            "{path}.{key}: unknown value '{raw}', expected linux, windows, or wine"
+                        ))
+                    })?);
+                }
+                "arch" => {
+                    let raw = expect_string(path, key, value)?;
+                    selector.arch = Some(ProgramArch::parse_name(raw).ok_or_else(|| {
+                        ConfigError::InvalidJson(format!(
+                            "{path}.{key}: unknown value '{raw}', expected x86 or x86_64"
+                        ))
+                    })?);
+                }
+                "frontend" => {
+                    let raw = expect_string(path, key, value)?;
+                    selector.frontend = Some(ProgramFrontend::parse_name(raw).ok_or_else(|| {
+                        ConfigError::InvalidJson(format!(
+                            "{path}.{key}: unknown value '{raw}', expected linux, arm64ec, or wow64"
+                        ))
+                    })?);
+                }
+                _ => {
+                    warnings.push(ConfigWarning::UnknownField {
+                        source: source.to_string(),
+                        path: path.to_string(),
+                        field: key.clone(),
+                    });
+                }
+            }
+        }
+        Ok(selector)
+    }
+}
+
+fn expect_string<'a>(path: &str, key: &str, value: &'a Value) -> Result<&'a str, ConfigError> {
+    value
+        .as_str()
+        .ok_or_else(|| ConfigError::InvalidJson(format!("{path}.{key}: expected string")))
 }
 
 fn wildcard_matches(pattern: &str, value: &str, ignore_ascii_case: bool) -> bool {
@@ -188,12 +349,28 @@ mod tests {
     #[test]
     fn every_populated_field_must_match() {
         let program = ProgramDescriptor::from_path("/games/demo", ProgramPlatform::Linux)
-            .with_steam_app_id("123");
+            .with_steam_app_id("123")
+            .with_arch(ProgramArch::X86_64)
+            .with_frontend(ProgramFrontend::Linux);
         let selector = ProgramSelector {
             executable: Some("demo".to_string()),
             steam_app_id: Some("456".to_string()),
             ..ProgramSelector::default()
         };
         assert!(!selector.matches(&program));
+
+        let arch_match = ProgramSelector {
+            executable: Some("demo".to_string()),
+            arch: Some(ProgramArch::X86_64),
+            frontend: Some(ProgramFrontend::Linux),
+            ..ProgramSelector::default()
+        };
+        assert!(arch_match.matches(&program));
+
+        let arch_mismatch = ProgramSelector {
+            arch: Some(ProgramArch::X86),
+            ..ProgramSelector::default()
+        };
+        assert!(!arch_mismatch.matches(&program));
     }
 }

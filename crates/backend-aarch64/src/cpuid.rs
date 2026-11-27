@@ -57,10 +57,28 @@ impl CpuidFeatureOverrides {
         }
     }
 
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.disabled.is_empty()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            disabled: self.disabled.union(other.disabled),
+        }
+    }
+
     pub fn parse(spec: &[u8]) -> Result<Self, String> {
         let mut overrides = Self::none();
         for token in spec.split(|byte| *byte == b',' || byte.is_ascii_whitespace()) {
             if token.is_empty() {
+                continue;
+            }
+            if token.eq_ignore_ascii_case(b"none") {
+                overrides = Self::none();
                 continue;
             }
             let name = match token[0] {

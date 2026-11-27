@@ -164,16 +164,21 @@ export CROSS86_CONFIG="$(wine_path "$run/modes.json")"
 printf '%s\n' '{invalid' > "$run/modes.json"
 check malformed-file 1 'failed to parse configuration' "$wine" "$bins/config.exe" Extended raw
 printf '%s\n' '{"version":1,"defaults":{"Multiblock":true}}' > "$run/modes.json"
-check unknown-field 1 'unknown field' "$wine" "$bins/config.exe" Extended raw
+check unknown-field-warns 81 'unknown field' "$wine" "$bins/config.exe" Extended raw
+CROSS86_CONFIG_STRICT=1 check unknown-field-strict 1 'unknown field' "$wine" "$bins/config.exe" Extended raw
 printf '%s\n' '{"version":1,"defaults":{"engine":{"block_limit":0}}}' > "$run/modes.json"
 check invalid-limit 1 'block limits must be greater than zero' "$wine" "$bins/config.exe" Extended raw
 printf '%s\n' '{"version":1,"defaults":{"shared_code_cache":true}}' > "$run/modes.json"
-check unsupported-cache 1 'shared_code_cache is not supported' "$wine" "$bins/config.exe" Extended raw
+check unsupported-cache-warns 81 'shared_code_cache is not supported' "$wine" "$bins/config.exe" Extended raw
+CROSS86_CONFIG_STRICT=1 check unsupported-cache-strict 1 'shared_code_cache is not supported' "$wine" "$bins/config.exe" Extended raw
 printf '%s\n' '{"version":1,"defaults":{"diagnostics":{"telemetry":true}}}' > "$run/modes.json"
-check unsupported-diagnostic 1 'diagnostics are not supported' "$wine" "$bins/config.exe" Extended raw
+check unsupported-diagnostic-warns 81 'diagnostics.telemetry is not supported' "$wine" "$bins/config.exe" Extended raw
+CROSS86_CONFIG_STRICT=1 check unsupported-diagnostic-strict 1 'diagnostics.telemetry is not supported' "$wine" "$bins/config.exe" Extended raw
 printf '%s\n' '{"version":1}' > "$run/modes.json"
 export CROSS86_TELEMETRY=1
-check unsupported-environment 1 'diagnostics are not supported' "$wine" "$bins/config.exe" Extended raw
+check unsupported-environment-warns 81 'diagnostics.telemetry is not supported' "$wine" "$bins/config.exe" Extended raw
+CROSS86_CONFIG_STRICT=1 check unsupported-environment-strict 1 'diagnostics.telemetry is not supported' "$wine" "$bins/config.exe" Extended raw
 unset CROSS86_TELEMETRY
+CROSS86_X87_PRECISION=Double check env-precision-override 81 'precision=Double' "$wine" "$bins/config.exe" Double raw
 head -c 1048577 /dev/zero > "$run/modes.json"
 check oversized-file 1 'TooLarge' "$wine" "$bins/config.exe" Extended raw

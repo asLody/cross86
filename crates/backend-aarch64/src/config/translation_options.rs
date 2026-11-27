@@ -63,6 +63,14 @@ define_reflective_enum! {
 
 impl X87ExceptionMode {
     #[must_use]
+    pub fn parse_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("status") {
+            return Some(Self::StatusOnly);
+        }
+        Self::from_name(name)
+    }
+
+    #[must_use]
     #[inline]
     pub const fn delivers_pending(self) -> bool {
         matches!(self, Self::Precise)
@@ -207,6 +215,43 @@ impl TscClock {
 
     #[must_use]
     #[inline]
+    pub fn for_host_counter(
+        counter_hz: u32,
+        scale_small: bool,
+        expose_unscaled_cpuid: bool,
+    ) -> Self {
+        if scale_small {
+            Self::scaled_minimum(counter_hz, Self::DEFAULT_GUEST_HZ)
+        } else if expose_unscaled_cpuid {
+            Self::calibrated(counter_hz, counter_hz)
+        } else {
+            Self::raw()
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn read_host_counter_hz() -> u32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let value: u64;
+            unsafe {
+                core::arch::asm!(
+                    "mrs {value}, cntfrq_el0",
+                    value = out(reg) value,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            value.min(u32::MAX as u64) as u32
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn has_cpuid_leaf(self) -> bool {
         self.counter_hz != 0 && self.cpuid_denominator != 0 && self.cpuid_numerator != 0
     }
@@ -254,8 +299,6 @@ impl SemanticPolicy {
     #[inline]
     pub const fn relaxes_stack_memory(self) -> bool {
         !self.precise_faults
-            && !self.reproduce_imul_parity
-            && matches!(self.x87_exceptions, X87ExceptionMode::Ignore)
     }
 }
 
@@ -353,33 +396,59 @@ impl TranslationOptions {
         F: FnMut(&'static str, &'static str),
     {
         visit("tso_mode", self.tso_mode.reflect_name());
+        visit("use_hardware_tso", bool_name(self.use_hardware_tso));
         visit("vector_tso_mode", self.vector_tso_mode.reflect_name());
         visit("pause_mode", self.pause_mode.reflect_name());
         visit("x87_precision", self.x87_precision.reflect_name());
         visit(
-            "precise_faults",
-            if self.semantics.precise_faults {
-                "true"
-            } else {
-                "false"
-            },
+            "strict_simd_alignment",
+            bool_name(self.strict_simd_alignment),
         );
+        visit("precise_faults", bool_name(self.semantics.precise_faults));
         visit(
             "reproduce_imul_parity",
-            if self.semantics.reproduce_imul_parity {
-                "true"
-            } else {
-                "false"
-            },
+            bool_name(self.semantics.reproduce_imul_parity),
         );
         visit(
             "x87_exceptions",
             self.semantics.x87_exceptions.reflect_name(),
         );
         visit(
+            "cross_instruction_memory_fusion",
+            bool_name(self.experimental_codegen.cross_instruction_memory_fusion),
+        );
+        visit(
             "software_interrupt_abi",
             self.guest_abi.software_interrupt.reflect_name(),
         );
+        visit("string_faults", self.guest_abi.string_faults.reflect_name());
+    }
+
+    #[must_use]
+    pub fn encode_cache_key(&self) -> [u8; 41] {
+        let mut bytes = [0_u8; 41];
+        bytes[0..6].copy_from_slice(b"c86op1");
+        bytes[6] = self.tso_mode as u8;
+        bytes[7] = u8::from(self.use_hardware_tso);
+        bytes[8] = self.vector_tso_mode as u8;
+        bytes[9] = self.x87_precision as u8;
+        bytes[10] = self.pause_mode as u8;
+        bytes[11..19].copy_from_slice(&self.tsc.counter_to_guest.multiplier.to_le_bytes());
+        bytes[19] = self.tsc.counter_to_guest.shift;
+        bytes[20..28].copy_from_slice(&self.tsc.guest_to_counter.multiplier.to_le_bytes());
+        bytes[28] = self.tsc.guest_to_counter.shift;
+        bytes[29..33].copy_from_slice(&self.tsc.aux.to_le_bytes());
+        bytes[33] = u8::from(self.strict_simd_alignment);
+        bytes[34] = self.guest_abi.software_interrupt as u8;
+        bytes[35] = self.guest_abi.string_faults as u8;
+        bytes[36] = u8::from(self.runtime_capabilities.callret_guard_pages)
+            | (u8::from(self.runtime_capabilities.dynamic_unaligned_tso_patches) << 1)
+            | (u8::from(self.runtime_capabilities.interrupt_polling) << 2);
+        bytes[37] = u8::from(self.experimental_codegen.cross_instruction_memory_fusion);
+        bytes[38] = u8::from(self.semantics.precise_faults);
+        bytes[39] = u8::from(self.semantics.reproduce_imul_parity);
+        bytes[40] = self.semantics.x87_exceptions as u8;
+        bytes
     }
 
     #[must_use]
@@ -412,6 +481,11 @@ impl TranslationOptions {
         }
         self
     }
+}
+
+#[inline]
+const fn bool_name(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
 }
 
 #[inline]
@@ -534,5 +608,39 @@ mod tests {
         assert_eq!(tsc.cpuid_numerator, 64);
         assert_eq!(tsc.counter_to_guest.multiplier, 64);
         assert_eq!(tsc.counter_to_guest.shift, 0);
+    }
+
+    #[test]
+    fn stack_memory_relaxation_only_depends_on_precise_faults() {
+        let mut policy = SemanticPolicy::performance();
+        policy.reproduce_imul_parity = true;
+        policy.x87_exceptions = X87ExceptionMode::StatusOnly;
+        assert!(policy.relaxes_stack_memory());
+
+        policy.precise_faults = true;
+        assert!(!policy.relaxes_stack_memory());
+    }
+
+    #[test]
+    fn x87_exception_mode_accepts_status_alias() {
+        assert_eq!(
+            X87ExceptionMode::parse_name("status"),
+            Some(X87ExceptionMode::StatusOnly)
+        );
+        assert_eq!(
+            X87ExceptionMode::parse_name("StatusOnly"),
+            Some(X87ExceptionMode::StatusOnly)
+        );
+    }
+
+    #[test]
+    fn host_counter_tsc_helper_distinguishes_unscaled_cpuid_policy() {
+        let calibrated = TscClock::for_host_counter(24_000_000, false, true);
+        assert!(calibrated.has_cpuid_leaf());
+        assert_eq!(calibrated.guest_hz, 24_000_000);
+
+        let raw = TscClock::for_host_counter(24_000_000, false, false);
+        assert_eq!(raw, TscClock::raw());
+        assert!(!raw.has_cpuid_leaf());
     }
 }

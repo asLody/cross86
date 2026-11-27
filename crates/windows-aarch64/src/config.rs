@@ -1,10 +1,17 @@
-//! Native Windows configuration I/O shared by the ARM64EC and WOW64 frontends.
-
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::fmt;
 use core::ptr;
+
+use backend_aarch64::TscClock;
+use translator_config::{
+    ConfigDocument, ConfigResolver, EnvironmentOverrides, FrontendCapabilities, ProcessConfig,
+    ProgramArch, ProgramDescriptor, ProgramFrontend, ProgramPlatform, ResolvedProcessConfig,
+    parse_env_lookup,
+};
 
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xc000_0023_u32 as i32;
 const STATUS_END_OF_FILE: i32 = 0xc000_0011_u32 as i32;
@@ -22,20 +29,103 @@ const FILE_OPEN: u32 = 1;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
-
-use translator_config::ConfigDocument;
-
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-/// One parsed system, user, or launcher configuration file.
 pub struct LoadedConfigLayer {
-    /// Source path used in resolver diagnostics.
     pub source: String,
-    /// Parsed configuration document.
     pub document: ConfigDocument,
 }
 
-/// Read optional system/user files, then the required launcher override.
+pub struct WindowsResolveRequest<'a> {
+    pub base: ProcessConfig,
+    pub main_module_path: &'a [u16],
+    pub is_wine: bool,
+    pub arch: ProgramArch,
+    pub frontend: ProgramFrontend,
+    pub capabilities: FrontendCapabilities,
+    pub expose_unscaled_tsc_cpuid: bool,
+    pub enable_hardware_tso: fn() -> bool,
+}
+
+pub fn resolve_process_config(
+    request: WindowsResolveRequest<'_>,
+) -> Result<ResolvedProcessConfig, String> {
+    let mut program = ProgramDescriptor::from_path(
+        String::from_utf16_lossy(request.main_module_path),
+        if request.is_wine {
+            ProgramPlatform::Wine
+        } else {
+            ProgramPlatform::Windows
+        },
+    )
+    .with_arch(request.arch)
+    .with_frontend(request.frontend);
+    if let Some(app_id) = environment_variable_ascii(b"SteamAppId") {
+        program = program.with_steam_app_id(String::from_utf16_lossy(&app_id));
+    }
+
+    let mut resolver = ConfigResolver::new(request.base);
+    for layer in load()? {
+        resolver
+            .push_document(layer.source, layer.document)
+            .map_err(|error| error.to_string())?;
+    }
+    let env = environment_overrides()?;
+    let mut resolved = resolver
+        .resolve_for_frontend(
+            &program,
+            forced_profile()?.as_deref(),
+            &[("environment", &env.patch)],
+            Some(request.capabilities),
+            env.strict,
+        )
+        .map_err(|error| error.to_string())?;
+
+    let hardware_tso =
+        resolved.config.translation.use_hardware_tso && (request.enable_hardware_tso)();
+    resolved.config.translation = resolved
+        .config
+        .translation
+        .with_hardware_tso_enabled(hardware_tso);
+    resolved.config.translation.tsc = TscClock::for_host_counter(
+        TscClock::read_host_counter_hz(),
+        resolved.config.scale_small_tsc,
+        request.expose_unscaled_tsc_cpuid,
+    );
+    Ok(resolved)
+}
+
+pub fn log_resolved_config(
+    frontend: &str,
+    main_module_path: &[u16],
+    resolved: &ResolvedProcessConfig,
+    mut emit: impl FnMut(&str),
+) {
+    let path = String::from_utf16_lossy(main_module_path);
+    emit(&resolved.format_summary(frontend, &path));
+    for applied in &resolved.applied {
+        emit(&format!(
+            "{frontend} config source: {} profile={}",
+            applied.layer,
+            applied.profile.as_deref().unwrap_or("<defaults>"),
+        ));
+    }
+    for warning in &resolved.warnings {
+        emit(&format!("{frontend} config warning: {warning}"));
+    }
+}
+
+pub fn environment_overrides() -> Result<EnvironmentOverrides, String> {
+    parse_env_lookup(|name| {
+        let Some(wide) = environment_variable_ascii(name.as_bytes()) else {
+            return Ok(None);
+        };
+        let value = String::from_utf16(&wide).map_err(|_| "contains invalid UTF-16".to_string())?;
+        Ok(Some(value))
+    })
+    .map_err(|error| error.to_string())
+}
+
 pub fn load() -> Result<Vec<LoadedConfigLayer>, String> {
     let mut layers = Vec::new();
     if let Some(program_data) = environment_variable_ascii(b"ProgramData") {
@@ -61,7 +151,6 @@ pub fn load() -> Result<Vec<LoadedConfigLayer>, String> {
     Ok(layers)
 }
 
-/// Return the optional named profile selected by the launcher.
 pub fn forced_profile() -> Result<Option<String>, String> {
     environment_variable_ascii(b"CROSS86_PROFILE")
         .map(|value| {
@@ -90,42 +179,18 @@ fn load_path(
     let bytes = match read_file(path, MAX_CONFIG_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) if !required => return Ok(()),
-        Ok(None) => return Err(alloc::format!("configuration file not found: {display}")),
+        Ok(None) => return Err(format!("configuration file not found: {display}")),
         Err(error) => {
-            return Err(alloc::format!(
-                "failed to read configuration {display}: {error}"
-            ));
+            return Err(format!("failed to read configuration {display}: {error}"));
         }
     };
-    let document = ConfigDocument::from_json(&bytes)
-        .map_err(|error| alloc::format!("failed to parse configuration {display}: {error}"))?;
+    let document = ConfigDocument::from_json_with_source(&display, &bytes)
+        .map_err(|error| format!("failed to parse configuration {display}: {error}"))?;
     layers.push(LoadedConfigLayer {
         source: display,
         document,
     });
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use super::join;
-
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().collect()
-    }
-
-    #[test]
-    fn windows_config_path_joins_once() {
-        assert_eq!(
-            join(
-                &wide(r"C:\Users\test\AppData\Local"),
-                r"cross86\config.json"
-            ),
-            wide(r"C:\Users\test\AppData\Local\cross86\config.json")
-        );
-    }
 }
 
 fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
@@ -156,13 +221,16 @@ fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
     None
 }
 
-/// Query a process environment variable using the native UTF-16 environment.
 pub fn environment_variable_ascii(name: &[u8]) -> Option<Vec<u16>> {
     let name = name.iter().copied().map(u16::from).collect::<Vec<_>>();
     environment_variable(&name)
 }
 
-fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFileError> {
+pub fn environment_variable_is_one_ascii(name: &[u8]) -> bool {
+    environment_variable_ascii(name).as_deref() == Some(&[u16::from(b'1')])
+}
+
+pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFileError> {
     let path = nt_path(path).ok_or(ReadFileError::InvalidPath)?;
     let name = make_unicode_string(&path).ok_or(ReadFileError::TooLarge)?;
     let attributes = object_attributes(&name);
@@ -220,7 +288,6 @@ fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFile
     if size > max_bytes {
         return Err(ReadFileError::TooLarge);
     }
-    // Files such as /proc/cpuinfo report size zero despite containing data.
     let mut bytes = Vec::with_capacity(size);
     let mut buffer = [0_u8; 4096];
     loop {
@@ -261,6 +328,7 @@ fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, ReadFile
     Ok(Some(bytes))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
     if value.buffer.is_null() || value.length % size_of::<u16>() as u16 != 0 {
         return None;
@@ -298,12 +366,6 @@ fn nt_path(path: &[u16]) -> Option<Vec<u16>> {
     None
 }
 
-/// Test the exact value `1`, matching the other Windows frontend overrides.
-pub fn environment_variable_is_one_ascii(name: &[u8]) -> bool {
-    environment_variable_ascii(name).as_deref() == Some(&[u16::from(b'1')])
-}
-
-/// Read the guest executable path even before its 32-bit loader has initialized.
 pub fn main_module_path() -> Option<Vec<u16>> {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -321,12 +383,28 @@ pub fn main_module_path() -> Option<Vec<u16>> {
         if parameters.is_null() {
             return None;
         }
-        // Native RTL_USER_PROCESS_PARAMETERS.ImagePathName, not PEB32/ntdll.dll.
         unicode_string(&*parameters.add(0x60).cast::<UnicodeString>())
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         None
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ReadFileError {
+    InvalidPath,
+    TooLarge,
+    NtStatus(i32),
+}
+
+impl fmt::Display for ReadFileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => write!(formatter, "InvalidPath"),
+            Self::TooLarge => write!(formatter, "TooLarge"),
+            Self::NtStatus(status) => write!(formatter, "NtStatus({status:#010x})"),
+        }
     }
 }
 
@@ -349,27 +427,31 @@ fn make_unicode_string(value: &[u16]) -> Option<UnicodeString> {
 #[repr(C)]
 struct ObjectAttributes {
     length: u32,
-    root_directory: *mut c_void,
-    object_name: *const UnicodeString,
+    _padding: u32,
+    root: *mut c_void,
+    name: *const UnicodeString,
     attributes: u32,
+    _padding2: u32,
     security_descriptor: *mut c_void,
-    security_quality_of_service: *mut c_void,
+    security_qos: *mut c_void,
 }
 
 fn object_attributes(name: &UnicodeString) -> ObjectAttributes {
     ObjectAttributes {
         length: size_of::<ObjectAttributes>() as u32,
-        root_directory: ptr::null_mut(),
-        object_name: name,
-        attributes: 0x40,
+        _padding: 0,
+        root: ptr::null_mut(),
+        name,
+        attributes: 0,
+        _padding2: 0,
         security_descriptor: ptr::null_mut(),
-        security_quality_of_service: ptr::null_mut(),
+        security_qos: ptr::null_mut(),
     }
 }
 
 #[repr(C)]
 struct IoStatusBlock {
-    status: usize,
+    status: i32,
     information: usize,
 }
 
@@ -383,33 +465,20 @@ struct FileStandardInformation {
     _padding: [u8; 2],
 }
 
-#[derive(Debug)]
-enum ReadFileError {
-    InvalidPath,
-    TooLarge,
-    NtStatus(i32),
-}
-
-impl core::fmt::Display for ReadFileError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidPath => f.write_str("InvalidPath"),
-            Self::TooLarge => f.write_str("TooLarge"),
-            Self::NtStatus(status) => write!(f, "NTSTATUS {status:#010x}"),
-        }
-    }
-}
-
 struct OwnedHandle(*mut c_void);
+
 impl OwnedHandle {
-    fn raw(&self) -> *mut c_void {
+    const fn raw(&self) -> *mut c_void {
         self.0
     }
 }
+
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        unsafe {
-            NtClose(self.0);
+        if !self.0.is_null() {
+            unsafe {
+                NtClose(self.0);
+            }
         }
     }
 }
@@ -421,35 +490,70 @@ unsafe extern "system" {
         value: *mut UnicodeString,
     ) -> i32;
     fn NtCreateFile(
-        file: *mut *mut c_void,
-        access: u32,
-        attributes: *const ObjectAttributes,
-        status: *mut IoStatusBlock,
-        allocation: *const i64,
+        handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
         file_attributes: u32,
-        share: u32,
-        disposition: u32,
-        options: u32,
-        ea: *const c_void,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
         ea_length: u32,
     ) -> i32;
     fn NtQueryInformationFile(
-        file: *mut c_void,
-        status: *mut IoStatusBlock,
+        handle: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
         information: *mut c_void,
         length: u32,
         class: u32,
     ) -> i32;
     fn NtReadFile(
-        file: *mut c_void,
+        handle: *mut c_void,
         event: *mut c_void,
-        apc: *mut c_void,
-        context: *mut c_void,
-        status: *mut IoStatusBlock,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
         buffer: *mut c_void,
         length: u32,
-        offset: *const i64,
+        byte_offset: *const i64,
         key: *const u32,
     ) -> i32;
     fn NtClose(handle: *mut c_void) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{join, nt_path};
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().collect()
+    }
+
+    #[test]
+    fn windows_config_path_joins_once() {
+        assert_eq!(
+            join(
+                &wide(r"C:\Users\test\AppData\Local"),
+                r"cross86\config.json"
+            ),
+            wide(r"C:\Users\test\AppData\Local\cross86\config.json")
+        );
+    }
+
+    #[test]
+    fn nt_path_prefixes_drive_and_unc_paths() {
+        assert_eq!(
+            nt_path(&wide(r"C:\games\config.json")),
+            Some(wide(r"\??\C:\games\config.json"))
+        );
+        assert_eq!(
+            nt_path(&wide(r"\\server\share\config.json")),
+            Some(wide(r"\??\UNC\server\share\config.json"))
+        );
+        assert_eq!(nt_path(&wide(r"relative\config.json")), None);
+    }
 }

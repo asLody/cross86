@@ -2,7 +2,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use backend_aarch64::BackendError;
-use translator_config::{AppliedConfig, ProgramDescriptor, ProgramPlatform};
+use runtime::frontend::GuestMode;
+use translator_config::{
+    AppliedConfig, ConfigWarning, ProgramArch, ProgramDescriptor, ProgramFrontend, ProgramPlatform,
+    is_config_env_entry,
+};
 
 use crate::launch::{
     LinuxPrepareError, LinuxRunnableProgram, LinuxSharedProgram, LinuxSharedRuntime,
@@ -21,6 +25,7 @@ pub struct LinuxPreparedProgram {
     load_info: LinuxProgramLoadInfo,
     invocation: LinuxInvocation,
     applied_config: Vec<AppliedConfig>,
+    config_warnings: Vec<ConfigWarning>,
 }
 
 impl LinuxPreparedProgram {
@@ -53,10 +58,14 @@ impl LinuxPreparedProgram {
     ) -> Result<Self, LinuxPrepareError> {
         let (resolved_invocation, guest_mode) = resolve_initial_program(invocation)?;
         invocation = resolved_invocation;
-        let program = program_descriptor(&invocation);
+        let program = program_descriptor(&invocation, guest_mode);
         let resolved_config = config
             .resolve_process_config(&program)
             .map_err(LinuxPrepareError::Config)?;
+        for warning in &resolved_config.warnings {
+            let line = alloc::format!("cross86: config warning: {warning}\n");
+            let _ = hostcalls::write(2, line.as_bytes());
+        }
         let process_config = resolved_config.config;
         let requested_cache_endpoint =
             crate::config_environment::value_in(&loader_env, b"CROSS86_CACHE_SOCKET")
@@ -103,7 +112,7 @@ impl LinuxPreparedProgram {
         let runtime = LinuxRuntime::new_with_observer(
             process,
             config.host_features.unwrap_or_else(linux_host_features),
-            config.cpuid_overrides,
+            process_config.guest_features,
             translation_options,
             process_config.engine,
             process_config.code_heap,
@@ -116,6 +125,7 @@ impl LinuxPreparedProgram {
             load_info,
             invocation,
             applied_config: resolved_config.applied,
+            config_warnings: resolved_config.warnings,
         })
     }
 
@@ -142,6 +152,11 @@ impl LinuxPreparedProgram {
     #[must_use]
     pub fn applied_config(&self) -> &[AppliedConfig] {
         &self.applied_config
+    }
+
+    #[must_use]
+    pub fn config_warnings(&self) -> &[ConfigWarning] {
+        &self.config_warnings
     }
 
     pub fn new_main_thread(&self) -> Result<LinuxMainThread<'_>, LinuxRunError<BackendError>> {
@@ -231,9 +246,15 @@ fn resolve_initial_program(
     }
 }
 
-fn program_descriptor(invocation: &LinuxInvocation) -> ProgramDescriptor {
+fn program_descriptor(invocation: &LinuxInvocation, guest_mode: GuestMode) -> ProgramDescriptor {
     let path = String::from_utf8_lossy(invocation.program_path()).into_owned();
-    let mut program = ProgramDescriptor::from_path(path, ProgramPlatform::Linux);
+    let arch = match guest_mode {
+        GuestMode::X86 => ProgramArch::X86,
+        GuestMode::X86_64 => ProgramArch::X86_64,
+    };
+    let mut program = ProgramDescriptor::from_path(path, ProgramPlatform::Linux)
+        .with_arch(arch)
+        .with_frontend(ProgramFrontend::Linux);
     if let Some(steam_app_id) =
         crate::config_environment::value_in(invocation.envp(), b"SteamAppId")
             .and_then(|value| core::str::from_utf8(value).ok())
@@ -300,25 +321,14 @@ fn cache_endpoint(env: &[Vec<u8>]) -> Option<Vec<u8>> {
 fn is_loader_env(entry: &[u8]) -> bool {
     const PREFIXES: &[&[u8]] = &[
         b"CROSS86_HOST_FEATURES=",
-        b"CROSS86_GUEST_FEATURES=",
         b"CROSS86_ROOTFS=",
-        b"CROSS86_BLOCK_LINK=",
-        b"CROSS86_BLOCK_INSTRUCTION_LIMIT=",
-        b"CROSS86_BLOCK_LIMIT=",
-        b"CROSS86_SHARED_CODE_CACHE=",
         b"CROSS86_CACHE_SOCKET=",
         b"CROSS86_GDB=",
         b"CROSS86_GDB_CHILD=",
         b"CROSS86_GDB_CHILD_MATCH=",
-        b"CROSS86_DUMP_COMPILES=",
-        b"CROSS86_COMPILE_STATS=",
-        b"CROSS86_JIT_MAP=",
-        b"CROSS86_TRANSLATION_TRACE=",
-        b"CROSS86_CONFIG=",
-        b"CROSS86_PROFILE=",
     ];
 
-    PREFIXES.iter().any(|prefix| entry.starts_with(prefix))
+    is_config_env_entry(entry) || PREFIXES.iter().any(|prefix| entry.starts_with(prefix))
 }
 
 impl LinuxProgram for LinuxPreparedProgram {
@@ -376,6 +386,8 @@ mod tests {
             b"CROSS86_COMPILE_STATS=1".to_vec(),
             b"CROSS86_JIT_MAP=1".to_vec(),
             b"CROSS86_TRANSLATION_TRACE=/tmp/cross86.trace".to_vec(),
+            b"CROSS86_PRESET=compat".to_vec(),
+            b"CROSS86_TSO_MODE=AcqRel".to_vec(),
             b"CROSS86_GDB_ONCE=127.0.0.1:31339".to_vec(),
             b"CROSS86_GUEST_PATH=/bin/echo".to_vec(),
             b"CROSS86_GUEST_EXEC_PATH=/bin/echo".to_vec(),
@@ -399,6 +411,8 @@ mod tests {
                 b"CROSS86_COMPILE_STATS=1".to_vec(),
                 b"CROSS86_JIT_MAP=1".to_vec(),
                 b"CROSS86_TRANSLATION_TRACE=/tmp/cross86.trace".to_vec(),
+                b"CROSS86_PRESET=compat".to_vec(),
+                b"CROSS86_TSO_MODE=AcqRel".to_vec(),
             ]
         );
     }

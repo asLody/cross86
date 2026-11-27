@@ -1,6 +1,5 @@
 #![no_std]
-
-//! Native AArch64 capability discovery and configuration I/O for Windows frontends.
+#![allow(missing_docs)]
 
 extern crate alloc;
 
