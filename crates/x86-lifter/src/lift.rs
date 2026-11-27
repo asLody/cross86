@@ -15,7 +15,7 @@ use aarch64_ir::BufferPool;
 use aarch64_ir::{ExitTarget, GuestMode, MemoryOrder, SuperBlock, SuperBlockBuilder};
 
 use crate::LiftError;
-use crate::support::{is_terminator, requires_statepoint_with_class};
+use crate::support::{StatepointMode, is_terminator, statepoint_mode_with_class};
 
 use cfg::{Cfg, ExitValue, Flow, Target, Transfer};
 use context::LiftCtx;
@@ -132,6 +132,8 @@ pub fn lift_pooled_timed(
     };
     let mut entry_ymm_zero = pool.take_shorts();
     entry_ymm_zero.resize(blocks.len(), 0);
+    let mut entry_stack_derived = pool.take_shorts();
+    entry_stack_derived.resize(blocks.len(), 1_u16 << 4);
 
     let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
     let state_layout = GuestStateLayout::new(mode);
@@ -170,6 +172,7 @@ pub fn lift_pooled_timed(
             state.reset(flags);
         }
         state.seed_ymm_high_zeros(entry_ymm_zero[block_index]);
+        state.seed_stack_derived(entry_stack_derived[block_index]);
         let mut block = builder.block(body_blocks[block_index])?;
         let mut expected_ip = instructions[0].ip();
         let mut last_source = None;
@@ -191,10 +194,11 @@ pub fn lift_pooled_timed(
                 &mut state,
                 source,
                 inst_index == 0 && interrupt_blocks[block_index],
-                requires_statepoint_with_class(
+                statepoint_mode_with_class(
                     instruction,
                     class,
                     has_static_trap,
+                    options.precise_faults,
                     options.deliver_pending_x87_exceptions,
                 ),
             )?;
@@ -215,7 +219,7 @@ pub fn lift_pooled_timed(
         let (source, last_statepoint, last_class) = if body_len == instructions.len() {
             (
                 last_source.unwrap_or_else(|| unreachable!("decoded blocks are non-empty")),
-                false,
+                StatepointMode::None,
                 None,
             )
         } else {
@@ -229,10 +233,11 @@ pub fn lift_pooled_timed(
             if body_len == 0 && input.is_entrypoint() {
                 block.set_entry_source(source)?;
             }
-            let sp = requires_statepoint_with_class(
+            let sp = statepoint_mode_with_class(
                 last,
                 class,
                 has_static_trap,
+                options.precise_faults,
                 options.deliver_pending_x87_exceptions,
             );
             (source, sp, Some(class))
@@ -272,6 +277,7 @@ pub fn lift_pooled_timed(
                 &predecessor_counts,
                 entry_flags,
                 &mut entry_ymm_zero,
+                &mut entry_stack_derived,
             )?;
             continue;
         }
@@ -307,6 +313,14 @@ pub fn lift_pooled_timed(
                     blocks,
                     &predecessor_counts,
                     &mut entry_ymm_zero,
+                );
+                propagate_stack_derived(
+                    block_index,
+                    flow,
+                    state.stack_derived_mask(),
+                    blocks,
+                    &predecessor_counts,
+                    &mut entry_stack_derived,
                 );
                 block.clear_statepoint();
                 match target {
@@ -353,6 +367,14 @@ pub fn lift_pooled_timed(
                     &predecessor_counts,
                     &mut entry_ymm_zero,
                 );
+                propagate_stack_derived(
+                    block_index,
+                    flow,
+                    state.stack_derived_mask(),
+                    blocks,
+                    &predecessor_counts,
+                    &mut entry_stack_derived,
+                );
                 block.clear_statepoint();
                 let taken = branch_target(&mut block, taken, transfer_value)?;
                 let skipped = branch_target(&mut block, skipped, transfer_value)?;
@@ -367,6 +389,7 @@ pub fn lift_pooled_timed(
     pool.give_flags(interrupt_blocks);
     pool.give_shorts(predecessor_counts);
     pool.give_shorts(entry_ymm_zero);
+    pool.give_shorts(entry_stack_derived);
     pool.give_blocks(body_blocks);
     Ok((
         ir,
@@ -385,16 +408,21 @@ fn prepare_instruction(
     state: &mut GuestState,
     source: aarch64_ir::SourceId,
     interrupt_poll: bool,
-    statepoint: bool,
+    statepoint: StatepointMode,
 ) -> Result<(), LiftError> {
     state.begin_instruction(source);
     if interrupt_poll {
         state.set_statepoint(block, source)?;
         block.interrupt_poll(source)?;
-        block.clear_statepoint();
+        if statepoint == StatepointMode::None {
+            block.clear_statepoint();
+        }
+        return Ok(());
     }
-    if statepoint {
-        state.set_statepoint(block, source)?;
+    match statepoint {
+        StatepointMode::None => {}
+        StatepointMode::Empty => state.set_empty_statepoint(block, source)?,
+        StatepointMode::Full => state.set_statepoint(block, source)?,
     }
     Ok(())
 }
@@ -489,6 +517,39 @@ fn propagate_ymm_zero(
     }
 }
 
+fn propagate_stack_derived(
+    source: usize,
+    flow: Flow,
+    mask: u16,
+    blocks: &[DecodedBlock<'_>],
+    predecessor_counts: &[u16],
+    entry_stack_derived: &mut [u16],
+) {
+    if mask == (1_u16 << 4) {
+        return;
+    }
+    let mut propagate = |target| {
+        let Target::Block(target) = target else {
+            return;
+        };
+        if target > source && predecessor_counts[target] == 1 && !blocks[target].is_entrypoint() {
+            entry_stack_derived[target] = mask;
+        }
+    };
+
+    match flow {
+        Flow::Jump {
+            target,
+            transfer: Transfer::None,
+        } => propagate(target),
+        Flow::Branch { taken, skipped } => {
+            propagate(taken);
+            propagate(skipped);
+        }
+        Flow::Jump { .. } => {}
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -508,6 +569,7 @@ fn lift_inlined_call<'a>(
     predecessor_counts: &[u16],
     entry_flags: &mut [Option<FlagState>],
     entry_ymm_zero: &mut [u16],
+    entry_stack_derived: &mut [u16],
 ) -> Result<(), LiftError> {
     let return_address = {
         let mut ctx = LiftCtx::new(&mut block, state, last, source, mode, last_options);
@@ -538,10 +600,11 @@ fn lift_inlined_call<'a>(
             state,
             c_source,
             false,
-            requires_statepoint_with_class(
+            statepoint_mode_with_class(
                 callee_inst,
                 c_class,
                 c_has_trap,
+                options.precise_faults,
                 options.deliver_pending_x87_exceptions,
             ),
         )?;
@@ -570,10 +633,11 @@ fn lift_inlined_call<'a>(
         state,
         ret_source,
         false,
-        requires_statepoint_with_class(
+        statepoint_mode_with_class(
             callee_last,
             ret_class,
             ret_has_trap,
+            options.precise_faults,
             options.deliver_pending_x87_exceptions,
         ),
     )?;
@@ -629,6 +693,14 @@ fn lift_inlined_call<'a>(
         blocks,
         predecessor_counts,
         entry_ymm_zero,
+    );
+    propagate_stack_derived(
+        block_index,
+        flow,
+        state.stack_derived_mask(),
+        blocks,
+        predecessor_counts,
+        entry_stack_derived,
     );
     block.clear_statepoint();
     let Terminator::Branch { taken, skipped } = resolve_flow(body_blocks, flow) else {

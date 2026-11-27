@@ -3,6 +3,7 @@ use aarch64_ir::{
 };
 use iced_x86::{Code, OpKind, Register};
 
+use crate::gpr::GprView;
 use crate::{DescriptorTableSem, LiftError};
 
 use super::super::context::LiftCtx;
@@ -429,8 +430,23 @@ impl LiftCtx<'_, '_> {
     pub(super) fn mov(&mut self) -> Result<(), LiftError> {
         self.require_operands(2)?;
         let dst = self.destination(0)?;
+        let ptr_ty = match self.mode {
+            GuestMode::X86 => Type::I32,
+            GuestMode::X86_64 => Type::I64,
+        };
+        let preserve_stack = self.inst.op_kind(0) == OpKind::Register
+            && self.inst.op_kind(1) == OpKind::Register
+            && dst.ty() == ptr_ty
+            && self
+                .register_view(1)
+                .ok()
+                .is_some_and(|src| self.state.is_stack_derived(src.index()));
         let value = self.read_operand(1, dst.ty())?;
-        dst.write(self, value)
+        dst.write(self, value)?;
+        if preserve_stack && let Destination::Gpr(view) = dst {
+            self.state.mark_stack_derived(view.index());
+        }
+        Ok(())
     }
 
     pub(super) fn store_non_temporal(&mut self) -> Result<(), LiftError> {
@@ -551,10 +567,22 @@ impl LiftCtx<'_, '_> {
     pub(super) fn lea(&mut self) -> Result<(), LiftError> {
         self.require_operands(2)?;
         let dst = self.register_view(0)?;
+        let ptr_ty = match self.mode {
+            GuestMode::X86 => Type::I32,
+            GuestMode::X86_64 => Type::I64,
+        };
+        let preserve_stack = dst.ty() == ptr_ty
+            && self.inst.memory_index() == Register::None
+            && GprView::from_register(self.mode, self.inst.memory_base())
+                .is_some_and(|base| self.state.is_stack_derived(base.index()));
         let preferred = (dst.ty() == Type::I32).then_some(Type::I32);
         let (value, ty) = self.effective_offset_as(1, preferred)?;
         let value = self.resize(value, ty, dst.ty())?;
-        self.state.write_gpr(self.block, self.source, dst, value)
+        self.state.write_gpr(self.block, self.source, dst, value)?;
+        if preserve_stack {
+            self.state.mark_stack_derived(dst.index());
+        }
+        Ok(())
     }
 
     pub(super) fn movsx(&mut self) -> Result<(), LiftError> {

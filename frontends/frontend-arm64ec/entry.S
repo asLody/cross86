@@ -208,19 +208,17 @@ cross86_cached_candidate:
   ldp x10, x11, [x28, #RET_CACHE_PTR]
   and x11, x11, x9, lsl #RET_CACHE_INDEX_SHIFT
   add x10, x10, x11
-  // The runtime publishes the target before the tag with release ordering.
-  // Acquire the tag before reading the target so a matching tag cannot pair
-  // with a stale target from an older cache occupant. Probe both ways of the
-  // bucket, as generated code does.
-  ldar x11, [x10]
-  cmp x11, x9
-  b.eq 1f
-  add x10, x10, #RET_CACHE_ENTRY_SIZE
-  ldar x11, [x10]
-  cmp x11, x9
-  b.ne cross86_cached_miss
-1:
-  ldr x13, [x10, #8]
+  ldr x11, [x10]
+  ldr x13, [x10, #RET_CACHE_ENTRY_SIZE]
+  eor x16, x11, x9
+  eor x17, x13, x9
+  cmp x16, #0
+  add x10, x10, #8
+  add x11, x10, #RET_CACHE_ENTRY_SIZE
+  csel x10, x10, x11, eq
+  csel x16, x16, x17, eq
+  cbnz x16, cross86_cached_miss
+  ldr x13, [x10, x16]
   cbz x13, cross86_cached_miss
   tbnz x13, #0, cross86_cached_miss
   ldr x16, [x15, #0x20]

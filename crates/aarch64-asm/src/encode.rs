@@ -1957,6 +1957,57 @@ pub fn fmul_vec(q: u32, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline(always)]
+pub fn fmul_elem(q: u32, sz: u32, rd: u32, rn: u32, rm: u32, index: u32) -> u32 {
+    let (l, h) = if sz == 0 {
+        (index & 1, (index >> 1) & 1)
+    } else {
+        (0, index & 1)
+    };
+    (q << 30)
+        | 0x0F80_9000
+        | ((sz & 1) << 22)
+        | (l << 21)
+        | (r(rm) << 16)
+        | (h << 11)
+        | (r(rn) << 5)
+        | r(rd)
+}
+
+#[inline(always)]
+pub fn fmla_elem(q: u32, sz: u32, rd: u32, rn: u32, rm: u32, index: u32) -> u32 {
+    let (l, h) = if sz == 0 {
+        (index & 1, (index >> 1) & 1)
+    } else {
+        (0, index & 1)
+    };
+    (q << 30)
+        | 0x0F80_1000
+        | ((sz & 1) << 22)
+        | (l << 21)
+        | (r(rm) << 16)
+        | (h << 11)
+        | (r(rn) << 5)
+        | r(rd)
+}
+
+#[inline(always)]
+pub fn fmls_elem(q: u32, sz: u32, rd: u32, rn: u32, rm: u32, index: u32) -> u32 {
+    let (l, h) = if sz == 0 {
+        (index & 1, (index >> 1) & 1)
+    } else {
+        (0, index & 1)
+    };
+    (q << 30)
+        | 0x0F80_5000
+        | ((sz & 1) << 22)
+        | (l << 21)
+        | (r(rm) << 16)
+        | (h << 11)
+        | (r(rn) << 5)
+        | r(rd)
+}
+
+#[inline(always)]
 pub fn fdiv_vec(q: u32, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     (q << 30) | (1 << 29) | 0x0E20FC00 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
 }

@@ -603,7 +603,7 @@ impl LiftCtx<'_, '_> {
                 let access = MemoryAccess::temporal(
                     size,
                     Alignment::Unknown,
-                    self.order,
+                    self.memory_order_for_operand(),
                     FaultMode::Guest,
                     RestartMode::Source,
                 )?;
@@ -748,19 +748,27 @@ impl LiftCtx<'_, '_> {
         self.memory_value_unchecked(operand)
     }
 
+    fn memory_order_for_operand(&self) -> MemoryOrder {
+        if self.relax_stack_memory
+            && self.order == MemoryOrder::AcqRel
+            && !matches!(self.inst.memory_segment(), Register::FS | Register::GS)
+        {
+            let base = self.inst.memory_base();
+            if matches!(base, Register::RSP | Register::ESP)
+                || GprView::from_register(self.mode, base)
+                    .is_some_and(|view| self.state.is_stack_derived(view.index()))
+            {
+                return MemoryOrder::Relaxed;
+            }
+        }
+        self.order
+    }
+
     fn memory_value_unchecked(&mut self, operand: u32) -> Result<MemoryValue, LiftError> {
         let Some((ty, size)) = self.memory_type_and_size() else {
             return self.unsupported_operand(operand);
         };
-        let order = if self.relax_stack_memory
-            && self.order == MemoryOrder::AcqRel
-            && matches!(self.inst.memory_segment(), Register::None | Register::SS)
-            && matches!(self.inst.memory_base(), Register::RSP | Register::ESP)
-        {
-            MemoryOrder::Relaxed
-        } else {
-            self.order
-        };
+        let order = self.memory_order_for_operand();
         let access = MemoryAccess::temporal(
             size,
             Alignment::Unknown,

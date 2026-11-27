@@ -1089,7 +1089,14 @@ impl LowerCtx<'_, '_, '_> {
         let high = self.input_vector(high)?;
         let writer = &mut self.emitter.writer;
         if !matches!(access.order(), MemoryOrder::Relaxed) {
-            jit!(writer; dmb 0xb_i64)?;
+            if access.order() == MemoryOrder::AcqRel && self.emitter.store_barrier_clean {
+                jit!(writer; dmb 0xa_i64)?;
+            } else {
+                jit!(writer; dmb 0xb_i64)?;
+            }
+            if access.order() == MemoryOrder::AcqRel {
+                self.emitter.store_barrier_clean = true;
+            }
         }
         let fault = self.position()?;
         let writer = &mut self.emitter.writer;
@@ -1587,6 +1594,7 @@ impl LowerCtx<'_, '_, '_> {
                 self.emit_word(relaxed)?
             }
         };
+        self.emitter.store_barrier_clean = false;
         self.record_memory(fault, MemoryAccessKind::Store, access)
     }
 
@@ -1640,13 +1648,26 @@ impl LowerCtx<'_, '_, '_> {
         let fault = match access.order() {
             MemoryOrder::Relaxed => self.emit_word(relaxed)?,
             MemoryOrder::AcqRel if access.size() != AccessSize::Vec128 => {
+                self.emitter.store_barrier_clean = false;
                 let scalar = ScalarSize::from_access(access.size())
                     .ok_or(CompileError::InvalidInstruction(self.inst))?;
                 let source = self.scratch.take()?;
                 scalar.move_from_vector(&mut self.emitter.writer, source, value)?;
                 self.release_store(access, scalar, address, source.into())?
             }
-            MemoryOrder::AcqRel | MemoryOrder::Barriered => {
+            MemoryOrder::AcqRel => {
+                let clean = self.emitter.store_barrier_clean;
+                let writer = &mut self.emitter.writer;
+                if clean {
+                    jit!(writer; dmb 0xa_i64)?;
+                } else {
+                    jit!(writer; dmb 0xb_i64)?;
+                }
+                self.emitter.store_barrier_clean = true;
+                self.emit_word(relaxed)?
+            }
+            MemoryOrder::Barriered => {
+                self.emitter.store_barrier_clean = false;
                 let writer = &mut self.emitter.writer;
                 jit!(writer; dmb 0xb_i64)?;
                 self.emit_word(relaxed)?

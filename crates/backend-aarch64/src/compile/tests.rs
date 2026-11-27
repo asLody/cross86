@@ -6177,3 +6177,177 @@ fn inlined_leaf_call_executes_normal_and_hijacked_return_precisely() {
     assert_eq!(ctx.runtime.exit.rip, 0x101d);
     assert_eq!(ctx.runtime.exit.arg0, 0x2000);
 }
+
+#[test]
+fn acqrel_rep_movsb_and_movsq_use_vector_pair_copy_and_dmb() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    let dmb_ish = 0xd503_3bbf;
+
+    for bytes in [&[0xf3, 0xa4][..], &[0xf3, 0x48, 0xa5][..]] {
+        let out = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::empty(),
+            options,
+        );
+        let words = out.code_words();
+        assert!(
+            words
+                .iter()
+                .any(|word| matches!(word & 0xffc0_0000, 0xad00_0000 | 0xac80_0000))
+        );
+        assert!(words.iter().filter(|&&word| word == dmb_ish).count() >= 2);
+        assert!(
+            words
+                .iter()
+                .all(|word| word & 0x7f20_001f != 0x6b00_001f)
+        );
+    }
+}
+
+#[test]
+fn unity_shuffles_and_broadcast_mul_fuse_optimally() {
+    assert_eq!(enc::fmul_elem(1, 0, 31, 30, 29, 3), 0x4fbd_9bdf);
+    assert_eq!(enc::fmul_elem(1, 1, 31, 30, 29, 1), 0x4fdd_9bdf);
+    assert_eq!(enc::fmla_elem(1, 0, 31, 30, 29, 2), 0x4f9d_1bdf);
+    assert_eq!(enc::fmls_elem(1, 0, 0, 1, 2, 3), 0x4fa2_5820);
+
+    let mul_out = compile(&[
+        0x66, 0x0f, 0x70, 0xc1, 0x55,
+        0x0f, 0x59, 0xc2,
+        0xc3,
+    ]);
+    let mul_words = mul_out.code_words();
+    assert!(
+        mul_words
+            .iter()
+            .any(|word| word & 0xff80_f400 == 0x4f80_9000)
+    );
+    assert!(
+        mul_words
+            .iter()
+            .all(|word| word & 0xffe0_fc00 != 0x4e00_0400)
+    );
+
+    let shuf88 = compile(&[0x0f, 0xc6, 0xc1, 0x88, 0xc3]);
+    assert!(
+        shuf88
+            .code_words()
+            .iter()
+            .any(|word| word & 0xffe0_fc00 == 0x4e80_1800)
+    );
+
+    let shuf_self = compile(&[0x0f, 0xc6, 0xc0, 0xb1, 0xc3]);
+    assert!(
+        shuf_self
+            .code_words()
+            .iter()
+            .any(|word| word & 0xffff_fc00 == 0x4ea0_0800)
+    );
+
+    let shuf8e = compile(&[0x66, 0x0f, 0x70, 0xc0, 0x8e, 0xc3]);
+    let shuf8e_words = shuf8e.code_words();
+    let ins_count = shuf8e_words
+        .iter()
+        .filter(|word| *word & 0xffe0_8400 == 0x6e00_0400)
+        .count();
+    assert_eq!(ins_count, 1);
+}
+
+#[test]
+fn scalar_fp_chain_from_load_elides_insert_scalar() {
+    let out = compile(&[
+        0xf3, 0x0f, 0x10, 0x01,
+        0xf3, 0x0f, 0x58, 0xc1,
+        0xf3, 0x0f, 0x59, 0xc2,
+        0xf3, 0x0f, 0x51, 0xc0,
+        0xf3, 0x0f, 0x5a, 0xc0,
+        0xc3,
+    ]);
+    let ins_count = out
+        .code_words()
+        .iter()
+        .filter(|word| *word & 0xffe0_8400 == 0x6e00_0400)
+        .count();
+    assert_eq!(ins_count, 0);
+}
+
+#[test]
+fn consecutive_acqrel_vec128_stores_use_dmb_ishst() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    options.vector_tso_mode = crate::VectorTsoMode::MatchTso;
+    let out = compile_with(
+        &[
+            0x0f, 0x11, 0x01,
+            0x0f, 0x11, 0x49, 0x10,
+            0x0f, 0x11, 0x51, 0x20,
+            0xc3,
+        ],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    let words = out.code_words();
+    assert_eq!(words.iter().filter(|&&w| w == 0xd503_3bbf).count(), 1);
+    assert_eq!(words.iter().filter(|&&w| w == 0xd503_3abf).count(), 2);
+}
+
+#[test]
+fn stack_derived_frame_pointers_relax_stack_memory() {
+    let mut options = TranslationOptions::default();
+    options.tso_mode = TsoMode::AcqRel;
+    options.vector_tso_mode = crate::VectorTsoMode::MatchTso;
+    let code = &[
+        0x48, 0x89, 0xe0,
+        0x48, 0x89, 0x48, 0x08,
+        0x48, 0x8d, 0x68, 0xb1,
+        0x0f, 0x29, 0x75, 0x10,
+        0x0f, 0x28, 0x7d, 0x10,
+        0xc3,
+    ];
+    let out = compile_with(
+        code,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        options,
+    );
+    let words = out.code_words();
+    assert_eq!(
+        words
+            .iter()
+            .filter(|&&w| w == 0xd503_3bbf || w == 0xd503_3abf || w == 0xd503_39bf)
+            .count(),
+        0
+    );
+    assert!(
+        words
+            .iter()
+            .all(|&w| (w & 0xffe0_0c00) != 0xd900_0000 && (w & 0xffe0_0c00) != 0xd940_0000)
+    );
+
+    let overwritten = &[
+        0x48, 0x8d, 0x6c, 0x24, 0x30,
+        0x48, 0x89, 0xcd,
+        0x0f, 0x29, 0x75, 0x10,
+        0xc3,
+    ];
+    let out_heap = compile_with(
+        overwritten,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        options,
+    );
+    assert!(out_heap.code_words().contains(&0xd503_3bbf));
+
+    let mut precise = options;
+    precise.semantics.precise_faults = true;
+    let out_precise = compile_with(
+        code,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        precise,
+    );
+    assert!(out_precise.code_words().contains(&0xd503_3bbf));
+}

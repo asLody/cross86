@@ -70,6 +70,7 @@ pub(super) struct GuestState {
     vectors: [Option<ValueId>; 16],
     ymm_high: [Option<ValueId>; 16],
     ymm_high_known_zero: u16,
+    stack_derived: u16,
     zero_vector: Option<ValueId>,
     vector_constants: [Option<ValueId>; VectorConstantKind::COUNT],
     flags: FlagState,
@@ -104,6 +105,7 @@ impl GuestState {
             vectors: [None; 16],
             ymm_high: [None; 16],
             ymm_high_known_zero: 0,
+            stack_derived: 1_u16 << 4,
             zero_vector: None,
             vector_constants: [None; VectorConstantKind::COUNT],
             flags,
@@ -162,6 +164,7 @@ impl GuestState {
         self.source = None;
         self.written_subregisters = 0;
         self.ymm_high_known_zero = 0;
+        self.stack_derived = 1_u16 << 4;
         self.zero_vector = None;
         self.flags = flags;
         self.mxcsr = None;
@@ -196,6 +199,22 @@ impl GuestState {
 
     pub(super) const fn flags_mut(&mut self) -> &mut FlagState {
         &mut self.flags
+    }
+
+    pub(super) const fn stack_derived_mask(&self) -> u16 {
+        self.stack_derived
+    }
+
+    pub(super) fn seed_stack_derived(&mut self, mask: u16) {
+        self.stack_derived = mask | (1_u16 << 4);
+    }
+
+    pub(super) const fn is_stack_derived(&self, index: u8) -> bool {
+        self.stack_derived & (1_u16 << index) != 0
+    }
+
+    pub(super) fn mark_stack_derived(&mut self, index: u8) {
+        self.stack_derived |= 1_u16 << index;
     }
 
     pub(super) fn edge_flags(&self, block: &BlockBuilder<'_>) -> Option<FlagState> {
@@ -289,6 +308,21 @@ impl GuestState {
 
     pub(super) fn flush_rsp(&mut self, block: &mut BlockBuilder<'_>) -> Result<(), LiftError> {
         self.flush_mask(block, self.dirty & (1_u64 << StateSlot::Gpr(4).index()))
+    }
+
+    pub(super) fn set_empty_statepoint(
+        &mut self,
+        block: &mut BlockBuilder<'_>,
+        source: SourceId,
+    ) -> Result<(), LiftError> {
+        let flags = aarch64_ir::FlagRecovery::new(
+            RecoveryFlags::Native {
+                carry_inverted: false,
+            },
+            false,
+        );
+        block.set_statepoint(source, flags, core::iter::empty())?;
+        Ok(())
     }
 
     pub(super) fn set_statepoint(
@@ -551,6 +585,9 @@ impl GuestState {
         }
         self.gprs[index] = Some(value);
         self.gprs_mask |= sub_bit;
+        if view.index() != 4 {
+            self.stack_derived &= !sub_bit;
+        }
         self.write_state(block, StateSlot::Gpr(view.index()), value)
     }
 

@@ -199,6 +199,7 @@ macro_rules! instruction_classes {
         control_tuple { $($control_tuple:ident($control_kind:ty),)* }
         control { $first_control:ident, $($control:ident,)* }
         statepoints { $($statepoint:pat),* $(,)? }
+        fp_statepoints { $($fp_statepoint:pat),* $(,)? }
     ) => {
         #[derive(Copy, Clone, Debug, Eq, PartialEq)]
         pub(super) enum InstClass {
@@ -275,6 +276,23 @@ macro_rules! instruction_classes {
                 first = false;
                 output.push_str("Self::");
                 output.push_str(stringify!($statepoint));
+            )*
+            let _ = first;
+            output.push_str(
+                ")\n\
+                     }\n\n\
+                     #[must_use]\n\
+                     pub(crate) const fn requires_fp_statepoint(self) -> bool {\n\
+                         matches!(self, ",
+            );
+            let mut first = true;
+            $(
+                if !first {
+                    output.push_str(" | ");
+                }
+                first = false;
+                output.push_str("Self::");
+                output.push_str(stringify!($fp_statepoint));
             )*
             let _ = first;
             output.push_str(
@@ -552,6 +570,10 @@ instruction_classes! {
         Leave,
         Enter,
         WriteSegmentBase(_),
+        MmxFpToSigned(_),
+        MmxSignedToFp(_),
+    }
+    fp_statepoints {
         VectorFpBinary(_),
         VectorFpAddSub(_),
         VectorFpHorizontal(_),
@@ -570,8 +592,6 @@ instruction_classes! {
         VectorFpToSignedPair(_),
         VectorSignedToFp(_),
         VectorSignedToFpPair(_),
-        MmxFpToSigned(_),
-        MmxSignedToFp(_),
         VectorFpConvert(_),
         VectorFp16ToFp32,
         VectorFp32ToFp16,

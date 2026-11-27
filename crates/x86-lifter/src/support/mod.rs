@@ -55,30 +55,43 @@ pub fn classify_decode(mode: GuestMode, inst: &Instruction) -> DecodeInfo {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StatepointMode {
+    None,
+    Empty,
+    Full,
+}
+
 #[must_use]
 #[inline]
-pub(crate) fn requires_statepoint_with_class(
+pub(crate) fn statepoint_mode_with_class(
     inst: &Instruction,
     class: InstClass,
     has_static_trap: bool,
+    precise_faults: bool,
     deliver_pending_x87_exceptions: bool,
-) -> bool {
+) -> StatepointMode {
     if has_static_trap
         || (class.is_control() && !is_next_ip_branch(inst))
         || class.requires_statepoint()
+        || (precise_faults && class.requires_fp_statepoint())
         || (deliver_pending_x87_exceptions && delivers_pending_x87_with_class(inst, class))
     {
-        return true;
+        return StatepointMode::Full;
     }
     let count = inst.op_count();
     let mut index = 0;
     while index < count {
         if is_memory_operand(inst.op_kind(index)) {
-            return true;
+            return StatepointMode::Full;
         }
         index += 1;
     }
-    false
+    if class.requires_fp_statepoint() {
+        StatepointMode::Empty
+    } else {
+        StatepointMode::None
+    }
 }
 
 #[must_use]

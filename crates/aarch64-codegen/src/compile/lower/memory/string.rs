@@ -1081,13 +1081,11 @@ impl LowerCtx<'_, '_, '_> {
 
     fn emit_copy_loop(&mut self, copy: StringCopyLoop, backward: bool) -> Result<(), CompileError> {
         if !backward
-            && copy.size == ScalarSize::Byte
-            && copy.access.order() == MemoryOrder::Relaxed
             && copy.address_width == Width::X64
             && !self.scratch.checkpoint().is_empty()
             && self.vector_scratch.checkpoint().bits().count_ones() >= 2
         {
-            return self.emit_forward_byte_copy(copy);
+            return self.emit_forward_wide_copy(copy);
         }
 
         let loop_start = self.emitter.writer.pos();
@@ -1106,15 +1104,42 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
-    fn emit_forward_byte_copy(&mut self, copy: StringCopyLoop) -> Result<(), CompileError> {
+    fn emit_forward_wide_copy(&mut self, copy: StringCopyLoop) -> Result<(), CompileError> {
         const PAIR_BYTES: i64 = 32;
 
+        let elem_shift = i64::from(copy.size.shift());
+        let pair_shift = 5 - elem_shift;
+        let chunk_shift = 6 - elem_shift;
+        let pair_elems = PAIR_BYTES >> elem_shift;
+
+        let scratch_checkpoint = self.scratch.checkpoint();
         let vector_checkpoint = self.vector_scratch.checkpoint();
         let low = self.vector_scratch.take()?;
         let high = self.vector_scratch.take()?;
         let page_count = self.scratch.take()?;
 
-        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
+        let relaxed_elem_access = MemoryAccess::temporal(
+            copy.access.size(),
+            copy.access.alignment(),
+            MemoryOrder::Relaxed,
+            copy.access.fault(),
+            copy.access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        let relaxed_vec_access = MemoryAccess::temporal(
+            AccessSize::Vec256,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            copy.access.fault(),
+            copy.access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        let relaxed_copy = StringCopyLoop {
+            access: relaxed_elem_access,
+            ..copy
+        };
+
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), #pair_shift)?;
         let small = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
@@ -1134,8 +1159,12 @@ impl LowerCtx<'_, '_, '_> {
         let overlap = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
+        if copy.access.order() != MemoryOrder::Relaxed {
+            jit!(self.writer(); dmb 0xb_i64)?;
+        }
+
         let fast = self.writer().pos();
-        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 6_i64)?;
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), #chunk_shift)?;
         let short = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
@@ -1152,7 +1181,7 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer();
             sub X(page_count.index()), X(page_count.index()), X(copy.value.index());
             lsr X(page_count.index()), X(page_count.index()), 6_i64;
-            lsr X(copy.value.index()), X(copy.count.index()), 6_i64;
+            lsr X(copy.value.index()), X(copy.count.index()), #chunk_shift;
             sub X(page_count.index()), X(page_count.index()), X(copy.value.index());
             and X(page_count.index()), X(page_count.index()), X(page_count.index()), asr #63;
             add X(page_count.index()), X(copy.value.index()), X(page_count.index())
@@ -1161,8 +1190,8 @@ impl LowerCtx<'_, '_, '_> {
         jit!(self.writer(); cbz X(page_count.index()), 0_i64)?;
 
         let page_loop = self.writer().pos();
-        self.emit_vector_copy_pair(copy, low, high)?;
-        self.emit_vector_copy_pair(copy, low, high)?;
+        self.emit_vector_copy_pair(copy, relaxed_vec_access, pair_elems, low, high)?;
+        self.emit_vector_copy_pair(copy, relaxed_vec_access, pair_elems, low, high)?;
         jit!(self.writer(); sub X(page_count.index()), X(page_count.index()), 1_i64)?;
         let repeat_page = self.writer().pos();
         jit!(self.writer(); cbnz X(page_count.index()), 0_i64)?;
@@ -1181,37 +1210,49 @@ impl LowerCtx<'_, '_, '_> {
         let pair = self.writer().pos();
         patch_relocation(self.writer(), short, pair, BranchRelocKind::Cbz19)?;
         patch_relocation(self.writer(), page_tail, pair, BranchRelocKind::Cbz19)?;
-        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), 5_i64)?;
+        jit!(self.writer(); lsr X(copy.value.index()), X(copy.count.index()), #pair_shift)?;
         let tail = self.writer().pos();
         jit!(self.writer(); cbz X(copy.value.index()), 0_i64)?;
 
         let page32 = self.emit_copy_page_checks(copy, PAIR_BYTES)?;
-        self.emit_vector_copy_pair(copy, low, high)?;
+        self.emit_vector_copy_pair(copy, relaxed_vec_access, pair_elems, low, high)?;
         let repeat32 = self.writer().pos();
         jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
         let done32 = self.writer().pos();
         jit!(self.writer(); b 0_i64)?;
         patch_relocation(self.writer(), repeat32, fast, BranchRelocKind::Cbz19)?;
 
-        let scalar_once = self.writer().pos();
-        for branch in [tail, page32[0], page32[1]] {
-            patch_relocation(
-                self.writer(),
-                branch,
-                scalar_once,
-                if branch == tail {
-                    BranchRelocKind::Cbz19
-                } else {
-                    BranchRelocKind::Tbz14
-                },
-            )?;
-        }
-        self.emit_copy_element(copy, false)?;
+        let page_step = self.writer().pos();
+        patch_relocation(self.writer(), page32[0], page_step, BranchRelocKind::Tbz14)?;
+        patch_relocation(self.writer(), page32[1], page_step, BranchRelocKind::Tbz14)?;
+        self.emit_copy_element(relaxed_copy, false)?;
         let retry_fast = self.writer().pos();
         jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
-        let scalar_done = self.writer().pos();
+        let page_done = self.writer().pos();
         jit!(self.writer(); b 0_i64)?;
         patch_relocation(self.writer(), retry_fast, fast, BranchRelocKind::Cbz19)?;
+
+        let tail_loop = self.writer().pos();
+        patch_relocation(self.writer(), tail, tail_loop, BranchRelocKind::Cbz19)?;
+        self.emit_copy_element(relaxed_copy, false)?;
+        let repeat_tail = self.writer().pos();
+        jit!(self.writer(); cbnz X(copy.count.index()), 0_i64)?;
+        patch_relocation(
+            self.writer(),
+            repeat_tail,
+            tail_loop,
+            BranchRelocKind::Cbz19,
+        )?;
+
+        let fast_done = self.writer().pos();
+        patch_relocation(self.writer(), done64, fast_done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), done32, fast_done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), page_done, fast_done, BranchRelocKind::B26)?;
+        if copy.access.order() == MemoryOrder::AcqRel {
+            jit!(self.writer(); dmb 0xb_i64)?;
+        }
+        let fast_exit = self.writer().pos();
+        jit!(self.writer(); b 0_i64)?;
 
         let scalar_loop = self.writer().pos();
         patch_relocation(self.writer(), small, scalar_loop, BranchRelocKind::Cbz19)?;
@@ -1226,10 +1267,9 @@ impl LowerCtx<'_, '_, '_> {
             BranchRelocKind::Cbz19,
         )?;
         let done = self.writer().pos();
-        patch_relocation(self.writer(), done64, done, BranchRelocKind::B26)?;
-        patch_relocation(self.writer(), done32, done, BranchRelocKind::B26)?;
-        patch_relocation(self.writer(), scalar_done, done, BranchRelocKind::B26)?;
+        patch_relocation(self.writer(), fast_exit, done, BranchRelocKind::B26)?;
         self.vector_scratch.restore(vector_checkpoint);
+        self.scratch.restore(scratch_checkpoint);
         Ok(())
     }
 
@@ -1256,6 +1296,8 @@ impl LowerCtx<'_, '_, '_> {
     fn emit_vector_copy_pair(
         &mut self,
         copy: StringCopyLoop,
+        vec_access: MemoryAccess,
+        pair_elems: i64,
         low: VectorRegister,
         high: VectorRegister,
     ) -> Result<(), CompileError> {
@@ -1273,7 +1315,7 @@ impl LowerCtx<'_, '_, '_> {
         self.record_string_memory(
             load,
             MemoryAccessKind::Load,
-            copy.access,
+            vec_access,
             false,
             None,
             &progress,
@@ -1285,14 +1327,14 @@ impl LowerCtx<'_, '_, '_> {
         self.record_string_memory(
             store,
             MemoryAccessKind::Store,
-            copy.access,
+            vec_access,
             false,
             None,
             &progress,
         )?;
         jit!(self.writer();
             add X(copy.source.index()), X(copy.source.index()), BYTES;
-            sub X(copy.count.index()), X(copy.count.index()), BYTES
+            sub X(copy.count.index()), X(copy.count.index()), #pair_elems
         )?;
         Ok(())
     }

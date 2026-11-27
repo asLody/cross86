@@ -1,9 +1,10 @@
 use alloc::vec::Vec;
 
 use aarch64_ir::{
-    ArenaId, BitRange, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget, InstId,
-    IntegerSize, MemoryAccess, NzcvCondition, Opcode, ParityControl, SuperBlock, TerminatorKind,
-    Type, ValueDef, ValueId, VectorLane,
+    ArenaId, BitRange, BlockId, BranchCondition, BranchTarget, ElementSize, ExitTarget,
+    FpBinaryForm, FpBinaryKind, FpBinaryOp, FpFmaOp, FpSize, InstId, IntegerSize, MemoryAccess,
+    NzcvCondition, Opcode, ParityControl, SuperBlock, TerminatorKind, Type, ValueDef, ValueId,
+    VectorLane, VectorShuffle2Mask, VectorShuffleMask,
 };
 
 use super::CompileError;
@@ -540,6 +541,9 @@ const fn needs_operand_selection(opcode: Opcode) -> bool {
             | Opcode::ScalarToVector
             | Opcode::VectorBroadcast
             | Opcode::VectorInsertElement
+            | Opcode::VectorFpBinary
+            | Opcode::VectorFpFma
+            | Opcode::VectorFpFmaPair
             | Opcode::ZeroExtend
             | Opcode::SignExtend
             | Opcode::ByteSwap
@@ -673,6 +677,48 @@ fn visit_selected_inputs(
                 .ok_or(CompileError::InvalidInstruction(inst))?;
             selected(0, *base)?;
             selected(1, low_input(superblock, *input, bits)?)?;
+        }
+        Opcode::VectorFpBinary => {
+            let [lhs, rhs] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            let op = FpBinaryOp::decode(instruction.aux())
+                .ok_or(CompileError::InvalidInstruction(inst))?;
+            if op.form() == FpBinaryForm::Packed && op.kind() == FpBinaryKind::Mul {
+                let (sel_lhs, sel_rhs, _) =
+                    select_fp_broadcast_pair(superblock, *lhs, *rhs, op.size());
+                selected(0, sel_lhs)?;
+                selected(1, sel_rhs)?;
+            } else {
+                selected(0, *lhs)?;
+                selected(1, *rhs)?;
+            }
+        }
+        Opcode::VectorFpFma => {
+            let [lhs, rhs, addend] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            let op =
+                FpFmaOp::decode(instruction.aux()).ok_or(CompileError::InvalidInstruction(inst))?;
+            let (sel_lhs, sel_rhs, _) = select_fp_broadcast_pair(superblock, *lhs, *rhs, op.size());
+            selected(0, sel_lhs)?;
+            selected(1, sel_rhs)?;
+            selected(2, *addend)?;
+        }
+        Opcode::VectorFpFmaPair => {
+            let [ll, lr, la, ul, ur, ua] = operands else {
+                return Err(CompileError::InvalidInstruction(inst));
+            };
+            let op =
+                FpFmaOp::decode(instruction.aux()).ok_or(CompileError::InvalidInstruction(inst))?;
+            let (sel_ll, sel_lr, _) = select_fp_broadcast_pair(superblock, *ll, *lr, op.size());
+            let (sel_ul, sel_ur, _) = select_fp_broadcast_pair(superblock, *ul, *ur, op.size());
+            selected(0, sel_ll)?;
+            selected(1, sel_lr)?;
+            selected(2, *la)?;
+            selected(3, sel_ul)?;
+            selected(4, sel_ur)?;
+            selected(5, *ua)?;
         }
         Opcode::ZeroExtend | Opcode::SignExtend => {
             let [input] = operands else {
@@ -1677,6 +1723,92 @@ fn value_bits(superblock: &SuperBlock, value: ValueId) -> Result<u8, CompileErro
     ty.bit_width()
         .and_then(|bits| u8::try_from(bits).ok())
         .ok_or(CompileError::UnsupportedType(ty))
+}
+
+fn vector_broadcast_source(
+    superblock: &SuperBlock,
+    value: ValueId,
+    size: FpSize,
+) -> Option<(ValueId, u8)> {
+    let expected = match size {
+        FpSize::F32 => ElementSize::I32,
+        FpSize::F64 => ElementSize::I64,
+    };
+    let resolved = superblock.resolve_alias(value).unwrap_or(value);
+    let (inst, 0) = superblock.defining_instruction(resolved)? else {
+        return None;
+    };
+    let instruction = superblock.instruction(inst)?;
+    match instruction.opcode() {
+        Opcode::VectorShuffle => {
+            let mask = VectorShuffleMask::decode(instruction.aux())?;
+            if mask.element() != expected {
+                return None;
+            }
+            let lane = mask.lane(0)?;
+            if !(1..mask.lane_count()).all(|index| mask.lane(index) == Some(lane)) {
+                return None;
+            }
+            let [source] = superblock.operands(inst)? else {
+                return None;
+            };
+            Some((*source, lane))
+        }
+        Opcode::VectorBroadcastLane => {
+            let element = ElementSize::decode(instruction.aux())?;
+            if element != expected {
+                return None;
+            }
+            let [source] = superblock.operands(inst)? else {
+                return None;
+            };
+            Some((*source, 0))
+        }
+        Opcode::VectorShuffle2 => {
+            let mask = VectorShuffle2Mask::decode(instruction.aux())?;
+            if mask.element() != expected {
+                return None;
+            }
+            let [lhs, rhs] = superblock.operands(inst)? else {
+                return None;
+            };
+            let count = mask.lane_count();
+            let first = mask.lane(0)?;
+            let same_input = superblock.resolve_alias(*lhs) == superblock.resolve_alias(*rhs);
+            let (source, lane) = if first < count {
+                (*lhs, first)
+            } else {
+                (*rhs, first - count)
+            };
+            let matches_all = (1..count).all(|index| {
+                let Some(sel) = mask.lane(index) else {
+                    return false;
+                };
+                if same_input {
+                    (if sel < count { sel } else { sel - count }) == lane
+                } else {
+                    sel == first
+                }
+            });
+            matches_all.then_some((source, lane))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn select_fp_broadcast_pair(
+    superblock: &SuperBlock,
+    lhs: ValueId,
+    rhs: ValueId,
+    size: FpSize,
+) -> (ValueId, ValueId, Option<(bool, u8)>) {
+    if let Some((source, lane)) = vector_broadcast_source(superblock, rhs, size) {
+        return (lhs, source, Some((false, lane)));
+    }
+    if let Some((source, lane)) = vector_broadcast_source(superblock, lhs, size) {
+        return (source, rhs, Some((true, lane)));
+    }
+    (lhs, rhs, None)
 }
 
 #[cfg(test)]

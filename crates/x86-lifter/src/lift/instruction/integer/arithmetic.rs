@@ -1,4 +1,4 @@
-use aarch64_ir::{ConditionCode, FlagArithmetic, Type, ValueId};
+use aarch64_ir::{ConditionCode, FlagArithmetic, GuestMode, Type, ValueId};
 use iced_x86::{OpKind, Register};
 
 use crate::{
@@ -225,6 +225,33 @@ impl LiftCtx<'_, '_> {
             self.logic_flags(input, destination.ty())?;
             return Ok(());
         }
+        let ptr_ty = match self.mode {
+            GuestMode::X86 => Type::I32,
+            GuestMode::X86_64 => Type::I64,
+        };
+        let preserve_stack = if let Destination::Gpr(view) = dst
+            && view.ty() == ptr_ty
+            && self.state.is_stack_derived(view.index())
+        {
+            let imm = match self.inst.op_kind(1) {
+                OpKind::Immediate8 => Some(i64::from(self.inst.immediate8())),
+                OpKind::Immediate8to16 => Some(i64::from(self.inst.immediate8to16())),
+                OpKind::Immediate8to32 => Some(i64::from(self.inst.immediate8to32())),
+                OpKind::Immediate8to64 => Some(self.inst.immediate8to64()),
+                OpKind::Immediate16 => Some(i64::from(self.inst.immediate16())),
+                OpKind::Immediate32 => Some(i64::from(self.inst.immediate32())),
+                OpKind::Immediate32to64 => Some(self.inst.immediate32to64()),
+                OpKind::Immediate64 => Some(self.inst.immediate64() as i64),
+                _ => None,
+            };
+            match (op, imm) {
+                (BinarySem::Add | BinarySem::Sub, Some(_)) => true,
+                (BinarySem::And, Some(mask)) => (-4096..0).contains(&mask),
+                _ => false,
+            }
+        } else {
+            false
+        };
         let lhs = dst.read(self)?;
         let rhs = self.read_operand(1, dst.ty())?;
 
@@ -276,6 +303,9 @@ impl LiftCtx<'_, '_> {
                 } else {
                     let value = self.binary_flags(op, lhs, rhs, dst.ty())?;
                     dst.write(self, value)?;
+                    if preserve_stack && let Destination::Gpr(view) = dst {
+                        self.state.mark_stack_derived(view.index());
+                    }
                 }
             }
             BinarySem::And | BinarySem::Or | BinarySem::Xor => {
@@ -293,6 +323,9 @@ impl LiftCtx<'_, '_> {
                     _ => unreachable!("logic family was checked before lifting"),
                 };
                 dst.write(self, value)?;
+                if preserve_stack && let Destination::Gpr(view) = dst {
+                    self.state.mark_stack_derived(view.index());
+                }
                 self.logic_flags(value, dst.ty())?;
             }
             BinarySem::Cmp => {

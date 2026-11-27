@@ -264,6 +264,7 @@ pub(super) struct Emitter<'a, 'code> {
     point: EmissionPoint,
     allocation_mode: AllocationMode,
     last_source: Option<aarch64_ir::SourceId>,
+    store_barrier_clean: bool,
 }
 
 impl<'a, 'code> Emitter<'a, 'code> {
@@ -288,6 +289,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             point: EmissionPoint::None,
             allocation_mode,
             last_source: None,
+            store_barrier_clean: false,
         }
     }
 
@@ -370,6 +372,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
 
     fn enter_block(&mut self, block: BlockId) {
         self.point = EmissionPoint::Block(block);
+        self.store_barrier_clean = false;
     }
 
     fn enter_instruction(&mut self, position: usize, inst: InstId) {
@@ -653,6 +656,9 @@ fn emit_block_instructions<B: StateBindings>(
                     && next_instruction.source() == instruction.source()
             });
         if !grouped {
+            if !preserves_store_barrier(instruction.opcode()) {
+                emitter.store_barrier_clean = false;
+            }
             emit_instruction(
                 emitter,
                 bindings,
@@ -686,6 +692,53 @@ fn emit_block_instructions<B: StateBindings>(
     }
     debug_assert!(nzcv.is_none());
     Ok(())
+}
+
+const fn preserves_store_barrier(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Nop
+            | Opcode::Immediate
+            | Opcode::ReadState
+            | Opcode::WriteState
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::And
+            | Opcode::AndNot
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::ShiftLeft
+            | Opcode::ShiftRight
+            | Opcode::ShiftRightSigned
+            | Opcode::ZeroExtend
+            | Opcode::SignExtend
+            | Opcode::VectorZero
+            | Opcode::VectorBroadcast
+            | Opcode::VectorBroadcastLane
+            | Opcode::ScalarToVector
+            | Opcode::VectorMoveScalar
+            | Opcode::VectorShuffle
+            | Opcode::VectorShuffle2
+            | Opcode::VectorBlend
+            | Opcode::VectorSelect
+            | Opcode::VectorBinary
+            | Opcode::VectorUnary
+            | Opcode::VectorFpBinary
+            | Opcode::VectorFpFma
+            | Opcode::VectorFpFmaPair
+            | Opcode::ScalarFpFma
+            | Opcode::VectorFpSqrt
+            | Opcode::ScalarFpSqrt
+            | Opcode::VectorFpRound
+            | Opcode::ScalarFpRound
+            | Opcode::VectorSignedToFp
+            | Opcode::ScalarSignedToFp
+            | Opcode::VectorFpToSigned
+            | Opcode::ScalarFpToSigned
+            | Opcode::ScalarFpConvert
+            | Opcode::StoreMem
+            | Opcode::StoreMemPair
+    )
 }
 
 #[inline(never)]

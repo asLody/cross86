@@ -204,42 +204,13 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish_vector(dst, spill);
         }
         if mask.element() == ElementSize::I32 {
-            let lanes = (mask.lane(0), mask.lane(1), mask.lane(2), mask.lane(3));
-            let duplicated = match lanes {
-                (Some(0), Some(0), Some(2), Some(2)) => {
-                    jit!(self.writer();
-                        trn1 V(dst.index()).s4, V(input.index()).s4, V(input.index()).s4
-                    )?;
-                    true
-                }
-                (Some(1), Some(1), Some(3), Some(3)) => {
-                    jit!(self.writer();
-                        trn2 V(dst.index()).s4, V(input.index()).s4, V(input.index()).s4
-                    )?;
-                    true
-                }
-                _ => false,
-            };
-            if duplicated {
-                return self.finish_vector(dst, spill);
-            }
-        }
-        if mask.element() == ElementSize::I32
-            && mask.lane(0) == Some(2)
-            && mask.lane(1) == Some(3)
-            && mask.lane(2) == Some(0)
-            && mask.lane(3) == Some(0)
-        {
-            let fill = if dst == input {
-                self.vector_scratch.take()?
-            } else {
-                dst
-            };
-            jit!(self.writer();
-                dup V(fill.index()).s4, V(input.index()).s4[0];
-                ext V(dst.index()).b16, V(input.index()).b16, V(fill.index()).b16, 8
-            )?;
-            return self.finish_vector(dst, spill);
+            let target = [
+                mask.lane(0).unwrap_or_else(|| unreachable!()),
+                mask.lane(1).unwrap_or_else(|| unreachable!()),
+                mask.lane(2).unwrap_or_else(|| unreachable!()),
+                mask.lane(3).unwrap_or_else(|| unreachable!()),
+            ];
+            return self.shuffle_i32_vector(target, input, dst, spill);
         }
 
         if mask.element() == ElementSize::I16 {
@@ -331,6 +302,202 @@ impl LowerCtx<'_, '_, '_> {
         self.finish_vector(dst, spill)
     }
 
+    fn shuffle_i32_vector(
+        &mut self,
+        target: [u8; 4],
+        input: crate::VectorRegister,
+        dst: crate::VectorRegister,
+        spill: Option<crate::compile::allocation::SpillSlot>,
+    ) -> Result<(), CompileError> {
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        enum I32Base {
+            Id,
+            Ext4,
+            Ext8,
+            Ext12,
+            Rev64,
+            Trn1,
+            Trn2,
+            Uzp1,
+            Uzp2,
+            Zip1,
+            Zip2,
+            Dup(u8),
+            Rev64Ext8,
+        }
+
+        const BASES: [(I32Base, [u8; 4], u8); 16] = [
+            (I32Base::Id, [0, 1, 2, 3], 0),
+            (I32Base::Ext4, [1, 2, 3, 0], 1),
+            (I32Base::Ext8, [2, 3, 0, 1], 1),
+            (I32Base::Ext12, [3, 0, 1, 2], 1),
+            (I32Base::Rev64, [1, 0, 3, 2], 1),
+            (I32Base::Trn1, [0, 0, 2, 2], 1),
+            (I32Base::Trn2, [1, 1, 3, 3], 1),
+            (I32Base::Uzp1, [0, 2, 0, 2], 1),
+            (I32Base::Uzp2, [1, 3, 1, 3], 1),
+            (I32Base::Zip1, [0, 0, 1, 1], 1),
+            (I32Base::Zip2, [2, 2, 3, 3], 1),
+            (I32Base::Dup(0), [0, 0, 0, 0], 1),
+            (I32Base::Dup(1), [1, 1, 1, 1], 1),
+            (I32Base::Dup(2), [2, 2, 2, 2], 1),
+            (I32Base::Dup(3), [3, 3, 3, 3], 1),
+            (I32Base::Rev64Ext8, [3, 2, 1, 0], 2),
+        ];
+
+        fn plan_in_place_fixups(mut current: [u8; 4], target: [u8; 4]) -> Option<([Option<(u8, u8)>; 4], u8)> {
+            let mut ops = [None; 4];
+            let mut count = 0_u8;
+            let mut pending = 0_u8;
+            for lane in 0..4 {
+                if current[lane] != target[lane] {
+                    pending |= 1 << lane;
+                }
+            }
+            while pending != 0 {
+                let mut progressed = false;
+                for lane in 0..4 {
+                    if pending & (1 << lane) == 0 {
+                        continue;
+                    }
+                    let needed = target[lane];
+                    let Some(src_lane) = (0..4).find(|&s| current[s] == needed) else {
+                        return None;
+                    };
+                    let safe = (0..4).all(|other| {
+                        other == lane
+                            || pending & (1 << other) == 0
+                            || target[other] != current[lane]
+                            || (0..4).any(|alt| alt != lane && current[alt] == current[lane])
+                    });
+                    if safe {
+                        ops[count as usize] = Some((lane as u8, src_lane as u8));
+                        count += 1;
+                        current[lane] = needed;
+                        pending &= !(1 << lane);
+                        progressed = true;
+                        break;
+                    }
+                }
+                if !progressed {
+                    return None;
+                }
+            }
+            Some((ops, count))
+        }
+
+        let aliased = dst == input;
+        let mut best_cost = u8::MAX;
+        let mut best_base = I32Base::Id;
+        let mut best_lanes = [0, 1, 2, 3];
+        let mut best_self_ops: Option<([Option<(u8, u8)>; 4], u8)> = None;
+
+        for (base, lanes, base_insts) in BASES {
+            let diffs = (0..4).filter(|&i| lanes[i] != target[i]).count() as u8;
+            let init_cost = if base == I32Base::Id && !aliased {
+                1
+            } else {
+                base_insts
+            };
+            if diffs == 0 {
+                if init_cost < best_cost {
+                    best_cost = init_cost;
+                    best_base = base;
+                    best_lanes = lanes;
+                    best_self_ops = Some(([None; 4], 0));
+                }
+                continue;
+            }
+            if let Some((ops, op_count)) = plan_in_place_fixups(lanes, target) {
+                let cost = init_cost + op_count;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_base = base;
+                    best_lanes = lanes;
+                    best_self_ops = Some((ops, op_count));
+                }
+            }
+            let copy_cost = if aliased { 1 } else { 0 };
+            let cost = init_cost + copy_cost + diffs;
+            if cost < best_cost {
+                best_cost = cost;
+                best_base = base;
+                best_lanes = lanes;
+                best_self_ops = None;
+            }
+        }
+
+        let source = if aliased && best_self_ops.is_none() {
+            let saved = self.vector_scratch.take()?;
+            emit_move(self.writer(), saved, input)?;
+            saved
+        } else {
+            input
+        };
+
+        match best_base {
+            I32Base::Id => {
+                if dst != source {
+                    emit_move(self.writer(), dst, source)?;
+                }
+            }
+            I32Base::Ext4 => jit!(self.writer();
+                ext V(dst.index()).b16, V(source.index()).b16, V(source.index()).b16, 4
+            )?,
+            I32Base::Ext8 => jit!(self.writer();
+                ext V(dst.index()).b16, V(source.index()).b16, V(source.index()).b16, 8
+            )?,
+            I32Base::Ext12 => jit!(self.writer();
+                ext V(dst.index()).b16, V(source.index()).b16, V(source.index()).b16, 12
+            )?,
+            I32Base::Rev64 => jit!(self.writer();
+                rev64 V(dst.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Trn1 => jit!(self.writer();
+                trn1 V(dst.index()).s4, V(source.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Trn2 => jit!(self.writer();
+                trn2 V(dst.index()).s4, V(source.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Uzp1 => jit!(self.writer();
+                uzp1 V(dst.index()).s4, V(source.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Uzp2 => jit!(self.writer();
+                uzp2 V(dst.index()).s4, V(source.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Zip1 => jit!(self.writer();
+                zip1 V(dst.index()).s4, V(source.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Zip2 => jit!(self.writer();
+                zip2 V(dst.index()).s4, V(source.index()).s4, V(source.index()).s4
+            )?,
+            I32Base::Dup(lane) => jit!(self.writer();
+                dup V(dst.index()).s4, V(source.index()).s4[lane]
+            )?,
+            I32Base::Rev64Ext8 => jit!(self.writer();
+                rev64 V(dst.index()).s4, V(source.index()).s4;
+                ext V(dst.index()).b16, V(dst.index()).b16, V(dst.index()).b16, 8
+            )?,
+        }
+
+        if let Some((ops, count)) = best_self_ops {
+            for &(dest_lane, src_lane) in ops[..count as usize].iter().flatten() {
+                jit!(self.writer();
+                    ins V(dst.index()).s4[dest_lane], V(dst.index()).s4[src_lane]
+                )?;
+            }
+        } else {
+            for lane in 0..4 {
+                if best_lanes[lane] != target[lane] {
+                    jit!(self.writer();
+                        ins V(dst.index()).s4[lane as u8], V(source.index()).s4[target[lane]]
+                    )?;
+                }
+            }
+        }
+        self.finish_vector(dst, spill)
+    }
+
     pub(in crate::compile::lower) fn vector_shuffle2(
         &mut self,
         result: ValueId,
@@ -360,9 +527,7 @@ impl LowerCtx<'_, '_, '_> {
         if lhs == rhs {
             let mask = VectorShuffleMask::new(mask.element(), selectors)
                 .unwrap_or_else(|| unreachable!("normalized selectors fit one input"));
-            if mask.is_reverse() {
-                return self.shuffle_vector(mask, lhs, dst, spill);
-            }
+            return self.shuffle_vector(mask, lhs, dst, spill);
         }
 
         if selectors
@@ -397,6 +562,18 @@ impl LowerCtx<'_, '_, '_> {
                 [1, 3] => jit!(self.writer();
                     zip2 V(dst.index()).d2, V(lhs.index()).d2, V(rhs.index()).d2
                 )?,
+                [2, 0] => jit!(self.writer();
+                    zip1 V(dst.index()).d2, V(rhs.index()).d2, V(lhs.index()).d2
+                )?,
+                [3, 1] => jit!(self.writer();
+                    zip2 V(dst.index()).d2, V(rhs.index()).d2, V(lhs.index()).d2
+                )?,
+                [1, 2] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(lhs.index()).b16, V(rhs.index()).b16, 8
+                )?,
+                [3, 0] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(rhs.index()).b16, V(lhs.index()).b16, 8
+                )?,
                 _ => return self.shuffle_lanes(mask, selectors, lhs, rhs, dst, spill),
             }
             return self.finish_vector(dst, spill);
@@ -410,16 +587,109 @@ impl LowerCtx<'_, '_, '_> {
                 [2, 3, 6, 7] => jit!(self.writer();
                     zip2 V(dst.index()).d2, V(lhs.index()).d2, V(rhs.index()).d2
                 )?,
+                [4, 5, 0, 1] => jit!(self.writer();
+                    zip1 V(dst.index()).d2, V(rhs.index()).d2, V(lhs.index()).d2
+                )?,
+                [6, 7, 2, 3] => jit!(self.writer();
+                    zip2 V(dst.index()).d2, V(rhs.index()).d2, V(lhs.index()).d2
+                )?,
                 [2, 3, 4, 5] => jit!(self.writer();
                     ext V(dst.index()).b16, V(lhs.index()).b16, V(rhs.index()).b16, 8
                 )?,
+                [6, 7, 0, 1] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(rhs.index()).b16, V(lhs.index()).b16, 8
+                )?,
+                [1, 2, 3, 4] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(lhs.index()).b16, V(rhs.index()).b16, 4
+                )?,
+                [3, 4, 5, 6] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(lhs.index()).b16, V(rhs.index()).b16, 12
+                )?,
+                [5, 6, 7, 0] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(rhs.index()).b16, V(lhs.index()).b16, 4
+                )?,
+                [7, 0, 1, 2] => jit!(self.writer();
+                    ext V(dst.index()).b16, V(rhs.index()).b16, V(lhs.index()).b16, 12
+                )?,
+                [0, 4, 1, 5] => jit!(self.writer();
+                    zip1 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4
+                )?,
+                [2, 6, 3, 7] => jit!(self.writer();
+                    zip2 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4
+                )?,
+                [4, 0, 5, 1] => jit!(self.writer();
+                    zip1 V(dst.index()).s4, V(rhs.index()).s4, V(lhs.index()).s4
+                )?,
+                [6, 2, 7, 3] => jit!(self.writer();
+                    zip2 V(dst.index()).s4, V(rhs.index()).s4, V(lhs.index()).s4
+                )?,
+                [0, 2, 4, 6] => jit!(self.writer();
+                    uzp1 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4
+                )?,
+                [1, 3, 5, 7] => jit!(self.writer();
+                    uzp2 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4
+                )?,
+                [4, 6, 0, 2] => jit!(self.writer();
+                    uzp1 V(dst.index()).s4, V(rhs.index()).s4, V(lhs.index()).s4
+                )?,
+                [5, 7, 1, 3] => jit!(self.writer();
+                    uzp2 V(dst.index()).s4, V(rhs.index()).s4, V(lhs.index()).s4
+                )?,
+                [0, 4, 2, 6] => jit!(self.writer();
+                    trn1 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4
+                )?,
+                [1, 5, 3, 7] => jit!(self.writer();
+                    trn2 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4
+                )?,
+                [4, 0, 6, 2] => jit!(self.writer();
+                    trn1 V(dst.index()).s4, V(rhs.index()).s4, V(lhs.index()).s4
+                )?,
+                [5, 1, 7, 3] => jit!(self.writer();
+                    trn2 V(dst.index()).s4, V(rhs.index()).s4, V(lhs.index()).s4
+                )?,
+                [0, 0, 4, 4] => jit!(self.writer();
+                    uzp1 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4;
+                    trn1 V(dst.index()).s4, V(dst.index()).s4, V(dst.index()).s4
+                )?,
+                [1, 1, 5, 5] => jit!(self.writer();
+                    uzp2 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4;
+                    trn1 V(dst.index()).s4, V(dst.index()).s4, V(dst.index()).s4
+                )?,
+                [2, 2, 6, 6] => jit!(self.writer();
+                    uzp1 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4;
+                    trn2 V(dst.index()).s4, V(dst.index()).s4, V(dst.index()).s4
+                )?,
+                [3, 3, 7, 7] => jit!(self.writer();
+                    uzp2 V(dst.index()).s4, V(lhs.index()).s4, V(rhs.index()).s4;
+                    trn2 V(dst.index()).s4, V(dst.index()).s4, V(dst.index()).s4
+                )?,
                 [0, 1, 6, 7] => {
-                    if dst != lhs {
-                        emit_move(self.writer(), dst, lhs)?;
+                    if dst == rhs {
+                        jit!(self.writer();
+                            ins V(dst.index()).d2[0], V(lhs.index()).d2[0]
+                        )?;
+                    } else {
+                        if dst != lhs {
+                            emit_move(self.writer(), dst, lhs)?;
+                        }
+                        jit!(self.writer();
+                            ins V(dst.index()).d2[1], V(rhs.index()).d2[1]
+                        )?;
                     }
-                    jit!(self.writer();
-                        ins V(dst.index()).d2[1], V(rhs.index()).d2[1]
-                    )?;
+                }
+                [4, 5, 2, 3] => {
+                    if dst == lhs {
+                        jit!(self.writer();
+                            ins V(dst.index()).d2[0], V(rhs.index()).d2[0]
+                        )?;
+                    } else {
+                        if dst != rhs {
+                            emit_move(self.writer(), dst, rhs)?;
+                        }
+                        jit!(self.writer();
+                            ins V(dst.index()).d2[1], V(lhs.index()).d2[1]
+                        )?;
+                    }
                 }
                 _ => return self.shuffle_lanes(mask, selectors, lhs, rhs, dst, spill),
             }
