@@ -222,11 +222,15 @@ fn handle_nt_query_virtual_memory(context: &mut GuestContext) -> bool {
         return false;
     }
 
+    let Some(next_rip) = decode_syscall_next_rip(context.rip) else {
+        return false;
+    };
+
     let (cached, generation) = QUERY_CACHE.read().find(process, address);
     if let Some(info) = cached {
         if write_query_result_with(information, return_size, &info, ntdll::write_memory_raw) {
             log_query_event(b"vq_hit", context, &[address, information]);
-            finish_syscall(context, STATUS_SUCCESS);
+            finish_syscall(context, STATUS_SUCCESS, next_rip);
             return true;
         }
         log_query_event(b"vq_write_fail", context, &[address, information]);
@@ -256,7 +260,7 @@ fn handle_nt_query_virtual_memory(context: &mut GuestContext) -> bool {
         );
     }
     log_query_event(b"vq_slow", context, &[address, status as u32 as u64]);
-    finish_syscall(context, status);
+    finish_syscall(context, status, next_rip);
     true
 }
 
@@ -266,6 +270,9 @@ fn handle_nt_query_performance_counter(context: &mut GuestContext) -> bool {
     if counter_ptr == 0 {
         return false;
     }
+    let Some(next_rip) = decode_syscall_next_rip(context.rip) else {
+        return false;
+    };
     let mut counter = 0_i64;
     let mut frequency = 0_i64;
     let frequency_out = if frequency_ptr != 0 {
@@ -284,13 +291,16 @@ fn handle_nt_query_performance_counter(context: &mut GuestContext) -> bool {
     ) {
         return false;
     }
-    finish_syscall(context, status);
+    finish_syscall(context, status, next_rip);
     true
 }
 
 fn handle_nt_yield_execution(context: &mut GuestContext) -> bool {
+    let Some(next_rip) = decode_syscall_next_rip(context.rip) else {
+        return false;
+    };
     let status = ntdll::yield_execution_raw();
-    finish_syscall(context, status);
+    finish_syscall(context, status, next_rip);
     true
 }
 
@@ -372,11 +382,55 @@ fn bytes_for_info(info: &MemoryBasicInformation) -> [u8; MEMORY_BASIC_INFORMATIO
     bytes
 }
 
-fn finish_syscall(context: &mut GuestContext, status: i32) {
-    let next_rip = context.rip.wrapping_add(2);
+fn decode_syscall_next_rip(rip: u64) -> Option<u64> {
+    let mut bytes = [0_u8; 15];
+    let page_rem = (0x1000 - (rip & 0xfff)) as usize;
+    let first_len = page_rem.min(bytes.len());
+    let len = if ntdll::read_memory(rip, &mut bytes).is_ok() {
+        bytes.len()
+    } else if first_len >= 2 && ntdll::read_memory(rip, &mut bytes[..first_len]).is_ok() {
+        first_len
+    } else {
+        return None;
+    };
+    let insn_len = decode_syscall_instruction_len(&bytes[..len])?;
+    Some(rip.wrapping_add(insn_len as u64))
+}
+
+fn decode_syscall_instruction_len(bytes: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    while index < bytes.len()
+        && matches!(
+            bytes[index],
+            0x26 | 0x2e
+                | 0x36
+                | 0x3e
+                | 0x40..=0x4f
+                | 0x64
+                | 0x65
+                | 0x66
+                | 0x67
+                | 0xf0
+                | 0xf2
+                | 0xf3
+        )
+    {
+        index += 1;
+    }
+    let tail = bytes.get(index..)?;
+    if tail.starts_with(&[0x0f, 0x05]) || tail.starts_with(&[0xcd, 0x2e]) {
+        let len = index + 2;
+        (len <= 15).then_some(len)
+    } else {
+        None
+    }
+}
+
+fn finish_syscall(context: &mut GuestContext, status: i32, next_rip: u64) {
+    // For `SYSCALL`, x86-lifter's `prepare_syscall` already wrote `next_ip` to
+    // RCX and RFLAGS to R11 before exiting the block. For `INT 2Eh`, neither
+    // RCX nor R11 is modified by the instruction itself.
     context.gpr[Gpr::Rax.index()] = u64::from(status as u32);
-    context.gpr[Gpr::Rcx.index()] = next_rip;
-    context.gpr[Gpr::R11.index()] = context.reconstruct_rflags();
     context.rip = next_rip;
 }
 
@@ -417,18 +471,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finish_syscall_advances_rip_past_syscall_instead_of_jumping_to_rcx() {
-        let mut context = GuestContext::default();
-        context.rip = 0x0000_0000_61cd_a624;
-        context.gpr[Gpr::Rcx.index()] = u64::MAX; // NtCurrentProcess()
-        context.gpr[Gpr::R10.index()] = u64::MAX;
-        context.set_rflags(0x246);
+    fn decodes_syscall_and_int2e_lengths_including_prefixes() {
+        assert_eq!(decode_syscall_instruction_len(&[0x0f, 0x05]), Some(2));
+        assert_eq!(decode_syscall_instruction_len(&[0x48, 0x0f, 0x05]), Some(3));
+        assert_eq!(
+            decode_syscall_instruction_len(&[0x66, 0x48, 0x0f, 0x05]),
+            Some(4)
+        );
+        assert_eq!(decode_syscall_instruction_len(&[0xcd, 0x2e]), Some(2));
+        assert_eq!(decode_syscall_instruction_len(&[0xcd, 0x2c]), None);
+        assert_eq!(decode_syscall_instruction_len(&[0x90, 0x90]), None);
+    }
 
-        finish_syscall(&mut context, STATUS_SUCCESS);
+    #[test]
+    fn finish_syscall_uses_decoded_next_rip_and_preserves_int2e_rcx() {
+        let mut context = GuestContext::default();
+        context.gpr[Gpr::Rcx.index()] = u64::MAX; // NtCurrentProcess() on INT 2Eh
+        context.gpr[Gpr::R10.index()] = u64::MAX;
+        context.gpr[Gpr::R11.index()] = 0x1234;
+        context.rip = 0x0000_0000_61cd_a624;
+
+        let Some(int2e_len) = decode_syscall_instruction_len(&[0xcd, 0x2e]) else {
+            panic!("expected valid INT 2Eh encoding");
+        };
+        let next_rip = context.rip.wrapping_add(int2e_len as u64);
+        finish_syscall(&mut context, STATUS_SUCCESS, next_rip);
 
         assert_eq!(context.rip, 0x0000_0000_61cd_a626);
         assert_eq!(context.gpr[Gpr::Rax.index()], 0);
-        assert_eq!(context.gpr[Gpr::Rcx.index()], 0x0000_0000_61cd_a626);
+        assert_eq!(context.gpr[Gpr::Rcx.index()], u64::MAX);
+        assert_eq!(context.gpr[Gpr::R11.index()], 0x1234);
+
+        // Prefixed `48 0f 05` SYSCALL advances by 3 bytes without clobbering
+        // the next_ip/RFLAGS already written by x86-lifter.
+        context.rip = 0x0000_0000_61cd_b000;
+        context.gpr[Gpr::Rcx.index()] = 0x0000_0000_61cd_b003;
+        context.gpr[Gpr::R11.index()] = 0x246;
+        let Some(prefixed_len) = decode_syscall_instruction_len(&[0x48, 0x0f, 0x05]) else {
+            panic!("expected valid prefixed SYSCALL encoding");
+        };
+        let prefixed_next = context.rip.wrapping_add(prefixed_len as u64);
+        finish_syscall(&mut context, STATUS_SUCCESS, prefixed_next);
+
+        assert_eq!(context.rip, 0x0000_0000_61cd_b003);
+        assert_eq!(context.gpr[Gpr::Rcx.index()], 0x0000_0000_61cd_b003);
         assert_eq!(context.gpr[Gpr::R11.index()], 0x246);
     }
 
