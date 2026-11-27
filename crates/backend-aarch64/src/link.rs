@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use hashbrown::{HashMap, HashSet};
@@ -10,15 +10,56 @@ use runtime::code::{
 use runtime::execution::{ExitTag, LinkExit};
 use runtime::sync::ParkingMutex;
 
-const OVERFLOW_DELTA: i32 = i32::MIN;
-const INLINE_EMPTY: u32 = u32::MAX;
+const EXIT_OVERFLOW_DELTA: i32 = i32::MIN;
+const SITE_WORD_MASK: u32 = 0x00ff_ffff;
+const SITE_WORD_OVERFLOW: u32 = 0x00ff_ffff;
+const VENEER_WORD_MIN: i32 = -(1 << 23) + 1;
+const VENEER_WORD_MAX: i32 = (1 << 23) - 1;
+const VENEER_WORD_OVERFLOW: i32 = -(1 << 23);
+const SITE_FLAG_LINKED: u8 = 1 << 0;
+const SITE_FLAG_VIA_VENEER: u8 = 1 << 1;
+const UNIT_RETIRED_BIT: u32 = 1 << 31;
+const UNIT_COUNT_MASK: u32 = !UNIT_RETIRED_BIT;
+const SITE_PAGE_SHIFT: u32 = 12;
+const ARENA_CHUNK_SHIFT: usize = 12;
+const ARENA_CHUNK_LEN: usize = 1 << ARENA_CHUNK_SHIFT;
+const ARENA_CHUNK_MASK: usize = ARENA_CHUNK_LEN - 1;
+const INLINE_EMPTY_U32: u32 = u32::MAX;
 const SMALL_SET_MAX: usize = 24;
 
 #[inline]
-fn encode_delta(base: u64, value: u64) -> Option<i32> {
+fn encode_exit_delta(base: u64, value: u64) -> Option<i32> {
     let delta = value.wrapping_sub(base) as i64;
-    if delta > i64::from(OVERFLOW_DELTA) && delta <= i64::from(i32::MAX) {
+    if delta > i64::from(EXIT_OVERFLOW_DELTA) && delta <= i64::from(i32::MAX) {
         Some(delta as i32)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn encode_site_word(block: HostAddr, site_addr: u64) -> Option<u32> {
+    let diff = site_addr.checked_sub(block.get())?;
+    if diff & 3 != 0 {
+        return None;
+    }
+    let words = diff >> 2;
+    if words < u64::from(SITE_WORD_OVERFLOW) {
+        Some(words as u32)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn encode_veneer_word_delta(site_addr: u64, veneer_addr: u64) -> Option<i32> {
+    let diff = i128::from(veneer_addr) - i128::from(site_addr);
+    if diff & 3 != 0 {
+        return None;
+    }
+    let words = diff >> 2;
+    if (i128::from(VENEER_WORD_MIN)..=i128::from(VENEER_WORD_MAX)).contains(&words) {
+        Some(words as i32)
     } else {
         None
     }
@@ -35,134 +76,406 @@ pub(crate) struct PendingLink {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct LinkSite {
+struct CompactLinkSite {
     target_rip: u64,
-    linked_target: Option<NonZeroU64>,
-    fallback_word: u32,
-    veneer_delta: i32,
     exit_delta: i32,
+    fallback_word: u32,
+    packed_lo: u32,
+    packed_hi: u16,
     exit_tag: ExitTag,
-    retired: bool,
+    flags: u8,
 }
 
-const _: () = assert!(core::mem::size_of::<LinkSite>() == 32);
+const _: () = assert!(core::mem::size_of::<CompactLinkSite>() == 24);
 
-impl LinkSite {
+impl CompactLinkSite {
     #[inline]
-    fn target(self) -> Option<HostAddr> {
-        self.linked_target.map(|target| HostAddr::new(target.get()))
-    }
-
-    #[inline]
-    fn veneer_addr(self, site_addr: HostAddr, overflow: &HashMap<HostAddr, HostAddr>) -> HostAddr {
-        if self.veneer_delta == OVERFLOW_DELTA {
-            *overflow
-                .get(&site_addr)
-                .unwrap_or_else(|| unreachable!("missing veneer overflow entry"))
-        } else {
-            HostAddr::new(
-                site_addr
-                    .get()
-                    .wrapping_add(i64::from(self.veneer_delta) as u64),
-            )
+    fn new(
+        target_rip: u64,
+        exit_delta: i32,
+        fallback_word: u32,
+        site_word: u32,
+        veneer_word_delta: i32,
+        exit_tag: ExitTag,
+    ) -> Self {
+        let veneer_bits = veneer_word_delta as u32;
+        Self {
+            target_rip,
+            exit_delta,
+            fallback_word,
+            packed_lo: (site_word & SITE_WORD_MASK) | ((veneer_bits & 0xff) << 24),
+            packed_hi: ((veneer_bits >> 8) & 0xffff) as u16,
+            exit_tag,
+            flags: 0,
         }
     }
 
     #[inline]
-    fn exit_rip(self, site_addr: HostAddr, overflow: &HashMap<HostAddr, u64>) -> u64 {
-        if self.exit_delta == OVERFLOW_DELTA {
+    const fn site_word(self) -> u32 {
+        self.packed_lo & SITE_WORD_MASK
+    }
+
+    #[inline]
+    const fn veneer_word_delta(self) -> i32 {
+        let raw24 = (self.packed_lo >> 24) | ((self.packed_hi as u32) << 8);
+        ((raw24 << 8) as i32) >> 8
+    }
+
+    #[inline]
+    const fn is_linked(self) -> bool {
+        (self.flags & SITE_FLAG_LINKED) != 0
+    }
+
+    #[inline]
+    const fn via_veneer(self) -> bool {
+        (self.flags & SITE_FLAG_VIA_VENEER) != 0
+    }
+
+    #[inline]
+    fn site_addr(
+        self,
+        block: HostAddr,
+        site_idx: u32,
+        overflow: &HashMap<u32, HostAddr>,
+    ) -> HostAddr {
+        let word = self.site_word();
+        if word == SITE_WORD_OVERFLOW {
             *overflow
-                .get(&site_addr)
+                .get(&site_idx)
+                .unwrap_or_else(|| unreachable!("missing site address overflow entry"))
+        } else {
+            HostAddr::new(block.get().wrapping_add(u64::from(word) << 2))
+        }
+    }
+
+    #[inline]
+    fn veneer_addr(
+        self,
+        site_addr: HostAddr,
+        site_idx: u32,
+        overflow: &HashMap<u32, HostAddr>,
+    ) -> HostAddr {
+        let delta = self.veneer_word_delta();
+        if delta == VENEER_WORD_OVERFLOW {
+            *overflow
+                .get(&site_idx)
+                .unwrap_or_else(|| unreachable!("missing veneer overflow entry"))
+        } else {
+            HostAddr::new(site_addr.get().wrapping_add((i64::from(delta) << 2) as u64))
+        }
+    }
+
+    #[inline]
+    fn exit_rip(self, site_idx: u32, overflow: &HashMap<u32, u64>) -> u64 {
+        if self.exit_delta == EXIT_OVERFLOW_DELTA {
+            *overflow
+                .get(&site_idx)
                 .unwrap_or_else(|| unreachable!("missing exit overflow entry"))
         } else {
             self.target_rip
                 .wrapping_add(i64::from(self.exit_delta) as u64)
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct UnitLinkRecord {
+    block: HostAddr,
+    site_start: u32,
+    count_and_retired: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UnitLinkRecord>() == 16);
+
+impl UnitLinkRecord {
+    #[inline]
+    const fn new(block: HostAddr, site_start: u32, count: u32) -> Self {
+        Self {
+            block,
+            site_start,
+            count_and_retired: count & UNIT_COUNT_MASK,
+        }
+    }
 
     #[inline]
-    fn uses_veneer(self, site_addr: HostAddr) -> bool {
-        self.target().is_some_and(|target| {
-            direct_branch(site_addr, target, self.exit_tag == ExitTag::Call).is_none()
-        })
+    const fn count(self) -> u32 {
+        self.count_and_retired & UNIT_COUNT_MASK
+    }
+
+    #[inline]
+    const fn is_retired(self) -> bool {
+        (self.count_and_retired & UNIT_RETIRED_BIT) != 0
+    }
+
+    #[inline]
+    fn set_retired(&mut self, retired: bool) {
+        if retired {
+            self.count_and_retired |= UNIT_RETIRED_BIT;
+        } else {
+            self.count_and_retired &= UNIT_COUNT_MASK;
+        }
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct LinkIndex {
-    table: ParkingMutex<LinkTable>,
-    platform: CodeHeapPlatform,
+struct ChunkedArena<T> {
+    chunks: Vec<Vec<T>>,
+    len: usize,
 }
 
-#[derive(Debug, Default)]
-struct LinkTable {
-    sites: HashMap<HostAddr, LinkSite>,
-    outgoing: HashMap<HostAddr, LinkAddresses>,
-    incoming: HashMap<HostAddr, LinkSources>,
-    incoming_pages: HashMap<usize, LinkSources>,
-    veneer_overflow: HashMap<HostAddr, HostAddr>,
-    exit_overflow: HashMap<HostAddr, u64>,
-}
-
-#[derive(Clone, Debug)]
-enum LinkAddresses {
-    Inline([u32; 4]),
-    Offsets(Box<[u32]>),
-    Full(Box<[HostAddr]>),
-}
-
-const _: () = assert!(core::mem::size_of::<LinkAddresses>() == 24);
-
-impl LinkAddresses {
-    fn from_addrs(block: HostAddr, addrs: &[HostAddr]) -> Option<Self> {
-        if addrs.is_empty() {
-            return None;
+impl<T> Default for ChunkedArena<T> {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
         }
-        let all_u32 = addrs.iter().all(|addr| {
-            addr.get()
-                .checked_sub(block.get())
-                .and_then(|d| u32::try_from(d).ok())
-                .is_some_and(|d| d != INLINE_EMPTY)
-        });
-        if all_u32 {
-            if addrs.len() <= 4 {
-                let mut slots = [INLINE_EMPTY; 4];
-                for (slot, addr) in slots.iter_mut().zip(addrs.iter()) {
-                    *slot = (addr.get() - block.get()) as u32;
-                }
-                Some(Self::Inline(slots))
+    }
+}
+
+impl<T> ChunkedArena<T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) -> u32 {
+        let index = self.len;
+        assert!(
+            index < (INLINE_EMPTY_U32 as usize),
+            "link arena index overflow"
+        );
+        if (index & ARENA_CHUNK_MASK) == 0 {
+            self.chunks.push(Vec::with_capacity(ARENA_CHUNK_LEN));
+        }
+        let chunk = self
+            .chunks
+            .last_mut()
+            .unwrap_or_else(|| unreachable!("chunk was allocated"));
+        chunk.push(value);
+        self.len = index + 1;
+        index as u32
+    }
+
+    #[inline]
+    fn get(&self, index: u32) -> &T {
+        let index = index as usize;
+        &self.chunks[index >> ARENA_CHUNK_SHIFT][index & ARENA_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: u32) -> &mut T {
+        let index = index as usize;
+        &mut self.chunks[index >> ARENA_CHUNK_SHIFT][index & ARENA_CHUNK_MASK]
+    }
+}
+
+impl ChunkedArena<UnitLinkRecord> {
+    fn find_unit_for_site(&self, site_idx: u32) -> Option<u32> {
+        let mut lo = 0_usize;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.get(mid as u32).site_start <= site_idx {
+                lo = mid + 1;
             } else {
-                let offsets: Vec<u32> = addrs
-                    .iter()
-                    .map(|addr| (addr.get() - block.get()) as u32)
-                    .collect();
-                Some(Self::Offsets(offsets.into_boxed_slice()))
+                hi = mid;
             }
-        } else {
-            Some(Self::Full(addrs.to_vec().into_boxed_slice()))
+        }
+        let unit_idx = lo.checked_sub(1)? as u32;
+        let unit = self.get(unit_idx);
+        let end = unit.site_start.checked_add(unit.count())?;
+        (site_idx >= unit.site_start && site_idx < end).then_some(unit_idx)
+    }
+}
+
+#[derive(Debug)]
+enum UnitIdSet {
+    Inline([u32; 4]),
+    Many(Vec<u32>),
+}
+
+const _: () = assert!(core::mem::size_of::<UnitIdSet>() == 24);
+
+impl UnitIdSet {
+    #[inline]
+    fn from_one(unit_idx: u32) -> Self {
+        Self::Inline([
+            unit_idx,
+            INLINE_EMPTY_U32,
+            INLINE_EMPTY_U32,
+            INLINE_EMPTY_U32,
+        ])
+    }
+
+    fn insert(&mut self, unit_idx: u32) {
+        match self {
+            Self::Inline(slots) => {
+                for slot in slots.iter_mut() {
+                    if *slot == unit_idx {
+                        return;
+                    }
+                    if *slot == INLINE_EMPTY_U32 {
+                        *slot = unit_idx;
+                        return;
+                    }
+                }
+                let mut many = Vec::with_capacity(8);
+                many.extend_from_slice(slots);
+                many.push(unit_idx);
+                *self = Self::Many(many);
+            }
+            Self::Many(many) => {
+                if !many.contains(&unit_idx) {
+                    many.push(unit_idx);
+                }
+            }
         }
     }
 
-    fn for_each(&self, block: HostAddr, mut apply: impl FnMut(HostAddr)) {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
         match self {
             Self::Inline(slots) => {
-                for &delta in slots {
-                    if delta == INLINE_EMPTY {
+                let len = slots
+                    .iter()
+                    .position(|&slot| slot == INLINE_EMPTY_U32)
+                    .unwrap_or(slots.len());
+                &slots[..len]
+            }
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum IncomingSites {
+    Inline([u32; 4]),
+    Small(Vec<u32>),
+    Large(alloc::boxed::Box<HashSet<u32>>),
+}
+
+const _: () = assert!(core::mem::size_of::<IncomingSites>() == 24);
+
+impl IncomingSites {
+    #[inline]
+    fn from_one(site_idx: u32) -> Self {
+        Self::Inline([
+            site_idx,
+            INLINE_EMPTY_U32,
+            INLINE_EMPTY_U32,
+            INLINE_EMPTY_U32,
+        ])
+    }
+
+    fn insert(&mut self, site_idx: u32) {
+        match self {
+            Self::Inline(slots) => {
+                let mut len = 0;
+                while len < slots.len() && slots[len] != INLINE_EMPTY_U32 {
+                    if slots[len] == site_idx {
+                        return;
+                    }
+                    len += 1;
+                }
+                if len < slots.len() {
+                    slots[len] = site_idx;
+                    slots[..=len].sort_unstable();
+                    return;
+                }
+                let mut small = Vec::with_capacity(8);
+                small.extend_from_slice(slots);
+                if let Err(pos) = small.binary_search(&site_idx) {
+                    small.insert(pos, site_idx);
+                }
+                *self = Self::Small(small);
+            }
+            Self::Small(small) => {
+                if let Err(pos) = small.binary_search(&site_idx) {
+                    if small.len() < SMALL_SET_MAX {
+                        small.insert(pos, site_idx);
+                    } else {
+                        let mut large = HashSet::with_capacity(small.len() + 1);
+                        large.extend(small.iter().copied());
+                        large.insert(site_idx);
+                        *self = Self::Large(alloc::boxed::Box::new(large));
+                    }
+                }
+            }
+            Self::Large(large) => {
+                large.insert(site_idx);
+            }
+        }
+    }
+
+    fn remove(&mut self, site_idx: u32) -> bool {
+        match self {
+            Self::Inline(slots) => {
+                let Some(pos) = slots.iter().position(|&v| v == site_idx) else {
+                    return slots[0] == INLINE_EMPTY_U32;
+                };
+                let mut i = pos;
+                while i + 1 < slots.len() {
+                    slots[i] = slots[i + 1];
+                    i += 1;
+                }
+                slots[slots.len() - 1] = INLINE_EMPTY_U32;
+                slots[0] == INLINE_EMPTY_U32
+            }
+            Self::Small(small) => {
+                if let Ok(pos) = small.binary_search(&site_idx) {
+                    small.remove(pos);
+                }
+                if small.len() <= 4 {
+                    let mut slots = [INLINE_EMPTY_U32; 4];
+                    for (slot, &val) in slots.iter_mut().zip(small.iter()) {
+                        *slot = val;
+                    }
+                    let empty = small.is_empty();
+                    *self = Self::Inline(slots);
+                    return empty;
+                }
+                false
+            }
+            Self::Large(large) => {
+                large.remove(&site_idx);
+                if large.len() == 1 {
+                    let remaining = *large
+                        .iter()
+                        .next()
+                        .unwrap_or_else(|| unreachable!("one source remains"));
+                    *self = Self::from_one(remaining);
+                    return false;
+                }
+                large.is_empty()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(slots) => slots
+                .iter()
+                .position(|&v| v == INLINE_EMPTY_U32)
+                .unwrap_or(slots.len()),
+            Self::Small(small) => small.len(),
+            Self::Large(large) => large.len(),
+        }
+    }
+
+    fn for_each(self, mut apply: impl FnMut(u32)) {
+        match self {
+            Self::Inline(slots) => {
+                for slot in slots {
+                    if slot == INLINE_EMPTY_U32 {
                         break;
                     }
-                    apply(HostAddr::new(block.get() + u64::from(delta)));
+                    apply(slot);
                 }
             }
-            Self::Offsets(offsets) => {
-                for &delta in offsets.iter() {
-                    apply(HostAddr::new(block.get() + u64::from(delta)));
-                }
-            }
-            Self::Full(addresses) => {
-                for &addr in addresses.iter() {
-                    apply(addr);
-                }
-            }
+            Self::Small(sites) => sites.into_iter().for_each(apply),
+            Self::Large(sites) => sites.into_iter().for_each(apply),
         }
     }
 }
@@ -171,50 +484,50 @@ impl LinkAddresses {
 enum LinkSources {
     One(HostAddr),
     Small(Vec<HostAddr>),
-    Large(Box<HashSet<HostAddr>>),
+    Large(alloc::boxed::Box<HashSet<HostAddr>>),
 }
 
 const _: () = assert!(core::mem::size_of::<LinkSources>() == 24);
 
 impl LinkSources {
-    fn insert(&mut self, site: HostAddr) {
+    fn insert(&mut self, addr: HostAddr) {
         match self {
-            Self::One(first) if *first == site => {}
+            Self::One(first) if *first == addr => {}
             Self::One(first) => {
                 let first = *first;
                 let mut small = Vec::with_capacity(2);
-                if first < site {
+                if first < addr {
                     small.push(first);
-                    small.push(site);
+                    small.push(addr);
                 } else {
-                    small.push(site);
+                    small.push(addr);
                     small.push(first);
                 }
                 *self = Self::Small(small);
             }
             Self::Small(small) => {
-                if let Err(pos) = small.binary_search(&site) {
+                if let Err(pos) = small.binary_search(&addr) {
                     if small.len() < SMALL_SET_MAX {
-                        small.insert(pos, site);
+                        small.insert(pos, addr);
                     } else {
                         let mut large = HashSet::with_capacity(small.len() + 1);
                         large.extend(small.iter().copied());
-                        large.insert(site);
-                        *self = Self::Large(Box::new(large));
+                        large.insert(addr);
+                        *self = Self::Large(alloc::boxed::Box::new(large));
                     }
                 }
             }
             Self::Large(large) => {
-                large.insert(site);
+                large.insert(addr);
             }
         }
     }
 
-    fn remove(&mut self, site: HostAddr) -> bool {
+    fn remove(&mut self, addr: HostAddr) -> bool {
         match self {
-            Self::One(first) => *first == site,
+            Self::One(first) => *first == addr,
             Self::Small(small) => {
-                if let Ok(pos) = small.binary_search(&site) {
+                if let Ok(pos) = small.binary_search(&addr) {
                     small.remove(pos);
                 }
                 if small.len() == 1 {
@@ -224,7 +537,7 @@ impl LinkSources {
                 small.is_empty()
             }
             Self::Large(large) => {
-                large.remove(&site);
+                large.remove(&addr);
                 if large.len() == 1 {
                     let remaining = *large
                         .iter()
@@ -282,37 +595,49 @@ impl LinkSources {
             }
         }
     }
+}
 
-    fn for_each(self, mut apply: impl FnMut(HostAddr)) {
-        match self {
-            Self::One(site) => apply(site),
-            Self::Small(sites) => sites.into_iter().for_each(apply),
-            Self::Large(sites) => sites.into_iter().for_each(apply),
-        }
-    }
+#[derive(Debug)]
+pub(crate) struct LinkIndex {
+    table: ParkingMutex<LinkTable>,
+    platform: CodeHeapPlatform,
+}
+
+#[derive(Debug, Default)]
+struct LinkTable {
+    sites: ChunkedArena<CompactLinkSite>,
+    units: ChunkedArena<UnitLinkRecord>,
+    block_to_unit: HashMap<HostAddr, u32>,
+    site_pages: HashMap<u64, UnitIdSet>,
+    linked_targets: HashMap<u32, NonZeroU64>,
+    incoming: HashMap<HostAddr, IncomingSites>,
+    incoming_pages: HashMap<usize, LinkSources>,
+    site_addr_overflow: HashMap<u32, HostAddr>,
+    veneer_overflow: HashMap<u32, HostAddr>,
+    exit_overflow: HashMap<u32, u64>,
 }
 
 fn unlink_from(
-    incoming: &mut HashMap<HostAddr, LinkSources>,
+    incoming: &mut HashMap<HostAddr, IncomingSites>,
     incoming_pages: &mut HashMap<usize, LinkSources>,
-    site: HostAddr,
+    site_idx: u32,
     target: HostAddr,
     page_size: usize,
 ) {
     let remove_target = incoming
         .get_mut(&target)
-        .is_some_and(|sites| sites.remove(site));
+        .is_some_and(|sites| sites.remove(site_idx));
     if remove_target {
         let _ = remove_target_from(incoming, incoming_pages, target, page_size);
     }
 }
 
 fn remove_target_from(
-    incoming: &mut HashMap<HostAddr, LinkSources>,
+    incoming: &mut HashMap<HostAddr, IncomingSites>,
     incoming_pages: &mut HashMap<usize, LinkSources>,
     target: HostAddr,
     page_size: usize,
-) -> Option<LinkSources> {
+) -> Option<IncomingSites> {
     let sources = incoming.remove(&target)?;
     let page = target.get() as usize / page_size;
     let remove_page = incoming_pages
@@ -325,14 +650,31 @@ fn remove_target_from(
 }
 
 impl LinkTable {
-    fn insert_incoming(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
+    fn find_site(&self, site_addr: HostAddr) -> Option<(u32, u32)> {
+        let page = site_addr.get() >> SITE_PAGE_SHIFT;
+        let units = self.site_pages.get(&page)?;
+        for &unit_idx in units.as_slice() {
+            let unit = *self.units.get(unit_idx);
+            let start = unit.site_start;
+            let end = start + unit.count();
+            for site_idx in start..end {
+                let site = *self.sites.get(site_idx);
+                if site.site_addr(unit.block, site_idx, &self.site_addr_overflow) == site_addr {
+                    return Some((unit_idx, site_idx));
+                }
+            }
+        }
+        None
+    }
+
+    fn insert_incoming(&mut self, site_idx: u32, target: HostAddr, page_size: usize) {
         let new_target = !self.incoming.contains_key(&target);
         match self.incoming.entry(target) {
             hashbrown::hash_map::Entry::Occupied(mut sources) => {
-                sources.get_mut().insert(site);
+                sources.get_mut().insert(site_idx);
             }
             hashbrown::hash_map::Entry::Vacant(sources) => {
-                sources.insert(LinkSources::One(site));
+                sources.insert(IncomingSites::from_one(site_idx));
             }
         }
         if new_target {
@@ -348,7 +690,7 @@ impl LinkTable {
         }
     }
 
-    fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<LinkSources> {
+    fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<IncomingSites> {
         remove_target_from(
             &mut self.incoming,
             &mut self.incoming_pages,
@@ -357,11 +699,11 @@ impl LinkTable {
         )
     }
 
-    fn unlink(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
+    fn unlink(&mut self, site_idx: u32, target: HostAddr, page_size: usize) {
         unlink_from(
             &mut self.incoming,
             &mut self.incoming_pages,
-            site,
+            site_idx,
             target,
             page_size,
         );
@@ -383,11 +725,23 @@ impl LinkIndex {
 
         let mut table = self.table.lock();
         let block = HostAddr::new(layout.hot_base.get());
-        let mut stack_addrs = [HostAddr::new(0); 8];
-        let mut stack_len = 0_usize;
-        let mut heap_addrs = Vec::new();
-        let pending_count = pending.len();
-        table.sites.reserve(pending_count);
+        let site_start =
+            u32::try_from(table.sites.len()).unwrap_or_else(|_| panic!("link site arena overflow"));
+        let unit_idx =
+            u32::try_from(table.units.len()).unwrap_or_else(|_| panic!("link unit arena overflow"));
+        if pending.len() > (UNIT_COUNT_MASK as usize)
+            || table
+                .sites
+                .len()
+                .checked_add(pending.len())
+                .is_none_or(|end| end >= (INLINE_EMPTY_U32 as usize))
+            || table.units.len() >= (INLINE_EMPTY_U32 as usize)
+        {
+            return;
+        }
+        let mut count = 0_u32;
+        let mut last_page = u64::MAX;
+
         for pending in pending {
             let Some(site_addr) = layout.logical_to_pc(pending.site_offset) else {
                 continue;
@@ -408,68 +762,70 @@ impl LinkIndex {
             } else {
                 pending.fallback_word
             };
-            let site_key = HostAddr::new(site_addr);
-            let veneer_delta = match encode_delta(site_addr, veneer_addr) {
+            let site_idx = site_start + count;
+            let site_word = match encode_site_word(block, site_addr) {
+                Some(word) => word,
+                None => {
+                    table
+                        .site_addr_overflow
+                        .insert(site_idx, HostAddr::new(site_addr));
+                    SITE_WORD_OVERFLOW
+                }
+            };
+            let veneer_word_delta = match encode_veneer_word_delta(site_addr, veneer_addr) {
                 Some(delta) => delta,
                 None => {
                     table
                         .veneer_overflow
-                        .insert(site_key, HostAddr::new(veneer_addr));
-                    OVERFLOW_DELTA
+                        .insert(site_idx, HostAddr::new(veneer_addr));
+                    VENEER_WORD_OVERFLOW
                 }
             };
-            let exit_delta = match encode_delta(pending.target_rip, pending.exit_rip) {
+            let exit_delta = match encode_exit_delta(pending.target_rip, pending.exit_rip) {
                 Some(delta) => delta,
                 None => {
-                    table.exit_overflow.insert(site_key, pending.exit_rip);
-                    OVERFLOW_DELTA
+                    table.exit_overflow.insert(site_idx, pending.exit_rip);
+                    EXIT_OVERFLOW_DELTA
                 }
             };
-            let previous = table.sites.insert(
-                site_key,
-                LinkSite {
-                    target_rip: pending.target_rip,
-                    linked_target: None,
-                    fallback_word,
-                    veneer_delta,
-                    exit_delta,
-                    exit_tag: pending.exit_tag,
-                    retired: false,
-                },
-            );
-            debug_assert!(
-                previous.is_none(),
-                "published code addresses must be unique"
-            );
-            if heap_addrs.is_empty() && stack_len < stack_addrs.len() {
-                stack_addrs[stack_len] = site_key;
-                stack_len += 1;
-            } else {
-                if heap_addrs.is_empty() {
-                    heap_addrs.reserve(pending_count);
-                    heap_addrs.extend_from_slice(&stack_addrs[..stack_len]);
+            let pushed_idx = table.sites.push(CompactLinkSite::new(
+                pending.target_rip,
+                exit_delta,
+                fallback_word,
+                site_word,
+                veneer_word_delta,
+                pending.exit_tag,
+            ));
+            debug_assert_eq!(pushed_idx, site_idx);
+            let page = site_addr >> SITE_PAGE_SHIFT;
+            if page != last_page {
+                match table.site_pages.entry(page) {
+                    hashbrown::hash_map::Entry::Occupied(mut set) => set.get_mut().insert(unit_idx),
+                    hashbrown::hash_map::Entry::Vacant(set) => {
+                        set.insert(UnitIdSet::from_one(unit_idx));
+                    }
                 }
-                heap_addrs.push(site_key);
+                last_page = page;
             }
+            count += 1;
         }
-        let collected = if heap_addrs.is_empty() {
-            &stack_addrs[..stack_len]
-        } else {
-            heap_addrs.as_slice()
-        };
-        if let Some(outgoing) = LinkAddresses::from_addrs(block, collected) {
-            let previous = table.outgoing.insert(block, outgoing);
+        if count > 0 {
+            let pushed_unit = table
+                .units
+                .push(UnitLinkRecord::new(block, site_start, count));
+            debug_assert_eq!(pushed_unit, unit_idx);
+            let previous = table.block_to_unit.insert(block, unit_idx);
             debug_assert!(previous.is_none(), "published blocks must be unique");
         }
     }
 
     pub(crate) fn exit(&self, site_addr: u64) -> Option<LinkExit> {
         let table = self.table.lock();
-        let site_key = HostAddr::new(site_addr);
-        let site = table.sites.get(&site_key)?;
+        let (_, site_idx) = table.find_site(HostAddr::new(site_addr))?;
+        let site = *table.sites.get(site_idx);
         Some(LinkExit {
             target_rip: site.target_rip,
-            exit_rip: site.exit_rip(site_key, &table.exit_overflow),
+            exit_rip: site.exit_rip(site_idx, &table.exit_overflow),
             exit_tag: site.exit_tag,
         })
     }
@@ -478,12 +834,13 @@ impl LinkIndex {
         let page_size = (self.platform.page_size)().max(1);
         let site_addr = HostAddr::new(site_addr);
         let mut table = self.table.lock();
-        let Some(site) = table.sites.get(&site_addr).copied() else {
+        let Some((unit_idx, site_idx)) = table.find_site(site_addr) else {
             return false;
         };
-        if site.retired {
+        if table.units.get(unit_idx).is_retired() {
             return false;
         }
+        let site = *table.sites.get(site_idx);
         let target = if site.exit_tag == ExitTag::Call {
             linked_target
         } else {
@@ -494,7 +851,7 @@ impl LinkIndex {
         };
         let target = HostAddr::new(target);
         let call = site.exit_tag == ExitTag::Call;
-        let veneer_addr = site.veneer_addr(site_addr, &table.veneer_overflow);
+        let veneer_addr = site.veneer_addr(site_addr, site_idx, &table.veneer_overflow);
         let (word, via_veneer) = match direct_branch(site_addr, target, call) {
             Some(word) => (word, false),
             None => {
@@ -505,8 +862,15 @@ impl LinkIndex {
             }
         };
 
-        let previous = site.target();
-        let previous_via_veneer = site.uses_veneer(site_addr);
+        let previous = if site.is_linked() {
+            table
+                .linked_targets
+                .get(&site_idx)
+                .map(|id| HostAddr::new(id.get()))
+        } else {
+            None
+        };
+        let previous_via_veneer = site.via_veneer();
         if previous == Some(target) && previous_via_veneer == via_veneer {
             return true;
         }
@@ -520,13 +884,12 @@ impl LinkIndex {
             patch_code_u64(&self.platform, HostAddr::new(target_addr), target.get());
         }
         if let Some(previous) = previous {
-            table.unlink(site_addr, previous, page_size);
+            table.unlink(site_idx, previous, page_size);
         }
-        table.insert_incoming(site_addr, target, page_size);
-        let Some(site) = table.sites.get_mut(&site_addr) else {
-            unreachable!("link site disappeared while locked");
-        };
-        site.linked_target = Some(target_id);
+        table.insert_incoming(site_idx, target, page_size);
+        table.linked_targets.insert(site_idx, target_id);
+        let site_mut = table.sites.get_mut(site_idx);
+        site_mut.flags = SITE_FLAG_LINKED | if via_veneer { SITE_FLAG_VIA_VENEER } else { 0 };
         patch_code_word(&self.platform, site_addr, word);
         true
     }
@@ -536,34 +899,45 @@ impl LinkIndex {
         let start = HostAddr::new(layout.hot_base.get());
         let page_size = (self.platform.page_size)().max(1);
         let mut table = self.table.lock();
-        let mut patches = alloc::vec::Vec::new();
+        let mut patches = Vec::new();
 
-        {
+        if let Some(&unit_idx) = table.block_to_unit.get(&start) {
+            let unit = table.units.get_mut(unit_idx);
+            unit.set_retired(true);
+            let unit_block = unit.block;
+            let site_start = unit.site_start;
+            let site_end = site_start + unit.count();
             let LinkTable {
                 sites,
-                outgoing,
+                linked_targets,
                 incoming,
                 incoming_pages,
+                site_addr_overflow,
                 ..
             } = &mut *table;
-            if let Some(outgoing) = outgoing.get(&start) {
-                outgoing.for_each(start, |site_addr| {
-                    if let Some(target) = sites.get(&site_addr).and_then(|site| site.target()) {
-                        unlink_from(incoming, incoming_pages, site_addr, target, page_size);
+            for site_idx in site_start..site_end {
+                let site = sites.get_mut(site_idx);
+                if site.is_linked() {
+                    if let Some(target_id) = linked_targets.remove(&site_idx) {
+                        unlink_from(
+                            incoming,
+                            incoming_pages,
+                            site_idx,
+                            HostAddr::new(target_id.get()),
+                            page_size,
+                        );
                     }
-                    if let Some(site) = sites.get_mut(&site_addr) {
-                        site.linked_target = None;
-                        site.retired = true;
-                        patches.push(CodePatchWord {
-                            addr: site_addr,
-                            word: site.fallback_word,
-                        });
-                    }
-                });
+                    site.flags = 0;
+                    let site_addr = site.site_addr(unit_block, site_idx, site_addr_overflow);
+                    patches.push(CodePatchWord {
+                        addr: site_addr,
+                        word: site.fallback_word,
+                    });
+                }
             }
         }
 
-        let mut targets = alloc::vec::Vec::new();
+        let mut targets = Vec::new();
         for (range_start, range_end) in layout.occupied_ranges() {
             if range_end <= range_start {
                 continue;
@@ -584,17 +958,24 @@ impl LinkIndex {
             let Some(incoming) = table.remove_target(target, page_size) else {
                 continue;
             };
-            incoming.for_each(|patch| {
-                let Some(site) = table.sites.get_mut(&patch) else {
+            let target_nz = NonZeroU64::new(target.get());
+            incoming.for_each(|site_idx| {
+                if table.linked_targets.get(&site_idx).copied() != target_nz {
+                    return;
+                }
+                table.linked_targets.remove(&site_idx);
+                let Some(unit_idx) = table.units.find_unit_for_site(site_idx) else {
                     return;
                 };
-                if site.target() == Some(target) {
-                    site.linked_target = None;
-                    patches.push(CodePatchWord {
-                        addr: patch,
-                        word: site.fallback_word,
-                    });
-                }
+                let unit_block = table.units.get(unit_idx).block;
+                let site = table.sites.get_mut(site_idx);
+                site.flags = 0;
+                let fallback_word = site.fallback_word;
+                let site_addr = site.site_addr(unit_block, site_idx, &table.site_addr_overflow);
+                patches.push(CodePatchWord {
+                    addr: site_addr,
+                    word: fallback_word,
+                });
             });
         }
         patch_code_words(&self.platform, &mut patches);
@@ -603,18 +984,16 @@ impl LinkIndex {
     pub(crate) fn reactivate(&self, block: CompiledBlock) {
         let start = HostAddr::new(block.code_start.get().get());
         let mut table = self.table.lock();
-        let LinkTable {
-            sites, outgoing, ..
-        } = &mut *table;
-        let Some(outgoing) = outgoing.get(&start) else {
+        let Some(&unit_idx) = table.block_to_unit.get(&start) else {
             return;
         };
-        outgoing.for_each(start, |site_addr| {
-            if let Some(site) = sites.get_mut(&site_addr) {
-                debug_assert!(site.linked_target.is_none());
-                site.retired = false;
-            }
-        });
+        let unit = table.units.get_mut(unit_idx);
+        let site_start = unit.site_start;
+        let site_end = site_start + unit.count();
+        unit.set_retired(false);
+        for site_idx in site_start..site_end {
+            debug_assert!(!table.sites.get(site_idx).is_linked());
+        }
     }
 }
 
@@ -673,12 +1052,12 @@ mod tests {
     fn incoming_page_index_tracks_many_sites() {
         let mut table = LinkTable::default();
         let target = HostAddr::new(0x20_0100);
-        for index in 0..4096_u64 {
-            table.insert_incoming(HostAddr::new(0x40_0000 + index * 4), target, 4096);
+        for index in 0..4096_u32 {
+            table.insert_incoming(index, target, 4096);
         }
 
         assert_eq!(
-            table.incoming.get(&target).map(LinkSources::len),
+            table.incoming.get(&target).map(IncomingSites::len),
             Some(4096)
         );
         assert!(
@@ -1061,6 +1440,20 @@ mod tests {
             );
         }
 
+        let mut incoming = IncomingSites::from_one(0);
+        for i in 1..=30_u32 {
+            incoming.insert(i);
+        }
+        assert_eq!(incoming.len(), 31);
+        assert!(matches!(incoming, IncomingSites::Large(_)));
+        for i in 1..=30_u32 {
+            assert!(!incoming.remove(i));
+        }
+        assert!(
+            matches!(incoming, IncomingSites::Inline(slots) if slots[0] == 0 && slots[1] == INLINE_EMPTY_U32)
+        );
+        assert!(incoming.remove(0));
+
         let mut sources = LinkSources::One(HostAddr::new(0x1000));
         for i in 1..=30_u64 {
             sources.insert(HostAddr::new(0x1000 + i * 4));
@@ -1072,5 +1465,49 @@ mod tests {
         }
         assert!(matches!(sources, LinkSources::One(addr) if addr == HostAddr::new(0x1000)));
         assert!(sources.remove(HostAddr::new(0x1000)));
+    }
+
+    #[test]
+    fn compact_link_packing_and_chunked_unit_lookup_cover_boundaries() {
+        for (site_word, veneer_delta) in [
+            (0_u32, 0_i32),
+            (1, -1),
+            (131_072, 131_072),
+            (SITE_WORD_OVERFLOW - 1, VENEER_WORD_MIN),
+            (SITE_WORD_OVERFLOW - 1, VENEER_WORD_MAX),
+            (SITE_WORD_OVERFLOW, VENEER_WORD_OVERFLOW),
+        ] {
+            let site = CompactLinkSite::new(
+                0x1_0000,
+                0,
+                0xd503_201f,
+                site_word,
+                veneer_delta,
+                ExitTag::Call,
+            );
+            assert_eq!(site.site_word(), site_word);
+            assert_eq!(site.veneer_word_delta(), veneer_delta);
+        }
+
+        let mut units = ChunkedArena::<UnitLinkRecord>::default();
+        let mut cursor = 0_u32;
+        for i in 0..5000_u32 {
+            let count = (i % 5) + 1;
+            units.push(UnitLinkRecord::new(
+                HostAddr::new(0x10_0000 + u64::from(i) * 64),
+                cursor,
+                count,
+            ));
+            cursor += count;
+        }
+        assert_eq!(units.find_unit_for_site(0), Some(0));
+        assert_eq!(units.find_unit_for_site(cursor - 1), Some(4999));
+        assert_eq!(units.find_unit_for_site(cursor), None);
+        for check_unit in [0_u32, 1, 4095, 4096, 4999] {
+            let rec = *units.get(check_unit);
+            for s in rec.site_start..rec.site_start + rec.count() {
+                assert_eq!(units.find_unit_for_site(s), Some(check_unit));
+            }
+        }
     }
 }

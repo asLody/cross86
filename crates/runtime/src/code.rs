@@ -9,8 +9,9 @@ pub use crate::block::{
 };
 pub use crate::code_heap::{
     CodeHeap, CodeHeapConfig, CodeHeapEntry, CodeHeapError, CodeHeapPlatform, CodePatchWord,
-    DEFAULT_ENTRY_ALIGN_BYTES, DEFAULT_INITIAL_CAPACITY_BYTES, DEFAULT_MAX_CAPACITY_BYTES,
-    SPLIT_SLAB_BYTES, patch_code_pair, patch_code_u64, patch_code_word, patch_code_words,
+    CodeRegionStubPool, DEFAULT_ENTRY_ALIGN_BYTES, DEFAULT_INITIAL_CAPACITY_BYTES,
+    DEFAULT_MAX_CAPACITY_BYTES, SPLIT_SLAB_BYTES, patch_code_pair, patch_code_u64, patch_code_word,
+    patch_code_words,
 };
 pub use crate::code_owner::{MappedCode, MappedCodeOwner, MappedCodeOwnership};
 pub use crate::code_pos::{CodeOffset, HostAddr, PcRelSpace};

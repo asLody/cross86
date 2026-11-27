@@ -488,6 +488,7 @@ pub struct CompileConfig {
     track_x87_exception_status: bool,
     fuse_memory_across_instructions: bool,
     dynamic_unaligned_tso_patches: bool,
+    eager_tso_fallbacks: bool,
     precise_fault_flags: bool,
     guest_address_slots: bool,
 }
@@ -661,6 +662,7 @@ impl CompileConfig {
                 track_x87_exception_status: true,
                 fuse_memory_across_instructions: false,
                 dynamic_unaligned_tso_patches: true,
+                eager_tso_fallbacks: false,
                 precise_fault_flags: true,
                 guest_address_slots: false,
             })
@@ -704,6 +706,12 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_dynamic_unaligned_tso_patches(mut self, enabled: bool) -> Self {
         self.dynamic_unaligned_tso_patches = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_eager_tso_fallbacks(mut self, enabled: bool) -> Self {
+        self.eager_tso_fallbacks = enabled;
         self
     }
 

@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use crate::block::{
     BlockBudget, CodeVersion, CompiledBlock, ExitTag, GuestRange, PublishedCodeLayout,
 };
+use crate::code_heap::CodeRegionStubPool;
 use crate::code_owner::MappedCode;
 use crate::context::GuestContext;
 use crate::fault::ExecutionFault;
@@ -982,6 +983,9 @@ pub trait Backend: Compiler {
     /// Publish metadata required to execute code safely before any cache entry
     /// or direct link can make that code visible to another thread.
     #[inline]
+    fn on_code_region_published(&self, _pool: CodeRegionStubPool) {}
+
+    #[inline]
     fn on_code_published(&self, _output: &mut Self::Output, _entry_addr: u64) {}
 
     #[inline]
@@ -1134,6 +1138,11 @@ where
     #[inline]
     fn shared_code(&self) -> &[u32] {
         B::shared_code(self.as_ref())
+    }
+
+    #[inline]
+    fn on_code_region_published(&self, pool: CodeRegionStubPool) {
+        B::on_code_region_published(self.as_ref(), pool);
     }
 
     #[inline]

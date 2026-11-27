@@ -1695,7 +1695,7 @@ impl LowerCtx<'_, '_, '_> {
             )?;
             fault
         };
-        if needs_patchable_alignment {
+        if needs_patchable_alignment && self.emitter.config.eager_tso_fallbacks {
             self.emitter
                 .metadata
                 .tso_patches
@@ -1742,7 +1742,7 @@ impl LowerCtx<'_, '_, '_> {
             size.release(&mut self.emitter.writer, value, base)?;
             fault
         };
-        if needs_patchable_alignment {
+        if needs_patchable_alignment && self.emitter.config.eager_tso_fallbacks {
             self.emitter
                 .metadata
                 .tso_patches

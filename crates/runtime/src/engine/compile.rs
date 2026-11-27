@@ -757,6 +757,8 @@ where
                 published.generation,
             )
         };
+        self.code_heap
+            .register_stub_pools(|pool| self.backend.on_code_region_published(pool));
         if Cross86Telemetry.is_enabled() {
             Cross86Telemetry.publish_heap_state(
                 layout.code_len_bytes as usize,

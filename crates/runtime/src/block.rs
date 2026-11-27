@@ -857,6 +857,74 @@ impl CompiledUnit {
         }
     }
 
+    pub(crate) fn into_raw_parts(
+        self,
+    ) -> (
+        CompiledBlock,
+        Option<Box<[CompiledBlock]>>,
+        u32,
+        bool,
+        Option<Box<[GuestRange]>>,
+        Option<CodeVersion>,
+        Option<MappedCodeOwnership>,
+    ) {
+        let entries = match self.entries {
+            UnitEntries::PrimaryOnly => None,
+            UnitEntries::Multiple(entries) => Some(entries),
+        };
+        let (covered_ranges, code_version, mapped_code) = match self.extra {
+            Some(extra) => {
+                let UnitExtra {
+                    covered_ranges,
+                    code_version,
+                    mapped_code,
+                } = *extra;
+                (covered_ranges, code_version, mapped_code)
+            }
+            None => (None, None, None),
+        };
+        (
+            self.primary,
+            entries,
+            self.primary_entry_count,
+            self.pushes_callret,
+            covered_ranges,
+            code_version,
+            mapped_code,
+        )
+    }
+
+    pub(crate) fn from_raw_parts(
+        primary: CompiledBlock,
+        entries: Option<Box<[CompiledBlock]>>,
+        primary_entry_count: u32,
+        pushes_callret: bool,
+        covered_ranges: Option<Box<[GuestRange]>>,
+        code_version: Option<CodeVersion>,
+        mapped_code: Option<MappedCodeOwnership>,
+    ) -> Self {
+        let entries = match entries {
+            Some(entries) => UnitEntries::Multiple(entries),
+            None => UnitEntries::PrimaryOnly,
+        };
+        let extra = if covered_ranges.is_some() || code_version.is_some() || mapped_code.is_some() {
+            Some(Box::new(UnitExtra {
+                covered_ranges,
+                code_version,
+                mapped_code,
+            }))
+        } else {
+            None
+        };
+        Self {
+            primary,
+            entries,
+            extra,
+            primary_entry_count,
+            pushes_callret,
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn with_callret_pushes(mut self, pushes: bool) -> Self {

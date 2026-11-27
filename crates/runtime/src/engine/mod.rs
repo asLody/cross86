@@ -264,6 +264,7 @@ impl<B, F> Engine<B, F> {
                 .entry
                 .get()
         };
+        code_heap.register_stub_pools(|pool| backend.on_code_region_published(pool));
         let smc_tracker = config
             .smc_platform
             .map(|p| LockedSmcTracker::new(SmcTracker::new(p)));

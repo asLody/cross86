@@ -5,7 +5,7 @@ use runtime::artifact_cache::ArtifactRequirements;
 use runtime::compile::Compiler;
 use runtime::compile::{CodeImage, CompileRequest, TranslationContext};
 
-use runtime::code::{CompiledBlock, MappedCode, PublishedCodeLayout};
+use runtime::code::{CodeRegionStubPool, CompiledBlock, MappedCode, PublishedCodeLayout};
 use runtime::compile::CodeSource;
 use runtime::context::GuestContext;
 use runtime::execution::{Backend, ExitTag, LinkExit};
@@ -138,6 +138,10 @@ impl Backend for Aarch64Backend {
         guest_context.backend.jit_return_lookup_entry =
             self.stubs.return_lookup_entry(shared_code_entry);
         guest_context.backend.jit_link_miss_entry = self.stubs.link_miss_entry(shared_code_entry);
+    }
+
+    fn on_code_region_published(&self, pool: CodeRegionStubPool) {
+        self.ctx.exceptions().register_tso_stub_pool(pool);
     }
 
     fn on_code_published(&self, output: &mut Self::Output, entry_addr: u64) {

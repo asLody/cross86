@@ -7,18 +7,18 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::num::NonZeroU64;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use spin::RwLock;
 
 mod patch;
 mod region;
 
+use crate::block::PublishedCodeLayout;
 use patch::with_write_window;
 pub use patch::{
     CodePatchWord, patch_code_pair, patch_code_u64, patch_code_word, patch_code_words,
 };
-use crate::block::PublishedCodeLayout;
 use region::{Region, SplitSlab};
 
 pub const DEFAULT_INITIAL_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
@@ -77,6 +77,15 @@ impl Default for CodeHeapConfig {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CodeRegionStubPool {
+    pub region_start: u64,
+    pub region_end: u64,
+    pub stub_base: u64,
+    pub stub_len: u32,
+    pub generation: u64,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CodeHeapEntry {
     pub entry: NonZeroU64,
     pub len_bytes: u32,
@@ -106,6 +115,7 @@ pub struct CodeHeap {
     retired: RwLock<Vec<Region>>,
     config: CodeHeapConfig,
     generation: AtomicU64,
+    unregistered_stub_regions: AtomicUsize,
 }
 
 impl CodeHeap {
@@ -113,10 +123,17 @@ impl CodeHeap {
     #[inline]
     pub fn new(config: CodeHeapConfig, platform: CodeHeapPlatform) -> Self {
         let config = clamp_config(config);
-        let active_region = match Region::new(&platform, config.initial_capacity_bytes, 1) {
+        let active_region = match Region::new(
+            &platform,
+            config.initial_capacity_bytes,
+            1,
+            0,
+            config.entry_align_bytes,
+        ) {
             Ok(region) => Box::new(region),
             Err(error) => panic!("CodeHeap::new failed: {error:?}"),
         };
+        let has_stub = usize::from(active_region.stub_pool_bytes > 0);
         let active_ptr = Box::into_raw(active_region);
 
         Self {
@@ -126,6 +143,7 @@ impl CodeHeap {
             retired: RwLock::new(Vec::new()),
             config,
             generation: AtomicU64::new(1),
+            unregistered_stub_regions: AtomicUsize::new(has_stub),
         }
     }
 
@@ -244,7 +262,10 @@ impl CodeHeap {
         };
         if slab_len > SPLIT_SLAB_BYTES
             || slab_len > self.config.max_capacity_bytes
-            || total_bytes.saturating_add(entry_align).saturating_add(cold_align) > slab_len
+            || total_bytes
+                .saturating_add(entry_align)
+                .saturating_add(cold_align)
+                > slab_len
         {
             return Err(self.block_too_large(total_bytes));
         }
@@ -392,10 +413,63 @@ impl CodeHeap {
     }
 
     #[inline]
+    pub fn register_stub_pools(&self, mut register: impl FnMut(CodeRegionStubPool)) {
+        if self.unregistered_stub_regions.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let active_guard = self.rotation_lock.read();
+        if let Ok(region) = self.active_region()
+            && region.stub_pool_bytes > 0
+            && !region.stub_pool_registered.load(Ordering::Acquire)
+            && let Some(pool) = region.stub_pool()
+        {
+            register(pool);
+            if region
+                .stub_pool_registered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.unregistered_stub_regions
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if self.unregistered_stub_regions.load(Ordering::Acquire) != 0 {
+            let retired = self.retired.read();
+            for region in retired.iter() {
+                if region.stub_pool_bytes > 0
+                    && !region.stub_pool_registered.load(Ordering::Acquire)
+                    && let Some(pool) = region.stub_pool()
+                {
+                    register(pool);
+                    if region
+                        .stub_pool_registered
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.unregistered_stub_regions
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+        }
+        drop(active_guard);
+    }
+
+    #[inline]
     pub fn reclaim_retired_before(&self, keep_from: u64) -> usize {
         let mut retired = self.retired.write();
         let before = retired.len();
-        retired.retain(|region| region.generation >= keep_from);
+        retired.retain(|region| {
+            let keep = region.generation >= keep_from;
+            if !keep
+                && region.stub_pool_bytes > 0
+                && !region.stub_pool_registered.swap(true, Ordering::AcqRel)
+            {
+                self.unregistered_stub_regions
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+            keep
+        });
         before.saturating_sub(retired.len())
     }
 
@@ -403,6 +477,14 @@ impl CodeHeap {
     pub fn reclaim_all_retired(&self) -> usize {
         let mut retired = self.retired.write();
         let count = retired.len();
+        for region in retired.iter() {
+            if region.stub_pool_bytes > 0
+                && !region.stub_pool_registered.swap(true, Ordering::AcqRel)
+            {
+                self.unregistered_stub_regions
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         retired.clear();
         count
     }
@@ -498,18 +580,26 @@ impl CodeHeap {
         }
 
         let next_generation = next_non_zero_generation(&self.generation);
-        let next_region = Box::new(Region::new(&self.platform, new_capacity, next_generation)?);
+        let next_region = Box::new(Region::new(
+            &self.platform,
+            new_capacity,
+            next_generation,
+            min_bytes,
+            self.config.entry_align_bytes,
+        )?);
+        let has_stub = next_region.stub_pool_bytes > 0;
         let next_ptr = Box::into_raw(next_region);
+        if has_stub {
+            self.unregistered_stub_regions
+                .fetch_add(1, Ordering::AcqRel);
+        }
         let old_ptr = self.active.swap(next_ptr, Ordering::Release);
 
         if old_ptr.is_null() {
             return Err(CodeHeapError::EntryAddressNull);
         }
 
-        let old_region = unsafe {
-            // SAFETY: old active pointer came from Box::into_raw and is no longer active.
-            Box::from_raw(old_ptr)
-        };
+        let old_region = unsafe { Box::from_raw(old_ptr) };
         self.retired.write().push(*old_region);
 
         Ok(())
@@ -796,7 +886,7 @@ mod tests {
         let _test_lock = lock_platform_events();
         let platform = recording_platform();
         let _ = take_platform_events();
-        let region = Region::new(&platform, 4096, 1)
+        let region = Region::new(&platform, 4096, 1, 0, DEFAULT_ENTRY_ALIGN_BYTES)
             .unwrap_or_else(|error| panic!("region allocation failed: {error:?}"));
 
         let page = (platform.page_size)();
@@ -1140,14 +1230,8 @@ mod tests {
                 .cold_base_addr()
                 .unwrap_or_else(|| panic!("split unit must have cold base"));
             assert_eq!(cold_base % 16, u64::from(layout.split_offset) % 16);
-            assert_eq!(
-                layout.pc_to_logical(layout.hot_base.get()),
-                Some(0)
-            );
-            assert_eq!(
-                layout.pc_to_logical(cold_base),
-                Some(layout.split_offset)
-            );
+            assert_eq!(layout.pc_to_logical(layout.hot_base.get()), Some(0));
+            assert_eq!(layout.pc_to_logical(cold_base), Some(layout.split_offset));
             assert_eq!(
                 layout.pc_to_logical(layout.hot_base.get() + u64::from(layout.split_offset)),
                 None
@@ -1156,7 +1240,10 @@ mod tests {
         }
 
         for pair in layouts.windows(2) {
-            assert!(pair[1].hot_base.get() >= pair[0].hot_base.get() + u64::from(pair[0].hot_len_bytes()));
+            assert!(
+                pair[1].hot_base.get()
+                    >= pair[0].hot_base.get() + u64::from(pair[0].hot_len_bytes())
+            );
             assert!(
                 pair[1].cold_base_addr().unwrap_or(0) + u64::from(pair[1].cold_len_bytes())
                     <= pair[0].cold_base_addr().unwrap_or(0)

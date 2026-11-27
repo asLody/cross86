@@ -2666,10 +2666,7 @@ fn unaligned_atomic_fallbacks_are_independent_of_semantic_profile() {
 
 #[test]
 fn dynamic_unaligned_tso_patch_option_controls_unknown_alignment() {
-    let bytes = &[
-        0x44, 0x8b, 0x00, // mov r8d,[rax]
-        0xc3, // ret
-    ];
+    let bytes = &[0x44, 0x8b, 0x00, 0xc3];
     let dynamic = compile_with(
         bytes,
         CompileRequest::new(0x1000),
@@ -2689,22 +2686,31 @@ fn dynamic_unaligned_tso_patch_option_controls_unknown_alignment() {
         },
     );
 
-    assert!(!dynamic.tso_patches.is_empty());
+    let ldar_dword = enc::ldar(2, 0, 0) & !0x3ff;
+    assert!(dynamic.tso_patches.is_empty());
+    assert!(
+        dynamic
+            .code_words()
+            .iter()
+            .any(|word| word & !0x3ff == ldar_dword)
+    );
+    assert!(!dynamic.code_words().contains(&enc::dmb(0x9)));
     assert!(barriered.tso_patches.is_empty());
     assert!(barriered.code_words().contains(&enc::dmb(0x9)));
 
     let register_offset = compile_with(
-        &[
-            0x44, 0x8b, 0x04, 0x08, // mov r8d,[rax+rcx]
-            0xc3, // ret
-        ],
+        &[0x44, 0x8b, 0x04, 0x08, 0xc3],
         CompileRequest::new(0x1000),
         HostFeatures::empty(),
         TranslationOptions::default(),
     );
+    assert!(register_offset.tso_patches.is_empty());
     assert!(
-        !register_offset.tso_patches.is_empty(),
-        "runtime register offsets need dynamic alignment patching"
+        register_offset
+            .code_words()
+            .iter()
+            .any(|word| word & !0x3ff == ldar_dword),
+        "runtime register offsets use acquire loads patched lazily on alignment fault"
     );
 }
 
@@ -4732,73 +4738,171 @@ fn fault_state_uses_signal_context() {
 
 #[test]
 fn acqrel_store_builds_cold_ordered_fallback() {
-    let output = compile(&[0x89, 0x11]); // mov [rcx],edx
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::code::CodeHeapPlatform {
+            page_size: || 4096,
+            map_exec_region: |_| None,
+            commit_exec_range: |_, _| true,
+            unmap_exec_region: |_, _| true,
+            protect_guard_page: |_, _| {},
+            begin_write_window: || {},
+            end_write_window: || {},
+            sync_instruction_visibility: |_, _| {},
+        },
+    );
+    let mut output = backend
+        .compiler()
+        .compile(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &[0x89, 0x11],
+            },
+        )
+        .unwrap();
+    assert!(output.tso_patches.is_empty());
+    let stlr_dword = enc::stlr(2, 0, 0) & !0x3ff;
+    let fault_index = output
+        .code_words()
+        .iter()
+        .position(|word| word & !0x3ff == stlr_dword)
+        .expect("acqrel store emits stlr");
+    let mut region = vec![0_u32; 16 + output.code_words().len()];
+    let stub_len = 16 * 4;
+    region[16..].copy_from_slice(output.code_words());
+    let region_start = region.as_mut_ptr() as u64;
+    let entry = region_start + u64::from(stub_len);
+    Backend::on_code_region_published(
+        &backend,
+        runtime::code::CodeRegionStubPool {
+            region_start,
+            region_end: region_start + (region.len() as u64) * 4,
+            stub_base: region_start,
+            stub_len,
+            generation: 1,
+        },
+    );
+    Backend::on_code_published(&backend, &mut output, entry);
+    let fault_pc = entry + (fault_index as u64) * 4;
+    assert_eq!(
+        backend.resolve_fault(
+            fault_pc,
+            crate::HostFaultKind::Alignment,
+            &PinnedMachineState
+        ),
+        crate::FaultAction::Redirect {
+            host_pc: region_start
+        },
+    );
+    assert_eq!(region[0], aarch64_asm::enc::dmb(0xb));
+    assert_ne!(region[1], 0);
+    assert_eq!(region[2] & 0xfc00_0000, 0x1400_0000);
+    assert_eq!(region[16 + fault_index] & 0xfc00_0000, 0x1400_0000);
+    assert_eq!(
+        backend.resolve_fault(
+            region_start + 4,
+            crate::HostFaultKind::Access,
+            &PinnedMachineState
+        ),
+        crate::FaultAction::Recover { state_pc: fault_pc },
+    );
+
+    let cacheable = backend
+        .compiler()
+        .compile_cacheable_in(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &[0x89, 0x11],
+            },
+            runtime::compile::TranslationContext::BASELINE,
+            runtime::artifact_cache::ArtifactRequirements::ALL,
+        )
+        .unwrap();
     let [
         TsoPatch::Store {
             fault_offset,
             fallback_offset,
             branch_word,
         },
-    ] = output.tso_patches.as_slice()
+    ] = cacheable.tso_patches.as_slice()
     else {
-        panic!("acqrel store must publish one adaptive TSO site");
+        panic!("cacheable acqrel store must publish one adaptive TSO site");
     };
     let word = |offset: u32| (offset / 4) as usize;
-
-    assert_ne!(output.code_words()[word(*fault_offset)], *branch_word);
+    assert_ne!(cacheable.code_words()[word(*fault_offset)], *branch_word);
     assert_eq!(
-        output.code_words()[word(*fallback_offset)],
+        cacheable.code_words()[word(*fallback_offset)],
         aarch64_asm::enc::dmb(0xb)
-    );
-    assert_ne!(output.code_words()[word(*fallback_offset) + 1], 0);
-    assert_eq!(
-        output.code_words()[word(*fallback_offset) + 2] & 0xfc00_0000,
-        0x1400_0000
     );
 }
 
 #[test]
 fn acqrel_load_has_no_hot_padding_and_keeps_cold_fault_state() {
-    let mut output = compile(&[
-        0xb8, 7, 0, 0, 0, // mov eax,7
-        0x8b, 0x11, // mov edx,[rcx]
-        0x83, 0xc2, 1, // add edx,1
-    ]);
-    let [
-        TsoPatch::Load {
-            fault_offset,
-            fallback_offset,
-            branch_word,
-        },
-    ] = output.tso_patches.as_slice()
-    else {
-        panic!("one load must publish one cold fallback");
-    };
-    let (fault_offset, fallback_offset, branch_word) =
-        (*fault_offset, *fallback_offset, *branch_word);
-    let words = output.code_words();
-    assert_ne!(words[(fault_offset / 4 + 1) as usize], enc::nop());
-    assert_ne!(words[(fault_offset / 4) as usize], branch_word);
-    assert_eq!(words[(fallback_offset / 4 + 1) as usize], enc::dmb(0x9));
-    assert!(output.tso_patches[0].is_valid(words, output.epilogue_offset));
-
-    let entry = 0x20_0000;
-    let cold_pc = entry + u64::from(fallback_offset);
     let backend = Aarch64Backend::new(
         HostFeatures::empty(),
         TranslationOptions::default(),
-        runtime::platform::native_platform(),
+        runtime::code::CodeHeapPlatform {
+            page_size: || 4096,
+            map_exec_region: |_| None,
+            commit_exec_range: |_, _| true,
+            unmap_exec_region: |_, _| true,
+            protect_guard_page: |_, _| {},
+            begin_write_window: || {},
+            end_write_window: || {},
+            sync_instruction_visibility: |_, _| {},
+        },
+    );
+    let bytes = &[0xb8, 7, 0, 0, 0, 0x8b, 0x11, 0x83, 0xc2, 1];
+    let mut output = backend
+        .compiler()
+        .compile(CompileRequest::new(0x1000), &Code { rip: 0x1000, bytes })
+        .unwrap();
+    assert!(output.tso_patches.is_empty());
+    let ldar_dword = enc::ldar(2, 0, 0) & !0x3ff;
+    let fault_index = output
+        .code_words()
+        .iter()
+        .position(|word| word & !0x3ff == ldar_dword)
+        .expect("acqrel load emits ldar");
+    assert_ne!(output.code_words()[fault_index + 1], enc::nop());
+    let mut region = vec![0_u32; 16 + output.code_words().len()];
+    let stub_len = 16 * 4;
+    region[16..].copy_from_slice(output.code_words());
+    let region_start = region.as_mut_ptr() as u64;
+    let entry = region_start + u64::from(stub_len);
+    Backend::on_code_region_published(
+        &backend,
+        runtime::code::CodeRegionStubPool {
+            region_start,
+            region_end: region_start + (region.len() as u64) * 4,
+            stub_base: region_start,
+            stub_len,
+            generation: 1,
+        },
     );
     Backend::on_code_published(&backend, &mut output, entry);
+    let hot_pc = entry + (fault_index as u64) * 4;
     assert_eq!(
-        backend.resolve_fault(cold_pc, crate::HostFaultKind::Access, &PinnedMachineState),
-        crate::FaultAction::Recover {
-            state_pc: entry + u64::from(fault_offset)
+        backend.resolve_fault(hot_pc, crate::HostFaultKind::Alignment, &PinnedMachineState),
+        crate::FaultAction::Redirect {
+            host_pc: region_start
         },
+    );
+    assert_eq!(region[1], enc::dmb(0x9));
+    assert_eq!(
+        backend.resolve_fault(
+            region_start,
+            crate::HostFaultKind::Access,
+            &PinnedMachineState
+        ),
+        crate::FaultAction::Recover { state_pc: hot_pc },
     );
     let mut context = GuestContext::default();
     let site = backend
-        .recover_fault(cold_pc, &PinnedMachineState, &mut context)
+        .recover_fault(region_start, &PinnedMachineState, &mut context)
         .unwrap()
         .unwrap();
     assert_eq!(site.guest_ip, 0x1005);
@@ -4806,7 +4910,7 @@ fn acqrel_load_has_no_hot_padding_and_keeps_cold_fault_state() {
     assert_eq!(context.gpr[0], 7);
     assert_eq!(
         backend
-            .recover_signal(cold_pc + 4, &PinnedMachineState, &mut context)
+            .recover_signal(region_start + 4, &PinnedMachineState, &mut context)
             .unwrap(),
         None,
     );
@@ -4814,7 +4918,23 @@ fn acqrel_load_has_no_hot_padding_and_keeps_cold_fault_state() {
 
 #[test]
 fn load_cache_metadata_rejects_the_old_inline_rewrite() {
-    let mut output = compile(&[0x8b, 0x11]); // mov edx,[rcx]
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let mut output = backend
+        .compiler()
+        .compile_cacheable_in(
+            CompileRequest::new(0x1000),
+            &Code {
+                rip: 0x1000,
+                bytes: &[0x8b, 0x11],
+            },
+            runtime::compile::TranslationContext::BASELINE,
+            runtime::artifact_cache::ArtifactRequirements::ALL,
+        )
+        .unwrap();
     let [
         TsoPatch::Load {
             fault_offset,

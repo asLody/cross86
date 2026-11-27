@@ -1,6 +1,6 @@
 use crate::code_pos::HostAddr;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::CodeHeapPlatform;
 
@@ -34,8 +34,7 @@ pub fn patch_code_words(platform: &CodeHeapPlatform, patches: &mut [CodePatchWor
 
     with_write_window(platform, || unsafe {
         for patch in patches.iter() {
-            // SAFETY: caller guarantees each address points at a writable/executable JIT code word.
-            core::ptr::write_volatile(patch.addr.as_code_ptr(), patch.word);
+            (&*(patch.addr.as_code_ptr().cast::<AtomicU32>())).store(patch.word, Ordering::Release);
         }
     });
 
@@ -69,8 +68,7 @@ pub fn patch_code_words(platform: &CodeHeapPlatform, patches: &mut [CodePatchWor
 #[inline]
 pub fn patch_code_word(platform: &CodeHeapPlatform, addr: HostAddr, word: u32) {
     with_write_window(platform, || unsafe {
-        // SAFETY: caller guarantees `addr` points at a writable/executable JIT code word.
-        core::ptr::write_volatile(addr.as_code_ptr(), word);
+        (&*(addr.as_code_ptr().cast::<AtomicU32>())).store(word, Ordering::Release);
     });
     (platform.sync_instruction_visibility)(addr.get() as usize, size_of::<u32>());
 }
@@ -106,9 +104,8 @@ pub fn patch_code_pair(
     }
 
     with_write_window(platform, || unsafe {
-        // SAFETY: caller guarantees both addresses are writable code words.
-        core::ptr::write_volatile(first_addr.as_code_ptr(), first_word);
-        core::ptr::write_volatile(second_addr.as_code_ptr(), second_word);
+        (&*(first_addr.as_code_ptr().cast::<AtomicU32>())).store(first_word, Ordering::Release);
+        (&*(second_addr.as_code_ptr().cast::<AtomicU32>())).store(second_word, Ordering::Release);
     });
 
     let start = first_addr.min(second_addr).get() as usize;

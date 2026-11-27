@@ -442,19 +442,313 @@ pub struct CachedUnit {
     pub unit: CompiledUnit,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct UnitRecord {
-    unit: CompiledUnit,
-    publication: u64,
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct CompactUnitEntry {
+    guest_start: u64,
+    entry_offset: u32,
+    chained_entry_offset: u32,
+    cache_entry_offset: u32,
+    flags: u8,
 }
 
-impl UnitRecord {
+const _: () = assert!(core::mem::size_of::<CompactUnitEntry>() == 24);
+
+impl CompactUnitEntry {
+    const DIRECT_LINK_VALID: u8 = 1 << 0;
+    const CACHE_ENTRY_VALID: u8 = 1 << 1;
+
+    #[inline]
+    fn try_from_block(primary: CompiledBlock, block: CompiledBlock) -> Option<Self> {
+        if block.guest_end != primary.guest_end
+            || block.code_start != primary.code_start
+            || block.code_len_bytes != primary.code_len_bytes
+            || block.split_offset != primary.split_offset
+            || block.gap_bytes != primary.gap_bytes
+            || block.instruction_count != primary.instruction_count
+            || block.cut_at_budget != primary.cut_at_budget
+        {
+            return None;
+        }
+        let entry_offset = u32::try_from(
+            block
+                .entry
+                .get()
+                .get()
+                .checked_sub(block.code_start.get().get())?,
+        )
+        .ok()?;
+        let flags = u8::from(block.direct_link_valid) * Self::DIRECT_LINK_VALID
+            | u8::from(block.cache_entry_valid) * Self::CACHE_ENTRY_VALID;
+        Some(Self {
+            guest_start: block.guest_start,
+            entry_offset,
+            chained_entry_offset: block.chained_entry_offset,
+            cache_entry_offset: block.cache_entry_offset,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn to_block(self, primary: CompiledBlock) -> CompiledBlock {
+        let entry_addr = primary
+            .code_start
+            .get()
+            .get()
+            .wrapping_add(u64::from(self.entry_offset));
+        let entry = HostBlockId::new(
+            NonZeroU64::new(entry_addr)
+                .unwrap_or_else(|| unreachable!("compact unit entry address must be non-zero")),
+        );
+        CompiledBlock {
+            guest_start: self.guest_start,
+            guest_end: primary.guest_end,
+            code_start: primary.code_start,
+            entry,
+            code_len_bytes: primary.code_len_bytes,
+            split_offset: primary.split_offset,
+            gap_bytes: primary.gap_bytes,
+            instruction_count: primary.instruction_count,
+            chained_entry_offset: self.chained_entry_offset,
+            direct_link_valid: (self.flags & Self::DIRECT_LINK_VALID) != 0,
+            cache_entry_valid: (self.flags & Self::CACHE_ENTRY_VALID) != 0,
+            cache_entry_offset: self.cache_entry_offset,
+            cut_at_budget: primary.cut_at_budget,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum StoredUnitOverflow {
+    Compact {
+        entries: Option<Box<[CompactUnitEntry]>>,
+        primary_entry_count: u32,
+        covered_ranges: Option<Box<[GuestRange]>>,
+        code_version: Option<crate::block::CodeVersion>,
+        mapped_code: Option<crate::code_owner::MappedCodeOwnership>,
+    },
+    Full(CompiledUnit),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StoredUnit {
+    code_start: HostBlockId,
+    overflow: Option<Box<StoredUnitOverflow>>,
+    guest_len: u32,
+    code_len_bytes: u32,
+    split_offset: u32,
+    gap_bytes: u32,
+    chained_entry_offset: u32,
+    cache_entry_offset: u32,
+    instruction_count: u16,
+    flags: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<StoredUnit>() == 48);
+
+impl StoredUnit {
+    const DIRECT_LINK_VALID: u8 = 1 << 0;
+    const CACHE_ENTRY_VALID: u8 = 1 << 1;
+    const CUT_AT_BUDGET: u8 = 1 << 2;
+    const PUSHES_CALLRET: u8 = 1 << 3;
+
+    pub(super) fn from_unit(unit: CompiledUnit) -> Self {
+        let primary = unit.primary_block();
+        let guest_len = primary
+            .guest_end
+            .checked_sub(primary.guest_start)
+            .and_then(|d| u32::try_from(d).ok());
+        let compact_primary = primary.entry == primary.code_start && guest_len.is_some();
+        let compact_entries = if compact_primary {
+            let entries = unit.entry_blocks();
+            if entries.len() <= 1 {
+                Some(None)
+            } else {
+                entries
+                    .iter()
+                    .copied()
+                    .map(|entry| CompactUnitEntry::try_from_block(primary, entry))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|v| Some(v.into_boxed_slice()))
+            }
+        } else {
+            None
+        };
+        let Some(compact_entries) = compact_entries else {
+            return Self {
+                code_start: primary.code_start,
+                overflow: Some(Box::new(StoredUnitOverflow::Full(unit))),
+                guest_len: 0,
+                code_len_bytes: 0,
+                split_offset: 0,
+                gap_bytes: 0,
+                chained_entry_offset: 0,
+                cache_entry_offset: 0,
+                instruction_count: 0,
+                flags: 0,
+            };
+        };
+        let (_, _, primary_entry_count, pushes_callret, covered_ranges, code_version, mapped_code) =
+            unit.into_raw_parts();
+        let needs_overflow = compact_entries.is_some()
+            || primary_entry_count != 1
+            || covered_ranges.is_some()
+            || code_version.is_some()
+            || mapped_code.is_some();
+        let overflow = needs_overflow.then(|| {
+            Box::new(StoredUnitOverflow::Compact {
+                entries: compact_entries,
+                primary_entry_count,
+                covered_ranges,
+                code_version,
+                mapped_code,
+            })
+        });
+        let flags = u8::from(primary.direct_link_valid) * Self::DIRECT_LINK_VALID
+            | u8::from(primary.cache_entry_valid) * Self::CACHE_ENTRY_VALID
+            | u8::from(primary.cut_at_budget) * Self::CUT_AT_BUDGET
+            | u8::from(pushes_callret) * Self::PUSHES_CALLRET;
+        Self {
+            code_start: primary.code_start,
+            overflow,
+            guest_len: guest_len.unwrap_or(0),
+            code_len_bytes: primary.code_len_bytes,
+            split_offset: primary.split_offset,
+            gap_bytes: primary.gap_bytes,
+            chained_entry_offset: primary.chained_entry_offset,
+            cache_entry_offset: primary.cache_entry_offset,
+            instruction_count: primary.instruction_count,
+            flags,
+        }
+    }
+
+    #[inline]
+    fn primary_block(&self, guest_start: u64) -> CompiledBlock {
+        if let Some(StoredUnitOverflow::Full(unit)) = self.overflow.as_deref() {
+            return unit.primary_block();
+        }
+        CompiledBlock {
+            guest_start,
+            guest_end: guest_start.wrapping_add(u64::from(self.guest_len)),
+            code_start: self.code_start,
+            entry: self.code_start,
+            code_len_bytes: self.code_len_bytes,
+            split_offset: self.split_offset,
+            gap_bytes: self.gap_bytes,
+            instruction_count: self.instruction_count,
+            chained_entry_offset: self.chained_entry_offset,
+            direct_link_valid: (self.flags & Self::DIRECT_LINK_VALID) != 0,
+            cache_entry_valid: (self.flags & Self::CACHE_ENTRY_VALID) != 0,
+            cache_entry_offset: self.cache_entry_offset,
+            cut_at_budget: (self.flags & Self::CUT_AT_BUDGET) != 0,
+        }
+    }
+
+    #[inline]
+    fn entry_count(&self) -> usize {
+        match self.overflow.as_deref() {
+            None => 1,
+            Some(StoredUnitOverflow::Compact { entries, .. }) => {
+                entries.as_ref().map_or(1, |entries| entries.len())
+            }
+            Some(StoredUnitOverflow::Full(unit)) => unit.entry_blocks().len(),
+        }
+    }
+
+    #[inline]
+    fn primary_entry_count(&self) -> usize {
+        match self.overflow.as_deref() {
+            None => 1,
+            Some(StoredUnitOverflow::Compact {
+                primary_entry_count,
+                ..
+            }) => *primary_entry_count as usize,
+            Some(StoredUnitOverflow::Full(unit)) => unit.primary_entries().len(),
+        }
+    }
+
+    fn is_unit_preferred_over(&self, guest_start: u64, candidate: &CompiledUnit) -> bool {
+        let existing_entries = self.entry_count();
+        let candidate_entries = candidate.entry_blocks().len();
+        if candidate_entries != existing_entries {
+            return candidate_entries > existing_entries;
+        }
+        candidate
+            .primary_block()
+            .is_preferred_entry_over(self.primary_block(guest_start))
+    }
+
+    fn for_each_direct_link_rip(&self, guest_start: u64, mut f: impl FnMut(u64)) {
+        match self.overflow.as_deref() {
+            Some(StoredUnitOverflow::Full(unit)) => {
+                for entry in unit.primary_entries() {
+                    if entry.is_direct_link_target() {
+                        f(entry.guest_start);
+                    }
+                }
+            }
+            Some(StoredUnitOverflow::Compact {
+                entries: Some(entries),
+                primary_entry_count,
+                ..
+            }) => {
+                let primary = self.primary_block(guest_start);
+                for entry in &entries[..(*primary_entry_count as usize).min(entries.len())] {
+                    let block = entry.to_block(primary);
+                    if block.is_direct_link_target() {
+                        f(block.guest_start);
+                    }
+                }
+            }
+            _ => {
+                let primary = self.primary_block(guest_start);
+                if primary.is_direct_link_target() {
+                    f(primary.guest_start);
+                }
+            }
+        }
+    }
+
+    fn into_unit(self, guest_start: u64) -> CompiledUnit {
+        let primary = self.primary_block(guest_start);
+        let pushes_callret = (self.flags & Self::PUSHES_CALLRET) != 0;
+        match self.overflow.map(|b| *b) {
+            None => {
+                CompiledUnit::from_raw_parts(primary, None, 1, pushes_callret, None, None, None)
+            }
+            Some(StoredUnitOverflow::Full(unit)) => unit,
+            Some(StoredUnitOverflow::Compact {
+                entries,
+                primary_entry_count,
+                covered_ranges,
+                code_version,
+                mapped_code,
+            }) => {
+                let entries = entries.map(|compact| {
+                    compact
+                        .iter()
+                        .map(|entry| entry.to_block(primary))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                });
+                CompiledUnit::from_raw_parts(
+                    primary,
+                    entries,
+                    primary_entry_count,
+                    pushes_callret,
+                    covered_ranges,
+                    code_version,
+                    mapped_code,
+                )
+            }
+        }
+    }
+
     #[must_use]
     #[inline]
-    fn into_cached(self, domain: CacheDomain) -> CachedUnit {
+    fn into_cached(self, domain: CacheDomain, guest_start: u64) -> CachedUnit {
         CachedUnit {
             domain,
-            unit: self.unit,
+            unit: self.into_unit(guest_start),
         }
     }
 }
@@ -798,7 +1092,7 @@ pub struct BlockCache {
     direct_link_filter: DirectLinkFilter,
     track_unit_order: bool,
     unit_count: AtomicUsize,
-    units: SpinMutex<HashMap<CompactCacheKey, UnitRecord>>,
+    units: SpinMutex<HashMap<CompactCacheKey, StoredUnit>>,
     unit_order: SpinMutex<UnitOrder>,
     coverage: SpinMutex<CoverageIndex>,
 }
@@ -1039,13 +1333,17 @@ impl BlockCache {
             guest_rip: existing_primary.unit_guest_start,
             domain_id,
         };
-        let existing = &units.get(&existing_key)?.unit;
-        let existing_entry_count = existing.entry_blocks().len();
+        let existing = units.get(&existing_key)?;
+        let existing_entry_count = existing.entry_count();
         if primary_entry_count != existing_entry_count {
             return (primary_entry_count <= existing_entry_count).then_some(existing_primary);
         }
         (!EntryQuality::new(guest_start, guest_end, instruction_count, cut_at_budget)
-            .is_preferred_over(existing.primary_block().entry_quality()))
+            .is_preferred_over(
+                existing
+                    .primary_block(existing_key.guest_rip)
+                    .entry_quality(),
+            ))
         .then_some(existing_primary)
     }
 
@@ -1113,7 +1411,7 @@ impl BlockCache {
                 domain_id,
             };
             if let Some(existing_unit) = units.get(&existing_unit_key) {
-                if !unit.is_preferred_over(&existing_unit.unit) {
+                if !existing_unit.is_unit_preferred_over(existing_unit_key.guest_rip, &unit) {
                     return Some((
                         PublishUnitResult {
                             primary: existing_primary,
@@ -1167,7 +1465,7 @@ impl BlockCache {
                         }
                         let existing_is_standalone = units
                             .get(&existing_unit_key)
-                            .is_some_and(|record| record.unit.primary_entries().len() == 1);
+                            .is_some_and(|record| record.primary_entry_count() == 1);
                         if existing_is_standalone
                             && new_unit_guest_start <= existing.unit_guest_start
                             && new_entry.is_preferred_entry_over(existing.block)
@@ -1204,33 +1502,29 @@ impl BlockCache {
         let mut order = self.track_unit_order.then(|| self.unit_order.lock());
         let publication = order.as_mut().map_or(0, |order| order.next_publication());
         let mut units = self.units.lock();
-        units.insert(unit_key, UnitRecord { unit, publication });
+        self.insert_cover_records_for_unit(domain, &unit);
+        units.insert(unit_key, StoredUnit::from_unit(unit));
         self.unit_count.store(units.len(), AtomicOrdering::Release);
         if let Some(order) = order.as_mut() {
             order.record(unit_key, publication, &units);
         }
-        let Some(record) = units.get(&unit_key) else {
-            unreachable!("published unit record must exist");
-        };
-        self.insert_cover_records_for_unit(domain, &record.unit);
         let new_direct_links = entries
             .as_ref()
             .iter()
             .filter(|entry| entry.is_direct_link_target())
             .count();
         let rebuilt_filter = self.direct_link_filter.maybe_grow(new_direct_links, || {
-            units.iter().flat_map(|(&key, record)| {
+            let mut keys = Vec::new();
+            for (&key, record) in units.iter() {
                 let d = self.domains.get(key.domain_id);
-                record
-                    .unit
-                    .primary_entries()
-                    .iter()
-                    .filter(|entry| entry.is_direct_link_target())
-                    .map(move |entry| CacheKey {
-                        guest_rip: entry.guest_start,
+                record.for_each_direct_link_rip(key.guest_rip, |guest_rip| {
+                    keys.push(CacheKey {
+                        guest_rip,
                         domain: d,
-                    })
-            })
+                    });
+                });
+            }
+            keys.into_iter()
         });
         drop(units);
         drop(order);
@@ -1297,7 +1591,9 @@ impl BlockCache {
             let mut units = self.units.lock();
             let retired = units
                 .drain()
-                .map(|(key, record)| record.into_cached(self.domains.get(key.domain_id)))
+                .map(|(key, record)| {
+                    record.into_cached(self.domains.get(key.domain_id), key.guest_rip)
+                })
                 .collect::<Vec<_>>();
             self.unit_count.store(0, AtomicOrdering::Release);
             retired
@@ -1491,19 +1787,20 @@ impl BlockCache {
                 guest_rip: unit_guest_start,
                 domain_id,
             })
-            .map(|record| record.unit.primary_block())
+            .map(|record| record.primary_block(unit_guest_start))
     }
 
     fn remove_unit_locked(
         &self,
-        units: &mut HashMap<CompactCacheKey, UnitRecord>,
+        units: &mut HashMap<CompactCacheKey, StoredUnit>,
         unit_key: CompactCacheKey,
     ) -> Option<CachedUnit> {
         let record = units.remove(&unit_key)?;
         self.unit_count.store(units.len(), AtomicOrdering::Release);
         let domain = self.domains.get(unit_key.domain_id);
-        self.remove_cover_records_for_unit(domain, &record.unit);
-        for entry in record.unit.primary_entries() {
+        let unit = record.into_unit(unit_key.guest_rip);
+        self.remove_cover_records_for_unit(domain, &unit);
+        for entry in unit.primary_entries() {
             let key = CacheKey {
                 guest_rip: entry.guest_start,
                 domain,
@@ -1515,7 +1812,7 @@ impl BlockCache {
             let slot = &self.shards[self.shard_index(key)];
             slot.remove_unit(compact, unit_key.guest_rip);
         }
-        Some(record.into_cached(domain))
+        Some(CachedUnit { domain, unit })
     }
 
     fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {

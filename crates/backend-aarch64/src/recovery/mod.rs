@@ -35,12 +35,14 @@ pub(crate) struct RecoveryHeader {
 
 #[derive(Debug)]
 pub(crate) struct RecoveryBlock {
-    layout: PublishedCodeLayout,
+    hot_base: core::num::NonZeroU64,
     tail: RecoveryTail,
+    split_offset: u32,
+    gap_bytes: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<RecoveryBlock>() == 32);
-const _: () = assert!(core::mem::size_of::<Option<RecoveryBlock>>() == 32);
+const _: () = assert!(core::mem::size_of::<RecoveryBlock>() == 24);
+const _: () = assert!(core::mem::size_of::<Option<RecoveryBlock>>() == 24);
 
 impl RecoveryBlock {
     pub(crate) fn new(layout: PublishedCodeLayout, tail: RecoveryTail) -> Option<Self> {
@@ -58,12 +60,27 @@ impl RecoveryBlock {
             return None;
         }
         let _ = layout.logical_to_pc(return_byte_offset)?;
-        Some(Self { layout, tail })
+        Some(Self {
+            hot_base: layout.hot_base,
+            tail,
+            split_offset: layout.split_offset,
+            gap_bytes: layout.gap_bytes,
+        })
     }
 
     #[inline]
-    pub(crate) const fn layout(&self) -> PublishedCodeLayout {
-        self.layout
+    pub(crate) fn layout(&self) -> PublishedCodeLayout {
+        let code_len_bytes = self.tail.code_len_bytes();
+        if self.gap_bytes == 0 || self.split_offset >= code_len_bytes {
+            PublishedCodeLayout::contiguous(self.hot_base, code_len_bytes)
+        } else {
+            PublishedCodeLayout::split(
+                self.hot_base,
+                self.split_offset,
+                code_len_bytes,
+                self.gap_bytes,
+            )
+        }
     }
 
     #[inline]
@@ -73,21 +90,21 @@ impl RecoveryBlock {
 
     #[inline]
     fn host_return(&self) -> u64 {
-        self.layout
+        self.layout()
             .logical_to_pc(self.tail.return_byte_offset())
             .unwrap_or(0)
     }
 
-    pub(crate) const fn occupied_ranges(&self) -> [(u64, u64); 2] {
-        self.layout.occupied_ranges()
+    pub(crate) fn occupied_ranges(&self) -> [(u64, u64); 2] {
+        self.layout().occupied_ranges()
     }
 
-    pub(crate) const fn contains(&self, host_pc: u64) -> bool {
-        self.layout.contains_pc(host_pc)
+    pub(crate) fn contains(&self, host_pc: u64) -> bool {
+        self.layout().contains_pc(host_pc)
     }
 
     pub(crate) fn lookup(&self, host_pc: u64) -> Option<(RecoveryFault, RecoveryStatepoint)> {
-        let logical = self.layout.pc_to_logical(host_pc)?;
+        let logical = self.layout().pc_to_logical(host_pc)?;
         let body_byte_offset = self.tail.body_word_offset().checked_mul(4)?;
         let byte_offset = logical.checked_sub(body_byte_offset)?;
         if byte_offset & 3 != 0 {
@@ -156,7 +173,7 @@ impl RecoveryBlock {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<SignalSite>, RecoveryError> {
-        let Some(logical) = self.layout.pc_to_logical(host_pc) else {
+        let Some(logical) = self.layout().pc_to_logical(host_pc) else {
             return Ok(None);
         };
         let frame_bytes = self.tail.frame_bytes();

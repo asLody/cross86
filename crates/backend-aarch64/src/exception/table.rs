@@ -3,7 +3,7 @@ use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use runtime::code::{CodeHeapPlatform, PublishedCodeLayout};
+use runtime::code::{CodeHeapPlatform, CodeRegionStubPool, PublishedCodeLayout};
 use runtime::context::GuestContext;
 use runtime::sync::{ParkingMutex, SpinMutex};
 
@@ -15,15 +15,14 @@ use crate::recovery::{
 };
 
 use super::atomic::{AtomicSite, AtomicSiteSpec};
-use super::tso::{TsoRole, TsoSite, TsoSiteSpec};
+use super::tso::{LazyTsoPool, TsoRole, TsoSite, TsoSiteSpec};
 use super::{FaultAction, HostFaultKind};
 
-// This is the lookup bucket granularity, not the host VM page size. A larger
-// host page simply contributes entries to several adjacent buckets.
 const PAGE_SHIFT: u32 = 12;
 const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const BUCKET_COUNT: usize = 4096;
 const BUCKET_MASK: usize = BUCKET_COUNT - 1;
+const PAGE_ENTRY_TAG: usize = 1;
 
 #[inline(always)]
 fn finish_interrupted_reads() {
@@ -47,7 +46,8 @@ const SCRATCH_POOL_COUNT: usize = 8;
 #[derive(Debug)]
 pub(crate) struct ExceptionTable {
     platform: CodeHeapPlatform,
-    buckets: Box<[AtomicPtr<PageEntry>]>,
+    buckets: Box<[AtomicPtr<u8>]>,
+    lazy_tso: LazyTsoPool,
     scratch_pool: [SpinMutex<TailScratch>; SCRATCH_POOL_COUNT],
     owned: ParkingMutex<OwnedTable>,
 }
@@ -59,9 +59,15 @@ impl ExceptionTable {
         Self {
             platform,
             buckets: buckets.into_boxed_slice(),
+            lazy_tso: LazyTsoPool::default(),
             scratch_pool: core::array::from_fn(|_| SpinMutex::new(TailScratch::default())),
             owned: ParkingMutex::new(OwnedTable::default()),
         }
+    }
+
+    pub(crate) fn register_tso_stub_pool(&self, pool: CodeRegionStubPool) {
+        let _owned = self.owned.lock();
+        self.lazy_tso.register_locked(pool);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -184,12 +190,16 @@ impl ExceptionTable {
             return Some(published);
         }
 
-        let block = PublishedBlock { recovery };
-        let block_ptr = {
-            let block = owned.blocks.push(block);
-            NonZeroUsize::new(block as *const PublishedBlock as usize)
-                .unwrap_or_else(|| unreachable!("arena addresses are non-zero"))
+        let block = PublishedBlock {
+            recovery,
+            bucket_next: AtomicPtr::new(ptr::null_mut()),
         };
+        let OwnedTable { blocks, pages, .. } = &mut *owned;
+        let block_ref = blocks.push(block);
+        let block_raw_ptr = block_ref as *mut PublishedBlock as *mut u8;
+        let block_addr = NonZeroUsize::new(block_raw_ptr as usize)
+            .unwrap_or_else(|| unreachable!("arena addresses are non-zero"));
+        let mut used_inline = false;
         let mut prev_last_page: Option<u64> = None;
         for (start, end) in ranges {
             if end <= start {
@@ -205,11 +215,19 @@ impl ExceptionTable {
             }
             for page in first_page..=last_page {
                 let bucket = &self.buckets[bucket(page << PAGE_SHIFT)];
-                let entry = owned.pages.push(PageEntry::new(block_ptr));
-                let entry_ptr = entry as *mut PageEntry;
-                let head = bucket.load(Ordering::Relaxed);
-                entry.bucket_next.store(head, Ordering::Relaxed);
-                bucket.store(entry_ptr, Ordering::Release);
+                if !used_inline {
+                    used_inline = true;
+                    let head = bucket.load(Ordering::Relaxed);
+                    block_ref.bucket_next.store(head, Ordering::Relaxed);
+                    bucket.store(block_raw_ptr, Ordering::Release);
+                } else {
+                    let entry = pages.push(PageEntry::new(block_addr));
+                    let head = bucket.load(Ordering::Relaxed);
+                    entry.bucket_next.store(head, Ordering::Relaxed);
+                    let tagged =
+                        (entry as *mut PageEntry as *mut u8).map_addr(|addr| addr | PAGE_ENTRY_TAG);
+                    bucket.store(tagged, Ordering::Release);
+                }
             }
             prev_last_page = Some(last_page);
         }
@@ -235,19 +253,30 @@ impl ExceptionTable {
         let Some(entry) = self.lookup(host_pc) else {
             return FaultAction::Unhandled;
         };
+        if entry.is_lazy_cold {
+            return FaultAction::Recover {
+                state_pc: entry.state_pc,
+            };
+        }
         let layout = entry.block().layout();
-        let Some(binding) = entry.tso else {
-            return entry
-                .atomic
-                .map_or(FaultAction::Recover { state_pc: host_pc }, |binding| {
-                    binding
-                        .site()
-                        .resolve(layout, kind, &self.platform, machine)
-                });
-        };
-        binding
-            .site()
-            .resolve(layout, binding.role, kind, &self.platform)
+        if let Some(binding) = entry.tso {
+            return binding
+                .site()
+                .resolve(layout, binding.role, kind, &self.platform);
+        }
+        if let Some(binding) = entry.atomic {
+            return binding
+                .site()
+                .resolve(layout, kind, &self.platform, machine);
+        }
+        if kind == HostFaultKind::Alignment
+            && let Some(action) = self.lazy_tso.resolve_alignment(host_pc, &self.platform)
+        {
+            return action;
+        }
+        FaultAction::Recover {
+            state_pc: entry.state_pc,
+        }
     }
 
     pub(crate) fn recover<S: MachineState>(
@@ -285,41 +314,71 @@ impl ExceptionTable {
     }
 
     fn lookup(&self, host_pc: u64) -> Option<Lookup> {
-        let block = self.block(host_pc)?;
-        let layout = block.recovery.layout();
-        let tso = block.tso_binding(host_pc);
-        let atomic = block.atomic_binding(host_pc);
-        let state_pc = tso.map_or(host_pc, |binding| binding.site().hot_pc(layout));
-        let (fault, statepoint) = block.recovery.lookup(state_pc)?;
+        if let Some(block) = self.block(host_pc) {
+            let layout = block.recovery.layout();
+            let tso = block.tso_binding(host_pc);
+            let atomic = block.atomic_binding(host_pc);
+            let state_pc = tso.map_or(host_pc, |binding| binding.site().hot_pc(layout));
+            let (fault, statepoint) = block.recovery.lookup(state_pc)?;
+            return Some(Lookup {
+                block: &block.recovery as *const RecoveryBlock as usize,
+                fault,
+                statepoint,
+                state_pc,
+                tso,
+                atomic,
+                is_lazy_cold: false,
+            });
+        }
+        let hot_pc = self.lazy_tso.lookup_stub_hot_pc(host_pc)?;
+        let block = self.block(hot_pc)?;
+        let (fault, statepoint) = block.recovery.lookup(hot_pc)?;
         Some(Lookup {
             block: &block.recovery as *const RecoveryBlock as usize,
             fault,
             statepoint,
-            tso,
-            atomic,
+            state_pc: hot_pc,
+            tso: None,
+            atomic: None,
+            is_lazy_cold: true,
         })
     }
 
     fn block(&self, host_pc: u64) -> Option<&PublishedBlock> {
-        let mut page = self.buckets[bucket(host_pc)].load(Ordering::Acquire);
-        while !page.is_null() {
-            let current = unsafe { &*page };
-            let block = current.block();
-            if block.recovery.contains(host_pc) {
-                return Some(block);
+        let mut node = self.buckets[bucket(host_pc)].load(Ordering::Acquire);
+        while !node.is_null() {
+            if (node.addr() & PAGE_ENTRY_TAG) == 0 {
+                let current = unsafe { &*node.cast::<PublishedBlock>() };
+                if current.recovery.contains(host_pc) {
+                    return Some(current);
+                }
+                node = current.bucket_next.load(Ordering::Acquire);
+            } else {
+                let entry = unsafe {
+                    &*node
+                        .map_addr(|addr| addr & !PAGE_ENTRY_TAG)
+                        .cast::<PageEntry>()
+                };
+                let current = entry.block();
+                if current.recovery.contains(host_pc) {
+                    return Some(current);
+                }
+                node = entry.bucket_next.load(Ordering::Acquire);
             }
-            page = current.bucket_next.load(Ordering::Acquire);
         }
         None
     }
 }
 
 #[derive(Debug)]
+#[repr(C)]
 struct PublishedBlock {
     recovery: RecoveryBlock,
+    bucket_next: AtomicPtr<u8>,
 }
 
 const _: () = assert!(core::mem::size_of::<PublishedBlock>() == 32);
+const _: () = assert!(core::mem::align_of::<PublishedBlock>() >= 8);
 const _: () = assert!(core::mem::size_of::<Option<PublishedBlock>>() == 32);
 
 impl PublishedBlock {
@@ -353,9 +412,10 @@ impl PublishedBlock {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 struct PageEntry {
     block: NonZeroUsize,
-    bucket_next: AtomicPtr<PageEntry>,
+    bucket_next: AtomicPtr<u8>,
 }
 
 impl PageEntry {
@@ -367,14 +427,12 @@ impl PageEntry {
     }
 
     fn block(&self) -> &PublishedBlock {
-        unsafe {
-            // SAFETY: published blocks remain owned by this append-only table.
-            &*(self.block.get() as *const PublishedBlock)
-        }
+        unsafe { &*(self.block.get() as *const PublishedBlock) }
     }
 }
 
 const _: () = assert!(core::mem::size_of::<PageEntry>() == 2 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::align_of::<PageEntry>() >= 8);
 const _: () =
     assert!(core::mem::size_of::<Option<PageEntry>>() == core::mem::size_of::<PageEntry>());
 
@@ -383,16 +441,15 @@ struct Lookup {
     block: usize,
     fault: RecoveryFault,
     statepoint: RecoveryStatepoint,
+    state_pc: u64,
     tso: Option<TsoBinding>,
     atomic: Option<AtomicBinding>,
+    is_lazy_cold: bool,
 }
 
 impl Lookup {
     fn block(&self) -> &RecoveryBlock {
-        unsafe {
-            // SAFETY: recovery blocks remain owned by this append-only table.
-            &*(self.block as *const RecoveryBlock)
-        }
+        unsafe { &*(self.block as *const RecoveryBlock) }
     }
 }
 
@@ -427,7 +484,7 @@ impl AtomicBinding {
 
 #[derive(Debug)]
 struct StableArena<T, const N: usize> {
-    slabs: Vec<Box<[Option<T>; N]>>,
+    slabs: Vec<Box<[Option<T>]>>,
     len: usize,
 }
 
@@ -445,7 +502,9 @@ impl<T, const N: usize> StableArena<T, N> {
         assert!(N != 0, "stable arena slabs cannot be empty");
         let slot = self.len % N;
         if slot == 0 {
-            self.slabs.push(Box::new(core::array::from_fn(|_| None)));
+            let mut slab = Vec::with_capacity(N);
+            slab.resize_with(N, || None);
+            self.slabs.push(slab.into_boxed_slice());
         }
         self.len += 1;
         let entry = &mut self
@@ -466,10 +525,8 @@ impl<T, const N: usize> StableArena<T, N> {
 
 #[derive(Debug, Default)]
 struct OwnedTable {
-    // Page entries retain pointers to slab-backed blocks; both arenas are append-only.
-    blocks: StableArena<PublishedBlock, 64>,
-    pages: StableArena<PageEntry, 256>,
-    // Recovery metadata of the published blocks, append-only like them.
+    blocks: StableArena<PublishedBlock, 1024>,
+    pages: StableArena<PageEntry, 1024>,
     tails: TailArena,
 }
 
