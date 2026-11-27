@@ -5,8 +5,8 @@ use crate::context::GuestContext;
 
 use super::{
     cross86_atomic_op, cross86_cpuid_noop, cross86_environment_call_noop, cross86_idiv128,
-    cross86_rdrand_fallback, cross86_sse_estimate, cross86_udiv128, cross86_x87_fast_op,
-    cross86_x87_fxrstor_legacy, cross86_x87_fxsave_legacy, cross86_x87_op, cross86_xrstor,
+    cross86_rdrand_fallback, cross86_sse_estimate, cross86_udiv128, cross86_x87_fast_op_ptr,
+    cross86_x87_fxrstor_legacy, cross86_x87_fxsave_legacy, cross86_x87_op_ptr, cross86_xrstor,
     cross86_xsave,
 };
 
@@ -83,12 +83,12 @@ impl Default for HelperTable {
             runtime_call: cross86_runtime_call,
             sse_estimate: cross86_sse_estimate,
             atomic_op: cross86_atomic_op,
-            x87_op: cross86_x87_op,
+            x87_op: cross86_x87_op_ptr(),
             x87_fxsave_legacy: cross86_x87_fxsave_legacy,
             x87_fxrstor_legacy: cross86_x87_fxrstor_legacy,
             xsave: cross86_xsave,
             xrstor: cross86_xrstor,
-            x87_fast_op: cross86_x87_fast_op,
+            x87_fast_op: cross86_x87_fast_op_ptr(),
         }
     }
 }

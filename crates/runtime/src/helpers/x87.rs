@@ -461,22 +461,102 @@ unsafe fn x87_fxch_invalid(ctx: *mut GuestContext, i: u8) {
     unsafe { x87_raise_invalid_stack_fault(ctx) };
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
-    /// ARM64 x87 helper entry point (handles hot ops in zero-stack pure-GPR assembly,
-    /// tail-calling `cross86_x87_op_slow` for transcendentals and legacy env ops).
     pub fn cross86_x87_op(ctx: *mut GuestContext, sub: u64);
-
-    /// Pure-GPR ARM64 fast path for hot x87 sub-operations.
-    ///
-    /// Preserves all SIMD/FP registers (`v0..v31`) and `FPCR`/`FPSR`.
     pub fn cross86_x87_fast_op(ctx: *mut GuestContext, sub: u64);
-
-    /// Direct `JIT_ABI`-native entry point (`x28 = ctx`, `w16 = sub`, `x30 = lr`).
-    ///
-    /// Preserves all `JIT_ABI` registers (`x0..x15, x17..x29`, `v0..v31`), `NZCV`,
-    /// `FPCR`, and `FPSR`.
     pub fn cross86_x87_jit_fast_op();
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cross86_x87_op(ctx: *mut GuestContext, sub: u64) {
+    unsafe {
+        core::arch::asm!(
+            "bl __cross86_ec_asm_cross86_x87_op",
+            inout("x0") ctx => _,
+            inout("x1") sub => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+pub unsafe extern "C" fn cross86_x87_fast_op(ctx: *mut GuestContext, sub: u64) {
+    unsafe {
+        core::arch::asm!(
+            "bl __cross86_ec_asm_cross86_x87_fast_op",
+            inout("x0") ctx => _,
+            inout("x1") sub => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+pub unsafe extern "C" fn cross86_x87_jit_fast_op() {}
+
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+pub fn cross86_x87_op_ptr() -> unsafe extern "C" fn(*mut GuestContext, u64) {
+    let addr: usize;
+    unsafe {
+        core::arch::asm!(
+            "adrp {addr}, __cross86_ec_asm_cross86_x87_op",
+            "add {addr}, {addr}, :lo12:__cross86_ec_asm_cross86_x87_op",
+            addr = out(reg) addr,
+            options(pure, nomem, nostack),
+        );
+        core::mem::transmute(addr)
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+pub fn cross86_x87_fast_op_ptr() -> unsafe extern "C" fn(*mut GuestContext, u64) {
+    let addr: usize;
+    unsafe {
+        core::arch::asm!(
+            "adrp {addr}, __cross86_ec_asm_cross86_x87_fast_op",
+            "add {addr}, {addr}, :lo12:__cross86_ec_asm_cross86_x87_fast_op",
+            addr = out(reg) addr,
+            options(pure, nomem, nostack),
+        );
+        core::mem::transmute(addr)
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+pub fn cross86_x87_jit_fast_op_addr() -> u64 {
+    let addr: usize;
+    unsafe {
+        core::arch::asm!(
+            "adrp {addr}, __cross86_ec_asm_cross86_x87_jit_fast_op",
+            "add {addr}, {addr}, :lo12:__cross86_ec_asm_cross86_x87_jit_fast_op",
+            addr = out(reg) addr,
+            options(pure, nomem, nostack),
+        );
+    }
+    addr as u64
+}
+
+#[cfg(not(target_arch = "arm64ec"))]
+#[inline]
+pub fn cross86_x87_op_ptr() -> unsafe extern "C" fn(*mut GuestContext, u64) {
+    cross86_x87_op
+}
+
+#[cfg(not(target_arch = "arm64ec"))]
+#[inline]
+pub fn cross86_x87_fast_op_ptr() -> unsafe extern "C" fn(*mut GuestContext, u64) {
+    cross86_x87_fast_op
+}
+
+#[cfg(not(target_arch = "arm64ec"))]
+#[inline]
+pub fn cross86_x87_jit_fast_op_addr() -> u64 {
+    cross86_x87_jit_fast_op as *const () as usize as u64
 }
 
 /// Pure-GPR entry point for hot x87 sub-operations (falls back to `cross86_x87_op` on non-ARM64).

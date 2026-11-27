@@ -43,16 +43,16 @@ macro_rules! arm64_asm_header {
     .text
 .endm
 .macro SYM_BEGIN name
-    .globl "#\name"
+    .globl __cross86_ec_asm_\name
     .p2align 4
-"#\name":
+__cross86_ec_asm_\name:
 .endm
 .macro SYM_END name
 .endm
 .macro PUB_SYM_BEGIN name
-    .globl "#\name"
+    .globl __cross86_ec_asm_\name
     .p2align 4
-"#\name":
+__cross86_ec_asm_\name:
 .endm
 .macro PUB_SYM_END name
 .endm
@@ -60,7 +60,7 @@ macro_rules! arm64_asm_header {
     b "#\name"
 .endm
 .macro CALL_SYM name
-    bl "#\name"
+    bl __cross86_ec_asm_\name
 .endm
 "##
     };
@@ -189,7 +189,7 @@ core::arch::global_asm!(
     CTX_X87_PRECISE_SIGNIF = const GuestContextLayout::X87_PRECISE_SIGNIF,
 );
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn cross86_sf_arm64_fsqrt_f64(out: *mut X87SoftFloatResult, bits: u64, fcw: u32);
     fn cross86_sf_arm64_fsqrt_ext80(
@@ -227,6 +227,64 @@ unsafe extern "C" {
     );
     fn cross86_sf_arm64_load_i64_to_f64(out: *mut X87SoftFloatResult, bits: u64, fcw: u32);
 }
+
+#[cfg(target_arch = "arm64ec")]
+macro_rules! define_arm64ec_sf3 {
+    ($name:ident) => {
+        #[inline]
+        unsafe fn $name(out: *mut X87SoftFloatResult, a1: u64, a2: u32) {
+            unsafe {
+                core::arch::asm!(
+                    concat!("bl __cross86_ec_asm_", stringify!($name)),
+                    inout("x0") out => _,
+                    inout("x1") a1 => _,
+                    inout("w2") a2 => _,
+                    clobber_abi("C"),
+                );
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "arm64ec")]
+macro_rules! define_arm64ec_sf4 {
+    ($name:ident) => {
+        #[inline]
+        unsafe fn $name(out: *mut X87SoftFloatResult, a1: u64, a2: u32, a3: u32) {
+            unsafe {
+                core::arch::asm!(
+                    concat!("bl __cross86_ec_asm_", stringify!($name)),
+                    inout("x0") out => _,
+                    inout("x1") a1 => _,
+                    inout("w2") a2 => _,
+                    inout("w3") a3 => _,
+                    clobber_abi("C"),
+                );
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf3!(cross86_sf_arm64_fsqrt_f64);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf4!(cross86_sf_arm64_fsqrt_ext80);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf3!(cross86_sf_arm64_frndint_f64);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf4!(cross86_sf_arm64_frndint_ext80);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf3!(cross86_sf_arm64_fist_f64);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf4!(cross86_sf_arm64_fist_ext80);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf4!(cross86_sf_arm64_store_f64_from_ext80);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf3!(cross86_sf_arm64_store_f32_from_f64);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf4!(cross86_sf_arm64_store_f32_from_ext80);
+#[cfg(target_arch = "arm64ec")]
+define_arm64ec_sf3!(cross86_sf_arm64_load_i64_to_f64);
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
 unsafe extern "C" {
