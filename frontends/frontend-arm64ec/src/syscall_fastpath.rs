@@ -264,8 +264,11 @@ fn bytes_for_info(info: &MemoryBasicInformation) -> [u8; MEMORY_BASIC_INFORMATIO
 }
 
 fn finish_syscall(context: &mut GuestContext, status: i32) {
+    let next_rip = context.rip.wrapping_add(2);
     context.gpr[Gpr::Rax.index()] = u64::from(status as u32);
-    context.rip = context.gpr[Gpr::Rcx.index()];
+    context.gpr[Gpr::Rcx.index()] = next_rip;
+    context.gpr[Gpr::R11.index()] = context.reconstruct_rflags();
+    context.rip = next_rip;
 }
 
 fn log_query_event(event: &[u8], context: &GuestContext, extra: &[u64]) {
@@ -298,4 +301,25 @@ fn log_query_event(event: &[u8], context: &GuestContext, extra: &[u64]) {
         *slot = value;
     }
     crate::perf_map::log_transfer_event(event, &values);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_syscall_advances_rip_past_syscall_instead_of_jumping_to_rcx() {
+        let mut context = GuestContext::default();
+        context.rip = 0x0000_0000_61cd_a624;
+        context.gpr[Gpr::Rcx.index()] = u64::MAX; // NtCurrentProcess()
+        context.gpr[Gpr::R10.index()] = u64::MAX;
+        context.set_rflags(0x246);
+
+        finish_syscall(&mut context, STATUS_SUCCESS);
+
+        assert_eq!(context.rip, 0x0000_0000_61cd_a626);
+        assert_eq!(context.gpr[Gpr::Rax.index()], 0);
+        assert_eq!(context.gpr[Gpr::Rcx.index()], 0x0000_0000_61cd_a626);
+        assert_eq!(context.gpr[Gpr::R11.index()], 0x246);
+    }
 }
