@@ -4,12 +4,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use runtime::telemetry::Cross86Telemetry;
 
 use crate::abi::{
-    CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS, CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES,
-    CONTEXT_FLAGS, CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR, CONTEXT_MXCSR_COPY, CONTEXT_SS,
-    CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea, EMULATOR_DATA_ENTER,
-    EMULATOR_DATA_GUEST_CONTEXT, EMULATOR_DATA_RESUME, EMULATOR_DATA_THREAD_STATE, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, X64ReturnInstr, cross86_arm64ec_enter, cross86_arm64ec_resume,
-    current_cpu_area, current_teb,
+    Arm64EcContext, Arm64EcExtendedContext, CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS,
+    CONTEXT_DS, CONTEXT_EFLAGS, CONTEXT_ES, CONTEXT_FLAGS, CONTEXT_FS, CONTEXT_GS, CONTEXT_MXCSR,
+    CONTEXT_MXCSR_COPY, CONTEXT_SS, CONTEXT_STATUS_WORD, CONTEXT_TAG_WORD, CpuArea,
+    EMULATOR_DATA_ENTER, EMULATOR_DATA_GUEST_CONTEXT, EMULATOR_DATA_RESUME,
+    EMULATOR_DATA_THREAD_STATE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, X64ReturnInstr,
+    cross86_arm64ec_enter, cross86_arm64ec_resume, current_cpu_area, current_teb,
 };
 use crate::cpu::SystemCpuInformation;
 use crate::deferred_invalidation::MetadataUpdateKind;
@@ -18,10 +18,25 @@ use crate::memory_events::{self, EventKind, MemoryRange};
 use crate::process::ThreadRemoval;
 use crate::{call_checker, ntdll, process, thread};
 
+const fn align_up(offset: usize, align: usize) -> usize {
+    (offset + align - 1) & !(align - 1)
+}
+
 const EMULATOR_STACK_SIZE: usize = 0x40000;
-const THREAD_BLOCK_SIZE: usize = EMULATOR_STACK_SIZE + core::mem::size_of::<thread::ThreadState>();
-const _: () =
-    assert!(EMULATOR_STACK_SIZE % core::mem::align_of::<thread::ThreadState>() == 0);
+const THREAD_STATE_OFFSET: usize = EMULATOR_STACK_SIZE;
+const CONTEXT_AMD64_OFFSET: usize = align_up(
+    THREAD_STATE_OFFSET + core::mem::size_of::<thread::ThreadState>(),
+    core::mem::align_of::<Arm64EcExtendedContext>(),
+);
+const THREAD_BLOCK_SIZE: usize =
+    CONTEXT_AMD64_OFFSET + core::mem::size_of::<Arm64EcExtendedContext>();
+const _: () = {
+    assert!(THREAD_STATE_OFFSET % core::mem::align_of::<thread::ThreadState>() == 0);
+    assert!(CONTEXT_AMD64_OFFSET % core::mem::align_of::<Arm64EcExtendedContext>() == 0);
+    assert!(
+        CONTEXT_AMD64_OFFSET >= THREAD_STATE_OFFSET + core::mem::size_of::<thread::ThreadState>()
+    );
+};
 const TEB_CLIENT_ID_THREAD_OFFSET: usize = 0x48;
 const TEB_CPU_AREA_OFFSET: usize = 0x1788;
 const STATUS_ACCESS_DENIED: i32 = 0xc000_0022_u32 as i32;
@@ -133,7 +148,7 @@ pub extern "system" fn ThreadInit() -> i32 {
         ntdll::debug_print("ThreadInit: thread block allocation failed");
         return STATUS_UNSUCCESSFUL;
     };
-    let state_storage = unsafe { block.cast::<u8>().add(EMULATOR_STACK_SIZE).cast::<c_void>() };
+    let state_storage = unsafe { block.cast::<u8>().add(THREAD_STATE_OFFSET).cast::<c_void>() };
     let state_raw = unsafe { thread::init_in_place(state_storage, process) };
     let state = unsafe { &mut *state_raw.cast::<thread::ThreadState>() };
 
@@ -159,9 +174,25 @@ pub extern "system" fn ThreadInit() -> i32 {
     cpu_area.emulator_data[EMULATOR_DATA_ENTER] = cross86_arm64ec_enter as *const () as *mut c_void;
     cpu_area.emulator_data[EMULATOR_DATA_RESUME] =
         cross86_arm64ec_resume as *const () as *mut c_void;
-    // Wine initially points ContextAmd64 at EmulatorDataInline. Own ContextAmd64
-    // in per-thread storage so EmulatorDataInline remains an independent mailbox.
-    cpu_area.context_amd64 = &mut state.context_amd64.context;
+    // Wine initially points ContextAmd64 at EmulatorDataInline (CpuArea + 0x50).
+    // Relocate it into the disjoint per-thread Arm64EcExtendedContext slot in our
+    // VM block (outside ThreadState, so `&Arm64EcContext` never aliases `&mut
+    // ThreadState` during BeginSimulation) only when null or aliasing the inline
+    // slot, leaving any OS-owned ContextAmd64 untouched on native Windows.
+    let inline_slot =
+        core::ptr::addr_of_mut!(cpu_area.emulator_data_inline).cast::<Arm64EcContext>();
+    if cpu_area.context_amd64.is_null() || core::ptr::eq(cpu_area.context_amd64, inline_slot) {
+        let context_storage = unsafe {
+            block
+                .cast::<u8>()
+                .add(CONTEXT_AMD64_OFFSET)
+                .cast::<Arm64EcExtendedContext>()
+        };
+        unsafe {
+            context_storage.write(Arm64EcExtendedContext::zeroed());
+            cpu_area.context_amd64 = core::ptr::addr_of_mut!((*context_storage).context);
+        }
+    }
     unsafe {
         eflags_sideband::release_store_slot(cpu_area, 0);
     }
@@ -233,13 +264,23 @@ fn terminate_thread(thread_handle: *mut c_void) -> i32 {
         ThreadRemoval::Removed => {}
     }
 
+    let block = cpu_area.emulator_stack_limit as *mut c_void;
     cpu_area.emulator_data[0] = core::ptr::null_mut();
     cpu_area.emulator_data[1] = core::ptr::null_mut();
-    cpu_area.context_amd64 = core::ptr::null_mut();
+    if !block.is_null() {
+        let owned_context = unsafe {
+            block
+                .cast::<u8>()
+                .add(CONTEXT_AMD64_OFFSET)
+                .cast::<Arm64EcContext>()
+        };
+        if core::ptr::eq(cpu_area.context_amd64, owned_context) {
+            cpu_area.context_amd64 = core::ptr::null_mut();
+        }
+    }
     unsafe {
         eflags_sideband::release_store_slot(cpu_area, 0);
     }
-    let block = cpu_area.emulator_stack_limit as *mut c_void;
     unsafe {
         thread::drop_in_place_raw(state);
     }

@@ -15,9 +15,8 @@ use runtime::telemetry::Cross86Telemetry;
 use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
-    Arm64EcContext, Arm64EcExtendedContext, CONTEXT_RIP, CodeTarget, CpuArea, DispatchTarget,
-    EMULATOR_DATA_THREAD_STATE, EntryFrame, classify_code_target, current_cpu_area,
-    resolve_entry_target,
+    Arm64EcContext, CONTEXT_RIP, CodeTarget, CpuArea, DispatchTarget, EMULATOR_DATA_THREAD_STATE,
+    EntryFrame, classify_code_target, current_cpu_area, resolve_entry_target,
 };
 use crate::context_bridge::{self, TF};
 use crate::eflags_sideband;
@@ -171,7 +170,6 @@ impl EntryTargetCache {
 pub struct ThreadState {
     runner: Option<JitThread>,
     pub context: GuestContext,
-    pub context_amd64: Arm64EcExtendedContext,
     prepared: Option<PreparedExecution>,
     pending_single_step: bool,
     exceptions: ExceptionStack,
@@ -194,7 +192,6 @@ impl ThreadState {
             // NtSuspendThread freezes the thread while holding loader_section.
             runner: None,
             context,
-            context_amd64: Arm64EcExtendedContext::zeroed(),
             prepared: None,
             pending_single_step: false,
             exceptions: ExceptionStack::new(),
