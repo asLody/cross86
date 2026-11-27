@@ -115,7 +115,7 @@ pub fn initialize() -> &'static Process {
             continue_handler: AtomicUsize::new(continue_handler),
             pending_invalidations: PendingInvalidations::new_process(),
             terminating: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
+            threads: Mutex::new(Vec::with_capacity(256)),
         }
     })
 }

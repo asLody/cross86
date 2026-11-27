@@ -3,7 +3,6 @@ use core::ffi::c_void;
 use core::ops::ControlFlow;
 use core::sync::atomic::Ordering;
 
-use alloc::boxed::Box;
 use backend_aarch64::NativeExclusiveState;
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use runtime::context::GuestContext;
@@ -170,7 +169,7 @@ impl EntryTargetCache {
 }
 
 pub struct ThreadState {
-    runner: JitThread,
+    runner: Option<JitThread>,
     pub context: GuestContext,
     pub context_amd64: Arm64EcExtendedContext,
     prepared: Option<PreparedExecution>,
@@ -181,17 +180,19 @@ pub struct ThreadState {
 }
 
 impl ThreadState {
-    pub fn new() -> Self {
-        let process = process::initialize();
+    pub fn new(process: &'static process::Process) -> Self {
         let mut context = GuestContext::default();
         context_bridge::initialize_guest_state(&mut context);
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         Self {
-            runner: process.engine.new_thread_with_callret(
-                Arm64EcThread::new(),
-                crate::callret::guarded_callret_stack(),
-            ),
+            // Defer callret-stack VM allocation, ReturnTargetCache heap
+            // allocation, and Engine lock registration until first translated
+            // entry. ThreadInit runs under Wine's loader_section before
+            // suspend_doorbell is armed, so touching the shared translator heap
+            // or engine locks there can stall ThreadInit until a concurrent
+            // NtSuspendThread freezes the thread while holding loader_section.
+            runner: None,
             context,
             context_amd64: Arm64EcExtendedContext::zeroed(),
             prepared: None,
@@ -202,12 +203,24 @@ impl ThreadState {
         }
     }
 
+    #[inline]
+    fn ensure_runner(runner: &mut Option<JitThread>) -> &mut JitThread {
+        runner.get_or_insert_with(|| {
+            let _callbacks = ntdll::translator_memory_guard();
+            let process = process::initialize();
+            process.engine.new_thread_with_callret(
+                Arm64EcThread::new(),
+                crate::callret::guarded_callret_stack(),
+            )
+        })
+    }
+
     pub(crate) fn native_exclusive(&mut self) -> &mut NativeExclusiveState {
         &mut self.native_exclusive
     }
 
     pub fn run_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
-        let target = self.runner.resolve_frontend_entry(target);
+        let target = Self::ensure_runner(&mut self.runner).resolve_frontend_entry(target);
         context_bridge::import_entry_frame(&mut self.context, target, frame);
         let target = self.run_until_native();
         context_bridge::export_entry_frame(&self.context, frame);
@@ -216,13 +229,13 @@ impl ThreadState {
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
         self.context.backend.native_return_cookie = 0;
-        let initial = self.runner.resolve_frontend_entry(target);
+        let initial = Self::ensure_runner(&mut self.runner).resolve_frontend_entry(target);
         self.finish_native_transfer(Some(initial));
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
         }
-        let target = self.runner.resolve_frontend_entry(target);
+        let target = Self::ensure_runner(&mut self.runner).resolve_frontend_entry(target);
         self.context.rip = target;
         if Cross86Telemetry.is_enabled() {
             record_slow_entry(target, self.context.gpr[4]);
@@ -240,8 +253,7 @@ impl ThreadState {
     ) -> DispatchTarget {
         self.pending_single_step = false;
         self.context.backend.native_return_cookie = 0;
-        let resumed_guest_rip = self
-            .runner
+        let resumed_guest_rip = Self::ensure_runner(&mut self.runner)
             .resolve_frontend_entry(unsafe { context.read_u64(CONTEXT_RIP) });
         self.finish_native_transfer(Some(resumed_guest_rip));
         {
@@ -255,7 +267,8 @@ impl ThreadState {
                 self.import_exception_resume();
             }
         }
-        self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
+        self.context.rip =
+            Self::ensure_runner(&mut self.runner).resolve_frontend_entry(self.context.rip);
         context_bridge::export_entry_frame(&self.context, frame);
         self.prepare_dispatch(frame)
     }
@@ -265,8 +278,7 @@ impl ThreadState {
             .prepared
             .take()
             .unwrap_or_else(|| panic!("ARM64EC dispatcher completed without a prepared block"));
-        let result = self
-            .runner
+        let result = Self::ensure_runner(&mut self.runner)
             .complete_block_execution(&mut self.context, prepared, host_exit)
             .unwrap_or_else(|error| failure::engine(&self.context, &error));
         if let ControlFlow::Break(target) = self.handle_execution(result, false, false) {
@@ -291,7 +303,7 @@ impl ThreadState {
             }
 
             if self.pending_single_step
-                || self.runner.code_write_retry_pending()
+                || Self::ensure_runner(&mut self.runner).code_write_retry_pending()
                 || self.context.rflags_system & TF != 0
             {
                 let target = self.run_until_native();
@@ -301,7 +313,7 @@ impl ThreadState {
 
             let prepared = {
                 let _callbacks = ntdll::translator_memory_guard();
-                self.runner.prepare_block_execution(&mut self.context)
+                Self::ensure_runner(&mut self.runner).prepare_block_execution(&mut self.context)
             };
             match prepared {
                 Ok(prepared) => {
@@ -310,8 +322,7 @@ impl ThreadState {
                     return DispatchTarget::translated(entry);
                 }
                 Err(error) => {
-                    let result = self
-                        .runner
+                    let result = Self::ensure_runner(&mut self.runner)
                         .execution_result_for_error(&mut self.context, error)
                         .unwrap_or_else(|error| failure::engine(&self.context, &error));
                     if let ControlFlow::Break(target) = self.handle_execution(result, false, false)
@@ -337,7 +348,7 @@ impl ThreadState {
 
     fn finish_native_transfer(&mut self, resumed_guest_rip: Option<u64>) {
         if self.prepared.take().is_some() {
-            self.runner
+            Self::ensure_runner(&mut self.runner)
                 .complete_native_transfer(&mut self.context, resumed_guest_rip);
         }
     }
@@ -361,7 +372,8 @@ impl ThreadState {
                 self.import_exception_resume();
             }
         }
-        self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
+        self.context.rip =
+            Self::ensure_runner(&mut self.runner).resolve_frontend_entry(self.context.rip);
         let target = self.run_until_native();
         context_bridge::export_entry_frame(&self.context, frame);
         target
@@ -394,7 +406,12 @@ impl ThreadState {
     fn settle_write_fault(&self, fault_addr: u64) -> bool {
         for _ in 0..STALE_WRITE_FAULT_RETRIES {
             ntdll::delay(0);
-            if self.runner.handle_smc_fault(fault_addr) || ntdll::is_writable_memory(fault_addr) {
+            if self
+                .runner
+                .as_ref()
+                .is_some_and(|runner| runner.handle_smc_fault(fault_addr))
+                || ntdll::is_writable_memory(fault_addr)
+            {
                 return true;
             }
         }
@@ -450,21 +467,21 @@ impl ThreadState {
                 }
             }
 
-            let code_write_retry = self.runner.code_write_retry_pending();
+            let runner = Self::ensure_runner(&mut self.runner);
+            let code_write_retry = runner.code_write_retry_pending();
             let trap_flag_single_step =
                 step_return_trampoline || self.context.rflags_system & TF != 0;
             let result = {
                 let _callbacks = unsafe { CallbackGuard::enter() };
                 if code_write_retry {
-                    self.runner.retry_code_write(&mut self.context)
+                    runner.retry_code_write(&mut self.context)
                 } else if trap_flag_single_step {
-                    self.runner.run_block_single_step(&mut self.context)
+                    runner.run_block_single_step(&mut self.context)
                 } else {
-                    self.runner
-                        .run_block_with_prepare(&mut self.context, |runner, context| {
-                            let _callbacks = ntdll::translator_memory_guard();
-                            runner.prepare_block_execution(context)
-                        })
+                    runner.run_block_with_prepare(&mut self.context, |runner, context| {
+                        let _callbacks = ntdll::translator_memory_guard();
+                        runner.prepare_block_execution(context)
+                    })
                 }
                 .unwrap_or_else(|error| failure::engine(&self.context, &error))
             };
@@ -483,7 +500,7 @@ impl ThreadState {
         trap_flag_single_step: bool,
     ) -> ControlFlow<DispatchTarget> {
         if code_write_retry {
-            self.runner
+            Self::ensure_runner(&mut self.runner)
                 .pending_code_write()
                 .complete_instruction_retry();
         }
@@ -581,7 +598,7 @@ impl ThreadState {
                     let _callbacks = unsafe { CallbackGuard::enter() };
                     // Retiring a page's last block restores write access and
                     // can win the race with this fault, which is then stale.
-                    self.runner.handle_smc_fault(result.exit_record.arg0)
+                    Self::ensure_runner(&mut self.runner).handle_smc_fault(result.exit_record.arg0)
                         || ntdll::is_writable_memory(result.exit_record.arg0)
                         || self.settle_write_fault(result.exit_record.arg0)
                 };
@@ -591,8 +608,7 @@ impl ThreadState {
                 }
                 {
                     let _callbacks = unsafe { CallbackGuard::enter() };
-                    let _ = self
-                        .runner
+                    let _ = Self::ensure_runner(&mut self.runner)
                         .shared()
                         .guard_code_write_fault(result.exit_record.arg0);
                 }
@@ -810,13 +826,31 @@ fn follows_call(bytes: &[u8; 6]) -> bool {
             && ((0xd0..=0xd7).contains(&bytes[5]) || (0x10..=0x17).contains(&bytes[5])))
 }
 
-pub fn into_raw(state: ThreadState) -> *mut c_void {
-    Box::into_raw(Box::new(state)).cast()
+/// # Safety
+///
+/// `storage` must point to writable, properly aligned, uninitialized storage
+/// for one [`ThreadState`] whose lifetime is managed by the caller via
+/// [`drop_in_place_raw`].
+pub unsafe fn init_in_place(
+    storage: *mut c_void,
+    process: &'static process::Process,
+) -> *mut c_void {
+    let state = storage.cast::<ThreadState>();
+    unsafe {
+        state.write(ThreadState::new(process));
+    }
+    storage
 }
 
-pub unsafe fn drop_raw(state: *mut c_void) {
+/// # Safety
+///
+/// `state` must be null or point to a [`ThreadState`] previously initialized
+/// by [`init_in_place`] that is no longer referenced by any thread.
+pub unsafe fn drop_in_place_raw(state: *mut c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state.cast::<ThreadState>()) });
+        unsafe {
+            core::ptr::drop_in_place(state.cast::<ThreadState>());
+        }
     }
 }
 

@@ -19,6 +19,10 @@ use crate::process::ThreadRemoval;
 use crate::{call_checker, ntdll, process, thread};
 
 const EMULATOR_STACK_SIZE: usize = 0x40000;
+const THREAD_BLOCK_SIZE: usize = EMULATOR_STACK_SIZE + core::mem::size_of::<thread::ThreadState>();
+const _: () =
+    assert!(EMULATOR_STACK_SIZE % core::mem::align_of::<thread::ThreadState>() == 0);
+const TEB_CLIENT_ID_THREAD_OFFSET: usize = 0x48;
 const TEB_CPU_AREA_OFFSET: usize = 0x1788;
 const STATUS_ACCESS_DENIED: i32 = 0xc000_0022_u32 as i32;
 const THREAD_TERMINATE: u32 = 0x0001;
@@ -80,6 +84,24 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
     }
 }
 
+fn current_thread_id() -> Result<usize, i32> {
+    let teb = current_teb();
+    if !teb.is_null() {
+        // SAFETY: `TEB.ClientId.UniqueThread` lives at offset 0x48 in the
+        // 64-bit Windows/Wine TEB shared by x64 and ARM64EC threads.
+        let id = unsafe {
+            teb.cast::<u8>()
+                .add(TEB_CLIENT_ID_THREAD_OFFSET)
+                .cast::<usize>()
+                .read()
+        };
+        if id != 0 {
+            return Ok(id);
+        }
+    }
+    ntdll::current_thread_info().map(|info| info.id)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn ThreadInit() -> i32 {
     let cpu_area = unsafe { current_cpu_area().as_mut() };
@@ -91,8 +113,8 @@ pub extern "system" fn ThreadInit() -> i32 {
         ntdll::debug_print("ThreadInit: process not initialized");
         return STATUS_UNSUCCESSFUL;
     };
-    let Ok(info) = ntdll::current_thread_info() else {
-        ntdll::debug_print("ThreadInit: current_thread_info failed");
+    let Ok(thread_id) = current_thread_id() else {
+        ntdll::debug_print("ThreadInit: current_thread_id failed");
         return STATUS_UNSUCCESSFUL;
     };
     // Process init enabled TSO only on its own thread; Darwin does not carry
@@ -102,29 +124,38 @@ pub extern "system" fn ThreadInit() -> i32 {
         return STATUS_UNSUCCESSFUL;
     }
 
-    let Ok(stack) = ntdll::allocate(EMULATOR_STACK_SIZE, ntdll::PAGE_READWRITE) else {
-        ntdll::debug_print("ThreadInit: emulator stack allocation failed");
+    // Allocate emulator stack and ThreadState in one VM block without touching
+    // the shared translator heap. ThreadInit executes under loader_section
+    // before suspend_doorbell is armed, so contending on the translator heap
+    // critical section here lets a concurrent NtSuspendThread freeze the thread
+    // while holding loader_section (or even the translator heap lock itself).
+    let Ok(block) = ntdll::allocate(THREAD_BLOCK_SIZE, ntdll::PAGE_READWRITE) else {
+        ntdll::debug_print("ThreadInit: thread block allocation failed");
         return STATUS_UNSUCCESSFUL;
     };
+    let state_storage = unsafe { block.cast::<u8>().add(EMULATOR_STACK_SIZE).cast::<c_void>() };
+    let state_raw = unsafe { thread::init_in_place(state_storage, process) };
+    let state = unsafe { &mut *state_raw.cast::<thread::ThreadState>() };
 
-    let state = thread::into_raw(thread::ThreadState::new());
-    if !process.register_thread(info.id, state) {
+    // Arm suspend_doorbell before touching process.threads so Wine's
+    // usr1_handler defers suspension (InSyscallCallback is already set by
+    // Wine's arm64ec_thread_init) instead of suspending while holding a lock.
+    cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
+
+    if !process.register_thread(thread_id, state_raw) {
+        cpu_area.suspend_doorbell = core::ptr::null_mut();
         unsafe {
-            thread::drop_raw(state);
+            thread::drop_in_place_raw(state_raw);
         }
-        ntdll::free(stack);
+        ntdll::free(block);
         ntdll::debug_print("ThreadInit: register_thread failed");
         return STATUS_UNSUCCESSFUL;
     }
-    cpu_area.emulator_stack_limit = stack as u64;
-    cpu_area.emulator_stack_base = stack as u64 + EMULATOR_STACK_SIZE as u64;
-    // SAFETY: register_thread accepted this newly allocated pointer and no
-    // other code can reach it until the CPU-area slots below are published.
-    let state = unsafe { &mut *state.cast::<thread::ThreadState>() };
+    cpu_area.emulator_stack_limit = block as u64;
+    cpu_area.emulator_stack_base = block as u64 + EMULATOR_STACK_SIZE as u64;
     cpu_area.emulator_data[EMULATOR_DATA_GUEST_CONTEXT] =
         (&mut state.context as *mut runtime::context::GuestContext).cast();
-    cpu_area.emulator_data[EMULATOR_DATA_THREAD_STATE] =
-        state as *mut thread::ThreadState as *mut c_void;
+    cpu_area.emulator_data[EMULATOR_DATA_THREAD_STATE] = state_raw;
     cpu_area.emulator_data[EMULATOR_DATA_ENTER] = cross86_arm64ec_enter as *const () as *mut c_void;
     cpu_area.emulator_data[EMULATOR_DATA_RESUME] =
         cross86_arm64ec_resume as *const () as *mut c_void;
@@ -134,7 +165,6 @@ pub extern "system" fn ThreadInit() -> i32 {
     unsafe {
         eflags_sideband::release_store_slot(cpu_area, 0);
     }
-    cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
 
     // SAFETY: the CPU area owns context_amd64 for this thread, and ThreadInit
     // runs before translated execution can access it.
@@ -209,15 +239,16 @@ fn terminate_thread(thread_handle: *mut c_void) -> i32 {
     unsafe {
         eflags_sideband::release_store_slot(cpu_area, 0);
     }
+    let block = cpu_area.emulator_stack_limit as *mut c_void;
     unsafe {
-        thread::drop_raw(state);
+        thread::drop_in_place_raw(state);
     }
-    if cpu_area.emulator_stack_limit != 0 {
-        ntdll::free(cpu_area.emulator_stack_limit as *mut c_void);
-    }
+    cpu_area.suspend_doorbell = core::ptr::null_mut();
     cpu_area.emulator_stack_base = 0;
     cpu_area.emulator_stack_limit = 0;
-    cpu_area.suspend_doorbell = core::ptr::null_mut();
+    if !block.is_null() {
+        ntdll::free(block);
+    }
     STATUS_SUCCESS
 }
 

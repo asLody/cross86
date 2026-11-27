@@ -18,6 +18,8 @@ pub struct MemoryRange {
     pub end: u64,
 }
 
+const INLINE_PENDING_EVENTS: usize = 8;
+
 #[derive(Copy, Clone, Debug)]
 struct PendingEvent {
     kind: EventKind,
@@ -25,40 +27,66 @@ struct PendingEvent {
     suppressed: bool,
 }
 
+impl PendingEvent {
+    const EMPTY: Self = Self {
+        kind: EventKind::Allocate,
+        range: None,
+        suppressed: false,
+    };
+}
+
 pub struct ThreadEvents {
-    pending: Vec<PendingEvent>,
+    inline: [PendingEvent; INLINE_PENDING_EVENTS],
+    inline_len: usize,
+    overflow: Vec<PendingEvent>,
     suppression_depth: u32,
 }
 
 impl ThreadEvents {
     pub fn new() -> Self {
         Self {
-            pending: Vec::with_capacity(2),
+            inline: [PendingEvent::EMPTY; INLINE_PENDING_EVENTS],
+            inline_len: 0,
+            overflow: Vec::new(),
             suppression_depth: 0,
         }
     }
 
     fn begin(&mut self, kind: EventKind, range: Option<MemoryRange>) -> bool {
         let suppressed = self.suppression_depth != 0;
-        self.pending.push(PendingEvent {
+        let event = PendingEvent {
             kind,
             range,
             suppressed,
-        });
+        };
+        if self.inline_len < INLINE_PENDING_EVENTS && self.overflow.is_empty() {
+            self.inline[self.inline_len] = event;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(event);
+        }
         !suppressed
     }
 
     fn finish(&mut self, kind: EventKind) -> Option<Option<MemoryRange>> {
-        if self
-            .pending
-            .last()
-            .is_none_or(|pending| pending.kind != kind)
-        {
+        if let Some(last) = self.overflow.last() {
+            if last.kind != kind {
+                return None;
+            }
+            return self
+                .overflow
+                .pop()
+                .and_then(|pending| (!pending.suppressed).then_some(pending.range));
+        }
+        if self.inline_len == 0 {
             return None;
         }
-        self.pending
-            .pop()
-            .and_then(|pending| (!pending.suppressed).then_some(pending.range))
+        let pending = self.inline[self.inline_len - 1];
+        if pending.kind != kind {
+            return None;
+        }
+        self.inline_len -= 1;
+        (!pending.suppressed).then_some(pending.range)
     }
 }
 
@@ -183,5 +211,25 @@ mod tests {
         assert_eq!(events.finish(EventKind::Protect), None);
         events.suppression_depth = 0;
         assert_eq!(events.finish(EventKind::Protect), Some(Some(outer)));
+    }
+
+    #[test]
+    fn deeply_nested_events_overflow_and_unwind_in_lifo_order() {
+        let mut events = ThreadEvents::new();
+        for i in 0..12_u64 {
+            let range = MemoryRange {
+                start: (i + 1) * 0x1000,
+                end: (i + 2) * 0x1000,
+            };
+            assert!(events.begin(EventKind::Protect, Some(range)));
+        }
+        for i in (0..12_u64).rev() {
+            let expected = MemoryRange {
+                start: (i + 1) * 0x1000,
+                end: (i + 2) * 0x1000,
+            };
+            assert_eq!(events.finish(EventKind::Protect), Some(Some(expected)));
+        }
+        assert_eq!(events.finish(EventKind::Protect), None);
     }
 }
