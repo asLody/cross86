@@ -271,33 +271,41 @@ impl LiftCtx<'_, '_> {
         };
         if self.inst.op_kind(0) == OpKind::Memory {
             let address = self.effective_address(0)?;
-            if self.inst.memory_size().size() == 10 {
-                if pop_count != X87PopCount::One {
-                    return self.unsupported_operand(0);
+            match self.inst.memory_size().size() {
+                10 => {
+                    if pop_count != X87PopCount::One {
+                        return self.unsupported_operand(0);
+                    }
+                    self.block.x87_store_extended(self.source, address)?;
+                    return Ok(());
                 }
-                self.block.x87_store_extended(self.source, address)?;
-                return Ok(());
-            }
-            let destination = self.destination(0)?;
-            let size = match destination.ty() {
-                Type::I32 => AccessSize::Dword,
-                Type::I64 => AccessSize::Qword,
+                4 => {
+                    self.block.x87_store_memory(
+                        self.source,
+                        address,
+                        X87FloatStoreOp::new(AccessSize::Dword, pop_count, self.order),
+                    )?;
+                    return Ok(());
+                }
+                8 => {
+                    let destination = self.destination(0)?;
+                    if destination.ty() != Type::I64 {
+                        return self.unsupported_operand(0);
+                    }
+                    let value = self
+                        .block
+                        .x87_read_stack(self.source, X87StackIndex::TOP)?
+                        .into_array()[0];
+                    destination.write(self, value)?;
+                    self.block.x87_store_memory(
+                        self.source,
+                        address,
+                        X87FloatStoreOp::new(AccessSize::Qword, pop_count, self.order),
+                    )?;
+                    return Ok(());
+                }
                 _ => return self.unsupported_operand(0),
-            };
-            let value = if size == AccessSize::Qword {
-                self.block
-                    .x87_read_stack(self.source, X87StackIndex::TOP)?
-                    .into_array()[0]
-            } else {
-                self.block.immediate(self.source, Type::I32, 0)?
-            };
-            destination.write(self, value)?;
-            self.block.x87_store_memory(
-                self.source,
-                address,
-                X87FloatStoreOp::new(size, pop_count),
-            )?;
-            return Ok(());
+            }
         }
         if self.inst.op_kind(0) != OpKind::Register || !self.inst.op_register(0).is_st() {
             return self.unsupported_operand(0);

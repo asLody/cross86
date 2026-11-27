@@ -53,13 +53,13 @@ pub(crate) struct ExceptionTable {
 }
 
 impl ExceptionTable {
-    pub(crate) fn new(platform: CodeHeapPlatform) -> Self {
+    pub(crate) fn new(platform: CodeHeapPlatform, in_place_unaligned_tso: bool) -> Self {
         let mut buckets = Vec::with_capacity(BUCKET_COUNT);
         buckets.resize_with(BUCKET_COUNT, || AtomicPtr::new(ptr::null_mut()));
         Self {
             platform,
             buckets: buckets.into_boxed_slice(),
-            lazy_tso: LazyTsoPool::default(),
+            lazy_tso: LazyTsoPool::new(in_place_unaligned_tso),
             scratch_pool: core::array::from_fn(|_| SpinMutex::new(TailScratch::default())),
             owned: ParkingMutex::new(OwnedTable::default()),
         }

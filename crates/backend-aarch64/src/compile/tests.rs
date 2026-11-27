@@ -1588,7 +1588,7 @@ fn double_precision_x87_omits_extended_sidecars() {
 
 #[test]
 fn double_precision_f32_store_has_a_recoverable_native_store() {
-    let bytes = &[0xd9, 0xe8, 0xd9, 0x18, 0xc3]; // fld1; fstp dword [rax]; ret
+    let bytes = &[0xd9, 0xe8, 0xd9, 0x18, 0xc3];
     let extended = compile_with(
         bytes,
         CompileRequest::new(0x1000),
@@ -1611,7 +1611,8 @@ fn double_precision_f32_store_has_a_recoverable_native_store() {
             .filter(|fault| matches!(fault.kind(), CompiledFaultKind::Memory(_)))
             .count()
     };
-    assert_eq!(memory_faults(&double), memory_faults(&extended) + 1);
+    assert!(memory_faults(&double) >= 2);
+    assert_eq!(memory_faults(&double), memory_faults(&extended));
 }
 
 fn compile_polled(bytes: &[u8]) -> super::output::Aarch64CompileOutput {

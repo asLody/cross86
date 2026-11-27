@@ -94,6 +94,7 @@ pub(crate) fn resolve() -> Result<ResolvedProcessConfig, String> {
 fn platform_defaults() -> ProcessConfig {
     ProcessConfig {
         translation: TranslationOptions {
+            vector_tso_mode: backend_aarch64::VectorTsoMode::Relaxed,
             runtime_capabilities: backend_aarch64::RuntimeCapabilities {
                 dynamic_unaligned_tso_patches: true,
                 interrupt_polling: true,
@@ -105,8 +106,6 @@ fn platform_defaults() -> ProcessConfig {
             },
             ..TranslationOptions::default()
         },
-        // Preserve WOW64's existing unscaled counter when no file is selected.
-        // The shared JSON presets explicitly enable scale_small_tsc.
         scale_small_tsc: false,
         ..ProcessConfig::default()
     }

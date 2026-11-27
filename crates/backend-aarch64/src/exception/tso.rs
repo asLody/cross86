@@ -225,6 +225,11 @@ pub(super) fn decode_tso_word(word: u32) -> Option<DecodedTso> {
     })
 }
 
+fn is_relaxed_mem_word(word: u32) -> bool {
+    let size = word >> 30;
+    size != 0 && ((word & 0x3fe0_0c00) == 0x3840_0000 || (word & 0x3fe0_0c00) == 0x3800_0000)
+}
+
 fn decode_branch26_target(pc: u64, word: u32) -> Option<u64> {
     if (word & 0xfc00_0000) != 0x1400_0000 {
         return None;
@@ -278,6 +283,7 @@ impl Drop for InFlightGuard<'_> {
 pub(super) struct LazyTsoPool {
     regions: AtomicPtr<LazyStubRegion>,
     in_flight: Box<[AtomicU64]>,
+    in_place_nonatomic: bool,
 }
 
 unsafe impl Send for LazyTsoPool {}
@@ -285,11 +291,18 @@ unsafe impl Sync for LazyTsoPool {}
 
 impl Default for LazyTsoPool {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl LazyTsoPool {
+    pub(super) fn new(in_place_nonatomic: bool) -> Self {
         let mut in_flight = Vec::with_capacity(IN_FLIGHT_SLOTS);
         in_flight.resize_with(IN_FLIGHT_SLOTS, || AtomicU64::new(0));
         Self {
             regions: AtomicPtr::new(ptr::null_mut()),
             in_flight: in_flight.into_boxed_slice(),
+            in_place_nonatomic,
         }
     }
 }
@@ -411,6 +424,9 @@ impl LazyTsoPool {
             cursor = candidate.next;
         };
         let word = unsafe { (&*(fault_pc as *const AtomicU32)).load(Ordering::Acquire) };
+        if self.in_place_nonatomic && is_relaxed_mem_word(word) {
+            return Some(FaultAction::Redirect { host_pc: fault_pc });
+        }
         if let Some(target) = region.existing_stub_target(fault_pc, word) {
             return Some(FaultAction::Redirect { host_pc: target });
         }
@@ -428,10 +444,17 @@ impl LazyTsoPool {
         let _guard = InFlightGuard(slot);
 
         let word = unsafe { (&*(fault_pc as *const AtomicU32)).load(Ordering::Acquire) };
+        if self.in_place_nonatomic && is_relaxed_mem_word(word) {
+            return Some(FaultAction::Redirect { host_pc: fault_pc });
+        }
         if let Some(target) = region.existing_stub_target(fault_pc, word) {
             return Some(FaultAction::Redirect { host_pc: target });
         }
         let decoded = decode_tso_word(word)?;
+        if self.in_place_nonatomic {
+            patch_code_word(platform, HostAddr::new(fault_pc), decoded.relaxed_word);
+            return Some(FaultAction::Redirect { host_pc: fault_pc });
+        }
         let Some(resume_pc) = fault_pc.checked_add(4) else {
             return Some(FaultAction::Unhandled);
         };
@@ -729,5 +752,52 @@ mod tests {
             pool.resolve_alignment(third_pc, &plat),
             Some(FaultAction::Unhandled)
         );
+    }
+
+    #[test]
+    fn lazy_tso_pool_in_place_nonatomic_patches_without_stubs_and_handles_retries() {
+        let mut region = [0_u32; 16];
+        let base = region.as_mut_ptr() as u64;
+        region[6] = aarch64_asm::encode::ldapr(3, 2, 7);
+        region[7] = aarch64_asm::encode::stlur(2, 31, 4, 12);
+        region[8] = aarch64_asm::encode::ldapur(1, 5, 6, -4);
+        let pool = LazyTsoPool::new(true);
+        pool.register_locked(CodeRegionStubPool {
+            region_start: base,
+            region_end: base + 64,
+            stub_base: base,
+            stub_len: 12,
+            generation: 1,
+        });
+        let plat = platform();
+
+        let load_pc = base + 24;
+        assert_eq!(
+            pool.resolve_alignment(load_pc, &plat),
+            Some(FaultAction::Redirect { host_pc: load_pc })
+        );
+        assert_eq!(region[6], aarch64_asm::encode::ldur(1, 2, 7, 0));
+        assert!(is_relaxed_mem_word(region[6]));
+        assert_eq!(
+            pool.resolve_alignment(load_pc, &plat),
+            Some(FaultAction::Redirect { host_pc: load_pc })
+        );
+
+        let store_pc = base + 28;
+        assert_eq!(
+            pool.resolve_alignment(store_pc, &plat),
+            Some(FaultAction::Redirect { host_pc: store_pc })
+        );
+        assert_eq!(region[7], aarch64_asm::encode::stur(0, 31, 4, 12));
+        assert!(is_relaxed_mem_word(region[7]));
+
+        let half_pc = base + 32;
+        assert_eq!(
+            pool.resolve_alignment(half_pc, &plat),
+            Some(FaultAction::Redirect { host_pc: half_pc })
+        );
+        assert_eq!(region[8], aarch64_asm::encode::ldurh(5, 6, -4));
+        assert!(is_relaxed_mem_word(region[8]));
+        assert_eq!(region[0], 0);
     }
 }

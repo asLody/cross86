@@ -74,6 +74,9 @@ pub fn initialize() -> &'static Process {
             resolve_process_config(is_wine).unwrap_or_else(|error| failure::configuration(&error));
         let config = resolved.config;
         let options = config.translation;
+        if is_wine && !options.use_hardware_tso {
+            ntdll::set_unix_env_if_unset(c"tu_override_uncached_as_cache_coherent", c"true");
+        }
         let perf_map = config.diagnostics.perf_map;
         let transfer_log = config.diagnostics.transfer_log;
         let mut backend = Aarch64Backend::new(features, options, platform);
@@ -354,6 +357,7 @@ fn resolve_process_config(
 fn platform_process_config(is_wine: bool) -> ProcessConfig {
     ProcessConfig {
         translation: TranslationOptions {
+            vector_tso_mode: backend_aarch64::VectorTsoMode::Relaxed,
             tsc: TscClock::raw(),
             runtime_capabilities: backend_aarch64::RuntimeCapabilities {
                 callret_guard_pages: true,

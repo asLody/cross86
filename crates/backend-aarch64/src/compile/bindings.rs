@@ -203,9 +203,13 @@ impl StateBindings for ContextBindings {
         };
         let is_gpr_fast = matches!(
             argument,
-            x87_sub::FXAM
+            x87_sub::FSCALE
+                | x87_sub::FXTRACT
+                | x87_sub::FXAM
                 | x87_sub::FLD_M80
                 | x87_sub::FSTP_M80
+                | x87_sub::FLDENV
+                | x87_sub::FLDENV16
                 | x87_sub::FLDCW
                 | x87_sub::FSQRT_SOFT
                 | x87_sub::FRNDINT_SOFT

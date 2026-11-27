@@ -135,6 +135,33 @@ pub fn debug_print(message: &str) {
     }
 }
 
+pub fn set_unix_env_if_unset(name: &core::ffi::CStr, value: &core::ffi::CStr) {
+    const STATUS_VARIABLE_NOT_FOUND: i32 = 0xc000_0100_u32 as i32;
+    let module = ntdll_module();
+    if module.is_null() {
+        return;
+    }
+    let set_addr = unsafe { RtlFindExportedRoutineByName(module, c"__wine_set_unix_env".as_ptr()) };
+    if set_addr.is_null() {
+        return;
+    }
+    let get_addr = unsafe { RtlFindExportedRoutineByName(module, c"__wine_get_unix_env".as_ptr()) };
+    if !get_addr.is_null() {
+        let get_env: unsafe extern "C" fn(*const core::ffi::c_char, *mut u8, u32) -> i32 =
+            unsafe { core::mem::transmute(get_addr) };
+        let mut buffer = [0_u8; 64];
+        let status = unsafe { get_env(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if status != STATUS_VARIABLE_NOT_FOUND {
+            return;
+        }
+    }
+    let set_env: unsafe extern "C" fn(*const core::ffi::c_char, *const core::ffi::c_char) -> i32 =
+        unsafe { core::mem::transmute(set_addr) };
+    unsafe {
+        set_env(name.as_ptr(), value.as_ptr());
+    }
+}
+
 pub fn allocate(size: usize, protection: u32) -> Option<usize> {
     let mut address = ptr::null_mut();
     let mut region_size = size;

@@ -79,6 +79,14 @@ L_fop_lt26:
     b.eq    L_fop_fstp_m80
     cmp     x1, #25
     b.eq    L_fop_fldcw
+    cmp     x1, #10
+    b.eq    L_fop_fscale
+    cmp     x1, #11
+    b.eq    L_fop_fxtract
+    cmp     x1, #17
+    b.eq    L_fop_fldenv
+    cmp     x1, #21
+    b.eq    L_fop_fldenv16
     TAIL_SYM cross86_x87_op_slow
 
 L_fop_26_30:
@@ -317,6 +325,256 @@ L_fop_fldcw:
     orr     w7, w5, w7
     csel    w5, w7, w5, ne
     strh    w5, [x0, #{CTX_FP_STATUS}]
+    ret
+
+L_fop_fldenv:
+    ldr     x8, [x0, #{CTX_EXIT_ARG0}]
+    ldrh    w2, [x8]
+    ldrh    w3, [x8, #4]
+    ldrh    w4, [x8, #8]
+    b       L_fop_fldenv_apply
+
+L_fop_fldenv16:
+    ldr     x8, [x0, #{CTX_EXIT_ARG0}]
+    ldrh    w2, [x8]
+    ldrh    w3, [x8, #2]
+    ldrh    w4, [x8, #4]
+
+L_fop_fldenv_apply:
+    mov     w5, #0x1f7f
+    and     w2, w2, w5
+    orr     w2, w2, #0x0040
+    strh    w2, [x0, #{CTX_FP_CONTROL}]
+    eor     w4, w4, #0xffff
+    orr     w4, w4, w4, lsr #1
+    and     w4, w4, #0x55555555
+    orr     w4, w4, w4, lsr #1
+    and     w4, w4, #0x33333333
+    orr     w4, w4, w4, lsr #2
+    and     w4, w4, #0x0f0f0f0f
+    orr     w4, w4, w4, lsr #4
+    and     w4, w4, #0xff
+    ubfx    w5, w3, #11, #3
+    orr     w6, w5, w4, lsl #8
+    str     w6, [x0, #{CTX_X87_TOP}]
+    mov     w6, #0x477f
+    and     w3, w3, w6
+    orr     w3, w3, w5, lsl #11
+    bic     w6, w3, w2
+    tst     w6, #0x3f
+    mov     w7, #0x8080
+    orr     w7, w3, w7
+    csel    w3, w7, w3, ne
+    strh    w3, [x0, #{CTX_FP_STATUS}]
+    ret
+
+L_fop_fscale:
+    ldr     w3, [x0, #{CTX_X87_TOP}]
+    and     w4, w3, #7
+    lsr     w5, w3, w4
+    tbz     w5, #8, L_fop_invalid_st0
+    add     w6, w4, #1
+    and     w6, w6, #7
+    lsr     w5, w3, w6
+    tbz     w5, #8, L_fop_invalid_st0
+    add     x9, x0, #{CTX_X87_STACK}
+    ldr     x7, [x9, w4, uxtw #3]
+    ldr     x8, [x9, w6, uxtw #3]
+    mov     w5, #0x10000
+    lsl     w5, w5, w4
+    bic     w3, w3, w5
+    str     w3, [x0, #{CTX_X87_TOP}]
+    lsl     x10, x7, #1
+    cbz     x10, L_fop_fscale_done
+    ubfx    x10, x7, #52, #11
+    cmp     w10, #0x7ff
+    b.eq    L_fop_fscale_done
+    and     x12, x7, #0x8000000000000000
+    ubfx    x11, x8, #52, #11
+    cmp     w11, #0x3ff
+    b.lo    L_fop_fscale_done
+    cmp     w11, #0x7ff
+    b.ne    1f
+    tst     x8, #0x000fffffffffffff
+    b.ne    L_fop_fscale_done
+    tbnz    x8, #63, L_fop_fscale_zero
+    b       L_fop_fscale_ovf
+1:
+    cmp     w11, #0x41e
+    b.lo    2f
+    tbnz    x8, #63, L_fop_fscale_zero
+    b       L_fop_fscale_ovf
+2:
+    mov     w15, #0x433
+    sub     w15, w15, w11
+    and     x11, x8, #0x000fffffffffffff
+    orr     x11, x11, #0x0010000000000000
+    lsr     x11, x11, x15
+    tst     x8, x8
+    cneg    x11, x11, mi
+    and     x15, x7, #0x000fffffffffffff
+    cbnz    w10, 3f
+    clz     x16, x15
+    sub     x16, x16, #11
+    lsl     x15, x15, x16
+    and     x15, x15, #0x000fffffffffffff
+    mov     x10, #1
+    sub     x10, x10, x16
+3:
+    add     x10, x10, x11
+    sub     x16, x10, #1
+    cmp     x16, #0x7fd
+    b.hi    L_fop_fscale_edge
+    orr     x7, x12, x15
+    orr     x7, x7, x10, lsl #52
+    str     x7, [x9, w4, uxtw #3]
+    ret
+
+L_fop_fscale_edge:
+    cmp     x10, #0x7ff
+    b.ge    L_fop_fscale_ovf
+    mov     x16, #1
+    sub     x16, x16, x10
+    cmp     x16, #53
+    b.hi    L_fop_fscale_zero
+    orr     x15, x15, #0x0010000000000000
+    lsr     x7, x15, x16
+    mov     x17, #64
+    sub     x17, x17, x16
+    lsl     x15, x15, x17
+    mov     x17, #0x8000000000000000
+    cmp     x15, x17
+    b.lo    4f
+    b.hi    5f
+    and     x16, x7, #1
+    add     x7, x7, x16
+    b       4f
+5:
+    add     x7, x7, #1
+4:
+    orr     x7, x7, x12
+    str     x7, [x9, w4, uxtw #3]
+    ret
+
+L_fop_fscale_ovf:
+    mov     x16, #0x7ff0000000000000
+    orr     x7, x12, x16
+    str     x7, [x9, w4, uxtw #3]
+    ret
+
+L_fop_fscale_zero:
+    str     x12, [x9, w4, uxtw #3]
+
+L_fop_fscale_done:
+    ret
+
+L_fop_fxtract:
+    ldr     w3, [x0, #{CTX_X87_TOP}]
+    and     w4, w3, #7
+    lsr     w5, w3, w4
+    tbz     w5, #8, L_fop_fxtract_empty
+    add     x9, x0, #{CTX_X87_STACK}
+    ldr     x7, [x9, w4, uxtw #3]
+    ubfx    x10, x7, #52, #11
+    sub     w11, w10, #1
+    cmp     w11, #0x7fe
+    b.hs    L_fop_fxtract_special
+    and     x8, x7, #0x800fffffffffffff
+    orr     x8, x8, #0x3ff0000000000000
+    sub     w10, w10, #0x3ff
+
+L_fop_fxtract_i2f:
+    cbz     w10, 1f
+    mov     x12, #0
+    cmp     w10, #0
+    b.ge    2f
+    neg     w10, w10
+    mov     x12, #0x8000000000000000
+2:
+    clz     w15, w10
+    mov     w16, #0x41e
+    sub     w16, w16, w15
+    uxtw    x11, w10
+    add     w15, w15, #21
+    lsl     x11, x11, x15
+    and     x11, x11, #0x000fffffffffffff
+    orr     x11, x11, x16, lsl #52
+    orr     x11, x11, x12
+    b       L_fop_fxtract_commit
+1:
+    mov     x11, #0
+    b       L_fop_fxtract_commit
+
+L_fop_fxtract_special:
+    cbnz    w10, 3f
+    and     x11, x7, #0x000fffffffffffff
+    cbz     x11, 3f
+    clz     x15, x11
+    sub     w15, w15, #11
+    lsl     x8, x11, x15
+    and     x8, x8, #0x000fffffffffffff
+    and     x12, x7, #0x8000000000000000
+    orr     x8, x8, x12
+    orr     x8, x8, #0x3ff0000000000000
+    mov     w10, #-1022
+    sub     w10, w10, w15
+    b       L_fop_fxtract_i2f
+3:
+    mov     x8, x7
+    mov     x11, #0xbff0000000000000
+
+L_fop_fxtract_commit:
+    str     x11, [x9, w4, uxtw #3]
+    mov     w5, #0x10000
+    lsl     w6, w5, w4
+    bic     w3, w3, w6
+    sub     w4, w4, #1
+    and     w4, w4, #7
+    str     x8, [x9, w4, uxtw #3]
+    mov     w6, #0x0100
+    lsl     w6, w6, w4
+    orr     w3, w3, w6
+    lsl     w6, w6, #8
+    bic     w3, w3, w6
+    bfi     w3, w4, #0, #8
+    str     w3, [x0, #{CTX_X87_TOP}]
+    ldrh    w5, [x0, #{CTX_FP_STATUS}]
+    bfi     w5, w4, #11, #3
+    strh    w5, [x0, #{CTX_FP_STATUS}]
+    ret
+
+L_fop_fxtract_empty:
+    mov     x8, #0xfff8000000000000
+    add     x9, x0, #{CTX_X87_STACK}
+    str     x8, [x9, w4, uxtw #3]
+    mov     w6, #0x0100
+    lsl     w6, w6, w4
+    orr     w3, w3, w6
+    lsl     w6, w6, #8
+    bic     w3, w3, w6
+    sub     w4, w4, #1
+    and     w4, w4, #7
+    str     x8, [x9, w4, uxtw #3]
+    mov     w6, #0x0100
+    lsl     w6, w6, w4
+    orr     w3, w3, w6
+    lsl     w6, w6, #8
+    bic     w3, w3, w6
+    bfi     w3, w4, #0, #8
+    str     w3, [x0, #{CTX_X87_TOP}]
+    ldrh    w5, [x0, #{CTX_FP_CONTROL}]
+    ldrh    w6, [x0, #{CTX_FP_STATUS}]
+    mov     w7, #0x0041
+    orr     w6, w6, w7
+    mov     w7, #0x457f
+    and     w6, w6, w7
+    orr     w6, w6, w4, lsl #11
+    bic     w7, w6, w5
+    tst     w7, #0x3f
+    mov     w10, #0x8080
+    orr     w10, w6, w10
+    csel    w6, w10, w6, ne
+    strh    w6, [x0, #{CTX_FP_STATUS}]
     ret
 
 // ----------------------------------------------------------------------------
@@ -917,12 +1175,205 @@ SYM_BEGIN cross86_x87_jit_fast_op
     mrs     x0, nzcv
     stp     x0, x30, [sp, #48]
 
+    cmp     w16, #28
+    b.eq    L_jit_fop_fist
     cmp     w16, #27
     b.eq    L_jit_fop_frndint
     sub     w0, w16, #29
     cmp     w0, #1
     b.ls    L_jit_fop_fst_m64
+    sub     w0, w16, #36
+    cmp     w0, #1
+    b.ls    L_jit_fop_fst_m32
+    cmp     w16, #25
+    b.eq    L_jit_fop_fldcw
     b       L_jit_fop_tier2
+
+L_jit_fop_fldcw:
+    ldrh    w0, [x28, #{CTX_EXIT_ARG0}]
+    mov     w1, #0x1f7f
+    and     w0, w0, w1
+    orr     w0, w0, #0x0040
+    strh    w0, [x28, #{CTX_FP_CONTROL}]
+    ldrb    w2, [x28, #{CTX_X87_TOP}]
+    and     w2, w2, #7
+    ldrh    w3, [x28, #{CTX_FP_STATUS}]
+    mov     w4, #0x477f
+    and     w3, w3, w4
+    orr     w3, w3, w2, lsl #11
+    bic     w4, w3, w0
+    tst     w4, #0x3f
+    mov     w5, #0x8080
+    orr     w5, w3, w5
+    csel    w3, w5, w3, ne
+    strh    w3, [x28, #{CTX_FP_STATUS}]
+    b       L_jit_fop_epilogue
+
+L_jit_fop_fist:
+    ldr     w0, [x28, #{CTX_X87_TOP}]
+    and     w2, w0, #7
+    lsr     w3, w0, w2
+    tbz     w3, #8, L_jit_fop_tier2
+    tbnz    w3, #16, L_jit_fop_tier2
+    add     x3, x28, #{CTX_X87_STACK}
+    ldr     x1, [x3, w2, uxtw #3]
+    ldr     x0, [x28, #{CTX_EXIT_ARG1}]
+    ldrh    w3, [x28, #{CTX_FP_CONTROL}]
+    DECODE_FCW_RM w3, w4, w5
+    tbz     w0, #9, 1f
+    mov     w4, #SF_ROUND_MINMAG
+1:
+    lsl     x5, x1, #1
+    cbz     x5, L_jit_fist_zero
+    lsr     x5, x5, #53
+    cbz     w5, L_jit_fop_tier2
+    subs    w30, w5, #0x3ff
+    b.lt    L_jit_fist_lt1
+    and     w3, w0, #0xff
+    mov     w5, #29
+    cmp     w3, #4
+    b.eq    2f
+    mov     w5, #13
+    cmp     w3, #2
+    mov     w3, #51
+    csel    w5, w5, w3, eq
+2:
+    cmp     w30, w5
+    b.hi    L_jit_fop_tier2
+    mov     w5, #52
+    sub     w5, w5, w30
+    and     x3, x1, #0x000fffffffffffff
+    orr     x3, x3, #0x0010000000000000
+    mov     w30, #64
+    sub     w30, w30, w5
+    lsl     x30, x3, x30
+    lsr     x3, x3, x5
+    cbz     x30, L_jit_fist_exact
+    cbnz    w4, 3f
+    mov     x5, #0x8000000000000000
+    cmp     x30, x5
+    b.ne    4f
+    and     w4, w3, #1
+    b       5f
+4:
+    cset    w4, hi
+    b       5f
+3:
+    lsr     x5, x1, #63
+    mov     w30, #3
+    sub     w30, w30, w5
+    cmp     w4, w30
+    cset    w4, eq
+5:
+    add     x3, x3, x4
+    mov     w5, w4
+    mov     w4, #SF_FLAG_INEXACT
+    b       L_jit_fist_sign_store
+
+L_jit_fist_lt1:
+    cbnz    w4, 6f
+    mov     w3, #0x3fe
+    cmp     w5, w3
+    b.ne    7f
+    tst     x1, #0x000fffffffffffff
+    cset    w4, ne
+    b       8f
+7:
+    mov     w4, #0
+    b       8f
+6:
+    lsr     x5, x1, #63
+    mov     w30, #3
+    sub     w30, w30, w5
+    cmp     w4, w30
+    cset    w4, eq
+8:
+    uxtw    x3, w4
+    mov     w5, w4
+    mov     w4, #SF_FLAG_INEXACT
+    b       L_jit_fist_sign_store
+
+L_jit_fist_zero:
+    mov     x3, #0
+
+L_jit_fist_exact:
+    mov     w4, #0
+    mov     w5, #0
+
+L_jit_fist_sign_store:
+    tst     x1, x1
+    cneg    x3, x3, mi
+    ldr     x1, [x28, #{CTX_EXIT_ARG0}]
+    and     w30, w0, #0xff
+    cmp     w30, #4
+    b.ne    9f
+    str     w3, [x1]
+    b       10f
+9:
+    cmp     w30, #8
+    b.eq    11f
+    strh    w3, [x1]
+    b       10f
+11:
+    str     x3, [x1]
+10:
+    ldrh    w3, [x28, #{CTX_FP_CONTROL}]
+    APPLY_X87_SF_STATUS x28, w4, w5, wzr, w3, w2, w1, w16, w30
+    tbz     w0, #8, L_jit_fop_epilogue
+    ldr     w0, [x28, #{CTX_X87_TOP}]
+    FAST_POP_ST0 x28, w0, w2, w3, w4
+    b       L_jit_fop_epilogue
+
+L_jit_fop_fst_m32:
+    ldr     w0, [x28, #{CTX_X87_TOP}]
+    and     w2, w0, #7
+    lsr     w3, w0, w2
+    tbz     w3, #8, L_jit_fop_tier2
+    tbnz    w3, #16, L_jit_fop_tier2
+    ldrh    w3, [x28, #{CTX_FP_CONTROL}]
+    tst     w3, #0x0c00
+    b.ne    L_jit_fop_tier2
+    add     x4, x28, #{CTX_X87_STACK}
+    ldr     x1, [x4, w2, uxtw #3]
+    lsl     x4, x1, #1
+    cbz     x4, L_jit_fst_m32_zero
+    lsr     x4, x4, #53
+    sub     w5, w4, #0x381
+    cmp     w5, #0xfc
+    b.hi    L_jit_fop_tier2
+    lsr     x4, x1, #29
+    mov     w0, #0x40000000
+    add     w4, w4, w0
+    lsr     x5, x1, #63
+    bfi     w4, w5, #31, #1
+    and     w5, w1, #0x1fffffff
+    cbz     w5, L_jit_fst_m32_exact
+    and     w0, w4, #1
+    add     w5, w5, w0
+    movz    w0, #0xffff
+    movk    w0, #0x0fff, lsl #16
+    add     w5, w5, w0
+    lsr     w5, w5, #29
+    add     w4, w4, w5
+    mov     w1, #SF_FLAG_INEXACT
+    b       L_jit_fst_m32_store
+
+L_jit_fst_m32_zero:
+    lsr     x4, x1, #32
+
+L_jit_fst_m32_exact:
+    mov     w1, #0
+    mov     w5, #0
+
+L_jit_fst_m32_store:
+    ldr     x0, [x28, #{CTX_EXIT_ARG0}]
+    str     w4, [x0]
+    APPLY_X87_SF_STATUS x28, w1, w5, wzr, w3, w2, w0, w4, w30
+    cmp     w16, #37
+    b.ne    L_jit_fop_epilogue
+    ldr     w0, [x28, #{CTX_X87_TOP}]
+    FAST_POP_ST0 x28, w0, w2, w3, w4
+    b       L_jit_fop_epilogue
 
 // Tier-1 inline f64 FRNDINT (zero extra register spills, zero bl!)
 L_jit_fop_frndint:

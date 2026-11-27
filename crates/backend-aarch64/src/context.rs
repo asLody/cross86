@@ -71,6 +71,8 @@ impl BackendContext {
             .ok()
             .filter(|size| size.is_power_of_two())
             .unwrap_or(4096);
+        let in_place_unaligned_tso = host_features.contains(HostFeatures::LSE2)
+            && !translation_options.semantics.precise_faults;
         Self {
             host_features,
             translation_options,
@@ -81,7 +83,7 @@ impl BackendContext {
                 SpinMutex::new(CompilationBuffers::default())
             }),
             tail_templates: SpinMutex::new(crate::compile::TailCompileCache::default()),
-            exceptions: ExceptionTable::new(code_heap_platform),
+            exceptions: ExceptionTable::new(code_heap_platform, in_place_unaligned_tso),
         }
     }
 

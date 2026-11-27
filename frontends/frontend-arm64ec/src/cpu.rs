@@ -137,6 +137,7 @@ pub fn host_features(is_wine: bool) -> HostFeatures {
         | HostFeatures::BMI2
         | HostFeatures::FMA3
         | HostFeatures::RDRAND;
+    features.remove(HostFeatures::AFP);
     if unsafe { cross86_fp_exception_support() } != 0 {
         features |= HostFeatures::FLOAT_EXCEPTIONS;
     }

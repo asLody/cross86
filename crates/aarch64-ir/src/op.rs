@@ -776,28 +776,39 @@ pub struct X87FloatStoreOp(u8);
 
 impl X87FloatStoreOp {
     const POP_SHIFT: u8 = 2;
+    const ORDER_SHIFT: u8 = 3;
 
     #[must_use]
-    pub const fn new(size: crate::AccessSize, pop_count: X87PopCount) -> Self {
+    pub const fn new(
+        size: crate::AccessSize,
+        pop_count: X87PopCount,
+        order: crate::MemoryOrder,
+    ) -> Self {
         assert!(matches!(
             size,
             crate::AccessSize::Dword | crate::AccessSize::Qword
         ));
         assert!(matches!(pop_count, X87PopCount::None | X87PopCount::One));
-        Self((size as u8) | ((pop_count as u8) << Self::POP_SHIFT))
+        Self(
+            (size as u8)
+                | ((pop_count as u8) << Self::POP_SHIFT)
+                | ((order as u8) << Self::ORDER_SHIFT),
+        )
     }
 
     #[must_use]
     pub const fn decode(encoded: u64) -> Option<Self> {
-        if encoded >= 8 {
+        if encoded >= 32 {
             return None;
         }
         let size = crate::AccessSize::decode(encoded & 3);
         let pop_count = X87PopCount::decode(((encoded >> Self::POP_SHIFT) & 1) as u8);
+        let order = crate::MemoryOrder::decode((encoded >> Self::ORDER_SHIFT) & 3);
         if matches!(
             size,
             Some(crate::AccessSize::Dword | crate::AccessSize::Qword)
         ) && pop_count.is_some()
+            && order.is_some()
         {
             Some(Self(encoded as u8))
         } else {
@@ -817,6 +828,14 @@ impl X87FloatStoreOp {
     pub const fn pop_count(self) -> X87PopCount {
         match X87PopCount::decode((self.0 >> Self::POP_SHIFT) & 1) {
             Some(count) => count,
+            None => unreachable!(),
+        }
+    }
+
+    #[must_use]
+    pub const fn memory_order(self) -> crate::MemoryOrder {
+        match crate::MemoryOrder::decode(((self.0 >> Self::ORDER_SHIFT) & 3) as u64) {
+            Some(order) => order,
             None => unreachable!(),
         }
     }
@@ -2945,6 +2964,7 @@ aarch64_ir_macros::define_ops! {
 
     #[state]
     #[writes_memory]
+    #[faultable]
     #[typevar(A: I32 | I64 | Address32 | Address64)]
     #[aux(operation: crate::X87FloatStoreOp)]
     X87StoreMemory(address: A) -> ();

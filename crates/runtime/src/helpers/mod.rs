@@ -1231,4 +1231,220 @@ mod tests {
             expected
         );
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn x87_jit_fast_op_matches_slow_reference_across_new_fast_paths() {
+        unsafe fn call_jit_fast_op(ctx: *mut GuestContext, sub: u64) {
+            let entry = cross86_x87_jit_fast_op as *const () as usize as u64;
+            unsafe {
+                core::arch::asm!(
+                    "mov x28, {ctx}",
+                    "mov w16, {sub:w}",
+                    "blr {entry}",
+                    ctx = in(reg) ctx,
+                    sub = in(reg) sub,
+                    entry = in(reg) entry,
+                    out("x16") _,
+                    out("x28") _,
+                    out("x30") _,
+                );
+            }
+        }
+
+        let f64_vals: [u64; 27] = [
+            0x0000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            0x8000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x3810_0000_0000_0000,
+            0x3fc0_0000_0000_0000,
+            0xbfc0_0000_0000_0000,
+            0x3fe0_0000_0000_0000,
+            0xbfe0_0000_0000_0000,
+            0x3fe0_0000_0000_0001,
+            0xbfe0_0000_0000_0001,
+            0x3ff0_0000_0000_0000,
+            0xbff0_0000_0000_0000,
+            0x3ff8_0000_0000_0000,
+            0xbff8_0000_0000_0000,
+            0x4004_0000_0000_0000,
+            0xc004_0000_0000_0000,
+            0x4009_21fb_5444_2d18,
+            0x40df_fffc_0000_0000,
+            0xc0e0_0000_0000_0000,
+            0x41df_ffff_ffe0_0000,
+            0x47df_ffff_e000_0000,
+            0x47ef_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0x7ff8_0000_0000_0001,
+        ];
+        let fcws: [u16; 4] = [0x037f, 0x077f, 0x0b7f, 0x0f7f];
+
+        for &fcw in &[0x0000u16, 0x037f, 0x073e, 0x0f7f, 0xffff] {
+            let mut a = make_ctx();
+            let mut b = make_ctx();
+            a.x87_top = 3;
+            b.x87_top = 3;
+            a.fp_status = 0x1205;
+            b.fp_status = 0x1205;
+            a.runtime.exit.arg0 = u64::from(fcw);
+            b.runtime.exit.arg0 = u64::from(fcw);
+            unsafe {
+                call_jit_fast_op(&mut a, x87_sub::FLDCW);
+                cross86_x87_op_slow(&mut b, x87_sub::FLDCW);
+            }
+            assert_eq!(a.fp_control, b.fp_control);
+            assert_eq!(a.fp_status, b.fp_status);
+        }
+
+        for &(sub, stride) in &[(x87_sub::FLDENV, 4usize), (x87_sub::FLDENV16, 2usize)] {
+            for &tw16 in &[0x0000u16, 0xffff, 0xfffc, 0x3fff, 0xa55a, 0xfffe, 0xfffd] {
+                for &sw in &[0x0000u16, 0x2001, 0x387f, 0xa081, 0x4500] {
+                    let mut img = [0u8; 28];
+                    img[0..2].copy_from_slice(&0x037eu16.to_le_bytes());
+                    img[stride..stride + 2].copy_from_slice(&sw.to_le_bytes());
+                    img[stride * 2..stride * 2 + 2].copy_from_slice(&tw16.to_le_bytes());
+                    let mut a = make_ctx();
+                    let mut b = make_ctx();
+                    a.x87_precise_valid = 0xff;
+                    b.x87_precise_valid = 0xff;
+                    a.runtime.exit.arg0 = img.as_ptr() as u64;
+                    b.runtime.exit.arg0 = img.as_ptr() as u64;
+                    unsafe {
+                        call_jit_fast_op(&mut a, sub);
+                        cross86_x87_op_slow(&mut b, sub);
+                    }
+                    assert_eq!(a.fp_control, b.fp_control);
+                    assert_eq!(a.fp_status, b.fp_status);
+                    assert_eq!(a.x87_top, b.x87_top);
+                    assert_eq!(a.x87_tag_abridged, b.x87_tag_abridged);
+                    assert_eq!(a.x87_precise_valid, b.x87_precise_valid);
+                }
+            }
+        }
+
+        for &bits in &f64_vals {
+            for &fcw in &fcws {
+                for &sub in &[x87_sub::FST_STORE_M32_SOFT, x87_sub::FSTP_STORE_M32_SOFT] {
+                    let mut a = make_ctx();
+                    let mut b = make_ctx();
+                    let mut out_a = 0u32;
+                    let mut out_b = 0u32;
+                    a.fp_control = fcw;
+                    b.fp_control = fcw;
+                    a.x87_top = 2;
+                    b.x87_top = 2;
+                    a.x87_tag_abridged = 1 << 2;
+                    b.x87_tag_abridged = 1 << 2;
+                    a.x87_stack[2] = bits;
+                    b.x87_stack[2] = bits;
+                    a.runtime.exit.arg0 = (&mut out_a as *mut u32) as u64;
+                    b.runtime.exit.arg0 = (&mut out_b as *mut u32) as u64;
+                    unsafe {
+                        call_jit_fast_op(&mut a, sub);
+                        cross86_x87_op_slow(&mut b, sub);
+                    }
+                    assert_eq!(out_a, out_b, "fst_m32 bits={bits:#x} fcw={fcw:#x} sub={sub}");
+                    assert_eq!(a.fp_status, b.fp_status, "fst_m32 sw bits={bits:#x} fcw={fcw:#x}");
+                    assert_eq!(a.x87_top, b.x87_top);
+                    assert_eq!(a.x87_tag_abridged, b.x87_tag_abridged);
+                }
+
+                for &width in &[x87_store_arg::WIDTH_16, x87_store_arg::WIDTH_32, x87_store_arg::WIDTH_64] {
+                    for &pop in &[0u64, x87_store_arg::POP] {
+                        for &trunc in &[0u64, x87_store_arg::TRUNCATE] {
+                            let mut a = make_ctx();
+                            let mut b = make_ctx();
+                            let mut out_a = 0u64;
+                            let mut out_b = 0u64;
+                            a.fp_control = fcw;
+                            b.fp_control = fcw;
+                            a.x87_top = 5;
+                            b.x87_top = 5;
+                            a.x87_tag_abridged = 1 << 5;
+                            b.x87_tag_abridged = 1 << 5;
+                            a.x87_stack[5] = bits;
+                            b.x87_stack[5] = bits;
+                            a.runtime.exit.arg0 = (&mut out_a as *mut u64) as u64;
+                            b.runtime.exit.arg0 = (&mut out_b as *mut u64) as u64;
+                            a.runtime.exit.arg1 = width | pop | trunc;
+                            b.runtime.exit.arg1 = width | pop | trunc;
+                            unsafe {
+                                call_jit_fast_op(&mut a, x87_sub::FIST_STORE_SOFT);
+                                cross86_x87_op_slow(&mut b, x87_sub::FIST_STORE_SOFT);
+                            }
+                            assert_eq!(
+                                out_a, out_b,
+                                "fist bits={bits:#x} fcw={fcw:#x} w={width} p={pop} t={trunc}"
+                            );
+                            assert_eq!(
+                                a.fp_status, b.fp_status,
+                                "fist sw bits={bits:#x} fcw={fcw:#x} w={width} p={pop} t={trunc}"
+                            );
+                            assert_eq!(a.x87_top, b.x87_top);
+                            assert_eq!(a.x87_tag_abridged, b.x87_tag_abridged);
+                        }
+                    }
+                }
+            }
+
+            let mut a = make_ctx();
+            let mut b = make_ctx();
+            a.x87_top = 0;
+            b.x87_top = 0;
+            a.x87_tag_abridged = 1;
+            b.x87_tag_abridged = 1;
+            a.x87_stack[0] = bits;
+            b.x87_stack[0] = bits;
+            unsafe {
+                call_jit_fast_op(&mut a, x87_sub::FXTRACT);
+                cross86_x87_op_slow(&mut b, x87_sub::FXTRACT);
+            }
+            assert_eq!(a.x87_top, b.x87_top, "fxtract top bits={bits:#x}");
+            assert_eq!(a.x87_tag_abridged, b.x87_tag_abridged);
+            assert_eq!(a.x87_stack[0], b.x87_stack[0], "fxtract exp bits={bits:#x}");
+            assert_eq!(a.x87_stack[7], b.x87_stack[7], "fxtract sig bits={bits:#x}");
+            assert_eq!(a.fp_status, b.fp_status);
+        }
+
+        let scales: [u64; 14] = [
+            0x0000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x3fe0_0000_0000_0000,
+            0xbfe0_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+            0xbff0_0000_0000_0000,
+            0x4024_0000_0000_0000,
+            0xc024_0000_0000_0000,
+            0xc090_0000_0000_0000,
+            0x4090_0000_0000_0000,
+            0xc1e0_0000_0000_0000,
+            0x41e0_0000_0000_0000,
+            0x7ff0_0000_0000_0000,
+            0x7ff8_0000_0000_0001,
+        ];
+        for &st0 in &f64_vals {
+            for &st1 in &scales {
+                let mut a = make_ctx();
+                let mut b = make_ctx();
+                a.x87_top = 7;
+                b.x87_top = 7;
+                a.x87_tag_abridged = 0x81;
+                b.x87_tag_abridged = 0x81;
+                a.x87_stack[7] = st0;
+                b.x87_stack[7] = st0;
+                a.x87_stack[0] = st1;
+                b.x87_stack[0] = st1;
+                unsafe {
+                    call_jit_fast_op(&mut a, x87_sub::FSCALE);
+                    cross86_x87_op_slow(&mut b, x87_sub::FSCALE);
+                }
+                assert_eq!(a.x87_stack[7], b.x87_stack[7], "fscale st0={st0:#x} st1={st1:#x}");
+                assert_eq!(a.fp_status, b.fp_status);
+            }
+        }
+    }
 }

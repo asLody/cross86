@@ -951,6 +951,37 @@ pub fn debug_print(message: &str) {
     }
 }
 
+pub fn set_unix_env_if_unset(name: &core::ffi::CStr, value: &core::ffi::CStr) {
+    const STATUS_VARIABLE_NOT_FOUND: i32 = 0xc000_0100_u32 as i32;
+    let Some(set_addr) = crate::call_checker::native_ntdll_export(b"__wine_set_unix_env")
+        .or_else(|| export(b"__wine_set_unix_env"))
+    else {
+        return;
+    };
+    if let Some(get_addr) = crate::call_checker::native_ntdll_export(b"__wine_get_unix_env")
+        .or_else(|| export(b"__wine_get_unix_env"))
+    {
+        let get_env: unsafe extern "C" fn(*const i8, *mut u8, u32) -> i32 =
+            unsafe { core::mem::transmute(get_addr) };
+        let mut buffer = [0_u8; 64];
+        let status = unsafe {
+            get_env(
+                name.as_ptr().cast(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        };
+        if status != STATUS_VARIABLE_NOT_FOUND {
+            return;
+        }
+    }
+    let set_env: unsafe extern "C" fn(*const i8, *const i8) -> i32 =
+        unsafe { core::mem::transmute(set_addr) };
+    unsafe {
+        set_env(name.as_ptr().cast(), value.as_ptr().cast());
+    }
+}
+
 pub fn main_module_path() -> Option<Vec<u16>> {
     let peb = current_peb().cast::<u8>();
     if peb.is_null() {

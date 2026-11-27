@@ -46,6 +46,9 @@ pub fn initialize() -> &'static Process {
         });
         let config = resolved.config;
         let options = config.translation;
+        if ntdll::unix_call_dispatcher().is_some() && !options.use_hardware_tso {
+            ntdll::set_unix_env_if_unset(c"tu_override_uncached_as_cache_coherent", c"true");
+        }
         let backend = Arc::new(Aarch64Backend::new(features, options, platform));
         let code_heap = CodeHeap::new(config.code_heap, platform);
         let domain = CacheDomain::new(EnvironmentId::from_tag(*b"WOW4"), GuestMode::X86, 0, 0);
