@@ -1036,6 +1036,11 @@ impl LowerCtx<'_, '_, '_> {
         pop_count: X87PopCount,
         order: MemoryOrder,
     ) -> Result<bool, CompileError> {
+        if !self.emitter.config.tracks_x87_exception_status()
+            && !self.emitter.config.preserves_extended_x87()
+        {
+            return self.try_x87_store_f32_fast(layout, helper, address, pop_count, order);
+        }
         let [
             Some(metadata),
             Some(index),
@@ -1213,6 +1218,146 @@ impl LowerCtx<'_, '_, '_> {
             patch_relocation(writer, branch, cold, kind)?;
         }
         jit!(writer; msr S3_3_C4_C2_0, X(flags.index()))?;
+        let probe_fault = u32::try_from(self.emitter.writer.pos())
+            .map_err(|_| CompileError::CodeTooLarge)?;
+        jit!(self.writer(); str WZR, [X(address.index())])?;
+        let probe_access = MemoryAccess::temporal(
+            AccessSize::Dword,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        self.record_memory(probe_fault, MemoryAccessKind::Store, probe_access)?;
+        emit_x87_helper(
+            self.writer(),
+            call_clobbers,
+            state,
+            helper,
+            [Some(HelperArgument::Register(address)), None],
+        )?;
+        let end = self.emitter.writer.pos();
+        patch_relocation(&mut self.emitter.writer, done, end, BranchRelocKind::B26)?;
+        Ok(true)
+    }
+
+    fn try_x87_store_f32_fast(
+        &mut self,
+        layout: X87StateBinding,
+        helper: HelperBinding,
+        address: Gpr,
+        pop_count: X87PopCount,
+        order: MemoryOrder,
+    ) -> Result<bool, CompileError> {
+        let [Some(metadata), Some(index), Some(work)] =
+            core::array::from_fn(|_| self.scratch.try_take())
+        else {
+            return Ok(false);
+        };
+        let [Some(value), Some(converted)] =
+            core::array::from_fn(|_| self.vector_scratch.try_take())
+        else {
+            return Ok(false);
+        };
+        let state = self.emitter.config.state_base;
+        let call_clobbers = self.emitter.config.call_clobbers();
+        let metadata_offset = i64::from(layout.metadata().get());
+        let stack_offset = i64::from(layout.stack().get());
+        let control_offset = i64::from(layout.control().get());
+        let writer = &mut self.emitter.writer;
+        jit!(writer;
+            ldr W(metadata.index()), [X(state.index()), #metadata_offset];
+            and W(index.index()), W(metadata.index()), #7;
+            lsr W(work.index()), W(metadata.index()), W(index.index())
+        )?;
+        let empty = writer.pos();
+        writer.emit_word(enc::tbz(0, 8, u32::from(work.index()), 0))?;
+        let precise = writer.pos();
+        writer.emit_word(enc::tbnz(0, 16, u32::from(work.index()), 0))?;
+        jit!(writer;
+            ldrh W(work.index()), [X(state.index()), #control_offset];
+            and W(work.index()), W(work.index()), #0xc00
+        )?;
+        let fcw = writer.pos();
+        jit!(writer; cbnz W(work.index()), 0_i64)?;
+        jit!(writer;
+            add X(work.index()), X(state.index()), #stack_offset;
+            ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
+            fcvt S(converted.index()), D(value.index())
+        )?;
+        let fault = match order {
+            MemoryOrder::Relaxed => {
+                let fault = u32::try_from(self.emitter.writer.pos())
+                    .map_err(|_| CompileError::CodeTooLarge)?;
+                jit!(self.writer(); str S(converted.index()), [X(address.index())])?;
+                fault
+            }
+            MemoryOrder::AcqRel if self.emitter.config.dynamic_unaligned_tso_patches => {
+                jit!(self.writer(); fmov W(index.index()), S(converted.index()))?;
+                let fault = u32::try_from(self.emitter.writer.pos())
+                    .map_err(|_| CompileError::CodeTooLarge)?;
+                if self.emitter.config.features.contains(Aarch64Features::RCPC2) {
+                    jit!(self.writer(); stlur W(index.index()), [X(address.index()), #0])?;
+                } else {
+                    jit!(self.writer(); stlr W(index.index()), [X(address.index())])?;
+                }
+                if self.emitter.config.eager_tso_fallbacks {
+                    let resume = u32::try_from(self.emitter.writer.pos())
+                        .map_err(|_| CompileError::CodeTooLarge)?;
+                    self.emitter
+                        .metadata
+                        .tso_patches
+                        .push(CompiledTsoPatch::Store {
+                            fault_word_offset: fault,
+                            resume_word_offset: resume,
+                            relaxed_word: enc::str_uoff(
+                                0,
+                                index.index().into(),
+                                address.index().into(),
+                                0,
+                            ),
+                        });
+                }
+                fault
+            }
+            MemoryOrder::AcqRel | MemoryOrder::Barriered => {
+                jit!(self.writer(); dmb 0xb_i64)?;
+                let fault = u32::try_from(self.emitter.writer.pos())
+                    .map_err(|_| CompileError::CodeTooLarge)?;
+                jit!(self.writer(); str S(converted.index()), [X(address.index())])?;
+                fault
+            }
+        };
+        let store_access = MemoryAccess::temporal(
+            AccessSize::Dword,
+            Alignment::Unknown,
+            order,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        self.record_memory(fault, MemoryAccessKind::Store, store_access)?;
+        let writer = &mut self.emitter.writer;
+        if pop_count != X87PopCount::None {
+            emit_pop(
+                writer,
+                state,
+                layout,
+                pop_count,
+                PopRegisters {
+                    metadata,
+                    work: index,
+                },
+            )?;
+        }
+        emit_clear_c1(writer, state, layout, work)?;
+        let done = writer.pos();
+        writer.emit_word(enc::b(0))?;
+        let cold = writer.pos();
+        patch_relocation(writer, empty, cold, BranchRelocKind::Tbz14)?;
+        patch_relocation(writer, precise, cold, BranchRelocKind::Tbz14)?;
+        patch_relocation(writer, fcw, cold, BranchRelocKind::Cbz19)?;
         let probe_fault = u32::try_from(self.emitter.writer.pos())
             .map_err(|_| CompileError::CodeTooLarge)?;
         jit!(self.writer(); str WZR, [X(address.index())])?;

@@ -1054,7 +1054,8 @@ impl LowerCtx<'_, '_, '_> {
             }
         }
         if !matches!(access.order(), MemoryOrder::Relaxed) {
-            jit!(writer; dmb 0x9_i64)?;
+            self.emitter.pending_load_barrier = true;
+            self.emitter.store_barrier_clean = false;
         }
         self.record_memory(fault, MemoryAccessKind::Load, access)?;
         self.finish_vector(low_reg, low_spill)?;
@@ -1087,16 +1088,22 @@ impl LowerCtx<'_, '_, '_> {
         let offset = i64::from(offset);
         let low = self.input_vector(low)?;
         let high = self.input_vector(high)?;
-        let writer = &mut self.emitter.writer;
-        if !matches!(access.order(), MemoryOrder::Relaxed) {
-            if access.order() == MemoryOrder::AcqRel && self.emitter.store_barrier_clean {
+        if matches!(access.order(), MemoryOrder::Relaxed) {
+            self.emitter.flush_load_barrier()?;
+        } else {
+            let clean = access.order() == MemoryOrder::AcqRel
+                && self.emitter.store_barrier_clean
+                && !self.emitter.pending_load_barrier;
+            if !clean {
+                self.emitter.pending_load_barrier = false;
+            }
+            let writer = &mut self.emitter.writer;
+            if clean {
                 jit!(writer; dmb 0xa_i64)?;
             } else {
                 jit!(writer; dmb 0xb_i64)?;
             }
-            if access.order() == MemoryOrder::AcqRel {
-                self.emitter.store_barrier_clean = true;
-            }
+            self.emitter.store_barrier_clean = true;
         }
         let fault = self.position()?;
         let writer = &mut self.emitter.writer;
@@ -1586,15 +1593,24 @@ impl LowerCtx<'_, '_, '_> {
         };
         let relaxed = size.store(value, address);
         let fault = match access.order() {
-            MemoryOrder::Relaxed => self.emit_word(relaxed)?,
-            MemoryOrder::AcqRel => self.release_store(access, size, address, value)?,
+            MemoryOrder::Relaxed => {
+                self.emitter.flush_load_barrier()?;
+                self.emit_word(relaxed)?
+            }
+            MemoryOrder::AcqRel => {
+                self.emitter.flush_load_barrier()?;
+                let fault = self.release_store(access, size, address, value)?;
+                self.emitter.store_barrier_clean = true;
+                fault
+            }
             MemoryOrder::Barriered => {
+                self.emitter.pending_load_barrier = false;
                 let writer = &mut self.emitter.writer;
                 jit!(writer; dmb 0xb_i64)?;
+                self.emitter.store_barrier_clean = true;
                 self.emit_word(relaxed)?
             }
         };
-        self.emitter.store_barrier_clean = false;
         self.record_memory(fault, MemoryAccessKind::Store, access)
     }
 
@@ -1625,8 +1641,8 @@ impl LowerCtx<'_, '_, '_> {
             }
             MemoryOrder::AcqRel | MemoryOrder::Barriered => {
                 let fault = self.emit_word(relaxed)?;
-                let writer = &mut self.emitter.writer;
-                jit!(writer; dmb 0x9_i64)?;
+                self.emitter.pending_load_barrier = true;
+                self.emitter.store_barrier_clean = false;
                 fault
             }
         };
@@ -1646,17 +1662,25 @@ impl LowerCtx<'_, '_, '_> {
         let value = self.input_vector(value)?;
         let relaxed = address.store_vector(value, size, opc);
         let fault = match access.order() {
-            MemoryOrder::Relaxed => self.emit_word(relaxed)?,
+            MemoryOrder::Relaxed => {
+                self.emitter.flush_load_barrier()?;
+                self.emit_word(relaxed)?
+            }
             MemoryOrder::AcqRel if access.size() != AccessSize::Vec128 => {
-                self.emitter.store_barrier_clean = false;
+                self.emitter.flush_load_barrier()?;
                 let scalar = ScalarSize::from_access(access.size())
                     .ok_or(CompileError::InvalidInstruction(self.inst))?;
                 let source = self.scratch.take()?;
                 scalar.move_from_vector(&mut self.emitter.writer, source, value)?;
-                self.release_store(access, scalar, address, source.into())?
+                let fault = self.release_store(access, scalar, address, source.into())?;
+                self.emitter.store_barrier_clean = true;
+                fault
             }
             MemoryOrder::AcqRel => {
-                let clean = self.emitter.store_barrier_clean;
+                let clean = self.emitter.store_barrier_clean && !self.emitter.pending_load_barrier;
+                if !clean {
+                    self.emitter.pending_load_barrier = false;
+                }
                 let writer = &mut self.emitter.writer;
                 if clean {
                     jit!(writer; dmb 0xa_i64)?;
@@ -1667,9 +1691,10 @@ impl LowerCtx<'_, '_, '_> {
                 self.emit_word(relaxed)?
             }
             MemoryOrder::Barriered => {
-                self.emitter.store_barrier_clean = false;
+                self.emitter.pending_load_barrier = false;
                 let writer = &mut self.emitter.writer;
                 jit!(writer; dmb 0xb_i64)?;
+                self.emitter.store_barrier_clean = true;
                 self.emit_word(relaxed)?
             }
         };

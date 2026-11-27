@@ -6349,7 +6349,12 @@ fn stack_derived_frame_pointers_relax_stack_memory() {
         HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
         precise,
     );
-    assert!(out_precise.code_words().contains(&0xd503_3bbf));
+    assert!(
+        out_precise
+            .code_words()
+            .iter()
+            .any(|&w| w == 0xd503_3bbf || w == 0xd503_3abf)
+    );
 }
 
 #[test]
@@ -6543,4 +6548,186 @@ fn dynamic_x87_context_switches_on_fcw_precision_bits() {
         assert!(out.exit_count >= 3);
         assert!(out.code_words().iter().any(|&w| (w & 0xff00_0000) == 0x3500_0000));
     }
+}
+
+#[test]
+fn vector_load_followed_by_vector_store_absorbs_dmb_ishld() {
+    let bytes = &[
+        0x0f, 0x10, 0x06,
+        0x0f, 0x59, 0xc1,
+        0x0f, 0x11, 0x07,
+        0xc3,
+    ];
+    let out = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        TranslationOptions::default(),
+    );
+    let dmb_ishld = out.code_words().iter().filter(|&&w| w == 0xd503_39bf).count();
+    let dmb_ish = out.code_words().iter().filter(|&&w| w == 0xd503_3bbf).count();
+    assert_eq!(dmb_ishld, 0);
+    assert_eq!(dmb_ish, 1);
+
+    let scalar_then_vec = &[
+        0x48, 0x89, 0x07,
+        0x0f, 0x11, 0x47, 0x10,
+        0xc3,
+    ];
+    let out2 = compile_with(
+        scalar_then_vec,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        TranslationOptions::default(),
+    );
+    let dmb_ishst = out2.code_words().iter().filter(|&&w| w == 0xd503_3abf).count();
+    let dmb_ish2 = out2.code_words().iter().filter(|&&w| w == 0xd503_3bbf).count();
+    assert_eq!(dmb_ishst, 1);
+    assert_eq!(dmb_ish2, 0);
+}
+
+#[test]
+fn lea_rip_read_only_base_relaxes_constant_offset_loads() {
+    struct RoCode<'a> {
+        rip: u64,
+        bytes: &'a [u8],
+        ro_start: u64,
+        ro_end: u64,
+    }
+    impl runtime::compile::CodeSource for RoCode<'_> {
+        fn query_executable_range(
+            &self,
+            guest_rip: u64,
+        ) -> Result<runtime::memory::ExecutableRange, runtime::memory::FrontendMemoryError> {
+            let end = self.rip + self.bytes.len() as u64;
+            if (self.rip..end).contains(&guest_rip) {
+                Ok(runtime::memory::ExecutableRange { start: self.rip, end })
+            } else {
+                Err(runtime::memory::FrontendMemoryError::Unmapped)
+            }
+        }
+        fn read_code(
+            &self,
+            guest_rip: u64,
+            dst: &mut [u8],
+        ) -> Result<(), runtime::memory::FrontendMemoryError> {
+            let off = (guest_rip - self.rip) as usize;
+            dst.copy_from_slice(&self.bytes[off..off + dst.len()]);
+            Ok(())
+        }
+        fn has_read_only_data(&self) -> bool {
+            true
+        }
+        fn is_read_only_data(&self, guest_address: u64) -> bool {
+            (self.ro_start..self.ro_end).contains(&guest_address)
+        }
+    }
+    let bytes = &[
+        0x48, 0x8d, 0x05, 0xf9, 0x0f, 0x00, 0x00,
+        0x48, 0x8b, 0x48, 0x18,
+        0x48, 0x83, 0xc0, 0x20,
+        0x0f, 0x10, 0x00,
+        0xc3,
+    ];
+    let backend = Aarch64Backend::new(
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let out = backend
+        .compiler()
+        .compile(
+            CompileRequest::new(0x1000),
+            &RoCode {
+                rip: 0x1000,
+                bytes,
+                ro_start: 0x2000,
+                ro_end: 0x3000,
+            },
+        )
+        .unwrap();
+    let dmb_ishld = out.code_words().iter().filter(|&&w| w == 0xd503_39bf).count();
+    let has_acquire = out
+        .code_words()
+        .iter()
+        .any(|&w| (w & 0xffe0_0c00) == 0xd940_0000 || (w & 0xbfe0_fc00) == 0x88bf_c000);
+    assert_eq!(dmb_ishld, 0);
+    assert!(!has_acquire);
+}
+
+#[test]
+fn windows_private_teb_slots_relax_tso_only_on_windows_abi() {
+    let bytes = &[
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00,
+        0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0x00, 0x00, 0x00,
+        0xc3,
+    ];
+    let mut win_opts = TranslationOptions::default();
+    win_opts.guest_abi.software_interrupt = crate::SoftwareInterruptAbi::Windows;
+    let win_out = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        win_opts,
+    );
+    let mut lin_opts = TranslationOptions::default();
+    lin_opts.guest_abi.software_interrupt = crate::SoftwareInterruptAbi::Linux;
+    let lin_out = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        lin_opts,
+    );
+    let has_acquire = |words: &[u32]| {
+        words
+            .iter()
+            .any(|&w| (w & 0xffe0_0c00) == 0xd940_0000 || (w & 0xbfe0_fc00) == 0x88bf_c000)
+    };
+    assert!(!has_acquire(win_out.code_words()));
+    assert!(has_acquire(lin_out.code_words()));
+}
+
+#[test]
+fn repne_scasb_and_repe_cmpsb_vectorize_with_neon() {
+    for bytes in [&[0xf2, 0xae, 0xc3][..], &[0xf3, 0xa6, 0xc3][..]] {
+        let out = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+            TranslationOptions::default(),
+        );
+        let has_cmeq = out
+            .code_words()
+            .iter()
+            .any(|&w| (w & 0xffe0_fc00) == 0x6e20_8c00);
+        let has_vec_reduce = out
+            .code_words()
+            .iter()
+            .any(|&w| (w & 0xffff_fc00) == 0x6e30_a800 || (w & 0xffff_fc00) == 0x6e31_a800);
+        assert!(has_cmeq);
+        assert!(has_vec_reduce);
+    }
+}
+
+#[test]
+fn double_x87_fstp_f32_uses_fast_fcvt_without_nzcv_save() {
+    let bytes = &[0xd9, 0x1c, 0x24, 0xc3];
+    let mut opts = TranslationOptions::default();
+    opts.x87_precision = X87Precision::Double;
+    let out = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        opts,
+    );
+    let has_mrs_nzcv = out
+        .code_words()
+        .iter()
+        .any(|&w| (w & 0xffff_ffe0) == 0xd53b_4200);
+    let has_fcvt_s_d = out
+        .code_words()
+        .iter()
+        .any(|&w| (w & 0xffff_fc00) == 0x1e62_4000);
+    assert!(!has_mrs_nzcv);
+    assert!(has_fcvt_s_d);
 }

@@ -749,10 +749,16 @@ impl LiftCtx<'_, '_> {
     }
 
     pub(super) fn memory_order_for_operand(&self) -> MemoryOrder {
-        if self.relax_stack_memory
-            && self.order == MemoryOrder::AcqRel
-            && !matches!(self.inst.memory_segment(), Register::FS | Register::GS)
-        {
+        if self.relax_stack_memory && self.order == MemoryOrder::AcqRel {
+            let segment = self.inst.memory_segment();
+            if matches!(segment, Register::FS | Register::GS) {
+                if self.software_interrupt_abi == super::SoftwareInterruptAbi::Windows
+                    && self.is_private_windows_teb_slot(segment)
+                {
+                    return MemoryOrder::Relaxed;
+                }
+                return self.order;
+            }
             let base = self.inst.memory_base();
             if matches!(base, Register::RSP | Register::ESP)
                 || GprView::from_register(self.mode, base)
@@ -762,6 +768,40 @@ impl LiftCtx<'_, '_> {
             }
         }
         self.order
+    }
+
+    fn is_private_windows_teb_slot(&self, segment: Register) -> bool {
+        if self.inst.has_lock_prefix()
+            || self.inst.memory_base() != Register::None
+            || self.inst.memory_index() != Register::None
+        {
+            return false;
+        }
+        let size = self.inst.memory_size().size() as u64;
+        if size == 0 {
+            return false;
+        }
+        let start = self.inst.memory_displacement64();
+        let Some(end) = start.checked_add(size) else {
+            return false;
+        };
+        match (self.mode, segment) {
+            (aarch64_ir::GuestMode::X86_64, Register::GS) => {
+                end <= 0x38
+                    || (start >= 0x40 && end <= 0x50)
+                    || (start >= 0x58 && end <= 0x6c)
+                    || (start >= 0x1480 && end <= 0x1680)
+                    || (start >= 0x1780 && end <= 0x1788)
+            }
+            (aarch64_ir::GuestMode::X86, Register::FS) => {
+                end <= 0x1c
+                    || (start >= 0x20 && end <= 0x28)
+                    || (start >= 0x2c && end <= 0x38)
+                    || (start >= 0x0e10 && end <= 0x0f10)
+                    || (start >= 0x0f94 && end <= 0x0f98)
+            }
+            _ => false,
+        }
     }
 
     fn memory_value_unchecked(&mut self, operand: u32) -> Result<MemoryValue, LiftError> {

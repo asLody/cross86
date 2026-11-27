@@ -77,6 +77,10 @@ impl DecodedBlock {
         &arena[self.instructions.clone()]
     }
 
+    pub(super) fn instruction_range(&self) -> Range<usize> {
+        self.instructions.clone()
+    }
+
     pub(super) fn memory_orders<'a>(&self, arena: &'a [MemoryOrder]) -> &'a [MemoryOrder] {
         &arena[self.instructions.clone()]
     }

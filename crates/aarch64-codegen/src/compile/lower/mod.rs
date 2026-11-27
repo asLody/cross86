@@ -265,6 +265,7 @@ pub(super) struct Emitter<'a, 'code> {
     allocation_mode: AllocationMode,
     last_source: Option<aarch64_ir::SourceId>,
     store_barrier_clean: bool,
+    pending_load_barrier: bool,
 }
 
 impl<'a, 'code> Emitter<'a, 'code> {
@@ -290,6 +291,7 @@ impl<'a, 'code> Emitter<'a, 'code> {
             allocation_mode,
             last_source: None,
             store_barrier_clean: false,
+            pending_load_barrier: false,
         }
     }
 
@@ -373,6 +375,16 @@ impl<'a, 'code> Emitter<'a, 'code> {
     fn enter_block(&mut self, block: BlockId) {
         self.point = EmissionPoint::Block(block);
         self.store_barrier_clean = false;
+        self.pending_load_barrier = false;
+    }
+
+    pub(super) fn flush_load_barrier(&mut self) -> Result<(), CompileError> {
+        if self.pending_load_barrier {
+            self.pending_load_barrier = false;
+            let writer = &mut self.writer;
+            jit!(writer; dmb 0x9_i64)?;
+        }
+        Ok(())
     }
 
     fn enter_instruction(&mut self, position: usize, inst: InstId) {
@@ -528,15 +540,18 @@ fn emit_block_instructions<B: StateBindings>(
         if instruction.opcode() == Opcode::X87CopyPush
             && let Some(pair) =
                 detect_x87_copy_pop_pair(emitter, block, (position, inst, instruction))
-            && emit_x87_copy_pop_pair(emitter, bindings, &pair).map_err(|error| {
+        {
+            emitter.store_barrier_clean = false;
+            emitter.flush_load_barrier()?;
+            if emit_x87_copy_pop_pair(emitter, bindings, &pair).map_err(|error| {
                 error.at(LoweringSite::Instruction {
                     inst,
                     opcode: instruction.opcode(),
                 })
-            })?
-        {
-            idx += pair.instructions.len() - 1;
-            continue;
+            })? {
+                idx += pair.instructions.len() - 1;
+                continue;
+            }
         }
         let next_pair = (fuse_memory
             && matches!(
@@ -593,7 +608,9 @@ fn emit_block_instructions<B: StateBindings>(
                 instruction.opcode(),
                 Opcode::Pop | Opcode::Push | Opcode::StoreMem
             ) || !emitter.has_effective_moves_before(next_position))
-            && (match instruction.opcode() {
+        {
+            emitter.flush_load_barrier()?;
+            if (match instruction.opcode() {
                 Opcode::Pop => memory::pop_pair(
                     emitter,
                     (position, inst, instruction),
@@ -621,10 +638,13 @@ fn emit_block_instructions<B: StateBindings>(
                     inst,
                     opcode: instruction.opcode(),
                 })
-            })?
-        {
-            idx += skipped + 1;
-            continue;
+            })? {
+                if matches!(instruction.opcode(), Opcode::LoadMem | Opcode::Pop) {
+                    emitter.store_barrier_clean = false;
+                }
+                idx += skipped + 1;
+                continue;
+            }
         }
         if nzcv.is_none()
             && instruction
@@ -658,6 +678,7 @@ fn emit_block_instructions<B: StateBindings>(
         if !grouped {
             if !preserves_store_barrier(instruction.opcode()) {
                 emitter.store_barrier_clean = false;
+                emitter.flush_load_barrier()?;
             }
             emit_instruction(
                 emitter,
@@ -690,6 +711,7 @@ fn emit_block_instructions<B: StateBindings>(
             instruction,
         )?;
     }
+    emitter.flush_load_barrier()?;
     debug_assert!(nzcv.is_none());
     Ok(())
 }

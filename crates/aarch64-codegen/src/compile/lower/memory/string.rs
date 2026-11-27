@@ -837,6 +837,21 @@ impl LowerCtx<'_, '_, '_> {
             } else {
                 None
             };
+        if size == ScalarSize::Byte
+            && address_width == Width::X64
+            && control.repeat() != StringRepeat::None
+        {
+            self.emit_wide_byte_scan(
+                access,
+                control.repeat(),
+                address_out,
+                count_out,
+                value,
+                step,
+                loaded,
+                flag_snapshot,
+            )?;
+        }
         let loop_start = self.writer().pos();
         let address = HostAddress::base(address_out);
         let relaxed = size.load(loaded, address);
@@ -980,6 +995,21 @@ impl LowerCtx<'_, '_, '_> {
             } else {
                 None
             };
+        if size == ScalarSize::Byte
+            && address_width == Width::X64
+            && control.repeat() != StringRepeat::None
+        {
+            self.emit_wide_byte_compare(
+                access,
+                control.repeat(),
+                source_out,
+                destination_out,
+                count_out,
+                step,
+                source_value,
+                flag_snapshot,
+            )?;
+        }
         let loop_start = self.writer().pos();
         for (address, value) in [
             (source_out, source_value),
@@ -1059,6 +1089,266 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(source_out, source_spill)?;
         self.finish(destination_out, destination_spill)?;
         self.finish(count_out, count_spill)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_wide_byte_scan(
+        &mut self,
+        access: MemoryAccess,
+        repeat: StringRepeat,
+        address: Gpr,
+        count: Gpr,
+        value: Gpr,
+        step: Gpr,
+        tmp: Gpr,
+        flag_snapshot: Option<CompiledFlagSnapshot>,
+    ) -> Result<(), CompileError> {
+        let vector_checkpoint = self.vector_scratch.checkpoint();
+        let (Some(pat), Some(chunk)) = (
+            self.vector_scratch.try_take(),
+            self.vector_scratch.try_take(),
+        ) else {
+            self.vector_scratch.restore(vector_checkpoint);
+            return Ok(());
+        };
+        let vec_access = MemoryAccess::temporal(
+            AccessSize::Vec128,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            access.fault(),
+            access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        let progress = [
+            (StateSlot::Gpr(7), address, Width::X64),
+            (StateSlot::Gpr(1), count, Width::X64),
+        ];
+        let page_bit = self.emitter.config.host_page_size.trailing_zeros();
+
+        let backward = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbnz(0, 31, u32::from(step.index()), 0))?;
+        jit!(self.writer();
+            sub X(tmp.index()), X(count.index()), 1_i64;
+            lsr X(tmp.index()), X(tmp.index()), 4_i64
+        )?;
+        let short = self.writer().pos();
+        jit!(self.writer(); cbz X(tmp.index()), 0_i64)?;
+        jit!(self.writer(); dup V(pat.index()).b16, W(value.index()))?;
+
+        let fast_loop = self.writer().pos();
+        jit!(self.writer();
+            add X(tmp.index()), X(address.index()), 15_i64;
+            eor X(tmp.index()), X(tmp.index()), X(address.index())
+        )?;
+        let page_cross = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbnz(0, page_bit, u32::from(tmp.index()), 0))?;
+        let load = self.position()?;
+        jit!(self.writer(); ldr Q(chunk.index()), [X(address.index())])?;
+        self.record_string_memory(
+            load,
+            MemoryAccessKind::Load,
+            vec_access,
+            true,
+            flag_snapshot,
+            &progress,
+        )?;
+        self.writer().emit_word(enc::cmeq_vec(
+            1,
+            0,
+            chunk.index().into(),
+            chunk.index().into(),
+            pat.index().into(),
+        ))?;
+        let hit = match repeat {
+            StringRepeat::WhileNotEqual => {
+                self.writer().emit_word(enc::umaxv_vec(
+                    1,
+                    0,
+                    chunk.index().into(),
+                    chunk.index().into(),
+                ))?;
+                jit!(self.writer(); fmov W(tmp.index()), S(chunk.index()))?;
+                let br = self.writer().pos();
+                jit!(self.writer(); cbnz W(tmp.index()), 0_i64)?;
+                br
+            }
+            StringRepeat::WhileEqual => {
+                self.writer().emit_word(enc::uminv_vec(
+                    1,
+                    0,
+                    chunk.index().into(),
+                    chunk.index().into(),
+                ))?;
+                jit!(self.writer(); fmov W(tmp.index()), S(chunk.index()))?;
+                let br = self.writer().pos();
+                jit!(self.writer(); cbz W(tmp.index()), 0_i64)?;
+                br
+            }
+            StringRepeat::None => unreachable!(),
+        };
+        jit!(self.writer();
+            add X(address.index()), X(address.index()), 16_i64;
+            sub X(count.index()), X(count.index()), 16_i64;
+            sub X(tmp.index()), X(count.index()), 1_i64;
+            lsr X(tmp.index()), X(tmp.index()), 4_i64
+        )?;
+        let again = self.writer().pos();
+        jit!(self.writer(); cbnz X(tmp.index()), 0_i64)?;
+        patch_relocation(self.writer(), again, fast_loop, BranchRelocKind::Cbz19)?;
+
+        let fast_done = self.writer().pos();
+        patch_relocation(self.writer(), page_cross, fast_done, BranchRelocKind::Tbz14)?;
+        patch_relocation(self.writer(), hit, fast_done, BranchRelocKind::Cbz19)?;
+        if access.order() == MemoryOrder::AcqRel {
+            jit!(self.writer(); dmb 0x9_i64)?;
+        }
+
+        let scalar = self.writer().pos();
+        patch_relocation(self.writer(), backward, scalar, BranchRelocKind::Tbz14)?;
+        patch_relocation(self.writer(), short, scalar, BranchRelocKind::Cbz19)?;
+        self.vector_scratch.restore(vector_checkpoint);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_wide_byte_compare(
+        &mut self,
+        access: MemoryAccess,
+        repeat: StringRepeat,
+        source: Gpr,
+        destination: Gpr,
+        count: Gpr,
+        step: Gpr,
+        tmp1: Gpr,
+        flag_snapshot: Option<CompiledFlagSnapshot>,
+    ) -> Result<(), CompileError> {
+        let scratch_checkpoint = self.scratch.checkpoint();
+        let vector_checkpoint = self.vector_scratch.checkpoint();
+        let (Some(tmp2), Some(v_src), Some(v_dst)) = (
+            self.scratch.try_take(),
+            self.vector_scratch.try_take(),
+            self.vector_scratch.try_take(),
+        ) else {
+            self.vector_scratch.restore(vector_checkpoint);
+            self.scratch.restore(scratch_checkpoint);
+            return Ok(());
+        };
+        let vec_access = MemoryAccess::temporal(
+            AccessSize::Vec128,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            access.fault(),
+            access.restart(),
+        )
+        .map_err(|_| CompileError::InvalidInstruction(self.inst))?;
+        let progress = [
+            (StateSlot::Gpr(6), source, Width::X64),
+            (StateSlot::Gpr(7), destination, Width::X64),
+            (StateSlot::Gpr(1), count, Width::X64),
+        ];
+        let page_bit = self.emitter.config.host_page_size.trailing_zeros();
+
+        let backward = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbnz(0, 31, u32::from(step.index()), 0))?;
+        jit!(self.writer();
+            sub X(tmp1.index()), X(count.index()), 1_i64;
+            lsr X(tmp1.index()), X(tmp1.index()), 4_i64
+        )?;
+        let short = self.writer().pos();
+        jit!(self.writer(); cbz X(tmp1.index()), 0_i64)?;
+
+        let fast_loop = self.writer().pos();
+        jit!(self.writer();
+            add X(tmp1.index()), X(source.index()), 15_i64;
+            eor X(tmp1.index()), X(tmp1.index()), X(source.index());
+            add X(tmp2.index()), X(destination.index()), 15_i64;
+            eor X(tmp2.index()), X(tmp2.index()), X(destination.index());
+            orr X(tmp1.index()), X(tmp1.index()), X(tmp2.index())
+        )?;
+        let page_cross = self.writer().pos();
+        self.writer()
+            .emit_word(enc::tbnz(0, page_bit, u32::from(tmp1.index()), 0))?;
+        let load_src = self.position()?;
+        jit!(self.writer(); ldr Q(v_src.index()), [X(source.index())])?;
+        self.record_string_memory(
+            load_src,
+            MemoryAccessKind::Load,
+            vec_access,
+            true,
+            flag_snapshot,
+            &progress,
+        )?;
+        let load_dst = self.position()?;
+        jit!(self.writer(); ldr Q(v_dst.index()), [X(destination.index())])?;
+        self.record_string_memory(
+            load_dst,
+            MemoryAccessKind::Load,
+            vec_access,
+            true,
+            flag_snapshot,
+            &progress,
+        )?;
+        self.writer().emit_word(enc::cmeq_vec(
+            1,
+            0,
+            v_src.index().into(),
+            v_src.index().into(),
+            v_dst.index().into(),
+        ))?;
+        let hit = match repeat {
+            StringRepeat::WhileEqual => {
+                self.writer().emit_word(enc::uminv_vec(
+                    1,
+                    0,
+                    v_src.index().into(),
+                    v_src.index().into(),
+                ))?;
+                jit!(self.writer(); fmov W(tmp1.index()), S(v_src.index()))?;
+                let br = self.writer().pos();
+                jit!(self.writer(); cbz W(tmp1.index()), 0_i64)?;
+                br
+            }
+            StringRepeat::WhileNotEqual => {
+                self.writer().emit_word(enc::umaxv_vec(
+                    1,
+                    0,
+                    v_src.index().into(),
+                    v_src.index().into(),
+                ))?;
+                jit!(self.writer(); fmov W(tmp1.index()), S(v_src.index()))?;
+                let br = self.writer().pos();
+                jit!(self.writer(); cbnz W(tmp1.index()), 0_i64)?;
+                br
+            }
+            StringRepeat::None => unreachable!(),
+        };
+        jit!(self.writer();
+            add X(source.index()), X(source.index()), 16_i64;
+            add X(destination.index()), X(destination.index()), 16_i64;
+            sub X(count.index()), X(count.index()), 16_i64;
+            sub X(tmp1.index()), X(count.index()), 1_i64;
+            lsr X(tmp1.index()), X(tmp1.index()), 4_i64
+        )?;
+        let again = self.writer().pos();
+        jit!(self.writer(); cbnz X(tmp1.index()), 0_i64)?;
+        patch_relocation(self.writer(), again, fast_loop, BranchRelocKind::Cbz19)?;
+
+        let fast_done = self.writer().pos();
+        patch_relocation(self.writer(), page_cross, fast_done, BranchRelocKind::Tbz14)?;
+        patch_relocation(self.writer(), hit, fast_done, BranchRelocKind::Cbz19)?;
+        if access.order() == MemoryOrder::AcqRel {
+            jit!(self.writer(); dmb 0x9_i64)?;
+        }
+
+        let scalar = self.writer().pos();
+        patch_relocation(self.writer(), backward, scalar, BranchRelocKind::Tbz14)?;
+        patch_relocation(self.writer(), short, scalar, BranchRelocKind::Cbz19)?;
+        self.vector_scratch.restore(vector_checkpoint);
+        self.scratch.restore(scratch_checkpoint);
+        Ok(())
     }
 
     fn compare_string_element(

@@ -154,21 +154,24 @@ impl DecodedSuperBlock {
         }
         if !has_overrides {
             orders.extend(self.instructions.iter().map(|instruction| {
-                let order = if has_vector_operands(instruction) {
+                if has_vector_operands(instruction) {
                     vector
                 } else {
                     inherited
-                };
-                if check_read_only
-                    && order == aarch64_ir::MemoryOrder::AcqRel
-                    && static_read_only_load_address(instruction, self.guest_mode)
-                        .is_some_and(|address| source.is_read_only_data(address))
-                {
-                    aarch64_ir::MemoryOrder::Relaxed
-                } else {
-                    order
                 }
             }));
+            if check_read_only {
+                relax_read_only_loads(
+                    source,
+                    &self.blocks,
+                    &self.entrypoints,
+                    &self.inlined_callees,
+                    &self.instructions,
+                    self.guest_mode,
+                    None,
+                    orders,
+                );
+            }
             return;
         }
         ips.clear();
@@ -183,19 +186,21 @@ impl DecodedSuperBlock {
                 } else {
                     vector
                 };
-                let order = resolve_memory_order(override_order, base, ordered);
-                if check_read_only
-                    && order == aarch64_ir::MemoryOrder::AcqRel
-                    && override_order != MemoryOrderOverride::Ordered
-                    && static_read_only_load_address(instruction, self.guest_mode)
-                        .is_some_and(|address| source.is_read_only_data(address))
-                {
-                    aarch64_ir::MemoryOrder::Relaxed
-                } else {
-                    order
-                }
+                resolve_memory_order(override_order, base, ordered)
             },
         ));
+        if check_read_only {
+            relax_read_only_loads(
+                source,
+                &self.blocks,
+                &self.entrypoints,
+                &self.inlined_callees,
+                &self.instructions,
+                self.guest_mode,
+                Some(overrides.as_slice()),
+                orders,
+            );
+        }
     }
 
     pub(in crate::compile) fn guest_start(&self) -> u64 {
@@ -374,7 +379,544 @@ impl DecodedSuperBlock {
     }
 }
 
-fn static_read_only_load_address(instruction: &Instruction, mode: GuestMode) -> Option<u64> {
+fn relax_read_only_loads(
+    source: &dyn CodeSource,
+    blocks: &[DecodedBlock],
+    entrypoints: &AddressSet,
+    inlined_callees: &[InlinedCallee],
+    instructions: &[Instruction],
+    mode: GuestMode,
+    overrides: Option<&[MemoryOrderOverride]>,
+    orders: &mut [aarch64_ir::MemoryOrder],
+) {
+    if blocks.len() <= 1 {
+        for block in blocks {
+            let mut bases = [None; 16];
+            relax_read_only_range(
+                source,
+                block.instruction_range(),
+                instructions,
+                mode,
+                overrides,
+                orders,
+                &mut bases,
+            );
+        }
+    } else {
+        let mut entry_bases = alloc::vec![[None; 16]; blocks.len()];
+        let mut exit_bases = alloc::vec![[None; 16]; blocks.len()];
+        let mut initialized = alloc::vec![false; blocks.len()];
+        let mut pred_counts = alloc::vec![0_u16; blocks.len()];
+        let is_entry = |block: &DecodedBlock| entrypoints.contains(block.start());
+        let find_block = |rip: u64| blocks.binary_search_by_key(&rip, DecodedBlock::start).ok();
+        for block in blocks {
+            let slice = block.instructions(instructions);
+            let Some(last) = slice.last() else {
+                continue;
+            };
+            match last.flow_control() {
+                FlowControl::Next => {
+                    if let Some(t) = find_block(block.end()) {
+                        pred_counts[t] = pred_counts[t].saturating_add(1);
+                    }
+                }
+                FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
+                    if let Some(t) = find_block(last.near_branch_target()) {
+                        pred_counts[t] = pred_counts[t].saturating_add(1);
+                    }
+                }
+                FlowControl::ConditionalBranch if is_near_branch(last.op0_kind()) => {
+                    if let Some(t) = find_block(last.near_branch_target()) {
+                        pred_counts[t] = pred_counts[t].saturating_add(1);
+                    }
+                    if let Some(t) = find_block(block.end()) {
+                        pred_counts[t] = pred_counts[t].saturating_add(1);
+                    }
+                }
+                FlowControl::Call if block.inlined_call().is_some() => {
+                    if let Some(t) = find_block(block.end()) {
+                        pred_counts[t] = pred_counts[t].saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut changed = true;
+        let mut rounds = 0_usize;
+        while changed && rounds < 4 {
+            changed = false;
+            rounds += 1;
+            for (bi, block) in blocks.iter().enumerate() {
+                let mut cur = if is_entry(block) || pred_counts[bi] == 0 {
+                    [None; 16]
+                } else {
+                    entry_bases[bi]
+                };
+                for inst in block.instructions(instructions) {
+                    update_static_bases(inst, mode, &mut cur);
+                }
+                if let Some(ci) = block.inlined_call() {
+                    for inst in &instructions[inlined_callees[ci].instructions.clone()] {
+                        update_static_bases(inst, mode, &mut cur);
+                    }
+                }
+                exit_bases[bi] = cur;
+                let slice = block.instructions(instructions);
+                let Some(last) = slice.last() else {
+                    continue;
+                };
+                let mut targets = [None; 2];
+                match last.flow_control() {
+                    FlowControl::Next => targets[0] = find_block(block.end()),
+                    FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
+                        targets[0] = find_block(last.near_branch_target());
+                    }
+                    FlowControl::ConditionalBranch if is_near_branch(last.op0_kind()) => {
+                        targets[0] = find_block(last.near_branch_target());
+                        targets[1] = find_block(block.end());
+                    }
+                    FlowControl::Call if block.inlined_call().is_some() => {
+                        targets[0] = find_block(block.end());
+                    }
+                    _ => {}
+                }
+                for target in targets.into_iter().flatten() {
+                    if is_entry(&blocks[target]) {
+                        continue;
+                    }
+                    if !initialized[target] {
+                        initialized[target] = true;
+                        entry_bases[target] = cur;
+                        changed = true;
+                    } else {
+                        for r in 0..16 {
+                            if entry_bases[target][r] != cur[r] && entry_bases[target][r].is_some() {
+                                entry_bases[target][r] = None;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (bi, block) in blocks.iter().enumerate() {
+            let mut bases = if is_entry(block) || !initialized[bi] {
+                [None; 16]
+            } else {
+                entry_bases[bi]
+            };
+            relax_read_only_range(
+                source,
+                block.instruction_range(),
+                instructions,
+                mode,
+                overrides,
+                orders,
+                &mut bases,
+            );
+        }
+    }
+    for callee in inlined_callees {
+        let mut bases = [None; 16];
+        relax_read_only_range(
+            source,
+            callee.instructions.clone(),
+            instructions,
+            mode,
+            overrides,
+            orders,
+            &mut bases,
+        );
+    }
+}
+
+fn relax_read_only_range(
+    source: &dyn CodeSource,
+    range: core::ops::Range<usize>,
+    instructions: &[Instruction],
+    mode: GuestMode,
+    overrides: Option<&[MemoryOrderOverride]>,
+    orders: &mut [aarch64_ir::MemoryOrder],
+    bases: &mut [Option<u64>; 16],
+) {
+    for index in range {
+        let instruction = &instructions[index];
+        if orders[index] == aarch64_ir::MemoryOrder::AcqRel
+            && overrides.is_none_or(|ov| ov[index] != MemoryOrderOverride::Ordered)
+            && static_read_only_load_address(instruction, mode, bases)
+                .is_some_and(|address| source.is_read_only_data(address))
+        {
+            orders[index] = aarch64_ir::MemoryOrder::Relaxed;
+        }
+        update_static_bases(instruction, mode, bases);
+    }
+}
+
+fn full_width_gpr_index(register: Register, mode: GuestMode) -> Option<usize> {
+    let index = match mode {
+        GuestMode::X86_64 => match register {
+            Register::RAX => 0,
+            Register::RCX => 1,
+            Register::RDX => 2,
+            Register::RBX => 3,
+            Register::RSP => 4,
+            Register::RBP => 5,
+            Register::RSI => 6,
+            Register::RDI => 7,
+            Register::R8 => 8,
+            Register::R9 => 9,
+            Register::R10 => 10,
+            Register::R11 => 11,
+            Register::R12 => 12,
+            Register::R13 => 13,
+            Register::R14 => 14,
+            Register::R15 => 15,
+            _ => return None,
+        },
+        GuestMode::X86 => match register {
+            Register::EAX => 0,
+            Register::ECX => 1,
+            Register::EDX => 2,
+            Register::EBX => 3,
+            Register::ESP => 4,
+            Register::EBP => 5,
+            Register::ESI => 6,
+            Register::EDI => 7,
+            _ => return None,
+        },
+    };
+    Some(index)
+}
+
+fn any_gpr_index(register: Register) -> Option<usize> {
+    let index = match register {
+        Register::RAX | Register::EAX | Register::AX | Register::AL | Register::AH => 0,
+        Register::RCX | Register::ECX | Register::CX | Register::CL | Register::CH => 1,
+        Register::RDX | Register::EDX | Register::DX | Register::DL | Register::DH => 2,
+        Register::RBX | Register::EBX | Register::BX | Register::BL | Register::BH => 3,
+        Register::RSP | Register::ESP | Register::SP | Register::SPL => 4,
+        Register::RBP | Register::EBP | Register::BP | Register::BPL => 5,
+        Register::RSI | Register::ESI | Register::SI | Register::SIL => 6,
+        Register::RDI | Register::EDI | Register::DI | Register::DIL => 7,
+        Register::R8 | Register::R8D | Register::R8W | Register::R8L => 8,
+        Register::R9 | Register::R9D | Register::R9W | Register::R9L => 9,
+        Register::R10 | Register::R10D | Register::R10W | Register::R10L => 10,
+        Register::R11 | Register::R11D | Register::R11W | Register::R11L => 11,
+        Register::R12 | Register::R12D | Register::R12W | Register::R12L => 12,
+        Register::R13 | Register::R13D | Register::R13W | Register::R13L => 13,
+        Register::R14 | Register::R14D | Register::R14W | Register::R14L => 14,
+        Register::R15 | Register::R15D | Register::R15W | Register::R15L => 15,
+        _ => return None,
+    };
+    Some(index)
+}
+
+fn mask_guest_addr(addr: u64, mode: GuestMode) -> u64 {
+    match mode {
+        GuestMode::X86_64 => addr,
+        GuestMode::X86 => addr & u32::MAX as u64,
+    }
+}
+
+fn immediate_operand(instruction: &Instruction, operand: u32) -> Option<u64> {
+    match instruction.op_kind(operand) {
+        OpKind::Immediate8 => Some(instruction.immediate8() as u64),
+        OpKind::Immediate16 => Some(instruction.immediate16() as u64),
+        OpKind::Immediate32 => Some(instruction.immediate32() as u64),
+        OpKind::Immediate64 => Some(instruction.immediate64()),
+        OpKind::Immediate8to16 => Some(instruction.immediate8to16() as i64 as u64),
+        OpKind::Immediate8to32 => Some(instruction.immediate8to32() as i64 as u64),
+        OpKind::Immediate8to64 => Some(instruction.immediate8to64() as u64),
+        OpKind::Immediate32to64 => Some(instruction.immediate32to64() as u64),
+        _ => None,
+    }
+}
+
+fn update_static_bases(instruction: &Instruction, mode: GuestMode, bases: &mut [Option<u64>; 16]) {
+    let mnemonic = instruction.mnemonic();
+    if mnemonic == Mnemonic::Lea && instruction.op_kind(0) == OpKind::Register {
+        if let Some(dst) = full_width_gpr_index(instruction.op0_register(), mode) {
+            let computed = if instruction.memory_index() == Register::None
+                && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
+            {
+                match (mode, instruction.memory_base()) {
+                    (GuestMode::X86_64, Register::RIP) | (GuestMode::X86, Register::None) => {
+                        Some(mask_guest_addr(instruction.memory_displacement64(), mode))
+                    }
+                    (_, base) => full_width_gpr_index(base, mode).and_then(|bi| {
+                        bases[bi].map(|b| {
+                            mask_guest_addr(b.wrapping_add(instruction.memory_displacement64()), mode)
+                        })
+                    }),
+                }
+            } else {
+                None
+            };
+            bases[dst] = computed;
+            return;
+        }
+        if let Some(dst) = any_gpr_index(instruction.op0_register()) {
+            bases[dst] = None;
+            return;
+        }
+    }
+    if mnemonic == Mnemonic::Mov && instruction.op_kind(0) == OpKind::Register {
+        if let Some(dst) = full_width_gpr_index(instruction.op0_register(), mode) {
+            if let Some(imm) = immediate_operand(instruction, 1) {
+                bases[dst] = Some(mask_guest_addr(imm, mode));
+                return;
+            }
+            if instruction.op_kind(1) == OpKind::Register
+                && let Some(src) = full_width_gpr_index(instruction.op1_register(), mode)
+            {
+                bases[dst] = bases[src];
+                return;
+            }
+            bases[dst] = None;
+            return;
+        }
+        if let Some(dst) = any_gpr_index(instruction.op0_register()) {
+            bases[dst] = None;
+            return;
+        }
+    }
+    if matches!(mnemonic, Mnemonic::Add | Mnemonic::Sub)
+        && instruction.op_kind(0) == OpKind::Register
+        && let Some(dst) = full_width_gpr_index(instruction.op0_register(), mode)
+        && let Some(imm) = immediate_operand(instruction, 1)
+    {
+        bases[dst] = bases[dst].map(|b| {
+            let next = if mnemonic == Mnemonic::Add {
+                b.wrapping_add(imm)
+            } else {
+                b.wrapping_sub(imm)
+            };
+            mask_guest_addr(next, mode)
+        });
+        return;
+    }
+    if matches!(
+        mnemonic,
+        Mnemonic::Nop
+            | Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::Bt
+            | Mnemonic::Comiss
+            | Mnemonic::Comisd
+            | Mnemonic::Ucomiss
+            | Mnemonic::Ucomisd
+            | Mnemonic::Vcomiss
+            | Mnemonic::Vcomisd
+            | Mnemonic::Vucomiss
+            | Mnemonic::Vucomisd
+            | Mnemonic::Ptest
+            | Mnemonic::Vptest
+            | Mnemonic::Vtestps
+            | Mnemonic::Vtestpd
+            | Mnemonic::Prefetch
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetchnta
+            | Mnemonic::Prefetchw
+            | Mnemonic::Fld
+            | Mnemonic::Fst
+            | Mnemonic::Fstp
+            | Mnemonic::Fadd
+            | Mnemonic::Faddp
+            | Mnemonic::Fsub
+            | Mnemonic::Fsubp
+            | Mnemonic::Fsubr
+            | Mnemonic::Fsubrp
+            | Mnemonic::Fmul
+            | Mnemonic::Fmulp
+            | Mnemonic::Fdiv
+            | Mnemonic::Fdivp
+            | Mnemonic::Fdivr
+            | Mnemonic::Fdivrp
+            | Mnemonic::Fild
+            | Mnemonic::Fist
+            | Mnemonic::Fistp
+            | Mnemonic::Fisttp
+            | Mnemonic::Fcom
+            | Mnemonic::Fcomp
+            | Mnemonic::Fcompp
+            | Mnemonic::Fcomi
+            | Mnemonic::Fcomip
+            | Mnemonic::Fucomi
+            | Mnemonic::Fucomip
+            | Mnemonic::Fld1
+            | Mnemonic::Fldz
+            | Mnemonic::Fxch
+            | Mnemonic::Fchs
+            | Mnemonic::Fabs
+            | Mnemonic::Fsqrt
+    ) || instruction.flow_control() == FlowControl::ConditionalBranch
+        || instruction.flow_control() == FlowControl::UnconditionalBranch
+    {
+        return;
+    }
+    if instruction.op_count() > 0 {
+        if instruction.op_kind(0) == OpKind::Memory
+            && matches!(
+                mnemonic,
+                Mnemonic::Mov
+                    | Mnemonic::Movaps
+                    | Mnemonic::Movups
+                    | Mnemonic::Movdqa
+                    | Mnemonic::Movdqu
+                    | Mnemonic::Movss
+                    | Mnemonic::Movsd
+                    | Mnemonic::Movq
+                    | Mnemonic::Movd
+                    | Mnemonic::Movlps
+                    | Mnemonic::Movhps
+                    | Mnemonic::Movlpd
+                    | Mnemonic::Movhpd
+                    | Mnemonic::Vmovaps
+                    | Mnemonic::Vmovups
+                    | Mnemonic::Vmovdqa
+                    | Mnemonic::Vmovdqu
+                    | Mnemonic::Vmovss
+                    | Mnemonic::Vmovsd
+                    | Mnemonic::Vmovq
+                    | Mnemonic::Vmovd
+                    | Mnemonic::Add
+                    | Mnemonic::Sub
+                    | Mnemonic::And
+                    | Mnemonic::Or
+                    | Mnemonic::Xor
+                    | Mnemonic::Inc
+                    | Mnemonic::Dec
+            )
+        {
+            return;
+        }
+        if instruction.op_kind(0) == OpKind::Register {
+            let reg = instruction.op0_register();
+            if reg.is_vector_register() {
+                return;
+            }
+            if let Some(dst) = any_gpr_index(reg)
+                && matches!(
+                    mnemonic,
+                    Mnemonic::Mov
+                        | Mnemonic::Movzx
+                        | Mnemonic::Movsx
+                        | Mnemonic::Movsxd
+                        | Mnemonic::Add
+                        | Mnemonic::Sub
+                        | Mnemonic::Adc
+                        | Mnemonic::Sbb
+                        | Mnemonic::And
+                        | Mnemonic::Or
+                        | Mnemonic::Xor
+                        | Mnemonic::Shl
+                        | Mnemonic::Shr
+                        | Mnemonic::Sar
+                        | Mnemonic::Rol
+                        | Mnemonic::Ror
+                        | Mnemonic::Inc
+                        | Mnemonic::Dec
+                        | Mnemonic::Neg
+                        | Mnemonic::Not
+                        | Mnemonic::Imul
+                        | Mnemonic::Bsf
+                        | Mnemonic::Bsr
+                        | Mnemonic::Tzcnt
+                        | Mnemonic::Lzcnt
+                        | Mnemonic::Popcnt
+                        | Mnemonic::Bswap
+                        | Mnemonic::Cmova
+                        | Mnemonic::Cmovae
+                        | Mnemonic::Cmovb
+                        | Mnemonic::Cmovbe
+                        | Mnemonic::Cmove
+                        | Mnemonic::Cmovg
+                        | Mnemonic::Cmovge
+                        | Mnemonic::Cmovl
+                        | Mnemonic::Cmovle
+                        | Mnemonic::Cmovne
+                        | Mnemonic::Cmovno
+                        | Mnemonic::Cmovnp
+                        | Mnemonic::Cmovns
+                        | Mnemonic::Cmovo
+                        | Mnemonic::Cmovp
+                        | Mnemonic::Cmovs
+                        | Mnemonic::Seta
+                        | Mnemonic::Setae
+                        | Mnemonic::Setb
+                        | Mnemonic::Setbe
+                        | Mnemonic::Sete
+                        | Mnemonic::Setg
+                        | Mnemonic::Setge
+                        | Mnemonic::Setl
+                        | Mnemonic::Setle
+                        | Mnemonic::Setne
+                        | Mnemonic::Setno
+                        | Mnemonic::Setnp
+                        | Mnemonic::Setns
+                        | Mnemonic::Seto
+                        | Mnemonic::Setp
+                        | Mnemonic::Sets
+                        | Mnemonic::Movd
+                        | Mnemonic::Movq
+                        | Mnemonic::Vmovd
+                        | Mnemonic::Vmovq
+                        | Mnemonic::Cvttss2si
+                        | Mnemonic::Cvttsd2si
+                        | Mnemonic::Cvtss2si
+                        | Mnemonic::Cvtsd2si
+                        | Mnemonic::Vcvttss2si
+                        | Mnemonic::Vcvttsd2si
+                        | Mnemonic::Vcvtss2si
+                        | Mnemonic::Vcvtsd2si
+                        | Mnemonic::Movmskps
+                        | Mnemonic::Movmskpd
+                        | Mnemonic::Pmovmskb
+                        | Mnemonic::Vmovmskps
+                        | Mnemonic::Vmovmskpd
+                        | Mnemonic::Vpmovmskb
+                        | Mnemonic::Andn
+                        | Mnemonic::Bextr
+                        | Mnemonic::Blsi
+                        | Mnemonic::Blsmsk
+                        | Mnemonic::Blsr
+                        | Mnemonic::Bzhi
+                        | Mnemonic::Pdep
+                        | Mnemonic::Pext
+                        | Mnemonic::Rorx
+                        | Mnemonic::Sarx
+                        | Mnemonic::Shlx
+                        | Mnemonic::Shrx
+                )
+            {
+                bases[dst] = None;
+                return;
+            }
+        }
+    }
+    if mnemonic == Mnemonic::Push {
+        bases[4] = None;
+        return;
+    }
+    if mnemonic == Mnemonic::Pop {
+        bases[4] = None;
+        if instruction.op_kind(0) == OpKind::Register
+            && let Some(dst) = any_gpr_index(instruction.op0_register())
+        {
+            bases[dst] = None;
+        }
+        return;
+    }
+    bases.fill(None);
+}
+
+fn static_read_only_load_address(
+    instruction: &Instruction,
+    mode: GuestMode,
+    bases: &[Option<u64>; 16],
+) -> Option<u64> {
     if instruction.has_lock_prefix()
         || matches!(instruction.memory_segment(), Register::FS | Register::GS)
         || instruction.memory_index() != Register::None
@@ -451,13 +993,15 @@ fn static_read_only_load_address(instruction: &Instruction, mode: GuestMode) -> 
     {
         return None;
     }
-    match mode {
-        GuestMode::X86_64 => {
-            (instruction.memory_base() == Register::RIP).then_some(instruction.memory_displacement64())
+    match (mode, instruction.memory_base()) {
+        (GuestMode::X86_64, Register::RIP) | (GuestMode::X86, Register::None) => {
+            Some(mask_guest_addr(instruction.memory_displacement64(), mode))
         }
-        GuestMode::X86 => {
-            (instruction.memory_base() == Register::None).then_some(instruction.memory_displacement64())
-        }
+        (_, base) => full_width_gpr_index(base, mode).and_then(|bi| {
+            bases[bi].map(|b| {
+                mask_guest_addr(b.wrapping_add(instruction.memory_displacement64()), mode)
+            })
+        }),
     }
 }
 

@@ -3,7 +3,7 @@ use iced_x86::{EncodingKind, Instruction, Register};
 
 use crate::{LiftError, gpr::GprView, vector::VectorView};
 
-use super::{BlockBuilder, LiftOptions, state::GuestState};
+use super::{BlockBuilder, LiftOptions, SoftwareInterruptAbi, state::GuestState};
 
 macro_rules! forward_flag_ops {
     ($(
@@ -27,6 +27,7 @@ pub(super) struct LiftCtx<'a, 'ir> {
     pub(super) mode: GuestMode,
     pub(super) order: MemoryOrder,
     pub(super) relax_stack_memory: bool,
+    pub(super) software_interrupt_abi: SoftwareInterruptAbi,
     pub(super) processor_id: u32,
     pub(super) precise_faults: bool,
     pub(super) reproduce_imul_parity: bool,
@@ -51,6 +52,7 @@ impl<'a, 'ir> LiftCtx<'a, 'ir> {
             mode,
             order: options.memory_order,
             relax_stack_memory: options.relax_stack_memory,
+            software_interrupt_abi: options.software_interrupt_abi,
             processor_id: options.processor_id,
             precise_faults: options.precise_faults,
             reproduce_imul_parity: options.reproduce_imul_parity,
