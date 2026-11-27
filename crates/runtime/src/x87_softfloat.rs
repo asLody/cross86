@@ -59,6 +59,9 @@ macro_rules! arm64_asm_header {
 .macro TAIL_SYM name
     b "#\name"
 .endm
+.macro CALL_SYM name
+    bl "#\name"
+.endm
 "##
     };
 }
@@ -69,9 +72,12 @@ macro_rules! arm64_asm_header {
         r#"
 .macro TEXT_SECTION
     .section __TEXT,__text,regular,pure_instructions
+    .p2align 4
+_cross86_x87_softfloat_unit_start:
 .endm
 .macro SYM_BEGIN name
     .globl _\name
+    .alt_entry _\name
     .p2align 4
 _\name:
 .endm
@@ -79,6 +85,7 @@ _\name:
 .endm
 .macro PUB_SYM_BEGIN name
     .globl _\name
+    .alt_entry _\name
     .p2align 4
 _\name:
 .endm
@@ -86,6 +93,9 @@ _\name:
 .endm
 .macro TAIL_SYM name
     b _\name
+.endm
+.macro CALL_SYM name
+    bl _\name
 .endm
 "#
     };
@@ -114,6 +124,9 @@ macro_rules! arm64_asm_header {
 .endm
 .macro TAIL_SYM name
     b \name
+.endm
+.macro CALL_SYM name
+    bl \name
 .endm
 "#
     };
@@ -150,6 +163,9 @@ macro_rules! arm64_asm_header {
 .endm
 .macro TAIL_SYM name
     b \name
+.endm
+.macro CALL_SYM name
+    bl \name
 .endm
 "#
     };

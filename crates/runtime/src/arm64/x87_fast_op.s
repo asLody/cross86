@@ -1042,7 +1042,7 @@ L_jit_fop_tier2:
     str     x17, [sp, #64]
     mov     x0, x28
     mov     w1, w16
-    bl      cross86_x87_fast_op
+    CALL_SYM cross86_x87_fast_op
     ldr     x17, [sp, #64]
     ldp     x12, x15, [sp, #48]
     ldp     x10, x11, [sp, #32]
