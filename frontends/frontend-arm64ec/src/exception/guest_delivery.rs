@@ -28,6 +28,7 @@ const EXCEPTION_FLT_UNDERFLOW: u32 = 0xc000_0093;
 const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
 const EXCEPTION_INT_OVERFLOW: u32 = 0xc000_0095;
 const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xc000_0096;
+const STATUS_ASSERTION_FAILURE: u32 = 0xc000_0420;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
 const STATUS_EMULATION_SYSCALL: u32 = 0x4000_0039;
@@ -193,7 +194,9 @@ fn record_for_generated(
         TrapVector::Ud => super::EXCEPTION_ILLEGAL_INSTRUCTION,
         TrapVector::Ss => EXCEPTION_STACK_OVERFLOW,
         TrapVector::Gp => {
-            if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2d {
+            if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2c {
+                STATUS_ASSERTION_FAILURE
+            } else if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2d {
                 record.number_parameters = 1;
                 record.exception_information[0] = guest.gpr[0] as usize;
                 EXCEPTION_BREAKPOINT
@@ -480,6 +483,24 @@ mod tests {
         assert_eq!(exception.record.exception_address as usize, 0x1000);
         assert_eq!(exception.context_pc_delta, -1);
         assert_eq!(exception.record.number_parameters, 1);
+    }
+
+    #[test]
+    fn generated_int2c_maps_to_assertion_failure() {
+        let mut guest = GuestContext::default();
+        guest.rip = 0x2000;
+        let fault = SynchronousFault::with_cause(
+            TrapVector::Gp,
+            ExceptionCause::Unspecified,
+            (0x2c << 3) | 2,
+        );
+
+        let exception = record_for_generated(ExceptionRecord::empty(), fault, &guest);
+
+        assert_eq!(exception.record.exception_code, STATUS_ASSERTION_FAILURE);
+        assert_eq!(exception.record.exception_address as usize, 0x2000);
+        assert_eq!(exception.context_pc_delta, 0);
+        assert_eq!(exception.record.number_parameters, 0);
     }
 
     #[test]
