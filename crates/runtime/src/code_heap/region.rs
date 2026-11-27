@@ -9,9 +9,8 @@ use super::{CodeHeapError, CodeRegionStubPool};
 
 type UnmapFn = fn(base_addr: usize, size_bytes: usize) -> bool;
 
-const STUB_POOL_LARGE_BYTES: usize = 128 * 1024;
-const STUB_POOL_SMALL_BYTES: usize = 16 * 1024;
-const STUB_POOL_LARGE_THRESHOLD: usize = 1024 * 1024;
+const STUB_POOL_MIN_BYTES: usize = 16 * 1024;
+const STUB_POOL_DIVISOR: usize = 16;
 
 pub(super) fn stub_pool_bytes_for(
     page: usize,
@@ -22,11 +21,7 @@ pub(super) fn stub_pool_bytes_for(
     if page < 4096 || usable_aligned < page.saturating_mul(16) {
         return (0, 0);
     }
-    let target = if usable_aligned >= STUB_POOL_LARGE_THRESHOLD {
-        STUB_POOL_LARGE_BYTES
-    } else {
-        STUB_POOL_SMALL_BYTES
-    };
+    let target = (usable_aligned / STUB_POOL_DIVISOR).max(STUB_POOL_MIN_BYTES);
     let Some(aligned) = align_up(target, page) else {
         return (0, 0);
     };

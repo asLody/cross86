@@ -16,9 +16,8 @@ const PATCHING: u32 = 1;
 const PATCHED: u32 = 2;
 const STATE_MASK: u32 = 0x3;
 const STUB_BYTES: u64 = 12;
-const LAZY_READY_BIT: u32 = 1 << 1;
-const LAZY_STORE_BIT: u32 = 1 << 0;
-const LAZY_OFFSET_MASK: u32 = !0x3;
+const DMB_LOAD_CRM: u32 = 0x9;
+const DMB_STORE_CRM: u32 = 0xb;
 const IN_FLIGHT_SLOTS: usize = 1024;
 const IN_FLIGHT_MASK: usize = IN_FLIGHT_SLOTS - 1;
 
@@ -244,7 +243,6 @@ struct LazyStubRegion {
     generation: u64,
     stub_capacity: u32,
     stub_count: AtomicU32,
-    hot_offsets: Box<[AtomicU32]>,
 }
 
 impl LazyStubRegion {
@@ -257,15 +255,13 @@ impl LazyStubRegion {
         if rel % STUB_BYTES != 0 {
             return None;
         }
-        let idx = (rel / STUB_BYTES) as usize;
-        let entry = self.hot_offsets.get(idx)?.load(Ordering::Acquire);
-        if entry & LAZY_READY_BIT == 0 {
+        let idx = (rel / STUB_BYTES) as u32;
+        if idx >= self.stub_count.load(Ordering::Acquire) {
             return None;
         }
-        let hot_pc = self
-            .region_start
-            .wrapping_add(u64::from(entry & LAZY_OFFSET_MASK));
-        (hot_pc == fault_pc).then_some(target)
+        let w2 = unsafe { (&*((target + 8) as *const AtomicU32)).load(Ordering::Acquire) };
+        let resume_pc = decode_branch26_target(target + 8, w2)?;
+        (resume_pc == fault_pc.wrapping_add(4)).then_some(target)
     }
 }
 
@@ -335,8 +331,6 @@ impl LazyTsoPool {
             }
             cursor = existing.next;
         }
-        let mut hot_offsets = Vec::with_capacity(stub_capacity as usize);
-        hot_offsets.resize_with(stub_capacity as usize, || AtomicU32::new(0));
         let head = self.regions.load(Ordering::Relaxed);
         let node = Box::into_raw(Box::new(LazyStubRegion {
             next: head,
@@ -347,32 +341,47 @@ impl LazyTsoPool {
             generation: pool.generation,
             stub_capacity,
             stub_count: AtomicU32::new(0),
-            hot_offsets: hot_offsets.into_boxed_slice(),
         }));
         self.regions.store(node, Ordering::Release);
     }
 
     pub(super) fn lookup_stub_hot_pc(&self, stub_pc: u64) -> Option<u64> {
+        if stub_pc & 3 != 0 {
+            return None;
+        }
         let mut cursor = self.regions.load(Ordering::Acquire);
         while !cursor.is_null() {
             let region = unsafe { &*cursor };
             if stub_pc >= region.stub_base && stub_pc < region.stub_end {
                 let rel = stub_pc - region.stub_base;
-                let idx = (rel / STUB_BYTES) as usize;
+                let idx = (rel / STUB_BYTES) as u32;
                 let off = rel % STUB_BYTES;
-                let entry = region.hot_offsets.get(idx)?.load(Ordering::Acquire);
-                if entry & LAZY_READY_BIT == 0 {
+                if idx >= region.stub_count.load(Ordering::Acquire) {
                     return None;
                 }
-                let expected_off = if entry & LAZY_STORE_BIT != 0 { 4 } else { 0 };
-                if off != expected_off {
+                let entry_base = region.stub_base + u64::from(idx) * STUB_BYTES;
+                let w0 = unsafe { (&*(entry_base as *const AtomicU32)).load(Ordering::Acquire) };
+                let w1 =
+                    unsafe { (&*((entry_base + 4) as *const AtomicU32)).load(Ordering::Acquire) };
+                let w2 =
+                    unsafe { (&*((entry_base + 8) as *const AtomicU32)).load(Ordering::Acquire) };
+                let valid = match off {
+                    0 => w1 == aarch64_asm::enc::dmb(DMB_LOAD_CRM),
+                    4 => w0 == aarch64_asm::enc::dmb(DMB_STORE_CRM),
+                    _ => false,
+                };
+                if !valid {
                     return None;
                 }
-                return Some(
-                    region
-                        .region_start
-                        .wrapping_add(u64::from(entry & LAZY_OFFSET_MASK)),
-                );
+                let resume_pc = decode_branch26_target(entry_base + 8, w2)?;
+                let hot_pc = resume_pc.checked_sub(4)?;
+                if hot_pc < region.region_start
+                    || hot_pc >= region.region_end
+                    || (hot_pc >= region.stub_base && hot_pc < region.stub_end)
+                {
+                    return None;
+                }
+                return Some(hot_pc);
             }
             cursor = region.next;
         }
@@ -426,7 +435,7 @@ impl LazyTsoPool {
         let Some(resume_pc) = fault_pc.checked_add(4) else {
             return Some(FaultAction::Unhandled);
         };
-        let (idx, stub_pc, branch_to_stub, branch_back) = loop {
+        let (stub_pc, branch_to_stub, branch_back) = loop {
             let cur = region.stub_count.load(Ordering::Relaxed);
             if cur >= region.stub_capacity {
                 return Some(FaultAction::Unhandled);
@@ -443,29 +452,22 @@ impl LazyTsoPool {
                 .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                break (cur, stub_pc, b_out, b_back);
+                break (stub_pc, b_out, b_back);
             }
         };
         let [w0, w1, w2] = if decoded.is_store {
             [
-                aarch64_asm::enc::dmb(0xb),
+                aarch64_asm::enc::dmb(DMB_STORE_CRM),
                 decoded.relaxed_word,
                 branch_back,
             ]
         } else {
             [
                 decoded.relaxed_word,
-                aarch64_asm::enc::dmb(0x9),
+                aarch64_asm::enc::dmb(DMB_LOAD_CRM),
                 branch_back,
             ]
         };
-        let hot_offset = (fault_pc - region.region_start) as u32;
-        region.hot_offsets[idx as usize].store(
-            (hot_offset & LAZY_OFFSET_MASK)
-                | LAZY_READY_BIT
-                | if decoded.is_store { LAZY_STORE_BIT } else { 0 },
-            Ordering::Release,
-        );
         let mut stub_patches = [
             CodePatchWord {
                 addr: HostAddr::new(stub_pc),
