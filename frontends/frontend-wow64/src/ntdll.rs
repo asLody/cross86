@@ -346,6 +346,44 @@ pub fn system_service(number: u32, args: *const u32) -> u32 {
     unsafe { Wow64SystemServiceEx(number, args) }
 }
 
+pub fn ntdll_native_module() -> *mut c_void {
+    ntdll_module()
+}
+
+pub fn ntdll_x86_module() -> *mut c_void {
+    #[repr(C)]
+    struct SystemDllInitBlock {
+        version: u32,
+        unknown1: [u32; 3],
+        unknown2: u64,
+        p_ldr_initialize_thunk: u64,
+        p_ki_user_exception_dispatcher: u64,
+        p_ki_user_apc_dispatcher: u64,
+        p_ki_user_callback_dispatcher: u64,
+        p_rtl_user_thread_start: u64,
+        p_rtl_p_query_process_debug_information_remote: u64,
+        ntdll_handle: u64,
+    }
+
+    let module = ntdll_module();
+    if module.is_null() {
+        return ptr::null_mut();
+    }
+    let block = find_export(module, c"LdrSystemDllInitBlock");
+    if block.is_null() {
+        return ptr::null_mut();
+    }
+    let handle = unsafe { (*block.cast::<SystemDllInitBlock>()).ntdll_handle };
+    handle as usize as *mut c_void
+}
+
+pub fn find_export(module: *mut c_void, name: &core::ffi::CStr) -> *mut c_void {
+    if module.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { RtlFindExportedRoutineByName(module, name.as_ptr()) }
+}
+
 pub fn unix_call_dispatcher() -> Option<UnixCallDispatcher> {
     let module = ntdll_module();
     if module.is_null() {
