@@ -384,13 +384,21 @@ fn classifies_scalar_and_control_families_exactly() {
         Code::Sysretq,
         Code::Sysexitd,
         Code::Sysexitq,
+        Code::Lgdt_m1632_16,
         Code::Lgdt_m1632,
         Code::Lgdt_m1664,
+        Code::Lidt_m1632_16,
         Code::Lidt_m1632,
         Code::Lidt_m1664,
         Code::Lldt_rm16,
+        Code::Lldt_r32m16,
+        Code::Lldt_r64m16,
         Code::Ltr_rm16,
+        Code::Ltr_r32m16,
+        Code::Ltr_r64m16,
         Code::Lmsw_rm16,
+        Code::Lmsw_r32m16,
+        Code::Lmsw_r64m16,
         Code::Mov_r32_cr,
         Code::Mov_r64_cr,
         Code::Mov_cr_r32,
@@ -403,6 +411,28 @@ fn classifies_scalar_and_control_families_exactly() {
         assert_eq!(
             instruction_class(code),
             InstClass::Trap(aarch64_ir::TrapKind::GeneralProtection { error_code: 0 })
+        );
+    }
+    for (bitness, bytes) in [
+        (64, &[0x0f, 0x08][..]),       // invd
+        (64, &[0x0f, 0x09][..]),       // wbinvd
+        (64, &[0x0f, 0x00, 0xd0][..]), // lldt ax (Lldt_r32m16)
+        (64, &[0x48, 0x0f, 0x00, 0xd0][..]), // lldt rax (Lldt_r64m16)
+        (64, &[0x0f, 0x00, 0xd8][..]), // ltr ax (Ltr_r32m16)
+        (64, &[0x0f, 0x01, 0xf0][..]), // lmsw ax (Lmsw_r32m16)
+        (64, &[0x0f, 0x01, 0x10][..]), // lgdt [rax] (Lgdt_m1664)
+        (32, &[0x66, 0x0f, 0x01, 0x10][..]), // lgdt [eax] (Lgdt_m1632_16)
+        (32, &[0x66, 0x0f, 0x01, 0x18][..]), // lidt [eax] (Lidt_m1632_16)
+        (64, &[0x0f, 0x20, 0xc0][..]), // mov rax, cr0
+    ] {
+        let mut decoder =
+            iced_x86::Decoder::with_ip(bitness, bytes, 0x1000, iced_x86::DecoderOptions::NONE);
+        let inst = decoder.decode();
+        assert_eq!(
+            instruction_class(inst.code()),
+            InstClass::Trap(aarch64_ir::TrapKind::GeneralProtection { error_code: 0 }),
+            "bitness={bitness} bytes={bytes:02x?} decoded={:?}",
+            inst.code()
         );
     }
     for code in [Code::Rdsspd_r32, Code::Rdsspq_r64] {
