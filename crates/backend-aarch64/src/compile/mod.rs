@@ -171,12 +171,14 @@ impl<'ctx> BlockCompiler<'ctx> {
             let optimized_at = read_counter(timed);
             let guard = self.entry_guard(request, &decoded)?;
             let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);
+            let eager_tso = match address_mode {
+                AddressMode::Adaptive(requirements) => !requirements.lazy_tso_stubs,
+                AddressMode::Relocatable => true,
+                AddressMode::Compact | AddressMode::Template => false,
+            };
             let compile_config = self
                 .codegen_config(guard_words, timed)
-                .with_eager_tso_fallbacks(matches!(
-                    address_mode,
-                    AddressMode::Adaptive(_) | AddressMode::Relocatable
-                ))
+                .with_eager_tso_fallbacks(eager_tso)
                 .with_guest_address_slots(address_mode.records_body_addresses());
             let code = aarch64_codegen::compile_with(
                 &ir,

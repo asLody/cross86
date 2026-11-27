@@ -114,6 +114,7 @@ dependencies = [
  "hashbrown",
  "iced-x86",
  "libc",
+ "lz4_flex",
  "postcard",
  "runtime",
  "serde",

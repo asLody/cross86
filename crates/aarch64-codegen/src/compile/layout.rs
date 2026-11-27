@@ -8,7 +8,7 @@ use aarch64_ir::{
 
 use super::scratch::BufferPool;
 use super::selection::{
-    MachineInput, is_tombstone, value_representatives, visit_machine_inputs,
+    MachineInput, is_tombstone, representative, value_representatives, visit_machine_inputs,
     visit_terminator_inputs,
 };
 use super::{CallClobbers, CompileError};
@@ -61,7 +61,7 @@ impl Layout {
             let start =
                 u32::try_from(terminator_inputs.len()).map_err(|_| CompileError::CodeTooLarge)?;
             visit_terminator_inputs(superblock, block, |value| {
-                let value = representatives[value.index()];
+                let value = representative(&representatives, value);
                 uses[value.index()] = uses[value.index()].saturating_add(1);
                 terminator_inputs.push(value);
                 Ok(())
@@ -71,7 +71,7 @@ impl Layout {
             terminator_input_ranges[block.index()] = (start, end);
         }
         if let Some(root) = root {
-            let root = representatives[root.index()];
+            let root = representative(&representatives, root);
             uses[root.index()] = uses[root.index()].saturating_add(1);
         }
         let mut machine_input_ranges = pool.take_block_ranges();
@@ -260,7 +260,7 @@ impl Layout {
 
     #[inline]
     pub(super) fn representative(&self, value: ValueId) -> ValueId {
-        self.representatives[value.index()]
+        representative(&self.representatives, value)
     }
 
     pub(super) fn blocks(&self) -> &[BlockId] {

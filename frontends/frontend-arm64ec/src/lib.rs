@@ -25,6 +25,7 @@ mod memory_events;
 mod ntdll;
 mod perf_map;
 mod process;
+mod sha256;
 mod syscall_fastpath;
 mod thread;
 mod volatile_metadata;

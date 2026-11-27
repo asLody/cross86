@@ -1471,16 +1471,17 @@ impl RuntimeAbi {
         }
         .emit_all(&exits, request.single_instruction)?;
         call_returns.sort_unstable_by_key(|site| site.word_offset);
-        let tso_patches = if address_mode == AddressMode::Relocatable {
-            emit_tso_fallbacks(
-                &mut words,
-                body_start,
-                &pending_tso_patches,
-                code_word_offset,
-            )?
-        } else {
-            Vec::new()
-        };
+        let tso_patches =
+            if address_mode == AddressMode::Relocatable && !pending_tso_patches.is_empty() {
+                emit_tso_fallbacks(
+                    &mut words,
+                    body_start,
+                    &pending_tso_patches,
+                    code_word_offset,
+                )?
+            } else {
+                Vec::new()
+            };
         let mut atomic_slow_paths = Vec::new();
         for path in pending_atomic_slow_paths {
             let fault = add_word_offset(body_start, path.fault_word_offset())?;

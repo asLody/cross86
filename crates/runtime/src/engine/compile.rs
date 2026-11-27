@@ -1160,14 +1160,14 @@ where
         let guest_code = pending_artifact
             .as_ref()
             .and_then(|pending| self.collect_guest_code(&source, pending.image, &compiled));
+        self.backend
+            .on_code_published_layout(&mut compiled, primary_block.layout());
         let Some((publish_result, _retired_units)) = self.cache.publish_unit_with_generation(
             domain,
             published.unit,
             cache_generation,
             |unit| self.retire_cached_unit(unit),
             |unit| {
-                self.backend
-                    .on_code_published_layout(&mut compiled, primary_block.layout());
                 if let Some(ref tracker) = self.smc_tracker {
                     tracker.register_block(
                         &self.frontend,
@@ -1177,10 +1177,12 @@ where
                 }
             },
         ) else {
+            self.backend.on_block_invalidated(primary_block);
             Cross86Telemetry.increment(&Cross86Telemetry.compile_invalidated);
             return Ok(UnitPublishOutcome::Invalidated);
         };
         if !publish_result.inserted {
+            self.backend.on_block_invalidated(primary_block);
             Cross86Telemetry.increment(&Cross86Telemetry.compile_kept_existing);
             return Ok(UnitPublishOutcome::KeptExisting {
                 existing_primary: publish_result.primary.block,

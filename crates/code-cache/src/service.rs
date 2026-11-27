@@ -8,8 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use crate::SHARED_IMAGE_BYTES;
 use crate::store::{PublishedImageArchive, PublishedImageLog};
 #[cfg(windows)]
 use crate::windows_archive::WindowsArchiveSection;
@@ -1071,7 +1069,7 @@ impl CacheService {
             generation,
             image,
             archive_digest: binding,
-            archive_len: SHARED_IMAGE_BYTES as u64,
+            archive_len: section.len() as u64,
             location: section.name().to_vec(),
         })
     }

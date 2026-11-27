@@ -36,12 +36,14 @@ pub struct ArtifactMetrics {
 pub struct ArtifactRequirements {
     pub minimum_code_words: usize,
     pub retain_multiple_entries: bool,
+    pub lazy_tso_stubs: bool,
 }
 
 impl ArtifactRequirements {
     pub const ALL: Self = Self {
         minimum_code_words: 0,
         retain_multiple_entries: true,
+        lazy_tso_stubs: false,
     };
 
     #[must_use]

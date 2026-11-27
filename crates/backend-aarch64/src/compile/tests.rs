@@ -398,6 +398,7 @@ fn adaptive_cache_keeps_short_single_entry_code_compact() {
     let requirements = runtime::artifact_cache::ArtifactRequirements {
         minimum_code_words: 64,
         retain_multiple_entries: true,
+        lazy_tso_stubs: false,
     };
     let output = compile_cacheable_with_requirements(&[0xb8, 1, 0, 0, 0, 0xc3], requirements);
     let image = CodeImage::new(CodeImageId::new([0x33; CodeImageId::LEN]), 0x1000, 0x2000)
@@ -412,6 +413,7 @@ fn adaptive_cache_exports_large_units() {
     let requirements = runtime::artifact_cache::ArtifactRequirements {
         minimum_code_words: 64,
         retain_multiple_entries: true,
+        lazy_tso_stubs: false,
     };
     let mut bytes = vec![0x90; 65];
     bytes.push(0xc3);
@@ -425,10 +427,30 @@ fn adaptive_cache_exports_multiple_entries() {
     let requirements = runtime::artifact_cache::ArtifactRequirements {
         minimum_code_words: 64,
         retain_multiple_entries: true,
+        lazy_tso_stubs: false,
     };
     let output = compile_cacheable_with_requirements(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3], requirements);
 
     assert!(output.cache_exportable());
+}
+
+#[test]
+fn lazy_tso_stubs_skips_eager_tso_fallbacks_for_cacheable_code() {
+    let bytes = &[0x8b, 0x00, 0x89, 0x48, 0x08, 0xc3];
+    let eager = compile_cacheable_with_requirements(
+        bytes,
+        runtime::artifact_cache::ArtifactRequirements::ALL,
+    );
+    let lazy = compile_cacheable_with_requirements(
+        bytes,
+        runtime::artifact_cache::ArtifactRequirements {
+            lazy_tso_stubs: true,
+            ..runtime::artifact_cache::ArtifactRequirements::ALL
+        },
+    );
+
+    assert!(lazy.tso_patches.is_empty());
+    assert!(lazy.code_words().len() <= eager.code_words().len());
 }
 
 #[test]

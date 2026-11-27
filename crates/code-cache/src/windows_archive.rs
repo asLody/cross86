@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Memory::{
     MapViewOfFile, PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
 };
 
-use crate::{Digest, PROTOCOL_VERSION, SHARED_IMAGE_BYTES, SharedImage};
+use crate::{Digest, PROTOCOL_VERSION, SharedImage, shared_image_bytes_for_generation};
 
 static SECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -23,6 +23,7 @@ static SECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct WindowsArchiveSection {
     handle: HANDLE,
     name: Vec<u8>,
+    len: usize,
     _backing: Option<File>,
 }
 
@@ -91,6 +92,7 @@ impl WindowsArchiveSection {
         Ok(Self {
             handle,
             name,
+            len: bytes.len(),
             _backing: None,
         })
     }
@@ -111,8 +113,11 @@ impl WindowsArchiveSection {
             .read(true)
             .write(true)
             .open(path)?;
-        if file.metadata()?.len() != SHARED_IMAGE_BYTES as u64 {
-            file.set_len(SHARED_IMAGE_BYTES as u64)?;
+        let target_len = shared_image_bytes_for_generation(generation);
+        let existing_len = file.metadata()?.len();
+        let was_empty = existing_len == 0;
+        if existing_len != target_len as u64 {
+            file.set_len(target_len as u64)?;
         }
         let mut seed = [0; Digest::LEN * 3 + size_of::<u32>()];
         seed[..Digest::LEN].copy_from_slice(namespace.as_bytes());
@@ -131,7 +136,7 @@ impl WindowsArchiveSection {
         let mut win32_name = "Local\\".encode_utf16().collect::<Vec<_>>();
         win32_name.extend(name.iter().copied().map(u16::from));
         win32_name.push(0);
-        let size = SHARED_IMAGE_BYTES as u64;
+        let size = target_len as u64;
         let handle = unsafe {
             CreateFileMappingW(
                 file.as_raw_handle() as HANDLE,
@@ -155,14 +160,7 @@ impl WindowsArchiveSection {
             ));
         }
         let view = unsafe {
-            MapViewOfFile(
-                handle,
-                FILE_MAP_READ | FILE_MAP_WRITE,
-                0,
-                0,
-                SHARED_IMAGE_BYTES,
-            )
-            .Value
+            MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, target_len).Value
         };
         if view.is_null() {
             let error = io::Error::last_os_error();
@@ -171,24 +169,39 @@ impl WindowsArchiveSection {
             }
             return Err(error);
         }
-        let bytes = unsafe { core::slice::from_raw_parts_mut(view.cast(), SHARED_IMAGE_BYTES) };
-        let (image, created) = match SharedImage::open(bytes, namespace, image, binding, generation)
-        {
-            Ok(image) => (image, false),
-            Err(_) => {
-                let Ok(image) =
-                    SharedImage::initialize(bytes, namespace, image, binding, generation)
-                else {
-                    unsafe {
-                        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
-                        CloseHandle(handle);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "shared section initialization failed",
-                    ));
-                };
-                (image, true)
+        let bytes = unsafe { core::slice::from_raw_parts_mut(view.cast(), target_len) };
+        let (image, created) = if was_empty {
+            let Ok(image) =
+                SharedImage::initialize_zeroed(bytes, namespace, image, binding, generation)
+            else {
+                unsafe {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+                    CloseHandle(handle);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "shared section initialization failed",
+                ));
+            };
+            (image, true)
+        } else {
+            match SharedImage::open(bytes, namespace, image, binding, generation) {
+                Ok(image) => (image, false),
+                Err(_) => {
+                    let Ok(image) =
+                        SharedImage::initialize(bytes, namespace, image, binding, generation)
+                    else {
+                        unsafe {
+                            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+                            CloseHandle(handle);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "shared section initialization failed",
+                        ));
+                    };
+                    (image, true)
+                }
             }
         };
         if image
@@ -204,7 +217,12 @@ impl WindowsArchiveSection {
                 "invalid validation session",
             ));
         }
-        if created && unsafe { FlushViewOfFile(view, SHARED_IMAGE_BYTES) } == 0 {
+        let flush_len = if was_empty {
+            4096
+        } else {
+            image.data_range().start
+        };
+        if created && unsafe { FlushViewOfFile(view, flush_len) } == 0 {
             let error = io::Error::last_os_error();
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
@@ -219,12 +237,17 @@ impl WindowsArchiveSection {
         Ok(Self {
             handle,
             name,
+            len: target_len,
             _backing: Some(file),
         })
     }
 
     pub(crate) fn name(&self) -> &[u8] {
         &self.name
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 }
 

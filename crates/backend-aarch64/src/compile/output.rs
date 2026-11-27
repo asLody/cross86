@@ -163,7 +163,8 @@ impl Aarch64CompileOutput {
     pub fn encode_cache_metadata(&self, image: CodeImage) -> Result<Vec<u8>, CacheMetadataError> {
         self.validate_image_addresses(image)?;
         let cached = CachedAarch64Output::from_output(self, image)?;
-        postcard::to_allocvec(&cached).map_err(CacheMetadataError::Codec)
+        let encoded = postcard::to_allocvec(&cached).map_err(CacheMetadataError::Codec)?;
+        Ok(lz4_flex::block::compress_prepend_size(&encoded))
     }
 
     pub fn decode_cache_metadata(
@@ -525,7 +526,18 @@ impl CachedAarch64Output {
     }
 
     fn decode(metadata: &[u8], image: CodeImage) -> Result<Self, CacheMetadataError> {
-        let cached: Self = postcard::from_bytes(metadata).map_err(CacheMetadataError::Codec)?;
+        const MAX_CACHE_METADATA_BYTES: usize = 64 * 1024 * 1024;
+        if metadata.len() < 4 {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        let uncompressed_len =
+            u32::from_le_bytes([metadata[0], metadata[1], metadata[2], metadata[3]]) as usize;
+        if uncompressed_len > MAX_CACHE_METADATA_BYTES {
+            return Err(CacheMetadataError::InvalidMetadata);
+        }
+        let raw = lz4_flex::block::decompress(&metadata[4..], uncompressed_len)
+            .map_err(|_| CacheMetadataError::InvalidMetadata)?;
+        let cached: Self = postcard::from_bytes(&raw).map_err(CacheMetadataError::Codec)?;
         cached.rebased(image)
     }
 

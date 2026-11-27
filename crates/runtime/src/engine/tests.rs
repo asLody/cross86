@@ -783,6 +783,7 @@ impl ArtifactLease for TestArtifactLease {
         crate::artifact_cache::ArtifactRequirements {
             minimum_code_words: self.minimum_code_words,
             retain_multiple_entries: false,
+            lazy_tso_stubs: false,
         }
     }
 

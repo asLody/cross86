@@ -31,6 +31,7 @@ pub(super) enum InvalidationKind {
     Engine,
     Code,
     ReusableCode,
+    ReusableCodePreservingImages,
 }
 
 impl InvalidationKind {
@@ -40,8 +41,16 @@ impl InvalidationKind {
     }
 
     #[inline]
+    pub(super) const fn invalidates_image_identity(self) -> bool {
+        matches!(self, Self::Code | Self::ReusableCode)
+    }
+
+    #[inline]
     pub(super) const fn reusable(self) -> bool {
-        matches!(self, Self::ReusableCode)
+        matches!(
+            self,
+            Self::ReusableCode | Self::ReusableCodePreservingImages
+        )
     }
 }
 
@@ -77,6 +86,7 @@ struct ActiveInvalidations {
     non_reusable: usize,
     reusable: usize,
     frontend_cache: usize,
+    image_identity: usize,
 }
 
 impl ActiveInvalidations {
@@ -86,8 +96,14 @@ impl ActiveInvalidations {
             InvalidationKind::Code => {
                 update_count(&mut self.non_reusable, event.starts);
                 update_count(&mut self.frontend_cache, event.starts);
+                update_count(&mut self.image_identity, event.starts);
             }
             InvalidationKind::ReusableCode => {
+                update_count(&mut self.reusable, event.starts);
+                update_count(&mut self.frontend_cache, event.starts);
+                update_count(&mut self.image_identity, event.starts);
+            }
+            InvalidationKind::ReusableCodePreservingImages => {
                 update_count(&mut self.reusable, event.starts);
                 update_count(&mut self.frontend_cache, event.starts);
             }
@@ -102,7 +118,11 @@ impl ActiveInvalidations {
                 InvalidationKind::Engine
             })
         } else if self.reusable != 0 {
-            Some(InvalidationKind::ReusableCode)
+            Some(if self.image_identity != 0 {
+                InvalidationKind::ReusableCode
+            } else {
+                InvalidationKind::ReusableCodePreservingImages
+            })
         } else {
             None
         }

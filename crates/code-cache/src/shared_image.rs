@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::fmt;
 use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
@@ -9,12 +10,19 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::{Digest, GuestCodeRange};
+use crate::{Digest, GuestCodeRange, Relocation, RelocationBases, RelocationTarget};
 
 const MAGIC: [u8; 4] = *b"C86S";
-const VERSION: u32 = 6;
+const VERSION: u32 = 9;
 const HEADER_BYTES: usize = 4096;
-const SLOT_COUNT: usize = 32_768;
+const SMALL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MEDIUM_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const SMALL_SLOT_COUNT: usize = 2_048;
+const MEDIUM_SLOT_COUNT: usize = 8_192;
+const LARGE_SLOT_COUNT: usize = 32_768;
+const SMALL_STUB_POOL_BYTES: usize = 128 * 1024;
+const MEDIUM_STUB_POOL_BYTES: usize = 512 * 1024;
+const LARGE_STUB_POOL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SLOT_SEARCH: usize = 32;
 const CLAIM_SPINS: usize = 128;
 const SLOT_EMPTY: u32 = 0;
@@ -24,9 +32,38 @@ const SLOT_READY: u32 = 3;
 const SLOT_UNUSED: u32 = 4;
 const SLOT_RETIRED: u32 = 5;
 const PAYLOAD_MAGIC: [u8; 4] = *b"C86E";
-const PAYLOAD_VERSION: u16 = 2;
+const PAYLOAD_VERSION: u16 = 3;
 
 pub const SHARED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[must_use]
+pub const fn shared_image_bytes_for_generation(generation: u32) -> usize {
+    match generation {
+        0 => SMALL_IMAGE_BYTES,
+        1 => MEDIUM_IMAGE_BYTES,
+        _ => SHARED_IMAGE_BYTES,
+    }
+}
+
+const fn slot_count_for_len(len: usize) -> usize {
+    if len >= SHARED_IMAGE_BYTES {
+        LARGE_SLOT_COUNT
+    } else if len >= MEDIUM_IMAGE_BYTES {
+        MEDIUM_SLOT_COUNT
+    } else {
+        SMALL_SLOT_COUNT
+    }
+}
+
+const fn stub_pool_bytes_for_len(len: usize) -> usize {
+    if len >= SHARED_IMAGE_BYTES {
+        LARGE_STUB_POOL_BYTES
+    } else if len >= MEDIUM_IMAGE_BYTES {
+        MEDIUM_STUB_POOL_BYTES
+    } else {
+        SMALL_STUB_POOL_BYTES
+    }
+}
 
 #[repr(C, align(64))]
 struct SharedHeader {
@@ -43,6 +80,7 @@ struct SharedHeader {
     binding: [u8; Digest::LEN],
     data_cursor: AtomicU64,
     validation_session: AtomicU64,
+    primary_image_base: AtomicU64,
 }
 
 #[repr(C, align(64))]
@@ -68,8 +106,22 @@ struct PayloadHeader {
     reserved: U16,
     code_words: U32,
     metadata_len: U32,
+    relocation_count: U32,
     source_count: U32,
     source_bytes: U32,
+    reserved2: U32,
+}
+
+const _: () = assert!(size_of::<PayloadHeader>() == 32);
+
+#[repr(C)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct RelocationRecord {
+    word_offset: U32,
+    kind: u8,
+    register: u8,
+    reserved: [u8; 2],
+    value: U64,
 }
 
 #[repr(C)]
@@ -83,6 +135,7 @@ struct SourceHeader {
 struct PayloadLayout {
     code: Range<usize>,
     metadata: Range<usize>,
+    relocations: Range<usize>,
     source_headers: Range<usize>,
     source_bytes: Range<usize>,
 }
@@ -164,12 +217,38 @@ impl SharedImage {
         binding: Digest,
         generation: u32,
     ) -> Result<Self, SharedImageError> {
+        Self::initialize_inner(bytes, namespace, image, binding, generation, false)
+    }
+
+    pub fn initialize_zeroed(
+        bytes: &mut [u8],
+        namespace: Digest,
+        image: Digest,
+        binding: Digest,
+        generation: u32,
+    ) -> Result<Self, SharedImageError> {
+        Self::initialize_inner(bytes, namespace, image, binding, generation, true)
+    }
+
+    fn initialize_inner(
+        bytes: &mut [u8],
+        namespace: Digest,
+        image: Digest,
+        binding: Digest,
+        generation: u32,
+        already_zeroed: bool,
+    ) -> Result<Self, SharedImageError> {
         let shared = unsafe { Self::from_raw(bytes.as_mut_ptr(), bytes.len())? };
-        if bytes.len() < minimum_len() {
+        let slot_count = slot_count_for_len(bytes.len());
+        let data_offset = data_offset_for_slots(slot_count);
+        if bytes.len() < minimum_len_for(bytes.len()) {
             return Err(SharedImageError::TooSmall);
         }
-        let data_offset = data_offset();
-        bytes[..data_offset].fill(0);
+        if !already_zeroed {
+            bytes[..data_offset].fill(0);
+        } else {
+            bytes[..HEADER_BYTES].fill(0);
+        }
         unsafe {
             ptr::write(
                 shared.base.cast::<SharedHeader>(),
@@ -178,7 +257,7 @@ impl SharedImage {
                     version: VERSION,
                     total_len: bytes.len() as u64,
                     data_offset: data_offset as u64,
-                    slot_count: SLOT_COUNT as u32,
+                    slot_count: slot_count as u32,
                     generation,
                     full: AtomicU32::new(0),
                     reserved: 0,
@@ -187,6 +266,7 @@ impl SharedImage {
                     binding: *binding.as_bytes(),
                     data_cursor: AtomicU64::new(data_offset as u64),
                     validation_session: AtomicU64::new(1),
+                    primary_image_base: AtomicU64::new(0),
                 },
             );
         }
@@ -194,12 +274,11 @@ impl SharedImage {
         Ok(shared)
     }
 
-    /// The caller must keep the mapped storage alive and writable for this value's lifetime.
     pub unsafe fn from_raw(base: *mut u8, len: usize) -> Result<Self, SharedImageError> {
         if base.is_null() || (base as usize) % align_of::<SharedHeader>() != 0 {
             return Err(SharedImageError::Misaligned);
         }
-        if len < minimum_len() {
+        if len < minimum_len_for(len) {
             return Err(SharedImageError::TooSmall);
         }
         Ok(Self { base, len })
@@ -213,12 +292,14 @@ impl SharedImage {
         generation: u32,
     ) -> Result<Self, SharedImageError> {
         let shared = unsafe { Self::from_raw(bytes.as_mut_ptr(), bytes.len())? };
+        let slot_count = slot_count_for_len(bytes.len());
+        let data_offset = data_offset_for_slots(slot_count);
         let header = shared.header();
         if header.magic != MAGIC
             || header.version != VERSION
             || header.total_len != bytes.len() as u64
-            || header.data_offset != data_offset() as u64
-            || header.slot_count != SLOT_COUNT as u32
+            || header.data_offset != data_offset as u64
+            || header.slot_count != slot_count as u32
             || header.generation != generation
             || header.full.load(Ordering::Relaxed) > 1
             || header.reserved != 0
@@ -272,9 +353,10 @@ impl SharedImage {
     }
 
     pub fn reject(&self, key: Digest, artifact_digest: Digest) -> bool {
-        let start = slot_start(key);
+        let slot_count = self.slot_count();
+        let start = slot_start(key, slot_count);
         for distance in 0..MAX_SLOT_SEARCH {
-            let slot = self.slot((start + distance) & (SLOT_COUNT - 1));
+            let slot = self.slot((start + distance) & (slot_count - 1));
             match slot.state.load(Ordering::Acquire) {
                 SLOT_READY if slot.key == *key.as_bytes() => {
                     if slot.artifact_digest != *artifact_digest.as_bytes() {
@@ -298,16 +380,11 @@ impl SharedImage {
         false
     }
 
-    /// Reclaims a write owned by a process that can no longer access this section.
-    ///
-    /// # Safety
-    ///
-    /// The caller must prove that `writer` has exited. Reclaiming a live writer
-    /// would permit concurrent non-atomic writes to the same slot.
     pub unsafe fn reclaim_writer(&self, key: Digest, writer: SharedWriter) -> bool {
-        let start = slot_start(key);
+        let slot_count = self.slot_count();
+        let start = slot_start(key, slot_count);
         for distance in 0..MAX_SLOT_SEARCH {
-            let slot = self.slot((start + distance) & (SLOT_COUNT - 1));
+            let slot = self.slot((start + distance) & (slot_count - 1));
             match slot.state.load(Ordering::Acquire) {
                 SLOT_WRITING if slot.key == *key.as_bytes() => {
                     if shared_writer(slot) != writer {
@@ -332,11 +409,12 @@ impl SharedImage {
     }
 
     fn search(&self, key: Digest) -> Result<SlotSearch, SharedImageError> {
-        let start = slot_start(key);
+        let slot_count = self.slot_count();
+        let start = slot_start(key, slot_count);
         let full = self.header().full.load(Ordering::Acquire) != 0;
         let mut reusable = None;
         for distance in 0..MAX_SLOT_SEARCH {
-            let index = (start + distance) & (SLOT_COUNT - 1);
+            let index = (start + distance) & (slot_count - 1);
             let slot = self.slot(index);
             let mut state = slot.state.load(Ordering::Acquire);
             if state == SLOT_CLAIMED {
@@ -388,7 +466,45 @@ impl SharedImage {
 
     #[must_use]
     pub fn data_range(&self) -> Range<usize> {
-        data_offset()..self.len
+        self.data_offset()..self.data_limit()
+    }
+
+    #[must_use]
+    pub fn stub_pool_range(&self) -> Range<usize> {
+        self.data_limit()..self.len
+    }
+
+    #[must_use]
+    pub fn data_cursor(&self) -> usize {
+        self.header().data_cursor.load(Ordering::Acquire) as usize
+    }
+
+    pub fn claim_or_get_primary_image_base(&self, base: u64) -> u64 {
+        let current = self.header().primary_image_base.load(Ordering::Acquire);
+        if current != 0 || base == 0 {
+            return current;
+        }
+        match self.header().primary_image_base.compare_exchange(
+            0,
+            base,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => base,
+            Err(existing) => existing,
+        }
+    }
+
+    fn slot_count(&self) -> usize {
+        slot_count_for_len(self.len)
+    }
+
+    fn data_offset(&self) -> usize {
+        data_offset_for_slots(self.slot_count())
+    }
+
+    fn data_limit(&self) -> usize {
+        self.len.saturating_sub(stub_pool_bytes_for_len(self.len))
     }
 
     fn claim(&self, index: usize, key: Digest, writer: SharedWriter) -> Option<SharedReservation> {
@@ -434,9 +550,19 @@ impl SharedImage {
 
 impl SharedReservation {
     pub fn publish(
+        self,
+        code_words: &[u32],
+        metadata: &[u8],
+        guest_code: &[GuestCodeRange],
+    ) -> Result<SharedEntry, SharedImageError> {
+        self.publish_with_relocations(code_words, metadata, &[], guest_code)
+    }
+
+    pub fn publish_with_relocations(
         mut self,
         code_words: &[u32],
         metadata: &[u8],
+        relocations: &[Relocation],
         guest_code: &[GuestCodeRange],
     ) -> Result<SharedEntry, SharedImageError> {
         if code_words.is_empty() || metadata.is_empty() {
@@ -445,6 +571,10 @@ impl SharedReservation {
         let code_bytes = code_words
             .len()
             .checked_mul(size_of::<u32>())
+            .ok_or(SharedImageError::NoSpace)?;
+        let relocation_bytes = relocations
+            .len()
+            .checked_mul(size_of::<RelocationRecord>())
             .ok_or(SharedImageError::NoSpace)?;
         let source_headers = guest_code
             .len()
@@ -469,6 +599,7 @@ impl SharedReservation {
         let payload_len = size_of::<PayloadHeader>()
             .checked_add(code_bytes)
             .and_then(|len| len.checked_add(metadata.len()))
+            .and_then(|len| len.checked_add(relocation_bytes))
             .and_then(|len| len.checked_add(source_headers))
             .and_then(|len| len.checked_add(source_bytes))
             .ok_or(SharedImageError::NoSpace)?;
@@ -485,21 +616,42 @@ impl SharedReservation {
             metadata_len: U32::new(
                 u32::try_from(metadata.len()).map_err(|_| SharedImageError::NoSpace)?,
             ),
+            relocation_count: U32::new(
+                u32::try_from(relocations.len()).map_err(|_| SharedImageError::NoSpace)?,
+            ),
             source_count: U32::new(
                 u32::try_from(guest_code.len()).map_err(|_| SharedImageError::NoSpace)?,
             ),
             source_bytes: U32::new(
                 u32::try_from(source_bytes).map_err(|_| SharedImageError::NoSpace)?,
             ),
+            reserved2: U32::new(0),
         };
         payload[..size_of::<PayloadHeader>()].copy_from_slice(header.as_bytes());
         let code_start = size_of::<PayloadHeader>();
         let metadata_start = code_start + code_bytes;
-        let source_headers_start = metadata_start + metadata.len();
+        let relocations_start = metadata_start + metadata.len();
+        let source_headers_start = relocations_start + relocation_bytes;
         let source_bytes_start = source_headers_start + source_headers;
         let code = unsafe { slice::from_raw_parts(code_words.as_ptr().cast::<u8>(), code_bytes) };
         payload[code_start..metadata_start].copy_from_slice(code);
-        payload[metadata_start..source_headers_start].copy_from_slice(metadata);
+        payload[metadata_start..relocations_start].copy_from_slice(metadata);
+        for (index, relocation) in relocations.iter().enumerate() {
+            let (kind, value) = match relocation.target {
+                RelocationTarget::PrimaryImageOffset(offset) => (1_u8, offset as u64),
+                RelocationTarget::SharedCodeOffset(offset) => (3_u8, u64::from(offset)),
+            };
+            let record = RelocationRecord {
+                word_offset: U32::new(relocation.word_offset),
+                kind,
+                register: relocation.register,
+                reserved: [0; 2],
+                value: U64::new(value),
+            };
+            let start = relocations_start + index * size_of::<RelocationRecord>();
+            payload[start..start + size_of::<RelocationRecord>()]
+                .copy_from_slice(record.as_bytes());
+        }
         let mut source_cursor = source_bytes_start;
         for (index, range) in guest_code.iter().enumerate() {
             let header_start = source_headers_start + index * size_of::<SourceHeader>();
@@ -559,7 +711,7 @@ impl SharedReservation {
             )
             .ok_or(SharedImageError::NoSpace)?;
             let end = start.checked_add(len).ok_or(SharedImageError::NoSpace)?;
-            if end > self.image.len {
+            if end > self.image.data_limit() {
                 header.full.store(1, Ordering::Release);
                 return Err(SharedImageError::NoSpace);
             }
@@ -658,14 +810,84 @@ impl SharedEntry {
         let end = start
             .checked_add(layout.code.len())
             .ok_or(SharedImageError::InvalidEntry)?;
-        (end <= self.image.len)
+        (end <= self.image.data_limit())
             .then_some(start..end)
             .ok_or(SharedImageError::InvalidEntry)
+    }
+
+    pub fn relocate_code_words(
+        &self,
+        bases: &RelocationBases,
+    ) -> Result<Vec<u32>, SharedImageError> {
+        let (payload, layout) = self.layout()?;
+        let code = &payload[layout.code];
+        if (code.as_ptr() as usize) % align_of::<u32>() != 0 {
+            return Err(SharedImageError::InvalidEntry);
+        }
+        let words_slice = unsafe {
+            slice::from_raw_parts(code.as_ptr().cast::<u32>(), code.len() / size_of::<u32>())
+        };
+        let mut words = words_slice.to_vec();
+        for record_bytes in payload[layout.relocations].chunks_exact(size_of::<RelocationRecord>()) {
+            let record = RelocationRecord::ref_from_bytes(record_bytes)
+                .map_err(|_| SharedImageError::InvalidEntry)?;
+            if record.reserved != [0; 2] || record.register >= 31 {
+                return Err(SharedImageError::InvalidEntry);
+            }
+            let value = record.value.get();
+            let target = match record.kind {
+                1 => RelocationTarget::PrimaryImageOffset(value as i64),
+                3 if value <= u64::from(u32::MAX) => {
+                    RelocationTarget::SharedCodeOffset(value as u32)
+                }
+                _ => return Err(SharedImageError::InvalidEntry),
+            };
+            let address = match target {
+                RelocationTarget::PrimaryImageOffset(offset) => bases
+                    .primary_image_base()
+                    .checked_add_signed(offset)
+                    .ok_or(SharedImageError::InvalidEntry)?,
+                RelocationTarget::SharedCodeOffset(offset) => bases
+                    .shared_code_base()
+                    .checked_add(u64::from(offset))
+                    .ok_or(SharedImageError::InvalidEntry)?,
+            };
+            let relocation = Relocation {
+                word_offset: record.word_offset.get(),
+                register: record.register,
+                target,
+            };
+            relocation
+                .apply(&mut words, address)
+                .map_err(|_| SharedImageError::InvalidEntry)?;
+        }
+        Ok(words)
+    }
+
+    fn validate_relocations(&self) -> Result<(), SharedImageError> {
+        let (payload, layout) = self.layout()?;
+        let code_word_count = layout.code.len() / size_of::<u32>();
+        for record_bytes in payload[layout.relocations].chunks_exact(size_of::<RelocationRecord>()) {
+            let record = RelocationRecord::ref_from_bytes(record_bytes)
+                .map_err(|_| SharedImageError::InvalidEntry)?;
+            let word_offset = record.word_offset.get() as usize;
+            let value = record.value.get();
+            let valid_kind = record.kind == 1 || (record.kind == 3 && value <= u64::from(u32::MAX));
+            if record.reserved != [0; 2]
+                || record.register >= 31
+                || !valid_kind
+                || word_offset.checked_add(4).is_none_or(|end| end > code_word_count)
+            {
+                return Err(SharedImageError::InvalidEntry);
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), SharedImageError> {
         self.code_words()?;
         self.metadata()?;
+        self.validate_relocations()?;
         self.visit_guest_code(&mut |_, _| true)?;
         let (payload, _) = self.layout()?;
         if Digest::hash(payload) != self.artifact_digest() {
@@ -706,7 +928,10 @@ impl SharedEntry {
         let end = offset
             .checked_add(len)
             .ok_or(SharedImageError::InvalidEntry)?;
-        if offset < data_offset() || end > self.image.len || len < size_of::<PayloadHeader>() {
+        if offset < self.image.data_offset()
+            || end > self.image.data_limit()
+            || len < size_of::<PayloadHeader>()
+        {
             return Err(SharedImageError::InvalidEntry);
         }
         let payload = unsafe { slice::from_raw_parts(self.image.base.add(offset), len) };
@@ -715,6 +940,7 @@ impl SharedEntry {
         if header.magic != PAYLOAD_MAGIC
             || header.version.get() != PAYLOAD_VERSION
             || header.reserved.get() != 0
+            || header.reserved2.get() != 0
             || header.code_words.get() == 0
             || header.metadata_len.get() == 0
         {
@@ -731,7 +957,14 @@ impl SharedEntry {
         let metadata_end = code_end
             .checked_add(header.metadata_len.get() as usize)
             .ok_or(SharedImageError::InvalidEntry)?;
-        let source_headers_end = metadata_end
+        let relocations_end = metadata_end
+            .checked_add(
+                (header.relocation_count.get() as usize)
+                    .checked_mul(size_of::<RelocationRecord>())
+                    .ok_or(SharedImageError::InvalidEntry)?,
+            )
+            .ok_or(SharedImageError::InvalidEntry)?;
+        let source_headers_end = relocations_end
             .checked_add(
                 (header.source_count.get() as usize)
                     .checked_mul(size_of::<SourceHeader>())
@@ -749,29 +982,35 @@ impl SharedEntry {
             PayloadLayout {
                 code: code_start..code_end,
                 metadata: code_end..metadata_end,
-                source_headers: metadata_end..source_headers_end,
+                relocations: metadata_end..relocations_end,
+                source_headers: relocations_end..source_headers_end,
                 source_bytes: source_headers_end..source_bytes_end,
             },
         ))
     }
 }
 
-fn minimum_len() -> usize {
-    data_offset() + size_of::<PayloadHeader>() + size_of::<u32>() + 1
+fn minimum_len_for(len: usize) -> usize {
+    let slot_count = slot_count_for_len(len);
+    data_offset_for_slots(slot_count)
+        .saturating_add(stub_pool_bytes_for_len(len))
+        .saturating_add(size_of::<PayloadHeader>())
+        .saturating_add(size_of::<u32>())
+        .saturating_add(1)
 }
 
-fn data_offset() -> usize {
+fn data_offset_for_slots(slot_count: usize) -> usize {
     align_up(
-        HEADER_BYTES + SLOT_COUNT * size_of::<SharedSlot>(),
+        HEADER_BYTES + slot_count * size_of::<SharedSlot>(),
         HEADER_BYTES,
     )
     .unwrap_or(usize::MAX)
 }
 
-fn slot_start(key: Digest) -> usize {
+fn slot_start(key: Digest, slot_count: usize) -> usize {
     let mut bytes = [0; size_of::<u64>()];
     bytes.copy_from_slice(&key.as_bytes()[..size_of::<u64>()]);
-    u64::from_le_bytes(bytes) as usize & (SLOT_COUNT - 1)
+    u64::from_le_bytes(bytes) as usize & (slot_count - 1)
 }
 
 fn shared_writer(slot: &SharedSlot) -> SharedWriter {
@@ -867,7 +1106,7 @@ mod tests {
         image
             .header()
             .data_cursor
-            .store((SHARED_IMAGE_BYTES - 8) as u64, Ordering::Relaxed);
+            .store((image.data_limit() - 8) as u64, Ordering::Relaxed);
         let full_key = Digest::hash(b"full");
         let SharedLookup::Vacant(full) = image.acquire(full_key).unwrap() else {
             panic!("entry was not vacant");
@@ -1041,7 +1280,8 @@ mod tests {
         let mut storage = Storage::new();
         let image = image(&mut storage);
         let key = Digest::hash(b"shared entry");
-        let first = slot_start(key);
+        let slot_count = image.slot_count();
+        let first = slot_start(key, slot_count);
         image
             .slot(first)
             .state
@@ -1057,7 +1297,7 @@ mod tests {
         ));
         assert_eq!(
             image
-                .slot((first + 1) & (SLOT_COUNT - 1))
+                .slot((first + 1) & (slot_count - 1))
                 .state
                 .load(Ordering::Acquire),
             SLOT_EMPTY
@@ -1170,5 +1410,92 @@ mod tests {
             ),
             Ok(SharedLookup::Vacant(_))
         ));
+    }
+
+    #[test]
+    fn generation_sizes_and_zeroed_init_reserve_stub_pool() {
+        assert_eq!(shared_image_bytes_for_generation(0), 4 * 1024 * 1024);
+        assert_eq!(shared_image_bytes_for_generation(1), 16 * 1024 * 1024);
+        assert_eq!(shared_image_bytes_for_generation(2), 64 * 1024 * 1024);
+        assert_eq!(shared_image_bytes_for_generation(5), 64 * 1024 * 1024);
+
+        let namespace = Digest::hash(b"namespace");
+        let image_id = Digest::hash(b"image");
+        let binding = Digest::hash(b"binding");
+        for (generation, expected_stub_len) in [
+            (0_u32, 128 * 1024),
+            (1_u32, 512 * 1024),
+            (2_u32, 2 * 1024 * 1024),
+        ] {
+            let len = shared_image_bytes_for_generation(generation);
+            let mut raw = vec![0_u128; len / size_of::<u128>()];
+            let bytes = unsafe { slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), len) };
+            let shared =
+                SharedImage::initialize_zeroed(bytes, namespace, image_id, binding, generation)
+                    .unwrap();
+            let data = shared.data_range();
+            let stubs = shared.stub_pool_range();
+            assert_eq!(stubs.len(), expected_stub_len);
+            assert_eq!(data.end, stubs.start);
+            assert_eq!(stubs.end, len);
+            assert_eq!(shared.data_cursor(), data.start);
+
+            let key = Digest::hash(b"entry");
+            let SharedLookup::Vacant(reservation) = shared.acquire(key).unwrap() else {
+                panic!("entry was not vacant");
+            };
+            let entry = reservation.publish(&[0xd65f_03c0], &[1, 2], &[]).unwrap();
+            let code = entry.code_range().unwrap();
+            assert!(code.start >= data.start && code.end <= data.end);
+            assert!(shared.data_cursor() >= code.end);
+
+            let reopened = SharedImage::open(bytes, namespace, image_id, binding, generation).unwrap();
+            assert!(matches!(reopened.find(key), Ok(SharedFind::Hit(_))));
+        }
+    }
+
+    #[test]
+    fn relocates_shared_entry_across_aslr_bases() {
+        let len = shared_image_bytes_for_generation(0);
+        let mut raw = vec![0_u128; len / size_of::<u128>()];
+        let bytes = unsafe { slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), len) };
+        let shared = SharedImage::initialize_zeroed(
+            bytes,
+            Digest::hash(b"ns"),
+            Digest::hash(b"img"),
+            Digest::hash(b"bnd"),
+            0,
+        )
+        .unwrap();
+        let base_a = 0x6fff_1000_0000_u64;
+        let base_b = 0x6fff_8000_0000_u64;
+        assert_eq!(shared.claim_or_get_primary_image_base(base_a), base_a);
+        assert_eq!(shared.claim_or_get_primary_image_base(base_b), base_a);
+
+        let relocation = Relocation {
+            word_offset: 0,
+            register: 1,
+            target: RelocationTarget::PrimaryImageOffset(0x1234),
+        };
+        let mut base_a_words = [0_u32; 5];
+        base_a_words[4] = 0xd65f_03c0;
+        relocation
+            .apply(&mut base_a_words, base_a + 0x1234)
+            .unwrap();
+        let key = Digest::hash(b"reloc");
+        let SharedLookup::Vacant(reservation) = shared.acquire(key).unwrap() else {
+            panic!("entry was not vacant");
+        };
+        let entry = reservation
+            .publish_with_relocations(&base_a_words, &[1, 2, 3], &[relocation], &[])
+            .unwrap();
+
+        let relocated = entry
+            .relocate_code_words(&RelocationBases::new(base_b, 0))
+            .unwrap();
+        let mut expected = [0_u32; 5];
+        expected[4] = 0xd65f_03c0;
+        relocation.apply(&mut expected, base_b + 0x1234).unwrap();
+        assert_eq!(relocated, expected);
     }
 }

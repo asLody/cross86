@@ -98,6 +98,26 @@ pub fn begin(kind: EventKind, range: Option<MemoryRange>) -> bool {
     true
 }
 
+pub fn begin_without_invalidation(kind: EventKind, range: Option<MemoryRange>) -> bool {
+    let Some(events) = current_events() else {
+        return false;
+    };
+    events.begin(kind, range)
+}
+
+pub fn begin_preserving_images(kind: EventKind, range: Option<MemoryRange>) -> bool {
+    let Some(events) = current_events() else {
+        return false;
+    };
+    if !events.begin(kind, range) {
+        return false;
+    }
+    crate::memory::invalidate_code_range_cache_preserving_images(
+        range.map(|range| (range.start, range.end)),
+    );
+    true
+}
+
 pub fn finish(kind: EventKind) -> Option<Option<MemoryRange>> {
     let events = current_events()?;
     events.finish(kind)

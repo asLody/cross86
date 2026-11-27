@@ -5,7 +5,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
 use backend_aarch64::{
-    Aarch64Backend, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions, TscClock,
+    Aarch64Backend, HostFeatures, SoftwareInterruptAbi, StringFaultSemantics, TranslationOptions,
+    TscClock,
 };
 use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
 use runtime::compile::TranslationContext;
@@ -68,6 +69,7 @@ pub fn initialize() -> &'static Process {
         let platform = ntdll::code_heap_platform();
         let is_wine = ntdll::uses_wine_synchronous_notifications();
         let features = host_features(is_wine);
+        crate::sha256::set_hardware_sha2(features.contains(HostFeatures::SHA));
         let resolved =
             resolve_process_config(is_wine).unwrap_or_else(|error| failure::configuration(&error));
         let config = resolved.config;
@@ -85,7 +87,7 @@ pub fn initialize() -> &'static Process {
             .shared_code_cache
             .then(|| backend.cache_namespace(GuestMode::X86_64, TranslationContext::BASELINE))
             .flatten()
-            .and_then(|_| crate::cache_service::connect());
+            .and_then(|_| crate::cache_service::connect(Arc::clone(&backend)));
         let code_heap = CodeHeap::new(config.code_heap, platform);
         let mut engine = Engine::new(
             Arc::clone(&backend),
@@ -133,6 +135,14 @@ impl Process {
             .record_range(start, end, InvalidationKind::ReusableCode);
     }
 
+    pub(crate) fn defer_code_invalidation_reusable_preserving_images(&self, start: u64, end: u64) {
+        self.pending_invalidations.record_range(
+            start,
+            end,
+            InvalidationKind::ReusableCodePreservingImages,
+        );
+    }
+
     pub(crate) fn defer_engine_invalidation(&self, start: u64, end: u64) {
         self.pending_invalidations
             .record_range(start, end, InvalidationKind::Engine);
@@ -159,7 +169,17 @@ impl Process {
             PendingInvalidationAction::Ranges(ranges) => {
                 for range in ranges {
                     if range.kind.invalidates_frontend_cache() {
-                        crate::memory::invalidate_code_range_cache(Some((range.start, range.end)));
+                        if range.kind.invalidates_image_identity() {
+                            crate::memory::invalidate_code_range_cache(Some((
+                                range.start,
+                                range.end,
+                            )));
+                        } else {
+                            crate::memory::invalidate_code_range_cache_preserving_images(Some((
+                                range.start,
+                                range.end,
+                            )));
+                        }
                     }
                     if range.kind.reusable() {
                         self.engine
@@ -193,6 +213,11 @@ impl Process {
 
     pub(crate) fn invalidate_code_reusable(&self, start: u64, end: u64) -> usize {
         crate::memory::invalidate_code_range_cache(Some((start, end)));
+        self.engine.invalidate_guest_range_reusable(start, end)
+    }
+
+    pub(crate) fn invalidate_code_reusable_preserving_images(&self, start: u64, end: u64) -> usize {
+        crate::memory::invalidate_code_range_cache_preserving_images(Some((start, end)));
         self.engine.invalidate_guest_range_reusable(start, end)
     }
 

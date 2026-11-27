@@ -90,7 +90,7 @@ impl OperandInfo {
             if root_block == Some(block)
                 && let Some(root) = root
             {
-                let root = representatives[root.index()];
+                let root = super::super::selection::representative(representatives, root);
                 value_state[root.index()] = (TERMINATOR_USE, 1 | HAS_LOWERING_USE);
             }
             let (block_start, instructions) = layout
@@ -470,7 +470,7 @@ fn propagate_result_preference(
         .instruction_operands(&instruction)
         .and_then(|operands| operands.get(operand as usize))
         .copied()
-        .map(|value| representatives[value.index()])
+        .map(|value| super::super::selection::representative(representatives, value))
     else {
         return Ok(());
     };
@@ -584,7 +584,7 @@ fn nearby_rmw_flag_value(
             superblock
                 .operands(store)
                 .and_then(|operands| operands.first())
-                .map(|value| representatives[value.index()])
+                .map(|&value| super::super::selection::representative(representatives, value))
         })?;
     let ValueDef::Instruction {
         inst: definition, ..
@@ -630,12 +630,15 @@ fn nearby_rmw_flag_value(
             layout.machine_inputs(inst).is_some_and(|inputs| {
                 inputs
                     .iter()
-                    .any(|input| representatives[input.value.index()] == value)
+                    .any(|input| {
+                        super::super::selection::representative(representatives, input.value)
+                            == value
+                    })
             })
         }) || layout.terminator_inputs(block).is_some_and(|inputs| {
-            inputs
-                .iter()
-                .any(|input| representatives[input.index()] == value)
+            inputs.iter().any(|&input| {
+                super::super::selection::representative(representatives, input) == value
+            })
         })
     } else {
         allocations[input_start..input_end]

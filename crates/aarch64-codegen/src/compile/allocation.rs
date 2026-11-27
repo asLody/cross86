@@ -367,7 +367,7 @@ impl Allocation {
         let flags = bindings.flags();
         let fixed_gprs = bindings.fixed_gprs().with(flags.pf()).with(flags.af());
         let fixed_vectors = bindings.fixed_vectors();
-        let root = root.map(|value| representatives[value.index()]);
+        let root = root.map(|value| super::selection::representative(representatives, value));
         if let Some(root) = root {
             let ty = superblock
                 .value(root)
@@ -564,7 +564,7 @@ impl Allocation {
     ) -> Option<Location> {
         let Some((position, inst)) = instruction else {
             let value = super::selection::read_view(superblock, value).ok()?;
-            let value = representatives[value.index()];
+            let value = super::selection::representative(representatives, value);
             return self
                 .terminator_locations
                 .get(value.index())
@@ -584,7 +584,7 @@ impl Allocation {
         }
 
         let value = super::selection::read_view(superblock, value).ok()?;
-        let value = representatives[value.index()];
+        let value = super::selection::representative(representatives, value);
         let (start, end) = self.input_ranges.get(position)?.indices();
         self.allocated_operands
             .get(start..end)?
@@ -606,7 +606,7 @@ impl Allocation {
     ) -> Option<(Option<Location>, usize)> {
         let (start, end) = self.input_ranges.get(position)?.indices();
         let allocated = self.allocated_operands.get(start..end)?;
-        let value = representatives[value.index()];
+        let value = super::selection::representative(representatives, value);
         if let Some(&operand) = allocated.get(hint)
             && operand.value() == value
         {
@@ -642,7 +642,7 @@ impl Allocation {
             .and_then(PhysicalRegister::get)
             .or_else(|| {
                 operand.is_recovery().then(|| {
-                    let value = representatives[operand.value().index()];
+                    let value = super::selection::representative(representatives, operand.value());
                     self.spill_slots
                         .get(value.index())
                         .copied()
@@ -693,7 +693,7 @@ impl Allocation {
         representatives: &[ValueId],
         value: ValueId,
     ) -> bool {
-        let value = representatives[value.index()];
+        let value = super::selection::representative(representatives, value);
         superblock.use_count(value).is_some_and(|uses| uses != 0)
     }
 
@@ -1044,7 +1044,7 @@ impl AllocationState<'_> {
 
     #[inline]
     fn record_result(&mut self, result: ValueId) {
-        let storage = self.representatives[result.index()];
+        let storage = super::selection::representative(self.representatives, result);
         if storage == result {
             self.next_uses[storage.index()] = self.first_next[storage.index()];
         }
@@ -1052,7 +1052,7 @@ impl AllocationState<'_> {
     }
 
     fn record_terminator_value(&mut self, value: ValueId) {
-        let value = self.representatives[value.index()];
+        let value = super::selection::representative(self.representatives, value);
         self.terminator_locations[value.index()] = self.current_locations[value.index()];
     }
 
@@ -1104,12 +1104,12 @@ fn verify_input_registers(inputs: &[AllocatedOperand], representatives: &[ValueI
         else {
             continue;
         };
-        let lhs_value = representatives[lhs.value().index()];
+        let lhs_value = super::selection::representative(representatives, lhs.value());
         for rhs in inputs[index + 1..].iter().copied() {
             if rhs.is_recovery() || rhs.register() != Some(register) {
                 continue;
             }
-            let rhs_value = representatives[rhs.value().index()];
+            let rhs_value = super::selection::representative(representatives, rhs.value());
             assert_eq!(
                 lhs_value, rhs_value,
                 "distinct instruction inputs share {register:?}: {lhs_value:?} and {rhs_value:?}"
@@ -1277,7 +1277,7 @@ impl<'a> BlockAllocator<'a> {
                         let value = operand.value();
                         let ty = self
                             .superblock
-                            .value(self.state.representatives[value.index()])
+                            .value(super::selection::representative(self.state.representatives, value))
                             .map(|value| value.ty())
                             .ok_or(CompileError::InvalidValue(value))?;
                         if GprClass::accepts(ty) {
@@ -1329,7 +1329,7 @@ impl<'a> BlockAllocator<'a> {
                                 .iter()
                                 .any(|operand| operand.is_late() && operand.value() == value))
                     {
-                        debug_assert_eq!(self.state.representatives[value.index()], value);
+                        debug_assert_eq!(super::selection::representative(self.state.representatives, value), value);
                         release_value_packed(packed, self.gprs, self.vectors, value);
                     }
                 }
@@ -1420,7 +1420,7 @@ impl<'a> BlockAllocator<'a> {
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Result<(), CompileError> {
-        let storage = self.state.representatives[value.index()];
+        let storage = super::selection::representative(self.state.representatives, value);
         let record = *all_values
             .get(storage.index())
             .ok_or(CompileError::InvalidValue(storage))?;
@@ -1475,7 +1475,7 @@ impl<'a> BlockAllocator<'a> {
 
     #[inline(always)]
     fn release_value(&mut self, value: ValueId) {
-        debug_assert_eq!(self.state.representatives[value.index()], value);
+        debug_assert_eq!(super::selection::representative(self.state.representatives, value), value);
         release_value_packed(
             self.state.current_locations[value.index()],
             self.gprs,
@@ -1537,7 +1537,7 @@ fn static_access<B: StateBindings>(
         ),
         _ => return Ok(None),
     };
-    let value = representatives[value.index()];
+    let value = super::selection::representative(representatives, value);
     let ty = all_values
         .get(value.index())
         .map(|value| value.ty())

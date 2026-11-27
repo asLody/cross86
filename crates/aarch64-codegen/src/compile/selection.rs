@@ -20,24 +20,34 @@ pub(super) struct MachineInput {
     pub role: MachineInputRole,
 }
 
+#[inline(always)]
+pub(super) fn representative(representatives: &[ValueId], value: ValueId) -> ValueId {
+    if representatives.is_empty() {
+        value
+    } else {
+        representatives[value.index()]
+    }
+}
+
 pub(super) fn value_representatives(
     superblock: &SuperBlock,
     mut representatives: Vec<ValueId>,
 ) -> Vec<ValueId> {
+    representatives.clear();
+    if !superblock.has_alias() {
+        return representatives;
+    }
     let values = superblock.value_slice();
     let count = values.len();
-    representatives.clear();
     representatives.extend((0..count).map(|index| {
         ValueId::from_index(index)
             .unwrap_or_else(|| unreachable!("value indices are representable"))
     }));
-    if superblock.has_alias() {
-        for (index, record) in values.iter().enumerate() {
-            if record.is_alias()
-                && let ValueDef::Alias { value: source } = record.definition()
-            {
-                representatives[index] = representatives[source.index()];
-            }
+    for (index, record) in values.iter().enumerate() {
+        if record.is_alias()
+            && let ValueDef::Alias { value: source } = record.definition()
+        {
+            representatives[index] = representatives[source.index()];
         }
     }
     representatives
@@ -560,7 +570,7 @@ fn visit_selected_inputs(
     let mut selected = |index: usize, value: ValueId| -> Result<(), CompileError> {
         let value = read_view(superblock, value)?;
         let late = index < 16 && late_uses & (1_u16 << index) != 0;
-        visit(representatives[value.index()], late);
+        visit(representative(representatives, value), late);
         Ok(())
     };
 

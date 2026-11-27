@@ -5,8 +5,9 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::num::NonZeroU64;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use backend_aarch64::Aarch64Backend;
 use code_cache::{
     ArchiveAccess, ArchiveResponse, ArtifactKey, ArtifactNamespace, BatchArtifact, CacheClient,
     CacheRead, CacheWrite, ClientError, Digest, ImageArchive, ImageArchiveEntryLayout, ImageLookup,
@@ -15,17 +16,20 @@ use code_cache::{
 };
 use code_cache_client::{ArtifactConnector, ClientArtifactCache, ConnectorArtifact};
 use runtime::artifact_cache::{ArtifactLease, ArtifactRequirements, MappedArtifact};
-use runtime::code::{MappedCodeOwner, MappedCodeOwnership};
+use runtime::execution::Backend;
+use runtime::code::{CodeRegionStubPool, MappedCodeOwner, MappedCodeOwnership};
 use runtime::sync::SpinMutex;
 use spin::RwLock;
 
 use crate::ntdll;
 
 const NT_PIPE_PREFIX: &str = r"\Device\NamedPipe\";
-const LOCAL_CACHE_MIN_UNITS: usize = 16;
+
+static SHARED_STUB_GENERATION: AtomicU64 = AtomicU64::new(1 << 62);
 
 #[derive(Debug)]
 pub(crate) struct NamedPipeConnector {
+    backend: Arc<Aarch64Backend>,
     compatible: AtomicBool,
     archives: RwLock<BTreeMap<ArchiveMapKey, ArchiveMapEntry>>,
     shared_images: RwLock<BTreeMap<ArchiveMapKey, Vec<Arc<WindowsSharedOwner>>>>,
@@ -37,8 +41,9 @@ pub(crate) struct NamedPipeConnector {
 }
 
 impl NamedPipeConnector {
-    fn new() -> Option<Self> {
+    fn new(backend: Arc<Aarch64Backend>) -> Option<Self> {
         Some(Self {
+            backend,
             compatible: AtomicBool::new(true),
             archives: RwLock::new(BTreeMap::new()),
             shared_images: RwLock::new(BTreeMap::new()),
@@ -99,8 +104,26 @@ struct WindowsSharedOwner {
     executable: Option<ntdll::MappedSection>,
     image: SharedImage,
     code: Range<usize>,
+    stored_base: u64,
+    initial_cursor: usize,
     execute_in_place: bool,
     executable_sync: SpinMutex<()>,
+}
+
+#[derive(Debug)]
+struct RelocatedCodeOwner {
+    words: Box<[u32]>,
+}
+
+unsafe impl MappedCodeOwner for RelocatedCodeOwner {
+    fn base(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.words.as_ptr() as u64)
+            .unwrap_or_else(|| unreachable!("relocated code address is non-zero"))
+    }
+
+    fn len(&self) -> usize {
+        self.words.len() * core::mem::size_of::<u32>()
+    }
 }
 
 impl WindowsSharedOwner {
@@ -113,11 +136,18 @@ impl WindowsSharedOwner {
             return;
         };
         let source = &self.writable.bytes()[code.clone()];
+        if &executable.bytes()[code.clone()] == source {
+            if code.end > self.initial_cursor {
+                ntdll::flush_instruction_cache(executable.address() + code.start, code.len());
+            }
+            return;
+        }
         let (prefix, words, suffix) = unsafe { source.align_to::<u32>() };
         if !prefix.is_empty() || !suffix.is_empty() {
             unreachable!("shared code is aligned");
         }
         let target = (executable.address() + code.start) as *mut u32;
+        let mut modified = false;
         {
             let _sync = self.executable_sync.lock();
             for (index, &word) in words.iter().enumerate() {
@@ -125,11 +155,14 @@ impl WindowsSharedOwner {
                     let slot = target.add(index);
                     if slot.read_volatile() != word {
                         slot.write_volatile(word);
+                        modified = true;
                     }
                 }
             }
         }
-        ntdll::flush_instruction_cache(executable.address() + code.start, code.len());
+        if modified || code.end > self.initial_cursor {
+            ntdll::flush_instruction_cache(executable.address() + code.start, code.len());
+        }
     }
 }
 
@@ -147,6 +180,7 @@ unsafe impl MappedCodeOwner for WindowsSharedOwner {
 #[derive(Debug)]
 struct WindowsSharedArtifact {
     owner: Arc<WindowsSharedOwner>,
+    relocated: Option<Arc<RelocatedCodeOwner>>,
     ownership: MappedCodeOwnership,
     entry: SharedEntry,
     code: Range<usize>,
@@ -159,11 +193,17 @@ impl MappedArtifact for WindowsSharedArtifact {
     }
 
     fn code_start(&self) -> NonZeroU64 {
+        if let Some(relocated) = self.relocated.as_ref() {
+            return relocated.base();
+        }
         NonZeroU64::new((self.owner.code_view().address() + self.code.start) as u64)
             .unwrap_or_else(|| unreachable!("shared entry address is non-zero"))
     }
 
     fn code_words(&self) -> &[u32] {
+        if let Some(relocated) = self.relocated.as_ref() {
+            return &relocated.words;
+        }
         let code = &self.owner.code_view().bytes()[self.code.clone()];
         let (prefix, words, suffix) = unsafe { code.align_to::<u32>() };
         if !prefix.is_empty() || !suffix.is_empty() {
@@ -205,7 +245,12 @@ impl ArtifactLease for WindowsSharedLease {
     }
 
     fn publish(self: Box<Self>, artifact: PortableArtifact) {
-        let Ok(code_words) = artifact.backend.relocate(&self.bases) else {
+        let target_bases = if self.owner.stored_base != 0 {
+            RelocationBases::new(self.owner.stored_base, self.bases.shared_code_base())
+        } else {
+            self.bases
+        };
+        let Ok(code_words) = artifact.backend.relocate(&target_bases) else {
             return;
         };
         let Ok(SharedLookup::Vacant(reservation)) = self
@@ -215,9 +260,10 @@ impl ArtifactLease for WindowsSharedLease {
         else {
             return;
         };
-        let Ok(entry) = reservation.publish(
+        let Ok(entry) = reservation.publish_with_relocations(
             &code_words,
             &artifact.backend.metadata,
+            &artifact.backend.relocations,
             &artifact.guest_code,
         ) else {
             return;
@@ -385,9 +431,8 @@ impl NamedPipeConnector {
         key: ArtifactKey,
         bases: &RelocationBases,
     ) -> Option<ConnectorArtifact> {
-        if archive.image != key.image
-            || archive.archive_digest != code_cache::address_binding(bases)
-        {
+        let binding = shared_binding(bases);
+        if archive.image != key.image || archive.archive_digest != binding {
             return None;
         }
         let map_key = archive_map_key(key, bases);
@@ -405,7 +450,6 @@ impl NamedPipeConnector {
         let basename = valid_section_basename(&archive.location)?;
         let name = nt_object_name(basename)?;
         let writable = ntdll::map_named_shared_section(&name, length)?;
-        let executable = ntdll::map_named_ec_section(&name, length)?;
         let image = unsafe {
             SharedImage::open(
                 writable.bytes_mut_unchecked(),
@@ -417,14 +461,25 @@ impl NamedPipeConnector {
             .ok()?
         };
         let code = image.data_range();
-        let execute_in_place = ntdll::is_ec_code(executable.address() + code.start);
-        let executable = execute_in_place.then_some(executable);
+        let stub_range = image.stub_pool_range();
+        let initial_cursor = image.data_cursor();
+        let stored_base = image.claim_or_get_primary_image_base(bases.primary_image_base());
+        let base_matches = stored_base != 0 && stored_base == bases.primary_image_base();
+        let (executable, execute_in_place) = if base_matches {
+            let mapped = ntdll::map_named_ec_section(&name, length)?;
+            let in_place = ntdll::is_ec_code(mapped.address() + code.start);
+            (in_place.then_some(mapped), in_place)
+        } else {
+            (None, false)
+        };
         let owner = Arc::new(WindowsSharedOwner {
             writable,
             execute_in_place,
             executable,
             image,
             code,
+            stored_base,
+            initial_cursor,
             executable_sync: SpinMutex::new(()),
         });
         let owners = {
@@ -434,6 +489,17 @@ impl NamedPipeConnector {
                 return None;
             }
             if generation == owners.len() {
+                if let Some(exec) = owner.executable.as_ref()
+                    && let Ok(stub_len) = u32::try_from(stub_range.len())
+                {
+                    self.backend.on_code_region_published(CodeRegionStubPool {
+                        region_start: exec.address() as u64,
+                        region_end: (exec.address() + length) as u64,
+                        stub_base: (exec.address() + stub_range.start) as u64,
+                        stub_len,
+                        generation: SHARED_STUB_GENERATION.fetch_add(1, Ordering::Relaxed),
+                    });
+                }
                 owners.push(owner);
             }
             owners.clone()
@@ -517,14 +583,20 @@ fn shared_entry(
             match found {
                 SharedFind::Hit(entry) => {
                     let code = entry.code_range().ok()?;
-                    if owner.execute_in_place {
-                        owner.synchronize_executable(code.clone());
-                    }
                     let execute_in_place = owner.execute_in_place;
                     let owner = Arc::clone(owner);
-                    let ownership = MappedCodeOwnership::new(Arc::clone(&owner))?;
+                    let (relocated, ownership) = if execute_in_place {
+                        owner.synchronize_executable(code.clone());
+                        (None, MappedCodeOwnership::new(Arc::clone(&owner))?)
+                    } else {
+                        let words = entry.relocate_code_words(bases).ok()?.into_boxed_slice();
+                        let relocated_owner = Arc::new(RelocatedCodeOwner { words });
+                        let ownership = MappedCodeOwnership::new(Arc::clone(&relocated_owner))?;
+                        (Some(relocated_owner), ownership)
+                    };
                     return Some(ConnectorArtifact::Mapped(Box::new(WindowsSharedArtifact {
                         owner,
+                        relocated,
                         ownership,
                         entry,
                         code,
@@ -540,7 +612,6 @@ fn shared_entry(
                         break;
                     }
                     if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer) {
-                        // SAFETY: the process handle proved that this exact PID instance exited.
                         if unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
                             continue;
                         }
@@ -561,17 +632,17 @@ fn shared_entry(
         owner,
         key,
         bases: *bases,
-        requirements: if execute_in_place {
-            ArtifactRequirements::ALL
-        } else {
-            ArtifactRequirements {
-                minimum_code_words: LOCAL_CACHE_MIN_UNITS,
-                retain_multiple_entries: true,
-            }
+        requirements: ArtifactRequirements {
+            lazy_tso_stubs: true,
+            ..ArtifactRequirements::ALL
         },
         execute_in_place,
         writer,
     })))
+}
+
+fn shared_binding(bases: &RelocationBases) -> Digest {
+    code_cache::address_binding(&RelocationBases::new(0, bases.shared_code_base()))
 }
 
 impl ArtifactConnector for NamedPipeConnector {
@@ -615,7 +686,7 @@ impl ArtifactConnector for NamedPipeConnector {
             self.queried.lock().remove(&query_key);
             return None;
         };
-        let lookup = client.lookup_image(key.image, code_cache::address_binding(bases), generation);
+        let lookup = client.lookup_image(key.image, shared_binding(bases), generation);
         let Ok(ImageLookup::Archive(archive)) = lookup else {
             self.queried.lock().remove(&query_key);
             return None;
@@ -784,9 +855,11 @@ impl CacheWrite for ntdll::NamedPipe {
     }
 }
 
-pub(crate) fn connect() -> Option<ClientArtifactCache<NamedPipeConnector>> {
+pub(crate) fn connect(
+    backend: Arc<Aarch64Backend>,
+) -> Option<ClientArtifactCache<NamedPipeConnector>> {
     ensure_service()
-        .then(NamedPipeConnector::new)
+        .then(|| NamedPipeConnector::new(backend))
         .flatten()
         .map(ClientArtifactCache::new)
 }

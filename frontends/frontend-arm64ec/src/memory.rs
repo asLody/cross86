@@ -837,10 +837,20 @@ pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
     });
 }
 
-pub(crate) fn invalidate_permission_cache(range: Option<(u64, u64)>) {
+pub(crate) fn invalidate_code_range_cache_preserving_images(range: Option<(u64, u64)>) {
+    let mut cache = CODE_RANGE_CACHE.write();
     let mut permissions = PERMISSION_CACHE.write();
     CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
+    cache.invalidate(range);
     permissions.invalidate(range);
+}
+
+pub(crate) fn invalidate_permission_cache(range: Option<(u64, u64)>) {
+    crate::image_identity::invalidate_under_lock(range, || {
+        let mut permissions = PERMISSION_CACHE.write();
+        CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
+        permissions.invalidate(range);
+    });
 }
 
 #[inline]

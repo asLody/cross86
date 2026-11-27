@@ -65,7 +65,7 @@ pub use protocol::{
 pub use service::{CacheService, ServiceConfig};
 pub use shared_image::{
     SHARED_IMAGE_BYTES, SharedEntry, SharedFind, SharedImage, SharedImageError, SharedLookup,
-    SharedReservation, SharedWriter,
+    SharedReservation, SharedWriter, shared_image_bytes_for_generation,
 };
 #[cfg(feature = "std")]
 pub use store::{ArtifactStore, StoreConfig, StoreError, StoredArtifact};

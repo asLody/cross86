@@ -26,6 +26,7 @@ const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const MEM_RESET: u32 = 0x0008_0000;
 const MEM_RESET_UNDO: u32 = 0x0100_0000;
 const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+const PAGE_WRITABLE_MASK: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 #[unsafe(no_mangle)]
 pub extern "system" fn ProcessInit() -> i32 {
     if let Err(status) = call_checker::install() {
@@ -227,7 +228,11 @@ pub extern "system" fn NotifyMemoryAlloc(
     status: i32,
 ) {
     if after == 0 {
-        let _ = memory_events::begin(EventKind::Allocate, range(address, size));
+        if address.is_null() || size == 0 {
+            let _ = memory_events::begin_without_invalidation(EventKind::Allocate, None);
+        } else {
+            let _ = memory_events::begin(EventKind::Allocate, range(address, size));
+        }
         return;
     }
     let pending = memory_events::finish(EventKind::Allocate);
@@ -264,8 +269,18 @@ pub extern "system" fn NotifyMemoryFree(
             let _ = memory_events::begin(EventKind::Free, None);
             return;
         }
+        if address.is_null() {
+            let _ = memory_events::begin_without_invalidation(EventKind::Free, None);
+            return;
+        }
         let pending = if size == 0 {
-            allocation_range(address)
+            match ntdll::query(address as usize) {
+                Ok(info) if info.allocation_base.is_null() => {
+                    let _ = memory_events::begin_without_invalidation(EventKind::Free, None);
+                    return;
+                }
+                _ => allocation_range(address),
+            }
         } else {
             range(address, size)
         };
@@ -292,12 +307,19 @@ pub extern "system" fn NotifyMemoryFree(
 pub extern "system" fn NotifyMemoryProtect(
     address: *mut c_void,
     size: usize,
-    _protection: u32,
+    protection: u32,
     after: i32,
     status: i32,
 ) {
+    let writable = protection & PAGE_WRITABLE_MASK != 0;
     if after == 0 {
-        let _ = memory_events::begin(EventKind::Protect, range(address, size));
+        if address.is_null() || size == 0 {
+            let _ = memory_events::begin_without_invalidation(EventKind::Protect, None);
+        } else if writable {
+            let _ = memory_events::begin(EventKind::Protect, range(address, size));
+        } else {
+            let _ = memory_events::begin_preserving_images(EventKind::Protect, range(address, size));
+        }
         return;
     }
     let pending = memory_events::finish(EventKind::Protect);
@@ -312,7 +334,11 @@ pub extern "system" fn NotifyMemoryProtect(
         record_invalidation(
             &Cross86Telemetry.arm64ec_protect_requests,
             &Cross86Telemetry.arm64ec_protect_removed,
-            invalidate_range_reusable(pending),
+            if writable {
+                invalidate_range_reusable(pending)
+            } else {
+                invalidate_range_reusable_preserving_images(pending)
+            },
         );
     }
 }
@@ -343,6 +369,12 @@ pub extern "system" fn NotifyMapViewOfSection(
 #[unsafe(no_mangle)]
 pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32, status: i32) {
     if after == 0 {
+        if address.is_null()
+            || ntdll::query(address as usize).is_ok_and(|info| info.allocation_base.is_null())
+        {
+            let _ = memory_events::begin_without_invalidation(EventKind::Unmap, None);
+            return;
+        }
         let pending = allocation_range(address);
         crate::syscall_fastpath::invalidate();
         if memory_events::begin(EventKind::Unmap, pending) {
@@ -528,6 +560,16 @@ fn invalidate_range_reusable(range: Option<MemoryRange>) -> Option<usize> {
         return Some(0);
     }
     Some(process.invalidate_code_reusable(range.start, range.end))
+}
+
+fn invalidate_range_reusable_preserving_images(range: Option<MemoryRange>) -> Option<usize> {
+    let range = range?;
+    let process = process::get()?;
+    if ntdll::uses_wine_synchronous_notifications() {
+        process.defer_code_invalidation_reusable_preserving_images(range.start, range.end);
+        return Some(0);
+    }
+    Some(process.invalidate_code_reusable_preserving_images(range.start, range.end))
 }
 
 fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {

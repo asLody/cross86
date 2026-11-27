@@ -197,7 +197,7 @@ impl<C: AllocClass> RegisterFile<C> {
         value: ValueId,
         inst: aarch64_ir::InstId,
     ) -> Result<(), CompileError> {
-        let value = state.representatives[value.index()];
+        let value = super::super::selection::representative(state.representatives, value);
         let Some(Location::Spill(source)) = state.current_locations[value.index()].get() else {
             return Ok(());
         };
@@ -601,7 +601,7 @@ impl<C: AllocClass> RegisterFile<C> {
             .instruction_operands(&def_instruction)?
             .get(operand as usize)
             .copied()?;
-        Some(state.representatives[input.index()])
+        Some(super::super::selection::representative(state.representatives, input))
     }
 
     fn preferred_conflicts(
