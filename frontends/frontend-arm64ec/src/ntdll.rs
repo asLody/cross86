@@ -1853,7 +1853,9 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
     }
     let mut cursor = allocation;
     for _ in 0..65_536 {
-        let info = query(cursor).ok()?;
+        let Ok(info) = query(cursor) else {
+            break;
+        };
         if info.allocation_base as usize != allocation || info.region_size == 0 {
             break;
         }

@@ -728,25 +728,15 @@ fn cached_x64_code_range(address: u64) -> Result<Option<(u64, u64)>, FrontendMem
 
         let info = query(address)?;
         let image_mapping = info.kind == MEM_IMAGE;
-        let executable = is_executable(info.protection);
         if !allows_x64_translation(
             info.protection,
             ntdll::uses_wine_synchronous_notifications(),
         ) {
             return Err(FrontendMemoryError::NotExecutable);
         }
-        let (mapping_start, mapping_end) = if executable {
-            // SMC write windows can split one allocation into adjacent regions
-            // whose protection differs even though an x86 instruction spans them.
-            executable_allocation_range(info)
-        } else {
-            // Wine's ARM64EC protocol identifies x64 code through the EC bitmap.
-            // Its host mapping may remain RW because only translated AArch64 is
-            // executed. Keep this exception local to the queried region so native
-            // Windows DEP checks and unrelated Wine mappings remain strict.
-            let start = info.base_address as u64;
-            (start, start.saturating_add(info.region_size as u64))
-        };
+        // SMC write windows can split one allocation into adjacent regions
+        // whose protection differs even though an x86 instruction spans them.
+        let (mapping_start, mapping_end) = executable_allocation_range(info);
         let Some((code_start, code_end)) = x64_code_range(address, mapping_start, mapping_end)
         else {
             let code_start = address & !0xfff;
@@ -963,8 +953,8 @@ fn is_executable(value: u32) -> bool {
     )
 }
 
-fn allows_x64_translation(value: u32, wine_synchronous: bool) -> bool {
-    is_executable(value) || wine_synchronous && protection(value).contains(MemoryPerms::READ)
+fn allows_x64_translation(value: u32, _wine_synchronous: bool) -> bool {
+    is_executable(value)
 }
 
 #[cfg(test)]
@@ -1206,11 +1196,13 @@ mod tests {
     }
 
     #[test]
-    fn wine_x64_translation_accepts_readable_non_native_code_mappings() {
+    fn x64_translation_enforces_dep_on_wine_and_windows() {
         assert!(allows_x64_translation(PAGE_EXECUTE_READ, false));
+        assert!(allows_x64_translation(PAGE_EXECUTE_READ, true));
+        assert!(!allows_x64_translation(PAGE_READONLY, false));
         assert!(!allows_x64_translation(PAGE_READWRITE, false));
-        assert!(allows_x64_translation(PAGE_READONLY, true));
-        assert!(allows_x64_translation(PAGE_READWRITE, true));
+        assert!(!allows_x64_translation(PAGE_READONLY, true));
+        assert!(!allows_x64_translation(PAGE_READWRITE, true));
         assert!(!allows_x64_translation(PAGE_NOACCESS, true));
     }
 }

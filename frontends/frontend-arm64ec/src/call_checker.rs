@@ -53,16 +53,19 @@ pub static NtDllRedirectionLUTSize: AtomicU32 = AtomicU32::new(0);
 pub fn install() -> Result<(), i32> {
     let ntdll = ntdll::module();
     if ntdll.is_null() || !ntdll::initialize(ntdll) {
+        ntdll::debug_print("call_checker: ntdll::initialize failed");
         return Err(STATUS_UNSUCCESSFUL);
     }
 
     let Some(ntdll_metadata) = metadata(ntdll) else {
+        ntdll::debug_print("call_checker: ntdll metadata unavailable");
         return Err(STATUS_UNSUCCESSFUL);
     };
     build_redirections(ntdll, ntdll_metadata)?;
 
     let module = ptr::addr_of!(__ImageBase).cast_mut().cast::<c_void>();
     let Some(module_metadata) = metadata(module) else {
+        ntdll::debug_print("call_checker: module metadata unavailable");
         return Err(STATUS_UNSUCCESSFUL);
     };
     for rva in [
@@ -98,13 +101,16 @@ pub fn native_ntdll_export(name: &[u8]) -> Option<usize> {
 fn build_redirections(module: *mut c_void, metadata: &Arm64EcMetadata) -> Result<(), i32> {
     let count = metadata.redirection_metadata_count as usize;
     if count == 0 || metadata.redirection_metadata == 0 {
+        ntdll::debug_print("call_checker: empty redirection metadata");
         return Err(STATUS_UNSUCCESSFUL);
     }
     let module_base = module as usize;
     let Some((allocation_base, allocation_end)) = ntdll::allocation_range(module_base) else {
+        ntdll::debug_print("call_checker: ntdll allocation_range failed");
         return Err(STATUS_UNSUCCESSFUL);
     };
     if allocation_base != module_base as u64 {
+        ntdll::debug_print("call_checker: ntdll allocation_base mismatch");
         return Err(STATUS_UNSUCCESSFUL);
     }
     let Some(entries_bytes) = count.checked_mul(size_of::<Redirection>()) else {
@@ -118,6 +124,7 @@ fn build_redirections(module: *mut c_void, metadata: &Arm64EcMetadata) -> Result
         return Err(STATUS_UNSUCCESSFUL);
     };
     if entries_end as u64 > allocation_end {
+        ntdll::debug_print("call_checker: redirection table exceeds allocation_end");
         return Err(STATUS_UNSUCCESSFUL);
     }
     let entries =
