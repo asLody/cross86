@@ -716,17 +716,80 @@ impl CompiledBlock {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
+struct UnitExtra {
+    covered_ranges: Option<Box<[GuestRange]>>,
+    code_version: Option<CodeVersion>,
+    mapped_code: Option<MappedCodeOwnership>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CoveredRangeRef<'a> {
+    Single([GuestRange; 1]),
+    Slice(&'a [GuestRange]),
+}
+
+impl core::ops::Deref for CoveredRangeRef<'_> {
+    type Target = [GuestRange];
+
+    #[inline]
+    fn deref(&self) -> &[GuestRange] {
+        match self {
+            Self::Single(range) => range,
+            Self::Slice(ranges) => ranges,
+        }
+    }
+}
+
+pub enum CoveredRangeIter<'a> {
+    Single(core::option::IntoIter<GuestRange>),
+    Slice(core::iter::Copied<core::slice::Iter<'a, GuestRange>>),
+}
+
+impl Iterator for CoveredRangeIter<'_> {
+    type Item = GuestRange;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Slice(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Single(iter) => iter.size_hint(),
+            Self::Slice(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for CoveredRangeIter<'_> {}
+
+impl<'a> IntoIterator for CoveredRangeRef<'a> {
+    type Item = GuestRange;
+    type IntoIter = CoveredRangeIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Single([range]) => CoveredRangeIter::Single(Some(range).into_iter()),
+            Self::Slice(ranges) => CoveredRangeIter::Slice(ranges.iter().copied()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct CompiledUnit {
     pub primary: CompiledBlock,
     entries: UnitEntries,
-    primary_entry_count: usize,
-    covered_ranges: CoveredRanges,
-    code_version: Option<CodeVersion>,
-    mapped_code: Option<MappedCodeOwnership>,
-    /// Whether the unit's calls push host return addresses into its code onto
-    /// the call/return stack; true unless the backend reported none.
+    extra: Option<Box<UnitExtra>>,
+    primary_entry_count: u32,
     pushes_callret: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<CompiledUnit>() == 96);
 
 impl CompiledUnit {
     #[must_use]
@@ -735,10 +798,8 @@ impl CompiledUnit {
         Self {
             primary,
             entries: UnitEntries::from_box(primary, entries),
+            extra: None,
             primary_entry_count: 1,
-            covered_ranges: CoveredRanges::primary(primary),
-            code_version: None,
-            mapped_code: None,
             pushes_callret: true,
         }
     }
@@ -750,19 +811,22 @@ impl CompiledUnit {
         entries: Box<[CompiledBlock]>,
         covered_ranges: Box<[GuestRange]>,
     ) -> Self {
+        let extra = (!covered_ranges.is_empty()).then(|| {
+            Box::new(UnitExtra {
+                covered_ranges: Some(covered_ranges),
+                code_version: None,
+                mapped_code: None,
+            })
+        });
         Self {
             primary,
             entries: UnitEntries::from_box(primary, entries),
+            extra,
             primary_entry_count: 1,
-            covered_ranges: CoveredRanges::from_box(primary, covered_ranges),
-            code_version: None,
-            mapped_code: None,
             pushes_callret: true,
         }
     }
 
-    /// Creates a unit whose `entries` have all passed the backend's primary
-    /// entry ABI checks and may therefore participate in exact lookup.
     #[must_use]
     #[inline]
     pub fn from_primary_entries(
@@ -772,14 +836,23 @@ impl CompiledUnit {
         code_version: Option<CodeVersion>,
     ) -> Self {
         let entries = UnitEntries::from_primary_entries(primary, entries);
-        let primary_entry_count = entries.as_slice(&primary).len();
+        let primary_entry_count =
+            u32::try_from(entries.as_slice(&primary).len()).unwrap_or(u32::MAX);
+        let covered_ranges = normalize_covered_ranges_slice(primary, covered_ranges);
+        let extra = if covered_ranges.is_some() || code_version.is_some() {
+            Some(Box::new(UnitExtra {
+                covered_ranges,
+                code_version,
+                mapped_code: None,
+            }))
+        } else {
+            None
+        };
         Self {
             primary,
             entries,
+            extra,
             primary_entry_count,
-            covered_ranges: CoveredRanges::from_slice(primary, covered_ranges),
-            code_version,
-            mapped_code: None,
             pushes_callret: true,
         }
     }
@@ -791,7 +864,6 @@ impl CompiledUnit {
         self
     }
 
-    /// Whether the call/return stacks may hold a return target in this unit.
     #[must_use]
     #[inline]
     pub const fn pushes_callret(&self) -> bool {
@@ -801,23 +873,31 @@ impl CompiledUnit {
     #[must_use]
     pub fn with_mapped_code(mut self, owner: MappedCodeOwnership) -> Option<Self> {
         if self.entry_blocks().iter().any(|block| {
-            block.gap_bytes != 0 || !owner.contains(block.code_start.get().get(), block.code_len_bytes)
+            block.gap_bytes != 0
+                || !owner.contains(block.code_start.get().get(), block.code_len_bytes)
         }) {
             return None;
         }
-        self.mapped_code = Some(owner);
+        let extra = self
+            .extra
+            .get_or_insert_with(|| Box::new(UnitExtra::default()));
+        extra.mapped_code = Some(owner);
         Some(self)
     }
 
     #[must_use]
-    pub const fn mapped_code(&self) -> Option<&MappedCodeOwnership> {
-        self.mapped_code.as_ref()
+    pub fn mapped_code(&self) -> Option<&MappedCodeOwnership> {
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.mapped_code.as_ref())
     }
 
     #[must_use]
     #[inline]
-    pub const fn code_version(&self) -> Option<&CodeVersion> {
-        self.code_version.as_ref()
+    pub fn code_version(&self) -> Option<&CodeVersion> {
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.code_version.as_ref())
     }
 
     #[must_use]
@@ -847,7 +927,7 @@ impl CompiledUnit {
     #[must_use]
     #[inline]
     pub fn primary_entries(&self) -> &[CompiledBlock] {
-        &self.entry_blocks()[..self.primary_entry_count]
+        &self.entry_blocks()[..self.primary_entry_count as usize]
     }
 
     #[must_use]
@@ -867,8 +947,19 @@ impl CompiledUnit {
 
     #[must_use]
     #[inline]
-    pub fn covered_ranges(&self) -> &[GuestRange] {
-        self.covered_ranges.as_slice()
+    pub fn covered_ranges(&self) -> CoveredRangeRef<'_> {
+        if let Some(ranges) = self
+            .extra
+            .as_deref()
+            .and_then(|extra| extra.covered_ranges.as_deref())
+        {
+            CoveredRangeRef::Slice(ranges)
+        } else {
+            CoveredRangeRef::Single([GuestRange {
+                start: self.primary.guest_start,
+                end: self.primary.guest_end,
+            }])
+        }
     }
 
     #[must_use]
@@ -899,6 +990,22 @@ impl CompiledUnit {
     }
 }
 
+#[inline]
+fn matches_primary_range(primary: CompiledBlock, range: GuestRange) -> bool {
+    range.start == primary.guest_start && range.end == primary.guest_end
+}
+
+fn normalize_covered_ranges_slice(
+    primary: CompiledBlock,
+    ranges: &[GuestRange],
+) -> Option<Box<[GuestRange]>> {
+    match ranges {
+        [] => None,
+        [range] if matches_primary_range(primary, *range) => None,
+        _ => Some(ranges.to_vec().into_boxed_slice()),
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum UnitEntries {
     #[default]
@@ -908,7 +1015,7 @@ enum UnitEntries {
 
 impl UnitEntries {
     fn from_box(primary: CompiledBlock, entries: Box<[CompiledBlock]>) -> Self {
-        if entries.len() == 1 && entries[0] == primary {
+        if entries.is_empty() || (entries.len() == 1 && entries[0] == primary) {
             return Self::PrimaryOnly;
         }
         let mut entries = entries.into_vec();
@@ -919,7 +1026,7 @@ impl UnitEntries {
     }
 
     fn from_primary_entries(primary: CompiledBlock, mut entries: Vec<CompiledBlock>) -> Self {
-        if entries.is_empty() {
+        if entries.is_empty() || (entries.len() == 1 && entries[0] == primary) {
             return Self::PrimaryOnly;
         }
         if entries.iter().all(|entry| *entry != primary) {
@@ -934,49 +1041,5 @@ impl UnitEntries {
             Self::PrimaryOnly => core::slice::from_ref(primary),
             Self::Multiple(entries) => entries,
         }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum CoveredRanges {
-    One(GuestRange),
-    Multiple(Box<[GuestRange]>),
-}
-
-impl CoveredRanges {
-    fn primary(primary: CompiledBlock) -> Self {
-        Self::One(GuestRange {
-            start: primary.guest_start,
-            end: primary.guest_end,
-        })
-    }
-
-    fn from_box(primary: CompiledBlock, ranges: Box<[GuestRange]>) -> Self {
-        match &*ranges {
-            [] => Self::primary(primary),
-            [range] => Self::One(*range),
-            _ => Self::Multiple(ranges),
-        }
-    }
-
-    fn from_slice(primary: CompiledBlock, ranges: &[GuestRange]) -> Self {
-        match ranges {
-            [] => Self::primary(primary),
-            [range] => Self::One(*range),
-            _ => Self::Multiple(ranges.to_vec().into_boxed_slice()),
-        }
-    }
-
-    fn as_slice(&self) -> &[GuestRange] {
-        match self {
-            Self::One(range) => core::slice::from_ref(range),
-            Self::Multiple(ranges) => ranges,
-        }
-    }
-}
-
-impl Default for CoveredRanges {
-    fn default() -> Self {
-        Self::One(GuestRange::default())
     }
 }

@@ -28,8 +28,10 @@ impl PageIndex {
     }
 
     fn unit_pages(unit: &CompiledUnit) -> impl Iterator<Item = u64> + '_ {
-        let ranges = unit.covered_ranges().iter().copied();
-        ranges.filter_map(Self::pages).flatten()
+        unit.covered_ranges()
+            .into_iter()
+            .filter_map(Self::pages)
+            .flatten()
     }
 
     fn insert(&mut self, unit: &CompiledUnit) {
@@ -198,7 +200,7 @@ impl CodeImage {
 
     pub(super) fn read(frontend: &dyn Frontend, unit: &CompiledUnit) -> Option<Self> {
         let mut ranges = Vec::with_capacity(unit.covered_ranges().len());
-        for range in unit.covered_ranges() {
+        for range in unit.covered_ranges().iter() {
             let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
             let mut bytes = vec![0; len];
             frontend.read_code(range.start, &mut bytes).ok()?;

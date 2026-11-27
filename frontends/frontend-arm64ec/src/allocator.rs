@@ -5,14 +5,17 @@ use core::ptr;
 
 use crate::ntdll;
 
+const HEAP_MIN_ALIGN: usize = 16;
+
 struct ProcessHeap;
 
 #[global_allocator]
 static ALLOCATOR: ProcessHeap = ProcessHeap;
 
-unsafe impl GlobalAlloc for ProcessHeap {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let header = size_of::<usize>();
+impl ProcessHeap {
+    #[inline]
+    unsafe fn alloc_overaligned(layout: Layout, zeroed: bool) -> *mut u8 {
+        let header = size_of::<*mut u8>();
         let align = layout.align().max(header);
         let Some(size) = layout
             .size()
@@ -22,38 +25,57 @@ unsafe impl GlobalAlloc for ProcessHeap {
         else {
             return ptr::null_mut();
         };
-        let raw = unsafe { ntdll::heap_alloc(size) }.cast::<u8>();
+        let raw = if zeroed {
+            unsafe { ntdll::heap_alloc_zeroed(size) }
+        } else {
+            unsafe { ntdll::heap_alloc(size) }
+        }
+        .cast::<u8>();
         if raw.is_null() {
             return raw;
         }
-        let start = unsafe { raw.add(header) };
-        let aligned = start.addr().next_multiple_of(align);
-        let result = ptr::with_exposed_provenance_mut::<u8>(aligned);
+        let result = raw.map_addr(|addr| (addr + header).next_multiple_of(align));
         unsafe {
-            result.sub(header).cast::<usize>().write(raw.addr());
+            result.sub(header).cast::<*mut u8>().write(raw);
         }
         result
     }
+}
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+unsafe impl GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.align() <= HEAP_MIN_ALIGN {
+            return unsafe { ntdll::heap_alloc(layout.size().max(1)) }.cast::<u8>();
+        }
+        unsafe { Self::alloc_overaligned(layout, false) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
-        let raw = unsafe { ptr.sub(size_of::<usize>()).cast::<usize>().read() };
-        unsafe { ntdll::heap_free(ptr::with_exposed_provenance_mut(raw)) }
+        if layout.align() <= HEAP_MIN_ALIGN {
+            unsafe { ntdll::heap_free(ptr.cast()) };
+            return;
+        }
+        let raw = unsafe { ptr.sub(size_of::<*mut u8>()).cast::<*mut u8>().read() };
+        unsafe { ntdll::heap_free(raw.cast()) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { self.alloc(layout) };
-        if !ptr.is_null() {
-            unsafe {
-                ptr.write_bytes(0, layout.size());
-            }
+        if layout.align() <= HEAP_MIN_ALIGN {
+            return unsafe { ntdll::heap_alloc_zeroed(layout.size().max(1)) }.cast::<u8>();
         }
-        ptr
+        unsafe { Self::alloc_overaligned(layout, true) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if layout.align() <= HEAP_MIN_ALIGN {
+            if ptr.is_null() {
+                return unsafe { ntdll::heap_alloc(new_size.max(1)) }.cast::<u8>();
+            }
+            return unsafe { ntdll::heap_realloc(ptr.cast(), new_size.max(1)) }.cast::<u8>();
+        }
         let Ok(next_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return ptr::null_mut();
         };

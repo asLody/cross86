@@ -13,6 +13,10 @@ use super::output::{
 };
 use super::selection::MachineInput;
 
+const MAX_POOLED_BYTES: usize = 128 * 1024;
+const MAX_POOLED_CODE_WORDS: usize = 65_536;
+const MAX_POOLED_VEC_DEPTH: usize = 4;
+
 macro_rules! pools {
     ($(($field:ident, $take:ident, $give:ident, $ty:ty)),* $(,)?) => {
         #[derive(Debug, Default)]
@@ -37,8 +41,16 @@ macro_rules! pools {
                 }
 
                 pub(super) fn $give(&self, mut buffer: Vec<$ty>) {
+                    let bytes = buffer.capacity().saturating_mul(core::mem::size_of::<$ty>());
+                    if bytes == 0 || bytes > MAX_POOLED_BYTES {
+                        return;
+                    }
+                    let mut pool = self.$field.borrow_mut();
+                    if pool.len() >= MAX_POOLED_VEC_DEPTH {
+                        return;
+                    }
                     buffer.clear();
-                    self.$field.borrow_mut().push(buffer);
+                    pool.push(buffer);
                 }
             )*
         }
@@ -103,7 +115,9 @@ impl BufferPool {
     }
 
     pub fn recycle_code(&self, code: Vec<u32>) {
-        *self.code.borrow_mut() = code;
+        if code.capacity() <= MAX_POOLED_CODE_WORDS {
+            *self.code.borrow_mut() = code;
+        }
     }
 
     pub(super) fn take_faults(&self) -> Vec<CompiledFault> {
@@ -151,27 +165,57 @@ impl BufferPool {
         mut recovery_immediates: Vec<RecoveryImmediate>,
         mut source_map_entries: Vec<u32>,
     ) {
-        if faults.capacity() != 0 {
+        if faults.capacity() != 0
+            && faults
+                .capacity()
+                .saturating_mul(core::mem::size_of::<CompiledFault>())
+                <= MAX_POOLED_BYTES
+        {
             faults.clear();
             *self.faults.borrow_mut() = faults;
         }
-        if statepoints.capacity() != 0 {
+        if statepoints.capacity() != 0
+            && statepoints
+                .capacity()
+                .saturating_mul(core::mem::size_of::<CompiledStatepoint>())
+                <= MAX_POOLED_BYTES
+        {
             statepoints.clear();
             *self.statepoints.borrow_mut() = statepoints;
         }
-        if recovery_values.capacity() != 0 {
+        if recovery_values.capacity() != 0
+            && recovery_values
+                .capacity()
+                .saturating_mul(core::mem::size_of::<CompiledRecoveryValue>())
+                <= MAX_POOLED_BYTES
+        {
             recovery_values.clear();
             *self.recovery_values.borrow_mut() = recovery_values;
         }
-        if flag_recipes.capacity() != 0 {
+        if flag_recipes.capacity() != 0
+            && flag_recipes
+                .capacity()
+                .saturating_mul(core::mem::size_of::<CompiledFlags>())
+                <= MAX_POOLED_BYTES
+        {
             flag_recipes.clear();
             *self.flag_recipes.borrow_mut() = flag_recipes;
         }
-        if recovery_immediates.capacity() != 0 {
+        if recovery_immediates.capacity() != 0
+            && recovery_immediates
+                .capacity()
+                .saturating_mul(core::mem::size_of::<RecoveryImmediate>())
+                <= MAX_POOLED_BYTES
+        {
             recovery_immediates.clear();
             *self.recovery_immediates.borrow_mut() = recovery_immediates;
         }
-        if source_map_entries.capacity() != 0 {
+        if source_map_entries.capacity() != 0
+            && source_map_entries
+                .capacity()
+                .saturating_mul(core::mem::size_of::<u32>())
+                <= MAX_POOLED_BYTES
+        {
             source_map_entries.clear();
             *self.source_map_entries.borrow_mut() = source_map_entries;
         }

@@ -13,6 +13,27 @@ const INTERIOR_REGION_SHIFT: u32 = 19;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct CoverRecord {
+    start: u64,
+    unit_guest_start: u64,
+    len: u32,
+    domain_id: u16,
+    _pad: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<CoverRecord>() == 24);
+
+impl CoverRecord {
+    #[inline]
+    const fn range(self) -> GuestRange {
+        GuestRange {
+            start: self.start,
+            end: self.start.wrapping_add(self.len as u64),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct LargeCoverRecord {
     range: GuestRange,
     domain: CacheDomain,
     unit_guest_start: u64,
@@ -27,20 +48,41 @@ struct InteriorRecord {
 
 #[derive(Debug, Default)]
 pub(super) struct CoverageIndex {
+    domains: Vec<CacheDomain>,
     pages: HashMap<u64, Vec<CoverRecord>>,
+    large: Vec<LargeCoverRecord>,
     interior_regions: HashMap<u64, Vec<InteriorRecord>>,
 }
 
 impl CoverageIndex {
     pub(super) fn clear(&mut self) {
         self.pages.clear();
+        self.large.clear();
         self.interior_regions.clear();
     }
 
-    fn intersecting_records(&self, range: GuestRange) -> impl Iterator<Item = &CoverRecord> {
-        // Released reservations can span gigabytes without any code. Walk the
-        // index instead of every page once the range has more pages than the
-        // index has entries, so the cost follows the code that is present.
+    #[inline]
+    fn find_domain_id(&self, domain: CacheDomain) -> Option<u16> {
+        self.domains
+            .iter()
+            .position(|&candidate| candidate == domain)
+            .and_then(|idx| u16::try_from(idx).ok())
+    }
+
+    #[inline]
+    fn intern_domain_id(&mut self, domain: CacheDomain) -> Option<u16> {
+        if let Some(id) = self.find_domain_id(domain) {
+            return Some(id);
+        }
+        let id = u16::try_from(self.domains.len()).ok()?;
+        self.domains.push(domain);
+        Some(id)
+    }
+
+    fn intersecting_compact_records(
+        &self,
+        range: GuestRange,
+    ) -> impl Iterator<Item = &CoverRecord> {
         let pages = covered_indices::<COVER_PAGE_SHIFT>(range);
         let (by_page, by_entry) = if pages.end - pages.start > self.pages.len() as u64 {
             let entries = self
@@ -57,28 +99,41 @@ impl CoverageIndex {
             .flatten()
             .chain(by_entry.into_iter().flatten())
             .flatten()
-            .filter(move |record| record.range.intersects(range.start, range.end))
+            .filter(move |record| record.range().intersects(range.start, range.end))
     }
 
     pub(super) fn intersects_range(&self, range: GuestRange) -> bool {
-        self.intersecting_records(range).next().is_some()
+        self.intersecting_compact_records(range).next().is_some()
+            || self
+                .large
+                .iter()
+                .any(|record| record.range.intersects(range.start, range.end))
     }
 
     pub(super) fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {
         let mut keys = Vec::new();
         for range in ranges {
-            keys.extend(self.intersecting_records(*range).map(|record| CacheKey {
-                guest_rip: record.unit_guest_start,
-                domain: record.domain,
-            }));
+            keys.extend(
+                self.intersecting_compact_records(*range)
+                    .map(|record| CacheKey {
+                        guest_rip: record.unit_guest_start,
+                        domain: self.domains[usize::from(record.domain_id)],
+                    }),
+            );
+            for record in &self.large {
+                if record.range.intersects(range.start, range.end) {
+                    keys.push(CacheKey {
+                        guest_rip: record.unit_guest_start,
+                        domain: record.domain,
+                    });
+                }
+            }
         }
         keys.sort_unstable();
         keys.dedup();
         keys
     }
 
-    /// Classifies a miss and reports whether its large executable region has
-    /// accumulated enough independent interior pages for a smaller budget.
     #[must_use]
     pub(super) fn entry_compile_profile<const ROOT_LIMIT: usize, const PAGE_LIMIT: usize>(
         &self,
@@ -111,22 +166,45 @@ impl CoverageIndex {
         {
             return (EntryCompilePressure::None, true);
         }
-        if self.pages.is_empty() {
-            return (EntryCompilePressure::None, false);
-        }
-        let Some(records) = self.pages.get(&page) else {
-            return (EntryCompilePressure::None, false);
-        };
         let mut roots = [0_u64; ROOT_LIMIT];
         let mut root_count = 0;
-        for record in records {
+        let mut fragmented = false;
+        if let Some(domain_id) = self.find_domain_id(domain)
+            && let Some(records) = self.pages.get(&page)
+        {
+            for record in records {
+                if record.domain_id != domain_id {
+                    continue;
+                }
+                if record.range().contains(guest_rip) {
+                    return (EntryCompilePressure::Overlap, false);
+                }
+                if fragmented
+                    || cover_page(record.unit_guest_start) != page
+                    || roots[..root_count].contains(&record.unit_guest_start)
+                {
+                    continue;
+                }
+                roots[root_count] = record.unit_guest_start;
+                root_count += 1;
+                if root_count == ROOT_LIMIT {
+                    if self.large.is_empty() {
+                        return (EntryCompilePressure::Fragmented, false);
+                    }
+                    fragmented = true;
+                }
+            }
+        }
+        for record in &self.large {
             if record.domain != domain {
                 continue;
             }
             if record.range.contains(guest_rip) {
                 return (EntryCompilePressure::Overlap, false);
             }
-            if cover_page(record.unit_guest_start) != page
+            if fragmented
+                || !covered_indices::<COVER_PAGE_SHIFT>(record.range).contains(&page)
+                || cover_page(record.unit_guest_start) != page
                 || roots[..root_count].contains(&record.unit_guest_start)
             {
                 continue;
@@ -134,8 +212,11 @@ impl CoverageIndex {
             roots[root_count] = record.unit_guest_start;
             root_count += 1;
             if root_count == ROOT_LIMIT {
-                return (EntryCompilePressure::Fragmented, false);
+                fragmented = true;
             }
+        }
+        if fragmented {
+            return (EntryCompilePressure::Fragmented, false);
         }
         (EntryCompilePressure::None, false)
     }
@@ -168,8 +249,15 @@ impl CoverageIndex {
         domain: CacheDomain,
         guest_rip: u64,
     ) -> Option<u64> {
-        let records = self.pages.get(&cover_page(guest_rip))?;
-        records
+        if let Some(domain_id) = self.find_domain_id(domain)
+            && let Some(records) = self.pages.get(&cover_page(guest_rip))
+            && let Some(record) = records
+                .iter()
+                .find(|record| record.domain_id == domain_id && record.range().contains(guest_rip))
+        {
+            return Some(record.unit_guest_start);
+        }
+        self.large
             .iter()
             .find(|record| record.domain == domain && record.range.contains(guest_rip))
             .map(|record| record.unit_guest_start)
@@ -181,14 +269,33 @@ impl CoverageIndex {
         unit: &CompiledUnit,
     ) {
         let unit_guest_start = unit.guest_start();
-        for range in unit.covered_ranges() {
-            let record = CoverRecord {
-                range: *range,
-                domain,
-                unit_guest_start,
-            };
-            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
-                self.pages.entry(page).or_default().push(record);
+        let domain_id = self.intern_domain_id(domain);
+        for range in unit.covered_ranges().iter().copied() {
+            if range.is_empty() {
+                continue;
+            }
+            if let Some(domain_id) = domain_id
+                && let Some(len) = range
+                    .end
+                    .checked_sub(range.start)
+                    .and_then(|d| u32::try_from(d).ok())
+            {
+                let record = CoverRecord {
+                    start: range.start,
+                    unit_guest_start,
+                    len,
+                    domain_id,
+                    _pad: 0,
+                };
+                for page in covered_indices::<COVER_PAGE_SHIFT>(range) {
+                    self.pages.entry(page).or_default().push(record);
+                }
+            } else {
+                self.large.push(LargeCoverRecord {
+                    range,
+                    domain,
+                    unit_guest_start,
+                });
             }
         }
     }
@@ -199,18 +306,35 @@ impl CoverageIndex {
         unit: &CompiledUnit,
     ) {
         let unit_guest_start = unit.guest_start();
-        for range in unit.covered_ranges() {
-            for page in covered_indices::<COVER_PAGE_SHIFT>(*range) {
-                let hashbrown::hash_map::Entry::Occupied(mut entry) = self.pages.entry(page) else {
-                    continue;
-                };
-                let records = entry.get_mut();
-                records.retain(|record| {
+        let domain_id = self.find_domain_id(domain);
+        for range in unit.covered_ranges().iter().copied() {
+            if range.is_empty() {
+                continue;
+            }
+            if let Some(domain_id) = domain_id
+                && range
+                    .end
+                    .checked_sub(range.start)
+                    .and_then(|d| u32::try_from(d).ok())
+                    .is_some()
+            {
+                for page in covered_indices::<COVER_PAGE_SHIFT>(range) {
+                    let hashbrown::hash_map::Entry::Occupied(mut entry) = self.pages.entry(page)
+                    else {
+                        continue;
+                    };
+                    let records = entry.get_mut();
+                    records.retain(|record| {
+                        record.domain_id != domain_id || record.unit_guest_start != unit_guest_start
+                    });
+                    if records.is_empty() {
+                        entry.remove();
+                    }
+                }
+            } else {
+                self.large.retain(|record| {
                     record.domain != domain || record.unit_guest_start != unit_guest_start
                 });
-                if records.is_empty() {
-                    entry.remove();
-                }
             }
         }
     }

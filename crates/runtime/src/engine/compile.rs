@@ -1033,7 +1033,7 @@ where
                         tracker.register_block(
                             &self.frontend,
                             primary_entry_addr,
-                            unit.covered_ranges(),
+                            &*unit.covered_ranges(),
                         );
                     }
                 },
@@ -1170,7 +1170,7 @@ where
                     tracker.register_block(
                         &self.frontend,
                         primary_block.entry_addr(),
-                        unit.covered_ranges(),
+                        &*unit.covered_ranges(),
                     );
                 }
             },

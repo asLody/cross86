@@ -1,14 +1,14 @@
 use alloc::collections::VecDeque;
 use hashbrown::HashMap;
 
-use super::{CacheKey, UnitRecord};
+use super::{CompactCacheKey, UnitRecord};
 
 const COMPACT_MIN: usize = 4096;
 
 #[derive(Debug, Default)]
 pub(super) struct UnitOrder {
     next_publication: u64,
-    entries: VecDeque<(CacheKey, u64)>,
+    entries: VecDeque<(CompactCacheKey, u64)>,
 }
 
 impl UnitOrder {
@@ -20,9 +20,9 @@ impl UnitOrder {
 
     pub(super) fn record(
         &mut self,
-        key: CacheKey,
+        key: CompactCacheKey,
         publication: u64,
-        units: &HashMap<CacheKey, UnitRecord>,
+        units: &HashMap<CompactCacheKey, UnitRecord>,
     ) {
         self.entries.push_back((key, publication));
         if self.entries.len() >= COMPACT_MIN && self.entries.len() > units.len().saturating_mul(2) {
@@ -33,8 +33,8 @@ impl UnitOrder {
 
     pub(super) fn pop_current(
         &mut self,
-        units: &HashMap<CacheKey, UnitRecord>,
-    ) -> Option<CacheKey> {
+        units: &HashMap<CompactCacheKey, UnitRecord>,
+    ) -> Option<CompactCacheKey> {
         while let Some((key, publication)) = self.entries.pop_front() {
             if Self::is_current(units, key, publication) {
                 return Some(key);
@@ -43,7 +43,11 @@ impl UnitOrder {
         None
     }
 
-    fn is_current(units: &HashMap<CacheKey, UnitRecord>, key: CacheKey, publication: u64) -> bool {
+    fn is_current(
+        units: &HashMap<CompactCacheKey, UnitRecord>,
+        key: CompactCacheKey,
+        publication: u64,
+    ) -> bool {
         units
             .get(&key)
             .is_some_and(|record| record.publication == publication)
@@ -65,7 +69,7 @@ mod tests {
     use crate::block::{CompiledBlock, CompiledUnit, HostBlockId};
     use core::num::NonZeroU64;
 
-    fn record(key: CacheKey, publication: u64) -> UnitRecord {
+    fn record(key: CompactCacheKey, publication: u64) -> UnitRecord {
         let host = HostBlockId::new(NonZeroU64::MIN);
         let block = CompiledBlock {
             guest_start: key.guest_rip,
@@ -90,8 +94,8 @@ mod tests {
 
     #[test]
     fn compaction_keeps_live_publications_in_order() {
-        let first = CacheKey::default();
-        let second = CacheKey {
+        let first = CompactCacheKey::default();
+        let second = CompactCacheKey {
             guest_rip: 1,
             ..first
         };
@@ -114,7 +118,7 @@ mod tests {
 
     #[test]
     fn removed_records_are_skipped_and_clear_keeps_sequence() {
-        let key = CacheKey::default();
+        let key = CompactCacheKey::default();
         let mut order = UnitOrder::default();
         let mut units = HashMap::new();
         let publication = order.next_publication();

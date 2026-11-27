@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use runtime::code::CodeHeapPlatform;
 use runtime::sync::{SpinMutex, SpinMutexGuard};
 
-const COMPILATION_BUFFER_COUNT: usize = 16;
+const COMPILATION_BUFFER_COUNT: usize = 8;
 
 #[derive(Debug, Default)]
 pub(crate) struct CompilationBuffers {

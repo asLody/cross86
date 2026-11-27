@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::num::NonZeroU64;
 
 use hashbrown::{HashMap, HashSet};
@@ -9,6 +9,20 @@ use runtime::code::{
 };
 use runtime::execution::{ExitTag, LinkExit};
 use runtime::sync::ParkingMutex;
+
+const OVERFLOW_DELTA: i32 = i32::MIN;
+const INLINE_EMPTY: u32 = u32::MAX;
+const SMALL_SET_MAX: usize = 24;
+
+#[inline]
+fn encode_delta(base: u64, value: u64) -> Option<i32> {
+    let delta = value.wrapping_sub(base) as i64;
+    if delta > i64::from(OVERFLOW_DELTA) && delta <= i64::from(i32::MAX) {
+        Some(delta as i32)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingLink {
@@ -22,19 +36,48 @@ pub(crate) struct PendingLink {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct LinkSite {
-    veneer_addr: HostAddr,
-    fallback_word: u32,
     target_rip: u64,
-    exit_rip: u64,
-    exit_tag: ExitTag,
     linked_target: Option<NonZeroU64>,
+    fallback_word: u32,
+    veneer_delta: i32,
+    exit_delta: i32,
+    exit_tag: ExitTag,
     retired: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<LinkSite>() == 32);
 
 impl LinkSite {
     #[inline]
     fn target(self) -> Option<HostAddr> {
         self.linked_target.map(|target| HostAddr::new(target.get()))
+    }
+
+    #[inline]
+    fn veneer_addr(self, site_addr: HostAddr, overflow: &HashMap<HostAddr, HostAddr>) -> HostAddr {
+        if self.veneer_delta == OVERFLOW_DELTA {
+            *overflow
+                .get(&site_addr)
+                .unwrap_or_else(|| unreachable!("missing veneer overflow entry"))
+        } else {
+            HostAddr::new(
+                site_addr
+                    .get()
+                    .wrapping_add(i64::from(self.veneer_delta) as u64),
+            )
+        }
+    }
+
+    #[inline]
+    fn exit_rip(self, site_addr: HostAddr, overflow: &HashMap<HostAddr, u64>) -> u64 {
+        if self.exit_delta == OVERFLOW_DELTA {
+            *overflow
+                .get(&site_addr)
+                .unwrap_or_else(|| unreachable!("missing exit overflow entry"))
+        } else {
+            self.target_rip
+                .wrapping_add(i64::from(self.exit_delta) as u64)
+        }
     }
 
     #[inline]
@@ -56,34 +99,70 @@ struct LinkTable {
     sites: HashMap<HostAddr, LinkSite>,
     outgoing: HashMap<HostAddr, LinkAddresses>,
     incoming: HashMap<HostAddr, LinkSources>,
-    incoming_pages: HashMap<usize, HashSet<HostAddr>>,
+    incoming_pages: HashMap<usize, LinkSources>,
+    veneer_overflow: HashMap<HostAddr, HostAddr>,
+    exit_overflow: HashMap<HostAddr, u64>,
 }
 
 #[derive(Clone, Debug)]
 enum LinkAddresses {
-    One(HostAddr),
-    Multiple(Vec<HostAddr>),
+    Inline([u32; 4]),
+    Offsets(Box<[u32]>),
+    Full(Box<[HostAddr]>),
 }
 
+const _: () = assert!(core::mem::size_of::<LinkAddresses>() == 24);
+
 impl LinkAddresses {
-    fn push(addresses: &mut Option<Self>, address: HostAddr) {
-        match addresses {
-            None => *addresses = Some(Self::One(address)),
-            Some(Self::One(first)) => {
-                let first = *first;
-                let mut multiple = Vec::with_capacity(2);
-                multiple.push(first);
-                multiple.push(address);
-                *addresses = Some(Self::Multiple(multiple));
+    fn from_addrs(block: HostAddr, addrs: &[HostAddr]) -> Option<Self> {
+        if addrs.is_empty() {
+            return None;
+        }
+        let all_u32 = addrs.iter().all(|addr| {
+            addr.get()
+                .checked_sub(block.get())
+                .and_then(|d| u32::try_from(d).ok())
+                .is_some_and(|d| d != INLINE_EMPTY)
+        });
+        if all_u32 {
+            if addrs.len() <= 4 {
+                let mut slots = [INLINE_EMPTY; 4];
+                for (slot, addr) in slots.iter_mut().zip(addrs.iter()) {
+                    *slot = (addr.get() - block.get()) as u32;
+                }
+                Some(Self::Inline(slots))
+            } else {
+                let offsets: Vec<u32> = addrs
+                    .iter()
+                    .map(|addr| (addr.get() - block.get()) as u32)
+                    .collect();
+                Some(Self::Offsets(offsets.into_boxed_slice()))
             }
-            Some(Self::Multiple(multiple)) => multiple.push(address),
+        } else {
+            Some(Self::Full(addrs.to_vec().into_boxed_slice()))
         }
     }
 
-    fn for_each(self, mut apply: impl FnMut(HostAddr)) {
+    fn for_each(&self, block: HostAddr, mut apply: impl FnMut(HostAddr)) {
         match self {
-            Self::One(address) => apply(address),
-            Self::Multiple(addresses) => addresses.into_iter().for_each(apply),
+            Self::Inline(slots) => {
+                for &delta in slots {
+                    if delta == INLINE_EMPTY {
+                        break;
+                    }
+                    apply(HostAddr::new(block.get() + u64::from(delta)));
+                }
+            }
+            Self::Offsets(offsets) => {
+                for &delta in offsets.iter() {
+                    apply(HostAddr::new(block.get() + u64::from(delta)));
+                }
+            }
+            Self::Full(addresses) => {
+                for &addr in addresses.iter() {
+                    apply(addr);
+                }
+            }
         }
     }
 }
@@ -91,8 +170,11 @@ impl LinkAddresses {
 #[derive(Debug)]
 enum LinkSources {
     One(HostAddr),
-    Multiple(HashSet<HostAddr>),
+    Small(Vec<HostAddr>),
+    Large(Box<HashSet<HostAddr>>),
 }
+
+const _: () = assert!(core::mem::size_of::<LinkSources>() == 24);
 
 impl LinkSources {
     fn insert(&mut self, site: HostAddr) {
@@ -100,13 +182,30 @@ impl LinkSources {
             Self::One(first) if *first == site => {}
             Self::One(first) => {
                 let first = *first;
-                let mut multiple = HashSet::with_capacity(2);
-                multiple.insert(first);
-                multiple.insert(site);
-                *self = Self::Multiple(multiple);
+                let mut small = Vec::with_capacity(2);
+                if first < site {
+                    small.push(first);
+                    small.push(site);
+                } else {
+                    small.push(site);
+                    small.push(first);
+                }
+                *self = Self::Small(small);
             }
-            Self::Multiple(multiple) => {
-                multiple.insert(site);
+            Self::Small(small) => {
+                if let Err(pos) = small.binary_search(&site) {
+                    if small.len() < SMALL_SET_MAX {
+                        small.insert(pos, site);
+                    } else {
+                        let mut large = HashSet::with_capacity(small.len() + 1);
+                        large.extend(small.iter().copied());
+                        large.insert(site);
+                        *self = Self::Large(Box::new(large));
+                    }
+                }
+            }
+            Self::Large(large) => {
+                large.insert(site);
             }
         }
     }
@@ -114,17 +213,27 @@ impl LinkSources {
     fn remove(&mut self, site: HostAddr) -> bool {
         match self {
             Self::One(first) => *first == site,
-            Self::Multiple(multiple) => {
-                multiple.remove(&site);
-                if multiple.len() == 1 {
-                    let remaining = *multiple
+            Self::Small(small) => {
+                if let Ok(pos) = small.binary_search(&site) {
+                    small.remove(pos);
+                }
+                if small.len() == 1 {
+                    *self = Self::One(small[0]);
+                    return false;
+                }
+                small.is_empty()
+            }
+            Self::Large(large) => {
+                large.remove(&site);
+                if large.len() == 1 {
+                    let remaining = *large
                         .iter()
                         .next()
                         .unwrap_or_else(|| unreachable!("one source remains"));
                     *self = Self::One(remaining);
                     return false;
                 }
-                multiple.is_empty()
+                large.is_empty()
             }
         }
     }
@@ -133,16 +242,86 @@ impl LinkSources {
     fn len(&self) -> usize {
         match self {
             Self::One(_) => 1,
-            Self::Multiple(multiple) => multiple.len(),
+            Self::Small(small) => small.len(),
+            Self::Large(large) => large.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, addr: &HostAddr) -> bool {
+        match self {
+            Self::One(first) => first == addr,
+            Self::Small(small) => small.binary_search(addr).is_ok(),
+            Self::Large(large) => large.contains(addr),
+        }
+    }
+
+    fn extend_in_range(&self, start: HostAddr, end: HostAddr, out: &mut Vec<HostAddr>) {
+        match self {
+            Self::One(addr) => {
+                if *addr >= start && *addr < end {
+                    out.push(*addr);
+                }
+            }
+            Self::Small(small) => {
+                let first = small.partition_point(|addr| *addr < start);
+                for &addr in &small[first..] {
+                    if addr >= end {
+                        break;
+                    }
+                    out.push(addr);
+                }
+            }
+            Self::Large(large) => {
+                out.extend(
+                    large
+                        .iter()
+                        .copied()
+                        .filter(|addr| *addr >= start && *addr < end),
+                );
+            }
         }
     }
 
     fn for_each(self, mut apply: impl FnMut(HostAddr)) {
         match self {
             Self::One(site) => apply(site),
-            Self::Multiple(sites) => sites.into_iter().for_each(apply),
+            Self::Small(sites) => sites.into_iter().for_each(apply),
+            Self::Large(sites) => sites.into_iter().for_each(apply),
         }
     }
+}
+
+fn unlink_from(
+    incoming: &mut HashMap<HostAddr, LinkSources>,
+    incoming_pages: &mut HashMap<usize, LinkSources>,
+    site: HostAddr,
+    target: HostAddr,
+    page_size: usize,
+) {
+    let remove_target = incoming
+        .get_mut(&target)
+        .is_some_and(|sites| sites.remove(site));
+    if remove_target {
+        let _ = remove_target_from(incoming, incoming_pages, target, page_size);
+    }
+}
+
+fn remove_target_from(
+    incoming: &mut HashMap<HostAddr, LinkSources>,
+    incoming_pages: &mut HashMap<usize, LinkSources>,
+    target: HostAddr,
+    page_size: usize,
+) -> Option<LinkSources> {
+    let sources = incoming.remove(&target)?;
+    let page = target.get() as usize / page_size;
+    let remove_page = incoming_pages
+        .get_mut(&page)
+        .is_some_and(|targets| targets.remove(target));
+    if remove_page {
+        incoming_pages.remove(&page);
+    }
+    Some(sources)
 }
 
 impl LinkTable {
@@ -157,34 +336,35 @@ impl LinkTable {
             }
         }
         if new_target {
-            self.incoming_pages
-                .entry(target.get() as usize / page_size)
-                .or_default()
-                .insert(target);
+            let page = target.get() as usize / page_size;
+            match self.incoming_pages.entry(page) {
+                hashbrown::hash_map::Entry::Occupied(mut targets) => {
+                    targets.get_mut().insert(target);
+                }
+                hashbrown::hash_map::Entry::Vacant(targets) => {
+                    targets.insert(LinkSources::One(target));
+                }
+            }
         }
     }
 
     fn remove_target(&mut self, target: HostAddr, page_size: usize) -> Option<LinkSources> {
-        let incoming = self.incoming.remove(&target)?;
-        let page = target.get() as usize / page_size;
-        let remove_page = self.incoming_pages.get_mut(&page).is_some_and(|targets| {
-            targets.remove(&target);
-            targets.is_empty()
-        });
-        if remove_page {
-            self.incoming_pages.remove(&page);
-        }
-        Some(incoming)
+        remove_target_from(
+            &mut self.incoming,
+            &mut self.incoming_pages,
+            target,
+            page_size,
+        )
     }
 
     fn unlink(&mut self, site: HostAddr, target: HostAddr, page_size: usize) {
-        let remove_target = self
-            .incoming
-            .get_mut(&target)
-            .is_some_and(|sites| sites.remove(site));
-        if remove_target {
-            let _ = self.remove_target(target, page_size);
-        }
+        unlink_from(
+            &mut self.incoming,
+            &mut self.incoming_pages,
+            site,
+            target,
+            page_size,
+        );
     }
 }
 
@@ -203,8 +383,11 @@ impl LinkIndex {
 
         let mut table = self.table.lock();
         let block = HostAddr::new(layout.hot_base.get());
-        let mut outgoing = None;
-        table.sites.reserve(pending.len());
+        let mut stack_addrs = [HostAddr::new(0); 8];
+        let mut stack_len = 0_usize;
+        let mut heap_addrs = Vec::new();
+        let pending_count = pending.len();
+        table.sites.reserve(pending_count);
         for pending in pending {
             let Some(site_addr) = layout.logical_to_pc(pending.site_offset) else {
                 continue;
@@ -225,15 +408,32 @@ impl LinkIndex {
             } else {
                 pending.fallback_word
             };
+            let site_key = HostAddr::new(site_addr);
+            let veneer_delta = match encode_delta(site_addr, veneer_addr) {
+                Some(delta) => delta,
+                None => {
+                    table
+                        .veneer_overflow
+                        .insert(site_key, HostAddr::new(veneer_addr));
+                    OVERFLOW_DELTA
+                }
+            };
+            let exit_delta = match encode_delta(pending.target_rip, pending.exit_rip) {
+                Some(delta) => delta,
+                None => {
+                    table.exit_overflow.insert(site_key, pending.exit_rip);
+                    OVERFLOW_DELTA
+                }
+            };
             let previous = table.sites.insert(
-                HostAddr::new(site_addr),
+                site_key,
                 LinkSite {
-                    veneer_addr: HostAddr::new(veneer_addr),
-                    fallback_word,
                     target_rip: pending.target_rip,
-                    exit_rip: pending.exit_rip,
-                    exit_tag: pending.exit_tag,
                     linked_target: None,
+                    fallback_word,
+                    veneer_delta,
+                    exit_delta,
+                    exit_tag: pending.exit_tag,
                     retired: false,
                 },
             );
@@ -241,9 +441,23 @@ impl LinkIndex {
                 previous.is_none(),
                 "published code addresses must be unique"
             );
-            LinkAddresses::push(&mut outgoing, HostAddr::new(site_addr));
+            if heap_addrs.is_empty() && stack_len < stack_addrs.len() {
+                stack_addrs[stack_len] = site_key;
+                stack_len += 1;
+            } else {
+                if heap_addrs.is_empty() {
+                    heap_addrs.reserve(pending_count);
+                    heap_addrs.extend_from_slice(&stack_addrs[..stack_len]);
+                }
+                heap_addrs.push(site_key);
+            }
         }
-        if let Some(outgoing) = outgoing {
+        let collected = if heap_addrs.is_empty() {
+            &stack_addrs[..stack_len]
+        } else {
+            heap_addrs.as_slice()
+        };
+        if let Some(outgoing) = LinkAddresses::from_addrs(block, collected) {
             let previous = table.outgoing.insert(block, outgoing);
             debug_assert!(previous.is_none(), "published blocks must be unique");
         }
@@ -251,10 +465,11 @@ impl LinkIndex {
 
     pub(crate) fn exit(&self, site_addr: u64) -> Option<LinkExit> {
         let table = self.table.lock();
-        let site = table.sites.get(&HostAddr::new(site_addr))?;
+        let site_key = HostAddr::new(site_addr);
+        let site = table.sites.get(&site_key)?;
         Some(LinkExit {
             target_rip: site.target_rip,
-            exit_rip: site.exit_rip,
+            exit_rip: site.exit_rip(site_key, &table.exit_overflow),
             exit_tag: site.exit_tag,
         })
     }
@@ -279,10 +494,11 @@ impl LinkIndex {
         };
         let target = HostAddr::new(target);
         let call = site.exit_tag == ExitTag::Call;
+        let veneer_addr = site.veneer_addr(site_addr, &table.veneer_overflow);
         let (word, via_veneer) = match direct_branch(site_addr, target, call) {
             Some(word) => (word, false),
             None => {
-                let Some(word) = direct_branch(site_addr, site.veneer_addr, call) else {
+                let Some(word) = direct_branch(site_addr, veneer_addr, call) else {
                     return false;
                 };
                 (word, true)
@@ -298,7 +514,7 @@ impl LinkIndex {
             patch_code_word(&self.platform, site_addr, site.fallback_word);
         }
         if via_veneer {
-            let Some(target_addr) = site.veneer_addr.get().checked_add(8) else {
+            let Some(target_addr) = veneer_addr.get().checked_add(8) else {
                 return false;
             };
             patch_code_u64(&self.platform, HostAddr::new(target_addr), target.get());
@@ -322,20 +538,29 @@ impl LinkIndex {
         let mut table = self.table.lock();
         let mut patches = alloc::vec::Vec::new();
 
-        if let Some(outgoing) = table.outgoing.get(&start).cloned() {
-            outgoing.for_each(|site_addr| {
-                if let Some(target) = table.sites.get(&site_addr).and_then(|site| site.target()) {
-                    table.unlink(site_addr, target, page_size);
-                }
-                if let Some(site) = table.sites.get_mut(&site_addr) {
-                    site.linked_target = None;
-                    site.retired = true;
-                    patches.push(CodePatchWord {
-                        addr: site_addr,
-                        word: site.fallback_word,
-                    });
-                }
-            });
+        {
+            let LinkTable {
+                sites,
+                outgoing,
+                incoming,
+                incoming_pages,
+                ..
+            } = &mut *table;
+            if let Some(outgoing) = outgoing.get(&start) {
+                outgoing.for_each(start, |site_addr| {
+                    if let Some(target) = sites.get(&site_addr).and_then(|site| site.target()) {
+                        unlink_from(incoming, incoming_pages, site_addr, target, page_size);
+                    }
+                    if let Some(site) = sites.get_mut(&site_addr) {
+                        site.linked_target = None;
+                        site.retired = true;
+                        patches.push(CodePatchWord {
+                            addr: site_addr,
+                            word: site.fallback_word,
+                        });
+                    }
+                });
+            }
         }
 
         let mut targets = alloc::vec::Vec::new();
@@ -349,12 +574,7 @@ impl LinkIndex {
             let last_page = range_end.saturating_sub(1) as usize / page_size;
             for page in first_page..=last_page {
                 if let Some(page_targets) = table.incoming_pages.get(&page) {
-                    targets.extend(
-                        page_targets
-                            .iter()
-                            .copied()
-                            .filter(|target| *target >= r_start && *target < r_end),
-                    );
+                    page_targets.extend_in_range(r_start, r_end, &mut targets);
                 }
             }
         }
@@ -383,11 +603,14 @@ impl LinkIndex {
     pub(crate) fn reactivate(&self, block: CompiledBlock) {
         let start = HostAddr::new(block.code_start.get().get());
         let mut table = self.table.lock();
-        let Some(outgoing) = table.outgoing.get(&start).cloned() else {
+        let LinkTable {
+            sites, outgoing, ..
+        } = &mut *table;
+        let Some(outgoing) = outgoing.get(&start) else {
             return;
         };
-        outgoing.for_each(|site_addr| {
-            if let Some(site) = table.sites.get_mut(&site_addr) {
+        outgoing.for_each(start, |site_addr| {
+            if let Some(site) = sites.get_mut(&site_addr) {
                 debug_assert!(site.linked_target.is_none());
                 site.retired = false;
             }
@@ -700,8 +923,7 @@ mod tests {
         let inner_branch = inner_caller[0];
 
         let outer_start = HostBlockId::new(
-            NonZeroU64::new(slab_base)
-                .unwrap_or_else(|| unreachable!("stack address is nonzero")),
+            NonZeroU64::new(slab_base).unwrap_or_else(|| unreachable!("stack address is nonzero")),
         );
         index.invalidate(CompiledBlock {
             code_start: outer_start,
@@ -809,5 +1031,46 @@ mod tests {
             u64::from(source.0[6]) | (u64::from(source.0[7]) << 32),
             target
         );
+    }
+
+    #[test]
+    fn compact_link_overflow_and_small_to_large_sources_round_trip() {
+        let fallback = aarch64_asm::enc::b(1);
+        let mut source = [fallback; 12];
+        let source_addr = source.as_mut_ptr() as u64;
+        let index = LinkIndex::new(platform());
+        let pending: Vec<PendingLink> = (0..6_u32)
+            .map(|i| PendingLink {
+                site_offset: i * 4,
+                veneer_offset: 32,
+                fallback_word: fallback,
+                target_rip: 0x0000_0001_0000_0000 + u64::from(i),
+                exit_rip: 0x0000_0005_0000_0000 + u64::from(i) * 8,
+                exit_tag: ExitTag::Branch,
+            })
+            .collect();
+        index.publish(test_layout(source_addr, 48), &pending);
+        for (i, p) in pending.iter().enumerate() {
+            assert_eq!(
+                index.exit(source_addr + (i as u64) * 4),
+                Some(LinkExit {
+                    target_rip: p.target_rip,
+                    exit_rip: p.exit_rip,
+                    exit_tag: p.exit_tag,
+                })
+            );
+        }
+
+        let mut sources = LinkSources::One(HostAddr::new(0x1000));
+        for i in 1..=30_u64 {
+            sources.insert(HostAddr::new(0x1000 + i * 4));
+        }
+        assert_eq!(sources.len(), 31);
+        assert!(matches!(sources, LinkSources::Large(_)));
+        for i in 1..=30_u64 {
+            assert!(!sources.remove(HostAddr::new(0x1000 + i * 4)));
+        }
+        assert!(matches!(sources, LinkSources::One(addr) if addr == HostAddr::new(0x1000)));
+        assert!(sources.remove(HostAddr::new(0x1000)));
     }
 }

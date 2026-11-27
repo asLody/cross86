@@ -1867,9 +1867,24 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(test))]
+const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+
+#[cfg(not(test))]
 pub unsafe fn heap_alloc(size: usize) -> *mut c_void {
     let _callback = translator_memory_guard();
     unsafe { RtlAllocateHeap(process_heap(), 0, size) }
+}
+
+#[cfg(not(test))]
+pub unsafe fn heap_alloc_zeroed(size: usize) -> *mut c_void {
+    let _callback = translator_memory_guard();
+    unsafe { RtlAllocateHeap(process_heap(), HEAP_ZERO_MEMORY, size) }
+}
+
+#[cfg(not(test))]
+pub unsafe fn heap_realloc(memory: *mut c_void, size: usize) -> *mut c_void {
+    let _callback = translator_memory_guard();
+    unsafe { RtlReAllocateHeap(process_heap(), 0, memory, size) }
 }
 
 #[cfg(not(test))]
@@ -2118,6 +2133,13 @@ unsafe extern "system" {
     ) -> *mut c_void;
     #[cfg(not(test))]
     fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
+    #[cfg(not(test))]
+    fn RtlReAllocateHeap(
+        heap: *mut c_void,
+        flags: u32,
+        memory: *mut c_void,
+        size: usize,
+    ) -> *mut c_void;
     #[cfg(not(test))]
     fn RtlFreeHeap(heap: *mut c_void, flags: u32, memory: *mut c_void) -> u8;
     #[cfg(not(test))]

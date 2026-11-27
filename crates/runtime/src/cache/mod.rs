@@ -1,7 +1,11 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::cell::UnsafeCell;
+use core::num::NonZeroU64;
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
+};
 
 #[cfg(test)]
 extern crate std;
@@ -10,7 +14,7 @@ use hashbrown::HashMap;
 use spin::RwLock;
 
 use crate::backend::{CacheDomain, ExecutableRange};
-use crate::block::{CompiledBlock, CompiledUnit, EntryQuality, GuestRange};
+use crate::block::{CompiledBlock, CompiledUnit, EntryQuality, GuestRange, HostBlockId};
 use crate::sync::{ParkingMutex, ParkingMutexGuard, SpinMutex};
 
 mod coverage;
@@ -33,7 +37,7 @@ const DIRECT_LINK_PAGE_MAX_SPAN: u64 = 4;
 const DIRECT_LINK_TIERS: [(usize, usize, usize, usize); 4] = [
     (256, 1024, 2048, 24_576),
     (1024, 16_384, 32_768, 131_072),
-    (2048, 131_072, 262_144, 524_288),
+    (2048, 131_072, 262_144, 1_048_576),
     (4096, 524_288, 1_048_576, usize::MAX),
 ];
 
@@ -455,22 +459,189 @@ impl UnitRecord {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
+pub(super) struct CompactCacheKey {
+    pub(super) guest_rip: u64,
+    pub(super) domain_id: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CompactCacheKey>() == 16);
+
+#[derive(Debug)]
+struct DomainTable {
+    first_ready: AtomicBool,
+    first: UnsafeCell<CacheDomain>,
+    all: RwLock<Vec<CacheDomain>>,
+}
+
+unsafe impl Send for DomainTable {}
+unsafe impl Sync for DomainTable {}
+
+impl Default for DomainTable {
+    fn default() -> Self {
+        Self {
+            first_ready: AtomicBool::new(false),
+            first: UnsafeCell::new(CacheDomain::default()),
+            all: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+impl DomainTable {
+    #[inline]
+    fn lookup(&self, domain: CacheDomain) -> Option<u32> {
+        if self.first_ready.load(AtomicOrdering::Acquire) {
+            if unsafe { *self.first.get() } == domain {
+                return Some(0);
+            }
+        }
+        let all = self.all.read();
+        all.iter()
+            .position(|&candidate| candidate == domain)
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
+    #[inline]
+    fn intern(&self, domain: CacheDomain) -> u32 {
+        if let Some(id) = self.lookup(domain) {
+            return id;
+        }
+        let mut all = self.all.write();
+        if let Some(idx) = all.iter().position(|&candidate| candidate == domain) {
+            return idx as u32;
+        }
+        let id = u32::try_from(all.len()).unwrap_or_else(|_| panic!("too many cache domains"));
+        all.push(domain);
+        if id == 0 {
+            unsafe {
+                *self.first.get() = domain;
+            }
+            self.first_ready.store(true, AtomicOrdering::Release);
+        }
+        id
+    }
+
+    #[inline]
+    fn get(&self, domain_id: u32) -> CacheDomain {
+        if domain_id == 0 && self.first_ready.load(AtomicOrdering::Acquire) {
+            return unsafe { *self.first.get() };
+        }
+        self.all.read()[domain_id as usize]
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct CompactEntrypoint {
+    guest_start: u64,
+    code_start: HostBlockId,
+    guest_len: u32,
+    entry_offset: u32,
+    code_len_bytes: u32,
+    split_offset: u32,
+    gap_bytes: u32,
+    chained_entry_offset: u32,
+    cache_entry_offset: u32,
+    unit_guest_delta: i32,
+    instruction_count: u16,
+    flags: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<CompactEntrypoint>() == 56);
+
+impl CompactEntrypoint {
+    const DIRECT_LINK_VALID: u8 = 1 << 0;
+    const CACHE_ENTRY_VALID: u8 = 1 << 1;
+    const CUT_AT_BUDGET: u8 = 1 << 2;
+
+    #[inline]
+    fn try_from_entry(entry: CachedEntrypoint) -> Option<Self> {
+        let block = entry.block;
+        let guest_len = u32::try_from(block.guest_end.checked_sub(block.guest_start)?).ok()?;
+        let entry_offset = u32::try_from(
+            block
+                .entry
+                .get()
+                .get()
+                .checked_sub(block.code_start.get().get())?,
+        )
+        .ok()?;
+        let unit_guest_delta =
+            i32::try_from(entry.unit_guest_start.wrapping_sub(block.guest_start) as i64).ok()?;
+        let flags = u8::from(block.direct_link_valid) * Self::DIRECT_LINK_VALID
+            | u8::from(block.cache_entry_valid) * Self::CACHE_ENTRY_VALID
+            | u8::from(block.cut_at_budget) * Self::CUT_AT_BUDGET;
+        Some(Self {
+            guest_start: block.guest_start,
+            code_start: block.code_start,
+            guest_len,
+            entry_offset,
+            code_len_bytes: block.code_len_bytes,
+            split_offset: block.split_offset,
+            gap_bytes: block.gap_bytes,
+            chained_entry_offset: block.chained_entry_offset,
+            cache_entry_offset: block.cache_entry_offset,
+            unit_guest_delta,
+            instruction_count: block.instruction_count,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn to_entry(self) -> CachedEntrypoint {
+        let entry_addr = self
+            .code_start
+            .get()
+            .get()
+            .wrapping_add(u64::from(self.entry_offset));
+        let entry = HostBlockId::new(
+            NonZeroU64::new(entry_addr)
+                .unwrap_or_else(|| unreachable!("compact entry address must be non-zero")),
+        );
+        CachedEntrypoint {
+            block: CompiledBlock {
+                guest_start: self.guest_start,
+                guest_end: self.guest_start.wrapping_add(u64::from(self.guest_len)),
+                code_start: self.code_start,
+                entry,
+                code_len_bytes: self.code_len_bytes,
+                split_offset: self.split_offset,
+                gap_bytes: self.gap_bytes,
+                instruction_count: self.instruction_count,
+                chained_entry_offset: self.chained_entry_offset,
+                direct_link_valid: (self.flags & Self::DIRECT_LINK_VALID) != 0,
+                cache_entry_valid: (self.flags & Self::CACHE_ENTRY_VALID) != 0,
+                cache_entry_offset: self.cache_entry_offset,
+                cut_at_budget: (self.flags & Self::CUT_AT_BUDGET) != 0,
+            },
+            unit_guest_start: self
+                .guest_start
+                .wrapping_add(i64::from(self.unit_guest_delta) as u64),
+        }
+    }
+
+    #[inline]
+    fn unit_guest_start(self) -> u64 {
+        self.guest_start
+            .wrapping_add(i64::from(self.unit_guest_delta) as u64)
+    }
+}
+
 #[derive(Debug, Default)]
 struct CacheShard {
-    entries: HashMap<CacheKey, CachedEntries>,
+    entries: HashMap<CompactCacheKey, CachedEntries>,
 }
 
 impl CacheShard {
-    fn insert(&mut self, key: CacheKey, entry: CachedEntrypoint) {
+    fn insert(&mut self, key: CompactCacheKey, entry: CachedEntrypoint) {
         match self.entries.entry(key) {
             hashbrown::hash_map::Entry::Occupied(mut entries) => entries.get_mut().push(entry),
             hashbrown::hash_map::Entry::Vacant(entries) => {
-                entries.insert(CachedEntries::One(entry));
+                entries.insert(CachedEntries::from_one(entry));
             }
         }
     }
 
-    fn remove_unit(&mut self, key: CacheKey, unit_guest_start: u64) {
+    fn remove_unit(&mut self, key: CompactCacheKey, unit_guest_start: u64) {
         if let hashbrown::hash_map::Entry::Occupied(mut entries) = self.entries.entry(key)
             && entries.get_mut().remove_unit(unit_guest_start)
         {
@@ -481,44 +652,77 @@ impl CacheShard {
 
 #[derive(Debug)]
 enum CachedEntries {
-    One(CachedEntrypoint),
-    Multiple(Vec<CachedEntrypoint>),
+    One(CompactEntrypoint),
+    Multiple(Box<[CachedEntrypoint]>),
 }
+
+const _: () = assert!(core::mem::size_of::<CachedEntries>() == 56);
 
 impl CachedEntries {
     #[inline]
-    fn as_slice(&self) -> &[CachedEntrypoint] {
-        match self {
-            Self::One(entry) => core::slice::from_ref(entry),
-            Self::Multiple(entries) => entries,
+    fn from_one(entry: CachedEntrypoint) -> Self {
+        match CompactEntrypoint::try_from_entry(entry) {
+            Some(compact) => Self::One(compact),
+            None => Self::Multiple(alloc::vec![entry].into_boxed_slice()),
         }
+    }
+
+    #[inline]
+    fn with_slice<R>(&self, f: impl FnOnce(&[CachedEntrypoint]) -> R) -> R {
+        match self {
+            Self::One(entry) => {
+                let expanded = entry.to_entry();
+                f(core::slice::from_ref(&expanded))
+            }
+            Self::Multiple(entries) => f(entries),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<CachedEntrypoint> {
+        self.with_slice(|slice| slice.to_vec())
     }
 
     fn push(&mut self, entry: CachedEntrypoint) {
         match self {
             Self::One(first) => {
-                let first = *first;
-                let mut entries = Vec::with_capacity(2);
-                entries.push(first);
-                entries.push(entry);
-                *self = Self::Multiple(entries);
+                let expanded = first.to_entry();
+                *self = Self::Multiple(alloc::vec![expanded, entry].into_boxed_slice());
             }
-            Self::Multiple(entries) => entries.push(entry),
+            Self::Multiple(entries) => {
+                let mut next = Vec::with_capacity(entries.len() + 1);
+                next.extend_from_slice(entries);
+                next.push(entry);
+                *entries = next.into_boxed_slice();
+            }
         }
     }
 
     fn remove_unit(&mut self, unit_guest_start: u64) -> bool {
         match self {
-            Self::One(entry) => entry.unit_guest_start == unit_guest_start,
+            Self::One(entry) => entry.unit_guest_start() == unit_guest_start,
             Self::Multiple(entries) => {
-                entries.retain(|entry| entry.unit_guest_start != unit_guest_start);
-                match entries.as_slice() {
+                if !entries
+                    .iter()
+                    .any(|entry| entry.unit_guest_start == unit_guest_start)
+                {
+                    return false;
+                }
+                let remaining: Vec<CachedEntrypoint> = entries
+                    .iter()
+                    .copied()
+                    .filter(|entry| entry.unit_guest_start != unit_guest_start)
+                    .collect();
+                match remaining.as_slice() {
                     [] => true,
                     [entry] => {
-                        *self = Self::One(*entry);
+                        *self = Self::from_one(*entry);
                         false
                     }
-                    _ => false,
+                    _ => {
+                        *entries = remaining.into_boxed_slice();
+                        false
+                    }
                 }
             }
         }
@@ -545,13 +749,14 @@ impl CacheShardSlot {
     fn lookup_stamped(
         &self,
         key: CacheKey,
+        compact: CompactCacheKey,
         select: impl FnOnce(CacheKey, &[CachedEntrypoint]) -> Option<CachedEntrypoint>,
     ) -> (Option<CachedEntrypoint>, CacheStamp) {
         let shard = self.lock.read();
         let entry = shard
             .entries
-            .get(&key)
-            .and_then(|entries| select(key, entries.as_slice()));
+            .get(&compact)
+            .and_then(|entries| entries.with_slice(|slice| select(key, slice)));
         let stamp = CacheStamp(self.version.load(AtomicOrdering::Relaxed));
         (entry, stamp)
     }
@@ -562,11 +767,11 @@ impl CacheShardSlot {
         self.version.fetch_add(1, AtomicOrdering::Release);
     }
 
-    fn insert(&self, key: CacheKey, entry: CachedEntrypoint) {
+    fn insert(&self, key: CompactCacheKey, entry: CachedEntrypoint) {
         self.update_entries(|shard| shard.insert(key, entry));
     }
 
-    fn remove_unit(&self, key: CacheKey, unit_guest_start: u64) {
+    fn remove_unit(&self, key: CompactCacheKey, unit_guest_start: u64) {
         self.update_entries(|shard| shard.remove_unit(key, unit_guest_start));
     }
 
@@ -587,12 +792,13 @@ pub struct BlockCache {
     invalidation_lock: CacheInvalidationLock,
     publish_lock: ParkingMutex<()>,
     compile_gates: Box<[CompileGate]>,
+    domains: DomainTable,
     shards: Vec<CacheShardSlot>,
     shard_mask: usize,
     direct_link_filter: DirectLinkFilter,
     track_unit_order: bool,
     unit_count: AtomicUsize,
-    units: SpinMutex<HashMap<CacheKey, UnitRecord>>,
+    units: SpinMutex<HashMap<CompactCacheKey, UnitRecord>>,
     unit_order: SpinMutex<UnitOrder>,
     coverage: SpinMutex<CoverageIndex>,
 }
@@ -631,6 +837,7 @@ impl BlockCache {
             invalidation_lock: CacheInvalidationLock::default(),
             publish_lock: ParkingMutex::new(()),
             compile_gates,
+            domains: DomainTable::default(),
             shards,
             shard_mask: shard_count - 1,
             direct_link_filter: DirectLinkFilter::default(),
@@ -682,7 +889,29 @@ impl BlockCache {
 
     #[must_use]
     pub(crate) fn lookup_stamped(&self, key: CacheKey) -> (Option<CachedEntrypoint>, CacheStamp) {
-        self.shards[self.shard_index(key)].lookup_stamped(key, preferred_lookup_entry)
+        let slot = &self.shards[self.shard_index(key)];
+        if let Some(domain_id) = self.domains.lookup(key.domain) {
+            return slot.lookup_stamped(
+                key,
+                CompactCacheKey {
+                    guest_rip: key.guest_rip,
+                    domain_id,
+                },
+                preferred_lookup_entry,
+            );
+        }
+        let shard = slot.lock.read();
+        let entry = self.domains.lookup(key.domain).and_then(|domain_id| {
+            shard
+                .entries
+                .get(&CompactCacheKey {
+                    guest_rip: key.guest_rip,
+                    domain_id,
+                })
+                .and_then(|entries| entries.with_slice(|slice| preferred_lookup_entry(key, slice)))
+        });
+        let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
+        (entry, stamp)
     }
 
     #[must_use]
@@ -716,10 +945,19 @@ impl BlockCache {
         if !self.direct_link_filter.may_contain_key(key) {
             return false;
         }
+        let Some(domain_id) = self.domains.lookup(key.domain) else {
+            return false;
+        };
+        let compact = CompactCacheKey {
+            guest_rip: key.guest_rip,
+            domain_id,
+        };
         let shard = self.shards[self.shard_index(key)].lock.read();
-        shard.entries.get(&key).is_some_and(|entries| {
-            entries.as_slice().iter().any(|entry| {
-                entry.block.guest_start == key.guest_rip && entry.block.is_direct_link_target()
+        shard.entries.get(&compact).is_some_and(|entries| {
+            entries.with_slice(|slice| {
+                slice.iter().any(|entry| {
+                    entry.block.guest_start == key.guest_rip && entry.block.is_direct_link_target()
+                })
             })
         })
     }
@@ -729,7 +967,31 @@ impl BlockCache {
         &self,
         key: CacheKey,
     ) -> (Option<CachedEntrypoint>, CacheStamp) {
-        self.shards[self.shard_index(key)].lookup_stamped(key, preferred_direct_link_entry)
+        let slot = &self.shards[self.shard_index(key)];
+        if let Some(domain_id) = self.domains.lookup(key.domain) {
+            return slot.lookup_stamped(
+                key,
+                CompactCacheKey {
+                    guest_rip: key.guest_rip,
+                    domain_id,
+                },
+                preferred_direct_link_entry,
+            );
+        }
+        let shard = slot.lock.read();
+        let entry = self.domains.lookup(key.domain).and_then(|domain_id| {
+            shard
+                .entries
+                .get(&CompactCacheKey {
+                    guest_rip: key.guest_rip,
+                    domain_id,
+                })
+                .and_then(|entries| {
+                    entries.with_slice(|slice| preferred_direct_link_entry(key, slice))
+                })
+        });
+        let stamp = CacheStamp(slot.version.load(AtomicOrdering::Relaxed));
+        (entry, stamp)
     }
 
     #[must_use]
@@ -737,9 +999,16 @@ impl BlockCache {
         &self,
         key: CacheKey,
     ) -> (Option<CachedEntrypoint>, Option<CachedEntrypoint>) {
+        let Some(domain_id) = self.domains.lookup(key.domain) else {
+            return (None, None);
+        };
+        let compact = CompactCacheKey {
+            guest_rip: key.guest_rip,
+            domain_id,
+        };
         let shard = self.shards[self.shard_index(key)].lock.read();
-        shard.entries.get(&key).map_or((None, None), |entries| {
-            preferred_entries(key, entries.as_slice())
+        shard.entries.get(&compact).map_or((None, None), |entries| {
+            entries.with_slice(|slice| preferred_entries(key, slice))
         })
     }
 
@@ -756,11 +1025,6 @@ impl BlockCache {
             guest_rip: guest_start,
             domain,
         };
-
-        // Existing candidates are rare. Avoid serializing every completed
-        // compilation on publish_lock when this shard has no matching entry.
-        // A concurrent publication after this miss is harmless: final
-        // publication performs the authoritative preference check.
         self.lookup(key)?;
 
         let _publish = self.publish_lock.lock();
@@ -768,11 +1032,12 @@ impl BlockCache {
         if existing_primary.unit_guest_start != guest_start {
             return None;
         }
+        let domain_id = self.domains.lookup(domain)?;
 
         let units = self.units.lock();
-        let existing_key = CacheKey {
+        let existing_key = CompactCacheKey {
             guest_rip: existing_primary.unit_guest_start,
-            domain,
+            domain_id,
         };
         let existing = &units.get(&existing_key)?.unit;
         let existing_entry_count = existing.entry_blocks().len();
@@ -828,9 +1093,14 @@ impl BlockCache {
         if generation.is_some_and(|generation| self.generation() != generation) {
             return None;
         }
+        let domain_id = self.domains.intern(domain);
         let primary_key = CacheKey {
             guest_rip: unit.guest_start(),
             domain,
+        };
+        let primary_compact = CompactCacheKey {
+            guest_rip: unit.guest_start(),
+            domain_id,
         };
 
         let mut units = self.units.lock();
@@ -838,9 +1108,9 @@ impl BlockCache {
         if let Some(existing_primary) = existing_primary
             && existing_primary.unit_guest_start == unit.guest_start()
         {
-            let existing_unit_key = CacheKey {
+            let existing_unit_key = CompactCacheKey {
                 guest_rip: existing_primary.unit_guest_start,
-                domain,
+                domain_id,
             };
             if let Some(existing_unit) = units.get(&existing_unit_key) {
                 if !unit.is_preferred_over(&existing_unit.unit) {
@@ -857,48 +1127,56 @@ impl BlockCache {
         }
 
         let new_unit_guest_start = unit.guest_start();
-        let new_unit_key = primary_key;
+        let new_unit_key = primary_compact;
         let unit_entries = unit.primary_entries();
         let first_entry = unit_entries[0];
-        // Keep the entries available after the unit moves into the cache.
         let entries = if unit_entries.len() == 1 {
             Cow::Borrowed(core::slice::from_ref(&first_entry))
         } else {
             Cow::Owned(unit_entries.to_vec())
         };
-        let mut retired_starts = Vec::<CacheKey>::new();
+        let mut retired_starts = Vec::<CompactCacheKey>::new();
         if units.contains_key(&new_unit_key) {
             retired_starts.push(new_unit_key);
         }
 
-        let consider_new_entry = |new_entry: CompiledBlock, retired_keys: &mut Vec<CacheKey>| {
-            let key = CacheKey {
-                guest_rip: new_entry.guest_start,
-                domain,
-            };
-            let shard = self.shards[self.shard_index(key)].lock.read();
-            let Some(entries) = shard.entries.get(&key) else {
-                return;
-            };
-            for existing in entries.as_slice() {
-                let existing_unit_key = CacheKey {
-                    guest_rip: existing.unit_guest_start,
+        let consider_new_entry =
+            |new_entry: CompiledBlock, retired_keys: &mut Vec<CompactCacheKey>| {
+                let key = CacheKey {
+                    guest_rip: new_entry.guest_start,
                     domain,
                 };
-                if existing_unit_key == new_unit_key || retired_keys.contains(&existing_unit_key) {
-                    continue;
-                }
-                let existing_is_standalone = units
-                    .get(&existing_unit_key)
-                    .is_some_and(|record| record.unit.primary_entries().len() == 1);
-                if existing_is_standalone
-                    && new_unit_guest_start <= existing.unit_guest_start
-                    && new_entry.is_preferred_entry_over(existing.block)
-                {
-                    retired_keys.push(existing_unit_key);
-                }
-            }
-        };
+                let compact = CompactCacheKey {
+                    guest_rip: new_entry.guest_start,
+                    domain_id,
+                };
+                let shard = self.shards[self.shard_index(key)].lock.read();
+                let Some(entries) = shard.entries.get(&compact) else {
+                    return;
+                };
+                entries.with_slice(|slice| {
+                    for existing in slice {
+                        let existing_unit_key = CompactCacheKey {
+                            guest_rip: existing.unit_guest_start,
+                            domain_id,
+                        };
+                        if existing_unit_key == new_unit_key
+                            || retired_keys.contains(&existing_unit_key)
+                        {
+                            continue;
+                        }
+                        let existing_is_standalone = units
+                            .get(&existing_unit_key)
+                            .is_some_and(|record| record.unit.primary_entries().len() == 1);
+                        if existing_is_standalone
+                            && new_unit_guest_start <= existing.unit_guest_start
+                            && new_entry.is_preferred_entry_over(existing.block)
+                        {
+                            retired_keys.push(existing_unit_key);
+                        }
+                    }
+                });
+            };
         for &entry in entries.as_ref() {
             consider_new_entry(entry, &mut retired_starts);
         }
@@ -914,7 +1192,7 @@ impl BlockCache {
             unit_guest_start: unit.guest_start(),
         };
         let unit_guest_start = unit.guest_start();
-        let unit_key = primary_key;
+        let unit_key = primary_compact;
         drop(units);
 
         before_visible(&unit);
@@ -942,6 +1220,7 @@ impl BlockCache {
             .count();
         let rebuilt_filter = self.direct_link_filter.maybe_grow(new_direct_links, || {
             units.iter().flat_map(|(&key, record)| {
+                let d = self.domains.get(key.domain_id);
                 record
                     .unit
                     .primary_entries()
@@ -949,7 +1228,7 @@ impl BlockCache {
                     .filter(|entry| entry.is_direct_link_target())
                     .map(move |entry| CacheKey {
                         guest_rip: entry.guest_start,
-                        domain: key.domain,
+                        domain: d,
                     })
             })
         });
@@ -961,6 +1240,10 @@ impl BlockCache {
                 guest_rip: entry.guest_start,
                 domain,
             };
+            let compact = CompactCacheKey {
+                guest_rip: entry.guest_start,
+                domain_id,
+            };
             if !rebuilt_filter && entry.is_direct_link_target() {
                 self.direct_link_filter.insert(key);
             }
@@ -969,7 +1252,7 @@ impl BlockCache {
                 block: entry,
                 unit_guest_start,
             };
-            slot.insert(key, cached);
+            slot.insert(compact, cached);
         };
         for &entry in entries.as_ref() {
             publish_entry(entry);
@@ -995,12 +1278,13 @@ impl BlockCache {
     pub fn remove_unit_for_entry(&self, key: CacheKey) -> Option<CachedUnit> {
         let _publish = self.publish_lock.lock();
         let entry = self.lookup_locked(key)?;
+        let domain_id = self.domains.lookup(key.domain)?;
         let mut units = self.units.lock();
         self.remove_unit_locked(
             &mut units,
-            CacheKey {
+            CompactCacheKey {
                 guest_rip: entry.unit_guest_start,
-                domain: key.domain,
+                domain_id,
             },
         )
     }
@@ -1013,7 +1297,7 @@ impl BlockCache {
             let mut units = self.units.lock();
             let retired = units
                 .drain()
-                .map(|(key, record)| record.into_cached(key.domain))
+                .map(|(key, record)| record.into_cached(self.domains.get(key.domain_id)))
                 .collect::<Vec<_>>();
             self.unit_count.store(0, AtomicOrdering::Release);
             retired
@@ -1131,16 +1415,20 @@ impl BlockCache {
 
         let mut retired_units = Vec::new();
         for unit_key in retired_keys {
-            if let Some(unit) = self.remove_unit_locked(&mut units, unit_key) {
+            let Some(domain_id) = self.domains.lookup(unit_key.domain) else {
+                continue;
+            };
+            let compact = CompactCacheKey {
+                guest_rip: unit_key.guest_rip,
+                domain_id,
+            };
+            if let Some(unit) = self.remove_unit_locked(&mut units, compact) {
                 retired_units.push(unit);
             }
         }
         drop(units);
         self.remove_interior_records_covered_by(&ranges);
 
-        // Cache entries are no longer visible after `remove_unit_locked`.
-        // Let callers disconnect non-cache fast paths before running side
-        // effects such as making a self-modifying-code page writable again.
         for unit in &retired_units {
             on_detached(&unit.unit);
         }
@@ -1156,8 +1444,6 @@ impl BlockCache {
         }
 
         self.remove_interior_records_covered_by(core::slice::from_ref(&range));
-        // A compiler that passed its first generation check may already be
-        // waiting for publish_lock. Generation-aware publication rechecks here.
         self.invalidation_lock.advance_generation();
         true
     }
@@ -1171,11 +1457,16 @@ impl BlockCache {
     #[must_use]
     #[inline]
     fn lookup_locked(&self, key: CacheKey) -> Option<CachedEntrypoint> {
+        let domain_id = self.domains.lookup(key.domain)?;
+        let compact = CompactCacheKey {
+            guest_rip: key.guest_rip,
+            domain_id,
+        };
         let shard = self.shards[self.shard_index(key)].lock.read();
         shard
             .entries
-            .get(&key)
-            .and_then(|entries| preferred_lookup_entry(key, entries.as_slice()))
+            .get(&compact)
+            .and_then(|entries| entries.with_slice(|slice| preferred_lookup_entry(key, slice)))
     }
 
     #[must_use]
@@ -1193,32 +1484,38 @@ impl BlockCache {
         guest_rip: u64,
     ) -> Option<CompiledBlock> {
         let unit_guest_start = self.find_covering_unit_start(domain, guest_rip)?;
+        let domain_id = self.domains.lookup(domain)?;
         self.units
             .lock()
-            .get(&CacheKey {
+            .get(&CompactCacheKey {
                 guest_rip: unit_guest_start,
-                domain,
+                domain_id,
             })
             .map(|record| record.unit.primary_block())
     }
 
     fn remove_unit_locked(
         &self,
-        units: &mut HashMap<CacheKey, UnitRecord>,
-        unit_key: CacheKey,
+        units: &mut HashMap<CompactCacheKey, UnitRecord>,
+        unit_key: CompactCacheKey,
     ) -> Option<CachedUnit> {
         let record = units.remove(&unit_key)?;
         self.unit_count.store(units.len(), AtomicOrdering::Release);
-        self.remove_cover_records_for_unit(unit_key.domain, &record.unit);
+        let domain = self.domains.get(unit_key.domain_id);
+        self.remove_cover_records_for_unit(domain, &record.unit);
         for entry in record.unit.primary_entries() {
             let key = CacheKey {
                 guest_rip: entry.guest_start,
-                domain: unit_key.domain,
+                domain,
+            };
+            let compact = CompactCacheKey {
+                guest_rip: entry.guest_start,
+                domain_id: unit_key.domain_id,
             };
             let slot = &self.shards[self.shard_index(key)];
-            slot.remove_unit(key, unit_key.guest_rip);
+            slot.remove_unit(compact, unit_key.guest_rip);
         }
-        Some(record.into_cached(unit_key.domain))
+        Some(record.into_cached(domain))
     }
 
     fn unit_keys_intersecting_ranges(&self, ranges: &[GuestRange]) -> Vec<CacheKey> {

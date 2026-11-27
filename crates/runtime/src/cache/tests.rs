@@ -152,55 +152,66 @@ fn shard_removal_keeps_other_units_and_collapses_storage() {
         block: sample_block(1, key.guest_rip, key.guest_rip + 4),
         unit_guest_start,
     };
+    let ckey = CompactCacheKey {
+        guest_rip: key.guest_rip,
+        domain_id: 0,
+    };
+    let cother = CompactCacheKey {
+        guest_rip: other.guest_rip,
+        domain_id: 0,
+    };
     let mut shard = CacheShard::default();
-    shard.insert(key, entry(0x800));
-    shard.insert(key, entry(0x900));
-    shard.insert(key, entry(0x800));
+    shard.insert(ckey, entry(0x800));
+    shard.insert(ckey, entry(0x900));
+    shard.insert(ckey, entry(0x800));
     shard.insert(
-        other,
+        cother,
         CachedEntrypoint {
             block: sample_block(2, other.guest_rip, other.guest_rip + 4),
             unit_guest_start: other.guest_rip,
         },
     );
-    shard.remove_unit(key, 0x700);
+    shard.remove_unit(ckey, 0x700);
     assert_eq!(
-        shard.entries[&key].as_slice(),
-        &[entry(0x800), entry(0x900), entry(0x800)]
+        shard.entries[&ckey].to_vec(),
+        vec![entry(0x800), entry(0x900), entry(0x800)]
     );
-    shard.remove_unit(key, 0x800);
-    assert!(matches!(shard.entries[&key], CachedEntries::One(_)));
-    assert_eq!(shard.entries[&key].as_slice(), &[entry(0x900)]);
-    shard.remove_unit(key, 0x800);
-    assert_eq!(shard.entries[&key].as_slice(), &[entry(0x900)]);
-    shard.remove_unit(key, 0x900);
-    assert!(!shard.entries.contains_key(&key));
-    shard.remove_unit(key, 0x900);
+    shard.remove_unit(ckey, 0x800);
+    assert!(matches!(shard.entries[&ckey], CachedEntries::One(_)));
+    assert_eq!(shard.entries[&ckey].to_vec(), vec![entry(0x900)]);
+    shard.remove_unit(ckey, 0x800);
+    assert_eq!(shard.entries[&ckey].to_vec(), vec![entry(0x900)]);
+    shard.remove_unit(ckey, 0x900);
+    assert!(!shard.entries.contains_key(&ckey));
+    shard.remove_unit(ckey, 0x900);
     assert_eq!(shard.entries.len(), 1);
     assert_eq!(
-        shard.entries[&other].as_slice()[0].unit_guest_start,
+        shard.entries[&cother].to_vec()[0].unit_guest_start,
         other.guest_rip
     );
-    shard.insert(key, entry(0x800));
-    shard.insert(key, entry(0x800));
-    shard.remove_unit(key, 0x800);
-    assert!(!shard.entries.contains_key(&key));
+    shard.insert(ckey, entry(0x800));
+    shard.insert(ckey, entry(0x800));
+    shard.remove_unit(ckey, 0x800);
+    assert!(!shard.entries.contains_key(&ckey));
 }
 
 #[test]
 fn shard_writes_advance_versions_including_empty_operations_and_wraparound() {
     let slot = CacheShardSlot::default();
-    let key = sample_key(0x1000);
+    let key = CompactCacheKey {
+        guest_rip: sample_key(0x1000).guest_rip,
+        domain_id: 0,
+    };
     let entry = CachedEntrypoint {
         block: sample_block(1, 0x1000, 0x1010),
         unit_guest_start: 0x1000,
     };
     slot.insert(key, entry);
     assert_eq!(slot.version.load(AtomicOrdering::Acquire), 1);
-    assert_eq!(slot.lock.read().entries[&key].as_slice(), &[entry]);
+    assert_eq!(slot.lock.read().entries[&key].to_vec(), vec![entry]);
     slot.remove_unit(key, 0x2000);
     assert_eq!(slot.version.load(AtomicOrdering::Acquire), 2);
-    assert_eq!(slot.lock.read().entries[&key].as_slice(), &[entry]);
+    assert_eq!(slot.lock.read().entries[&key].to_vec(), vec![entry]);
     slot.remove_unit(key, 0x1000);
     assert_eq!(slot.version.load(AtomicOrdering::Acquire), 3);
     assert!(slot.lock.read().entries.is_empty());
@@ -474,9 +485,14 @@ fn entry_selection_shares_versions_without_sharing_eligibility() {
         block: sample_block(2, 0x1000, 0x1020),
         unit_guest_start: 0x800,
     };
+    let domain_id = cache.domains.intern(key.domain);
+    let compact = CompactCacheKey {
+        guest_rip: key.guest_rip,
+        domain_id,
+    };
     let slot = &cache.shards[0];
-    slot.insert(key, short);
-    slot.insert(key, long);
+    slot.insert(compact, short);
+    slot.insert(compact, long);
     let (entry, stamp) = cache.lookup_stamped(key);
     assert_eq!(entry, Some(long));
     assert_eq!(
@@ -490,7 +506,7 @@ fn entry_selection_shares_versions_without_sharing_eligibility() {
         cache.lookup_direct_link_target_stamped(other),
         (None, stamp)
     );
-    slot.remove_unit(key, short.unit_guest_start);
+    slot.remove_unit(compact, short.unit_guest_start);
     assert!(!cache.stamp_is_current(key, stamp));
     let (entry, stamp) = cache.lookup_stamped(key);
     assert_eq!(entry, Some(long));
@@ -502,6 +518,48 @@ fn entry_selection_shares_versions_without_sharing_eligibility() {
         cache.lookup_direct_link_target_stamped(key)
     );
     assert!(cache.lookup_stamped(key).0.is_none());
+}
+
+#[test]
+fn compact_entrypoint_and_large_coverage_fallbacks_preserve_exact_metadata() {
+    let cache = BlockCache::default();
+    let mut key = sample_key(0x1000);
+    let wide_block = CompiledBlock {
+        guest_start: 0x1000,
+        guest_end: 0x1000 + (1_u64 << 33),
+        ..sample_block(1, 0x1000, 0x1010)
+    };
+    let wide_unit = CompiledUnit::new(wide_block, alloc::vec![wide_block].into_boxed_slice());
+    let (published, _) = cache.publish_unit(key.domain, wide_unit);
+    assert!(published.inserted);
+    let looked = cache
+        .lookup(key)
+        .unwrap_or_else(|| panic!("missing wide entry"));
+    assert_eq!(looked.block.guest_end, wide_block.guest_end);
+    assert_eq!(
+        cache.find_covering_unit_start(key.domain, 0x1000 + (1_u64 << 32)),
+        Some(0x1000)
+    );
+    let removed = cache.invalidate_guest_range_with(
+        0x1000 + (1_u64 << 32),
+        0x1000 + (1_u64 << 32) + 4,
+        |_| {},
+    );
+    assert_eq!(removed, 1);
+    assert!(cache.lookup(key).is_none());
+
+    key.domain.guest_profile = 99;
+    let unit2 = sample_unit(sample_block(2, 0x2000, 0x2020), &[]);
+    let (pub2, _) = cache.publish_unit(key.domain, unit2);
+    assert!(pub2.inserted);
+    assert!(
+        cache
+            .lookup(CacheKey {
+                guest_rip: 0x2000,
+                domain: key.domain
+            })
+            .is_some()
+    );
 }
 
 #[test]
