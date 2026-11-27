@@ -14,7 +14,7 @@ static ALLOCATOR: ProcessHeap = ProcessHeap;
 
 impl ProcessHeap {
     #[inline]
-    unsafe fn alloc_overaligned(layout: Layout, zeroed: bool) -> *mut u8 {
+    unsafe fn alloc_overaligned(layout: Layout) -> *mut u8 {
         let header = size_of::<*mut u8>();
         let align = layout.align().max(header);
         let Some(size) = layout
@@ -25,12 +25,7 @@ impl ProcessHeap {
         else {
             return ptr::null_mut();
         };
-        let raw = if zeroed {
-            unsafe { ntdll::heap_alloc_zeroed(size) }
-        } else {
-            unsafe { ntdll::heap_alloc(size) }
-        }
-        .cast::<u8>();
+        let raw = unsafe { ntdll::heap_alloc(size) }.cast::<u8>();
         if raw.is_null() {
             return raw;
         }
@@ -47,7 +42,7 @@ unsafe impl GlobalAlloc for ProcessHeap {
         if layout.align() <= HEAP_MIN_ALIGN {
             return unsafe { ntdll::heap_alloc(layout.size().max(1)) }.cast::<u8>();
         }
-        unsafe { Self::alloc_overaligned(layout, false) }
+        unsafe { Self::alloc_overaligned(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -63,19 +58,16 @@ unsafe impl GlobalAlloc for ProcessHeap {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.align() <= HEAP_MIN_ALIGN {
-            return unsafe { ntdll::heap_alloc_zeroed(layout.size().max(1)) }.cast::<u8>();
+        let ptr = unsafe { self.alloc(layout) };
+        if !ptr.is_null() {
+            unsafe {
+                ptr.write_bytes(0, layout.size());
+            }
         }
-        unsafe { Self::alloc_overaligned(layout, true) }
+        ptr
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if layout.align() <= HEAP_MIN_ALIGN {
-            if ptr.is_null() {
-                return unsafe { ntdll::heap_alloc(new_size.max(1)) }.cast::<u8>();
-            }
-            return unsafe { ntdll::heap_realloc(ptr.cast(), new_size.max(1)) }.cast::<u8>();
-        }
         let Ok(next_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return ptr::null_mut();
         };

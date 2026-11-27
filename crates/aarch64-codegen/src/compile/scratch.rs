@@ -13,9 +13,8 @@ use super::output::{
 };
 use super::selection::MachineInput;
 
-const MAX_POOLED_BYTES: usize = 128 * 1024;
-const MAX_POOLED_CODE_WORDS: usize = 65_536;
-const MAX_POOLED_VEC_DEPTH: usize = 4;
+const MAX_POOLED_BYTES: usize = 1024 * 1024;
+const MAX_POOLED_CODE_WORDS: usize = 131_072;
 
 macro_rules! pools {
     ($(($field:ident, $take:ident, $give:ident, $ty:ty)),* $(,)?) => {
@@ -45,12 +44,8 @@ macro_rules! pools {
                     if bytes == 0 || bytes > MAX_POOLED_BYTES {
                         return;
                     }
-                    let mut pool = self.$field.borrow_mut();
-                    if pool.len() >= MAX_POOLED_VEC_DEPTH {
-                        return;
-                    }
                     buffer.clear();
-                    pool.push(buffer);
+                    self.$field.borrow_mut().push(buffer);
                 }
             )*
         }
