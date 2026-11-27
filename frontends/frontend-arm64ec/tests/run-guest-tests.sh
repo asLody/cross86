@@ -88,6 +88,7 @@ install -m 0644 \
   -o "$out/nested-recovery.exe"
 "$cc" "$guest/memory-remap.c" -O2 -o "$out/memory-remap.exe"
 "$cc" "$guest/suspend-flags.c" -O2 -o "$out/suspend-flags.exe"
+"$cc" "$guest/suspend-ymm.c" -O2 -mavx2 -o "$out/suspend-ymm.exe"
 "$cc" "$guest/processor.c" -O2 -o "$out/processor.exe" -lntdll
 "$cc" "$guest/random.c" "$guest/random.S" -O2 -mrdrnd -o "$out/random.exe"
 "$cc" "$guest/adx-chain.c" "$guest/adx-chain.S" -O2 -madx -mbmi2 -o "$out/adx-chain.exe"
@@ -173,6 +174,7 @@ for item in \
   nested-recovery:67 \
   memory-remap:68 \
   suspend-flags:51 \
+  suspend-ymm:96 \
   processor:52 \
   random:69 \
   adx-chain:71 \

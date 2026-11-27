@@ -103,7 +103,6 @@ pub(crate) fn import_context(guest: &mut GuestContext, context: &Arm64EcContext)
         for index in 0..guest.xmm.len() {
             guest.xmm[index] = unsafe { context.read_xmm(index) };
         }
-        guest.set_ymm_hi_values([[0; VECTOR_REG_SIZE]; VECTOR_REG_COUNT]);
     }
 
     if flags & CONTEXT_AMD64_XSTATE == CONTEXT_AMD64_XSTATE {
@@ -202,6 +201,22 @@ mod tests {
                 CF | ZF | preserved
             );
         }
+    }
+
+    #[test]
+    fn floating_point_import_without_xstate_preserves_ymm_upper() {
+        let mut guest = GuestContext::default();
+        let expected_ymm_hi = core::array::from_fn(|index| [(index as u8 + 1).wrapping_mul(0x11); 16]);
+        guest.set_ymm_hi_values(expected_ymm_hi);
+
+        let mut context: Arm64EcContext = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
+        unsafe {
+            context.write_u32(crate::abi::CONTEXT_FLAGS, CONTEXT_AMD64_FLOATING_POINT);
+        }
+
+        import_context(&mut guest, &context);
+
+        assert_eq!(guest.ymm_hi_values(), expected_ymm_hi);
     }
 }
 
