@@ -56,6 +56,14 @@ pub(crate) fn export_entry_frame(context: &GuestContext, frame: &mut EntryFrame)
 }
 
 pub(crate) fn import_context(guest: &mut GuestContext, context: &Arm64EcContext) {
+    import_context_with_eflags(guest, context, None);
+}
+
+pub(crate) fn import_context_with_eflags(
+    guest: &mut GuestContext,
+    context: &Arm64EcContext,
+    full_eflags: Option<u32>,
+) {
     let flags = unsafe { context.read_u32(crate::abi::CONTEXT_FLAGS) };
 
     if flags & CONTEXT_AMD64_INTEGER == CONTEXT_AMD64_INTEGER {
@@ -68,9 +76,13 @@ pub(crate) fn import_context(guest: &mut GuestContext, context: &Arm64EcContext)
         guest.gpr[4] = unsafe { context.read_u64(CONTEXT_GPRS[4]) };
         guest.gpr[5] = unsafe { context.read_u64(CONTEXT_GPRS[5]) };
         guest.rip = unsafe { context.read_u64(CONTEXT_RIP) };
-        let previous = guest.reconstruct_rflags();
-        let incoming = u64::from(unsafe { context.read_u32(CONTEXT_EFLAGS) });
-        guest.set_rflags((incoming & EC_CONTEXT_FLAGS) | (previous & !EC_CONTEXT_FLAGS));
+        if let Some(eflags) = full_eflags {
+            guest.set_rflags(u64::from(eflags));
+        } else {
+            let previous = guest.reconstruct_rflags();
+            let incoming = u64::from(unsafe { context.read_u32(CONTEXT_EFLAGS) });
+            guest.set_rflags((incoming & EC_CONTEXT_FLAGS) | (previous & !EC_CONTEXT_FLAGS));
+        }
     }
 
     if flags & CONTEXT_AMD64_SEGMENTS == CONTEXT_AMD64_SEGMENTS {
@@ -217,6 +229,26 @@ mod tests {
         import_context(&mut guest, &context);
 
         assert_eq!(guest.ymm_hi_values(), expected_ymm_hi);
+    }
+
+    #[test]
+    fn context_import_with_full_eflags_applies_non_native_flags() {
+        let mut guest = GuestContext::default();
+        guest.set_rflags(0x0000_0297); // CF|PF|AF|SF|IF
+
+        let mut context = Arm64EcContext::zeroed();
+        unsafe {
+            context.write_u32(crate::abi::CONTEXT_FLAGS, CONTEXT_AMD64_CONTROL);
+            context.write_u64(CONTEXT_RIP, 0x1234_5678);
+            context.write_u64(CONTEXT_GPRS[4], 0x8000);
+            context.write_u32(CONTEXT_EFLAGS, 0x0000_0283);
+        }
+
+        // Handler cleared PF|AF and set DF|ID (0x0020_0683).
+        import_context_with_eflags(&mut guest, &context, Some(0x0020_0683));
+
+        assert_eq!(guest.reconstruct_rflags(), 0x0020_0683);
+        assert_eq!(guest.df, 1);
     }
 }
 

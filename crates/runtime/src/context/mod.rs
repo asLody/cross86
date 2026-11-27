@@ -77,6 +77,10 @@ pub struct BackendState {
     pub gpr_helper_call_entry: u64,
     /// Direct `JIT_ABI`-native entry point (`x28 = ctx`, `w16 = sub`) for hot x87 ops.
     pub x87_jit_fast_entry: u64,
+    /// Frontend-owned return cookie for fast native-to-JIT returns (ARM64EC).
+    /// Stored here instead of `CpuArea.emulator_data_inline` so the CPU area
+    /// inline slot remains free for Wine/FEX sideband protocols.
+    pub native_return_cookie: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -430,6 +434,7 @@ impl GuestContext {
         self.backend.jit_return_cache_entry = 0;
         self.backend.jit_return_lookup_entry = 0;
         self.backend.jit_link_miss_entry = 0;
+        self.backend.native_return_cookie = 0;
     }
 
     /// Replace the guest MXCSR image and keep the derived unmasked-exception
@@ -571,6 +576,8 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, gpr_helper_call_entry);
     pub const JIT_X87_FAST_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, x87_jit_fast_entry);
+    pub const NATIVE_RETURN_COOKIE: usize =
+        Self::BACKEND + offset_of!(BackendState, native_return_cookie);
     pub const JIT_NATIVE_LEAF_RETURN_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, native_leaf_return_entry);
     pub const JIT_NATIVE_JUMP_ENTRY: usize =

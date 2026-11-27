@@ -13,6 +13,7 @@ use crate::abi::{
 };
 use crate::cpu::SystemCpuInformation;
 use crate::deferred_invalidation::MetadataUpdateKind;
+use crate::eflags_sideband;
 use crate::memory_events::{self, EventKind, MemoryRange};
 use crate::process::ThreadRemoval;
 use crate::{call_checker, ntdll, process, thread};
@@ -29,21 +30,40 @@ const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const PAGE_WRITABLE_MASK: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 #[unsafe(no_mangle)]
 pub extern "system" fn ProcessInit() -> i32 {
+    let cpu_area = current_cpu_area();
+    let sideband_offered = if !cpu_area.is_null() {
+        let raw = unsafe { eflags_sideband::exchange_slot(cpu_area, 0) };
+        eflags_sideband::is(raw, eflags_sideband::OFFER)
+    } else {
+        false
+    };
     if let Err(status) = call_checker::install() {
+        ntdll::debug_print("ProcessInit: call_checker::install failed");
         return status;
     }
     let process = process::initialize();
     Cross86Telemetry.set_enabled(process.telemetry_enabled);
     if process.exception_dispatcher == 0 {
+        ntdll::debug_print("ProcessInit: exception_dispatcher unavailable");
         return STATUS_UNSUCCESSFUL;
     }
     let Ok(page) = ntdll::allocate(0x1000, ntdll::PAGE_EXECUTE_READWRITE) else {
+        ntdll::debug_print("ProcessInit: failed to allocate X64ReturnInstr page");
         return STATUS_UNSUCCESSFUL;
     };
     unsafe {
         page.cast::<u8>().write(0xc3);
     }
     X64ReturnInstr.store(page as usize, Ordering::Release);
+    eflags_sideband::set_enabled(sideband_offered);
+    if sideband_offered && !cpu_area.is_null() {
+        unsafe {
+            eflags_sideband::release_store_slot(
+                cpu_area,
+                eflags_sideband::make(eflags_sideband::ACK, 0),
+            );
+        }
+    }
     STATUS_SUCCESS
 }
 
@@ -64,21 +84,26 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
 pub extern "system" fn ThreadInit() -> i32 {
     let cpu_area = unsafe { current_cpu_area().as_mut() };
     let Some(cpu_area) = cpu_area else {
+        ntdll::debug_print("ThreadInit: missing cpu_area");
         return STATUS_UNSUCCESSFUL;
     };
     let Some(process) = process::get() else {
+        ntdll::debug_print("ThreadInit: process not initialized");
         return STATUS_UNSUCCESSFUL;
     };
     let Ok(info) = ntdll::current_thread_info() else {
+        ntdll::debug_print("ThreadInit: current_thread_info failed");
         return STATUS_UNSUCCESSFUL;
     };
     // Process init enabled TSO only on its own thread; Darwin does not carry
     // it to new threads. Barrier-free code must never run without it.
     if process.hardware_tso && !ntdll::enable_hardware_tso() {
+        ntdll::debug_print("ThreadInit: enable_hardware_tso failed");
         return STATUS_UNSUCCESSFUL;
     }
 
     let Ok(stack) = ntdll::allocate(EMULATOR_STACK_SIZE, ntdll::PAGE_READWRITE) else {
+        ntdll::debug_print("ThreadInit: emulator stack allocation failed");
         return STATUS_UNSUCCESSFUL;
     };
 
@@ -88,6 +113,7 @@ pub extern "system" fn ThreadInit() -> i32 {
             thread::drop_raw(state);
         }
         ntdll::free(stack);
+        ntdll::debug_print("ThreadInit: register_thread failed");
         return STATUS_UNSUCCESSFUL;
     }
     cpu_area.emulator_stack_limit = stack as u64;
@@ -102,7 +128,12 @@ pub extern "system" fn ThreadInit() -> i32 {
     cpu_area.emulator_data[EMULATOR_DATA_ENTER] = cross86_arm64ec_enter as *const () as *mut c_void;
     cpu_area.emulator_data[EMULATOR_DATA_RESUME] =
         cross86_arm64ec_resume as *const () as *mut c_void;
-    cpu_area.emulator_data_inline = 0;
+    // Wine initially points ContextAmd64 at EmulatorDataInline. Own ContextAmd64
+    // in per-thread storage so EmulatorDataInline remains an independent mailbox.
+    cpu_area.context_amd64 = &mut state.context_amd64.context;
+    unsafe {
+        eflags_sideband::release_store_slot(cpu_area, 0);
+    }
     cpu_area.suspend_doorbell = &mut state.context.runtime.scratch.interrupt_doorbell;
 
     // SAFETY: the CPU area owns context_amd64 for this thread, and ThreadInit
@@ -174,7 +205,10 @@ fn terminate_thread(thread_handle: *mut c_void) -> i32 {
 
     cpu_area.emulator_data[0] = core::ptr::null_mut();
     cpu_area.emulator_data[1] = core::ptr::null_mut();
-    cpu_area.emulator_data_inline = 0;
+    cpu_area.context_amd64 = core::ptr::null_mut();
+    unsafe {
+        eflags_sideband::release_store_slot(cpu_area, 0);
+    }
     unsafe {
         thread::drop_raw(state);
     }

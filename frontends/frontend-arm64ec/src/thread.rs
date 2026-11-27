@@ -16,10 +16,12 @@ use runtime::telemetry::Cross86Telemetry;
 use runtime::{EngineThread, ExecutionResult, PreparedExecution};
 
 use crate::abi::{
-    Arm64EcContext, CONTEXT_RIP, CodeTarget, CpuArea, DispatchTarget, EMULATOR_DATA_THREAD_STATE,
-    EntryFrame, classify_code_target, current_cpu_area, resolve_entry_target,
+    Arm64EcContext, Arm64EcExtendedContext, CONTEXT_RIP, CodeTarget, CpuArea, DispatchTarget,
+    EMULATOR_DATA_THREAD_STATE, EntryFrame, classify_code_target, current_cpu_area,
+    resolve_entry_target,
 };
 use crate::context_bridge::{self, TF};
+use crate::eflags_sideband;
 use crate::exception;
 use crate::exception_resume::ExceptionStack;
 use crate::failure;
@@ -170,6 +172,7 @@ impl EntryTargetCache {
 pub struct ThreadState {
     runner: JitThread,
     pub context: GuestContext,
+    pub context_amd64: Arm64EcExtendedContext,
     prepared: Option<PreparedExecution>,
     pending_single_step: bool,
     exceptions: ExceptionStack,
@@ -190,6 +193,7 @@ impl ThreadState {
                 crate::callret::guarded_callret_stack(),
             ),
             context,
+            context_amd64: Arm64EcExtendedContext::zeroed(),
             prepared: None,
             pending_single_step: false,
             exceptions: ExceptionStack::new(),
@@ -211,6 +215,7 @@ impl ThreadState {
     }
 
     fn begin_live(&mut self, target: u64, frame: &mut EntryFrame) -> DispatchTarget {
+        self.context.backend.native_return_cookie = 0;
         let initial = self.runner.resolve_frontend_entry(target);
         self.finish_native_transfer(Some(initial));
         {
@@ -231,8 +236,10 @@ impl ThreadState {
         &mut self,
         context: &Arm64EcContext,
         frame: &mut EntryFrame,
+        cpu_area: *mut CpuArea,
     ) -> DispatchTarget {
         self.pending_single_step = false;
+        self.context.backend.native_return_cookie = 0;
         let resumed_guest_rip = self
             .runner
             .resolve_frontend_entry(unsafe { context.read_u64(CONTEXT_RIP) });
@@ -242,8 +249,11 @@ impl ThreadState {
             process_native_work();
         }
         if !self.import_redirected_continue() {
-            context_bridge::import_context(&mut self.context, context);
-            self.import_exception_resume();
+            let full_eflags = eflags_sideband::take_continue_eflags(cpu_area);
+            context_bridge::import_context_with_eflags(&mut self.context, context, full_eflags);
+            if full_eflags.is_none() {
+                self.import_exception_resume();
+            }
         }
         self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
         context_bridge::export_entry_frame(&self.context, frame);
@@ -270,6 +280,7 @@ impl ThreadState {
         loop {
             match classify_code_target(self.context.rip) {
                 CodeTarget::Arm64Ec(address) => {
+                    self.context.backend.native_return_cookie = 0;
                     if let Some(area) = unsafe { current_cpu_area().as_mut() } {
                         area.in_syscall_callback = 0;
                     }
@@ -335,15 +346,20 @@ impl ThreadState {
         &mut self,
         context: &Arm64EcContext,
         frame: &mut EntryFrame,
+        cpu_area: *mut CpuArea,
     ) -> DispatchTarget {
         self.pending_single_step = false;
+        self.context.backend.native_return_cookie = 0;
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
         }
         if !self.import_redirected_continue() {
-            context_bridge::import_context(&mut self.context, context);
-            self.import_exception_resume();
+            let full_eflags = eflags_sideband::take_continue_eflags(cpu_area);
+            context_bridge::import_context_with_eflags(&mut self.context, context, full_eflags);
+            if full_eflags.is_none() {
+                self.import_exception_resume();
+            }
         }
         self.context.rip = self.runner.resolve_frontend_entry(self.context.rip);
         let target = self.run_until_native();
@@ -414,6 +430,7 @@ impl ThreadState {
         loop {
             match classify_code_target(self.context.rip) {
                 CodeTarget::Arm64Ec(address) => {
+                    self.context.backend.native_return_cookie = 0;
                     if let Some(area) = unsafe { current_cpu_area().as_mut() } {
                         area.in_syscall_callback = 0;
                     }
@@ -731,7 +748,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    state.run_context(context, frame)
+    state.run_context(context, frame, cpu_area)
 }
 
 #[unsafe(no_mangle)]
@@ -746,7 +763,7 @@ pub unsafe extern "C" fn cross86_arm64ec_dispatch_context_begin(
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received a null register frame"));
     let state = unsafe { from_cpu_area(cpu_area) }
         .unwrap_or_else(|| panic!("ARM64EC dispatcher received an uninitialized thread"));
-    state.begin_context(context, frame)
+    state.begin_context(context, frame, cpu_area)
 }
 
 /// Counts an entry from native code that missed the native-return fast paths
