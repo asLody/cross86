@@ -417,10 +417,6 @@ pub fn system_service(number: u32, args: *const u32) -> u32 {
     unsafe { Wow64SystemServiceEx(number, args) }
 }
 
-pub fn ntdll_native_module() -> *mut c_void {
-    ntdll_module()
-}
-
 pub fn ntdll_x86_module() -> *mut c_void {
     #[repr(C)]
     struct SystemDllInitBlock {
