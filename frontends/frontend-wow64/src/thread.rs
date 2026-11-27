@@ -407,11 +407,15 @@ impl ThreadState {
             unsafe { dispatch(frame.handle, frame.id, frame.args as usize as *mut c_void) }
         } else {
             let number = self.context.gpr[Gpr::Rax.index()] as u32;
+            let args_addr = return_stack.wrapping_add(4);
             ntdll::pending_cross_process_items();
-            u64::from(ntdll::system_service(
-                number,
-                return_stack.wrapping_add(4) as usize as *const u32,
-            ))
+            let mut status = ntdll::system_service(number, args_addr as usize as *const u32);
+            if process.bnet_force_x86.is_active() {
+                status = process
+                    .bnet_force_x86
+                    .after_syscall(number, u64::from(args_addr), status);
+            }
+            u64::from(status)
         };
 
         if self.context.rip == entry {

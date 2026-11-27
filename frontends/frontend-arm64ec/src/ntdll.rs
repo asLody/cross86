@@ -1884,7 +1884,9 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
     }
     let mut cursor = allocation;
     for _ in 0..65_536 {
-        let info = query(cursor).ok()?;
+        let Ok(info) = query(cursor) else {
+            break;
+        };
         if info.allocation_base as usize != allocation || info.region_size == 0 {
             break;
         }
@@ -1900,12 +1902,14 @@ pub fn allocation_range(address: usize) -> Option<(u64, u64)> {
 #[cfg(not(test))]
 pub unsafe fn heap_alloc(size: usize) -> *mut c_void {
     let _callback = translator_memory_guard();
+    let _suppress = memory_events::suppress();
     unsafe { RtlAllocateHeap(process_heap(), 0, size) }
 }
 
 #[cfg(not(test))]
 pub unsafe fn heap_free(memory: *mut c_void) {
     let _callback = translator_memory_guard();
+    let _suppress = memory_events::suppress();
     unsafe {
         RtlFreeHeap(process_heap(), 0, memory);
     }
@@ -1999,20 +2003,54 @@ pub fn smc_platform() -> SmcPlatform {
 
 #[cfg(not(test))]
 fn process_heap() -> *mut c_void {
+    const HEAP_GROWABLE: u32 = 0x0000_0002;
+
     let cached = PROCESS_HEAP.load(Ordering::Acquire);
     if !cached.is_null() {
         return cached;
     }
-    let heap = unsafe {
-        current_peb()
-            .cast::<u8>()
-            .add(0x30)
-            .cast::<*mut c_void>()
-            .read()
+    // Use a private translator heap instead of PEB->ProcessHeap. Guest threads
+    // may be suspended by NtSuspendThread while holding the guest process heap
+    // critical section; sharing that heap with the translator causes a deadlock
+    // when another thread holds an engine lock (e.g. publish_lock) and blocks
+    // on PEB->ProcessHeap while the suspending thread waits for it to suspend.
+    let created = unsafe {
+        RtlCreateHeap(
+            HEAP_GROWABLE,
+            ptr::null_mut(),
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+        )
     };
-    let _ =
-        PROCESS_HEAP.compare_exchange(ptr::null_mut(), heap, Ordering::Release, Ordering::Acquire);
-    PROCESS_HEAP.load(Ordering::Acquire)
+    let heap = if !created.is_null() {
+        created
+    } else {
+        unsafe {
+            current_peb()
+                .cast::<u8>()
+                .add(0x30)
+                .cast::<*mut c_void>()
+                .read()
+        }
+    };
+    match PROCESS_HEAP.compare_exchange(
+        ptr::null_mut(),
+        heap,
+        Ordering::Release,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => heap,
+        Err(existing) => {
+            if !created.is_null() {
+                unsafe {
+                    RtlDestroyHeap(created);
+                }
+            }
+            existing
+        }
+    }
 }
 
 fn export_directory(module: *mut c_void) -> Option<&'static ExportDirectory> {
@@ -2355,6 +2393,19 @@ unsafe extern "system" {
     ) -> i32;
     fn NtSuspendThread(thread: *mut c_void, previous_count: *mut u32) -> i32;
     fn NtGetContextThread(thread: *mut c_void, context: *mut Arm64EcContext) -> i32;
+}
+
+#[cfg(not(test))]
+unsafe extern "system" {
+    fn RtlCreateHeap(
+        flags: u32,
+        heap_base: *mut c_void,
+        reserve_size: usize,
+        commit_size: usize,
+        lock: *mut c_void,
+        parameters: *const c_void,
+    ) -> *mut c_void;
+    fn RtlDestroyHeap(heap: *mut c_void) -> *mut c_void;
 }
 
 unsafe extern "C" {

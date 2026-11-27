@@ -9,6 +9,7 @@ use runtime::code::CodeHeap;
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
 use spin::{Mutex, Once};
 
+use crate::bnet::BnetForceX86;
 use crate::cpu::{ProcessorInfo, host_features};
 use crate::memory::Wow64Frontend;
 use crate::ntdll;
@@ -25,6 +26,7 @@ pub struct Process {
     pub syscall_bop: u64,
     pub unix_bop: u64,
     pub unix_dispatcher: Option<unsafe extern "C" fn(u64, u32, *mut core::ffi::c_void) -> u64>,
+    pub bnet_force_x86: BnetForceX86,
     terminating: AtomicBool,
     threads: Mutex<Vec<ThreadRecord>>,
 }
@@ -76,6 +78,7 @@ pub fn initialize() -> &'static Process {
                 .unwrap_or_default();
         let cpuid = CpuidTable::new_with_overrides(features, cpuid_overrides, 1, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
+        let bnet_force_x86 = BnetForceX86::initialize();
         Process {
             backend,
             engine,
@@ -84,6 +87,7 @@ pub fn initialize() -> &'static Process {
             syscall_bop: bop as u64,
             unix_bop: bop as u64 + 2,
             unix_dispatcher: ntdll::unix_call_dispatcher(),
+            bnet_force_x86,
             terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }

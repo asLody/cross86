@@ -28,6 +28,7 @@ const EXCEPTION_FLT_UNDERFLOW: u32 = 0xc000_0093;
 const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
 const EXCEPTION_INT_OVERFLOW: u32 = 0xc000_0095;
 const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xc000_0096;
+const STATUS_ASSERTION_FAILURE: u32 = 0xc000_0420;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
 const STATUS_EMULATION_SYSCALL: u32 = 0x4000_0039;
@@ -51,6 +52,7 @@ struct ExceptionPointers {
 pub(super) struct GuestException {
     record: ExceptionRecord,
     context_pc_delta: i64,
+    should_set_rf: bool,
 }
 
 impl GuestException {
@@ -58,6 +60,7 @@ impl GuestException {
         Self {
             record,
             context_pc_delta: 0,
+            should_set_rf: false,
         }
     }
 }
@@ -108,11 +111,17 @@ pub(crate) fn prepare_guest_fault(state: &mut ThreadState, fault: SynchronousFau
         )
         .unwrap_or_else(|| panic!("guest exception stack underflow"))
     };
+    let mut handler_eflags = state.context.reconstruct_rflags() as u32;
     if fault.trap_vector() == Some(TrapVector::Db) {
+        handler_eflags &= !(RFLAGS_TF as u32);
         unsafe {
             (*(frame_address as *mut GuestExceptionFrame)).context.cpsr &= !(1 << 21);
         }
     }
+    if exception.should_set_rf {
+        handler_eflags |= crate::eflags_sideband::EFLAGS_RF_BIT;
+    }
+    crate::eflags_sideband::publish_exception_eflags(handler_eflags);
     state.context.rflags_system &= !RFLAGS_TF;
     state.context.gpr[4] = frame_address;
     process.exception_dispatcher as u64
@@ -193,7 +202,9 @@ fn record_for_generated(
         TrapVector::Ud => super::EXCEPTION_ILLEGAL_INSTRUCTION,
         TrapVector::Ss => EXCEPTION_STACK_OVERFLOW,
         TrapVector::Gp => {
-            if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2d {
+            if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2c {
+                STATUS_ASSERTION_FAILURE
+            } else if fault.error_code & 7 == 2 && fault.error_code >> 3 == 0x2d {
                 record.number_parameters = 1;
                 record.exception_information[0] = guest.gpr[0] as usize;
                 EXCEPTION_BREAKPOINT
@@ -217,6 +228,7 @@ fn record_for_generated(
     GuestException {
         record,
         context_pc_delta: pc_delta,
+        should_set_rf: crate::eflags_sideband::should_set_resume_flag(fault),
     }
 }
 
@@ -302,6 +314,15 @@ pub(super) unsafe fn set_guest_exception_context(
     }) else {
         return false;
     };
+    let mut handler_eflags = state.context.reconstruct_rflags() as u32;
+    if exception.record.exception_code == EXCEPTION_SINGLE_STEP {
+        handler_eflags &= !(RFLAGS_TF as u32);
+    }
+    if exception.should_set_rf {
+        handler_eflags |= crate::eflags_sideband::EFLAGS_RF_BIT;
+    }
+    crate::eflags_sideband::publish_exception_eflags(handler_eflags);
+    state.context.rflags_system &= !RFLAGS_TF;
     native.sp = frame_address;
     native.pc = dispatcher as u64;
     true
@@ -327,9 +348,11 @@ unsafe fn write_exception_frame(
         (*frame).context.pc = (*frame).context.pc.wrapping_add_signed(guest_pc_delta);
         (*frame).record = record;
     }
-    state.save_exception(unsafe { (*frame).context.pc }, unsafe {
-        (*frame).context.sp
-    });
+    if !crate::eflags_sideband::is_enabled() {
+        state.save_exception(unsafe { (*frame).context.pc }, unsafe {
+            (*frame).context.sp
+        });
+    }
     let mut log_values = [0_u64; 7 + runtime::context::GPR_COUNT];
     log_values[..7].copy_from_slice(&[
         record.exception_code as u64,
@@ -480,6 +503,39 @@ mod tests {
         assert_eq!(exception.record.exception_address as usize, 0x1000);
         assert_eq!(exception.context_pc_delta, -1);
         assert_eq!(exception.record.number_parameters, 1);
+        assert!(!exception.should_set_rf);
+    }
+
+    #[test]
+    fn generated_int2c_maps_to_assertion_failure_without_rf() {
+        let mut guest = GuestContext::default();
+        guest.rip = 0x2000;
+        let fault = SynchronousFault::with_cause(
+            TrapVector::Gp,
+            ExceptionCause::Unspecified,
+            (0x2c << 3) | 2,
+        );
+
+        let exception = record_for_generated(ExceptionRecord::empty(), fault, &guest);
+
+        assert_eq!(exception.record.exception_code, STATUS_ASSERTION_FAILURE);
+        assert_eq!(exception.record.exception_address as usize, 0x2000);
+        assert_eq!(exception.context_pc_delta, 0);
+        assert_eq!(exception.record.number_parameters, 0);
+        assert!(!exception.should_set_rf);
+    }
+
+    #[test]
+    fn generated_privileged_gp_requests_resume_flag() {
+        let mut guest = GuestContext::default();
+        guest.rip = 0x3000;
+        let fault = SynchronousFault::with_cause(TrapVector::Gp, ExceptionCause::Unspecified, 0);
+
+        let exception = record_for_generated(ExceptionRecord::empty(), fault, &guest);
+
+        assert_eq!(exception.record.exception_code, EXCEPTION_PRIV_INSTRUCTION);
+        assert_eq!(exception.record.exception_address as usize, 0x3000);
+        assert!(exception.should_set_rf);
     }
 
     #[test]

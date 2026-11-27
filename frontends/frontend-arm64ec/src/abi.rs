@@ -39,6 +39,7 @@ const _: () = {
     assert!(GuestContextLayout::RET_CACHE_MASK == 0x08);
     assert!(GuestContextLayout::CALLBACK_FAST_RIP == 0x508);
     assert!(GuestContextLayout::CALLBACK_FAST_HOST == 0x510);
+    assert!(GuestContextLayout::NATIVE_RETURN_COOKIE == 0x570);
     // entry.S indexes the return target cache with RET_CACHE_INDEX_SHIFT and
     // probes RET_CACHE_WAYS entries of RET_CACHE_ENTRY_SIZE bytes.
     assert!(RET_CACHE_BUCKET_SHIFT - RET_CACHE_GUEST_SHIFT == 1);
@@ -93,6 +94,10 @@ pub struct Arm64EcContext {
 }
 
 impl Arm64EcContext {
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0; 0x4d0] }
+    }
     #[inline]
     pub unsafe fn read_u16(&self, offset: usize) -> u16 {
         unsafe {
@@ -170,6 +175,26 @@ impl Arm64EcContext {
             );
         }
         value
+    }
+}
+
+/// Backing storage for `CpuArea.context_amd64` large enough for Wine's
+/// `union ARM64EC_NT_XCONTEXT` (`0xcd0` bytes, 64-byte aligned for XSTATE).
+/// Owning this storage per thread ensures `context_amd64` never aliases
+/// `CpuArea.emulator_data_inline`.
+#[repr(C, align(64))]
+pub struct Arm64EcExtendedContext {
+    pub context: Arm64EcContext,
+    _extended: [u8; 0x830],
+}
+
+impl Arm64EcExtendedContext {
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            context: Arm64EcContext::zeroed(),
+            _extended: [0; 0x830],
+        }
     }
 }
 
@@ -427,6 +452,8 @@ const _: () = {
     assert!(size_of::<EntryFrame>() == 0x190);
     assert!(offset_of!(EntryFrame, pstate) == 0x80);
     assert!(offset_of!(EntryFrame, xmm) == 0x90);
+    assert!(size_of::<Arm64EcExtendedContext>() >= 0xcd0);
+    assert!(offset_of!(Arm64EcExtendedContext, context) == 0);
 };
 
 unsafe extern "C" {

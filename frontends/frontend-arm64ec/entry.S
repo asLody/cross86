@@ -21,6 +21,7 @@
 .equ TAIL_FLAGS, 256
 .equ CALLBACK_FAST_RIP, 0x508
 .equ CALLBACK_FAST_HOST, 0x510
+.equ NATIVE_RETURN_COOKIE, 0x570
 .equ MXCSR_DEFAULT, 0x1f80
 
 // Compiled-entry live-in; must match backend_aarch64::shared::abi::CALLRET_SP.
@@ -165,7 +166,9 @@ ec_entry cross86_arm64ec_enter
   mrs x6, nzcv
   ldr x15, [x18, #0x1788]
 cross86_enter_cookie:
-  ldr x12, [x15, #0x50]
+  ldr x28, [x15, #0x30]
+  cbz x28, cross86_regular_entry
+  ldr x12, [x28, #NATIVE_RETURN_COOKIE]
   cbz x12, cross86_regular_entry
   adrp x16, Cross86PendingInvalidationState
   add x16, x16, :lo12:Cross86PendingInvalidationState
@@ -185,7 +188,6 @@ cross86_shadow_candidate:
   mov x10, sp
   cmp x16, x10
   b.ne cross86_shadow_rsp_miss
-  ldr x28, [x15, #0x30]
   ldr JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
   ldp x11, x13, [JIT_CALLRET_SP]
   cmp x11, x9
@@ -193,7 +195,7 @@ cross86_shadow_candidate:
   add JIT_CALLRET_SP, JIT_CALLRET_SP, #16
   str JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
   // The entry thunk has already restored guest RAX in x8.
-  str xzr, [x15, #0x50]
+  str xzr, [x28, #NATIVE_RETURN_COOKIE]
   mov w16, #1
   strh w16, [x15]
   mov x23, sp
@@ -203,7 +205,6 @@ cross86_shadow_candidate:
   br x12
 
 cross86_cached_candidate:
-  ldr x28, [x15, #0x30]
   ldp x10, x11, [x28, #RET_CACHE_PTR]
   and x11, x11, x9, lsl #RET_CACHE_INDEX_SHIFT
   add x10, x10, x11
@@ -226,7 +227,7 @@ cross86_cached_candidate:
   ldr w16, [x16]
   cbnz w16, cross86_cached_miss
   ldr JIT_CALLRET_SP, [x28, #CALLRET_STACK_PTR]
-  str xzr, [x15, #0x50]
+  str xzr, [x28, #NATIVE_RETURN_COOKIE]
   mov w16, #1
   strh w16, [x15]
   mov x23, sp
@@ -242,7 +243,7 @@ cross86_cached_candidate:
   br x13
 
 cross86_cached_miss:
-  str xzr, [x15, #0x50]
+  str xzr, [x28, #NATIVE_RETURN_COOKIE]
   b cross86_regular_entry
 
 cross86_shadow_range_miss:
@@ -254,7 +255,7 @@ cross86_shadow_rsp_miss:
 cross86_shadow_rip_miss:
 
 cross86_abandon_native_return:
-  str xzr, [x15, #0x50]
+  str xzr, [x28, #NATIVE_RETURN_COOKIE]
   b cross86_regular_entry
 
 cross86_callback_candidate:
@@ -266,7 +267,7 @@ cross86_callback_candidate:
   mov w12, #MXCSR_DEFAULT
   cmp w16, w12
   b.ne cross86_regular_entry
-  str xzr, [x15, #0x50]
+  str xzr, [x28, #NATIVE_RETURN_COOKIE]
   mov w16, #1
   strh w16, [x15]
   mov x23, sp
@@ -375,11 +376,11 @@ cross86_arm64ec_native_exit:
   cbnz x16, 1f
   mov x16, sp
   orr x16, x16, #1
-  str x16, [x17, #0x50]
+  str x16, [x28, #NATIVE_RETURN_COOKIE]
   b 2f
 1:
   mov x16, sp
-  str x16, [x17, #0x50]
+  str x16, [x28, #NATIVE_RETURN_COOKIE]
 2:
   strh wzr, [x17]
   ldr x17, [x17, #0x20]

@@ -15,6 +15,7 @@ mod config_file;
 mod context_bridge;
 mod cpu;
 mod deferred_invalidation;
+mod eflags_sideband;
 mod exception;
 mod exception_resume;
 mod exports;

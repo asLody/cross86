@@ -57,7 +57,38 @@ pub(super) fn classify(code: Code, operands: Operands<'_>) -> Option<InstClass> 
     ) {
         return Some(InstClass::Trap(aarch64_ir::TrapKind::InvalidOpcode));
     }
-    if matches!(code, Code::Rdpmc | Code::Sysenter) {
+    if matches!(
+        code,
+        Code::Rdpmc
+            | Code::Sysenter
+            | Code::Invd
+            | Code::Wbinvd
+            | Code::Wbnoinvd
+            | Code::Clts
+            | Code::Rdmsr
+            | Code::Wrmsr
+            | Code::Invlpg_m
+            | Code::Swapgs
+            | Code::Sysretd
+            | Code::Sysretq
+            | Code::Sysexitd
+            | Code::Sysexitq
+            | Code::Lgdt_m1632
+            | Code::Lgdt_m1664
+            | Code::Lidt_m1632
+            | Code::Lidt_m1664
+            | Code::Lldt_rm16
+            | Code::Ltr_rm16
+            | Code::Lmsw_rm16
+            | Code::Mov_r32_cr
+            | Code::Mov_r64_cr
+            | Code::Mov_cr_r32
+            | Code::Mov_cr_r64
+            | Code::Mov_r32_dr
+            | Code::Mov_r64_dr
+            | Code::Mov_dr_r32
+            | Code::Mov_dr_r64
+    ) {
         return Some(InstClass::Trap(aarch64_ir::TrapKind::GeneralProtection {
             error_code: 0,
         }));

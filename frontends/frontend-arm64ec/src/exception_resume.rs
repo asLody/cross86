@@ -33,9 +33,7 @@ struct Continuation {
 
 impl ExceptionStack {
     pub(crate) fn new() -> Self {
-        Self {
-            frames: Vec::with_capacity(2),
-        }
+        Self { frames: Vec::new() }
     }
 
     pub(crate) fn save(&mut self, guest: &GuestContext, rip: u64, rsp: u64) {

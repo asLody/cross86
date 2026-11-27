@@ -373,6 +373,44 @@ pub fn system_service(number: u32, args: *const u32) -> u32 {
     unsafe { Wow64SystemServiceEx(number, args) }
 }
 
+pub fn ntdll_native_module() -> *mut c_void {
+    ntdll_module()
+}
+
+pub fn ntdll_x86_module() -> *mut c_void {
+    #[repr(C)]
+    struct SystemDllInitBlock {
+        version: u32,
+        unknown1: [u32; 3],
+        unknown2: u64,
+        p_ldr_initialize_thunk: u64,
+        p_ki_user_exception_dispatcher: u64,
+        p_ki_user_apc_dispatcher: u64,
+        p_ki_user_callback_dispatcher: u64,
+        p_rtl_user_thread_start: u64,
+        p_rtl_p_query_process_debug_information_remote: u64,
+        ntdll_handle: u64,
+    }
+
+    let module = ntdll_module();
+    if module.is_null() {
+        return ptr::null_mut();
+    }
+    let block = find_export(module, c"LdrSystemDllInitBlock");
+    if block.is_null() {
+        return ptr::null_mut();
+    }
+    let handle = unsafe { (*block.cast::<SystemDllInitBlock>()).ntdll_handle };
+    handle as usize as *mut c_void
+}
+
+pub fn find_export(module: *mut c_void, name: &core::ffi::CStr) -> *mut c_void {
+    if module.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { RtlFindExportedRoutineByName(module, name.as_ptr()) }
+}
+
 pub fn unix_call_dispatcher() -> Option<UnixCallDispatcher> {
     let module = ntdll_module();
     if module.is_null() {
@@ -440,15 +478,45 @@ pub fn smc_platform() -> SmcPlatform {
 }
 
 fn process_heap() -> *mut c_void {
+    const HEAP_GROWABLE: u32 = 0x0000_0002;
+
     let cached = PROCESS_HEAP.load(Ordering::Acquire);
     if !cached.is_null() {
         return cached;
     }
-    let teb = current_teb();
-    let peb = unsafe { teb.add(0x60).cast::<*mut u8>().read() };
-    let heap = unsafe { peb.add(0x30).cast::<*mut c_void>().read() };
-    PROCESS_HEAP.store(heap, Ordering::Release);
-    heap
+    let created = unsafe {
+        RtlCreateHeap(
+            HEAP_GROWABLE,
+            ptr::null_mut(),
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    };
+    let heap = if !created.is_null() {
+        created
+    } else {
+        let teb = current_teb();
+        let peb = unsafe { teb.add(0x60).cast::<*mut u8>().read() };
+        unsafe { peb.add(0x30).cast::<*mut c_void>().read() }
+    };
+    match PROCESS_HEAP.compare_exchange(
+        ptr::null_mut(),
+        heap,
+        Ordering::Release,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => heap,
+        Err(existing) => {
+            if !created.is_null() {
+                unsafe {
+                    RtlDestroyHeap(created);
+                }
+            }
+            existing
+        }
+    }
 }
 
 fn ntdll_module() -> *mut c_void {
@@ -493,6 +561,15 @@ fn unicode_name_eq(name: &UnicodeString, expected: &[u8]) -> bool {
 
 unsafe extern "system" {
     fn DbgPrint(format: *const c_char, ...) -> i32;
+    fn RtlCreateHeap(
+        flags: u32,
+        heap_base: *mut c_void,
+        reserve_size: usize,
+        commit_size: usize,
+        lock: *mut c_void,
+        parameters: *const c_void,
+    ) -> *mut c_void;
+    fn RtlDestroyHeap(heap: *mut c_void) -> *mut c_void;
     fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
     fn RtlFreeHeap(heap: *mut c_void, flags: u32, address: *mut c_void) -> u8;
     fn NtTerminateProcess(process: Handle, status: NtStatus) -> NtStatus;

@@ -82,7 +82,9 @@ pub unsafe fn reset(
     let Some(state) = (unsafe { thread::from_cpu_area(cpu_area) }) else {
         return STATUS_SUCCESS;
     };
-    if let Some(context) = unsafe { guest_context.as_mut() } {
+    if !crate::eflags_sideband::is_enabled()
+        && let Some(context) = unsafe { guest_context.as_mut() }
+    {
         state.patch_exception_context(context);
     }
 
