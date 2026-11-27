@@ -171,6 +171,7 @@ pub struct ThreadState {
     runner: JitThread,
     pub context: GuestContext,
     prepared: Option<PreparedExecution>,
+    pending_single_step: bool,
     exceptions: ExceptionStack,
     memory_events: UnsafeCell<ThreadEvents>,
     native_exclusive: NativeExclusiveState,
@@ -190,6 +191,7 @@ impl ThreadState {
             ),
             context,
             prepared: None,
+            pending_single_step: false,
             exceptions: ExceptionStack::new(),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
             native_exclusive: NativeExclusiveState::default(),
@@ -230,6 +232,7 @@ impl ThreadState {
         context: &Arm64EcContext,
         frame: &mut EntryFrame,
     ) -> DispatchTarget {
+        self.pending_single_step = false;
         let resumed_guest_rip = self
             .runner
             .resolve_frontend_entry(unsafe { context.read_u64(CONTEXT_RIP) });
@@ -276,7 +279,10 @@ impl ThreadState {
                 CodeTarget::X64(address) => self.context.rip = address,
             }
 
-            if self.runner.code_write_retry_pending() || self.context.rflags_system & TF != 0 {
+            if self.pending_single_step
+                || self.runner.code_write_retry_pending()
+                || self.context.rflags_system & TF != 0
+            {
                 let target = self.run_until_native();
                 context_bridge::export_entry_frame(&self.context, frame);
                 return target;
@@ -330,6 +336,7 @@ impl ThreadState {
         context: &Arm64EcContext,
         frame: &mut EntryFrame,
     ) -> DispatchTarget {
+        self.pending_single_step = false;
         {
             let _callbacks = unsafe { CallbackGuard::enter() };
             process_native_work();
@@ -383,15 +390,52 @@ impl ThreadState {
         ControlFlow::Break(DispatchTarget::native(target))
     }
 
+    fn deliver_single_step(&mut self) -> DispatchTarget {
+        self.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
+        let fault =
+            SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugSingleStep, 0);
+        let target = exception::prepare_guest_fault(self, fault);
+        crate::perf_map::log_execution_break(target, &self.context);
+        DispatchTarget::native(target)
+    }
+
+    fn finish_single_step(&mut self) -> ControlFlow<DispatchTarget> {
+        if matches!(classify_code_target(self.context.rip), CodeTarget::Arm64Ec(_)) {
+            // Crossing into ARM64EC while single-stepping must enter via the
+            // normal EC thunk (aligned SP + valid LR) rather than delivering
+            // #DB with RIP pointing at native ARM64EC code.
+            self.pending_single_step = true;
+            return ControlFlow::Continue(());
+        }
+        ControlFlow::Break(self.deliver_single_step())
+    }
+
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
             match classify_code_target(self.context.rip) {
-                CodeTarget::Arm64Ec(address) => return DispatchTarget::arm64ec(address),
+                CodeTarget::Arm64Ec(address) => {
+                    if let Some(area) = unsafe { current_cpu_area().as_mut() } {
+                        area.in_syscall_callback = 0;
+                    }
+                    return DispatchTarget::arm64ec(address);
+                }
                 CodeTarget::X64(address) => self.context.rip = address,
             }
 
+            let mut step_return_trampoline = false;
+            if self.pending_single_step {
+                self.pending_single_step = false;
+                let x64_return_instr = crate::abi::X64ReturnInstr.load(Ordering::Acquire) as u64;
+                if self.context.rip == x64_return_instr {
+                    step_return_trampoline = true;
+                } else {
+                    return self.deliver_single_step();
+                }
+            }
+
             let code_write_retry = self.runner.code_write_retry_pending();
-            let trap_flag_single_step = self.context.rflags_system & TF != 0;
+            let trap_flag_single_step =
+                step_return_trampoline || self.context.rflags_system & TF != 0;
             let result = {
                 let _callbacks = unsafe { CallbackGuard::enter() };
                 if code_write_retry {
@@ -444,11 +488,7 @@ impl ThreadState {
                 )
             )
         {
-            self.context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::Trap, self.context.rip);
-            let fault =
-                SynchronousFault::with_cause(TrapVector::Db, ExceptionCause::DebugSingleStep, 0);
-            let target = exception::prepare_guest_fault(self, fault);
-            return self.break_to_native(target);
+            return self.finish_single_step();
         }
         match exit_tag {
             Some(
@@ -508,7 +548,11 @@ impl ThreadState {
                     if crate::syscall_fastpath::try_handle_nt_query_virtual_memory(
                         &mut self.context,
                     ) {
-                        return ControlFlow::Continue(());
+                        return if trap_flag_single_step {
+                            self.finish_single_step()
+                        } else {
+                            ControlFlow::Continue(())
+                        };
                     }
                     exception::prepare_syscall(self)
                         .unwrap_or_else(|| panic!("ARM64EC syscall has no dispatcher frame"))
@@ -559,6 +603,9 @@ impl ThreadState {
                 }
             }
             tag => panic!("unsupported ARM64EC translated exit: {tag:?}"),
+        }
+        if trap_flag_single_step {
+            return self.finish_single_step();
         }
         ControlFlow::Continue(())
     }
