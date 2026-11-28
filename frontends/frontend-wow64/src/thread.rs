@@ -18,6 +18,7 @@ use runtime::{EngineThread, ExecutionResult};
 use crate::abi::{
     NativeContext, UnixCallFrame, WOW64_CONTEXT_CONTROL, WOW64_CONTEXT_EXTENDED_REGISTERS,
     WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER, WOW64_CONTEXT_SEGMENTS, Wow64Context,
+    Wow64FloatingSaveArea,
 };
 use crate::exception::HostException;
 use crate::memory::Wow64Frontend;
@@ -387,36 +388,52 @@ impl ThreadState {
         }
 
         let stack = self.context.gpr[Gpr::Rsp.index()] as u32;
-        let mut return_bytes = [0_u8; 4];
-        if ntdll::read_memory(u64::from(stack), &mut return_bytes).is_err() {
-            return false;
-        }
-        let return_ip = u32::from_le_bytes(return_bytes);
-        let mut return_stack = stack.wrapping_add(4);
-        self.publish_context();
-        let result = if entry == process.unix_bop {
-            let mut bytes = [0_u8; core::mem::size_of::<UnixCallFrame>()];
-            if ntdll::read_memory(u64::from(return_stack), &mut bytes).is_err() {
+        if entry == process.unix_bop {
+            const FRAME_SIZE: usize = core::mem::size_of::<UnixCallFrame>();
+            let mut bytes = [0_u8; 4 + FRAME_SIZE];
+            if !read_wow64_stack_bytes(stack, &mut bytes) {
                 return false;
             }
-            let frame = unsafe { bytes.as_ptr().cast::<UnixCallFrame>().read_unaligned() };
-            return_stack = return_stack.wrapping_add(core::mem::size_of::<UnixCallFrame>() as u32);
+            let return_ip = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let frame = unsafe {
+                bytes
+                    .as_ptr()
+                    .add(4)
+                    .cast::<UnixCallFrame>()
+                    .read_unaligned()
+            };
+            let return_stack = stack.wrapping_add(4 + FRAME_SIZE as u32);
+            self.publish_context();
             let Some(dispatch) = process.unix_dispatcher else {
                 return false;
             };
-            unsafe { dispatch(frame.handle, frame.id, frame.args as usize as *mut c_void) }
-        } else {
-            let number = self.context.gpr[Gpr::Rax.index()] as u32;
-            let args_addr = return_stack.wrapping_add(4);
-            ntdll::pending_cross_process_items();
-            let mut status = ntdll::system_service(number, args_addr as usize as *const u32);
-            if process.bnet_force_x86.is_active() {
-                status = process
-                    .bnet_force_x86
-                    .after_syscall(number, u64::from(args_addr), status);
+            let result =
+                unsafe { dispatch(frame.handle, frame.id, frame.args as usize as *mut c_void) };
+            if self.context.rip == entry {
+                self.context.gpr[Gpr::Rax.index()] = result;
+                self.context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
+                self.context.rip = u64::from(return_ip);
             }
-            u64::from(status)
-        };
+            return true;
+        }
+
+        let mut return_bytes = [0_u8; 4];
+        if !read_wow64_stack_bytes(stack, &mut return_bytes) {
+            return false;
+        }
+        let return_ip = u32::from_le_bytes(return_bytes);
+        let return_stack = stack.wrapping_add(4);
+        self.publish_context();
+        let number = self.context.gpr[Gpr::Rax.index()] as u32;
+        let args_addr = return_stack.wrapping_add(4);
+        ntdll::pending_cross_process_items();
+        let mut status = ntdll::system_service(number, args_addr as usize as *const u32);
+        if process.bnet_force_x86.is_active() {
+            status = process
+                .bnet_force_x86
+                .after_syscall(number, u64::from(args_addr), status);
+        }
+        let result = u64::from(status);
 
         if self.context.rip == entry {
             self.context.gpr[Gpr::Rax.index()] = result;
@@ -471,6 +488,89 @@ fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, flags:
     }
 }
 
+fn wow64_stack_range_contains(stack_limit: u32, stack_base: u32, address: u32, len: usize) -> bool {
+    let Ok(len) = u32::try_from(len) else {
+        return false;
+    };
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    stack_limit != 0 && stack_limit < stack_base && address >= stack_limit && end <= stack_base
+}
+
+fn read_wow64_stack_bytes(address: u32, dst: &mut [u8]) -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        let wow_teb = ntdll::wow_teb();
+        if wow_teb != 0 {
+            let teb = wow_teb as usize as *const u8;
+            let stack_base = unsafe { teb.add(4).cast::<u32>().read_unaligned() };
+            let stack_limit = unsafe { teb.add(8).cast::<u32>().read_unaligned() };
+            if wow64_stack_range_contains(stack_limit, stack_base, address, dst.len()) {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        address as usize as *const u8,
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                    );
+                }
+                return true;
+            }
+        }
+    }
+    ntdll::read_memory(u64::from(address), dst).is_ok()
+}
+
+fn synthesize_x87_status_word(status: u16, control: u16, top: u8) -> u16 {
+    let mut out = (status & 0xc7ff) | (u16::from(top & 7) << 11);
+    let pending_unmasked = (out & 0x003f) & !(control & 0x003f);
+    out &= !0x8080;
+    if pending_unmasked != 0 {
+        out |= 0x8080;
+    }
+    out
+}
+
+fn derive_float_save_from_fx(
+    context: &GuestContext,
+    extended_registers: &[u8; 512],
+) -> Option<Wow64FloatingSaveArea> {
+    let mut register_area = [0_u8; 80];
+    let mut tag_word = 0_u16;
+    for slot in 0..8_u8 {
+        if (context.x87_tag_abridged >> slot) & 1 == 0 {
+            tag_word |= 3 << (slot * 2);
+            let idx = slot as usize;
+            if ((context.x87_precise_valid >> idx) & 1) != 0 || context.x87_stack[idx] != 0 {
+                return None;
+            }
+        }
+    }
+    if context.x87_tag_abridged != 0 {
+        for logical in 0..8_usize {
+            let slot = context.x87_top.wrapping_add(logical as u8) & 7;
+            if ((context.x87_tag_abridged >> slot) & 1) != 0 {
+                let src = 0x20 + logical * 16;
+                let dst = logical * 10;
+                register_area[dst..dst + 10].copy_from_slice(&extended_registers[src..src + 10]);
+            }
+        }
+    }
+    let status_word =
+        synthesize_x87_status_word(context.fp_status, context.fp_control, context.x87_top);
+    Some(Wow64FloatingSaveArea {
+        control_word: u32::from(context.fp_control) | 0xffff_0000,
+        status_word: u32::from(status_word) | 0xffff_0000,
+        tag_word: u32::from(tag_word) | 0xffff_0000,
+        error_offset: 0,
+        error_selector: 0,
+        data_offset: 0,
+        data_selector: 0xffff_0000,
+        register_area,
+        cr0_npx_state: u32::from(context.fp_status) | 0xffff_0000,
+    })
+}
+
 fn store_floating_state(context: &mut GuestContext, target: &mut Wow64Context, flags: u32) {
     let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
     let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
@@ -482,6 +582,12 @@ fn store_floating_state(context: &mut GuestContext, target: &mut Wow64Context, f
                 LegacyStateFormat::Fx,
                 8,
             );
+        }
+        if has_fp
+            && let Some(float_save) = derive_float_save_from_fx(context, &target.extended_registers)
+        {
+            target.float_save = float_save;
+            return;
         }
     }
     if has_fp {
@@ -658,5 +764,60 @@ mod tests {
         assert_eq!(restored.x87_top, 7);
         assert_eq!(restored.x87_tag_abridged, 1 << 7);
         assert_eq!(restored.x87_stack[7], 3.5_f64.to_bits());
+    }
+
+    #[test]
+    fn combined_floating_store_matches_fnsave_byte_for_byte() {
+        let mut cases = [GuestContext::default(), GuestContext::default()];
+        cases[0].fp_control = 0x037f;
+        cases[0].fp_status = 0x0001;
+
+        cases[1].fp_control = 0x027e;
+        cases[1].x87_top = 6;
+        cases[1].fp_status = (6 << 11) | 0x0001;
+        cases[1].x87_tag_abridged = (1 << 6) | (1 << 7);
+        cases[1].x87_stack[6] = 3.5_f64.to_bits();
+        cases[1].x87_stack[7] = (-12.25_f64).to_bits();
+        cases[1].x87_precise_signif[6] = 0xe000_0000_0000_0000;
+        cases[1].x87_precise_signexp[6] = 0x4000;
+        cases[1].x87_precise_valid = 1 << 6;
+
+        for mut guest in cases {
+            let mut baseline_guest = guest.clone();
+            let mut combined = Wow64Context::default();
+            store_floating_state(
+                &mut guest,
+                &mut combined,
+                WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS,
+            );
+
+            let mut fp_only = Wow64Context::default();
+            store_floating_state(&mut baseline_guest, &mut fp_only, WOW64_CONTEXT_FLOATING_POINT);
+
+            let combined_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    ptr::addr_of!(combined.float_save).cast::<u8>(),
+                    core::mem::size_of::<Wow64FloatingSaveArea>(),
+                )
+            };
+            let baseline_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    ptr::addr_of!(fp_only.float_save).cast::<u8>(),
+                    core::mem::size_of::<Wow64FloatingSaveArea>(),
+                )
+            };
+            assert_eq!(combined_bytes, baseline_bytes);
+        }
+    }
+
+    #[test]
+    fn wow64_stack_range_bounds_check() {
+        assert!(wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x0010_0000, 20));
+        assert!(wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x001f_ffec, 20));
+        assert!(!wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x001f_ffed, 20));
+        assert!(!wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x000f_fffc, 4));
+        assert!(!wow64_stack_range_contains(0, 0x0020_0000, 0x0010_0000, 4));
+        assert!(!wow64_stack_range_contains(0x0020_0000, 0x0010_0000, 0x0015_0000, 4));
+        assert!(!wow64_stack_range_contains(0x0010_0000, u32::MAX, u32::MAX - 2, 4));
     }
 }

@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use runtime::compile::{CodeImage, CodeSource, GuestRange, MemoryOrderOverride, StaticTarget};
 use runtime::frontend::Frontend;
@@ -21,6 +21,7 @@ const PAGE_GUARD: u32 = 0x100;
 const MEM_IMAGE: u32 = 0x0100_0000;
 const CODE_RANGE_CACHE_SIZE: usize = 256;
 const PERMISSION_CACHE_SIZE: usize = 256;
+const NATIVE_FFS_CACHE_SIZE: usize = 256;
 const FAST_FORWARD_SEQUENCE: [u8; 10] =
     [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9];
 const NATIVE_LEAF_WORDS: usize = 1024;
@@ -29,6 +30,7 @@ const NATIVE_LEAF_TOTAL_WORDS: usize = NATIVE_LEAF_WORDS + NATIVE_LEAF_BACKWARD_
 const NATIVE_LEAF_PATHS: usize = 64;
 const NATIVE_LEAF_TRAMPOLINES: usize = 4;
 const TEB_REGISTER: u32 = 18;
+static LEAF_LOG_BUDGET: AtomicU32 = AtomicU32::new(256);
 
 #[derive(Copy, Clone)]
 struct CodeRangeCacheEntry {
@@ -208,9 +210,68 @@ impl PermissionCache {
     }
 }
 
+#[derive(Copy, Clone)]
+struct NativeFfsCacheEntry {
+    address: u64,
+    resolved: Option<(u64, bool)>,
+}
+
+struct NativeFfsCache {
+    sequence: u64,
+    entries: [Option<NativeFfsCacheEntry>; NATIVE_FFS_CACHE_SIZE],
+    next_victim: usize,
+}
+
+impl NativeFfsCache {
+    const fn new() -> Self {
+        Self {
+            sequence: 0,
+            entries: [None; NATIVE_FFS_CACHE_SIZE],
+            next_victim: 0,
+        }
+    }
+
+    fn find(&self, sequence: u64, address: u64) -> Option<Option<(u64, bool)>> {
+        if self.sequence != sequence {
+            return None;
+        }
+        for entry in self.entries.iter().flatten() {
+            if entry.address == address {
+                return Some(entry.resolved);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, sequence: u64, address: u64, resolved: Option<(u64, bool)>) {
+        if self.sequence != sequence {
+            self.entries = [None; NATIVE_FFS_CACHE_SIZE];
+            self.next_victim = 0;
+            self.sequence = sequence;
+        }
+        let new_entry = NativeFfsCacheEntry { address, resolved };
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|entry| entry.address == address))
+        {
+            *slot = Some(new_entry);
+            return;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(new_entry);
+            return;
+        }
+        let victim = self.next_victim % NATIVE_FFS_CACHE_SIZE;
+        self.next_victim = (victim + 1) % NATIVE_FFS_CACHE_SIZE;
+        self.entries[victim] = Some(new_entry);
+    }
+}
+
 static CODE_RANGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static CODE_RANGE_CACHE: RwLock<CodeRangeCache> = RwLock::new(CodeRangeCache::new());
 static PERMISSION_CACHE: RwLock<PermissionCache> = RwLock::new(PermissionCache::new());
+static NATIVE_FFS_CACHE: RwLock<NativeFfsCache> = RwLock::new(NativeFfsCache::new());
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Arm64EcFrontend;
@@ -300,9 +361,21 @@ impl Frontend for Arm64EcFrontend {
     }
 }
 
-/// Resolves an x64 fast-forward-sequence export thunk to its ARM64EC body and
-/// whether the body is a leaf that needs no native exit.
 pub(crate) fn resolve_native_ffs(address: u64) -> Option<(u64, bool)> {
+    let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
+    if let Some(cached) = NATIVE_FFS_CACHE.read().find(sequence, address)
+        && CODE_RANGE_SEQUENCE.load(Ordering::Acquire) == sequence
+    {
+        return cached;
+    }
+    let resolved = resolve_native_ffs_uncached(address);
+    if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) == sequence {
+        NATIVE_FFS_CACHE.write().insert(sequence, address, resolved);
+    }
+    resolved
+}
+
+fn resolve_native_ffs_uncached(address: u64) -> Option<(u64, bool)> {
     let mut thunk = [0; 14];
     read_process_memory(address, &mut thunk).ok()?;
     if thunk[..FAST_FORWARD_SEQUENCE.len()] != FAST_FORWARD_SEQUENCE {
@@ -317,28 +390,86 @@ pub(crate) fn resolve_native_ffs(address: u64) -> Option<(u64, bool)> {
     {
         return None;
     }
-    Some((body, native_leaf(body) && is_leaf_export(address)))
+    let export = lookup_leaf_export(address);
+    let allowed = export.is_some_and(|(matched, _)| matched);
+    let log_enabled = crate::perf_map::transfer_log_enabled();
+    if !allowed {
+        if log_enabled {
+            let name_prefix = export.map_or([0_u8; 16], |(_, prefix)| prefix);
+            let diag = match walk_native_leaf_diagnosed(body, &read_leaf_word, &mut |_| {}) {
+                Ok(()) => LeafDiagnostic {
+                    reason: LeafRejectReason::NotAllowlisted,
+                    pc: body,
+                    word: 0,
+                },
+                Err(diag) => diag,
+            };
+            log_leaf_rejection(address, body, diag, name_prefix);
+        }
+        return Some((body, false));
+    }
+    match walk_native_leaf_diagnosed(body, &read_leaf_word, &mut |_| {}) {
+        Ok(()) => {
+            if log_enabled {
+                let name_prefix = export.map_or([0_u8; 16], |(_, prefix)| prefix);
+                log_leaf_accept(address, body, name_prefix);
+            }
+            Some((body, true))
+        }
+        Err(diag) => {
+            if log_enabled {
+                let name_prefix = export.map_or([0_u8; 16], |(_, prefix)| prefix);
+                log_leaf_rejection(address, body, diag, name_prefix);
+            }
+            Some((body, false))
+        }
+    }
 }
 
-/// Exports a leaf call can stand in for. An ARM64EC body has the AArch64 calling
-/// convention, and only its entry thunk maps a signature with floating-point,
-/// large structure or hidden result arguments from the x64 one, which code cannot
-/// show. These take at most three integer arguments, or one double in xmm0, and
-/// return one integer: the fault path in `exception::host_fault` restores three.
 const LEAF_EXPORTS: &[&[u8]] = &[
     b"GetCurrentProcess",
     b"GetCurrentProcessId",
+    b"GetCurrentProcessorNumber",
     b"GetCurrentThread",
     b"GetCurrentThreadId",
     b"GetLastError",
+    b"GetTickCount",
+    b"GetTickCount64",
+    b"QueryPerformanceCounter",
+    b"QueryPerformanceFrequency",
     b"RtlCompareMemory",
     b"RtlCopyMemory",
     b"RtlFillMemory",
+    b"RtlGetCurrentPeb",
+    b"RtlGetCurrentProcessorNumber",
+    b"RtlGetLastWin32Error",
+    b"RtlMoveMemory",
+    b"RtlQueryPerformanceCounter",
+    b"RtlQueryPerformanceFrequency",
+    b"RtlSetLastWin32Error",
     b"RtlZeroMemory",
     b"SetLastError",
     b"TlsGetValue",
+    b"TlsSetValue",
+    b"_byteswap_uint64",
+    b"_byteswap_ulong",
+    b"_byteswap_ushort",
     b"_finite",
     b"_isnan",
+    b"abs",
+    b"isalnum",
+    b"isalpha",
+    b"isdigit",
+    b"islower",
+    b"isspace",
+    b"isupper",
+    b"isxdigit",
+    b"labs",
+    b"llabs",
+    b"lstrcmpA",
+    b"lstrcmpW",
+    b"lstrlenA",
+    b"lstrlenW",
     b"memchr",
     b"memcmp",
     b"memcpy",
@@ -346,26 +477,29 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"memset",
     b"strchr",
     b"strcmp",
+    b"strcpy",
     b"strlen",
     b"strncmp",
+    b"strncpy",
     b"strnlen",
+    b"strnlen_s",
     b"strrchr",
     b"strstr",
+    b"tolower",
+    b"toupper",
     b"wcschr",
     b"wcscmp",
+    b"wcscpy",
     b"wcslen",
     b"wcsncmp",
+    b"wcsncpy",
     b"wcsnlen",
+    b"wcsnlen_s",
     b"wcsrchr",
     b"wcsstr",
 ];
 
-/// Whether `address` is the export of its image under a name in `LEAF_EXPORTS`.
-fn is_leaf_export(address: u64) -> bool {
-    leaf_export_name_matches(address).unwrap_or(false)
-}
-
-fn leaf_export_name_matches(address: u64) -> Option<bool> {
+fn lookup_leaf_export(address: u64) -> Option<(bool, [u8; 16])> {
     let image = query(address).ok()?.allocation_base as u64;
     let target = u32::try_from(address.checked_sub(image)?).ok()?;
     let read_u32 = |rva: u64| {
@@ -374,10 +508,9 @@ fn leaf_export_name_matches(address: u64) -> Option<bool> {
         Some(u32::from_le_bytes(bytes))
     };
     let headers = u64::from(read_u32(0x3c)?);
-    // The export directory is the first data directory of a PE32+ optional header.
     let directory = u64::from(read_u32(headers + 24 + 112)?);
     if directory == 0 {
-        return Some(false);
+        return Some((false, [0; 16]));
     }
     let field = |offset: u64| read_u32(directory + offset).map(u64::from);
     let (functions, names) = (field(20)?, field(24)?);
@@ -393,13 +526,100 @@ fn leaf_export_name_matches(address: u64) -> Option<bool> {
         .chunks_exact(2)
         .position(|value| usize::from(u16::from_le_bytes([value[0], value[1]])) == ordinal)?;
     let name_rva = read_u32(name_table + name_index as u64 * 4)?;
-    let mut name = [0_u8; 32];
-    read_process_memory(image + u64::from(name_rva), &mut name).ok()?;
-    Some(
-        LEAF_EXPORTS
-            .iter()
-            .any(|leaf| name.get(..leaf.len()) == Some(*leaf) && name.get(leaf.len()) == Some(&0)),
-    )
+    let name_addr = image.checked_add(u64::from(name_rva))?;
+    let mut name = [0_u8; 64];
+    let page_avail = (4096 - (name_addr & 4095)) as usize;
+    let read_len = page_avail.min(name.len());
+    read_process_memory(name_addr, &mut name[..read_len]).ok()?;
+    if read_len < name.len() && !name[..read_len].contains(&0) {
+        let _ = read_process_memory(name_addr + read_len as u64, &mut name[read_len..]);
+    }
+    let mut prefix = [0_u8; 16];
+    for (dst, &byte) in prefix.iter_mut().zip(name.iter()) {
+        if byte == 0 {
+            break;
+        }
+        *dst = byte;
+    }
+    let matched = LEAF_EXPORTS
+        .iter()
+        .any(|leaf| name.get(..leaf.len()) == Some(*leaf) && name.get(leaf.len()) == Some(&0));
+    Some((matched, prefix))
+}
+
+fn log_leaf_accept(address: u64, body: u64, name_prefix: [u8; 16]) {
+    if LEAF_LOG_BUDGET
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
+            budget.checked_sub(1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let name_lo = u64::from_le_bytes([
+        name_prefix[0],
+        name_prefix[1],
+        name_prefix[2],
+        name_prefix[3],
+        name_prefix[4],
+        name_prefix[5],
+        name_prefix[6],
+        name_prefix[7],
+    ]);
+    let name_hi = u64::from_le_bytes([
+        name_prefix[8],
+        name_prefix[9],
+        name_prefix[10],
+        name_prefix[11],
+        name_prefix[12],
+        name_prefix[13],
+        name_prefix[14],
+        name_prefix[15],
+    ]);
+    crate::perf_map::log_transfer_event(b"leaf_ok", &[address, body, name_lo, name_hi]);
+}
+
+fn log_leaf_rejection(address: u64, body: u64, diag: LeafDiagnostic, name_prefix: [u8; 16]) {
+    if LEAF_LOG_BUDGET
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
+            budget.checked_sub(1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let name_lo = u64::from_le_bytes([
+        name_prefix[0],
+        name_prefix[1],
+        name_prefix[2],
+        name_prefix[3],
+        name_prefix[4],
+        name_prefix[5],
+        name_prefix[6],
+        name_prefix[7],
+    ]);
+    let name_hi = u64::from_le_bytes([
+        name_prefix[8],
+        name_prefix[9],
+        name_prefix[10],
+        name_prefix[11],
+        name_prefix[12],
+        name_prefix[13],
+        name_prefix[14],
+        name_prefix[15],
+    ]);
+    crate::perf_map::log_transfer_event(
+        b"leaf_rej",
+        &[
+            address,
+            body,
+            diag.reason as u64,
+            diag.pc,
+            u64::from(diag.word),
+            name_lo,
+            name_hi,
+        ],
+    );
 }
 
 fn read_leaf_word(address: u64) -> Option<u32> {
@@ -409,11 +629,6 @@ fn read_leaf_word(address: u64) -> Option<u32> {
         .map(|()| u32::from_le_bytes(bytes))
 }
 
-fn native_leaf(entry: u64) -> bool {
-    native_leaf_in(entry, &read_leaf_word)
-}
-
-/// Whether `pc` is an instruction of the native leaf at `entry`.
 pub(crate) fn native_leaf_holds(entry: u64, pc: u64) -> bool {
     leaf_holds_in(entry, pc, &read_leaf_word)
 }
@@ -423,26 +638,52 @@ fn leaf_holds_in(entry: u64, pc: u64, read: &impl Fn(u64) -> Option<u32>) -> boo
     walk_native_leaf(entry, read, &mut |address| held |= address == pc) && held
 }
 
+#[cfg(test)]
 fn native_leaf_in(entry: u64, read: &impl Fn(u64) -> Option<u32>) -> bool {
     walk_native_leaf(entry, read, &mut |_| {})
 }
 
-/// Walks every path of a native body up to its returns. A leaf runs on the JIT
-/// stack with the guest's FPCR and with the guest's state still in registers, so
-/// it may only compute in volatile registers and access memory, whose faults
-/// call it again through the full native exit. The flags it clobbers are volatile
-/// across x64 calls, as on that exit.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum LeafRejectReason {
+    TrampolineRead = 1,
+    OutOfRange = 2,
+    InstructionRead = 3,
+    PathBudget = 4,
+    Instruction = 5,
+    NotAllowlisted = 6,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct LeafDiagnostic {
+    reason: LeafRejectReason,
+    pc: u64,
+    word: u32,
+}
+
 fn walk_native_leaf(
-    mut entry: u64,
+    entry: u64,
     read: &impl Fn(u64) -> Option<u32>,
     visit: &mut impl FnMut(u64),
 ) -> bool {
-    // A trampoline, such as memcpy to memmove, does not count as the body.
+    walk_native_leaf_diagnosed(entry, read, visit).is_ok()
+}
+
+fn walk_native_leaf_diagnosed(
+    mut entry: u64,
+    read: &impl Fn(u64) -> Option<u32>,
+    visit: &mut impl FnMut(u64),
+) -> Result<(), LeafDiagnostic> {
     for _ in 0..NATIVE_LEAF_TRAMPOLINES {
         match read(entry).map(leaf_step) {
             Some(LeafStep::Branch(delta)) => entry = entry.saturating_add_signed(delta),
             Some(_) => break,
-            None => return false,
+            None => {
+                return Err(LeafDiagnostic {
+                    reason: LeafRejectReason::TrampolineRead,
+                    pc: entry,
+                    word: 0,
+                });
+            }
         }
     }
     let mut visited = [0_u64; NATIVE_LEAF_TOTAL_WORDS / 64];
@@ -453,10 +694,18 @@ fn walk_native_leaf(
         let mut offset = pending[paths];
         loop {
             let Some(index) = (offset / 4).checked_add(NATIVE_LEAF_BACKWARD_WORDS as i64) else {
-                return false;
+                return Err(LeafDiagnostic {
+                    reason: LeafRejectReason::OutOfRange,
+                    pc: entry.saturating_add_signed(offset),
+                    word: 0,
+                });
             };
             if !(0..NATIVE_LEAF_TOTAL_WORDS as i64).contains(&index) {
-                return false;
+                return Err(LeafDiagnostic {
+                    reason: LeafRejectReason::OutOfRange,
+                    pc: entry.saturating_add_signed(offset),
+                    word: 0,
+                });
             }
             let index = index as usize;
             let (word, bit) = (index / 64, 1_u64 << (index & 63));
@@ -467,7 +716,11 @@ fn walk_native_leaf(
             let address = entry.saturating_add_signed(offset);
             visit(address);
             let Some(instruction) = read(address) else {
-                return false;
+                return Err(LeafDiagnostic {
+                    reason: LeafRejectReason::InstructionRead,
+                    pc: address,
+                    word: 0,
+                });
             };
             match leaf_step(instruction) {
                 LeafStep::Return => break,
@@ -475,17 +728,27 @@ fn walk_native_leaf(
                 LeafStep::Branch(delta) => offset += delta,
                 LeafStep::Fork(delta) => {
                     if paths == pending.len() {
-                        return false;
+                        return Err(LeafDiagnostic {
+                            reason: LeafRejectReason::PathBudget,
+                            pc: address,
+                            word: instruction,
+                        });
                     }
                     pending[paths] = offset + delta;
                     paths += 1;
                     offset += 4;
                 }
-                LeafStep::Reject => return false,
+                LeafStep::Reject => {
+                    return Err(LeafDiagnostic {
+                        reason: LeafRejectReason::Instruction,
+                        pc: address,
+                        word: instruction,
+                    });
+                }
             }
         }
     }
-    true
+    Ok(())
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -516,12 +779,14 @@ fn leaf_step(word: u32) -> LeafStep {
             LeafStep::Next,
         )
     };
-    // RET, and hints and barriers.
     if word == 0xd65f_03c0 {
         return LeafStep::Return;
     }
     if word & 0xffff_f01f == 0xd503_201f || word & 0xffff_f09f == 0xd503_309f {
         return LeafStep::Next;
+    }
+    if word & 0xffff_ffe0 == 0xd53b_e000 || word & 0xffff_ffe0 == 0xd53b_e040 {
+        return next(&[rd]);
     }
     if word & 0xfc00_0000 == 0x1400_0000 {
         return LeafStep::Branch(sign_extended(word & 0x03ff_ffff, 26) * 4);
@@ -968,9 +1233,9 @@ fn allows_x64_translation(value: u32, _wine_synchronous: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeRangeCache, CodeRangeCacheEntry, LeafStep, MemoryPerms, PAGE_EXECUTE_READ,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache, PermissionCacheEntry,
-        allows_x64_translation, leaf_holds_in, leaf_step, native_leaf_in,
+        CodeRangeCache, CodeRangeCacheEntry, LeafStep, MemoryPerms, NativeFfsCache,
+        PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache,
+        PermissionCacheEntry, allows_x64_translation, leaf_holds_in, leaf_step, native_leaf_in,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -1212,5 +1477,16 @@ mod tests {
         assert!(!allows_x64_translation(PAGE_READONLY, true));
         assert!(!allows_x64_translation(PAGE_READWRITE, true));
         assert!(!allows_x64_translation(PAGE_NOACCESS, true));
+    }
+
+    #[test]
+    fn native_leaf_accepts_counter_mrs_and_caches_ffs_by_sequence() {
+        assert!(is_leaf(&[0xd53b_e040, 0xd53b_e001, 0xd65f_03c0]));
+        assert_eq!(leaf_step(0xd53b_e053), LeafStep::Reject);
+        let mut cache = NativeFfsCache::new();
+        assert_eq!(cache.find(1, 0x1000), None);
+        cache.insert(1, 0x1000, Some((0x2000, true)));
+        assert_eq!(cache.find(1, 0x1000), Some(Some((0x2000, true))));
+        assert_eq!(cache.find(2, 0x1000), None);
     }
 }

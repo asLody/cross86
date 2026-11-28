@@ -3,7 +3,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::context::{Gpr, GuestContext};
-use spin::Mutex;
+use spin::RwLock;
 
 use crate::ntdll::{self, MemoryBasicInformation};
 
@@ -19,36 +19,24 @@ struct QueryCacheEntry {
     base: u64,
     end: u64,
     info: [u8; MEMORY_BASIC_INFORMATION_SIZE],
-    stamp: u32,
 }
 
 struct QueryCache {
     entries: [Option<QueryCacheEntry>; QUERY_CACHE_SIZE],
-    stamp: u32,
+    next_victim: usize,
 }
 
 impl QueryCache {
     const fn new() -> Self {
         Self {
             entries: [None; QUERY_CACHE_SIZE],
-            stamp: 1,
+            next_victim: 0,
         }
     }
 
-    fn next_stamp(&mut self) -> u32 {
-        let stamp = self.stamp;
-        self.stamp = self.stamp.wrapping_add(1).max(1);
-        stamp
-    }
-
-    fn find(&mut self, process: u64, address: u64) -> Option<[u8; MEMORY_BASIC_INFORMATION_SIZE]> {
-        for index in 0..self.entries.len() {
-            let Some(mut entry) = self.entries[index] else {
-                continue;
-            };
+    fn find(&self, process: u64, address: u64) -> Option<[u8; MEMORY_BASIC_INFORMATION_SIZE]> {
+        for entry in self.entries.iter().flatten() {
             if entry.process == process && address >= entry.base && address < entry.end {
-                entry.stamp = self.next_stamp();
-                self.entries[index] = Some(entry);
                 return Some(entry.info);
             }
         }
@@ -70,42 +58,47 @@ impl QueryCache {
             return;
         }
 
-        let victim = self
-            .entries
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or_else(|| {
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, entry)| entry.map_or(u32::MAX, |entry| entry.stamp))
-                    .map_or(0, |(index, _)| index)
-            });
-        let stamp = self.next_stamp();
-        self.entries[victim] = Some(QueryCacheEntry {
+        let new_entry = QueryCacheEntry {
             process,
             base,
             end,
             info: bytes,
-            stamp,
-        });
+        };
+        if let Some(slot) = self.entries.iter_mut().find(|slot| {
+            slot.is_some_and(|entry| {
+                entry.process == process && entry.base == base && entry.end == end
+            })
+        }) {
+            *slot = Some(new_entry);
+            return;
+        }
+
+        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(new_entry);
+            return;
+        }
+
+        let victim = self.next_victim % QUERY_CACHE_SIZE;
+        self.next_victim = (victim + 1) % QUERY_CACHE_SIZE;
+        self.entries[victim] = Some(new_entry);
     }
 
     fn clear(&mut self) {
         self.entries = [None; QUERY_CACHE_SIZE];
+        self.next_victim = 0;
     }
 }
 
-static QUERY_CACHE: Mutex<QueryCache> = Mutex::new(QueryCache::new());
+static QUERY_CACHE: RwLock<QueryCache> = RwLock::new(QueryCache::new());
 
 pub(crate) fn invalidate() {
-    QUERY_CACHE.lock().clear();
+    QUERY_CACHE.write().clear();
 }
 
 pub(crate) fn query_current(address: usize) -> Result<MemoryBasicInformation, i32> {
     let process = ntdll::current_process_handle();
     let address = address as u64;
-    if let Some(bytes) = QUERY_CACHE.lock().find(process, address) {
+    if let Some(bytes) = QUERY_CACHE.read().find(process, address) {
         return Ok(decode_info(&bytes));
     }
 
@@ -124,7 +117,7 @@ pub(crate) fn query_current(address: usize) -> Result<MemoryBasicInformation, i3
 
     let info = unsafe { info.assume_init() };
     let bytes = bytes_for_info(&info);
-    QUERY_CACHE.lock().insert(process, address, &info, bytes);
+    QUERY_CACHE.write().insert(process, address, &info, bytes);
     Ok(info)
 }
 
@@ -192,8 +185,8 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
         return false;
     }
 
-    if let Some(info) = QUERY_CACHE.lock().find(process, address) {
-        if ntdll::write_memory_raw(information, &info).is_ok() {
+    if let Some(info) = QUERY_CACHE.read().find(process, address) {
+        if write_guest_stack_or_memory(context, information, &info) {
             log_query_event(b"vq_hit", context, &[address, information]);
             finish_syscall(context, STATUS_SUCCESS);
             return true;
@@ -211,8 +204,8 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
         return_size,
     );
     if status >= 0 {
-        if let Some((info, bytes)) = read_info(information) {
-            QUERY_CACHE.lock().insert(process, address, &info, bytes);
+        if let Some((info, bytes)) = read_info(context, information) {
+            QUERY_CACHE.write().insert(process, address, &info, bytes);
             log_query_event(
                 b"vq_insert",
                 context,
@@ -229,20 +222,87 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
     true
 }
 
+fn thread_stack_range_contains(
+    rsp: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    address: u64,
+    len: usize,
+) -> bool {
+    let Some(end) = address.checked_add(len as u64) else {
+        return false;
+    };
+    stack_limit != 0
+        && stack_limit < stack_base
+        && rsp >= stack_limit
+        && address >= rsp
+        && end <= stack_base
+}
+
+fn in_current_thread_stack(context: &GuestContext, address: u64, len: usize) -> bool {
+    #[cfg(all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    ))]
+    {
+        let rsp = context.gpr[Gpr::Rsp.index()];
+        let teb = crate::abi::current_teb();
+        if teb.is_null() {
+            return false;
+        }
+        let stack_base = unsafe { teb.cast::<u8>().add(0x08).cast::<u64>().read_unaligned() };
+        let stack_limit = unsafe { teb.cast::<u8>().add(0x10).cast::<u64>().read_unaligned() };
+        thread_stack_range_contains(rsp, stack_limit, stack_base, address, len)
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )))]
+    {
+        let _ = (context, address, len);
+        false
+    }
+}
+
+fn read_guest_stack_or_memory(context: &GuestContext, address: u64, dst: &mut [u8]) -> bool {
+    if in_current_thread_stack(context, address, dst.len()) {
+        unsafe {
+            ptr::copy_nonoverlapping(address as usize as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        return true;
+    }
+    ntdll::read_memory(address, dst).is_ok()
+}
+
+fn write_guest_stack_or_memory(context: &GuestContext, address: u64, src: &[u8]) -> bool {
+    if in_current_thread_stack(context, address, src.len()) {
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), address as usize as *mut u8, src.len());
+        }
+        return true;
+    }
+    ntdll::write_memory_raw(address, src).is_ok()
+}
+
 fn read_stack_tail(context: &GuestContext) -> Option<(u64, u64)> {
     let address = context.gpr[Gpr::Rsp.index()].checked_add(0x28)?;
     let mut bytes = [0_u8; 16];
-    ntdll::read_memory(address, &mut bytes).ok()?;
+    if !read_guest_stack_or_memory(context, address, &mut bytes) {
+        return None;
+    }
     let information_size = u64::from_le_bytes(bytes[..8].try_into().ok()?);
     let return_size = u64::from_le_bytes(bytes[8..].try_into().ok()?);
     Some((information_size, return_size))
 }
 
 fn read_info(
+    context: &GuestContext,
     address: u64,
 ) -> Option<(MemoryBasicInformation, [u8; MEMORY_BASIC_INFORMATION_SIZE])> {
     let mut bytes = [0_u8; MEMORY_BASIC_INFORMATION_SIZE];
-    ntdll::read_memory(address, &mut bytes).ok()?;
+    if !read_guest_stack_or_memory(context, address, &mut bytes) {
+        return None;
+    }
     let info = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<MemoryBasicInformation>()) };
     Some((info, bytes))
 }
@@ -321,5 +381,49 @@ mod tests {
         assert_eq!(context.gpr[Gpr::Rax.index()], 0);
         assert_eq!(context.gpr[Gpr::Rcx.index()], 0x0000_0000_61cd_a626);
         assert_eq!(context.gpr[Gpr::R11.index()], 0x246);
+    }
+
+    #[test]
+    fn thread_stack_bounds_and_query_cache_behave_correctly() {
+        assert!(thread_stack_range_contains(
+            0x2000,
+            0x1000,
+            0x4000,
+            0x2028,
+            16
+        ));
+        assert!(!thread_stack_range_contains(
+            0x2000,
+            0x1000,
+            0x4000,
+            0x1ff0,
+            16
+        ));
+        assert!(!thread_stack_range_contains(
+            0x2000,
+            0x1000,
+            0x4000,
+            0x3ff8,
+            16
+        ));
+        assert!(!thread_stack_range_contains(
+            0x0800,
+            0x1000,
+            0x4000,
+            0x2000,
+            16
+        ));
+
+        let mut cache = QueryCache::new();
+        let mut info = unsafe { MaybeUninit::<MemoryBasicInformation>::zeroed().assume_init() };
+        info.base_address = 0x10000 as *mut core::ffi::c_void;
+        info.region_size = 0x2000;
+        let bytes = bytes_for_info(&info);
+        cache.insert(1, 0x10000, &info, bytes);
+        assert_eq!(cache.find(1, 0x11000), Some(bytes));
+        assert_eq!(cache.find(1, 0x12000), None);
+        assert_eq!(cache.find(2, 0x11000), None);
+        cache.clear();
+        assert_eq!(cache.find(1, 0x11000), None);
     }
 }
