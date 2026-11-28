@@ -4466,7 +4466,7 @@ fn call_return_addresses_follow_the_host_call() {
                 words[landing - 1] & 0xfc00_0000 == enc::bl(0)
                     || words[landing - 1] == enc::blr(JIT_ABI.runtime.resolver_scratch.into())
             );
-            let register = if indirect && guarded && !cfg!(target_arch = "arm64ec") {
+            let register = if indirect && guarded {
                 JIT_ABI.runtime.cache_address
             } else {
                 JIT_ABI.runtime.transfer
@@ -4478,8 +4478,42 @@ fn call_return_addresses_follow_the_host_call() {
                 words[address],
                 enc::adr(register.into(), ((landing - address) * 4) as i32)
             );
+            assert!(output.pushes_callret());
         }
     }
+}
+
+#[test]
+fn inline_indirect_jump_and_call_build_valid_split_plan() {
+    let mut options = TranslationOptions::default();
+    options.runtime_capabilities.callret_guard_pages = true;
+
+    let jmp_out = compile_with(
+        &[0xff, 0xe0],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    let jmp_hot_words = (jmp_out.epilogue_offset / 4) as usize;
+    assert!(
+        jmp_out.code_words()[..jmp_hot_words]
+            .contains(&enc::br(JIT_ABI.runtime.resolver_scratch.into()))
+    );
+    assert!(jmp_out.split_plan.is_some());
+
+    let call_out = compile_with(
+        &[0xff, 0xd0],
+        CompileRequest::new(0x1000),
+        HostFeatures::empty(),
+        options,
+    );
+    let call_hot_words = (call_out.epilogue_offset / 4) as usize;
+    assert!(
+        call_out.code_words()[..call_hot_words]
+            .contains(&enc::blr(JIT_ABI.runtime.resolver_scratch.into()))
+    );
+    assert!(call_out.pushes_callret());
+    assert!(call_out.split_plan.is_some());
 }
 
 #[test]

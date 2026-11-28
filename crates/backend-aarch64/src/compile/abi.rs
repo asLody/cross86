@@ -67,12 +67,8 @@ const ABI_ARG1: u8 = 1;
 const ABI_ARG2: u8 = 2;
 const ALLOCATABLE_GPRS: u32 = JIT_ABI.codegen.allocatable_gprs;
 const SCRATCH_GPRS: u32 = JIT_ABI.codegen.scratch_gprs;
-// Six cache-probe instructions plus the terminal BR. Spill-frame closure
-// instructions are added separately once allocation determines the frame.
-const INLINE_CACHE_PATCH_WORDS: u8 = 7;
-// ARM64EC keeps dynamic calls on the cold ABI path; only its redirect branch
-// occupies the body. Other targets retain room for the inline cache and call.
-const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 1 } else { 10 };
+const INLINE_CACHE_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 9 } else { 7 };
+const INLINE_CALL_PATCH_WORDS: u8 = if cfg!(target_arch = "arm64ec") { 12 } else { 10 };
 const INLINE_DIRECT_CALL_PATCH_WORDS: u8 = 4;
 const INLINE_RETURN_PATCH_WORDS: u8 = 5;
 const MAX_INLINE_PATCH_WORDS: usize = 32;
@@ -734,6 +730,7 @@ impl<'a> ExitEmitter<'a> {
         }
         let call = hot.len - 2;
         let landing = call + 1;
+        *self.pushes_callret = true;
         let link = emit_link(
             self.words,
             exit,
@@ -761,9 +758,6 @@ impl<'a> ExitEmitter<'a> {
         exit: CompiledExit,
         patch_start: usize,
     ) -> Result<bool, BackendError> {
-        if cfg!(target_arch = "arm64ec") {
-            return Ok(false);
-        }
         let Some((patch_words, patch_end)) = inline_patch_bounds(self.words, exit, patch_start)?
         else {
             return Ok(false);
@@ -783,6 +777,18 @@ impl<'a> ExitEmitter<'a> {
             return Ok(false);
         }
         let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
+        #[cfg(target_arch = "arm64ec")]
+        let native_branch = {
+            if hot.len + 2 > MAX_INLINE_PATCH_WORDS {
+                return Ok(false);
+            }
+            hot.emit(|writer| jit!(writer; and X(CACHE_ADDR), X(ABI_SCRATCH), #1_i64))?;
+            let branch = hot.len;
+            if !hot.push(enc::cbnz(1, CACHE_ADDR.into(), 0)) {
+                return Ok(false);
+            }
+            branch
+        };
         let call = hot.len;
         if !hot.push(enc::adr(CACHE_ADDR.into(), 0))
             || !hot.push(enc::stp_pre(
@@ -802,30 +808,102 @@ impl<'a> ExitEmitter<'a> {
         }
 
         let landing = hot.len - 1;
+        *self.pushes_callret = true;
         self.patch_continuation(return_rip, patch_start, patch_start + landing)?;
         hot.set(landing, self.words[patch_start + landing]);
         let second = self.words.len();
         let second_miss = emit_second_cache_lookup(self.words, target)?;
+        #[cfg(target_arch = "arm64ec")]
+        let second_native = {
+            append_jit(
+                self.words,
+                |writer| jit!(writer; and X(CACHE_ADDR), X(ABI_SCRATCH), #1_i64),
+            )?;
+            let branch = self.words.len();
+            self.words.push(enc::cbnz(1, CACHE_ADDR.into(), 0));
+            branch
+        };
         let to_call = self.words.len();
         self.words
             .push(enc::b(branch_delta(to_call, patch_start + call)?));
+
+        #[cfg(target_arch = "arm64ec")]
+        {
+            let native_call = self.words.len();
+            self.words[second_native] = enc::cbnz(
+                1,
+                CACHE_ADDR.into(),
+                branch19_delta(second_native, native_call)?,
+            );
+            hot.set(
+                native_branch,
+                enc::cbnz(
+                    1,
+                    CACHE_ADDR.into(),
+                    branch19_delta(patch_start + native_branch, native_call)?,
+                ),
+            );
+            let native_adr = self.words.len();
+            self.words.push(enc::adr(
+                TRANSFER_VALUE.into(),
+                adr_delta(native_adr, patch_start + landing)?,
+            ));
+            self.words.push(enc::stp_pre(
+                1,
+                return_address.index().into(),
+                TRANSFER_VALUE.into(),
+                CALLRET_SP.into(),
+                -CALLRET_STEP,
+            ));
+            let mut native = PatchWords::new();
+            if !emit_native_transfer_patch(&mut native, true)? {
+                return Err(BackendError::CodeTooLarge);
+            }
+            self.words.extend_from_slice(native.as_slice());
+            self.address_relocations
+                .emit(self.words, TRANSFER_VALUE, return_rip)?;
+            self.words
+                .push(enc::orr_shifted(1, 30, 31, TRANSFER_VALUE.into(), 0, 0));
+            emit_shared_tail(self.words, GuestContextLayout::JIT_RETURN_CACHE_ENTRY)?;
+        }
+
         let resolver = self.words.len();
-        self.words.push(enc::str_uoff(
-            1,
-            target.index().into(),
-            STATE_BASE.into(),
-            scaled_offset(GuestContextLayout::RIP, 8)?,
-        ));
-        self.words.push(enc::ldr_uoff(
-            1,
-            ABI_SCRATCH.into(),
-            STATE_BASE.into(),
-            scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
-        ));
-        let resolver_call = self.words.len();
-        self.words
-            .push(enc::b(branch_delta(resolver_call, patch_start + call)?));
         patch_cache_miss(self.words, second_miss, resolver)?;
+        #[cfg(target_arch = "arm64ec")]
+        {
+            let miss_adr = self.words.len();
+            self.words.push(enc::adr(
+                TRANSFER_VALUE.into(),
+                adr_delta(miss_adr, patch_start + landing)?,
+            ));
+            self.words.push(enc::stp_pre(
+                1,
+                return_address.index().into(),
+                TRANSFER_VALUE.into(),
+                CALLRET_SP.into(),
+                -CALLRET_STEP,
+            ));
+            emit_cache_miss(self.words, exit, self.decoded, self.address_relocations)?;
+        }
+        #[cfg(not(target_arch = "arm64ec"))]
+        {
+            self.words.push(enc::str_uoff(
+                1,
+                target.index().into(),
+                STATE_BASE.into(),
+                scaled_offset(GuestContextLayout::RIP, 8)?,
+            ));
+            self.words.push(enc::ldr_uoff(
+                1,
+                ABI_SCRATCH.into(),
+                STATE_BASE.into(),
+                scaled_offset(GuestContextLayout::JIT_CALL_MISS_ENTRY, 8)?,
+            ));
+            let resolver_call = self.words.len();
+            self.words
+                .push(enc::b(branch_delta(resolver_call, patch_start + call)?));
+        }
+
         hot.set(
             tag_miss,
             enc::cbnz(
@@ -1863,7 +1941,7 @@ fn try_emit_inline_cached_exit(
     patch_start: usize,
     address_relocations: &mut AddressRelocations,
 ) -> Result<bool, BackendError> {
-    let Some((_, patch_end)) = inline_patch_bounds(words, exit, patch_start)? else {
+    let Some((patch_words, patch_end)) = inline_patch_bounds(words, exit, patch_start)? else {
         return Ok(false);
     };
 
@@ -1871,18 +1949,50 @@ fn try_emit_inline_cached_exit(
         .unwrap_or_else(|| unreachable!("only dynamic indirect exits use cache patchpoints"));
     let mut hot = PatchWords::new();
     let tag_miss = emit_cache_probe_patch(&mut hot, target)?;
-    if !emit_frame_close_patch(&mut hot, frame) || !emit_cache_transfer_patch(&mut hot, false)? {
+    let transfer_in_hot = hot.len;
+    if !emit_frame_close_patch(&mut hot, frame) {
         return Ok(false);
     }
-    let mut second_hit = PatchWords::new();
-    if !emit_frame_close_patch(&mut second_hit, frame)
-        || !emit_cache_transfer_patch(&mut second_hit, false)?
-    {
+    #[cfg(target_arch = "arm64ec")]
+    let native_branch = {
+        if hot.len + 3 > MAX_INLINE_PATCH_WORDS {
+            return Ok(false);
+        }
+        hot.emit(|writer| jit!(writer; and X(CACHE_ADDR), X(ABI_SCRATCH), #1_i64))?;
+        let branch = hot.len;
+        if !hot.push(enc::cbnz(1, CACHE_ADDR.into(), 0)) {
+            return Ok(false);
+        }
+        branch
+    };
+    if !hot.push(enc::br(ABI_SCRATCH.into())) || hot.len > patch_words {
         return Ok(false);
     }
+
     let second = words.len();
     let second_miss = emit_second_cache_lookup(words, target)?;
-    words.extend_from_slice(second_hit.as_slice());
+    let to_transfer = words.len();
+    words.push(enc::b(branch_delta(
+        to_transfer,
+        patch_start + transfer_in_hot,
+    )?));
+    #[cfg(target_arch = "arm64ec")]
+    {
+        let native_jump = words.len();
+        let mut native = PatchWords::new();
+        if !emit_native_transfer_patch(&mut native, false)? {
+            return Err(BackendError::CodeTooLarge);
+        }
+        words.extend_from_slice(native.as_slice());
+        hot.set(
+            native_branch,
+            enc::cbnz(
+                1,
+                CACHE_ADDR.into(),
+                branch19_delta(patch_start + native_branch, native_jump)?,
+            ),
+        );
+    }
     let runtime = words.len();
     patch_cache_miss(words, second_miss, runtime)?;
     emit_exit_prefix(words, frame);
@@ -2620,12 +2730,17 @@ fn emit_cache_match_body(
     target: Gpr,
     way: usize,
 ) -> Result<usize, BackendError> {
+    let bucket = if target.index() == TRANSFER_VALUE {
+        CODEGEN_RESULT
+    } else {
+        TRANSFER_VALUE
+    };
     if way == 0 {
         let cache_shift = i64::from(RET_CACHE_BUCKET_SHIFT - RET_CACHE_GUEST_SHIFT);
         words.emit(|writer| {
             jit!(writer;
                 and X(ABI_SCRATCH), X(ABI_SCRATCH), X(target.index()), lsl #cache_shift;
-                add X(CODEGEN_RESULT), X(CACHE_ADDR), X(ABI_SCRATCH)
+                add X(bucket), X(CACHE_ADDR), X(ABI_SCRATCH)
             )
         })?;
     }
@@ -2633,7 +2748,7 @@ fn emit_cache_match_body(
         1,
         CACHE_ADDR.into(),
         ABI_SCRATCH.into(),
-        CODEGEN_RESULT.into(),
+        bucket.into(),
         i32::try_from(way * 2).map_err(|_| BackendError::CodeTooLarge)?,
     )) {
         return Err(BackendError::CodeTooLarge);
@@ -2706,12 +2821,14 @@ fn emit_cache_transfer_patch(
     {
         return Ok(false);
     }
+    emit_native_transfer_patch(words, direct_call)
+}
+
+fn emit_native_transfer_patch(
+    words: &mut PatchWords,
+    direct_call: bool,
+) -> Result<bool, BackendError> {
     words.emit(|writer| jit!(writer; and X(TRANSFER_VALUE), X(ABI_SCRATCH), #-4_i64))?;
-    // Every native transfer leaves through the full native exit, except a
-    // transfer to a pure integer leaf. A call branches past the exit to call the
-    // leaf directly, and a jump, which import thunks make, reaches it through the
-    // native jump stub. Bit 0 of x30 asks the exit to continue after a call, as
-    // the first linked call through the runtime does.
     let to_leaf = words.len;
     if direct_call
         && !words.push(enc::tbz(
@@ -2757,16 +2874,11 @@ fn emit_cache_transfer_patch(
         return Ok(false);
     }
     words.emit(|writer| {
-        // The guest RSP now points at the x64 shadow space. ARM64EC passes
-        // the following four stack arguments in x4..x7.
         jit!(writer;
             ldp X(4), X(5), [X(guest_rsp), #32];
             ldp X(6), X(7), [X(guest_rsp), #48]
         )
     })?;
-    // BLR keeps the leaf's RET on the return predictor's stack, whose next entry
-    // is the guest call's own. The leaf may use x17, and its fault path needs what
-    // it calls it with.
     let leaf_slot =
         |index: usize| scaled_offset(GuestContextLayout::NATIVE_LEAF_ARGS + index * 8, 8);
     Ok(words.push(enc::str_uoff(

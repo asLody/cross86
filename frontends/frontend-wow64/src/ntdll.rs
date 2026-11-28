@@ -221,7 +221,16 @@ pub fn protect(address: usize, size: usize, protection: u32) -> Result<u32, NtSt
             &mut old,
         )
     };
-    if status < 0 { Err(status) } else { Ok(old) }
+    if status < 0 {
+        Err(status)
+    } else {
+        let start = address as u64;
+        let end = start.saturating_add(size as u64);
+        if start < end {
+            crate::memory::invalidate_permission_cache(Some((start, end)));
+        }
+        Ok(old)
+    }
 }
 
 pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
@@ -241,12 +250,8 @@ pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
 }
 
 pub fn is_writable_memory(address: u64) -> bool {
-    let Ok(info) = query(address) else {
-        return false;
-    };
-    info.state == MEM_COMMIT
-        && (info.protect & PAGE_GUARD) == 0
-        && crate::memory::memory_perms(info.protect).contains(MemoryPerms::WRITE)
+    crate::memory::cached_memory_perms(address)
+        .is_ok_and(|perms| perms.contains(MemoryPerms::WRITE))
 }
 
 pub fn delay(milliseconds: u32) {

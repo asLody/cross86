@@ -17,6 +17,7 @@ windows-aarch64 = { path = "../../crates/windows-aarch64" }
 spin = { version = "0.10.0", default-features = false, features = [
     "mutex",
     "once",
+    "rwlock",
     "spin_mutex",
 ] }
 

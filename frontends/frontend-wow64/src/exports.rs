@@ -170,6 +170,11 @@ pub extern "C" fn BTCpuNotifyMemoryAlloc(
     status: u32,
 ) {
     if after != 0 && status == 0 {
+        let start = address as u64;
+        let end = start.saturating_add(size as u64);
+        if start < end {
+            crate::memory::invalidate_code_range_cache(Some((start, end)));
+        }
         invalidate(address, size);
     }
 }
@@ -186,6 +191,7 @@ pub extern "C" fn BTCpuNotifyMemoryProtect(
         let start = address as u64;
         let end = start.saturating_add(size as u64);
         if start < end {
+            crate::memory::invalidate_code_range_cache(Some((start, end)));
             let affected = crate::memory::poison_read_only(start, end);
             if let Some(process) = process::get() {
                 for (m_start, m_end) in affected {
@@ -209,6 +215,7 @@ pub extern "C" fn BTCpuNotifyMemoryFree(
         let start = address as u64;
         let end = start.saturating_add(size as u64);
         if start < end {
+            crate::memory::invalidate_code_range_cache(Some((start, end)));
             crate::memory::remove_read_only(start, end);
         }
         invalidate(address, size);
@@ -227,6 +234,7 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
     let start = address as u64;
     let end = start.saturating_add(size as u64);
     if start < end {
+        crate::memory::invalidate_code_range_cache(Some((start, end)));
         crate::memory::remove_read_only(start, end);
     }
     invalidate(address, size);
@@ -236,10 +244,19 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyUnmapViewOfSection(address: *mut c_void, after: i32, status: u32) {
     if after == 0 || status == 0 {
+        if let Some((start, end)) = crate::memory::allocation_range(address as u64) {
+            crate::memory::invalidate_code_range_cache(Some((start, end)));
+            crate::memory::remove_read_only(start, end);
+            if let Some(process) = process::get() {
+                process.engine.invalidate_guest_range(start, end);
+            }
+            return;
+        }
         if let Ok(info) = ntdll::query(address as u64) {
             let start = info.allocation_base as u64;
             let end = start.saturating_add(info.region_size as u64);
             if start < end {
+                crate::memory::invalidate_code_range_cache(Some((start, end)));
                 crate::memory::remove_read_only(start, end);
             }
         }
