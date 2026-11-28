@@ -89,10 +89,53 @@ impl PathSyscalls for LinuxSyscallDispatcher {
     }
 
     fn handle_getdents32(&self, fd: i32, guest_addr: u64, guest_len: u64) -> Result<usize, i32> {
-        self.fill_guest_output_prefix_buffer(guest_addr, guest_len, |buffer| {
-            let count = read_filtered_getdents64(fd, buffer)?;
-            rewrite_linux_dirents32(buffer, count)
-        })
+        const SEEK_SET: i32 = 0;
+        const SEEK_CUR: i32 = 1;
+        const MIN_HOST_DIRENT_BUF: usize = 512;
+        const MAX_HOST_DIRENT_BUF: usize = 32768;
+
+        let guest_cap = self.guest_writable_prefix_len(guest_addr, guest_len)?;
+        if guest_len == 0 {
+            return Err(ERRNO_EINVAL);
+        }
+        let start_off = hostcalls::lseek(fd, 0, SEEK_CUR).ok();
+        let host_cap = guest_cap
+            .saturating_add(guest_cap / 2)
+            .clamp(MIN_HOST_DIRENT_BUF, MAX_HOST_DIRENT_BUF);
+        let mut host_buf = vec![0_u8; host_cap];
+        let host_count = read_filtered_getdents64(fd, &mut host_buf)?;
+        if host_count == 0 {
+            return Ok(0);
+        }
+        let conversion = convert_linux_dirents32(&host_buf[..host_count], guest_cap)?;
+        if conversion.overflow_first {
+            if let Some(off) = start_off {
+                let _ = hostcalls::lseek(fd, off, SEEK_SET);
+            }
+            return Err(crate::abi::EOVERFLOW);
+        }
+        if conversion.too_small_first {
+            if let Some(off) = start_off {
+                let _ = hostcalls::lseek(fd, off, SEEK_SET);
+            }
+            return Err(ERRNO_EINVAL);
+        }
+        if let Err(errno) = self
+            .process
+            .write_memory(guest_addr, &conversion.bytes)
+            .map_err(map_memory_error_for_guest)
+        {
+            if let Some(off) = start_off {
+                let _ = hostcalls::lseek(fd, off, SEEK_SET);
+            }
+            return Err(errno);
+        }
+        if !conversion.consumed_all
+            && let Some(resume_off) = conversion.resume_offset
+        {
+            let _ = hostcalls::lseek(fd, resume_off, SEEK_SET);
+        }
+        Ok(conversion.bytes.len())
     }
 
     fn handle_readlinkat(
@@ -104,7 +147,7 @@ impl PathSyscalls for LinuxSyscallDispatcher {
     ) -> Result<usize, i32> {
         let buf_len = guest_len_usize(guest_buf_len)?;
         if buf_len == 0 {
-            return Ok(0);
+            return Err(ERRNO_EINVAL);
         }
 
         let raw_path = read_guest_c_string(&self.process, path_addr)?;

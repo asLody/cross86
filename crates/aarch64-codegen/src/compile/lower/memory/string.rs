@@ -82,6 +82,31 @@ impl LowerCtx<'_, '_, '_> {
         self.record_string_statepoint(word_offset, native_flags, progress)
     }
 
+    fn emit_segmented_address(
+        &mut self,
+        dst: Gpr,
+        offset: Gpr,
+        segment_base: ValueId,
+        address_width: Width,
+    ) -> Result<(), CompileError> {
+        let checkpoint = self.scratch.checkpoint();
+        let seg = self.input(segment_base, Width::X64)?;
+        match (self.emitter.superblock.mode(), address_width) {
+            (aarch64_ir::GuestMode::X86, Width::W32) => jit!(self.writer();
+                add W(dst.index()), W(seg.index()), W(offset.index())
+            )?,
+            (_, Width::W32) => jit!(self.writer();
+                add X(dst.index()), X(seg.index()), W(offset.index()), uxtw
+            )?,
+            (_, Width::X64) => jit!(self.writer();
+                add X(dst.index()), X(seg.index()), X(offset.index())
+            )?,
+        }
+        self.scratch.restore(checkpoint);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::compile::lower) fn string_load(
         &mut self,
         next_address: ValueId,
@@ -90,6 +115,7 @@ impl LowerCtx<'_, '_, '_> {
         previous: ValueId,
         count: ValueId,
         step: ValueId,
+        segment_base: ValueId,
     ) -> Result<(), CompileError> {
         let access = self.memory_access()?;
         let size = ScalarSize::from_access(access.size())
@@ -97,6 +123,8 @@ impl LowerCtx<'_, '_, '_> {
         let address_width = width(self.value_type(next_address)?)?;
         let value_width = width(self.value_type(result)?)?;
         let single = immediate(self.emitter.superblock, count) == Some(1);
+        let segment = (immediate(self.emitter.superblock, segment_base) != Some(0))
+            .then_some(segment_base);
 
         let (address_out, address_spill) = self.output_or_scratch(next_address)?;
         let (value_out, value_spill) = self.output_or_scratch(result)?;
@@ -112,7 +140,16 @@ impl LowerCtx<'_, '_, '_> {
 
         if single {
             let step = self.element_step(step, access.size())?;
-            self.load_string_element(access, size, address_out, value_out, value_width, None)?;
+            self.load_string_element(
+                access,
+                size,
+                address_out,
+                address_width,
+                segment,
+                value_out,
+                value_width,
+                None,
+            )?;
             self.advance_address(address_out, address_width, step)?;
         } else {
             let count_out = self.scratch.take()?;
@@ -142,6 +179,8 @@ impl LowerCtx<'_, '_, '_> {
                 access,
                 size,
                 address_out,
+                address_width,
+                segment,
                 value_out,
                 value_width,
                 Some(progress),
@@ -177,21 +216,37 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(value_out, value_spill)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_string_element(
         &mut self,
         access: MemoryAccess,
         size: ScalarSize,
         address: Gpr,
+        address_width: Width,
+        segment_base: Option<ValueId>,
         value: Gpr,
         value_width: Width,
         progress: Option<&[(StateSlot, Gpr, Width)]>,
     ) -> Result<(), CompileError> {
-        let loaded = if matches!(access.size(), AccessSize::Byte | AccessSize::Word) {
-            self.scratch.take()?
-        } else {
-            value
+        let checkpoint = self.scratch.checkpoint();
+        let (effective_address, loaded) = match (
+            segment_base,
+            matches!(access.size(), AccessSize::Byte | AccessSize::Word),
+        ) {
+            (Some(seg_base), true) => {
+                let ea = self.scratch.take()?;
+                self.emit_segmented_address(ea, address, seg_base, address_width)?;
+                (ea, ea)
+            }
+            (Some(seg_base), false) => {
+                let ea = self.scratch.take()?;
+                self.emit_segmented_address(ea, address, seg_base, address_width)?;
+                (ea, value)
+            }
+            (None, true) => (address, self.scratch.take()?),
+            (None, false) => (address, value),
         };
-        let address = HostAddress::base(address);
+        let address = HostAddress::base(effective_address);
         let relaxed = size.load(loaded, address);
         let fault = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -213,7 +268,10 @@ impl LowerCtx<'_, '_, '_> {
         let bits = match access.size() {
             AccessSize::Byte => 8,
             AccessSize::Word => 16,
-            AccessSize::Dword | AccessSize::Qword => return Ok(()),
+            AccessSize::Dword | AccessSize::Qword => {
+                self.scratch.restore(checkpoint);
+                return Ok(());
+            }
             AccessSize::Vec128 | AccessSize::Vec256 => unreachable!(),
         };
         match value_width {
@@ -224,6 +282,7 @@ impl LowerCtx<'_, '_, '_> {
                 bfxil X(value.index()), X(loaded.index()), #0, #bits
             )?,
         }
+        self.scratch.restore(checkpoint);
         Ok(())
     }
 
@@ -637,6 +696,7 @@ impl LowerCtx<'_, '_, '_> {
         self.record_string_statepoint(committed, false, &before_progress)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::compile::lower) fn string_copy(
         &mut self,
         next_source: ValueId,
@@ -646,6 +706,7 @@ impl LowerCtx<'_, '_, '_> {
         destination: ValueId,
         count: ValueId,
         step: ValueId,
+        segment_base: ValueId,
     ) -> Result<(), CompileError> {
         let access = self.memory_access()?;
         let size = ScalarSize::from_access(access.size())
@@ -654,6 +715,8 @@ impl LowerCtx<'_, '_, '_> {
         if self.value_type(next_destination)? != self.value_type(next_source)? {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
+        let segment = (immediate(self.emitter.superblock, segment_base) != Some(0))
+            .then_some(segment_base);
 
         let initial_scratch = self.scratch.checkpoint();
         let (destination_reg, destination_spill) = self.output_or_scratch(next_destination)?;
@@ -672,7 +735,13 @@ impl LowerCtx<'_, '_, '_> {
                 jit!(self.writer(); dmb 0x9_i64)?;
             }
 
-            let source_address = HostAddress::base(source_reg);
+            let source_ea = if let Some(seg_base) = segment {
+                self.emit_segmented_address(value, source_reg, seg_base, address_width)?;
+                value
+            } else {
+                source_reg
+            };
+            let source_address = HostAddress::base(source_ea);
             let relaxed = size.load(value, source_address);
             let load = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -742,6 +811,7 @@ impl LowerCtx<'_, '_, '_> {
             size,
             access,
             address_width,
+            segment_base: segment,
         };
 
         let skip_backward = match direction {
@@ -941,6 +1011,7 @@ impl LowerCtx<'_, '_, '_> {
         self.finish(count_out, count_spill)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::compile::lower) fn string_compare(
         &mut self,
         next_source: ValueId,
@@ -950,6 +1021,7 @@ impl LowerCtx<'_, '_, '_> {
         destination: ValueId,
         count: ValueId,
         step: ValueId,
+        segment_base: ValueId,
     ) -> Result<(), CompileError> {
         let control = StringCompareAccess::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
@@ -967,6 +1039,8 @@ impl LowerCtx<'_, '_, '_> {
         {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
+        let segment = (immediate(self.emitter.superblock, segment_base) != Some(0))
+            .then_some(segment_base);
 
         let (source_out, source_spill) = self.output_or_scratch(next_source)?;
         let (destination_out, destination_spill) = self.output_or_scratch(next_destination)?;
@@ -995,7 +1069,8 @@ impl LowerCtx<'_, '_, '_> {
             } else {
                 None
             };
-        if size == ScalarSize::Byte
+        if segment.is_none()
+            && size == ScalarSize::Byte
             && address_width == Width::X64
             && control.repeat() != StringRepeat::None
         {
@@ -1011,11 +1086,19 @@ impl LowerCtx<'_, '_, '_> {
             )?;
         }
         let loop_start = self.writer().pos();
-        for (address, value) in [
-            (source_out, source_value),
-            (destination_out, destination_value),
+        for (is_source, address, value) in [
+            (true, source_out, source_value),
+            (false, destination_out, destination_value),
         ] {
-            let address = HostAddress::base(address);
+            let effective_address = if is_source
+                && let Some(seg_base) = segment
+            {
+                self.emit_segmented_address(value, address, seg_base, address_width)?;
+                value
+            } else {
+                address
+            };
+            let address = HostAddress::base(effective_address);
             let relaxed = size.load(value, address);
             let fault = match access.order() {
                 MemoryOrder::Relaxed | MemoryOrder::Barriered => self.emit_word(relaxed)?,
@@ -1405,6 +1488,7 @@ impl LowerCtx<'_, '_, '_> {
 
     fn emit_copy_loop(&mut self, copy: StringCopyLoop, backward: bool) -> Result<(), CompileError> {
         if !backward
+            && copy.segment_base.is_none()
             && copy.address_width == Width::X64
             && !self.scratch.checkpoint().is_empty()
             && self.vector_scratch.checkpoint().bits().count_ones() >= 2
@@ -1676,10 +1760,17 @@ impl LowerCtx<'_, '_, '_> {
             size,
             access,
             address_width,
+            segment_base,
         } = copy;
         let distance = i64::from(access.size().bytes());
 
-        let source_address = HostAddress::base(source);
+        let source_ea = if let Some(seg_base) = segment_base {
+            self.emit_segmented_address(value, source, seg_base, address_width)?;
+            value
+        } else {
+            source
+        };
+        let source_address = HostAddress::base(source_ea);
         let load = match access.order() {
             MemoryOrder::Relaxed | MemoryOrder::Barriered => {
                 self.emit_word(size.load(value, source_address))?
@@ -1786,4 +1877,5 @@ struct StringCopyLoop {
     size: ScalarSize,
     access: MemoryAccess,
     address_width: Width,
+    segment_base: Option<ValueId>,
 }

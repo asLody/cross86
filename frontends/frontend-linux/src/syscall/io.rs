@@ -456,20 +456,15 @@ impl LinuxSyscallDispatcher {
         guest_iov_addr: u64,
         guest_iov_count: u64,
         offset_low: u64,
-        offset_high: u64,
+        _offset_high: u64,
         flags: Option<i32>,
     ) -> Result<usize, i32> {
         let iov_count = host_iov_count_i32(guest_iov_count)?;
-        let offset = join_x64_preadv_offset(offset_low, offset_high, flags.is_some());
+        let offset = offset_low as i64;
         if let Some(flags) = flags {
             if flags & !X64_RWF_SUPPORTED_MASK != 0 {
                 return Err(ERRNO_EOPNOTSUPP);
             }
-        }
-        if flags.is_some() && offset == -1 {
-            return self.fill_guest_output_iovecs(guest_iov_addr, guest_iov_count, |iovecs| {
-                hostcalls::readv(fd, iovecs)
-            });
         }
         self.fill_guest_output_iovecs(guest_iov_addr, guest_iov_count, |iovecs| match flags {
             Some(flags) => hostcalls::preadv2(fd, iovecs.as_mut_ptr(), iov_count, offset, flags),
@@ -487,16 +482,11 @@ impl LinuxSyscallDispatcher {
         flags: Option<i32>,
     ) -> Result<usize, i32> {
         let iov_count = host_iov_count_i32(guest_iov_count)?;
-        let offset = join_x64_preadv_offset(offset_low, offset_high, flags.is_some());
+        let offset = join_x64_offset(offset_low, offset_high);
         if let Some(flags) = flags {
             if flags & !X64_RWF_SUPPORTED_MASK != 0 {
                 return Err(ERRNO_EOPNOTSUPP);
             }
-        }
-        if flags.is_some() && offset == -1 {
-            return self.fill_guest_output_iovecs32(guest_iov_addr, guest_iov_count, |iovecs| {
-                hostcalls::readv(fd, iovecs)
-            });
         }
         self.fill_guest_output_iovecs32(guest_iov_addr, guest_iov_count, |iovecs| match flags {
             Some(flags) => hostcalls::preadv2(fd, iovecs.as_mut_ptr(), iov_count, offset, flags),
@@ -510,20 +500,15 @@ impl LinuxSyscallDispatcher {
         guest_iov_addr: u64,
         guest_iov_count: u64,
         offset_low: u64,
-        offset_high: u64,
+        _offset_high: u64,
         flags: Option<i32>,
     ) -> Result<usize, i32> {
         let iov_count = host_iov_count_i32(guest_iov_count)?;
-        let offset = join_x64_preadv_offset(offset_low, offset_high, flags.is_some());
+        let offset = offset_low as i64;
         if let Some(flags) = flags {
             if flags & !X64_RWF_SUPPORTED_MASK != 0 {
                 return Err(ERRNO_EOPNOTSUPP);
             }
-        }
-        if flags.is_some() && offset == -1 {
-            return self.with_guest_input_iovecs(guest_iov_addr, guest_iov_count, |iovecs| {
-                hostcalls::writev(fd, iovecs)
-            });
         }
         self.with_guest_input_iovecs(guest_iov_addr, guest_iov_count, |iovecs| match flags {
             Some(flags) => hostcalls::pwritev2(fd, iovecs.as_ptr(), iov_count, offset, flags),
@@ -541,16 +526,11 @@ impl LinuxSyscallDispatcher {
         flags: Option<i32>,
     ) -> Result<usize, i32> {
         let iov_count = host_iov_count_i32(guest_iov_count)?;
-        let offset = join_x64_preadv_offset(offset_low, offset_high, flags.is_some());
+        let offset = join_x64_offset(offset_low, offset_high);
         if let Some(flags) = flags {
             if flags & !X64_RWF_SUPPORTED_MASK != 0 {
                 return Err(ERRNO_EOPNOTSUPP);
             }
-        }
-        if flags.is_some() && offset == -1 {
-            return self.with_guest_input_iovecs32(guest_iov_addr, guest_iov_count, |iovecs| {
-                hostcalls::writev(fd, iovecs)
-            });
         }
         self.with_guest_input_iovecs32(guest_iov_addr, guest_iov_count, |iovecs| match flags {
             Some(flags) => hostcalls::pwritev2(fd, iovecs.as_ptr(), iov_count, offset, flags),

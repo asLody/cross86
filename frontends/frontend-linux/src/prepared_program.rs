@@ -217,11 +217,9 @@ fn resolve_initial_program(
             Err(load_err) => {
                 let prefix = script::read_exec_prefix(invocation.program_path())
                     .map_err(LinuxPrepareError::Script)?;
-                if prefix.borrowed_read && prefix.bytes.starts_with(b"#!") {
-                    return Err(LinuxPrepareError::Script(crate::abi::EACCES));
-                }
                 let Some(script_header) =
-                    script::parse_header(&prefix.bytes).map_err(LinuxPrepareError::Script)?
+                    script::parse_header(&prefix.bytes, prefix.truncated)
+                        .map_err(LinuxPrepareError::Script)?
                 else {
                     return Err(LinuxPrepareError::Load(load_err));
                 };

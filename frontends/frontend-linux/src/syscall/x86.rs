@@ -808,7 +808,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_futimesat(args.ebx_i32(), args.ecx, args.edx)
+                self.handle_futimesat32(args.ebx_i32(), args.ecx, args.edx)
             ),
             X86Sysno::lchown => dispatch_x86_result!(
                 thread,
@@ -820,7 +820,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_ftruncate(args.ebx_i32(), args.ecx)
+                self.handle_ftruncate(args.ebx_i32(), compat_long_arg(args.ecx))
             ),
             X86Sysno::ftruncate64 => dispatch_x86_result!(
                 thread,
@@ -879,7 +879,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_ioctl(args.ebx_i32(), args.ecx, args.edx)
+                self.handle_ioctl32(args.ebx_i32(), args.ecx, args.edx)
             ),
             X86Sysno::ptrace => dispatch_x86_result!(
                 thread,
@@ -905,7 +905,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_lseek(args.ebx_i32(), args.ecx, args.edx_i32())
+                self.handle_lseek(args.ebx_i32(), compat_long_arg(args.ecx), args.edx_i32())
             ),
             X86Sysno::_llseek => dispatch_x86_result!(
                 thread,
@@ -1198,7 +1198,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_fcntl(args.ebx_i32(), args.ecx, args.edx)
+                self.handle_fcntl32(args.ebx_i32(), args.ecx, args.edx)
             ),
             X86Sysno::getdents64 => dispatch_x86_result!(
                 thread,
@@ -1825,7 +1825,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_getsockopt(
+                self.handle_getsockopt32(
                     args.ebx_i32(),
                     args.ecx_i32(),
                     args.edx_i32(),
@@ -1837,7 +1837,7 @@ impl LinuxSyscallDispatcher {
                 thread,
                 guest,
                 syscall,
-                self.handle_setsockopt(
+                self.handle_setsockopt32(
                     args.ebx_i32(),
                     args.ecx_i32(),
                     args.edx_i32(),
@@ -2101,7 +2101,7 @@ impl LinuxSyscallDispatcher {
             }
             X86_SOCKETCALL_SETSOCKOPT => {
                 let args = self.read_socketcall_args32::<5>(args_addr)?;
-                self.handle_setsockopt(
+                self.handle_setsockopt32(
                     args[0] as u32 as i32,
                     args[1] as u32 as i32,
                     args[2] as u32 as i32,
@@ -2112,7 +2112,7 @@ impl LinuxSyscallDispatcher {
             }
             X86_SOCKETCALL_GETSOCKOPT => {
                 let args = self.read_socketcall_args32::<5>(args_addr)?;
-                self.handle_getsockopt(
+                self.handle_getsockopt32(
                     args[0] as u32 as i32,
                     args[1] as u32 as i32,
                     args[2] as u32 as i32,
@@ -2607,17 +2607,19 @@ impl LinuxSyscallDispatcher {
         request_addr: u64,
         remain_addr: u64,
     ) -> Result<(), i32> {
+        const TIMER_ABSTIME: i32 = 1;
         let request = read_guest_pod::<GuestTimespec32>(&self.process, request_addr)?.to_host();
         let mut remain = HostTimespec::default();
+        let track_remain = (flags & TIMER_ABSTIME) == 0 && remain_addr != 0;
         match hostcalls::clock_nanosleep(
             clock_id,
             flags,
             &request,
-            (remain_addr != 0).then_some(&mut remain),
+            track_remain.then_some(&mut remain),
         ) {
             Ok(()) => Ok(()),
             Err(errno) => {
-                if remain_addr != 0 {
+                if errno == abi::EINTR && track_remain {
                     let guest_remain = GuestTimespec32::from_host(remain);
                     write_guest_pod(&self.process, remain_addr, &guest_remain)?;
                 }
@@ -2776,13 +2778,232 @@ impl LinuxSyscallDispatcher {
         ) {
             Ok(()) => Ok(()),
             Err(errno) => {
-                if remain_addr != 0 {
+                if errno == abi::EINTR && remain_addr != 0 {
                     let guest_remain = GuestTimespec32::from_host(remain);
                     write_guest_pod(&self.process, remain_addr, &guest_remain)?;
                 }
                 Err(errno)
             }
         }
+    }
+
+    fn handle_ioctl32(&self, fd: i32, guest_request: u64, guest_arg: u64) -> Result<i32, i32> {
+        if crate::internal_fd::is_internal(fd) {
+            return Err(ERRNO_EBADF);
+        }
+        if guest_request == X64_IOCTL_SIOCGIFCONF {
+            return self.handle_ioctl_siocgifconf32(fd, guest_arg);
+        }
+        self.handle_ioctl(fd, guest_request, guest_arg)
+    }
+
+    fn handle_fcntl32(&self, fd: i32, cmd: u64, arg: u64) -> Result<i32, i32> {
+        const F_UNLCK: i16 = 2;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        struct GuestFlock32X86 {
+            l_type: i16,
+            l_whence: i16,
+            l_start: i32,
+            l_len: i32,
+            l_pid: i32,
+        }
+
+        #[repr(C, packed(4))]
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        struct GuestFlock64X86 {
+            l_type: i16,
+            l_whence: i16,
+            l_start: i64,
+            l_len: i64,
+            l_pid: i32,
+        }
+
+        if crate::internal_fd::is_internal(fd) {
+            return Err(ERRNO_EBADF);
+        }
+        let cmd_i32 = i32::try_from(cmd).map_err(|_| ERRNO_EINVAL)?;
+        match cmd_i32 {
+            X64_F_GETLK => {
+                if arg == 0 {
+                    return hostcalls::fcntl(fd, X64_F_GETLK, 0);
+                }
+                let guest = read_guest_pod::<GuestFlock32X86>(&self.process, arg)?;
+                let mut host = GuestFlock64 {
+                    l_type: guest.l_type,
+                    l_whence: guest.l_whence,
+                    l_start: i64::from(guest.l_start),
+                    l_len: i64::from(guest.l_len),
+                    l_pid: guest.l_pid,
+                    _pad: 0,
+                };
+                let result =
+                    hostcalls::fcntl(fd, X64_F_GETLK, (&mut host as *mut GuestFlock64) as usize)?;
+                let out = if host.l_type == F_UNLCK {
+                    GuestFlock32X86 {
+                        l_type: host.l_type,
+                        l_whence: guest.l_whence,
+                        l_start: guest.l_start,
+                        l_len: guest.l_len,
+                        l_pid: guest.l_pid,
+                    }
+                } else {
+                    GuestFlock32X86 {
+                        l_type: host.l_type,
+                        l_whence: host.l_whence,
+                        l_start: i32::try_from(host.l_start).map_err(|_| abi::EOVERFLOW)?,
+                        l_len: i32::try_from(host.l_len).map_err(|_| abi::EOVERFLOW)?,
+                        l_pid: host.l_pid,
+                    }
+                };
+                write_guest_pod(&self.process, arg, &out)?;
+                Ok(result)
+            }
+            X64_F_SETLK | X64_F_SETLKW => {
+                if arg == 0 {
+                    return hostcalls::fcntl(fd, cmd_i32, 0);
+                }
+                let guest = read_guest_pod::<GuestFlock32X86>(&self.process, arg)?;
+                let mut host = GuestFlock64 {
+                    l_type: guest.l_type,
+                    l_whence: guest.l_whence,
+                    l_start: i64::from(guest.l_start),
+                    l_len: i64::from(guest.l_len),
+                    l_pid: guest.l_pid,
+                    _pad: 0,
+                };
+                hostcalls::fcntl(fd, cmd_i32, (&mut host as *mut GuestFlock64) as usize)
+            }
+            X64_F_GETLK64 | X64_F_OFD_GETLK => {
+                let host_cmd = if cmd_i32 == X64_F_GETLK64 {
+                    X64_F_GETLK
+                } else {
+                    X64_F_OFD_GETLK
+                };
+                if arg == 0 {
+                    return hostcalls::fcntl(fd, host_cmd, 0);
+                }
+                let guest = read_guest_pod::<GuestFlock64X86>(&self.process, arg)?;
+                let mut host = GuestFlock64 {
+                    l_type: guest.l_type,
+                    l_whence: guest.l_whence,
+                    l_start: guest.l_start,
+                    l_len: guest.l_len,
+                    l_pid: guest.l_pid,
+                    _pad: 0,
+                };
+                let result =
+                    hostcalls::fcntl(fd, host_cmd, (&mut host as *mut GuestFlock64) as usize)?;
+                let out = GuestFlock64X86 {
+                    l_type: host.l_type,
+                    l_whence: host.l_whence,
+                    l_start: host.l_start,
+                    l_len: host.l_len,
+                    l_pid: host.l_pid,
+                };
+                write_guest_pod(&self.process, arg, &out)?;
+                Ok(result)
+            }
+            X64_F_SETLK64 | X64_F_SETLKW64 | X64_F_OFD_SETLK | X64_F_OFD_SETLKW => {
+                let host_cmd = match cmd_i32 {
+                    X64_F_SETLK64 => X64_F_SETLK,
+                    X64_F_SETLKW64 => X64_F_SETLKW,
+                    other => other,
+                };
+                if arg == 0 {
+                    return hostcalls::fcntl(fd, host_cmd, 0);
+                }
+                let guest = read_guest_pod::<GuestFlock64X86>(&self.process, arg)?;
+                let mut host = GuestFlock64 {
+                    l_type: guest.l_type,
+                    l_whence: guest.l_whence,
+                    l_start: guest.l_start,
+                    l_len: guest.l_len,
+                    l_pid: guest.l_pid,
+                    _pad: 0,
+                };
+                hostcalls::fcntl(fd, host_cmd, (&mut host as *mut GuestFlock64) as usize)
+            }
+            _ => self.handle_fcntl(fd, cmd, arg),
+        }
+    }
+
+    fn handle_setsockopt32(
+        &self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        value_addr: u64,
+        value_len: u64,
+    ) -> Result<(), i32> {
+        const SOL_SOCKET: i32 = 1;
+        const SO_RCVTIMEO_OLD: i32 = 20;
+        const SO_SNDTIMEO_OLD: i32 = 21;
+
+        if level == SOL_SOCKET && matches!(name, SO_RCVTIMEO_OLD | SO_SNDTIMEO_OLD) {
+            if value_len < size_of::<GuestTimeval32X86>() as u64 {
+                return Err(ERRNO_EINVAL);
+            }
+            let guest_tv = read_guest_pod::<GuestTimeval32X86>(&self.process, value_addr)?;
+            let host_tv = abi::HostTimeval {
+                tv_sec: i64::from(guest_tv.tv_sec),
+                tv_usec: i64::from(guest_tv.tv_usec),
+            };
+            return hostcalls::setsockopt(
+                fd,
+                level,
+                name,
+                (&host_tv as *const abi::HostTimeval).cast(),
+                size_of::<abi::HostTimeval>() as u32,
+            );
+        }
+        self.handle_setsockopt(fd, level, name, value_addr, value_len)
+    }
+
+    fn handle_getsockopt32(
+        &self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        value_addr: u64,
+        len_addr: u64,
+    ) -> Result<(), i32> {
+        const SOL_SOCKET: i32 = 1;
+        const SO_RCVTIMEO_OLD: i32 = 20;
+        const SO_SNDTIMEO_OLD: i32 = 21;
+
+        if level == SOL_SOCKET && matches!(name, SO_RCVTIMEO_OLD | SO_SNDTIMEO_OLD) {
+            let guest_len = read_guest_pod::<u32>(&self.process, len_addr)?;
+            if (guest_len as i32) < 0 {
+                return Err(ERRNO_EINVAL);
+            }
+            let mut host_tv = abi::HostTimeval::default();
+            let mut host_len = size_of::<abi::HostTimeval>() as i32;
+            hostcalls::getsockopt(
+                fd,
+                level,
+                name,
+                (&mut host_tv as *mut abi::HostTimeval).cast(),
+                &mut host_len,
+            )?;
+            let guest_tv = GuestTimeval32X86 {
+                tv_sec: host_long_to_i386(host_tv.tv_sec),
+                tv_usec: host_long_to_i386(host_tv.tv_usec),
+            };
+            let mut bytes = [0_u8; size_of::<GuestTimeval32X86>()];
+            bytes[0..4].copy_from_slice(&guest_tv.tv_sec.to_le_bytes());
+            bytes[4..8].copy_from_slice(&guest_tv.tv_usec.to_le_bytes());
+            let copy_len = (guest_len as usize).min(bytes.len());
+            if copy_len > 0 {
+                self.process
+                    .write_memory(value_addr, &bytes[..copy_len])
+                    .map_err(map_memory_error_for_guest)?;
+            }
+            write_guest_pod(&self.process, len_addr, &(copy_len as u32))?;
+            return Ok(());
+        }
+        self.handle_getsockopt(fd, level, name, value_addr, len_addr)
     }
 
     fn handle_old_select32(&self, args_addr: u64) -> Result<i32, i32> {

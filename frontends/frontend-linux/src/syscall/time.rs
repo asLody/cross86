@@ -49,6 +49,42 @@ fn sat_i32(value: i64) -> i32 {
 impl GuestSysinfo32 {
     #[inline]
     fn from_host(host: HostSysinfo) -> Self {
+        let mut mem_unit = u64::from(host.mem_unit.max(1));
+        let mut totalram = host.totalram;
+        let mut freeram = host.freeram;
+        let mut sharedram = host.sharedram;
+        let mut bufferram = host.bufferram;
+        let mut totalswap = host.totalswap;
+        let mut freeswap = host.freeswap;
+        let mut totalhigh = host.totalhigh;
+        let mut freehigh = host.freehigh;
+
+        let max_mem = totalram
+            | freeram
+            | sharedram
+            | bufferram
+            | totalswap
+            | freeswap
+            | totalhigh
+            | freehigh;
+        if max_mem > u64::from(u32::MAX) {
+            let bitcount = 64 - max_mem.leading_zeros() - 32;
+            let mut shift = bitcount;
+            while shift > 0 && (mem_unit << 1) <= u64::from(u32::MAX) {
+                mem_unit <<= 1;
+                shift -= 1;
+            }
+            let applied = bitcount - shift;
+            totalram >>= applied;
+            freeram >>= applied;
+            sharedram >>= applied;
+            bufferram >>= applied;
+            totalswap >>= applied;
+            freeswap >>= applied;
+            totalhigh >>= applied;
+            freehigh >>= applied;
+        }
+
         Self {
             uptime: sat_i32(host.uptime),
             loads: [
@@ -56,17 +92,17 @@ impl GuestSysinfo32 {
                 sat_u32(host.loads[1]),
                 sat_u32(host.loads[2]),
             ],
-            totalram: sat_u32(host.totalram),
-            freeram: sat_u32(host.freeram),
-            sharedram: sat_u32(host.sharedram),
-            bufferram: sat_u32(host.bufferram),
-            totalswap: sat_u32(host.totalswap),
-            freeswap: sat_u32(host.freeswap),
+            totalram: sat_u32(totalram),
+            freeram: sat_u32(freeram),
+            sharedram: sat_u32(sharedram),
+            bufferram: sat_u32(bufferram),
+            totalswap: sat_u32(totalswap),
+            freeswap: sat_u32(freeswap),
             procs: host.procs,
             pad: 0,
-            totalhigh: sat_u32(host.totalhigh),
-            freehigh: sat_u32(host.freehigh),
-            mem_unit: host.mem_unit,
+            totalhigh: sat_u32(totalhigh),
+            freehigh: sat_u32(freehigh),
+            mem_unit: sat_u32(mem_unit),
             _f: [0; 8],
         }
     }
@@ -105,6 +141,7 @@ pub(super) trait TimeSyscalls {
     fn handle_utime(&self, path_addr: u64, times_addr: u64) -> Result<(), i32>;
     fn handle_utimes(&self, path_addr: u64, times_addr: u64) -> Result<(), i32>;
     fn handle_futimesat(&self, dirfd: i32, path_addr: u64, times_addr: u64) -> Result<(), i32>;
+    fn handle_futimesat32(&self, dirfd: i32, path_addr: u64, times_addr: u64) -> Result<(), i32>;
 }
 
 impl TimeSyscalls for LinuxSyscallDispatcher {
@@ -344,7 +381,7 @@ impl TimeSyscalls for LinuxSyscallDispatcher {
         ) {
             Ok(()) => Ok(()),
             Err(errno) => {
-                if remain_addr != 0 {
+                if errno == abi::EINTR && remain_addr != 0 {
                     let guest_remain = GuestTimespec::from_host(remain);
                     write_guest_pod(&self.process, remain_addr, &guest_remain)?;
                 }
@@ -360,17 +397,19 @@ impl TimeSyscalls for LinuxSyscallDispatcher {
         request_addr: u64,
         remain_addr: u64,
     ) -> Result<(), i32> {
+        const TIMER_ABSTIME: i32 = 1;
         let request = read_guest_pod::<GuestTimespec>(&self.process, request_addr)?.to_host();
         let mut remain = HostTimespec::default();
+        let track_remain = (flags & TIMER_ABSTIME) == 0 && remain_addr != 0;
         match hostcalls::clock_nanosleep(
             clock_id,
             flags,
             &request,
-            (remain_addr != 0).then_some(&mut remain),
+            track_remain.then_some(&mut remain),
         ) {
             Ok(()) => Ok(()),
             Err(errno) => {
-                if remain_addr != 0 {
+                if errno == abi::EINTR && track_remain {
                     let guest_remain = GuestTimespec::from_host(remain);
                     write_guest_pod(&self.process, remain_addr, &guest_remain)?;
                 }
@@ -431,7 +470,32 @@ impl TimeSyscalls for LinuxSyscallDispatcher {
             0,
         )
     }
+
+    fn handle_futimesat32(&self, dirfd: i32, path_addr: u64, times_addr: u64) -> Result<(), i32> {
+        let path = if path_addr == 0 {
+            None
+        } else {
+            Some(guest_path_cstring(&self.process, path_addr)?)
+        };
+        let times = read_optional_timeval32_pair(&self.process, times_addr)?;
+        hostcalls::utimensat(
+            dirfd,
+            path.as_ref()
+                .map_or(ptr::null(), |path| path.as_ptr().cast()),
+            times.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
+            0,
+        )
+    }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GuestTimeval32 {
+    tv_sec: i32,
+    tv_usec: i32,
+}
+
+const _: () = assert!(size_of::<GuestTimeval32>() == 8);
 
 fn read_optional_timeval_pair(
     process: &LinuxProcess,
@@ -450,6 +514,29 @@ fn read_optional_timeval_pair(
     ]))
 }
 
+fn read_optional_timeval32_pair(
+    process: &LinuxProcess,
+    times_addr: u64,
+) -> Result<Option<[HostTimespec; 2]>, i32> {
+    if times_addr == 0 {
+        return Ok(None);
+    }
+
+    let first = read_guest_pod::<GuestTimeval32>(process, times_addr)?;
+    let second =
+        read_guest_pod::<GuestTimeval32>(process, times_addr + size_of::<GuestTimeval32>() as u64)?;
+    Ok(Some([
+        timeval_to_timespec(GuestTimeval {
+            tv_sec: i64::from(first.tv_sec),
+            tv_usec: i64::from(first.tv_usec),
+        })?,
+        timeval_to_timespec(GuestTimeval {
+            tv_sec: i64::from(second.tv_sec),
+            tv_usec: i64::from(second.tv_usec),
+        })?,
+    ]))
+}
+
 fn timeval_to_timespec(timeval: GuestTimeval) -> Result<HostTimespec, i32> {
     if !(0..1_000_000).contains(&timeval.tv_usec) {
         return Err(ERRNO_EINVAL);
@@ -458,4 +545,43 @@ fn timeval_to_timespec(timeval: GuestTimeval) -> Result<HostTimespec, i32> {
         tv_sec: timeval.tv_sec,
         tv_nsec: timeval.tv_usec * 1_000,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysinfo32_scales_mem_unit_for_large_memory() {
+        let host = HostSysinfo {
+            uptime: 1234,
+            loads: [1, 2, 3],
+            totalram: 16_u64 << 30,
+            freeram: 6_u64 << 30,
+            sharedram: 1_u64 << 30,
+            bufferram: 512_u64 << 20,
+            totalswap: 8_u64 << 30,
+            freeswap: 4_u64 << 30,
+            procs: 99,
+            pad: 0,
+            totalhigh: 0,
+            freehigh: 0,
+            mem_unit: 1,
+            _f: [0; 0],
+        };
+        let guest = GuestSysinfo32::from_host(host);
+        assert!(guest.mem_unit > 1);
+        assert_eq!(
+            u64::from(guest.totalram) * u64::from(guest.mem_unit),
+            16_u64 << 30
+        );
+        assert_eq!(
+            u64::from(guest.freeram) * u64::from(guest.mem_unit),
+            6_u64 << 30
+        );
+        assert_eq!(
+            u64::from(guest.totalswap) * u64::from(guest.mem_unit),
+            8_u64 << 30
+        );
+    }
 }

@@ -107,40 +107,72 @@ L_fop_36_37:
 // 12: FXAM (zero-stack leaf)
 // ----------------------------------------------------------------------------
 L_fop_fxam:
-    ldr     w2, [x0, #{CTX_X87_TOP}]        // [7:0]=top, [15:8]=tag
-    and     w3, w2, #7                      // top
+    ldr     w2, [x0, #{CTX_X87_TOP}]
+    and     w3, w2, #7
     lsr     w4, w2, w3
     tbz     w4, #8, L_fop_fxam_empty
+    tbnz    w4, #16, L_fop_fxam_precise
 
     add     x5, x0, #{CTX_X87_STACK}
-    ldr     x5, [x5, w3, uxtw #3]           // bits = x87_stack[top]
-    lsr     x6, x5, #63                     // w6 = sign (C1)
+    ldr     x5, [x5, w3, uxtw #3]
+    lsr     x6, x5, #63
     lsl     x7, x5, #1
     cbz     x7, L_fop_fxam_zero
 
-    lsr     x8, x7, #53                     // exp64
+    lsr     x8, x7, #53
     cmp     w8, #0x7ff
     b.eq    L_fop_fxam_inf_nan
-    mov     w7, #0x0400                     // Normal/Denormal: C2=1
+    mov     w7, #0x0400
+    b       L_fop_fxam_commit
+
+L_fop_fxam_precise:
+    add     x5, x0, #{CTX_X87_PRECISE_SIGNEXP}
+    ldrh    w5, [x5, w3, uxtw #1]
+    add     x7, x0, #{CTX_X87_PRECISE_SIGNIF}
+    ldr     x7, [x7, w3, uxtw #3]
+    lsr     w6, w5, #15
+    and     w8, w5, #0x7fff
+    cbz     w8, L_fop_fxam_precise_exp0
+    tbz     x7, #63, L_fop_fxam_unsupported
+    add     w8, w8, #1
+    tbnz    w8, #15, L_fop_fxam_precise_inf_nan
+    mov     w7, #0x0400
+    b       L_fop_fxam_commit
+
+L_fop_fxam_precise_exp0:
+    cbz     x7, L_fop_fxam_zero
+    mov     w7, #0x4400
+    b       L_fop_fxam_commit
+
+L_fop_fxam_precise_inf_nan:
+    lsl     x9, x7, #1
+    cmp     x9, #0
+    mov     w7, #0x0100
+    mov     w8, #0x0500
+    csel    w7, w7, w8, ne
+    b       L_fop_fxam_commit
+
+L_fop_fxam_unsupported:
+    mov     w7, #0
     b       L_fop_fxam_commit
 
 L_fop_fxam_inf_nan:
     lsl     x9, x5, #12
     cmp     x9, #0
-    mov     w7, #0x0100                     // NaN: C0=1
-    mov     w8, #0x0500                     // Inf: C2=1, C0=1
+    mov     w7, #0x0100
+    mov     w8, #0x0500
     csel    w7, w7, w8, ne
     b       L_fop_fxam_commit
 
 L_fop_fxam_zero:
-    mov     w7, #0x4000                     // Zero: C3=1
+    mov     w7, #0x4000
 
 L_fop_fxam_commit:
-    orr     w7, w7, w6, lsl #9              // merge C1 = sign
+    orr     w7, w7, w6, lsl #9
     b       L_fop_fxam_write
 
 L_fop_fxam_empty:
-    mov     w7, #0x4100                     // Empty: C3=1, C0=1, C1=0
+    mov     w7, #0x4100
 
 L_fop_fxam_write:
     ldrh    w4, [x0, #{CTX_FP_STATUS}]
@@ -356,7 +388,7 @@ L_fop_fldenv_apply:
     and     w4, w4, #0xff
     ubfx    w5, w3, #11, #3
     orr     w6, w5, w4, lsl #8
-    str     w6, [x0, #{CTX_X87_TOP}]
+    strh    w6, [x0, #{CTX_X87_TOP}]
     mov     w6, #0x477f
     and     w3, w3, w6
     orr     w3, w3, w5, lsl #11
@@ -384,21 +416,83 @@ L_fop_fscale:
     lsl     w5, w5, w4
     bic     w3, w3, w5
     str     w3, [x0, #{CTX_X87_TOP}]
-    lsl     x10, x7, #1
-    cbz     x10, L_fop_fscale_done
     ubfx    x10, x7, #52, #11
-    cmp     w10, #0x7ff
-    b.eq    L_fop_fscale_done
-    and     x12, x7, #0x8000000000000000
     ubfx    x11, x8, #52, #11
+    cmp     w10, #0x7ff
+    b.eq    L_fop_fscale_st0_inf_nan
+    cmp     w11, #0x7ff
+    b.eq    L_fop_fscale_st1_inf_nan
+    lsl     x15, x7, #1
+    cbz     x15, L_fop_fscale_done
+    and     x12, x7, #0x8000000000000000
     cmp     w11, #0x3ff
     b.lo    L_fop_fscale_done
+    b       1f
+
+L_fop_fscale_st0_inf_nan:
+    and     x15, x7, #0x000fffffffffffff
+    and     x16, x8, #0x000fffffffffffff
+    cbnz    x15, L_fop_fscale_st0_is_nan
     cmp     w11, #0x7ff
-    b.ne    1f
-    tst     x8, #0x000fffffffffffff
     b.ne    L_fop_fscale_done
+    cbnz    x16, L_fop_fscale_st1_only_nan
+    tbz     x8, #63, L_fop_fscale_done
+    mov     x17, #0xfff8000000000000
+    b       L_fop_fscale_set_ie_store
+
+L_fop_fscale_st0_is_nan:
+    cmp     w11, #0x7ff
+    b.ne    L_fop_fscale_st0_only_nan
+    cbz     x16, L_fop_fscale_st0_only_nan
+    cmp     x15, x16
+    csel    x17, x7, x8, hs
+    orr     x17, x17, #0x0008000000000000
+    tbz     x7, #51, L_fop_fscale_set_ie_store
+    tbz     x8, #51, L_fop_fscale_set_ie_store
+    str     x17, [x9, w4, uxtw #3]
+    ret
+
+L_fop_fscale_st0_only_nan:
+    orr     x17, x7, #0x0008000000000000
+    tbz     x7, #51, L_fop_fscale_set_ie_store
+    str     x17, [x9, w4, uxtw #3]
+    ret
+
+L_fop_fscale_st1_inf_nan:
+    and     x16, x8, #0x000fffffffffffff
+    cbnz    x16, L_fop_fscale_st1_only_nan
+    lsl     x15, x7, #1
+    cbnz    x15, L_fop_fscale_st1_inf_finite
+    tbnz    x8, #63, L_fop_fscale_done
+    mov     x17, #0xfff8000000000000
+    b       L_fop_fscale_set_ie_store
+
+L_fop_fscale_st1_inf_finite:
+    and     x12, x7, #0x8000000000000000
     tbnz    x8, #63, L_fop_fscale_zero
     b       L_fop_fscale_ovf
+
+L_fop_fscale_st1_only_nan:
+    orr     x17, x8, #0x0008000000000000
+    tbz     x8, #51, L_fop_fscale_set_ie_store
+    str     x17, [x9, w4, uxtw #3]
+    ret
+
+L_fop_fscale_set_ie_store:
+    str     x17, [x9, w4, uxtw #3]
+    ldrh    w5, [x0, #{CTX_FP_STATUS}]
+    ldrh    w6, [x0, #{CTX_FP_CONTROL}]
+    orr     w5, w5, #0x0001
+    mov     w7, #0x477f
+    and     w5, w5, w7
+    orr     w5, w5, w4, lsl #11
+    bic     w7, w5, w6
+    tst     w7, #0x3f
+    mov     w10, #0x8080
+    orr     w10, w5, w10
+    csel    w5, w10, w5, ne
+    strh    w5, [x0, #{CTX_FP_STATUS}]
+    ret
 1:
     cmp     w11, #0x41e
     b.lo    2f
@@ -506,9 +600,9 @@ L_fop_fxtract_i2f:
     b       L_fop_fxtract_commit
 
 L_fop_fxtract_special:
-    cbnz    w10, 3f
+    cbnz    w10, L_fop_fxtract_inf_nan
     and     x11, x7, #0x000fffffffffffff
-    cbz     x11, 3f
+    cbz     x11, L_fop_fxtract_zero
     clz     x15, x11
     sub     w15, w15, #11
     lsl     x8, x11, x15
@@ -519,9 +613,26 @@ L_fop_fxtract_special:
     mov     w10, #-1022
     sub     w10, w10, w15
     b       L_fop_fxtract_i2f
-3:
+
+L_fop_fxtract_zero:
     mov     x8, x7
-    mov     x11, #0xbff0000000000000
+    mov     x11, #0xfff0000000000000
+    mov     w12, #0x0004
+    b       L_fop_fxtract_commit_exc
+
+L_fop_fxtract_inf_nan:
+    and     x11, x7, #0x000fffffffffffff
+    cbnz    x11, L_fop_fxtract_nan
+    mov     x8, x7
+    mov     x11, #0x7ff0000000000000
+    b       L_fop_fxtract_commit
+
+L_fop_fxtract_nan:
+    orr     x8, x7, #0x0008000000000000
+    mov     x11, x8
+    tbnz    x7, #51, L_fop_fxtract_commit
+    mov     w12, #0x0001
+    b       L_fop_fxtract_commit_exc
 
 L_fop_fxtract_commit:
     str     x11, [x9, w4, uxtw #3]
@@ -540,6 +651,35 @@ L_fop_fxtract_commit:
     str     w3, [x0, #{CTX_X87_TOP}]
     ldrh    w5, [x0, #{CTX_FP_STATUS}]
     bfi     w5, w4, #11, #3
+    strh    w5, [x0, #{CTX_FP_STATUS}]
+    ret
+
+L_fop_fxtract_commit_exc:
+    str     x11, [x9, w4, uxtw #3]
+    mov     w5, #0x10000
+    lsl     w6, w5, w4
+    bic     w3, w3, w6
+    sub     w4, w4, #1
+    and     w4, w4, #7
+    str     x8, [x9, w4, uxtw #3]
+    mov     w6, #0x0100
+    lsl     w6, w6, w4
+    orr     w3, w3, w6
+    lsl     w6, w6, #8
+    bic     w3, w3, w6
+    bfi     w3, w4, #0, #8
+    str     w3, [x0, #{CTX_X87_TOP}]
+    ldrh    w5, [x0, #{CTX_FP_STATUS}]
+    ldrh    w6, [x0, #{CTX_FP_CONTROL}]
+    orr     w5, w5, w12
+    mov     w7, #0x477f
+    and     w5, w5, w7
+    orr     w5, w5, w4, lsl #11
+    bic     w7, w5, w6
+    tst     w7, #0x3f
+    mov     w10, #0x8080
+    orr     w10, w5, w10
+    csel    w5, w10, w5, ne
     strh    w5, [x0, #{CTX_FP_STATUS}]
     ret
 

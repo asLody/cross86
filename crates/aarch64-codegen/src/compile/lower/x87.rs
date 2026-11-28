@@ -2317,21 +2317,113 @@ impl LowerCtx<'_, '_, '_> {
         }
         let layout = bindings.x87().ok_or(CompileError::MissingX87StateBinding)?;
         let (dst, spill) = self.output(result)?;
-        let work = self.scratch.take()?;
+        let slot = self.scratch.take()?;
+        let meta = self.scratch.take()?;
+        let tmp = self.scratch.take()?;
         let state = self.emitter.config.state_base;
         let metadata_offset = i64::from(layout.metadata().get());
-        jit!(self.writer();
-            ldr W(dst.index()), [X(state.index()), #metadata_offset];
-            ubfx W(dst.index()), W(dst.index()), #8, #8;
-            orr W(work.index()), W(dst.index()), W(dst.index()), lsl #4;
-            and W(dst.index()), W(work.index()), #0x0f0f0f0f;
-            orr W(work.index()), W(dst.index()), W(dst.index()), lsl #2;
-            and W(dst.index()), W(work.index()), #0x33333333;
-            orr W(work.index()), W(dst.index()), W(dst.index()), lsl #1;
-            and W(dst.index()), W(work.index()), #0x55555555;
-            orr W(dst.index()), W(dst.index()), W(dst.index()), lsl #1;
-            eor W(dst.index()), W(dst.index()), #0xffff
+        let stack_offset = i64::from(layout.stack().get());
+        let signexp_offset = i64::from(layout.precise_signexp().get());
+        let signif_offset = i64::from(layout.precise_signif().get());
+        let writer = self.writer();
+        jit!(writer;
+            mov W(dst.index()), #0;
+            mov W(slot.index()), #0;
+            ldr W(meta.index()), [X(state.index()), #metadata_offset]
         )?;
+        let lbl_loop = writer.pos();
+        jit!(writer; lsr W(tmp.index()), W(meta.index()), W(slot.index()))?;
+        let br_empty = writer.pos();
+        writer.emit_word(enc::tbz(0, 8, u32::from(tmp.index()), 0))?;
+        let br_precise = writer.pos();
+        writer.emit_word(enc::tbnz(0, 16, u32::from(tmp.index()), 0))?;
+
+        jit!(writer;
+            add X(tmp.index()), X(state.index()), #stack_offset;
+            ldr X(tmp.index()), [X(tmp.index()), X(slot.index()), lsl #3];
+            lsl X(tmp.index()), X(tmp.index()), #1
+        )?;
+        let br_f64_zero = writer.pos();
+        writer.emit_word(enc::cbz(1, u32::from(tmp.index()), 0))?;
+        jit!(writer;
+            lsr X(tmp.index()), X(tmp.index()), #53;
+            add W(tmp.index()), W(tmp.index()), #1
+        )?;
+        let br_f64_special = writer.pos();
+        writer.emit_word(enc::tbnz(0, 11, u32::from(tmp.index()), 0))?;
+        let br_f64_valid = writer.pos();
+        writer.emit_word(enc::b(0))?;
+
+        let lbl_precise = writer.pos();
+        patch_relocation(writer, br_precise, lbl_precise, BranchRelocKind::Tbz14)?;
+        jit!(writer;
+            add X(tmp.index()), X(state.index()), #signexp_offset;
+            add X(tmp.index()), X(tmp.index()), X(slot.index()), lsl #1;
+            ldrh W(tmp.index()), [X(tmp.index())];
+            and W(tmp.index()), W(tmp.index()), #0x7fff
+        )?;
+        let br_p_exp0 = writer.pos();
+        writer.emit_word(enc::cbz(0, u32::from(tmp.index()), 0))?;
+        jit!(writer; add W(tmp.index()), W(tmp.index()), #1)?;
+        let br_p_inf_nan = writer.pos();
+        writer.emit_word(enc::tbnz(0, 15, u32::from(tmp.index()), 0))?;
+        jit!(writer;
+            add X(tmp.index()), X(state.index()), #signif_offset;
+            ldr X(tmp.index()), [X(tmp.index()), X(slot.index()), lsl #3];
+            lsr X(tmp.index()), X(tmp.index()), #63
+        )?;
+        let br_p_unnormal = writer.pos();
+        writer.emit_word(enc::cbz(1, u32::from(tmp.index()), 0))?;
+        let br_p_valid = writer.pos();
+        writer.emit_word(enc::b(0))?;
+
+        let lbl_p_exp0 = writer.pos();
+        patch_relocation(writer, br_p_exp0, lbl_p_exp0, BranchRelocKind::Cbz19)?;
+        jit!(writer;
+            add X(tmp.index()), X(state.index()), #signif_offset;
+            ldr X(tmp.index()), [X(tmp.index()), X(slot.index()), lsl #3]
+        )?;
+        let br_p_zero = writer.pos();
+        writer.emit_word(enc::cbz(1, u32::from(tmp.index()), 0))?;
+        let br_p_denorm = writer.pos();
+        writer.emit_word(enc::b(0))?;
+
+        let lbl_zero = writer.pos();
+        patch_relocation(writer, br_f64_zero, lbl_zero, BranchRelocKind::Cbz19)?;
+        patch_relocation(writer, br_p_zero, lbl_zero, BranchRelocKind::Cbz19)?;
+        jit!(writer; mov W(tmp.index()), #1)?;
+        let br_or_zero = writer.pos();
+        writer.emit_word(enc::b(0))?;
+
+        let lbl_special = writer.pos();
+        patch_relocation(writer, br_f64_special, lbl_special, BranchRelocKind::Tbz14)?;
+        patch_relocation(writer, br_p_inf_nan, lbl_special, BranchRelocKind::Tbz14)?;
+        patch_relocation(writer, br_p_unnormal, lbl_special, BranchRelocKind::Cbz19)?;
+        patch_relocation(writer, br_p_denorm, lbl_special, BranchRelocKind::B26)?;
+        jit!(writer; mov W(tmp.index()), #2)?;
+        let br_or_special = writer.pos();
+        writer.emit_word(enc::b(0))?;
+
+        let lbl_empty = writer.pos();
+        patch_relocation(writer, br_empty, lbl_empty, BranchRelocKind::Tbz14)?;
+        jit!(writer; mov W(tmp.index()), #3)?;
+
+        let lbl_or_tag = writer.pos();
+        patch_relocation(writer, br_or_zero, lbl_or_tag, BranchRelocKind::B26)?;
+        patch_relocation(writer, br_or_special, lbl_or_tag, BranchRelocKind::B26)?;
+        jit!(writer;
+            lsl W(tmp.index()), W(tmp.index()), W(slot.index());
+            lsl W(tmp.index()), W(tmp.index()), W(slot.index());
+            orr W(dst.index()), W(dst.index()), W(tmp.index())
+        )?;
+
+        let lbl_next = writer.pos();
+        patch_relocation(writer, br_f64_valid, lbl_next, BranchRelocKind::B26)?;
+        patch_relocation(writer, br_p_valid, lbl_next, BranchRelocKind::B26)?;
+        jit!(writer; add W(slot.index()), W(slot.index()), #1)?;
+        let br_loop = writer.pos();
+        writer.emit_word(enc::tbz(0, 3, u32::from(slot.index()), 0))?;
+        patch_relocation(writer, br_loop, lbl_loop, BranchRelocKind::Tbz14)?;
         self.finish(dst, spill)
     }
 
@@ -2559,6 +2651,8 @@ impl LowerCtx<'_, '_, '_> {
         {
             let metadata_offset = i64::from(layout.metadata().get());
             let stack_offset = i64::from(layout.stack().get());
+            let signexp_offset = i64::from(layout.precise_signexp().get());
+            let signif_offset = i64::from(layout.precise_signif().get());
             let status_offset = i64::from(layout.status().get());
             let writer = self.writer();
             jit!(writer;
@@ -2568,6 +2662,8 @@ impl LowerCtx<'_, '_, '_> {
             )?;
             let br_empty = writer.pos();
             writer.emit_word(enc::tbz(0, 8, u32::from(meta.index()), 0))?;
+            let br_precise = writer.pos();
+            writer.emit_word(enc::tbnz(0, 16, u32::from(meta.index()), 0))?;
 
             jit!(writer;
                 add X(bits.index()), X(state.index()), #stack_offset;
@@ -2602,14 +2698,63 @@ impl LowerCtx<'_, '_, '_> {
             let br_done_inf = writer.pos();
             writer.emit_word(enc::b(0))?;
 
+            let lbl_precise = writer.pos();
+            patch_relocation(writer, br_precise, lbl_precise, BranchRelocKind::Tbz14)?;
+            jit!(writer;
+                add X(bits.index()), X(state.index()), #signexp_offset;
+                add X(bits.index()), X(bits.index()), X(tmp.index()), lsl #1;
+                ldrh W(meta.index()), [X(bits.index())];
+                add X(bits.index()), X(state.index()), #signif_offset;
+                ldr X(bits.index()), [X(bits.index()), X(tmp.index()), lsl #3];
+                lsr W(cond.index()), W(meta.index()), #6;
+                and W(cond.index()), W(cond.index()), #0x0200;
+                and W(meta.index()), W(meta.index()), #0x7fff
+            )?;
+            let br_p_exp0 = writer.pos();
+            writer.emit_word(enc::cbz(0, u32::from(meta.index()), 0))?;
+            jit!(writer; lsr X(tmp.index()), X(bits.index()), #63)?;
+            let br_p_unsupported = writer.pos();
+            writer.emit_word(enc::cbz(1, u32::from(tmp.index()), 0))?;
+            jit!(writer; add W(meta.index()), W(meta.index()), #1)?;
+            let br_p_inf_nan = writer.pos();
+            writer.emit_word(enc::tbnz(0, 15, u32::from(meta.index()), 0))?;
+            jit!(writer; orr W(cond.index()), W(cond.index()), #0x0400)?;
+            let br_done_p_norm = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let lbl_p_exp0 = writer.pos();
+            patch_relocation(writer, br_p_exp0, lbl_p_exp0, BranchRelocKind::Cbz19)?;
+            let br_p_zero = writer.pos();
+            writer.emit_word(enc::cbz(1, u32::from(bits.index()), 0))?;
+            jit!(writer;
+                mov W(tmp.index()), #0x4400;
+                orr W(cond.index()), W(cond.index()), W(tmp.index())
+            )?;
+            let br_done_p_denorm = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
+            let lbl_p_inf_nan = writer.pos();
+            patch_relocation(writer, br_p_inf_nan, lbl_p_inf_nan, BranchRelocKind::Tbz14)?;
+            jit!(writer; lsl X(tmp.index()), X(bits.index()), #1)?;
+            let br_p_nan = writer.pos();
+            writer.emit_word(enc::cbnz(1, u32::from(tmp.index()), 0))?;
+            jit!(writer;
+                mov W(meta.index()), #0x0500;
+                orr W(cond.index()), W(cond.index()), W(meta.index())
+            )?;
+            let br_done_p_inf = writer.pos();
+            writer.emit_word(enc::b(0))?;
+
             let lbl_nan = writer.pos();
             patch_relocation(writer, br_nan, lbl_nan, BranchRelocKind::Cbz19)?;
+            patch_relocation(writer, br_p_nan, lbl_nan, BranchRelocKind::Cbz19)?;
             jit!(writer; orr W(cond.index()), W(cond.index()), #0x0100)?;
             let br_done_nan = writer.pos();
             writer.emit_word(enc::b(0))?;
 
             let lbl_zero = writer.pos();
             patch_relocation(writer, br_zero, lbl_zero, BranchRelocKind::Cbz19)?;
+            patch_relocation(writer, br_p_zero, lbl_zero, BranchRelocKind::Cbz19)?;
             jit!(writer; orr W(cond.index()), W(cond.index()), #0x4000)?;
             let br_done_zero = writer.pos();
             writer.emit_word(enc::b(0))?;
@@ -2619,7 +2764,16 @@ impl LowerCtx<'_, '_, '_> {
             jit!(writer; mov W(cond.index()), #0x4100)?;
 
             let lbl_write_sw = writer.pos();
-            for br in [br_done_norm, br_done_inf, br_done_nan, br_done_zero] {
+            patch_relocation(writer, br_p_unsupported, lbl_write_sw, BranchRelocKind::Cbz19)?;
+            for br in [
+                br_done_norm,
+                br_done_inf,
+                br_done_p_norm,
+                br_done_p_denorm,
+                br_done_p_inf,
+                br_done_nan,
+                br_done_zero,
+            ] {
                 patch_relocation(writer, br, lbl_write_sw, BranchRelocKind::B26)?;
             }
             jit!(writer;

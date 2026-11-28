@@ -19,6 +19,7 @@ use crate::{
 };
 
 const DEFAULT_MEMORY_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_DIGEST_INDEX_MAX_ENTRIES: usize = 262_144;
 const STORE_QUEUE_DEPTH: usize = 256;
 const STORE_OVERFLOW_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
 const STORE_LOAD_LOCK_COUNT: usize = 256;
@@ -35,6 +36,7 @@ pub struct ServiceConfig {
 #[cfg(all(test, unix))]
 mod batch_service_tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
     use crate::{
         Aarch64Artifact, BatchArtifact, CacheClient, GuestCodeRange, ImageLookup, VerifiedArtifact,
     };
@@ -226,6 +228,289 @@ mod batch_service_tests {
         assert!(worker.join().is_ok());
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn failed_async_persistence_clears_dedup_without_clobbering_newer_version() {
+        let root = std::env::temp_dir().join(format!(
+            "cross86-cache-fail-dedup-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let service = Arc::new(
+            CacheService::new(
+                ServiceConfig::new(&root).with_image_archive_quiet_time(Duration::ZERO),
+            )
+            .unwrap_or_else(|error| panic!("create cache service: {error}")),
+        );
+        let art_key = key(0x300);
+        let namespace = art_key.namespace.digest();
+        let art_bytes = artifact(art_key, 1);
+        let art_digest = Digest::hash(&art_bytes);
+        let log_path = service.store.image_log_path(namespace, art_key.image);
+        fs::create_dir_all(&log_path)
+            .unwrap_or_else(|error| panic!("block image log path with dir: {error}"));
+
+        let (mut client, worker) = connect(&service, namespace);
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: art_key,
+                artifact_digest: art_digest,
+                artifact: art_bytes.clone(),
+            }])
+            .unwrap_or_else(|error| panic!("publish during failure: {error}"));
+        service.writer.flush();
+        assert_eq!(service.stats.persistence_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            lock_unpoisoned(&service.memory).digest(LeaseKey {
+                namespace,
+                artifact: art_key.digest(),
+            }),
+            None
+        );
+
+        fs::remove_dir_all(&log_path)
+            .unwrap_or_else(|error| panic!("unblock image log path: {error}"));
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: art_key,
+                artifact_digest: art_digest,
+                artifact: art_bytes,
+            }])
+            .unwrap_or_else(|error| panic!("retry publish after recovery: {error}"));
+        service.writer.flush();
+        assert_eq!(service.stats.persisted_artifacts.load(Ordering::Relaxed), 1);
+        let lookup = client
+            .lookup_image(art_key.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup after retry: {error}"));
+        assert!(matches!(lookup, ImageLookup::Archive(_)));
+
+        let mut mem = MemoryCache::new(4096);
+        let lease = LeaseKey {
+            namespace,
+            artifact: art_key.digest(),
+        };
+        let d1 = Digest::hash(b"v1");
+        let d2 = Digest::hash(b"v2");
+        mem.insert_in_flight(lease, d1, 64, 1);
+        mem.insert_in_flight(lease, d2, 64, 2);
+        mem.remove_if_generation(lease, 1);
+        assert_eq!(mem.digest(lease), Some(d2));
+
+        client.disconnect();
+        drop(client);
+        assert!(worker.join().is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn store_overflow_merge_preserves_newer_generation_and_byte_accounting() {
+        let art_key = key(0x400);
+        let lease = LeaseKey {
+            namespace: art_key.namespace.digest(),
+            artifact: art_key.digest(),
+        };
+        let old_bytes: Arc<[u8]> = Arc::from(vec![1_u8; 32].as_slice());
+        let new_bytes: Arc<[u8]> = Arc::from(vec![2_u8; 48].as_slice());
+
+        let mut overflow = StoreOverflow::default();
+        assert!(overflow
+            .insert(StoreArtifact {
+                key: lease,
+                artifact_key: Box::new(art_key),
+                digest: Digest::hash(&old_bytes),
+                generation: 1,
+                bytes: Arc::clone(&old_bytes),
+            })
+            .is_none());
+
+        let mut pending = StoreOverflow::default();
+        assert!(pending
+            .insert(StoreArtifact {
+                key: lease,
+                artifact_key: Box::new(art_key),
+                digest: Digest::hash(&new_bytes),
+                generation: 2,
+                bytes: Arc::clone(&new_bytes),
+            })
+            .is_none());
+        assert_eq!(pending.used_bytes, 48);
+
+        let popped = overflow
+            .pop()
+            .unwrap_or_else(|| panic!("expected overflow entry"));
+        assert!(pending.insert(popped).is_none());
+        assert_eq!(pending.used_bytes, 48);
+
+        let kept = pending
+            .pop()
+            .unwrap_or_else(|| panic!("expected newer pending entry"));
+        assert_eq!(kept.generation, 2);
+        assert_eq!(kept.bytes.len(), 48);
+        assert_eq!(pending.used_bytes, 0);
+    }
+
+    #[test]
+    fn unix_archive_lookup_does_not_return_evicted_file_path() {
+        let root = std::env::temp_dir().join(format!(
+            "cross86-cache-evict-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut config = ServiceConfig::new(&root).with_image_archive_quiet_time(Duration::ZERO);
+        config.store.max_total_bytes = 96 * 1024;
+        let service = Arc::new(
+            CacheService::new(config)
+                .unwrap_or_else(|error| panic!("create cache service: {error}")),
+        );
+        let mut key_a = key(0x100);
+        key_a.image = Digest::hash(b"image-a");
+        let mut key_b = key(0x200);
+        key_b.image = Digest::hash(b"image-b");
+        let namespace = key_a.namespace.digest();
+        let art_a = artifact(key_a, 1);
+        let art_b = artifact(key_b, 2);
+        let (mut client, worker) = connect(&service, namespace);
+
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: key_a,
+                artifact_digest: Digest::hash(&art_a),
+                artifact: art_a,
+            }])
+            .unwrap_or_else(|error| panic!("publish a: {error}"));
+        let first_a = match client
+            .lookup_image(key_a.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup a: {error}"))
+        {
+            ImageLookup::Archive(archive) => archive,
+            other => panic!("expected archive a, got {other:?}"),
+        };
+        let first_a_path = PathBuf::from(std::ffi::OsStr::from_bytes(&first_a.location));
+        assert!(first_a_path.is_file());
+
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: key_b,
+                artifact_digest: Digest::hash(&art_b),
+                artifact: art_b,
+            }])
+            .unwrap_or_else(|error| panic!("publish b: {error}"));
+        let _ = client
+            .lookup_image(key_b.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup b: {error}"));
+        assert!(!first_a_path.is_file());
+
+        match client
+            .lookup_image(key_a.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup a after eviction: {error}"))
+        {
+            ImageLookup::Archive(archive) => {
+                let path = PathBuf::from(std::ffi::OsStr::from_bytes(&archive.location));
+                assert!(path.is_file());
+            }
+            ImageLookup::Missing => {}
+        }
+
+        client.disconnect();
+        drop(client);
+        assert!(worker.join().is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reject_immediately_stops_serving_stale_archive_within_quiet_window() {
+        let root = std::env::temp_dir().join(format!(
+            "cross86-cache-reject-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let service = Arc::new(
+            CacheService::new(
+                ServiceConfig::new(&root).with_image_archive_quiet_time(Duration::from_secs(60)),
+            )
+            .unwrap_or_else(|error| panic!("create cache service: {error}")),
+        );
+        let art_key = key(0x500);
+        let namespace = art_key.namespace.digest();
+        let art_bytes = artifact(art_key, 1);
+        let art_digest = Digest::hash(&art_bytes);
+        let (mut client1, worker1) = connect(&service, namespace);
+        let (mut client2, worker2) = connect(&service, namespace);
+
+        client1
+            .publish_batch(vec![BatchArtifact {
+                key: art_key,
+                artifact_digest: art_digest,
+                artifact: art_bytes,
+            }])
+            .unwrap_or_else(|error| panic!("publish: {error}"));
+        service.writer.flush();
+        let published = service
+            .store
+            .publish_image_archive(namespace, art_key.image)
+            .unwrap_or_else(|error| panic!("publish archive: {error}"))
+            .unwrap_or_else(|| panic!("expected archive"));
+        let served = serve_image_archive(published)
+            .unwrap_or_else(|error| panic!("serve archive: {error}"));
+        let stale_digest = served.file.digest;
+        lock_unpoisoned(&service.image_archives).insert(
+            ImageArchiveKey {
+                namespace,
+                image: art_key.image,
+            },
+            ImageArchiveState {
+                archive: Some(served),
+                changed_at: None,
+            },
+        );
+
+        let rejected = client1
+            .reject(art_key, art_digest)
+            .unwrap_or_else(|error| panic!("reject: {error}"));
+        assert!(rejected);
+
+        match client2
+            .lookup_image(art_key.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup after reject: {error}"))
+        {
+            ImageLookup::Archive(archive) => {
+                assert_ne!(archive.archive_digest, stale_digest);
+                assert_eq!(archive.access, ArchiveAccess::LogFile);
+                let path = PathBuf::from(std::ffi::OsStr::from_bytes(&archive.location));
+                let log_bytes = fs::read(&path)
+                    .unwrap_or_else(|error| panic!("read log: {error}"));
+                let idx = crate::ImageLogIndex::parse(&log_bytes, namespace, art_key.image)
+                    .unwrap_or_else(|error| panic!("parse log: {error}"));
+                assert!(idx.find(art_key.digest()).is_none());
+            }
+            ImageLookup::Missing => {}
+        }
+
+        client1.disconnect();
+        client2.disconnect();
+        drop(client1);
+        drop(client2);
+        assert!(worker1.join().is_ok());
+        assert!(worker2.join().is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn memory_dedup_index_stays_bounded_after_evictions() {
+        let mut cache = MemoryCache::new(1024);
+        let namespace = Digest::hash(b"ns");
+        for i in 0_u64..512 {
+            let lease = LeaseKey {
+                namespace,
+                artifact: Digest::hash(&i.to_le_bytes()),
+            };
+            cache.insert_in_flight(lease, Digest::hash(&(i + 1).to_le_bytes()), 128, i + 1);
+            cache.mark_persisted(lease, i + 1);
+        }
+        assert!(cache.entries.len() <= cache.max_entries);
+        assert_eq!(cache.entries.len(), cache.ages.len());
+        assert!(cache.tracked_bytes <= 1024);
+    }
 }
 
 impl ServiceConfig {
@@ -279,70 +564,108 @@ struct ImageArchiveState {
     changed_at: Option<Instant>,
 }
 
-#[derive(Clone, Debug)]
-struct MemoryEntry {
-    bytes: Arc<[u8]>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DigestState {
+    InFlight(u64),
+    Persisted,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DigestEntry {
+    digest: Digest,
+    artifact_len: usize,
+    state: DigestState,
     age: u64,
 }
 
 #[derive(Debug)]
 struct MemoryCache {
+    max_entries: usize,
     capacity_bytes: usize,
-    used_bytes: usize,
+    tracked_bytes: usize,
     next_age: u64,
-    entries: HashMap<LeaseKey, MemoryEntry>,
-    digests: HashMap<LeaseKey, Digest>,
+    entries: HashMap<LeaseKey, DigestEntry>,
     ages: BTreeMap<(u64, Digest, Digest), ()>,
 }
 
 impl MemoryCache {
     fn new(capacity_bytes: usize) -> Self {
+        let max_entries = (capacity_bytes / 64).clamp(1, DEFAULT_DIGEST_INDEX_MAX_ENTRIES);
         Self {
+            max_entries,
             capacity_bytes,
-            used_bytes: 0,
+            tracked_bytes: 0,
             next_age: 1,
             entries: HashMap::new(),
-            digests: HashMap::new(),
             ages: BTreeMap::new(),
         }
     }
 
-    fn insert(&mut self, key: LeaseKey, digest: Digest, bytes: Arc<[u8]>) {
+    fn insert_in_flight(
+        &mut self,
+        key: LeaseKey,
+        digest: Digest,
+        artifact_len: usize,
+        generation: u64,
+    ) {
         self.remove(key);
-        self.digests.insert(key, digest);
-        if bytes.len() > self.capacity_bytes {
-            return;
-        }
-        let byte_len = bytes.len();
         let age = self.allocate_age();
-        let entry = MemoryEntry { bytes, age };
-        self.used_bytes = self.used_bytes.saturating_add(byte_len);
+        let entry = DigestEntry {
+            digest,
+            artifact_len,
+            state: DigestState::InFlight(generation),
+            age,
+        };
+        self.tracked_bytes = self.tracked_bytes.saturating_add(artifact_len);
         self.ages.insert((age, key.namespace, key.artifact), ());
         self.entries.insert(key, entry);
-        while self.used_bytes > self.capacity_bytes {
-            let Some((&(age, namespace, artifact), _)) = self.ages.first_key_value() else {
+        while self.entries.len() > self.max_entries
+            || (self.tracked_bytes > self.capacity_bytes && self.entries.len() > 1)
+        {
+            let Some((&(evict_age, namespace, artifact), _)) = self.ages.first_key_value() else {
                 break;
             };
-            self.ages.remove(&(age, namespace, artifact));
-            if let Some(entry) = self.entries.remove(&LeaseKey {
+            let evict_key = LeaseKey {
                 namespace,
                 artifact,
-            }) {
-                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes.len());
+            };
+            if evict_key == key {
+                break;
+            }
+            self.ages.remove(&(evict_age, namespace, artifact));
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.tracked_bytes = self.tracked_bytes.saturating_sub(evicted.artifact_len);
             }
         }
     }
 
+    fn mark_persisted(&mut self, key: LeaseKey, generation: u64) {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.state == DigestState::InFlight(generation)
+        {
+            entry.state = DigestState::Persisted;
+        }
+    }
+
     fn remove(&mut self, key: LeaseKey) {
-        self.digests.remove(&key);
         if let Some(entry) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(entry.bytes.len());
+            self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.artifact_len);
             self.ages.remove(&(entry.age, key.namespace, key.artifact));
         }
     }
 
+    fn remove_if_generation(&mut self, key: LeaseKey, generation: u64) {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.state == DigestState::InFlight(generation))
+        {
+            self.remove(key);
+        }
+    }
+
     fn remove_if_digest(&mut self, key: LeaseKey, digest: Digest) -> bool {
-        if self.digests.get(&key).copied() != Some(digest) {
+        if self.entries.get(&key).map(|entry| entry.digest) != Some(digest) {
             return false;
         }
         self.remove(key);
@@ -350,7 +673,7 @@ impl MemoryCache {
     }
 
     fn digest(&self, key: LeaseKey) -> Option<Digest> {
-        self.digests.get(&key).copied()
+        self.entries.get(&key).map(|entry| entry.digest)
     }
 
     fn allocate_age(&mut self) -> u64 {
@@ -410,6 +733,11 @@ struct StoreOverflow {
 impl StoreOverflow {
     fn insert(&mut self, artifact: StoreArtifact) -> Option<StoreArtifact> {
         let key = artifact.key;
+        if let Some(existing) = self.jobs.get(&key)
+            && existing.generation >= artifact.generation
+        {
+            return None;
+        }
         let byte_len = artifact.bytes.len();
         let replaced_bytes = self.jobs.get(&key).map_or(0, |entry| entry.bytes.len());
         let Some(projected) = self
@@ -443,13 +771,19 @@ struct StoreWriter {
 }
 
 impl StoreWriter {
-    fn new(store: Arc<ArtifactStore>, stats: Arc<ServiceStats>, locks: Arc<[Mutex<()>]>) -> Self {
+    fn new(
+        store: Arc<ArtifactStore>,
+        stats: Arc<ServiceStats>,
+        locks: Arc<[Mutex<()>]>,
+        memory: Arc<Mutex<MemoryCache>>,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(STORE_QUEUE_DEPTH);
         let overflow = Arc::new(Mutex::new(StoreOverflow::default()));
         let versions = Arc::new(Mutex::new(StoreVersions::default()));
         let worker_overflow = Arc::clone(&overflow);
         let worker_locks = Arc::clone(&locks);
         let worker_versions = Arc::clone(&versions);
+        let worker_memory = Arc::clone(&memory);
         let worker = thread::Builder::new()
             .name("cross86-cache-writer".to_owned())
             .spawn(move || {
@@ -458,6 +792,7 @@ impl StoreWriter {
                     stats: &stats,
                     locks: &worker_locks,
                     versions: &worker_versions,
+                    memory: &worker_memory,
                 };
                 let mut pending = StoreOverflow::default();
                 while let Ok(job) = receiver.recv() {
@@ -548,6 +883,7 @@ struct StorePersistence<'a> {
     stats: &'a ServiceStats,
     locks: &'a [Mutex<()>],
     versions: &'a Mutex<StoreVersions>,
+    memory: &'a Mutex<MemoryCache>,
 }
 
 impl StorePersistence<'_> {
@@ -598,17 +934,24 @@ impl StorePersistence<'_> {
         let stored = self
             .store
             .append_image_artifacts(namespace, image, &artifacts);
-        let counter = if stored.is_ok() {
+        let ok = stored.is_ok();
+        let counter = if ok {
             &self.stats.persisted_artifacts
         } else {
             &self.stats.persistence_failures
         };
         counter.fetch_add(accepted.len() as u64, Ordering::Relaxed);
+        let mut memory = lock_unpoisoned(self.memory);
         let mut versions = self
             .versions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for job in accepted {
+            if ok {
+                memory.mark_persisted(job.key, job.generation);
+            } else {
+                memory.remove_if_generation(job.key, job.generation);
+            }
             versions.finish(job.key, job.generation);
         }
     }
@@ -624,6 +967,7 @@ fn queue_store_job(
     };
     persist_store_jobs(persistence, pending);
     if let Some(artifact) = pending.insert(artifact) {
+        lock_unpoisoned(persistence.memory).remove_if_generation(artifact.key, artifact.generation);
         persistence
             .versions
             .lock()
@@ -730,7 +1074,7 @@ impl ServiceStats {
 pub struct CacheService {
     writer: StoreWriter,
     store: Arc<ArtifactStore>,
-    memory: Mutex<MemoryCache>,
+    memory: Arc<Mutex<MemoryCache>>,
     image_archives: Mutex<HashMap<ImageArchiveKey, ImageArchiveState>>,
     #[cfg(windows)]
     shared_images: Mutex<HashMap<SharedImageKey, Arc<WindowsArchiveSection>>>,
@@ -747,6 +1091,7 @@ impl CacheService {
             .max(config.store.max_artifact_bytes);
         let store = Arc::new(ArtifactStore::new(config.store.clone())?);
         let stats = Arc::new(ServiceStats::default());
+        let memory = Arc::new(Mutex::new(MemoryCache::new(memory_capacity_bytes)));
         let load_locks: Arc<[Mutex<()>]> = (0..STORE_LOAD_LOCK_COUNT)
             .map(|_| Mutex::new(()))
             .collect::<Vec<_>>()
@@ -760,9 +1105,10 @@ impl CacheService {
                 Arc::clone(&store),
                 Arc::clone(&stats),
                 Arc::clone(&load_locks),
+                Arc::clone(&memory),
             ),
             store,
-            memory: Mutex::new(MemoryCache::new(memory_capacity_bytes)),
+            memory,
             image_archives: Mutex::new(HashMap::new()),
             #[cfg(windows)]
             shared_images: Mutex::new(HashMap::new()),
@@ -979,11 +1325,28 @@ impl CacheService {
             .archive
             .filter(|_| !quiet || state.changed_at.is_none())
         {
-            self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .resident_image_hits
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(describe_archive(image, &archive));
+            #[cfg(unix)]
+            let available = std::fs::File::open(&archive.file.path).is_ok();
+            #[cfg(not(unix))]
+            let available = true;
+            if available {
+                self.store
+                    .touch_existing(&archive.file.path, archive.file.len);
+                self.stats.image_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .resident_image_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(describe_archive(image, &archive));
+            }
+            let mut archives = lock_unpoisoned(&self.image_archives);
+            if let Some(entry) = archives.get_mut(&archive_key)
+                && entry
+                    .archive
+                    .as_ref()
+                    .is_some_and(|current| current.file.path == archive.file.path)
+            {
+                entry.archive = None;
+            }
         }
 
         self.writer.flush();
@@ -1117,17 +1480,19 @@ impl CacheService {
             let _lock = self.load_locks[load_lock_index(key)]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut memory = self
-                .memory
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut memory = lock_unpoisoned(&self.memory);
             if memory.digest(key) == Some(request.artifact_digest) {
                 return;
             }
-            let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
-            memory.insert(key, request.artifact_digest, Arc::clone(&artifact));
-            drop(memory);
             let generation = self.writer.begin(key);
+            memory.insert_in_flight(
+                key,
+                request.artifact_digest,
+                request.artifact.len(),
+                generation,
+            );
+            drop(memory);
+            let artifact: Arc<[u8]> = Arc::from(request.artifact.as_slice());
             if !self.writer.enqueue(StoreArtifact {
                 key,
                 artifact_key: Box::new(request.key),
@@ -1136,10 +1501,7 @@ impl CacheService {
                 bytes: artifact,
             }) {
                 self.writer.finish(key, generation);
-                self.memory
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove_if_digest(key, request.artifact_digest);
+                lock_unpoisoned(&self.memory).remove_if_generation(key, generation);
                 self.stats.queue_drops.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1194,20 +1556,22 @@ impl CacheService {
         {
             return Ok(false);
         }
-        self.memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove_if_digest(key, artifact_digest);
-        lock_unpoisoned(&self.image_archives)
-            .entry(archive_key)
-            .or_default()
-            .changed_at = Some(Instant::now());
+        lock_unpoisoned(&self.memory).remove_if_digest(key, artifact_digest);
         if disk.is_some() {
             self.store.remove(namespace, artifact)?;
         }
         self.writer.invalidate(key);
         self.store
             .append_image_rejection(artifact_key, artifact_digest)?;
+        let retired = {
+            let mut archives = lock_unpoisoned(&self.image_archives);
+            let entry = archives.entry(archive_key).or_default();
+            entry.changed_at = Some(Instant::now());
+            entry.archive.take()
+        };
+        if let Some(old) = retired {
+            self.store.retire_image_archive(&old.file);
+        }
         self.stats
             .rejected_artifacts
             .fetch_add(1, Ordering::Relaxed);

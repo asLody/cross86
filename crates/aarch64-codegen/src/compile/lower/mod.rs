@@ -220,13 +220,13 @@ fn word_overhead_slow(instruction: Instruction, call_clobbers: CallClobbers) -> 
         {
             (64, 1, 0)
         }
-        Opcode::X87Complex => (36, 1, 0),
+        Opcode::X87Complex => (72, 1, 0),
+        Opcode::X87ReadTagWord => (48, 0, 0),
         Opcode::X87SetCondition
         | Opcode::X87Stack
         | Opcode::X87ClearTags
         | Opcode::X87ReadStack
         | Opcode::X87ReadStatus
-        | Opcode::X87ReadTagWord
         | Opcode::X87WriteStatus
         | Opcode::X87WriteControl
         | Opcode::X87CheckExceptions

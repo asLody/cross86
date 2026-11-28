@@ -103,13 +103,38 @@ impl FileSyscalls for LinuxSyscallDispatcher {
         how_addr: u64,
         size: u64,
     ) -> Result<i32, i32> {
-        if guest_len_usize(size)? < size_of::<GuestOpenHow>() {
+        const ERRNO_E2BIG: i32 = 7;
+        const OPEN_HOW_SIZE_VER0: usize = size_of::<GuestOpenHow>();
+        if size < OPEN_HOW_SIZE_VER0 as u64 {
             return Err(ERRNO_EINVAL);
         }
+        if size > self.process.host_page_size() {
+            return Err(ERRNO_E2BIG);
+        }
+        let size = usize::try_from(size).map_err(|_| ERRNO_E2BIG)?;
+        let mut raw_how = vec![0_u8; size];
+        self.process
+            .read_memory(how_addr, &mut raw_how)
+            .map_err(map_frontend_memory_error)?;
+        if raw_how[OPEN_HOW_SIZE_VER0..].iter().any(|byte| *byte != 0) {
+            return Err(ERRNO_E2BIG);
+        }
+        let mut head = [0_u8; OPEN_HOW_SIZE_VER0];
+        head.copy_from_slice(&raw_how[..OPEN_HOW_SIZE_VER0]);
+        let guest_how = GuestOpenHow {
+            flags: u64::from_le_bytes([
+                head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+            ]),
+            mode: u64::from_le_bytes([
+                head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+            ]),
+            resolve: u64::from_le_bytes([
+                head[16], head[17], head[18], head[19], head[20], head[21], head[22], head[23],
+            ]),
+        };
         let path = guest_path_cstring(&self.process, path_addr)?;
-        let guest_how = read_guest_pod::<GuestOpenHow>(&self.process, how_addr)?;
         let host_how = HostOpenHow {
-            flags: remap_open_flags_from_x86_64(guest_how.flags as i32) as u64,
+            flags: remap_open_flags_u64_from_x86_64(guest_how.flags),
             mode: guest_how.mode,
             resolve: guest_how.resolve,
         };

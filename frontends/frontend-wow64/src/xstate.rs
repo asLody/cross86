@@ -61,7 +61,7 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
         read_restore_range(address, buffer.as_mut())
     };
     if let Err(fault_address) = staged {
-        set_memory_fault(context, exit.rip, fault_address, false);
+        set_memory_fault(context, exit.rip, fault_address, write);
         return true;
     }
 
@@ -104,15 +104,22 @@ pub fn execute(context: &mut GuestContext, exit: ExitRecord) -> bool {
 }
 
 fn read_save_area(address: u64, buffer: &mut [u8]) -> Result<(), u64> {
+    const PAGE_SIZE: u64 = 4096;
     let end = address
         .checked_add(buffer.len().saturating_sub(1) as u64)
         .ok_or(u64::MAX)?;
+    let mut probe = address;
     let mut byte = [0_u8; 1];
-    if ntdll::read_memory(address, &mut byte).is_err() {
-        return Err(address);
-    }
-    if end != address && ntdll::read_memory(end, &mut byte).is_err() {
-        return Err(end);
+    loop {
+        ntdll::read_memory(probe, &mut byte).map_err(|_| probe)?;
+        ntdll::write_memory(probe, &byte).map_err(|_| probe)?;
+        let Some(next) = (probe | (PAGE_SIZE - 1)).checked_add(1) else {
+            break;
+        };
+        if next > end {
+            break;
+        }
+        probe = next;
     }
     ntdll::read_memory(address, buffer).map_err(|_| address)
 }

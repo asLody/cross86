@@ -268,7 +268,10 @@ impl LinuxSyscallDispatcher {
             msg_flags: 0,
         };
         let count = hostcalls::recvmsg(fd, &mut host_msg, flags)?;
-        name.commit(&self.process, host_msg.msg_namelen as usize)?;
+        if let Err(errno) = name.commit(&self.process, host_msg.msg_namelen as usize) {
+            control.close_received_rights(host_msg.msg_controllen);
+            return Err(errno);
+        }
         let (controllen, msg_flags) =
             control.commit(&self.process, host_msg.msg_controllen, host_msg.msg_flags)?;
         guest_msg.set_recv_results(host_msg.msg_namelen, controllen, msg_flags)?;
@@ -400,12 +403,25 @@ impl LinuxSyscallDispatcher {
         for index in 0..count {
             let host_msg = &host_msgs[index];
             guest_msgs[index].set_msg_len(host_msg.msg_len);
-            names[index].commit(&self.process, host_msg.msg_hdr.msg_namelen as usize)?;
-            let (controllen, msg_flags) = controls[index].commit(
+            if let Err(errno) = names[index].commit(&self.process, host_msg.msg_hdr.msg_namelen as usize) {
+                for rem in index..count {
+                    controls[rem].close_received_rights(host_msgs[rem].msg_hdr.msg_controllen);
+                }
+                return Err(errno);
+            }
+            let (controllen, msg_flags) = match controls[index].commit(
                 &self.process,
                 host_msg.msg_hdr.msg_controllen,
                 host_msg.msg_hdr.msg_flags,
-            )?;
+            ) {
+                Ok(res) => res,
+                Err(errno) => {
+                    for rem in (index + 1)..count {
+                        controls[rem].close_received_rights(host_msgs[rem].msg_hdr.msg_controllen);
+                    }
+                    return Err(errno);
+                }
+            };
             guest_msgs[index].msg_hdr_mut().set_recv_results(
                 host_msg.msg_hdr.msg_namelen,
                 controllen,
@@ -489,6 +505,13 @@ impl GuestControlOutput {
         }
     }
 
+    fn close_received_rights(&self, host_written_len: usize) {
+        if let Self::I386 { buffer, .. } = self {
+            let host_len = host_written_len.min(buffer.len());
+            close_host_control_rights(&buffer[..host_len]);
+        }
+    }
+
     fn commit(
         &self,
         process: &LinuxProcess,
@@ -506,19 +529,27 @@ impl GuestControlOutput {
                 buffer,
             } => {
                 let host_len = host_written_len.min(buffer.len());
-                let (guest, guest_len, truncated) =
-                    host_control_to_guest32(&buffer[..host_len], *guest_capacity)?;
-                if *guest_addr != 0 && !guest.is_empty() {
-                    process
-                        .write_memory(*guest_addr, &guest)
-                        .map_err(map_memory_error_for_guest)?;
+                let converted = host_control_to_guest32(&buffer[..host_len], *guest_capacity)?;
+                for fd in converted.dropped_fds {
+                    hostcalls::close_quietly(fd);
                 }
-                let flags = if truncated {
+                if *guest_addr != 0 && !converted.bytes.is_empty() {
+                    if let Err(errno) = process
+                        .write_memory(*guest_addr, &converted.bytes)
+                        .map_err(map_memory_error_for_guest)
+                    {
+                        for fd in converted.delivered_fds {
+                            hostcalls::close_quietly(fd);
+                        }
+                        return Err(errno);
+                    }
+                }
+                let flags = if converted.truncated {
                     host_flags | MSG_CTRUNC
                 } else {
                     host_flags
                 };
-                Ok((guest_len, flags))
+                Ok((converted.written_len, flags))
             }
         }
     }
@@ -550,13 +581,68 @@ fn guest32_control_to_host(input: &[u8]) -> Result<Vec<u8>, i32> {
     Ok(out)
 }
 
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+
+struct Guest32ControlResult {
+    bytes: Vec<u8>,
+    written_len: usize,
+    truncated: bool,
+    delivered_fds: Vec<i32>,
+    dropped_fds: Vec<i32>,
+}
+
+fn extract_scm_rights_fds(data: &[u8], start_index: usize, out: &mut Vec<i32>) {
+    let mut pos = start_index * size_of::<i32>();
+    while pos + size_of::<i32>() <= data.len() {
+        let fd = i32::from_ne_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        out.push(fd);
+        pos += size_of::<i32>();
+    }
+}
+
+fn close_host_control_rights(input: &[u8]) {
+    let mut offset = 0;
+    let mut fds = Vec::new();
+    while input.len().saturating_sub(offset) >= HOST_CMSG_HEADER_LEN {
+        let Ok(cmsg_len) = read_u64(input, offset) else {
+            break;
+        };
+        let cmsg_len = cmsg_len as usize;
+        let Ok(level) = read_i32(input, offset + 8) else {
+            break;
+        };
+        let Ok(kind) = read_i32(input, offset + 12) else {
+            break;
+        };
+        if cmsg_len < HOST_CMSG_HEADER_LEN || cmsg_len > input.len() - offset {
+            break;
+        }
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let data = &input[offset + HOST_CMSG_HEADER_LEN..offset + cmsg_len];
+            extract_scm_rights_fds(data, 0, &mut fds);
+        }
+        let Ok(next) = align_up(offset + cmsg_len, HOST_CMSG_ALIGN) else {
+            break;
+        };
+        offset = next;
+    }
+    for fd in fds {
+        hostcalls::close_quietly(fd);
+    }
+}
+
 fn host_control_to_guest32(
     input: &[u8],
     guest_capacity: usize,
-) -> Result<(Vec<u8>, usize, bool), i32> {
+) -> Result<Guest32ControlResult, i32> {
     let mut out = Vec::new();
     let mut offset = 0;
     let mut truncated = false;
+    let mut stopped = false;
+    let mut delivered_fds = Vec::new();
+    let mut dropped_fds = Vec::new();
+
     while input.len().saturating_sub(offset) >= HOST_CMSG_HEADER_LEN {
         let cmsg_len = read_u64(input, offset)? as usize;
         let level = read_i32(input, offset + 8)?;
@@ -566,16 +652,44 @@ fn host_control_to_guest32(
         }
 
         let data = &input[offset + HOST_CMSG_HEADER_LEN..offset + cmsg_len];
-        let next_len = guest32_cmsg_space(data.len())?;
-        if out.len().checked_add(next_len).ok_or(ERRNO_EINVAL)? > guest_capacity {
-            truncated = true;
-            break;
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let fd_count = data.len() / size_of::<i32>();
+            if !stopped {
+                let avail = guest_capacity.saturating_sub(out.len());
+                let max_fds = avail.saturating_sub(GUEST32_CMSG_HEADER_LEN) / size_of::<i32>();
+                let deliver = fd_count.min(max_fds);
+                if deliver > 0 {
+                    let deliver_bytes = deliver * size_of::<i32>();
+                    push_guest32_cmsg(&mut out, level, kind, &data[..deliver_bytes])?;
+                    extract_scm_rights_fds(&data[..deliver_bytes], 0, &mut delivered_fds);
+                }
+                if deliver < fd_count {
+                    truncated = true;
+                    stopped = true;
+                    extract_scm_rights_fds(data, deliver, &mut dropped_fds);
+                }
+            } else {
+                extract_scm_rights_fds(data, 0, &mut dropped_fds);
+            }
+        } else if !stopped {
+            let next_len = guest32_cmsg_space(data.len())?;
+            if out.len().checked_add(next_len).ok_or(ERRNO_EINVAL)? > guest_capacity {
+                truncated = true;
+                stopped = true;
+            } else {
+                push_guest32_cmsg(&mut out, level, kind, data)?;
+            }
         }
-        push_guest32_cmsg(&mut out, level, kind, data)?;
         offset = align_up(offset + cmsg_len, HOST_CMSG_ALIGN)?;
     }
     let written_len = out.len();
-    Ok((out, written_len, truncated))
+    Ok(Guest32ControlResult {
+        bytes: out,
+        written_len,
+        truncated,
+        delivered_fds,
+        dropped_fds,
+    })
 }
 
 fn host_control_capacity_for_guest32(guest_capacity: usize) -> Result<usize, i32> {
@@ -753,8 +867,9 @@ impl NetworkSyscalls for LinuxSyscallDispatcher {
             self.with_guest_out_len_buf(guest_addr, guest_addr_len_addr, |addr, addr_len| {
                 hostcalls::recvfrom(fd, buffer.as_mut_ptr(), len, flags, addr, addr_len)
             })?;
+        let copy_len = count.min(len);
         self.process
-            .write_memory(guest_buf_addr, &buffer[..count])
+            .write_memory(guest_buf_addr, &buffer[..copy_len])
             .map_err(map_memory_error_for_guest)?;
         Ok(count)
     }
@@ -877,9 +992,16 @@ impl NetworkSyscalls for LinuxSyscallDispatcher {
         let mut bytes = [0_u8; 8];
         bytes[..4].copy_from_slice(&sv[0].to_le_bytes());
         bytes[4..].copy_from_slice(&sv[1].to_le_bytes());
-        self.process
+        if let Err(errno) = self
+            .process
             .write_memory(guest_addr, &bytes)
             .map_err(map_memory_error_for_guest)
+        {
+            hostcalls::close_quietly(sv[0]);
+            hostcalls::close_quietly(sv[1]);
+            return Err(errno);
+        }
+        Ok(())
     }
 
     fn handle_setsockopt(
@@ -928,18 +1050,37 @@ mod tests {
     }
 
     #[test]
+    fn host_scm_rights_truncation_delivers_prefix_and_reports_dropped_fds() {
+        let mut host = Vec::new();
+        let mut data = [0_u8; 8];
+        data[0..4].copy_from_slice(&101_i32.to_ne_bytes());
+        data[4..8].copy_from_slice(&202_i32.to_ne_bytes());
+        push_host_cmsg(&mut host, SOL_SOCKET, SCM_RIGHTS, &data)
+            .unwrap_or_else(|err| panic!("push failed: {err}"));
+
+        let res = host_control_to_guest32(&host, 16)
+            .unwrap_or_else(|err| panic!("convert failed: {err}"));
+        assert!(res.truncated);
+        assert_eq!(res.written_len, 16);
+        assert_eq!(res.delivered_fds, alloc::vec![101]);
+        assert_eq!(res.dropped_fds, alloc::vec![202]);
+        assert_eq!(read_u32(&res.bytes, 0), Ok(16));
+        assert_eq!(read_i32(&res.bytes, 12), Ok(101));
+    }
+
+    #[test]
     fn host_control_compacts_to_guest32_layout() {
         let mut host = Vec::new();
         push_host_cmsg(&mut host, 1, 1, &0x1234_5678_i32.to_ne_bytes()).unwrap();
 
-        let (guest, written_len, truncated) = host_control_to_guest32(&host, 16).unwrap();
+        let result = host_control_to_guest32(&host, 16).unwrap();
 
-        assert!(!truncated);
-        assert_eq!(written_len, 16);
-        assert_eq!(guest.len(), 16);
-        assert_eq!(read_u32(&guest, 0).unwrap(), 16);
-        assert_eq!(read_i32(&guest, 4).unwrap(), 1);
-        assert_eq!(read_i32(&guest, 8).unwrap(), 1);
-        assert_eq!(&guest[12..16], &0x1234_5678_i32.to_ne_bytes());
+        assert!(!result.truncated);
+        assert_eq!(result.written_len, 16);
+        assert_eq!(result.bytes.len(), 16);
+        assert_eq!(read_u32(&result.bytes, 0).unwrap(), 16);
+        assert_eq!(read_i32(&result.bytes, 4).unwrap(), 1);
+        assert_eq!(read_i32(&result.bytes, 8).unwrap(), 1);
+        assert_eq!(&result.bytes[12..16], &0x1234_5678_i32.to_ne_bytes());
     }
 }

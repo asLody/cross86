@@ -537,13 +537,13 @@ pub(super) fn emit_instruction<B: StateBindings>(
                     index,
                 )
             }
-            StringLoad(address, previous, count, step) -> (next_address, value) {
-                ctx.string_load(next_address, value, address, previous, count, step)
+            StringLoad(address, previous, count, step, segment_base) -> (next_address, value) {
+                ctx.string_load(next_address, value, address, previous, count, step, segment_base)
             }
             StringStore(address, value, count, step) -> (next_address, next_count) {
                 ctx.string_store(next_address, next_count, address, value, count, step)
             }
-            StringCopy(source_address, destination_address, count, step) -> (next_source, next_destination, next_count) {
+            StringCopy(source_address, destination_address, count, step, segment_base) -> (next_source, next_destination, next_count) {
                 ctx.string_copy(
                     next_source,
                     next_destination,
@@ -552,12 +552,13 @@ pub(super) fn emit_instruction<B: StateBindings>(
                     destination_address,
                     count,
                     step,
+                    segment_base,
                 )
             }
             StringScan(address, value, count, step) -> (next_address, next_count) {
                 ctx.string_scan(next_address, next_count, address, value, count, step)
             }
-            StringCompare(source_address, destination_address, count, step) -> (next_source, next_destination, next_count) {
+            StringCompare(source_address, destination_address, count, step, segment_base) -> (next_source, next_destination, next_count) {
                 ctx.string_compare(
                     next_source,
                     next_destination,
@@ -566,6 +567,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
                     destination_address,
                     count,
                     step,
+                    segment_base,
                 )
             }
             CacheLine(address) -> () { ctx.cache_line(address) }

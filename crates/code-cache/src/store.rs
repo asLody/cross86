@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +72,7 @@ pub struct ArtifactStore {
     config: StoreConfig,
     index: Mutex<StoreIndex>,
     image_logs: Box<[Mutex<()>]>,
+    repaired_logs: Mutex<HashSet<(Digest, Digest)>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,6 +117,7 @@ impl ArtifactStore {
                 .map(|_| Mutex::new(()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            repaired_logs: Mutex::new(HashSet::new()),
         };
         store.enforce_limit();
         Ok(store)
@@ -302,16 +304,42 @@ impl ArtifactStore {
         let path = self.image_log_path(namespace, image);
         let parent = path.parent().ok_or(StoreError::Corrupt)?;
         fs::create_dir_all(parent)?;
+        let log_key = (namespace, image);
+        let needs_repair = !self
+            .repaired_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&log_key);
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut file = options.open(&path)?;
-        file.write_all(bytes)?;
-        let len = file.metadata()?.len();
+        if needs_repair {
+            let mut existing = Vec::new();
+            file.read_to_end(&mut existing)?;
+            let valid_len = crate::image_log::valid_prefix_len(&existing, namespace, image);
+            if valid_len < existing.len() {
+                file.set_len(valid_len as u64)?;
+            }
+            self.repaired_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(log_key);
+        }
+        let start_len = file.seek(SeekFrom::End(0))?;
+        if let Err(error) = file.write_all(bytes) {
+            let _ = file.set_len(start_len);
+            self.repaired_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&log_key);
+            return Err(StoreError::Io(error));
+        }
+        let len = start_len.saturating_add(bytes.len() as u64);
         drop(file);
         self.touch(&path, len);
         self.enforce_limit();
@@ -510,6 +538,9 @@ impl ArtifactStore {
         let len = archive.bytes.len() as u64;
         self.touch(&path, len);
         self.enforce_limit();
+        if !path.is_file() {
+            return Ok(None);
+        }
         Ok(Some(PublishedImageArchive { path, digest, len }))
     }
 
@@ -586,12 +617,16 @@ impl ArtifactStore {
             .join(format!("{key_hex}.c86a"))
     }
 
-    fn image_log_path(&self, namespace: Digest, image: Digest) -> PathBuf {
+    pub(crate) fn image_log_path(&self, namespace: Digest, image: Digest) -> PathBuf {
         self.config
             .root
             .join(digest_text(namespace))
             .join("images")
             .join(format!("{}.c86l", digest_text(image)))
+    }
+
+    pub(crate) fn touch_existing(&self, path: &Path, bytes: u64) {
+        self.touch(path, bytes);
     }
 
     fn touch(&self, path: &Path, bytes: u64) {
@@ -1164,5 +1199,72 @@ mod tests {
         ArtifactStore::new(config).unwrap();
         assert!(path.exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn image_log_repairs_partial_tail_before_reopening_and_appending() {
+        for partial_tail in [b"C86L\x01".as_slice(), b"C86L\x01\x00\x01\x00truncated".as_slice()] {
+            let root = test_root("log-repair");
+            let store = ArtifactStore::new(StoreConfig::new(&root))
+                .unwrap_or_else(|error| panic!("create store: {error}"));
+            let mut first = crate::key::test_artifact_key(b"namespace", b"first");
+            first.entry_rva = 0x100;
+            let mut second = crate::key::test_artifact_key(b"namespace", b"second");
+            second.image = first.image;
+            second.entry_rva = 0x200;
+            let first_bytes = archive_artifact(0x100, 1);
+            let second_bytes = archive_artifact(0x200, 2);
+            let namespace = first.namespace.digest();
+
+            store
+                .append_image_artifacts(
+                    namespace,
+                    first.image,
+                    &[ImageLogArtifact {
+                        key: first,
+                        digest: Digest::hash(&first_bytes),
+                        bytes: &first_bytes,
+                    }],
+                )
+                .unwrap_or_else(|error| panic!("append first: {error}"));
+
+            let log_path = store.image_log_path(namespace, first.image);
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap_or_else(|error| panic!("open log for partial tail: {error}"));
+            file.write_all(partial_tail)
+                .unwrap_or_else(|error| panic!("write partial tail: {error}"));
+            drop(file);
+            drop(store);
+
+            let reopened = ArtifactStore::new(StoreConfig::new(&root))
+                .unwrap_or_else(|error| panic!("reopen store: {error}"));
+            reopened
+                .append_image_artifacts(
+                    namespace,
+                    first.image,
+                    &[ImageLogArtifact {
+                        key: second,
+                        digest: Digest::hash(&second_bytes),
+                        bytes: &second_bytes,
+                    }],
+                )
+                .unwrap_or_else(|error| panic!("append after repair: {error}"));
+
+            let log_bytes = fs::read(&log_path)
+                .unwrap_or_else(|error| panic!("read repaired log: {error}"));
+            let index = crate::ImageLogIndex::parse(&log_bytes, namespace, first.image)
+                .unwrap_or_else(|error| panic!("parse repaired log: {error}"));
+            assert_eq!(index.len(), 2);
+            assert!(index.find(first.digest()).is_some());
+            assert!(index.find(second.digest()).is_some());
+
+            let built = reopened
+                .build_image_archive(namespace, first.image)
+                .unwrap_or_else(|error| panic!("build archive after repair: {error}"));
+            assert!(built.is_some());
+            let _ = fs::remove_dir_all(root);
+        }
     }
 }

@@ -488,36 +488,7 @@ fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, flags:
     }
 }
 
-fn wow64_stack_range_contains(stack_limit: u32, stack_base: u32, address: u32, len: usize) -> bool {
-    let Ok(len) = u32::try_from(len) else {
-        return false;
-    };
-    let Some(end) = address.checked_add(len) else {
-        return false;
-    };
-    stack_limit != 0 && stack_limit < stack_base && address >= stack_limit && end <= stack_base
-}
-
 fn read_wow64_stack_bytes(address: u32, dst: &mut [u8]) -> bool {
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        let wow_teb = ntdll::wow_teb();
-        if wow_teb != 0 {
-            let teb = wow_teb as usize as *const u8;
-            let stack_base = unsafe { teb.add(4).cast::<u32>().read_unaligned() };
-            let stack_limit = unsafe { teb.add(8).cast::<u32>().read_unaligned() };
-            if wow64_stack_range_contains(stack_limit, stack_base, address, dst.len()) {
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        address as usize as *const u8,
-                        dst.as_mut_ptr(),
-                        dst.len(),
-                    );
-                }
-                return true;
-            }
-        }
-    }
     ntdll::read_memory(u64::from(address), dst).is_ok()
 }
 
@@ -536,10 +507,9 @@ fn derive_float_save_from_fx(
     extended_registers: &[u8; 512],
 ) -> Option<Wow64FloatingSaveArea> {
     let mut register_area = [0_u8; 80];
-    let mut tag_word = 0_u16;
+    let tag_word = runtime::helpers::x87_full_tag_word(context);
     for slot in 0..8_u8 {
         if (context.x87_tag_abridged >> slot) & 1 == 0 {
-            tag_word |= 3 << (slot * 2);
             let idx = slot as usize;
             if ((context.x87_precise_valid >> idx) & 1) != 0 || context.x87_stack[idx] != 0 {
                 return None;
@@ -775,14 +745,27 @@ mod tests {
         cases[1].fp_control = 0x027e;
         cases[1].x87_top = 6;
         cases[1].fp_status = (6 << 11) | 0x0001;
-        cases[1].x87_tag_abridged = (1 << 6) | (1 << 7);
+        cases[1].x87_tag_abridged = (1 << 5) | (1 << 6) | (1 << 7);
+        cases[1].x87_stack[5] = f64::INFINITY.to_bits();
         cases[1].x87_stack[6] = 3.5_f64.to_bits();
-        cases[1].x87_stack[7] = (-12.25_f64).to_bits();
+        cases[1].x87_stack[7] = 0.0_f64.to_bits();
         cases[1].x87_precise_signif[6] = 0xe000_0000_0000_0000;
         cases[1].x87_precise_signexp[6] = 0x4000;
         cases[1].x87_precise_valid = 1 << 6;
 
-        for mut guest in cases {
+        let expected_tags = [
+            0xffff_u16,
+            (3 << 0)
+                | (3 << 2)
+                | (3 << 4)
+                | (3 << 6)
+                | (3 << 8)
+                | (2 << 10)
+                | (0 << 12)
+                | (1 << 14),
+        ];
+
+        for (mut guest, expected_tag) in cases.into_iter().zip(expected_tags) {
             let mut baseline_guest = guest.clone();
             let mut combined = Wow64Context::default();
             store_floating_state(
@@ -793,6 +776,9 @@ mod tests {
 
             let mut fp_only = Wow64Context::default();
             store_floating_state(&mut baseline_guest, &mut fp_only, WOW64_CONTEXT_FLOATING_POINT);
+
+            assert_eq!(combined.float_save.tag_word & 0xffff, u32::from(expected_tag));
+            assert_eq!(fp_only.float_save.tag_word & 0xffff, u32::from(expected_tag));
 
             let combined_bytes = unsafe {
                 core::slice::from_raw_parts(
@@ -808,16 +794,5 @@ mod tests {
             };
             assert_eq!(combined_bytes, baseline_bytes);
         }
-    }
-
-    #[test]
-    fn wow64_stack_range_bounds_check() {
-        assert!(wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x0010_0000, 20));
-        assert!(wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x001f_ffec, 20));
-        assert!(!wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x001f_ffed, 20));
-        assert!(!wow64_stack_range_contains(0x0010_0000, 0x0020_0000, 0x000f_fffc, 4));
-        assert!(!wow64_stack_range_contains(0, 0x0020_0000, 0x0010_0000, 4));
-        assert!(!wow64_stack_range_contains(0x0020_0000, 0x0010_0000, 0x0015_0000, 4));
-        assert!(!wow64_stack_range_contains(0x0010_0000, u32::MAX, u32::MAX - 2, 4));
     }
 }

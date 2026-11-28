@@ -117,6 +117,49 @@ impl ImageLogIndex {
     }
 }
 
+pub(crate) fn valid_prefix_len(bytes: &[u8], namespace: Digest, image: Digest) -> usize {
+    let mut offset = 0_usize;
+    while bytes.len().saturating_sub(offset) >= size_of::<ImageLogRecord>() {
+        let Some(header_end) = offset.checked_add(size_of::<ImageLogRecord>()) else {
+            break;
+        };
+        let Ok(record) = ImageLogRecord::ref_from_bytes(&bytes[offset..header_end]) else {
+            break;
+        };
+        if record.magic != IMAGE_LOG_MAGIC
+            || record.version.get() != IMAGE_LOG_VERSION
+            || record.reserved != 0
+        {
+            break;
+        }
+        let Some(key) = ArtifactKey::decode(&record.key) else {
+            break;
+        };
+        if key.namespace.digest() != namespace || key.image != image {
+            break;
+        }
+        let artifact_len = record.artifact_len.get() as usize;
+        let Some(artifact_end) = header_end.checked_add(artifact_len) else {
+            break;
+        };
+        if artifact_end > bytes.len() {
+            break;
+        }
+        let artifact_digest = Digest::new(record.artifact_digest);
+        match record.kind {
+            IMAGE_LOG_ARTIFACT if artifact_len != 0 => {
+                if Digest::hash(&bytes[header_end..artifact_end]) != artifact_digest {
+                    break;
+                }
+            }
+            IMAGE_LOG_REJECTION if artifact_len == 0 => {}
+            _ => break,
+        }
+        offset = artifact_end;
+    }
+    offset
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ImageLogError {
     InvalidRecord,

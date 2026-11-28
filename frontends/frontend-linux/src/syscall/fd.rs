@@ -50,11 +50,29 @@ impl FdSyscalls for LinuxSyscallDispatcher {
             X64_F_SETFL => {
                 hostcalls::fcntl(fd, cmd, remap_open_flags_from_x86_64(arg_i32) as usize)
             }
-            X64_F_GETLK | X64_F_SETLK | X64_F_SETLKW | X64_F_GETLK64 | X64_F_SETLK64
-            | X64_F_SETLKW64 | X64_F_OFD_GETLK | X64_F_OFD_SETLK | X64_F_OFD_SETLKW => {
+            X64_F_GETLK | X64_F_OFD_GETLK => {
                 self.with_guest_optional_inout_pod::<GuestFlock64, _, _>(arg, |lock| {
                     hostcalls::fcntl(fd, cmd, lock as usize)
                 })
+            }
+            X64_F_GETLK64 => {
+                self.with_guest_optional_inout_pod::<GuestFlock64, _, _>(arg, |lock| {
+                    hostcalls::fcntl(fd, X64_F_GETLK, lock as usize)
+                })
+            }
+            X64_F_SETLK | X64_F_SETLKW | X64_F_SETLK64 | X64_F_SETLKW64 | X64_F_OFD_SETLK
+            | X64_F_OFD_SETLKW => {
+                let host_cmd = match cmd {
+                    X64_F_SETLK64 => X64_F_SETLK,
+                    X64_F_SETLKW64 => X64_F_SETLKW,
+                    other => other,
+                };
+                if arg == 0 {
+                    hostcalls::fcntl(fd, host_cmd, 0)
+                } else {
+                    let mut lock = read_guest_pod::<GuestFlock64>(&self.process, arg)?;
+                    hostcalls::fcntl(fd, host_cmd, (&mut lock as *mut GuestFlock64) as usize)
+                }
             }
             X64_F_SETOWN_EX => {
                 self.with_guest_optional_inout_pod::<GuestFOwnerEx, _, _>(arg, |owner| {
@@ -81,7 +99,12 @@ impl FdSyscalls for LinuxSyscallDispatcher {
     fn handle_pipe(&self, guest_fds_addr: u64, flags: i32) -> Result<(), i32> {
         let mut host_fds = [0_i32; 2];
         hostcalls::pipe2(&mut host_fds, remap_open_flags_from_x86_64(flags))?;
-        write_guest_pod(&self.process, guest_fds_addr, &host_fds)
+        if let Err(errno) = write_guest_pod(&self.process, guest_fds_addr, &host_fds) {
+            hostcalls::close_quietly(host_fds[0]);
+            hostcalls::close_quietly(host_fds[1]);
+            return Err(errno);
+        }
+        Ok(())
     }
 
     fn handle_eventfd(&self, initval: u64, flags: i32) -> Result<i32, i32> {

@@ -154,6 +154,160 @@ unsafe fn x87_clear_c2(ctx: *mut GuestContext) {
 }
 
 #[inline]
+unsafe fn x87_set_c2(ctx: *mut GuestContext) {
+    let c = unsafe { &mut *ctx };
+    c.fp_status |= X87_SW_C2;
+}
+
+#[inline]
+unsafe fn x87_raise_exception_flags(ctx: *mut GuestContext, flags: u16) {
+    let c = unsafe { &mut *ctx };
+    let status = c.fp_status | flags;
+    c.fp_status = x87_synthesized_status_word(status, c.fp_control, c.x87_top);
+}
+
+#[inline]
+unsafe fn x87_trig_out_of_range(ctx: *const GuestContext) -> bool {
+    let top = unsafe { (*ctx).guest.x87_top };
+    if let Some((signif, signexp)) = unsafe { x87_precise_slot(ctx, top) } {
+        let exp = signexp & 0x7FFF;
+        if exp < 0x7FFF && (signif >> 63) != 0 {
+            return exp >= 0x3FFF + 63;
+        }
+        return false;
+    }
+    let v = unsafe { x87_read_st(ctx, 0) };
+    v.is_finite() && v.abs() >= 9_223_372_036_854_775_808.0_f64
+}
+
+#[inline]
+fn x87_f64_is_nan(bits: u64) -> bool {
+    ((bits >> 52) & 0x7FF) == 0x7FF && (bits & 0x000F_FFFF_FFFF_FFFF) != 0
+}
+
+#[inline]
+fn x87_f64_is_snan(bits: u64) -> bool {
+    x87_f64_is_nan(bits) && (bits & 0x0008_0000_0000_0000) == 0
+}
+
+#[inline]
+fn x87_propagate_nan(a: u64, b: u64) -> (u64, bool) {
+    let a_nan = x87_f64_is_nan(a);
+    let b_nan = x87_f64_is_nan(b);
+    let invalid = x87_f64_is_snan(a) || x87_f64_is_snan(b);
+    let picked = if a_nan && b_nan {
+        let a_frac = a & 0x000F_FFFF_FFFF_FFFF;
+        let b_frac = b & 0x000F_FFFF_FFFF_FFFF;
+        if a_frac >= b_frac { a } else { b }
+    } else if a_nan {
+        a
+    } else {
+        b
+    };
+    (picked | 0x0008_0000_0000_0000, invalid)
+}
+
+#[inline]
+fn x87_decompose_f64_pos(v: f64) -> (u64, i32) {
+    let bits = v.to_bits() & 0x7FFF_FFFF_FFFF_FFFF;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp == 0 {
+        let shift = frac.leading_zeros() as i32 - 11;
+        (frac << shift, -1022 - 52 - shift)
+    } else {
+        (frac | 0x0010_0000_0000_0000, exp - 1023 - 52)
+    }
+}
+
+fn x87_fprem_f64(st0: f64, st1: f64, ieee_nearest: bool) -> (f64, Option<u8>, bool) {
+    let b0 = st0.to_bits();
+    let b1 = st1.to_bits();
+    if x87_f64_is_nan(b0) || x87_f64_is_nan(b1) {
+        let (nan, invalid) = x87_propagate_nan(b0, b1);
+        return (f64::from_bits(nan), None, invalid);
+    }
+    if st0.is_infinite() || st1 == 0.0 {
+        return (f64::from_bits(X87_F64_INDEFINITE_BITS), None, true);
+    }
+    if st0 == 0.0 || st1.is_infinite() {
+        return (st0, Some(0), false);
+    }
+
+    let (mx, ex) = x87_decompose_f64_pos(st0);
+    let (my, ey) = x87_decompose_f64_pos(st1);
+    let (rem_mag, q_low, flip) = if ex < ey {
+        if !ieee_nearest || ex < ey - 1 {
+            (st0.abs(), 0_u8, false)
+        } else if mx > my {
+            (libm::ldexp(((my << 1) - mx) as f64, ex), 1_u8, true)
+        } else {
+            (st0.abs(), 0_u8, false)
+        }
+    } else {
+        let mut r = mx;
+        let mut q_low = 0_u8;
+        let mut steps = ex - ey;
+        loop {
+            q_low = (q_low << 1) & 7;
+            if r >= my {
+                r -= my;
+                q_low |= 1;
+            }
+            if steps == 0 {
+                break;
+            }
+            r <<= 1;
+            steps -= 1;
+        }
+        let mut flip = false;
+        if ieee_nearest {
+            let twice_r = r << 1;
+            if twice_r > my || (twice_r == my && (q_low & 1) != 0) {
+                q_low = (q_low + 1) & 7;
+                r = my - r;
+                flip = true;
+            }
+        }
+        (libm::ldexp(r as f64, ey), q_low, flip)
+    };
+    let neg = st0.is_sign_negative() ^ flip;
+    let rem = if neg { -rem_mag } else { rem_mag };
+    (rem, Some(q_low), false)
+}
+
+#[inline]
+pub fn x87_full_tag_word(ctx: &GuestContext) -> u16 {
+    let mut tw16 = 0u16;
+    for slot in 0..8usize {
+        let tag: u16 = if ((ctx.x87_tag_abridged >> slot) & 1) == 0 {
+            3
+        } else if ((ctx.x87_precise_valid >> slot) & 1) != 0 {
+            let exp = ctx.x87_precise_signexp[slot] & 0x7FFF;
+            let signif = ctx.x87_precise_signif[slot];
+            if exp == 0 && signif == 0 {
+                1
+            } else if exp == 0x7FFF || exp == 0 || (signif >> 63) == 0 {
+                2
+            } else {
+                0
+            }
+        } else {
+            let bits = ctx.x87_stack[slot];
+            if (bits & 0x7FFF_FFFF_FFFF_FFFF) == 0 {
+                1
+            } else if ((bits >> 52) & 0x7FF) == 0x7FF {
+                2
+            } else {
+                0
+            }
+        };
+        tw16 |= tag << (slot * 2);
+    }
+    tw16
+}
+
+#[inline]
 pub(super) fn canonical_x87_control_word(control: u16) -> u16 {
     (control & 0x1F7F) | 0x0040
 }
@@ -236,8 +390,8 @@ unsafe fn x87_set_precise_slot(ctx: *mut GuestContext, slot: u8, signif: u64, si
 }
 
 #[inline]
-unsafe fn x87_precise_slot(ctx: *mut GuestContext, slot: u8) -> Option<(u64, u16)> {
-    let c = unsafe { &mut *ctx };
+unsafe fn x87_precise_slot(ctx: *const GuestContext, slot: u8) -> Option<(u64, u16)> {
+    let c = unsafe { &*ctx };
     let slot = (slot & 7) as usize;
     ((c.x87_precise_valid >> slot) & 1 != 0)
         .then_some((c.x87_precise_signif[slot], c.x87_precise_signexp[slot]))
@@ -596,6 +750,10 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
                 unsafe { x87_invalid_result(ctx, 0, 0) };
                 return;
             }
+            if unsafe { x87_trig_out_of_range(ctx) } {
+                unsafe { x87_set_c2(ctx) };
+                return;
+            }
             let v = unsafe { x87_read_st(ctx, 0) };
             unsafe { x87_write_st(ctx, 0, libm::sin(v)) };
             unsafe { x87_clear_c2(ctx) };
@@ -603,6 +761,10 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
         x87_sub::FCOS => {
             if !unsafe { x87_tag_present(ctx, 0) } {
                 unsafe { x87_invalid_result(ctx, 0, 0) };
+                return;
+            }
+            if unsafe { x87_trig_out_of_range(ctx) } {
+                unsafe { x87_set_c2(ctx) };
                 return;
             }
             let v = unsafe { x87_read_st(ctx, 0) };
@@ -614,6 +776,10 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
                 unsafe { x87_invalid_result_with_push(ctx) };
                 return;
             }
+            if unsafe { x87_trig_out_of_range(ctx) } {
+                unsafe { x87_set_c2(ctx) };
+                return;
+            }
             let v = unsafe { x87_read_st(ctx, 0) };
             let (s, c) = libm::sincos(v);
             unsafe { x87_write_st(ctx, 0, s) };
@@ -623,6 +789,10 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
         x87_sub::FPTAN => {
             if !unsafe { x87_tag_present(ctx, 0) } {
                 unsafe { x87_invalid_result_with_push(ctx) };
+                return;
+            }
+            if unsafe { x87_trig_out_of_range(ctx) } {
+                unsafe { x87_set_c2(ctx) };
                 return;
             }
             let v = unsafe { x87_read_st(ctx, 0) };
@@ -637,7 +807,6 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             }
             let st0 = unsafe { x87_read_st(ctx, 0) };
             let st1 = unsafe { x87_read_st(ctx, 1) };
-            // FPATAN: ST(1) = atan2(ST(1), ST(0)), pop
             unsafe { x87_write_st(ctx, 1, libm::atan2(st1, st0)) };
             unsafe { x87_pop(ctx) };
         }
@@ -648,7 +817,6 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             }
             let st0 = unsafe { x87_read_st(ctx, 0) };
             let st1 = unsafe { x87_read_st(ctx, 1) };
-            // FYL2X: ST(1) = ST(1) * log2(ST(0)), pop
             unsafe { x87_write_st(ctx, 1, st1 * libm::log2(st0)) };
             unsafe { x87_pop(ctx) };
         }
@@ -659,8 +827,12 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             }
             let st0 = unsafe { x87_read_st(ctx, 0) };
             let st1 = unsafe { x87_read_st(ctx, 1) };
-            // FYL2XP1: ST(1) = ST(1) * log2(ST(0) + 1.0), pop
-            unsafe { x87_write_st(ctx, 1, st1 * libm::log2(st0 + 1.0)) };
+            let log_val = if st0.abs() < 0.5 {
+                libm::log1p(st0) * core::f64::consts::LOG2_E
+            } else {
+                libm::log2(st0 + 1.0)
+            };
+            unsafe { x87_write_st(ctx, 1, st1 * log_val) };
             unsafe { x87_pop(ctx) };
         }
         x87_sub::F2XM1 => {
@@ -669,39 +841,79 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
                 return;
             }
             let v = unsafe { x87_read_st(ctx, 0) };
-            // F2XM1: ST(0) = 2^ST(0) - 1
-            unsafe { x87_write_st(ctx, 0, libm::exp2(v) - 1.0) };
+            let res = if v.abs() < 0.5 {
+                libm::expm1(v * core::f64::consts::LN_2)
+            } else {
+                libm::exp2(v) - 1.0
+            };
+            unsafe { x87_write_st(ctx, 0, res) };
         }
-        x87_sub::FPREM => {
+        x87_sub::FPREM | x87_sub::FPREM1 => {
             if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
                 unsafe { x87_invalid_result(ctx, 0, 0) };
                 return;
             }
             let st0 = unsafe { x87_read_st(ctx, 0) };
             let st1 = unsafe { x87_read_st(ctx, 1) };
-            unsafe { x87_write_st(ctx, 0, libm::fmod(st0, st1)) };
-            // This helper completes the reduction in one invocation.
-            unsafe { x87_clear_c2(ctx) };
-        }
-        x87_sub::FPREM1 => {
-            if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
-                unsafe { x87_invalid_result(ctx, 0, 0) };
-                return;
+            let (rem, q_mod8, invalid) = x87_fprem_f64(st0, st1, sub == x87_sub::FPREM1);
+            unsafe { x87_write_st(ctx, 0, rem) };
+            if invalid {
+                unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
             }
-            let st0 = unsafe { x87_read_st(ctx, 0) };
-            let st1 = unsafe { x87_read_st(ctx, 1) };
-            unsafe { x87_write_st(ctx, 0, libm::remainder(st0, st1)) };
-            // This helper completes the reduction in one invocation.
-            unsafe { x87_clear_c2(ctx) };
+            if let Some(q) = q_mod8 {
+                let c = unsafe { &mut *ctx };
+                c.fp_status &= !(X87_SW_C0 | X87_SW_C1 | X87_SW_C2 | X87_SW_C3);
+                if (q & 1) != 0 {
+                    c.fp_status |= X87_SW_C1;
+                }
+                if (q & 2) != 0 {
+                    c.fp_status |= X87_SW_C3;
+                }
+                if (q & 4) != 0 {
+                    c.fp_status |= X87_SW_C0;
+                }
+            } else {
+                unsafe { x87_clear_c2(ctx) };
+            }
         }
         x87_sub::FSCALE => {
             if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
                 unsafe { x87_invalid_result(ctx, 0, 0) };
                 return;
             }
-            let st0 = unsafe { x87_read_st(ctx, 0) };
-            let st1 = unsafe { x87_read_st(ctx, 1) };
-            // FSCALE: ST(0) = ST(0) * 2^trunc(ST(1))
+            let b0 = unsafe { x87_read_st_bits(ctx, 0) };
+            let b1 = unsafe { x87_read_st_bits(ctx, 1) };
+            if x87_f64_is_nan(b0) || x87_f64_is_nan(b1) {
+                let (nan, invalid) = x87_propagate_nan(b0, b1);
+                unsafe { x87_write_st_bits(ctx, 0, nan) };
+                if invalid {
+                    unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                }
+                return;
+            }
+            let st0 = f64::from_bits(b0);
+            let st1 = f64::from_bits(b1);
+            if (st0 == 0.0 && st1.is_infinite() && st1.is_sign_positive())
+                || (st0.is_infinite() && st1.is_infinite() && st1.is_sign_negative())
+            {
+                unsafe { x87_write_st_bits(ctx, 0, X87_F64_INDEFINITE_BITS) };
+                unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                return;
+            }
+            if st0 == 0.0 || st0.is_infinite() {
+                unsafe { x87_write_st_bits(ctx, 0, b0) };
+                return;
+            }
+            if st1.is_infinite() {
+                let sign = b0 & 0x8000_0000_0000_0000;
+                let res = if st1.is_sign_negative() {
+                    sign
+                } else {
+                    sign | 0x7FF0_0000_0000_0000
+                };
+                unsafe { x87_write_st_bits(ctx, 0, res) };
+                return;
+            }
             let n = libm::trunc(st1) as i32;
             unsafe { x87_write_st(ctx, 0, libm::scalbn(st0, n)) };
         }
@@ -710,16 +922,35 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
                 unsafe { x87_invalid_result_with_push(ctx) };
                 return;
             }
-            let v = unsafe { x87_read_st(ctx, 0) };
-            // FXTRACT: ST(0) = significand, push exponent
-            let (_, exp) = libm::frexp(v);
-            let sig = libm::ldexp(v, -exp + 1);
-            unsafe { x87_write_st(ctx, 0, (exp - 1) as f64) };
-            unsafe { x87_push(ctx, sig) };
+            let bits = unsafe { x87_read_st_bits(ctx, 0) };
+            let exp64 = (bits >> 52) & 0x7FF;
+            let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+            if exp64 == 0 && frac == 0 {
+                unsafe { x87_write_st_bits(ctx, 0, 0xFFF0_0000_0000_0000) };
+                unsafe { x87_push(ctx, f64::from_bits(bits)) };
+                unsafe { x87_raise_exception_flags(ctx, X87_SW_ZE) };
+            } else if exp64 == 0x7FF {
+                if frac == 0 {
+                    unsafe { x87_write_st_bits(ctx, 0, 0x7FF0_0000_0000_0000) };
+                    unsafe { x87_push(ctx, f64::from_bits(bits)) };
+                } else {
+                    let is_snan = (bits & 0x0008_0000_0000_0000) == 0;
+                    let qnan = bits | 0x0008_0000_0000_0000;
+                    unsafe { x87_write_st_bits(ctx, 0, qnan) };
+                    unsafe { x87_push(ctx, f64::from_bits(qnan)) };
+                    if is_snan {
+                        unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                    }
+                }
+            } else {
+                let v = f64::from_bits(bits);
+                let (_, exp) = libm::frexp(v);
+                let sig = libm::ldexp(v, -exp + 1);
+                unsafe { x87_write_st(ctx, 0, (exp - 1) as f64) };
+                unsafe { x87_push(ctx, sig) };
+            }
         }
         x87_sub::FXAM => {
-            // FXAM sets C3/C2/C0 in fp_status based on ST(0) class.
-            // C1 = sign bit of ST(0).
             let c = unsafe { &mut *ctx };
             let top = c.x87_top;
             let tag_bit = (c.x87_tag_abridged >> top) & 1;
@@ -728,25 +959,45 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             let mut c0: u16 = 0;
             let mut c1: u16 = 0;
             if tag_bit == 0 {
-                // Empty: C3=1 C2=0 C0=1
                 c3 = 1;
                 c0 = 1;
+            } else if ((c.x87_precise_valid >> top) & 1) != 0 {
+                let signif = c.x87_precise_signif[top as usize];
+                let signexp = c.x87_precise_signexp[top as usize];
+                let exp = signexp & 0x7FFF;
+                let int_bit = signif >> 63;
+                let frac = signif & 0x7FFF_FFFF_FFFF_FFFF;
+                c1 = (signexp >> 15) & 1;
+                if exp == 0 {
+                    if signif == 0 {
+                        c3 = 1;
+                    } else {
+                        c3 = 1;
+                        c2 = 1;
+                    }
+                } else if int_bit == 0 {
+                } else if exp == 0x7FFF {
+                    if frac == 0 {
+                        c2 = 1;
+                        c0 = 1;
+                    } else {
+                        c0 = 1;
+                    }
+                } else {
+                    c2 = 1;
+                }
             } else {
                 let bits = c.x87_stack[top as usize];
                 let v = f64::from_bits(bits);
-                c1 = ((bits >> 63) & 1) as u16; // sign
+                c1 = ((bits >> 63) & 1) as u16;
                 if v.is_nan() {
-                    // NaN: C3=0 C2=0 C0=1
                     c0 = 1;
                 } else if v.is_infinite() {
-                    // Infinity: C3=0 C2=1 C0=1
                     c2 = 1;
                     c0 = 1;
                 } else if bits & 0x7FFF_FFFF_FFFF_FFFF == 0 {
-                    // Zero: C3=1 C2=0 C0=0
                     c3 = 1;
                 } else {
-                    // Normal/Denormal: C3=0 C2=1 C0=0
                     c2 = 1;
                 }
             }
@@ -1102,7 +1353,6 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             c.x87_tag_abridged = abr;
             c.x87_top = ((raw_status >> 11) & 7) as u8;
             c.fp_status = x87_synthesized_status_word(raw_status, c.fp_control, c.x87_top);
-            c.x87_precise_valid = 0;
         }
         x87_sub::FRSTOR | x87_sub::FRSTOR16 => {
             let addr = unsafe { (*ctx).runtime.exit.arg0 } as *const u8;
@@ -1157,12 +1407,7 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             unsafe { write_le16(addr, c.fp_control) };
             let sw = x87_synthesized_status_word(c.fp_status, c.fp_control, c.x87_top);
             unsafe { write_le16(addr.add(stride), sw) };
-            let mut tw16 = 0u16;
-            for i in 0..8u8 {
-                if (c.x87_tag_abridged >> i) & 1 == 0 {
-                    tw16 |= 3 << (i * 2);
-                }
-            }
+            let tw16 = x87_full_tag_word(c);
             unsafe { write_le16(addr.add(stride * 2), tw16) };
             let st_base = unsafe { addr.add(env_size) };
             for i in 0..8usize {

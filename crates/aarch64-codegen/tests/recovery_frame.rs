@@ -7,8 +7,8 @@ use aarch64_codegen::{
 use aarch64_ir::{
     AccessSize, Alignment, ExitReason, ExitTarget, FaultMode, FlagRecovery, GuestMode, GuestSource,
     MemoryAccess, MemoryOffset, MemoryOperand, MemoryOrder, PackedStringControl, RecoveryFlags,
-    RecoveryValue, RestartMode, StateSlot, StringCompareAccess, StringRepeat, SuperBlockBuilder,
-    Type, optimize,
+    RecoveryValue, RestartMode, StateSlot, StringCompareAccess, StringCompareOperands,
+    StringLoadOperands, StringRepeat, SuperBlockBuilder, Type, optimize,
 };
 
 struct MemoryBindings;
@@ -293,13 +293,19 @@ fn string_compare_fits_two_vector_scratch_registers() {
             [],
         )
         .unwrap_or_else(|error| panic!("{error:?}"));
+    let segment_base = block
+        .immediate(source, Type::I64, 0)
+        .unwrap_or_else(|error| panic!("{error:?}"));
     let [_, _, next_count] = block
         .string_compare(
             source,
-            source_address,
-            destination_address,
-            count,
-            step,
+            StringCompareOperands {
+                source_address,
+                destination_address,
+                count,
+                step,
+                segment_base,
+            },
             StringCompareAccess::new(access, StringRepeat::WhileEqual),
         )
         .unwrap_or_else(|error| panic!("{error:?}"))
@@ -330,6 +336,91 @@ fn string_compare_fits_two_vector_scratch_registers() {
 
     compile(&superblock, &MemoryBindings, config)
         .unwrap_or_else(|error| panic!("string compare must compile: {error:?}"));
+}
+
+#[test]
+fn segmented_string_load_compiles_with_32bit_and_64bit_addresses() {
+    for (mode, addr_type) in [
+        (GuestMode::X86_64, Type::I64),
+        (GuestMode::X86_64, Type::I32),
+        (GuestMode::X86, Type::I32),
+    ] {
+        let mut builder =
+            SuperBlockBuilder::new(mode).unwrap_or_else(|error| panic!("{error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x3100))
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let mut block = builder
+            .block(entry)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let address = block
+            .immediate(source, addr_type, 0x4000)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let previous = block
+            .immediate(source, Type::I64, 0)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let count = block
+            .immediate(source, addr_type, 4)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let step = block
+            .immediate(source, Type::I32, 1)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let segment_base = block
+            .immediate(source, Type::I64, 0x1_0000)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let access = MemoryAccess::temporal(
+            AccessSize::Byte,
+            Alignment::Unknown,
+            MemoryOrder::Relaxed,
+            FaultMode::Guest,
+            RestartMode::Source,
+        )
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let access = block
+            .add_memory(access)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        block
+            .set_statepoint(
+                source,
+                FlagRecovery::new(
+                    RecoveryFlags::Native {
+                        carry_inverted: false,
+                    },
+                    false,
+                ),
+                [RecoveryValue::new(StateSlot::Gpr(6), address)],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let [next_address, _] = block
+            .string_load(
+                source,
+                StringLoadOperands {
+                    address,
+                    previous,
+                    count,
+                    step,
+                    segment_base,
+                },
+                access,
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"))
+            .into_array();
+        block.clear_statepoint();
+        block
+            .exit(
+                Some(source),
+                ExitReason::Indirect,
+                ExitTarget::Value(next_address),
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+
+        let mut superblock = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
+        optimize(&mut superblock, true);
+        let code = compile(&superblock, &MemoryBindings, config())
+            .unwrap_or_else(|error| panic!("segmented string load must compile: {error:?}"));
+        assert!(!code.faults().is_empty());
+    }
 }
 
 #[test]

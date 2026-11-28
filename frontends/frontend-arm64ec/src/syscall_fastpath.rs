@@ -8,6 +8,7 @@ use spin::RwLock;
 use crate::ntdll::{self, MemoryBasicInformation};
 
 const QUERY_CACHE_SIZE: usize = 64;
+const QUERY_PAGE_SIZE: u64 = 4096;
 const MEMORY_BASIC_INFORMATION_SIZE: usize = size_of::<MemoryBasicInformation>();
 const STATUS_SUCCESS: i32 = 0;
 static QUERY_LOG_BUDGET: AtomicU32 = AtomicU32::new(512);
@@ -24,6 +25,7 @@ struct QueryCacheEntry {
 struct QueryCache {
     entries: [Option<QueryCacheEntry>; QUERY_CACHE_SIZE],
     next_victim: usize,
+    generation: u64,
 }
 
 impl QueryCache {
@@ -31,30 +33,54 @@ impl QueryCache {
         Self {
             entries: [None; QUERY_CACHE_SIZE],
             next_victim: 0,
+            generation: 1,
         }
     }
 
-    fn find(&self, process: u64, address: u64) -> Option<[u8; MEMORY_BASIC_INFORMATION_SIZE]> {
+    fn find(
+        &self,
+        process: u64,
+        address: u64,
+    ) -> (Option<[u8; MEMORY_BASIC_INFORMATION_SIZE]>, u64) {
+        let generation = self.generation;
         for entry in self.entries.iter().flatten() {
             if entry.process == process && address >= entry.base && address < entry.end {
-                return Some(entry.info);
+                let page_base = address & !(QUERY_PAGE_SIZE - 1);
+                if page_base < entry.base || page_base >= entry.end {
+                    return (None, generation);
+                }
+                if page_base == entry.base {
+                    return (Some(entry.info), generation);
+                }
+                let mut adjusted = decode_info(&entry.info);
+                adjusted.base_address = page_base as usize as *mut core::ffi::c_void;
+                adjusted.region_size = (entry.end - page_base) as usize;
+                return (Some(bytes_for_info(&adjusted)), generation);
             }
         }
-        None
+        (None, generation)
     }
 
-    fn insert(
+    fn insert_if_generation(
         &mut self,
+        expected_generation: u64,
         process: u64,
         address: u64,
         info: &MemoryBasicInformation,
         bytes: [u8; MEMORY_BASIC_INFORMATION_SIZE],
     ) {
+        if self.generation != expected_generation {
+            return;
+        }
         let base = info.base_address as usize as u64;
         let Some(end) = base.checked_add(info.region_size as u64) else {
             return;
         };
-        if address < base || address >= end {
+        if address < base
+            || address >= end
+            || (base & (QUERY_PAGE_SIZE - 1)) != 0
+            || (end & (QUERY_PAGE_SIZE - 1)) != 0
+        {
             return;
         }
 
@@ -86,6 +112,7 @@ impl QueryCache {
     fn clear(&mut self) {
         self.entries = [None; QUERY_CACHE_SIZE];
         self.next_victim = 0;
+        self.generation = self.generation.wrapping_add(1).max(1);
     }
 }
 
@@ -98,7 +125,8 @@ pub(crate) fn invalidate() {
 pub(crate) fn query_current(address: usize) -> Result<MemoryBasicInformation, i32> {
     let process = ntdll::current_process_handle();
     let address = address as u64;
-    if let Some(bytes) = QUERY_CACHE.read().find(process, address) {
+    let (cached, generation) = QUERY_CACHE.read().find(process, address);
+    if let Some(bytes) = cached {
         return Ok(decode_info(&bytes));
     }
 
@@ -117,7 +145,9 @@ pub(crate) fn query_current(address: usize) -> Result<MemoryBasicInformation, i3
 
     let info = unsafe { info.assume_init() };
     let bytes = bytes_for_info(&info);
-    QUERY_CACHE.write().insert(process, address, &info, bytes);
+    QUERY_CACHE
+        .write()
+        .insert_if_generation(generation, process, address, &info, bytes);
     Ok(info)
 }
 
@@ -185,8 +215,9 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
         return false;
     }
 
-    if let Some(info) = QUERY_CACHE.read().find(process, address) {
-        if write_guest_stack_or_memory(context, information, &info) {
+    let (cached, generation) = QUERY_CACHE.read().find(process, address);
+    if let Some(info) = cached {
+        if ntdll::write_memory_raw(information, &info).is_ok() {
             log_query_event(b"vq_hit", context, &[address, information]);
             finish_syscall(context, STATUS_SUCCESS);
             return true;
@@ -204,8 +235,10 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
         return_size,
     );
     if status >= 0 {
-        if let Some((info, bytes)) = read_info(context, information) {
-            QUERY_CACHE.write().insert(process, address, &info, bytes);
+        if let Some((info, bytes)) = read_info(information) {
+            QUERY_CACHE
+                .write()
+                .insert_if_generation(generation, process, address, &info, bytes);
             log_query_event(
                 b"vq_insert",
                 context,
@@ -222,87 +255,20 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
     true
 }
 
-fn thread_stack_range_contains(
-    rsp: u64,
-    stack_limit: u64,
-    stack_base: u64,
-    address: u64,
-    len: usize,
-) -> bool {
-    let Some(end) = address.checked_add(len as u64) else {
-        return false;
-    };
-    stack_limit != 0
-        && stack_limit < stack_base
-        && rsp >= stack_limit
-        && address >= rsp
-        && end <= stack_base
-}
-
-fn in_current_thread_stack(context: &GuestContext, address: u64, len: usize) -> bool {
-    #[cfg(all(
-        target_os = "windows",
-        any(target_arch = "aarch64", target_arch = "arm64ec")
-    ))]
-    {
-        let rsp = context.gpr[Gpr::Rsp.index()];
-        let teb = crate::abi::current_teb();
-        if teb.is_null() {
-            return false;
-        }
-        let stack_base = unsafe { teb.cast::<u8>().add(0x08).cast::<u64>().read_unaligned() };
-        let stack_limit = unsafe { teb.cast::<u8>().add(0x10).cast::<u64>().read_unaligned() };
-        thread_stack_range_contains(rsp, stack_limit, stack_base, address, len)
-    }
-    #[cfg(not(all(
-        target_os = "windows",
-        any(target_arch = "aarch64", target_arch = "arm64ec")
-    )))]
-    {
-        let _ = (context, address, len);
-        false
-    }
-}
-
-fn read_guest_stack_or_memory(context: &GuestContext, address: u64, dst: &mut [u8]) -> bool {
-    if in_current_thread_stack(context, address, dst.len()) {
-        unsafe {
-            ptr::copy_nonoverlapping(address as usize as *const u8, dst.as_mut_ptr(), dst.len());
-        }
-        return true;
-    }
-    ntdll::read_memory(address, dst).is_ok()
-}
-
-fn write_guest_stack_or_memory(context: &GuestContext, address: u64, src: &[u8]) -> bool {
-    if in_current_thread_stack(context, address, src.len()) {
-        unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr(), address as usize as *mut u8, src.len());
-        }
-        return true;
-    }
-    ntdll::write_memory_raw(address, src).is_ok()
-}
-
 fn read_stack_tail(context: &GuestContext) -> Option<(u64, u64)> {
     let address = context.gpr[Gpr::Rsp.index()].checked_add(0x28)?;
     let mut bytes = [0_u8; 16];
-    if !read_guest_stack_or_memory(context, address, &mut bytes) {
-        return None;
-    }
+    ntdll::read_memory(address, &mut bytes).ok()?;
     let information_size = u64::from_le_bytes(bytes[..8].try_into().ok()?);
     let return_size = u64::from_le_bytes(bytes[8..].try_into().ok()?);
     Some((information_size, return_size))
 }
 
 fn read_info(
-    context: &GuestContext,
     address: u64,
 ) -> Option<(MemoryBasicInformation, [u8; MEMORY_BASIC_INFORMATION_SIZE])> {
     let mut bytes = [0_u8; MEMORY_BASIC_INFORMATION_SIZE];
-    if !read_guest_stack_or_memory(context, address, &mut bytes) {
-        return None;
-    }
+    ntdll::read_memory(address, &mut bytes).ok()?;
     let info = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<MemoryBasicInformation>()) };
     Some((info, bytes))
 }
@@ -384,46 +350,36 @@ mod tests {
     }
 
     #[test]
-    fn thread_stack_bounds_and_query_cache_behave_correctly() {
-        assert!(thread_stack_range_contains(
-            0x2000,
-            0x1000,
-            0x4000,
-            0x2028,
-            16
-        ));
-        assert!(!thread_stack_range_contains(
-            0x2000,
-            0x1000,
-            0x4000,
-            0x1ff0,
-            16
-        ));
-        assert!(!thread_stack_range_contains(
-            0x2000,
-            0x1000,
-            0x4000,
-            0x3ff8,
-            16
-        ));
-        assert!(!thread_stack_range_contains(
-            0x0800,
-            0x1000,
-            0x4000,
-            0x2000,
-            16
-        ));
-
+    fn query_cache_recomputes_page_base_and_rejects_stale_generation() {
         let mut cache = QueryCache::new();
         let mut info = unsafe { MaybeUninit::<MemoryBasicInformation>::zeroed().assume_init() };
         info.base_address = 0x10000 as *mut core::ffi::c_void;
+        info.allocation_base = 0x10000 as *mut core::ffi::c_void;
         info.region_size = 0x2000;
         let bytes = bytes_for_info(&info);
-        cache.insert(1, 0x10000, &info, bytes);
-        assert_eq!(cache.find(1, 0x11000), Some(bytes));
-        assert_eq!(cache.find(1, 0x12000), None);
-        assert_eq!(cache.find(2, 0x11000), None);
+
+        let (hit, generation) = cache.find(1, 0x10000);
+        assert_eq!(hit, None);
+        cache.insert_if_generation(generation, 1, 0x10000, &info, bytes);
+
+        let (same_page, _) = cache.find(1, 0x10123);
+        let same_page = decode_info(&same_page.unwrap_or_else(|| panic!("expected cache hit")));
+        assert_eq!(same_page.base_address as usize, 0x10000);
+        assert_eq!(same_page.allocation_base as usize, 0x10000);
+        assert_eq!(same_page.region_size, 0x2000);
+
+        let (second_page, _) = cache.find(1, 0x11456);
+        let second_page = decode_info(&second_page.unwrap_or_else(|| panic!("expected cache hit")));
+        assert_eq!(second_page.base_address as usize, 0x11000);
+        assert_eq!(second_page.allocation_base as usize, 0x10000);
+        assert_eq!(second_page.region_size, 0x1000);
+
+        assert_eq!(cache.find(1, 0x12000).0, None);
+        assert_eq!(cache.find(2, 0x11000).0, None);
+
         cache.clear();
-        assert_eq!(cache.find(1, 0x11000), None);
+        assert_eq!(cache.find(1, 0x10000).0, None);
+        cache.insert_if_generation(generation, 1, 0x10000, &info, bytes);
+        assert_eq!(cache.find(1, 0x10000).0, None);
     }
 }

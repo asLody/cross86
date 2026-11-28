@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Lint shell scripts
-        run: bash -n scripts/*.sh
+        run: find scripts -name '*.sh' -type f -print0 | xargs -0 -n1 bash -n
 
       - name: Run unit tests
         run: >

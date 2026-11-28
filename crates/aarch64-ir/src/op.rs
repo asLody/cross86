@@ -2817,14 +2817,15 @@ aarch64_ir_macros::define_ops! {
     #[fault_early_clobber]
     #[typevar(A: I32 | I64)]
     #[typevar(V: I32 | I64)]
-    #[late_use(count, step)]
+    #[late_use(count, step, segment_base)]
     #[coalesce(next_address: address, value: previous)]
     #[aux(access: crate::MemoryId)]
     StringLoad(
         address: A,
         previous: V,
         count: A,
-        step: I32
+        step: I32,
+        segment_base: I64
     ) -> (next_address: A, value: V);
 
     #[writes_memory]
@@ -2846,7 +2847,7 @@ aarch64_ir_macros::define_ops! {
     #[faultable]
     #[fault_early_clobber]
     #[typevar(A: I32 | I64)]
-    #[late_use(step)]
+    #[late_use(step, segment_base)]
     #[coalesce(
         next_source: source_address,
         next_destination: destination_address,
@@ -2857,7 +2858,8 @@ aarch64_ir_macros::define_ops! {
         source_address: A,
         destination_address: A,
         count: A,
-        step: I32
+        step: I32,
+        segment_base: I64
     ) -> (next_source: A, next_destination: A, next_count: A);
 
     #[reads_memory]
@@ -2881,7 +2883,7 @@ aarch64_ir_macros::define_ops! {
     #[fault_early_clobber]
     #[clobbers_nzcv]
     #[typevar(A: I32 | I64)]
-    #[late_use(step)]
+    #[late_use(step, segment_base)]
     #[coalesce(
         next_source: source_address,
         next_destination: destination_address,
@@ -2892,7 +2894,8 @@ aarch64_ir_macros::define_ops! {
         source_address: A,
         destination_address: A,
         count: A,
-        step: I32
+        step: I32,
+        segment_base: I64
     ) -> (next_source: A, next_destination: A, next_count: A);
 
     #[barrier]
@@ -3147,8 +3150,8 @@ mod tests {
             Opcode::StringStore.signature().late_uses(),
             (1 << 1) | (1 << 3)
         );
-        assert_eq!(Opcode::StringLoad.signature().late_uses(), 0b1100);
-        assert_eq!(Opcode::StringCopy.signature().late_uses(), 0b1000);
+        assert_eq!(Opcode::StringLoad.signature().late_uses(), 0b1_1100);
+        assert_eq!(Opcode::StringCopy.signature().late_uses(), 0b1_1000);
         assert_eq!(Opcode::Sha1Rounds.signature().coalesced_operand(0), Some(0));
         assert_eq!(
             Opcode::Sha256Rounds2.signature().coalesced_operand(0),

@@ -1368,7 +1368,8 @@ mod tests {
                     assert_eq!(a.fp_status, b.fp_status);
                     assert_eq!(a.x87_top, b.x87_top);
                     assert_eq!(a.x87_tag_abridged, b.x87_tag_abridged);
-                    assert_eq!(a.x87_precise_valid, b.x87_precise_valid);
+                    assert_eq!(a.x87_precise_valid, 0xff);
+                    assert_eq!(b.x87_precise_valid, 0xff);
                 }
             }
         }
@@ -1492,6 +1493,122 @@ mod tests {
                 assert_eq!(a.x87_stack[7], b.x87_stack[7], "fscale st0={st0:#x} st1={st1:#x}");
                 assert_eq!(a.fp_status, b.fp_status);
             }
+        }
+    }
+
+    #[test]
+    fn x87_audit_regressions_f04_to_f11() {
+        let mut ctx = GuestContext::default();
+        let precise_one_plus = [
+            0x01u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x3f,
+        ];
+        ctx.runtime.exit.arg0 = precise_one_plus.as_ptr() as u64;
+        unsafe { cross86_x87_op(&mut ctx, x87_sub::FLD_M80) };
+        let mut env = [0u8; 28];
+        env[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        env[4..6].copy_from_slice(&((7u16 << 11)).to_le_bytes());
+        env[8..10].copy_from_slice(&0x3fffu16.to_le_bytes());
+        ctx.runtime.exit.arg0 = env.as_ptr() as u64;
+        unsafe { cross86_x87_op(&mut ctx, x87_sub::FLDENV) };
+        let mut stored = [0u8; 10];
+        ctx.runtime.exit.arg0 = stored.as_mut_ptr() as u64;
+        unsafe { cross86_x87_op(&mut ctx, x87_sub::FSTP_M80) };
+        assert_eq!(stored, precise_one_plus);
+
+        let mut fxam_ctx = GuestContext::default();
+        let two_pow_1024 = [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x43];
+        fxam_ctx.runtime.exit.arg0 = two_pow_1024.as_ptr() as u64;
+        unsafe { cross86_x87_op(&mut fxam_ctx, x87_sub::FLD_M80) };
+        unsafe { cross86_x87_op(&mut fxam_ctx, x87_sub::FXAM) };
+        assert_eq!(fxam_ctx.fp_status & 0x4700, 0x0400);
+
+        let pos_inf_80 = [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x7f];
+        fxam_ctx.runtime.exit.arg0 = pos_inf_80.as_ptr() as u64;
+        unsafe { cross86_x87_op(&mut fxam_ctx, x87_sub::FLD_M80) };
+        unsafe { cross86_x87_op(&mut fxam_ctx, x87_sub::FXAM) };
+        assert_eq!(fxam_ctx.fp_status & 0x4700, 0x0500);
+
+        for zero_bits in [0x0000_0000_0000_0000u64, 0x8000_0000_0000_0000u64] {
+            let mut fx = GuestContext::default();
+            fx.fp_control = 0x037f;
+            fx.x87_top = 0;
+            fx.x87_tag_abridged = 1;
+            fx.x87_stack[0] = zero_bits;
+            unsafe { cross86_x87_op(&mut fx, x87_sub::FXTRACT) };
+            assert_eq!(fx.x87_top, 7);
+            assert_eq!(fx.x87_stack[7], zero_bits);
+            assert_eq!(fx.x87_stack[0], f64::NEG_INFINITY.to_bits());
+            assert_ne!(fx.fp_status & 0x0004, 0);
+        }
+
+        for &(sub, st0, st1, expected_rem, expected_cc) in &[
+            (x87_sub::FPREM, 10.0_f64, 3.0_f64, 1.0_f64, 0x4200u16),
+            (x87_sub::FPREM1, 10.0_f64, 3.0_f64, 1.0_f64, 0x4200u16),
+            (x87_sub::FPREM, 7.0_f64, 2.0_f64, 1.0_f64, 0x4200u16),
+            (x87_sub::FPREM1, 7.0_f64, 2.0_f64, -1.0_f64, 0x0100u16),
+        ] {
+            let mut pr = GuestContext::default();
+            pr.x87_top = 0;
+            pr.x87_tag_abridged = 0b11;
+            pr.x87_stack[0] = st0.to_bits();
+            pr.x87_stack[1] = st1.to_bits();
+            unsafe { cross86_x87_op(&mut pr, sub) };
+            assert_eq!(f64::from_bits(pr.x87_stack[0]), expected_rem);
+            assert_eq!(pr.fp_status & 0x4700, expected_cc);
+        }
+
+        let big = f64::from_bits(0x43F0_0000_0000_0000);
+        for &sub in &[
+            x87_sub::FSIN,
+            x87_sub::FCOS,
+            x87_sub::FSINCOS,
+            x87_sub::FPTAN,
+        ] {
+            let mut tr = GuestContext::default();
+            tr.x87_top = 3;
+            tr.x87_tag_abridged = 1 << 3;
+            tr.x87_stack[3] = big.to_bits();
+            unsafe { cross86_x87_op(&mut tr, sub) };
+            assert_eq!(tr.x87_top, 3);
+            assert_eq!(tr.x87_stack[3], big.to_bits());
+            assert_ne!(tr.fp_status & X87_SW_C2, 0);
+        }
+
+        let qnan = 0x7ff8_0000_0000_0123u64;
+        for &(st0, st1) in &[(1.0_f64.to_bits(), qnan), (qnan, 1.0_f64.to_bits())] {
+            let mut sc = GuestContext::default();
+            sc.x87_top = 0;
+            sc.x87_tag_abridged = 0b11;
+            sc.x87_stack[0] = st0;
+            sc.x87_stack[1] = st1;
+            unsafe { cross86_x87_op(&mut sc, x87_sub::FSCALE) };
+            assert!(f64::from_bits(sc.x87_stack[0]).is_nan());
+        }
+
+        let tiny = 2.0_f64.powi(-55);
+        for &x in &[tiny, -tiny] {
+            let mut lctx = GuestContext::default();
+            lctx.x87_top = 0;
+            lctx.x87_tag_abridged = 0b11;
+            lctx.x87_stack[0] = x.to_bits();
+            lctx.x87_stack[1] = 1.0_f64.to_bits();
+            unsafe { cross86_x87_op(&mut lctx, x87_sub::FYL2XP1) };
+            let got = f64::from_bits(lctx.x87_stack[1]);
+            let expected = x * core::f64::consts::LOG2_E;
+            assert_ne!(got, 0.0);
+            assert_eq!(got.is_sign_negative(), x.is_sign_negative());
+            assert!(((got - expected) / expected).abs() < 1e-12);
+
+            let mut ectx = GuestContext::default();
+            ectx.x87_top = 0;
+            ectx.x87_tag_abridged = 1;
+            ectx.x87_stack[0] = x.to_bits();
+            unsafe { cross86_x87_op(&mut ectx, x87_sub::F2XM1) };
+            let got_e = f64::from_bits(ectx.x87_stack[0]);
+            let expected_e = x * core::f64::consts::LN_2;
+            assert_ne!(got_e, 0.0);
+            assert_eq!(got_e.is_sign_negative(), x.is_sign_negative());
+            assert!(((got_e - expected_e) / expected_e).abs() < 1e-12);
         }
     }
 }

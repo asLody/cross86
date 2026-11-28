@@ -39,6 +39,10 @@ impl ProgramPlatform {
     const fn path_is_case_insensitive(self) -> bool {
         matches!(self, Self::Windows | Self::Wine)
     }
+
+    const fn supports_backslash_separator(self) -> bool {
+        matches!(self, Self::Windows | Self::Wine)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -120,11 +124,13 @@ impl ProgramDescriptor {
     #[must_use]
     pub fn from_path(path: impl Into<String>, platform: ProgramPlatform) -> Self {
         let path = path.into();
-        let executable = path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(path.as_str())
-            .to_string();
+        let executable = if platform.supports_backslash_separator() {
+            path.rsplit(['/', '\\']).next()
+        } else {
+            path.rsplit('/').next()
+        }
+        .unwrap_or(path.as_str())
+        .to_string();
         Self {
             executable,
             path,
@@ -372,5 +378,26 @@ mod tests {
             ..ProgramSelector::default()
         };
         assert!(!arch_mismatch.matches(&program));
+    }
+
+    #[test]
+    fn backslash_is_literal_on_linux_and_separator_on_windows_and_wine() {
+        let sample = r"/games/a\demo";
+        let selector = ProgramSelector {
+            executable: Some("demo".to_string()),
+            ..ProgramSelector::default()
+        };
+
+        let linux = ProgramDescriptor::from_path(sample, ProgramPlatform::Linux);
+        assert_eq!(linux.executable, r"a\demo");
+        assert!(!selector.matches(&linux));
+
+        let windows = ProgramDescriptor::from_path(sample, ProgramPlatform::Windows);
+        assert_eq!(windows.executable, "demo");
+        assert!(selector.matches(&windows));
+
+        let wine = ProgramDescriptor::from_path(sample, ProgramPlatform::Wine);
+        assert_eq!(wine.executable, "demo");
+        assert!(selector.matches(&wine));
     }
 }

@@ -60,10 +60,9 @@ fn superblock_has_scalar_relaxed_store(superblock: &SuperBlock) -> bool {
     false
 }
 
-fn invalidate_ordered_loads(slots: &mut [Option<ForwardSlot>; MAX_SLOTS]) {
+fn invalidate_ordered_slots(slots: &mut [Option<ForwardSlot>; MAX_SLOTS]) {
     for slot in slots {
         if let Some(entry) = *slot
-            && !entry.from_store
             && entry.order != MemoryOrder::Relaxed
         {
             *slot = None;
@@ -109,7 +108,7 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId, allow_acqrel_store
             | Opcode::LoadMemPair
             | Opcode::LoadVectorElement
             | Opcode::Pop => {
-                invalidate_ordered_loads(&mut slots);
+                invalidate_ordered_slots(&mut slots);
             }
             Opcode::StoreMem => {
                 let Some(operand) = MemoryOperand::decode(instruction.aux()) else {
@@ -175,45 +174,45 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId, allow_acqrel_store
             }
             Opcode::LoadMem => {
                 let Some(operand) = MemoryOperand::decode(instruction.aux()) else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 let Some(access) = superblock.memory_access(operand.access()).copied() else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 if !matches!(access.order(), MemoryOrder::Relaxed | MemoryOrder::AcqRel)
                     || access.cache() != CachePolicy::Temporal
                     || access.fault() != FaultMode::Guest
                 {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 }
                 let Some(offset) = const_byte_offset(operand.offset(), access.size()) else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 let Some([base, _]) = superblock
                     .operands(inst)
                     .and_then(|ops| <[ValueId; 2]>::try_from(ops).ok())
                 else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 let Some(resolved_base) = superblock.resolve_alias(base) else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 let Some(result) = superblock.result_id(inst, 0) else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 let Some(ty) = superblock.value(result).map(|v| v.ty()) else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 };
                 if !type_matches_access_size(ty, access.size()) {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     continue;
                 }
                 let size = i32::from(access.size().bytes());
@@ -233,7 +232,7 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId, allow_acqrel_store
                     superblock.hints |= crate::superblock::hints::ALIAS;
                     superblock.instructions[inst].discard_results(Opcode::Nop, 0);
                 } else {
-                    invalidate_ordered_loads(&mut slots);
+                    invalidate_ordered_slots(&mut slots);
                     insert_slot(
                         &mut slots,
                         &mut cursor,
@@ -359,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn forwards_acqrel_store_to_acqrel_load_across_other_load() {
+    fn forwards_immediate_acqrel_store_to_acqrel_load() {
         let superblock = build_and_forward(|mut b, src| {
             let base = b
                 .read_state(src, Type::I64, StateSlot::Gpr(4))
@@ -369,24 +368,48 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{e:?}"));
             let access = make_access(&mut b, MemoryOrder::AcqRel);
             let off0 = MemoryOperand::new(access, MemoryOffset::Base);
+            b.store_mem(src, value, base, base, off0)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let reloaded = b
+                .load_mem(src, base, base, Type::I64, off0)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            b.write_state(src, reloaded, StateSlot::Gpr(0))
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            b.exit(Some(src), ExitReason::Return, ExitTarget::None)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        });
+        assert_eq!(count_loads(&superblock), 0);
+    }
+
+    #[test]
+    fn preserves_acqrel_store_to_load_across_intervening_acqrel_load() {
+        let superblock = build_and_forward(|mut b, src| {
+            let base = b
+                .read_state(src, Type::I64, StateSlot::Gpr(4))
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let value = b
+                .immediate(src, Type::I64, 1)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let access = make_access(&mut b, MemoryOrder::AcqRel);
+            let off0 = MemoryOperand::new(access, MemoryOffset::Base);
             let off8 = MemoryOperand::new(access, MemoryOffset::Scaled(1));
             b.store_mem(src, value, base, base, off0)
                 .unwrap_or_else(|e| panic!("{e:?}"));
-            let other = b
+            let ready = b
                 .load_mem(src, base, base, Type::I64, off8)
                 .unwrap_or_else(|e| panic!("{e:?}"));
             let reloaded = b
                 .load_mem(src, base, base, Type::I64, off0)
                 .unwrap_or_else(|e| panic!("{e:?}"));
             let sum = b
-                .add(src, other, reloaded, Type::I64)
+                .add(src, ready, reloaded, Type::I64)
                 .unwrap_or_else(|e| panic!("{e:?}"));
             b.write_state(src, sum, StateSlot::Gpr(0))
                 .unwrap_or_else(|e| panic!("{e:?}"));
             b.exit(Some(src), ExitReason::Return, ExitTarget::None)
                 .unwrap_or_else(|e| panic!("{e:?}"));
         });
-        assert_eq!(count_loads(&superblock), 1);
+        assert_eq!(count_loads(&superblock), 2);
     }
 
     #[test]

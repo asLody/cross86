@@ -1,8 +1,11 @@
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use runtime::frontend::GuestMode;
 
-use crate::{LinuxProcess, LinuxThread, hostcalls};
+use crate::{LinuxProcess, LinuxThread, MappingPerms, hostcalls};
 
 const ROBUST_LIST_LIMIT: usize = 2048;
+const ROBUST_LIST_PI_FLAG: u64 = 1;
 const FUTEX_WAITERS: u32 = 0x8000_0000;
 const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
@@ -70,27 +73,43 @@ pub(crate) fn cleanup_exiting_thread(process: &LinuxProcess, thread: &LinuxThrea
         return;
     };
     let exiting_tid = thread.identity().tid as u32;
-    let mut next = head.next;
+    let (pending_addr, pending_is_pi) = decode_entry_pointer(head.list_op_pending);
+    let (mut next, mut is_pi) = decode_entry_pointer(head.next);
     let mut walked = 0;
 
     while next != 0 && next != head_addr && walked < ROBUST_LIST_LIMIT {
         let entry_addr = next;
-        next = match read_next(process, abi, entry_addr) {
+        let entry_is_pi = is_pi;
+        let raw_next = match read_next(process, abi, entry_addr) {
             Ok(value) => value,
             Err(()) => break,
         };
-        handle_entry(process, exiting_tid, entry_addr, head.futex_offset);
+        (next, is_pi) = decode_entry_pointer(raw_next);
+        if entry_addr != pending_addr {
+            handle_entry(
+                process,
+                exiting_tid,
+                entry_addr,
+                head.futex_offset,
+                entry_is_pi,
+            );
+        }
         walked += 1;
     }
 
-    if head.list_op_pending != 0 && head.list_op_pending != head_addr {
+    if pending_addr != 0 && pending_addr != head_addr {
         handle_entry(
             process,
             exiting_tid,
-            head.list_op_pending,
+            pending_addr,
             head.futex_offset,
+            pending_is_pi,
         );
     }
+}
+
+fn decode_entry_pointer(raw: u64) -> (u64, bool) {
+    (raw & !ROBUST_LIST_PI_FLAG, (raw & ROBUST_LIST_PI_FLAG) != 0)
 }
 
 fn unregister_host_robust_list() {
@@ -108,23 +127,57 @@ fn unregister_host_robust_list() {
     }
 }
 
-fn handle_entry(process: &LinuxProcess, exiting_tid: u32, entry_addr: u64, futex_offset: i64) {
+fn handle_entry(
+    process: &LinuxProcess,
+    exiting_tid: u32,
+    entry_addr: u64,
+    futex_offset: i64,
+    is_pi: bool,
+) {
     let Some(futex_addr) = entry_addr.checked_add_signed(futex_offset) else {
         return;
     };
-    let Ok(word) = read_u32(process, futex_addr) else {
-        return;
-    };
-    if (word & FUTEX_TID_MASK) != exiting_tid {
+    if (futex_addr & 3) != 0 {
         return;
     }
+    let wake_host = process
+        .with_host_memory_range(
+            futex_addr,
+            4,
+            MappingPerms::READ | MappingPerms::WRITE,
+            |host_addr| {
+                let atomic = unsafe { &*(host_addr as usize as *const AtomicU32) };
+                if mark_owner_died_atomic(atomic, exiting_tid, is_pi, |_| {}) {
+                    Some(host_addr)
+                } else {
+                    None
+                }
+            },
+        )
+        .ok()
+        .flatten();
 
-    let new_word = (word & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-    let _ = write_u32(process, futex_addr, new_word);
+    if let Some(host_addr) = wake_host {
+        let _ = hostcalls::futex_wake_all(host_addr as usize as *mut u32);
+    }
+}
 
-    if (word & FUTEX_WAITERS) != 0 {
-        if let Some(host_addr) = process.host_address_for_guest_range(futex_addr, 4) {
-            let _ = hostcalls::futex_wake_all(host_addr as usize as *mut u32);
+fn mark_owner_died_atomic(
+    atomic: &AtomicU32,
+    exiting_tid: u32,
+    is_pi: bool,
+    mut on_before_cas: impl FnMut(u32),
+) -> bool {
+    let mut uval = atomic.load(Ordering::Acquire);
+    loop {
+        if (uval & FUTEX_TID_MASK) != exiting_tid {
+            return false;
+        }
+        on_before_cas(uval);
+        let nval = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        match atomic.compare_exchange_weak(uval, nval, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return !is_pi && (uval & FUTEX_WAITERS) != 0,
+            Err(observed) => uval = observed,
         }
     }
 }
@@ -199,11 +252,6 @@ fn read_u32(process: &LinuxProcess, guest_addr: u64) -> Result<u32, ()> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn write_u32(process: &LinuxProcess, guest_addr: u64, value: u32) -> Result<(), ()> {
-    process
-        .write_memory(guest_addr, &value.to_le_bytes())
-        .map_err(|_| ())
-}
 
 #[cfg(test)]
 mod tests {
@@ -297,5 +345,84 @@ mod tests {
 
         let futex = read_u32(&process, futex_addr).unwrap_or_else(|_| panic!("futex read failed"));
         assert_eq!(futex, FUTEX_OWNER_DIED);
+    }
+
+    #[test]
+    fn cleanup_walks_pi_entry_followed_by_normal_entry() {
+        let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+            .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+        let base = process
+            .map_anonymous(
+                Some(0x4703_0000),
+                0x1000,
+                MappingPerms::READ | MappingPerms::WRITE,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map failed: {err}"));
+
+        let head_addr = base;
+        let pi_futex = base + 0x20;
+        let pi_entry = base + 0x40;
+        let normal_futex = base + 0x60;
+        let normal_entry = base + 0x80;
+        let futex_offset = -0x20_i64;
+
+        let tagged_pi = pi_entry | ROBUST_LIST_PI_FLAG;
+        process
+            .write_memory(head_addr, &tagged_pi.to_le_bytes())
+            .unwrap_or_else(|err| panic!("head.next write failed: {err}"));
+        process
+            .write_memory(head_addr + 8, &futex_offset.to_le_bytes())
+            .unwrap_or_else(|err| panic!("head.offset write failed: {err}"));
+        process
+            .write_memory(head_addr + 16, &0_u64.to_le_bytes())
+            .unwrap_or_else(|err| panic!("head.pending write failed: {err}"));
+        process
+            .write_memory(pi_entry, &normal_entry.to_le_bytes())
+            .unwrap_or_else(|err| panic!("pi_entry.next write failed: {err}"));
+        process
+            .write_memory(normal_entry, &head_addr.to_le_bytes())
+            .unwrap_or_else(|err| panic!("normal_entry.next write failed: {err}"));
+        process
+            .write_memory(pi_futex, &77_u32.to_le_bytes())
+            .unwrap_or_else(|err| panic!("pi futex write failed: {err}"));
+        process
+            .write_memory(normal_futex, &77_u32.to_le_bytes())
+            .unwrap_or_else(|err| panic!("normal futex write failed: {err}"));
+
+        let mut thread = process.new_thread();
+        thread.set_identity(LinuxThreadIdentity { pid: 77, tid: 77 });
+        thread.set_robust_list(Some(head_addr), ROBUST_HEAD64_LEN);
+
+        cleanup_exiting_thread(&process, &thread);
+
+        let pi_word = read_u32(&process, pi_futex).unwrap_or_else(|_| panic!("pi read failed"));
+        let normal_word =
+            read_u32(&process, normal_futex).unwrap_or_else(|_| panic!("normal read failed"));
+        assert_eq!(pi_word, FUTEX_OWNER_DIED);
+        assert_eq!(normal_word, FUTEX_OWNER_DIED);
+    }
+
+    #[test]
+    fn atomic_owner_died_preserves_concurrent_waiters_and_requests_wake() {
+        let word = AtomicU32::new(77);
+        let mut injected = false;
+        let should_wake = mark_owner_died_atomic(&word, 77, false, |_| {
+            if !injected {
+                injected = true;
+                word.store(77 | FUTEX_WAITERS, Ordering::Release);
+            }
+        });
+
+        assert!(should_wake);
+        assert_eq!(word.load(Ordering::Acquire), FUTEX_WAITERS | FUTEX_OWNER_DIED);
+
+        let pi_word = AtomicU32::new(77 | FUTEX_WAITERS);
+        let pi_wake = mark_owner_died_atomic(&pi_word, 77, true, |_| {});
+        assert!(!pi_wake);
+        assert_eq!(
+            pi_word.load(Ordering::Acquire),
+            FUTEX_WAITERS | FUTEX_OWNER_DIED
+        );
     }
 }

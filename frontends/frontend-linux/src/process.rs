@@ -1120,6 +1120,85 @@ impl LinuxProcess {
         Ok(result)
     }
 
+    pub(crate) fn with_guest_state_range<R>(
+        &self,
+        guest_addr: u64,
+        guest_len: u64,
+        write: bool,
+        access: impl FnOnce(u64) -> (R, bool),
+    ) -> Result<R, GuestMemoryAccessError> {
+        let required = if write {
+            MappingPerms::WRITE
+        } else {
+            MappingPerms::READ
+        };
+        let inner = self.inner.lock();
+        inner
+            .memory
+            .ensure_mapped_range(guest_addr, guest_len)
+            .map_err(|_| GuestMemoryAccessError::Unmapped)?;
+        if !inner
+            .memory
+            .range_has_perms(guest_addr, guest_len, required)
+        {
+            return Err(GuestMemoryAccessError::Protection);
+        }
+        if let Some(host_addr) = inner
+            .memory
+            .host_address_for_guest_range(guest_addr, guest_len)
+        {
+            let (result, _) = access(host_addr);
+            drop(inner);
+            return Ok(result);
+        }
+
+        let guest_end = guest_addr
+            .checked_add(guest_len)
+            .ok_or(GuestMemoryAccessError::Unmapped)?;
+        let segments = inner
+            .memory
+            .guest_host_segments(guest_addr, guest_end)
+            .ok_or(GuestMemoryAccessError::Unmapped)?;
+        let len = usize::try_from(guest_len).map_err(|_| GuestMemoryAccessError::Unmapped)?;
+
+        #[repr(C, align(64))]
+        struct AlignedScratch([u8; 1024]);
+
+        if len > 1024 {
+            return Err(GuestMemoryAccessError::Unmapped);
+        }
+        let mut scratch = AlignedScratch([0_u8; 1024]);
+        let should_preread = !write
+            || inner
+                .memory
+                .range_has_perms(guest_addr, guest_len, MappingPerms::READ);
+        if should_preread {
+            let mut offset = 0usize;
+            for seg in &segments {
+                let seg_len = seg.len as usize;
+                let src = unsafe {
+                    core::slice::from_raw_parts(seg.host_addr as usize as *const u8, seg_len)
+                };
+                scratch.0[offset..offset + seg_len].copy_from_slice(src);
+                offset += seg_len;
+            }
+        }
+        let (result, commit) = access(scratch.0.as_mut_ptr() as u64);
+        if write && commit {
+            let mut offset = 0usize;
+            for seg in &segments {
+                let seg_len = seg.len as usize;
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(seg.host_addr as usize as *mut u8, seg_len)
+                };
+                dst.copy_from_slice(&scratch.0[offset..offset + seg_len]);
+                offset += seg_len;
+            }
+        }
+        drop(inner);
+        Ok(result)
+    }
+
     /// Perms check plus host address translation under a single lock
     /// acquisition, for hot paths (futex, output buffers) that need both.
     /// `None` means either "not writable" or "not host-mapped".

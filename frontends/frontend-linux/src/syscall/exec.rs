@@ -108,7 +108,12 @@ fn resolve_open_exec_request(
     guest_argv: Vec<Vec<u8>>,
     seed: &ExecResolveSeed,
 ) -> Result<ExecPlan, i32> {
-    let prefix = match script::read_exec_prefix(&target.proc_path) {
+    let prefix_result = if target.fd_exec {
+        script::read_exec_prefix_fd(target.fd, &target.proc_path)
+    } else {
+        script::read_exec_prefix(&target.proc_path)
+    };
+    let prefix = match prefix_result {
         Ok(probe) => probe,
         Err(crate::abi::EACCES) => {
             close_open_exec_target(&target);
@@ -121,12 +126,8 @@ fn resolve_open_exec_request(
         }
         Err(errno) => return Err(errno),
     };
-    if prefix.borrowed_read && prefix.bytes.starts_with(b"#!") {
-        close_open_exec_target(&target);
-        return Err(crate::abi::EACCES);
-    }
 
-    if let Some(script_header) = script::parse_header(&prefix.bytes)? {
+    if let Some(script_header) = script::parse_header(&prefix.bytes, prefix.truncated)? {
         return resolve_script_exec_request(
             process,
             guest_envp,

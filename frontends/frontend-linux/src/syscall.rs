@@ -61,7 +61,7 @@ use buffer::{
     GuestOutputBuffer, GuestPselectFdSet, guest_range_has_perms,
     host_output_address_for_guest_range,
 };
-use dirent::{rewrite_linux_dirents, rewrite_linux_dirents32};
+use dirent::{convert_linux_dirents32, rewrite_linux_dirents};
 pub(crate) use numbers::{X64Sysno, X86Sysno};
 use uio::{GuestInputIovecs, GuestIovec, GuestOutputIovecs};
 pub(crate) use x64::X64SyscallArgs as CapturedX64SyscallArgs;
@@ -1063,6 +1063,69 @@ impl LinuxSyscallDispatcher {
         write_guest_pod(&self.process, guest_arg, &guest_ifconf)?;
         let written = usize::try_from(host_ifconf.ifc_len.max(0)).map_err(|_| ERRNO_EINVAL)?;
         ifreqs.commit(&self.process, written)?;
+        Ok(result)
+    }
+
+    fn handle_ioctl_siocgifconf32(&self, fd: i32, guest_arg: u64) -> Result<i32, i32> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        struct GuestIfConf32 {
+            ifc_len: i32,
+            ifc_buf: u32,
+        }
+        const GUEST32_IFREQ_SIZE: usize = 32;
+
+        let mut guest_ifconf = read_guest_pod::<GuestIfConf32>(&self.process, guest_arg)?;
+        if guest_ifconf.ifc_buf == 0 {
+            let mut host_ifconf = GuestIfConf {
+                ifc_len: 0,
+                ifc_buf: 0,
+            };
+            let result = hostcalls::ioctl(
+                fd,
+                X64_IOCTL_SIOCGIFCONF,
+                (&mut host_ifconf as *mut GuestIfConf) as usize,
+            )?;
+            let count = usize::try_from(host_ifconf.ifc_len.max(0)).map_err(|_| ERRNO_EINVAL)?
+                / GUEST_IFREQ_SIZE;
+            guest_ifconf.ifc_len =
+                i32::try_from(count.checked_mul(GUEST32_IFREQ_SIZE).ok_or(ERRNO_EINVAL)?)
+                    .map_err(|_| ERRNO_EINVAL)?;
+            write_guest_pod(&self.process, guest_arg, &guest_ifconf)?;
+            return Ok(result);
+        }
+
+        let guest_len = usize::try_from(guest_ifconf.ifc_len).map_err(|_| ERRNO_EINVAL)?;
+        let max_entries = guest_len / GUEST32_IFREQ_SIZE;
+        let host_cap = max_entries
+            .checked_mul(GUEST_IFREQ_SIZE)
+            .ok_or(ERRNO_EINVAL)?;
+        let mut host_buf = vec![0_u8; host_cap.max(1)];
+        let mut host_ifconf = GuestIfConf {
+            ifc_len: i32::try_from(host_cap).map_err(|_| ERRNO_EINVAL)?,
+            ifc_buf: host_buf.as_mut_ptr() as usize as u64,
+        };
+
+        let result = hostcalls::ioctl(
+            fd,
+            X64_IOCTL_SIOCGIFCONF,
+            (&mut host_ifconf as *mut GuestIfConf) as usize,
+        )?;
+        let returned_bytes =
+            usize::try_from(host_ifconf.ifc_len.max(0)).map_err(|_| ERRNO_EINVAL)?.min(host_cap);
+        let returned_entries = returned_bytes / GUEST_IFREQ_SIZE;
+        let mut guest_buf = Vec::with_capacity(returned_entries * GUEST32_IFREQ_SIZE);
+        for index in 0..returned_entries {
+            let start = index * GUEST_IFREQ_SIZE;
+            guest_buf.extend_from_slice(&host_buf[start..start + GUEST32_IFREQ_SIZE]);
+        }
+        if !guest_buf.is_empty() {
+            self.process
+                .write_memory(u64::from(guest_ifconf.ifc_buf), &guest_buf)
+                .map_err(map_memory_error_for_guest)?;
+        }
+        guest_ifconf.ifc_len = i32::try_from(guest_buf.len()).map_err(|_| ERRNO_EINVAL)?;
+        write_guest_pod(&self.process, guest_arg, &guest_ifconf)?;
         Ok(result)
     }
 
@@ -3578,14 +3641,6 @@ fn join_x64_offset(low: u64, high: u64) -> i64 {
     (((high & 0xffff_ffff) << 32) | (low & 0xffff_ffff)) as i64
 }
 
-fn join_x64_preadv_offset(low: u64, high: u64, preserve_negative_low: bool) -> i64 {
-    if preserve_negative_low && high == 0 && (low as i64) < 0 {
-        low as i64
-    } else {
-        join_x64_offset(low, high)
-    }
-}
-
 fn capability_data_count(version: u32) -> usize {
     match version {
         crate::abi::LINUX_CAPABILITY_VERSION_1 => 1,
@@ -3847,6 +3902,11 @@ fn remap_flags(mut flags: i32, table: &[(i32, i32)]) -> i32 {
 
 fn remap_open_flags_from_x86_64(flags: i32) -> i32 {
     remap_flags(flags, OPEN_FLAG_REMAP_TABLE)
+}
+
+fn remap_open_flags_u64_from_x86_64(flags: u64) -> u64 {
+    let low = remap_open_flags_from_x86_64(flags as u32 as i32) as u32;
+    (flags & !0xffff_ffff_u64) | u64::from(low)
 }
 
 fn remap_open_flags_to_x86_64(flags: i32) -> i32 {

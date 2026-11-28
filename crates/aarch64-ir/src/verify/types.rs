@@ -847,6 +847,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                     operand_types(1),
                     operand_types(2),
                     operand_types(3),
+                    operand_types(4),
                 ],
                 [result_types(0), result_types(1)],
             ),
@@ -866,6 +867,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 instruction.aux(),
                 [operand_types(0), operand_types(1), operand_types(2)],
                 operand_types(3),
+                operand_types(4),
                 [result_types(0), result_types(1), result_types(2)],
             ),
             Opcode::StringScan => string_scan(
@@ -881,6 +883,7 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<(), VerifyError> {
                 instruction.aux(),
                 [operand_types(0), operand_types(1), operand_types(2)],
                 operand_types(3),
+                operand_types(4),
                 [result_types(0), result_types(1), result_types(2)],
             ),
             Opcode::AlignmentCheck => memory_address(operand_types(0)),
@@ -1388,16 +1391,17 @@ fn string_store(
 fn string_load(
     superblock: &SuperBlock,
     aux: u64,
-    operands: [Option<Type>; 4],
+    operands: [Option<Type>; 5],
     results: [Option<Type>; 2],
 ) -> bool {
-    let [address, previous, count, step] = operands;
+    let [address, previous, count, step, segment_base] = operands;
     matches!(address, Some(Type::I32 | Type::I64))
         && address == count
         && address == results[0]
         && matches!(previous, Some(Type::I32 | Type::I64))
         && previous == results[1]
         && step == Some(Type::I32)
+        && segment_base == Some(Type::I64)
         && aux_id::<MemoryId>(aux)
             .and_then(|id| superblock.memory.get(id))
             .is_some_and(|access| {
@@ -1413,6 +1417,7 @@ fn string_copy(
     aux: u64,
     addresses: [Option<Type>; 3],
     step: Option<Type>,
+    segment_base: Option<Type>,
     results: [Option<Type>; 3],
 ) -> bool {
     let address = addresses[0];
@@ -1420,6 +1425,7 @@ fn string_copy(
         && addresses.iter().all(|&ty| ty == address)
         && results.iter().all(|&ty| ty == address)
         && step == Some(Type::I32)
+        && segment_base == Some(Type::I64)
         && aux_id::<MemoryId>(aux)
             .and_then(|id| superblock.memory.get(id))
             .is_some_and(|access| {
@@ -1453,6 +1459,7 @@ fn string_compare(
     aux: u64,
     addresses: [Option<Type>; 3],
     step: Option<Type>,
+    segment_base: Option<Type>,
     results: [Option<Type>; 3],
 ) -> bool {
     let address = addresses[0];
@@ -1460,6 +1467,7 @@ fn string_compare(
         && addresses.iter().all(|&ty| ty == address)
         && results.iter().all(|&ty| ty == address)
         && step == Some(Type::I32)
+        && segment_base == Some(Type::I64)
         && crate::StringCompareAccess::decode(aux)
             .and_then(|control| superblock.memory.get(control.memory()))
             .is_some_and(|access| {

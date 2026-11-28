@@ -1145,18 +1145,13 @@ fn execute_xstate(
         return Some(SynchronousFault::exception(TrapVector::Gp));
     }
 
-    let required = if write {
-        MappingPerms::WRITE
-    } else {
-        MappingPerms::READ
-    };
     let area_size = xsave_area_size(guest_context);
-    let access =
-        process.with_host_memory_range(guest_addr, area_size, required, |host_addr| unsafe {
-            // SAFETY: the process mapping remains locked for the call and was
-            // checked for the helper's complete read or write range.
+    let access = process.with_guest_state_range(guest_addr, area_size, write, |host_addr| {
+        unsafe {
             helper(guest_context, host_addr);
-        });
+        }
+        ((), !guest_context.runtime.fault.is_generated())
+    });
     if let Err(error) = access {
         let present = error == GuestMemoryAccessError::Protection;
         let error_code = u16::from(present) | (u16::from(write) << 1) | (1 << 2);
@@ -1188,23 +1183,20 @@ fn execute_legacy_state(
         return Some(SynchronousFault::exception(TrapVector::Gp));
     }
 
-    let required = if write {
-        MappingPerms::WRITE
-    } else {
-        MappingPerms::READ
-    };
-    let access =
-        process.with_host_memory_range(guest_addr, format.size(), required, |host_addr| unsafe {
-            let xmm_count = match guest_mode {
-                GuestMode::X86 => 8,
-                GuestMode::X86_64 => 16,
-            };
+    let access = process.with_guest_state_range(guest_addr, format.size(), write, |host_addr| {
+        let xmm_count = match guest_mode {
+            GuestMode::X86 => 8,
+            GuestMode::X86_64 => 16,
+        };
+        unsafe {
             if write {
                 save_legacy_state(guest_context, host_addr, format, xmm_count);
             } else {
                 restore_legacy_state(guest_context, host_addr, format, xmm_count);
             }
-        });
+        }
+        ((), !guest_context.runtime.fault.is_generated())
+    });
     if let Err(error) = access {
         let present = error == GuestMemoryAccessError::Protection;
         let error_code = u16::from(present) | (u16::from(write) << 1) | (1 << 2);
