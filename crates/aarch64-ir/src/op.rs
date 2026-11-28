@@ -1990,6 +1990,7 @@ aarch64_ir_macros::define_ops! {
     #[state]
     #[faultable]
     #[fp]
+    #[implicit_nzcv_clobber]
     #[coalesce(value: lhs)]
     #[aux(operation: crate::FpBinaryOp)]
     VectorFpBinary(lhs, rhs) -> (value);

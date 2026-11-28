@@ -5,9 +5,9 @@ use crate::FlagValue;
 use crate::recovery::RecoveryRange;
 use crate::state::StateWriteRange;
 use crate::{
-    AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, GuestMode, GuestSource, InstId,
-    MemoryAccess, MemoryId, NzcvControl, OpProperties, Opcode, RecoveryValue, SourceId, StateWrite,
-    Type, ValueId, VectorBinaryOp,
+    AccessSize, Arena, ArenaId, BlockId, FlagMask, FlagRecovery, FpBinaryForm, FpBinaryKind,
+    FpBinaryOp, GuestMode, GuestSource, InstId, MemoryAccess, MemoryId, NzcvControl, OpProperties,
+    Opcode, RecoveryValue, SourceId, StateWrite, Type, ValueId, VectorBinaryOp,
 };
 
 pub(crate) mod hints {
@@ -531,6 +531,13 @@ impl Instruction {
                 return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
             }
             if matches!(self.opcode, Opcode::Abs) && self.aux != 0 {
+                return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
+            }
+            if matches!(self.opcode, Opcode::VectorFpBinary)
+                && let Some(operation) = FpBinaryOp::decode(self.aux)
+                && !(matches!(operation.form(), FpBinaryForm::Scalar)
+                    && matches!(operation.kind(), FpBinaryKind::Min | FpBinaryKind::Max))
+            {
                 return properties.without(OpProperties::IMPLICIT_NZCV_CLOBBER);
             }
         } else if matches!(self.opcode, Opcode::VectorBinary)
