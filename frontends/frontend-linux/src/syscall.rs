@@ -39,12 +39,12 @@ use crate::abi::{
     GUEST_IFREQ_SIZE, GuestCapabilityData, GuestCapabilityHeader, GuestEpollEvent, GuestIfConf,
     GuestIovec32, GuestIovec64, GuestItimerspec, GuestItimerval, GuestMMsgHdr32, GuestMMsgHdr64,
     GuestMsgHdr32, GuestMsgHdr64, GuestOpenHow, GuestPollFd, GuestRlimit32, GuestRlimit64,
-    GuestSaMask, GuestSchedParam, GuestShmInfo, GuestShmidDs, GuestShminfo64, GuestSigAction,
-    GuestSigInfo, GuestStat, GuestStatfs, GuestTimespec, GuestTimespec32, GuestTimeval,
-    GuestTimezone, GuestUtsname, GuestX64Stack, HostIovec, HostItimerspec, HostKernelSigAction,
-    HostKernelSigSet, HostOpenHow, HostPollFd, HostRlimit, HostRusage, HostSchedParam, HostShmInfo,
-    HostShmidDs, HostShminfo64, HostStatx, HostSysinfo, HostTimespec, HostTms, LinuxTermio,
-    LinuxTermios, LinuxWinsize,
+    GuestSaMask, GuestSchedParam, GuestSemid64Ds, GuestShmInfo, GuestShmidDs, GuestShminfo64,
+    GuestSigAction, GuestSigInfo, GuestStat, GuestStatfs, GuestTimespec, GuestTimespec32,
+    GuestTimeval, GuestTimezone, GuestUtsname, GuestX64Stack, HostIovec, HostItimerspec,
+    HostKernelSigAction, HostKernelSigSet, HostOpenHow, HostPollFd, HostRlimit, HostRusage,
+    HostSchedParam, HostSemid64Ds, HostShmInfo, HostShmidDs, HostShminfo64, HostStatx, HostSysinfo,
+    HostTimespec, HostTms, LinuxTermio, LinuxTermios, LinuxWinsize,
 };
 use crate::host_abi as libc;
 use crate::seccomp::{self, SeccompData, SeccompDecision, SockFilter};
@@ -134,16 +134,36 @@ const X64_F_SETFL: i32 = 4;
 const X64_F_GETLK: i32 = 5;
 const X64_F_SETLK: i32 = 6;
 const X64_F_SETLKW: i32 = 7;
+const X64_F_SETOWN: i32 = 8;
+const X64_F_GETOWN: i32 = 9;
+const X64_F_SETSIG: i32 = 10;
+const X64_F_GETSIG: i32 = 11;
 const X64_F_GETLK64: i32 = 12;
 const X64_F_SETLK64: i32 = 13;
 const X64_F_SETLKW64: i32 = 14;
+const X64_F_SETOWN_EX: i32 = 15;
+const X64_F_GETOWN_EX: i32 = 16;
 const X64_F_OFD_GETLK: i32 = 36;
 const X64_F_OFD_SETLK: i32 = 37;
 const X64_F_OFD_SETLKW: i32 = 38;
+const X64_F_SETLEASE: i32 = 1024;
+const X64_F_GETLEASE: i32 = 1025;
+const X64_F_NOTIFY: i32 = 1026;
+const X64_F_DUPFD_CLOEXEC: i32 = 1030;
+const X64_F_SETPIPE_SZ: i32 = 1031;
+const X64_F_GETPIPE_SZ: i32 = 1032;
 const X64_F_ADD_SEALS: i32 = 1033;
 const X64_F_GET_SEALS: i32 = 1034;
-const X64_F_DUPFD_CLOEXEC: i32 = 1030;
 const X64_FD_CLOEXEC: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GuestFOwnerEx {
+    kind: i32,
+    pid: i32,
+}
+
+const _: () = assert!(size_of::<GuestFOwnerEx>() == 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -700,6 +720,64 @@ impl LinuxSyscallDispatcher {
         result
     }
 
+    fn handle_select(
+        &self,
+        nfds: i32,
+        readfds_addr: u64,
+        writefds_addr: u64,
+        exceptfds_addr: u64,
+        timeout_addr: u64,
+    ) -> Result<i32, i32> {
+        let fdset_len = guest_fdset_bytes_len(nfds)? as u64;
+        let mut readfds = GuestPselectFdSet::new(&self.process, readfds_addr, fdset_len)?;
+        let mut writefds = GuestPselectFdSet::new(&self.process, writefds_addr, fdset_len)?;
+        let mut exceptfds = GuestPselectFdSet::new(&self.process, exceptfds_addr, fdset_len)?;
+        let mut timeout = if timeout_addr == 0 {
+            None
+        } else {
+            let tv = read_guest_pod::<GuestTimeval>(&self.process, timeout_addr)?;
+            if tv.tv_sec < 0 || tv.tv_usec < 0 {
+                return Err(ERRNO_EINVAL);
+            }
+            let extra_sec = tv.tv_usec / 1_000_000;
+            let rem_usec = tv.tv_usec % 1_000_000;
+            Some(HostTimespec {
+                tv_sec: tv.tv_sec.saturating_add(extra_sec),
+                tv_nsec: rem_usec * 1_000,
+            })
+        };
+
+        let result = hostcalls::pselect6(
+            nfds,
+            readfds.as_mut_ptr(),
+            writefds.as_mut_ptr(),
+            exceptfds.as_mut_ptr(),
+            timeout
+                .as_mut()
+                .map_or(ptr::null_mut(), |value| value as *mut HostTimespec),
+            ptr::null(),
+        );
+
+        if result.is_ok() {
+            readfds.commit(&self.process)?;
+            writefds.commit(&self.process)?;
+            exceptfds.commit(&self.process)?;
+        }
+        if let Some(remaining) = timeout {
+            if result.is_ok() || result == Err(abi::EINTR) {
+                write_guest_pod(
+                    &self.process,
+                    timeout_addr,
+                    &GuestTimeval {
+                        tv_sec: remaining.tv_sec,
+                        tv_usec: remaining.tv_nsec / 1_000,
+                    },
+                )?;
+            }
+        }
+        result
+    }
+
     fn handle_pselect6_32(
         &self,
         nfds: i32,
@@ -1094,6 +1172,41 @@ impl LinuxSyscallDispatcher {
         }
     }
 
+    fn handle_semctl(&self, semid: u64, semnum: u64, cmd: u64, arg: u64) -> Result<u64, i32> {
+        let base_cmd = (cmd as i32) & !abi::IPC_64;
+        match base_cmd {
+            abi::IPC_STAT | abi::SEM_STAT | abi::SEM_STAT_ANY => {
+                if arg == 0 {
+                    return Err(ERRNO_EFAULT);
+                }
+                let mut host_ds = HostSemid64Ds::default();
+                let res = hostcalls::semctl(
+                    semid,
+                    semnum,
+                    cmd,
+                    (&mut host_ds as *mut HostSemid64Ds) as u64,
+                )?;
+                let guest_ds = GuestSemid64Ds::from_host(host_ds);
+                write_guest_pod(&self.process, arg, &guest_ds)?;
+                Ok(res)
+            }
+            abi::IPC_SET => {
+                if arg == 0 {
+                    return Err(ERRNO_EFAULT);
+                }
+                let guest_ds = read_guest_pod::<GuestSemid64Ds>(&self.process, arg)?;
+                let mut host_ds = guest_ds.to_host();
+                hostcalls::semctl(
+                    semid,
+                    semnum,
+                    cmd,
+                    (&mut host_ds as *mut HostSemid64Ds) as u64,
+                )
+            }
+            _ => hostcalls::semctl(semid, semnum, cmd, arg),
+        }
+    }
+
     fn handle_wait4(
         &self,
         pid: i32,
@@ -1396,6 +1509,19 @@ impl LinuxSyscallDispatcher {
         let mask = read_guest_pod::<GuestSaMask>(&self.process, set_addr)?.value;
         let host_mask = host_signal_mask(guest_signal_mask(mask));
         hostcalls::rt_sigsuspend(&host_mask as *const u64, GUEST_SIGSET_SIZE_X64)
+    }
+
+    fn handle_rt_sigpending(&self, set_addr: u64, sigset_size: u64) -> Result<(), i32> {
+        if sigset_size as usize != GUEST_SIGSET_SIZE_X64 {
+            return Err(ERRNO_EINVAL);
+        }
+        if set_addr == 0 {
+            return Err(ERRNO_EFAULT);
+        }
+        let mut pending = 0_u64;
+        hostcalls::rt_sigpending(&mut pending as *mut u64, GUEST_SIGSET_SIZE_X64)?;
+        let pending = guest_signal_mask(pending);
+        write_guest_pod(&self.process, set_addr, &pending)
     }
 
     fn handle_rt_sigqueueinfo(&self, tgid: i32, signal: i32, info_addr: u64) -> Result<(), i32> {
@@ -2147,7 +2273,7 @@ impl LinuxSyscallDispatcher {
                 _pad: 0,
                 ss_size: 0,
             };
-        } else if new_stack.ss_size < libc::MINSIGSTKSZ as u64 {
+        } else if new_stack.ss_size < crate::abi::GUEST_X86_MINSIGSTKSZ {
             return Err(ERRNO_ENOMEM);
         }
 

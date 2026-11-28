@@ -2,9 +2,17 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${CROSS86_LOADER:-$repo_root/target/aarch64-unknown-linux-gnu/release/loader-linux}"
-guest="${TMPDIR:-/tmp}/cross86-smc-inline-x86_64"
+source "$repo_root/scripts/lib-loader.sh"
+loader="$(resolve_cross86_loader "$repo_root")"
+guest="$(mktemp "${TMPDIR:-/tmp}/cross86-smc-inline-x86_64.XXXXXX")"
 iterations="${1:-1000}"
+
+cleanup() {
+    rm -f "$guest"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 if [[ ! -x "$loader" ]]; then
     echo "loader not executable: $loader" >&2
@@ -23,8 +31,9 @@ else
 fi
 
 "$compiler" -O2 -fno-pie -no-pie "$repo_root/scripts/guests/smc-inline-bench.c" -o "$guest"
-echo "native"
-"$guest" "$iterations"
+if [[ "$(uname -m)" == "x86_64" ]]; then
+    echo "native"
+    "$guest" "$iterations"
+fi
 echo "cross86"
 "$loader" "$guest" "$iterations"
-rm -f "$guest"

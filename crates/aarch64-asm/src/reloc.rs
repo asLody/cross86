@@ -8,7 +8,6 @@ pub enum BranchRelocKind {
     Imm19,
     Tbz14,
     Adr21,
-    Adrp21,
 }
 
 impl BranchRelocKind {
@@ -17,7 +16,7 @@ impl BranchRelocKind {
             Self::B26 => 26,
             Self::BCond19 | Self::Cbz19 | Self::Imm19 => 19,
             Self::Tbz14 => 14,
-            Self::Adr21 | Self::Adrp21 => 21,
+            Self::Adr21 => 21,
         }
     }
 }
@@ -73,7 +72,6 @@ pub fn patch_relocation(
     let tw = to as i128;
     let value = match kind {
         BranchRelocKind::Adr21 => (tw - fw) << 2,
-        BranchRelocKind::Adrp21 => (tw >> 10) - (fw >> 10),
         BranchRelocKind::B26
         | BranchRelocKind::BCond19
         | BranchRelocKind::Cbz19
@@ -88,7 +86,7 @@ pub fn patch_relocation(
         | BranchRelocKind::Cbz19
         | BranchRelocKind::Imm19
         | BranchRelocKind::Tbz14 => (mask << 5, enc << 5),
-        BranchRelocKind::Adr21 | BranchRelocKind::Adrp21 => {
+        BranchRelocKind::Adr21 => {
             let immlo = enc & 0b11;
             let immhi = enc >> 2;
             (
@@ -146,24 +144,6 @@ mod tests {
     }
 
     #[test]
-    fn page_displacements_use_each_endpoints_page() {
-        for (from, to, expected) in [
-            (0x3ff, 0x400, 0xb000_0017),
-            (0x400, 0x3ff, 0xf0ff_fff7),
-            (0x400, 0x7ff, 0x9000_0017),
-        ] {
-            let mut words = alloc::vec![0; from + 1];
-            let mut writer = CodeWriter::new(&mut words);
-            for _ in 0..from {
-                writer.emit_word(0).unwrap();
-            }
-            writer.emit_word(0x9000_0017).unwrap();
-            patch_relocation(&mut writer, from, to, BranchRelocKind::Adrp21).unwrap();
-            assert_eq!(writer.read_u32_at(from).unwrap(), expected);
-        }
-    }
-
-    #[test]
     fn signed_fields_accept_only_their_exact_range() {
         for (kind, bits) in [
             (BranchRelocKind::B26, 26),
@@ -172,7 +152,6 @@ mod tests {
             (BranchRelocKind::Imm19, 19),
             (BranchRelocKind::Tbz14, 14),
             (BranchRelocKind::Adr21, 21),
-            (BranchRelocKind::Adrp21, 21),
         ] {
             let limit = 1_i128 << (bits - 1);
             for (value, expected) in [
@@ -211,7 +190,6 @@ mod tests {
             BranchRelocKind::Imm19,
             BranchRelocKind::Tbz14,
             BranchRelocKind::Adr21,
-            BranchRelocKind::Adrp21,
         ] {
             for to in [usize::MAX, usize::MAX / 2 + 1, usize::MAX / 4 + 1] {
                 let mut words = [0; 2];
@@ -238,13 +216,6 @@ mod tests {
     fn address_relocations_preserve_opcode_and_register() {
         for (kind, opcode, to, expected) in [
             (BranchRelocKind::Adr21, 0x1000_0017, 0x3_ffff, 0x107f_fff7),
-            (
-                BranchRelocKind::Adrp21,
-                0x9000_0017,
-                0x3fff_fc00,
-                0xf07f_fff7,
-            ),
-            (BranchRelocKind::Adrp21, 0x9000_0017, 0x400, 0xb000_0017),
         ] {
             let mut words = [0];
             let mut writer = CodeWriter::new(&mut words);
@@ -262,7 +233,6 @@ mod tests {
     fn address_relocations_encode_backward_offsets() {
         for (kind, opcode, from, expected) in [
             (BranchRelocKind::Adr21, 0x1000_0017, 0x4_0000, 0x1080_0017),
-            (BranchRelocKind::Adrp21, 0x9000_0017, 0x400, 0xf0ff_fff7),
         ] {
             let mut words = alloc::vec![0; from + 1];
             let mut writer = CodeWriter::new(&mut words);
@@ -277,10 +247,7 @@ mod tests {
 
     #[test]
     fn address_relocation_overflow_leaves_instruction_unchanged() {
-        for (kind, to, value) in [
-            (BranchRelocKind::Adr21, 0x4_0000, 0x10_0000),
-            (BranchRelocKind::Adrp21, 0x4000_0000, 0x10_0000),
-        ] {
+        for (kind, to, value) in [(BranchRelocKind::Adr21, 0x4_0000, 0x10_0000)] {
             let mut words = [0];
             let mut writer = CodeWriter::new(&mut words);
             writer.emit_word(0x1234_5678).unwrap();

@@ -820,7 +820,7 @@ impl SharedEntry {
         bases: &RelocationBases,
     ) -> Result<Vec<u32>, SharedImageError> {
         let (payload, layout) = self.layout()?;
-        let code = &payload[layout.code];
+        let code = &payload[layout.code.clone()];
         if (code.as_ptr() as usize) % align_of::<u32>() != 0 {
             return Err(SharedImageError::InvalidEntry);
         }
@@ -828,7 +828,24 @@ impl SharedEntry {
             slice::from_raw_parts(code.as_ptr().cast::<u32>(), code.len() / size_of::<u32>())
         };
         let mut words = words_slice.to_vec();
-        for record_bytes in payload[layout.relocations].chunks_exact(size_of::<RelocationRecord>()) {
+        let private_code_bytes = unsafe {
+            slice::from_raw_parts(
+                words.as_ptr().cast::<u8>(),
+                words.len() * size_of::<u32>(),
+            )
+        };
+        let private_relocations = payload[layout.relocations.clone()].to_vec();
+        let digest = Digest::hash_parts(&[
+            &payload[..layout.code.start],
+            private_code_bytes,
+            &payload[layout.code.end..layout.relocations.start],
+            &private_relocations,
+            &payload[layout.relocations.end..],
+        ]);
+        if digest != self.artifact_digest() {
+            return Err(SharedImageError::InvalidEntry);
+        }
+        for record_bytes in private_relocations.chunks_exact(size_of::<RelocationRecord>()) {
             let record = RelocationRecord::ref_from_bytes(record_bytes)
                 .map_err(|_| SharedImageError::InvalidEntry)?;
             if record.reserved != [0; 2] || record.register >= 31 {
@@ -1153,6 +1170,15 @@ mod tests {
                 .load(Ordering::Acquire),
             42
         );
+
+        let Ok(code_range) = entry.code_range() else {
+            panic!("missing code range");
+        };
+        unsafe { *image.base.add(code_range.start) ^= 0xff };
+        assert!(matches!(
+            entry.relocate_code_words(&RelocationBases::new(0, 0)),
+            Err(SharedImageError::InvalidEntry)
+        ));
     }
 
     #[test]

@@ -57,8 +57,14 @@ unsafe fn copy_16_to_ptr(dst: *mut u8, src: &[u8; 16]) {
 }
 
 #[inline]
+fn active_xcr0_mask(ctx: &GuestContext) -> u64 {
+    ctx.backend.xcr0 & XSTATE_SUPPORTED
+}
+
+#[inline]
 fn request_xstate_mask(ctx: &GuestContext) -> u64 {
-    ctx.gpr[Gpr::Rax.index()] | (ctx.gpr[Gpr::Rdx.index()] << 32)
+    let raw = (ctx.gpr[Gpr::Rax.index()] & 0xffff_ffff) | (ctx.gpr[Gpr::Rdx.index()] << 32);
+    raw & active_xcr0_mask(ctx)
 }
 
 fn xstate_in_use(ctx: &GuestContext) -> u64 {
@@ -83,6 +89,7 @@ fn xstate_in_use(ctx: &GuestContext) -> u64 {
 pub struct XstateRestore {
     requested: u64,
     present: u64,
+    compacted: bool,
 }
 
 impl XstateRestore {
@@ -103,29 +110,47 @@ impl XstateRestore {
 
     #[must_use]
     pub const fn restores_mxcsr(self) -> bool {
-        self.requested & (XSTATE_SSE | XSTATE_AVX) != 0
-            && self.present & (XSTATE_SSE | XSTATE_AVX) != 0
+        if self.compacted {
+            self.requested & (XSTATE_SSE | XSTATE_AVX) != 0
+                && self.present & (XSTATE_SSE | XSTATE_AVX) != 0
+        } else {
+            self.requested & (XSTATE_SSE | XSTATE_AVX) != 0
+        }
     }
 }
 
 #[must_use]
 pub fn xrstor_components(ctx: &GuestContext, xstate_bv: u64) -> XstateRestore {
     XstateRestore {
-        requested: request_xstate_mask(ctx) & XSTATE_SUPPORTED,
+        requested: request_xstate_mask(ctx),
         present: xstate_bv,
+        compacted: false,
     }
 }
 
 #[must_use]
-fn xrstor_selection(ctx: &GuestContext, xstate_bv: u64, xcomp_bv: u64) -> Option<XstateRestore> {
+fn xrstor_selection(
+    ctx: &GuestContext,
+    xstate_bv: u64,
+    xcomp_bv: u64,
+    header_reserved: &[u8; 48],
+) -> Option<XstateRestore> {
+    if header_reserved.iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let enabled = active_xcr0_mask(ctx);
     if xcomp_bv & XCOMP_BV_COMPACTION != 0 {
         let compact_mask = xcomp_bv & !XCOMP_BV_COMPACTION;
-        if compact_mask & !XSTATE_SUPPORTED != 0 || xstate_bv & !compact_mask != 0 {
+        if compact_mask & !enabled != 0 || xstate_bv & !compact_mask != 0 {
             return None;
         }
-        return Some(xrstor_components(ctx, xstate_bv));
+        return Some(XstateRestore {
+            requested: request_xstate_mask(ctx),
+            present: xstate_bv,
+            compacted: true,
+        });
     }
-    if xstate_bv & !XSTATE_SUPPORTED != 0 || xcomp_bv != 0 {
+    if xstate_bv & !enabled != 0 || xcomp_bv != 0 {
         return None;
     }
     Some(xrstor_components(ctx, xstate_bv))
@@ -348,7 +373,7 @@ pub unsafe extern "C" fn cross86_xsavec(ctx: *mut GuestContext, addr: u64) {
 
 unsafe fn save_xstate(ctx: *mut GuestContext, addr: u64, compact: bool) {
     let c = unsafe { &mut *ctx };
-    let requested = request_xstate_mask(c) & XSTATE_SUPPORTED;
+    let requested = request_xstate_mask(c);
     let area = addr as *mut u8;
     let present = requested & xstate_in_use(c);
     let saved = if compact { present } else { requested };
@@ -508,7 +533,11 @@ pub unsafe extern "C" fn cross86_xrstor(ctx: *mut GuestContext, addr: u64) {
     let area = addr as *const u8;
     let xstate_bv = unsafe { read_le64(area.add(XSAVE_XSTATE_BV_OFFSET)) };
     let xcomp_bv = unsafe { read_le64(area.add(XSAVE_XCOMP_BV_OFFSET)) };
-    let Some(selection) = xrstor_selection(c, xstate_bv, xcomp_bv) else {
+    let mut header_reserved = [0_u8; 48];
+    for (idx, byte) in header_reserved.iter_mut().enumerate() {
+        *byte = unsafe { *area.add(XSAVE_XCOMP_BV_OFFSET + 8 + idx) };
+    }
+    let Some(selection) = xrstor_selection(c, xstate_bv, xcomp_bv, &header_reserved) else {
         set_gp_fault(c);
         return;
     };

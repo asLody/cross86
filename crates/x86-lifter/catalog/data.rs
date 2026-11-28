@@ -521,32 +521,40 @@ pub(super) fn classify(
             VectorMaskedMove(aarch64_ir::ElementSize::I64)
         }
         Mnemonic::Vpgatherdd | Mnemonic::Vgatherdps if operands.count() == 3 => VectorGather(
-            aarch64_ir::VectorGatherOp::new(
+            match aarch64_ir::VectorGatherOp::new(
                 aarch64_ir::ElementSize::I32,
                 aarch64_ir::ElementSize::I32,
-            )
-            .unwrap(),
+            ) {
+                Some(op) => op,
+                None => unreachable!(),
+            },
         ),
         Mnemonic::Vpgatherdq | Mnemonic::Vgatherdpd if operands.count() == 3 => VectorGather(
-            aarch64_ir::VectorGatherOp::new(
+            match aarch64_ir::VectorGatherOp::new(
                 aarch64_ir::ElementSize::I64,
                 aarch64_ir::ElementSize::I32,
-            )
-            .unwrap(),
+            ) {
+                Some(op) => op,
+                None => unreachable!(),
+            },
         ),
         Mnemonic::Vpgatherqd | Mnemonic::Vgatherqps if operands.count() == 3 => VectorGather(
-            aarch64_ir::VectorGatherOp::new(
+            match aarch64_ir::VectorGatherOp::new(
                 aarch64_ir::ElementSize::I32,
                 aarch64_ir::ElementSize::I64,
-            )
-            .unwrap(),
+            ) {
+                Some(op) => op,
+                None => unreachable!(),
+            },
         ),
         Mnemonic::Vpgatherqq | Mnemonic::Vgatherqpd if operands.count() == 3 => VectorGather(
-            aarch64_ir::VectorGatherOp::new(
+            match aarch64_ir::VectorGatherOp::new(
                 aarch64_ir::ElementSize::I64,
                 aarch64_ir::ElementSize::I64,
-            )
-            .unwrap(),
+            ) {
+                Some(op) => op,
+                None => unreachable!(),
+            },
         ),
         Mnemonic::Movsx | Mnemonic::Movsxd if scalar_extension(operands) => SignExtend,
         Mnemonic::Movzx if scalar_extension(operands) => ZeroExtend,

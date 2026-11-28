@@ -285,7 +285,9 @@ fn parse_statement(
         if matches!(tok, TokenTree::Punct(p) if p.as_char() == ';') {
             break;
         }
-        tokens.push(iter.next().expect("peeked"));
+        if let Some(next_tok) = iter.next() {
+            tokens.push(next_tok);
+        }
     }
     if tokens.is_empty() {
         return Err(Error::new(Span::call_site(), "empty statement"));
@@ -347,7 +349,7 @@ fn parse_instruction(
         let is_post_index = matches!(&operands[len - 2], Operand::Mem(m) if matches!(m.mode, AddrMode::Offset) && matches!(m.offset, MemOffset::None));
         if is_post_index
             && matches!(operands.last(), Some(Operand::Imm(_)))
-            && let Operand::Imm(imm) = operands.pop().unwrap()
+            && let Some(Operand::Imm(imm)) = operands.pop()
             && let Some(Operand::Mem(mem)) = operands.last_mut()
         {
             mem.mode = AddrMode::PostIndex;
@@ -505,8 +507,7 @@ fn parse_operand(
                     if let Some(TokenTree::Group(g)) = iter.peek()
                         && g.delimiter() == Delimiter::Parenthesis
                     {
-                        let g = iter.next().expect("peeked");
-                        if let TokenTree::Group(grp) = g {
+                        if let Some(TokenTree::Group(grp)) = iter.next() {
                             let inner = grp.stream();
                             let id_str = id_clone.to_string();
                             if id_str == "Cond" {
@@ -541,25 +542,26 @@ fn parse_operand(
             Ok(Operand::Label(LabelRef::Forward(name)))
         }
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => {
-            let g = iter.next().expect("peeked");
-            if let TokenTree::Group(grp) = g {
+            if let Some(TokenTree::Group(grp)) = iter.next() {
                 parse_mem_operand(grp.stream(), iter)
             } else {
                 unreachable!()
             }
         }
         Some(TokenTree::Literal(_)) => {
-            let lit = iter.next().expect("peeked");
-            Ok(Operand::Imm(lit.into()))
+            if let Some(lit) = iter.next() {
+                Ok(Operand::Imm(lit.into()))
+            } else {
+                unreachable!()
+            }
         }
         Some(TokenTree::Punct(p)) if p.as_char() == '-' => {
-            let _neg = iter.next().expect("peeked");
+            let _ = iter.next();
             let rest = collect_expr(iter)?;
             Ok(Operand::Imm(quote::quote!(- #rest)))
         }
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
-            let g = iter.next().expect("peeked");
-            if let TokenTree::Group(grp) = g {
+            if let Some(TokenTree::Group(grp)) = iter.next() {
                 let inner = grp.stream();
                 Ok(Operand::Imm(quote::quote!((#inner))))
             } else {
@@ -567,8 +569,7 @@ fn parse_operand(
             }
         }
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-            let g = iter.next().expect("peeked");
-            if let TokenTree::Group(grp) = g {
+            if let Some(TokenTree::Group(grp)) = iter.next() {
                 parse_vector_list(grp.stream())
             } else {
                 unreachable!()
@@ -656,7 +657,11 @@ fn collect_expr(
             TokenTree::Punct(p) if p.as_char() == ',' || p.as_char() == ';' => break,
             TokenTree::Punct(p) if p.as_char() == ']' => break,
             TokenTree::Punct(p) if p.as_char() == '!' => break,
-            _ => tokens.extend([iter.next().expect("peeked")]),
+            _ => {
+                if let Some(next_tok) = iter.next() {
+                    tokens.extend([next_tok]);
+                }
+            }
         }
     }
     Ok(tokens)
@@ -699,8 +704,7 @@ fn parse_vector_suffix(
     if let Some(TokenTree::Group(g)) = iter.peek()
         && g.delimiter() == Delimiter::Bracket
     {
-        let g = iter.next().expect("peeked");
-        if let TokenTree::Group(grp) = g {
+        if let Some(TokenTree::Group(grp)) = iter.next() {
             lane = Some(grp.stream());
         }
     }

@@ -159,14 +159,16 @@ fn emit_instruction(
 
     match m {
         "MOV" => return emit_mov_pseudo(ops, w),
-        "b" if inst.cond.is_some() => {
-            if ops.len() != 1 {
-                return Err(Error::new(
-                    Span::call_site(),
-                    "conditional branch requires one operand",
-                ));
+        "b" => {
+            if let Some(cond) = inst.cond {
+                if ops.len() != 1 {
+                    return Err(Error::new(
+                        Span::call_site(),
+                        "conditional branch requires one operand",
+                    ));
+                }
+                return emit_b_cond(cond, ops, w, fixups);
             }
-            return emit_b_cond(inst.cond.expect("checked"), ops, w, fixups);
         }
         _ => {}
     }
@@ -725,12 +727,19 @@ fn emit_mov_pseudo(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     Ok(quote!(#w.emit_mov_imm(#rd as u8, #is64, (#imm) as i64)?;))
 }
 
+fn ccmp_nzcv_cond(ops: &[Operand]) -> Result<(TokenStream, TokenStream)> {
+    if matches!(ops[2], Operand::Imm(_)) {
+        Ok((imm_expr(&ops[2])?, cond_expr(&ops[3])?))
+    } else {
+        Ok((imm_expr(&ops[3])?, cond_expr(&ops[2])?))
+    }
+}
+
 fn emit_ccmp_reg(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     let s = sf(&ops[0]);
     let rn = reg_expr(&ops[0])?;
     let rm = reg_expr(&ops[1])?;
-    let cond = cond_expr(&ops[2])?;
-    let nzcv = imm_expr(&ops[3])?;
+    let (nzcv, cond) = ccmp_nzcv_cond(ops)?;
     Ok(quote!(#w.emit_word(aarch64_asm::enc::ccmp_reg(#s, #rn, #rm, #nzcv, #cond))?;))
 }
 
@@ -738,8 +747,7 @@ fn emit_ccmp_imm(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     let s = sf(&ops[0]);
     let rn = reg_expr(&ops[0])?;
     let imm5 = imm_expr(&ops[1])?;
-    let cond = cond_expr(&ops[2])?;
-    let nzcv = imm_expr(&ops[3])?;
+    let (nzcv, cond) = ccmp_nzcv_cond(ops)?;
     Ok(quote!(#w.emit_word(aarch64_asm::enc::ccmp_imm(#s, #rn, #imm5, #nzcv, #cond))?;))
 }
 
@@ -747,8 +755,7 @@ fn emit_ccmn_reg(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     let s = sf(&ops[0]);
     let rn = reg_expr(&ops[0])?;
     let rm = reg_expr(&ops[1])?;
-    let cond = cond_expr(&ops[2])?;
-    let nzcv = imm_expr(&ops[3])?;
+    let (nzcv, cond) = ccmp_nzcv_cond(ops)?;
     Ok(quote!(#w.emit_word(aarch64_asm::enc::ccmn_reg(#s, #rn, #rm, #nzcv, #cond))?;))
 }
 
@@ -756,8 +763,7 @@ fn emit_ccmn_imm(ops: &[Operand], w: &syn::Ident) -> Result<TokenStream> {
     let s = sf(&ops[0]);
     let rn = reg_expr(&ops[0])?;
     let imm5 = imm_expr(&ops[1])?;
-    let cond = cond_expr(&ops[2])?;
-    let nzcv = imm_expr(&ops[3])?;
+    let (nzcv, cond) = ccmp_nzcv_cond(ops)?;
     Ok(quote!(#w.emit_word(aarch64_asm::enc::ccmn_imm(#s, #rn, #imm5, #nzcv, #cond))?;))
 }
 

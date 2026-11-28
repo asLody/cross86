@@ -1470,7 +1470,7 @@ pub(super) fn has_zero_upper(
                 ));
         }
         match instruction.opcode() {
-            Opcode::Copy | Opcode::Truncate => {
+            Opcode::Copy | Opcode::Truncate | Opcode::IntToAddress | Opcode::AddressToInt => {
                 value = superblock
                     .operands(inst)
                     .and_then(|operands| operands.first())

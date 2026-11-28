@@ -1,7 +1,13 @@
 [package]
 name = "aarch64-asm"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 aarch64-asm-macro = { path = "../aarch64-asm-macro" }
+
+[lints]
+workspace = true

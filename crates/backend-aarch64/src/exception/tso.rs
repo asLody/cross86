@@ -8,6 +8,7 @@ use runtime::code::{
 };
 
 use crate::compile::tso::TsoPatch;
+use crate::recovery::MachineState;
 
 use super::{FaultAction, HostFaultKind};
 
@@ -186,6 +187,10 @@ fn branch_to(source: u64, target: u64) -> Option<u32> {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct DecodedTso {
     pub(super) is_store: bool,
+    pub(super) size_bytes: u8,
+    pub(super) rt: u8,
+    pub(super) rn: u8,
+    pub(super) imm9: i32,
     pub(super) relaxed_word: u32,
 }
 
@@ -210,19 +215,79 @@ pub(super) fn decode_tso_word(word: u32) -> Option<DecodedTso> {
         } else {
             return None;
         };
-    let relaxed_word = match (is_store, size) {
-        (false, 1) => aarch64_asm::encode::ldurh(rt, rn, imm9),
-        (false, 2) => aarch64_asm::encode::ldur(0, rt, rn, imm9),
-        (false, 3) => aarch64_asm::encode::ldur(1, rt, rn, imm9),
-        (true, 1) => aarch64_asm::encode::sturh(rt, rn, imm9),
-        (true, 2) => aarch64_asm::encode::stur(0, rt, rn, imm9),
-        (true, 3) => aarch64_asm::encode::stur(1, rt, rn, imm9),
+    let (size_bytes, relaxed_word) = match (is_store, size) {
+        (false, 1) => (2, aarch64_asm::encode::ldurh(rt, rn, imm9)),
+        (false, 2) => (4, aarch64_asm::encode::ldur(0, rt, rn, imm9)),
+        (false, 3) => (8, aarch64_asm::encode::ldur(1, rt, rn, imm9)),
+        (true, 1) => (2, aarch64_asm::encode::sturh(rt, rn, imm9)),
+        (true, 2) => (4, aarch64_asm::encode::stur(0, rt, rn, imm9)),
+        (true, 3) => (8, aarch64_asm::encode::stur(1, rt, rn, imm9)),
         _ => return None,
     };
     Some(DecodedTso {
         is_store,
+        size_bytes,
+        rt: rt as u8,
+        rn: rn as u8,
+        imm9,
         relaxed_word,
     })
+}
+
+fn emulate_tso_access(
+    decoded: DecodedTso,
+    resume_pc: u64,
+    machine: &dyn MachineState,
+) -> FaultAction {
+    let Some(base) = (if decoded.rn == 31 {
+        machine.stack_pointer()
+    } else {
+        machine.gpr(decoded.rn)
+    }) else {
+        return FaultAction::Unhandled;
+    };
+    let address = base.wrapping_add_signed(i64::from(decoded.imm9)) as usize;
+    if address == 0 {
+        return FaultAction::Unhandled;
+    }
+    if decoded.is_store {
+        let Some(value) = (if decoded.rt == 31 {
+            Some(0)
+        } else {
+            machine.gpr(decoded.rt)
+        }) else {
+            return FaultAction::Unhandled;
+        };
+        core::sync::atomic::fence(Ordering::SeqCst);
+        unsafe {
+            match decoded.size_bytes {
+                2 => ptr::write_unaligned(address as *mut u16, value as u16),
+                4 => ptr::write_unaligned(address as *mut u32, value as u32),
+                8 => ptr::write_unaligned(address as *mut u64, value),
+                _ => return FaultAction::Unhandled,
+            }
+        }
+        FaultAction::Redirect { host_pc: resume_pc }
+    } else {
+        let value = unsafe {
+            match decoded.size_bytes {
+                2 => u64::from(ptr::read_unaligned(address as *const u16)),
+                4 => u64::from(ptr::read_unaligned(address as *const u32)),
+                8 => ptr::read_unaligned(address as *const u64),
+                _ => return FaultAction::Unhandled,
+            }
+        };
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if decoded.rt == 31 {
+            FaultAction::Redirect { host_pc: resume_pc }
+        } else {
+            FaultAction::Emulated {
+                host_pc: resume_pc,
+                register: decoded.rt,
+                value,
+            }
+        }
+    }
 }
 
 fn is_relaxed_mem_word(word: u32) -> bool {
@@ -405,6 +470,7 @@ impl LazyTsoPool {
         &self,
         fault_pc: u64,
         platform: &CodeHeapPlatform,
+        machine: &dyn MachineState,
     ) -> Option<FaultAction> {
         if fault_pc & 3 != 0 {
             return None;
@@ -461,14 +527,14 @@ impl LazyTsoPool {
         let (stub_pc, branch_to_stub, branch_back) = loop {
             let cur = region.stub_count.load(Ordering::Relaxed);
             if cur >= region.stub_capacity {
-                return Some(FaultAction::Unhandled);
+                return Some(emulate_tso_access(decoded, resume_pc, machine));
             }
             let stub_pc = region.stub_base + u64::from(cur) * STUB_BYTES;
             let (Some(b_out), Some(b_back)) = (
                 branch_to(fault_pc, stub_pc),
                 branch_to(stub_pc + 8, resume_pc),
             ) else {
-                return Some(FaultAction::Unhandled);
+                return Some(emulate_tso_access(decoded, resume_pc, machine));
             };
             if region
                 .stub_count
@@ -637,10 +703,19 @@ mod tests {
                 aarch64_asm::encode::stur(1, 31, 5, 0),
             ),
         ] {
+            let size_bytes = match size {
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
             assert_eq!(
                 decode_tso_word(aarch64_asm::encode::ldar(size, 3, 5)),
                 Some(DecodedTso {
                     is_store: false,
+                    size_bytes,
+                    rt: 3,
+                    rn: 5,
+                    imm9: 0,
                     relaxed_word: expected_load,
                 })
             );
@@ -648,6 +723,10 @@ mod tests {
                 decode_tso_word(aarch64_asm::encode::ldapr(size, 3, 5)),
                 Some(DecodedTso {
                     is_store: false,
+                    size_bytes,
+                    rt: 3,
+                    rn: 5,
+                    imm9: 0,
                     relaxed_word: expected_load,
                 })
             );
@@ -655,6 +734,10 @@ mod tests {
                 decode_tso_word(aarch64_asm::encode::stlr(size, 31, 5)),
                 Some(DecodedTso {
                     is_store: true,
+                    size_bytes,
+                    rt: 31,
+                    rn: 5,
+                    imm9: 0,
                     relaxed_word: expected_store,
                 })
             );
@@ -673,6 +756,10 @@ mod tests {
                     decode_tso_word(aarch64_asm::encode::ldapur(size, 5, 5, imm9)),
                     Some(DecodedTso {
                         is_store: false,
+                        size_bytes,
+                        rt: 5,
+                        rn: 5,
+                        imm9,
                         relaxed_word: ldur_imm,
                     })
                 );
@@ -680,6 +767,10 @@ mod tests {
                     decode_tso_word(aarch64_asm::encode::stlur(size, 7, 5, imm9)),
                     Some(DecodedTso {
                         is_store: true,
+                        size_bytes,
+                        rt: 7,
+                        rn: 5,
+                        imm9,
                         relaxed_word: stur_imm,
                     })
                 );
@@ -717,9 +808,22 @@ mod tests {
         });
         let plat = platform();
 
+        struct MockMachine([u64; 31]);
+        impl MachineState for MockMachine {
+            fn gpr(&self, index: u8) -> Option<u64> {
+                self.0.get(usize::from(index)).copied()
+            }
+        }
+
+        let mut mem = [0_u8; 16];
+        mem[1..3].copy_from_slice(&0x5678_u16.to_le_bytes());
+        let mut regs = [0_u64; 31];
+        regs[7] = mem.as_ptr() as u64 + 1;
+        let machine = MockMachine(regs);
+
         let load_pc = base + 24;
         assert_eq!(
-            pool.resolve_alignment(load_pc, &plat),
+            pool.resolve_alignment(load_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: base })
         );
         assert_eq!(region[0], aarch64_asm::encode::ldur(1, 2, 2, -16));
@@ -730,13 +834,13 @@ mod tests {
         assert_eq!(pool.lookup_stub_hot_pc(base + 4), None);
         assert_eq!(pool.lookup_stub_hot_pc(base + 8), None);
         assert_eq!(
-            pool.resolve_alignment(load_pc, &plat),
+            pool.resolve_alignment(load_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: base })
         );
 
         let store_pc = base + 28;
         assert_eq!(
-            pool.resolve_alignment(store_pc, &plat),
+            pool.resolve_alignment(store_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: base + 12 })
         );
         assert_eq!(region[3], aarch64_asm::enc::dmb(0xb));
@@ -749,13 +853,25 @@ mod tests {
 
         let third_pc = base + 32;
         assert_eq!(
-            pool.resolve_alignment(third_pc, &plat),
-            Some(FaultAction::Unhandled)
+            pool.resolve_alignment(third_pc, &plat, &machine),
+            Some(FaultAction::Emulated {
+                host_pc: third_pc + 4,
+                register: 6,
+                value: 0x5678,
+            })
         );
     }
 
     #[test]
     fn lazy_tso_pool_in_place_nonatomic_patches_without_stubs_and_handles_retries() {
+        struct EmptyMachine;
+        impl MachineState for EmptyMachine {
+            fn gpr(&self, _index: u8) -> Option<u64> {
+                None
+            }
+        }
+        let machine = EmptyMachine;
+
         let mut region = [0_u32; 16];
         let base = region.as_mut_ptr() as u64;
         region[6] = aarch64_asm::encode::ldapr(3, 2, 7);
@@ -773,19 +889,19 @@ mod tests {
 
         let load_pc = base + 24;
         assert_eq!(
-            pool.resolve_alignment(load_pc, &plat),
+            pool.resolve_alignment(load_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: load_pc })
         );
         assert_eq!(region[6], aarch64_asm::encode::ldur(1, 2, 7, 0));
         assert!(is_relaxed_mem_word(region[6]));
         assert_eq!(
-            pool.resolve_alignment(load_pc, &plat),
+            pool.resolve_alignment(load_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: load_pc })
         );
 
         let store_pc = base + 28;
         assert_eq!(
-            pool.resolve_alignment(store_pc, &plat),
+            pool.resolve_alignment(store_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: store_pc })
         );
         assert_eq!(region[7], aarch64_asm::encode::stur(0, 31, 4, 12));
@@ -793,7 +909,7 @@ mod tests {
 
         let half_pc = base + 32;
         assert_eq!(
-            pool.resolve_alignment(half_pc, &plat),
+            pool.resolve_alignment(half_pc, &plat, &machine),
             Some(FaultAction::Redirect { host_pc: half_pc })
         );
         assert_eq!(region[8], aarch64_asm::encode::ldurh(5, 6, -4));

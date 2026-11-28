@@ -200,6 +200,32 @@ impl GuestRusage32X86 {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct GuestItimerval32X86 {
+    it_interval: GuestTimeval32X86,
+    it_value: GuestTimeval32X86,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct GuestOldSelectArgs32 {
+    nfds: i32,
+    readfds: u32,
+    writefds: u32,
+    exceptfds: u32,
+    timeout: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct GuestTms32 {
+    tms_utime: i32,
+    tms_stime: i32,
+    tms_cutime: i32,
+    tms_cstime: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 struct GuestStack32 {
     ss_sp: u32,
     ss_flags: i32,
@@ -461,6 +487,7 @@ impl LinuxSyscallDispatcher {
             X86Sysno::exit => LinuxSyscallOutcome::ThreadExit(args.ebx_i32()),
             X86Sysno::exit_group => LinuxSyscallOutcome::ProcessExit(args.ebx_i32()),
             X86Sysno::fork => LinuxSyscallOutcome::CloneRequested(self.handle_fork(args.rip)),
+            X86Sysno::vfork => LinuxSyscallOutcome::CloneRequested(self.handle_vfork(args.rip)),
             X86Sysno::clone => {
                 match self.handle_clone(
                     args.ebx,
@@ -493,6 +520,12 @@ impl LinuxSyscallDispatcher {
             X86Sysno::kill => {
                 let outcome =
                     self.dispatch_kill(thread, guest, args.rip, args.ebx_i32(), args.ecx_i32());
+                normalize_x86_rax(guest);
+                outcome
+            }
+            X86Sysno::tkill => {
+                let outcome =
+                    self.dispatch_tkill(thread, guest, args.rip, args.ebx_i32(), args.ecx_i32());
                 normalize_x86_rax(guest);
                 outcome
             }
@@ -588,11 +621,29 @@ impl LinuxSyscallDispatcher {
                 syscall,
                 self.handle_pread64(args.ebx_i32(), args.ecx, args.edx, args.pread_offset())
             ),
+            X86Sysno::pwrite64 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_pwrite64(args.ebx_i32(), args.ecx, args.edx, args.pread_offset())
+            ),
             X86Sysno::ugetrlimit => dispatch_x86_result!(
                 thread,
                 guest,
                 syscall,
                 self.handle_getrlimit32(args.ebx as u32, args.ecx, false)
+            ),
+            X86Sysno::setrlimit => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_setrlimit32(args.ebx as u32, args.ecx)
+            ),
+            X86Sysno::getrusage => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getrusage32(args.ebx_i32(), args.ecx)
             ),
             X86Sysno::open => dispatch_x86_result!(
                 thread,
@@ -615,8 +666,23 @@ impl LinuxSyscallDispatcher {
                 )
             }
             X86Sysno::close => {
-                dispatch_x86_result!(thread, guest, syscall, hostcalls::close(args.ebx_i32()))
+                dispatch_x86_result!(
+                    thread,
+                    guest,
+                    syscall,
+                    crate::internal_fd::close_guest_fd(args.ebx_i32())
+                )
             }
+            X86Sysno::close_range => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                crate::internal_fd::close_guest_range(
+                    args.ebx as u32,
+                    args.ecx as u32,
+                    args.edx as u32
+                )
+            ),
             X86Sysno::dup => {
                 dispatch_x86_result!(thread, guest, syscall, self.handle_dup(args.ebx_i32()))
             }
@@ -625,6 +691,12 @@ impl LinuxSyscallDispatcher {
                 guest,
                 syscall,
                 self.handle_dup2(args.ebx_i32(), args.ecx_i32())
+            ),
+            X86Sysno::dup3 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_dup3(args.ebx_i32(), args.ecx_i32(), args.edx_i32())
             ),
             X86Sysno::pipe => {
                 dispatch_x86_result!(thread, guest, syscall, self.handle_pipe(args.ebx, 0))
@@ -1474,6 +1546,361 @@ impl LinuxSyscallDispatcher {
             X86Sysno::rseq => {
                 dispatch_x86_result!(thread, guest, syscall, Err::<u64, _>(ERRNO_ENOSYS))
             }
+            X86Sysno::fsync => {
+                dispatch_x86_result!(thread, guest, syscall, hostcalls::fsync(args.ebx_i32()))
+            }
+            X86Sysno::sync => dispatch_x86_result!(thread, guest, syscall, hostcalls::sync()),
+            X86Sysno::syncfs => {
+                dispatch_x86_result!(thread, guest, syscall, hostcalls::syncfs(args.ebx_i32()))
+            }
+            X86Sysno::msync => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_msync(args.ebx, args.ecx, args.edx_i32())
+            ),
+            X86Sysno::mlock => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_mlock(args.ebx, args.ecx)
+            ),
+            X86Sysno::munlock => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_munlock(args.ebx, args.ecx)
+            ),
+            X86Sysno::mlockall => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::mlockall(args.ebx_i32())
+            ),
+            X86Sysno::munlockall => {
+                dispatch_x86_result!(thread, guest, syscall, hostcalls::munlockall())
+            }
+            X86Sysno::truncate => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_truncate(args.ebx, compat_long_arg(args.ecx))
+            ),
+            X86Sysno::truncate64 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_truncate(args.ebx, u64_from_i386_pair(args.ecx, args.edx))
+            ),
+            X86Sysno::symlink => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_symlink(args.ebx, args.ecx)
+            ),
+            X86Sysno::fchmod => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_fchmod(args.ebx_i32(), args.ecx)
+            ),
+            X86Sysno::fchdir => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_fchdir(args.ebx_i32())
+            ),
+            X86Sysno::chroot => {
+                dispatch_x86_result!(thread, guest, syscall, self.handle_chroot(args.ebx))
+            }
+            X86Sysno::chown32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_chown(args.ebx, args.ecx, args.edx)
+            ),
+            X86Sysno::fchown32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_fchown(args.ebx_i32(), args.ecx, args.edx)
+            ),
+            X86Sysno::lchown32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_lchown(args.ebx, args.ecx, args.edx)
+            ),
+            X86Sysno::setuid32 => {
+                dispatch_x86_result!(thread, guest, syscall, self.handle_setuid(args.ebx))
+            }
+            X86Sysno::setgid32 => {
+                dispatch_x86_result!(thread, guest, syscall, self.handle_setgid(args.ebx))
+            }
+            X86Sysno::setreuid32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::setreuid(args.ebx as u32, args.ecx as u32)
+            ),
+            X86Sysno::setregid32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::setregid(args.ebx as u32, args.ecx as u32)
+            ),
+            X86Sysno::setresuid32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::setresuid(args.ebx as u32, args.ecx as u32, args.edx as u32)
+            ),
+            X86Sysno::setresgid32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::setresgid(args.ebx as u32, args.ecx as u32, args.edx as u32)
+            ),
+            X86Sysno::setfsuid32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::setfsuid(args.ebx as u32)
+            ),
+            X86Sysno::setfsgid32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                hostcalls::setfsgid(args.ebx as u32)
+            ),
+            X86Sysno::getgroups32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getgroups(args.ebx, args.ecx)
+            ),
+            X86Sysno::setgroups32 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_setgroups(args.ebx, args.ecx)
+            ),
+            X86Sysno::nanosleep => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_nanosleep32(args.ebx, args.ecx)
+            ),
+            X86Sysno::select => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_old_select32(args.ebx)
+            ),
+            X86Sysno::_newselect => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_select32(args.ebx_i32(), args.ecx, args.edx, args.esi, args.edi)
+            ),
+            X86Sysno::rt_sigpending => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_rt_sigpending(args.ebx, args.ecx)
+            ),
+            X86Sysno::rt_sigtimedwait => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_rt_sigtimedwait32(args.ebx, args.ecx, args.edx, args.esi)
+            ),
+            X86Sysno::rt_sigsuspend => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_rt_sigsuspend(args.ebx, args.ecx)
+            ),
+            X86Sysno::setitimer => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_setitimer32(args.ebx_i32(), args.ecx, args.edx)
+            ),
+            X86Sysno::getitimer => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getitimer32(args.ebx_i32(), args.ecx)
+            ),
+            X86Sysno::alarm => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_alarm(args.ebx as u32)
+            ),
+            X86Sysno::times => {
+                dispatch_x86_result!(thread, guest, syscall, self.handle_times32(args.ebx))
+            }
+            X86Sysno::capget => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_capget(args.ebx, args.ecx)
+            ),
+            X86Sysno::capset => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_capset(args.ebx, args.ecx)
+            ),
+            X86Sysno::getcpu => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getcpu(args.ebx, args.ecx, args.edx)
+            ),
+            X86Sysno::sendfile => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_sendfile32(args.ebx_i32(), args.ecx_i32(), args.edx, args.esi)
+            ),
+            X86Sysno::sendfile64 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_sendfile(args.ebx_i32(), args.ecx_i32(), args.edx, args.esi)
+            ),
+            X86Sysno::copy_file_range => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_copy_file_range(
+                    args.ebx_i32(),
+                    args.ecx,
+                    args.edx_i32(),
+                    args.esi,
+                    args.edi,
+                    args.ebp
+                )
+            ),
+            X86Sysno::socket => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_socket(args.ebx_i32(), args.ecx_i32(), args.edx_i32())
+            ),
+            X86Sysno::socketpair => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_socketpair(args.ebx_i32(), args.ecx_i32(), args.edx_i32(), args.esi)
+            ),
+            X86Sysno::bind => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_bind(args.ebx_i32(), args.ecx, args.edx)
+            ),
+            X86Sysno::connect => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_connect(args.ebx_i32(), args.ecx, args.edx)
+            ),
+            X86Sysno::listen => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_listen(args.ebx_i32(), args.ecx_i32())
+            ),
+            X86Sysno::accept4 => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_accept4(args.ebx_i32(), args.ecx, args.edx, args.esi_i32())
+            ),
+            X86Sysno::getsockopt => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getsockopt(
+                    args.ebx_i32(),
+                    args.ecx_i32(),
+                    args.edx_i32(),
+                    args.esi,
+                    args.edi
+                )
+            ),
+            X86Sysno::setsockopt => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_setsockopt(
+                    args.ebx_i32(),
+                    args.ecx_i32(),
+                    args.edx_i32(),
+                    args.esi,
+                    args.edi
+                )
+            ),
+            X86Sysno::getsockname => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getsockname(args.ebx_i32(), args.ecx, args.edx)
+            ),
+            X86Sysno::getpeername => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_getpeername(args.ebx_i32(), args.ecx, args.edx)
+            ),
+            X86Sysno::sendto => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_sendto(
+                    args.ebx_i32(),
+                    args.ecx,
+                    args.edx,
+                    args.esi_i32(),
+                    args.edi,
+                    args.ebp
+                )
+            ),
+            X86Sysno::sendmsg => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_sendmsg32(args.ebx_i32(), args.ecx, args.edx_i32())
+            ),
+            X86Sysno::recvfrom => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_recvfrom(
+                    args.ebx_i32(),
+                    args.ecx,
+                    args.edx,
+                    args.esi_i32(),
+                    args.edi,
+                    args.ebp
+                )
+            ),
+            X86Sysno::recvmsg => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_recvmsg32(args.ebx_i32(), args.ecx, args.edx_i32())
+            ),
+            X86Sysno::shutdown => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_shutdown(args.ebx_i32(), args.ecx_i32())
+            ),
             _ => {
                 write_x86_result(guest, Err::<u64, _>(ERRNO_ENOSYS));
                 LinuxSyscallOutcome::Continue
@@ -2000,7 +2427,7 @@ impl LinuxSyscallDispatcher {
                 _pad: 0,
                 ss_size: 0,
             };
-        } else if new_stack.ss_size < libc::MINSIGSTKSZ as u64 {
+        } else if new_stack.ss_size < crate::abi::GUEST_X86_MINSIGSTKSZ {
             return Err(ERRNO_ENOMEM);
         }
 
@@ -2311,6 +2738,270 @@ impl LinuxSyscallDispatcher {
         write_guest_pod(&self.process, head_addr, &head)?;
         write_guest_pod(&self.process, len_addr, &len)
     }
+
+    fn handle_setrlimit32(&self, resource: u32, new_addr: u64) -> Result<(), i32> {
+        let guest = read_guest_pod::<GuestRlimit32>(&self.process, new_addr)?;
+        let limit = HostRlimit {
+            rlim_cur: if guest.current == u32::MAX {
+                RLIM_INFINITY
+            } else {
+                u64::from(guest.current)
+            },
+            rlim_max: if guest.maximum == u32::MAX {
+                RLIM_INFINITY
+            } else {
+                u64::from(guest.maximum)
+            },
+        };
+        self.process.setrlimit(resource, limit)
+    }
+
+    fn handle_getrusage32(&self, who: i32, usage_addr: u64) -> Result<(), i32> {
+        let mut host = MaybeUninit::<HostRusage>::zeroed();
+        hostcalls::getrusage(who, host.as_mut_ptr())?;
+        let guest = GuestRusage32X86::from_host(unsafe { host.assume_init() });
+        write_guest_pod(&self.process, usage_addr, &guest)
+    }
+
+    fn handle_nanosleep32(&self, request_addr: u64, remain_addr: u64) -> Result<(), i32> {
+        let request = read_guest_pod::<GuestTimespec32>(&self.process, request_addr)?.to_host();
+        let mut remain = HostTimespec::default();
+        match hostcalls::nanosleep(
+            &request,
+            if remain_addr == 0 {
+                ptr::null_mut()
+            } else {
+                &mut remain
+            },
+        ) {
+            Ok(()) => Ok(()),
+            Err(errno) => {
+                if remain_addr != 0 {
+                    let guest_remain = GuestTimespec32::from_host(remain);
+                    write_guest_pod(&self.process, remain_addr, &guest_remain)?;
+                }
+                Err(errno)
+            }
+        }
+    }
+
+    fn handle_old_select32(&self, args_addr: u64) -> Result<i32, i32> {
+        let args = read_guest_pod::<GuestOldSelectArgs32>(&self.process, args_addr)?;
+        self.handle_select32(
+            args.nfds,
+            u64::from(args.readfds),
+            u64::from(args.writefds),
+            u64::from(args.exceptfds),
+            u64::from(args.timeout),
+        )
+    }
+
+    fn handle_select32(
+        &self,
+        nfds: i32,
+        readfds_addr: u64,
+        writefds_addr: u64,
+        exceptfds_addr: u64,
+        timeout_addr: u64,
+    ) -> Result<i32, i32> {
+        let guest_fdset_len = guest_fdset_bytes_len32(nfds)?;
+        let host_fdset_len = host_fdset_bytes_len(nfds)?;
+        let mut readfds = self.read_pselect_fdset(readfds_addr, guest_fdset_len, host_fdset_len)?;
+        let mut writefds =
+            self.read_pselect_fdset(writefds_addr, guest_fdset_len, host_fdset_len)?;
+        let mut exceptfds =
+            self.read_pselect_fdset(exceptfds_addr, guest_fdset_len, host_fdset_len)?;
+        let mut timeout = if timeout_addr == 0 {
+            None
+        } else {
+            let tv = read_guest_pod::<GuestTimeval32X86>(&self.process, timeout_addr)?;
+            if tv.tv_sec < 0 || tv.tv_usec < 0 {
+                return Err(ERRNO_EINVAL);
+            }
+            let extra_sec = i64::from(tv.tv_usec / 1_000_000);
+            let rem_usec = i64::from(tv.tv_usec % 1_000_000);
+            Some(HostTimespec {
+                tv_sec: i64::from(tv.tv_sec).saturating_add(extra_sec),
+                tv_nsec: rem_usec * 1_000,
+            })
+        };
+
+        let result = hostcalls::pselect6(
+            nfds,
+            readfds
+                .as_mut()
+                .map_or(ptr::null_mut(), |value| value.as_mut_ptr().cast()),
+            writefds
+                .as_mut()
+                .map_or(ptr::null_mut(), |value| value.as_mut_ptr().cast()),
+            exceptfds
+                .as_mut()
+                .map_or(ptr::null_mut(), |value| value.as_mut_ptr().cast()),
+            timeout
+                .as_mut()
+                .map_or(ptr::null_mut(), |value| value as *mut HostTimespec),
+            ptr::null(),
+        );
+
+        if result.is_ok() {
+            if let Some(buffer) = &readfds {
+                self.write_pselect_fdset(readfds_addr, buffer, guest_fdset_len)?;
+            }
+            if let Some(buffer) = &writefds {
+                self.write_pselect_fdset(writefds_addr, buffer, guest_fdset_len)?;
+            }
+            if let Some(buffer) = &exceptfds {
+                self.write_pselect_fdset(exceptfds_addr, buffer, guest_fdset_len)?;
+            }
+        }
+        if let Some(remaining) = timeout {
+            if result.is_ok() || result == Err(abi::EINTR) {
+                write_guest_pod(
+                    &self.process,
+                    timeout_addr,
+                    &GuestTimeval32X86 {
+                        tv_sec: clamp_i64_to_i32(remaining.tv_sec),
+                        tv_usec: (remaining.tv_nsec / 1_000) as i32,
+                    },
+                )?;
+            }
+        }
+        result
+    }
+
+    fn handle_rt_sigtimedwait32(
+        &self,
+        set_addr: u64,
+        info_addr: u64,
+        timeout_addr: u64,
+        sigset_size: u64,
+    ) -> Result<i32, i32> {
+        if sigset_size as usize != GUEST_SIGSET_SIZE_X86 {
+            return Err(ERRNO_EINVAL);
+        }
+        if set_addr == 0 {
+            return Err(ERRNO_EFAULT);
+        }
+
+        let set = read_guest_pod::<u64>(&self.process, set_addr)?;
+        let timeout = if timeout_addr == 0 {
+            None
+        } else {
+            Some(read_guest_pod::<GuestTimespec32>(&self.process, timeout_addr)?.to_host())
+        };
+        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+        let signo = hostcalls::rt_sigtimedwait(
+            &set as *const u64,
+            if info_addr == 0 {
+                ptr::null_mut()
+            } else {
+                info.as_mut_ptr()
+            },
+            timeout
+                .as_ref()
+                .map_or(ptr::null(), |value| value as *const HostTimespec),
+            GUEST_SIGSET_SIZE_X86,
+        )?;
+        if info_addr != 0 {
+            let host_info = unsafe { info.as_ptr().cast::<GuestSigInfo>().read() };
+            let guest_info = GuestX86SigInfo::from(host_info);
+            write_guest_pod(&self.process, info_addr, &guest_info)?;
+        }
+        Ok(signo)
+    }
+
+    fn handle_setitimer32(&self, which: i32, new_addr: u64, old_addr: u64) -> Result<(), i32> {
+        let new_value = if new_addr == 0 {
+            None
+        } else {
+            let g = read_guest_pod::<GuestItimerval32X86>(&self.process, new_addr)?;
+            Some(crate::abi::HostItimerval {
+                it_interval: crate::abi::HostTimeval {
+                    tv_sec: i64::from(g.it_interval.tv_sec),
+                    tv_usec: i64::from(g.it_interval.tv_usec),
+                },
+                it_value: crate::abi::HostTimeval {
+                    tv_sec: i64::from(g.it_value.tv_sec),
+                    tv_usec: i64::from(g.it_value.tv_usec),
+                },
+            })
+        };
+        let mut old_value = (old_addr != 0).then_some(crate::abi::HostItimerval::default());
+        hostcalls::setitimer(which, new_value.as_ref(), old_value.as_mut())?;
+        if let Some(ref value) = new_value {
+            if value.it_value.tv_sec != 0 || value.it_value.tv_usec != 0 {
+                self.note_cache_all();
+            }
+        }
+        if let Some(old) = old_value {
+            let guest_old = GuestItimerval32X86 {
+                it_interval: GuestTimeval32X86 {
+                    tv_sec: clamp_i64_to_i32(old.it_interval.tv_sec),
+                    tv_usec: clamp_i64_to_i32(old.it_interval.tv_usec),
+                },
+                it_value: GuestTimeval32X86 {
+                    tv_sec: clamp_i64_to_i32(old.it_value.tv_sec),
+                    tv_usec: clamp_i64_to_i32(old.it_value.tv_usec),
+                },
+            };
+            write_guest_pod(&self.process, old_addr, &guest_old)?;
+        }
+        Ok(())
+    }
+
+    fn handle_getitimer32(&self, which: i32, old_addr: u64) -> Result<(), i32> {
+        let mut old = crate::abi::HostItimerval::default();
+        hostcalls::getitimer(which, &mut old)?;
+        let guest_old = GuestItimerval32X86 {
+            it_interval: GuestTimeval32X86 {
+                tv_sec: clamp_i64_to_i32(old.it_interval.tv_sec),
+                tv_usec: clamp_i64_to_i32(old.it_interval.tv_usec),
+            },
+            it_value: GuestTimeval32X86 {
+                tv_sec: clamp_i64_to_i32(old.it_value.tv_sec),
+                tv_usec: clamp_i64_to_i32(old.it_value.tv_usec),
+            },
+        };
+        write_guest_pod(&self.process, old_addr, &guest_old)
+    }
+
+    fn handle_times32(&self, guest_addr: u64) -> Result<i32, i32> {
+        let mut tms = MaybeUninit::<HostTms>::zeroed();
+        let ticks = hostcalls::times(if guest_addr == 0 {
+            ptr::null_mut()
+        } else {
+            tms.as_mut_ptr()
+        })?;
+        if guest_addr != 0 {
+            let host = unsafe { tms.assume_init() };
+            let guest_tms = GuestTms32 {
+                tms_utime: host_long_to_i386(host.tms_utime),
+                tms_stime: host_long_to_i386(host.tms_stime),
+                tms_cutime: host_long_to_i386(host.tms_cutime),
+                tms_cstime: host_long_to_i386(host.tms_cstime),
+            };
+            write_guest_pod(&self.process, guest_addr, &guest_tms)?;
+        }
+        Ok(host_long_to_i386(ticks))
+    }
+
+    fn handle_sendfile32(
+        &self,
+        out_fd: i32,
+        in_fd: i32,
+        offset_addr: u64,
+        count: u64,
+    ) -> Result<usize, i32> {
+        let count = guest_len_usize(count)?;
+        if offset_addr == 0 {
+            return hostcalls::sendfile(out_fd, in_fd, ptr::null_mut(), count);
+        }
+        let mut offset = i64::from(read_guest_pod::<i32>(&self.process, offset_addr)?);
+        let written = hostcalls::sendfile(out_fd, in_fd, &mut offset as *mut i64, count)?;
+        let updated = i32::try_from(offset).map_err(|_| abi::EOVERFLOW)?;
+        write_guest_pod(&self.process, offset_addr, &updated)?;
+        Ok(written)
+    }
 }
 
 fn finish_x86_result<T: GuestSyscallValue>(
@@ -2358,3 +3049,33 @@ const _: () = assert!(core::mem::size_of::<GuestStatfs64X86>() == 84);
 const _: () = assert!(core::mem::size_of::<GuestTimespec32>() == 8);
 const _: () = assert!(core::mem::size_of::<GuestSigAction32>() == 20);
 const _: () = assert!(core::mem::size_of::<crate::tls32::UserDesc>() == 16);
+
+#[cfg(test)]
+mod x86_syscall_table_tests {
+    use super::*;
+
+    #[test]
+    fn common_i386_syscalls_are_mapped_in_dispatch_table() {
+        let required: &[u64] = &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 24, 26, 27, 33, 36, 37,
+            38, 39, 40, 41, 42, 43, 45, 47, 49, 50, 54, 57, 60, 61, 63, 64, 65, 66, 75, 76, 77, 82,
+            83, 85, 90, 91, 92, 93, 94, 97, 102, 104, 105, 114, 116, 117, 118, 119, 120, 122, 123,
+            125, 126, 132, 133, 136, 140, 141, 142, 143, 144, 145, 146, 147, 148, 150, 151, 152,
+            153, 155, 156, 157, 158, 159, 160, 162, 163, 168, 172, 173, 174, 175, 176, 177, 179,
+            180, 181, 183, 184, 185, 186, 187, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,
+            200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216,
+            219, 220, 221, 224, 238, 239, 240, 241, 242, 243, 244, 250, 252, 254, 255, 256, 258,
+            265, 266, 267, 268, 269, 270, 272, 284, 291, 292, 293, 295, 296, 297, 298, 299, 300,
+            301, 302, 303, 304, 305, 306, 307, 308, 309, 311, 312, 318, 319, 320, 322, 323, 324,
+            325, 326, 328, 329, 330, 331, 332, 333, 334, 340, 344, 355, 356, 359, 360, 361, 362,
+            363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 377, 378, 379, 383, 403, 406,
+            422, 435, 436, 439,
+        ];
+        for &nr in required {
+            assert!(
+                X86Sysno::from_nr(nr).is_some(),
+                "i386 syscall {nr} missing from X86Sysno"
+            );
+        }
+    }
+}

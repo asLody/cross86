@@ -1085,9 +1085,10 @@ impl FlagState {
         block.invalidate_flags(source, FlagMask::AF)?;
 
         let carry_bit = match shift {
-            aarch64_ir::ShiftType::Lsl if u32::from(count) < bits => Some(bits - u32::from(count)),
+            aarch64_ir::ShiftType::Lsl if u32::from(count) <= bits => Some(bits - u32::from(count)),
             aarch64_ir::ShiftType::Lsl => None,
-            aarch64_ir::ShiftType::Lsr | aarch64_ir::ShiftType::Asr => Some(u32::from(count) - 1),
+            aarch64_ir::ShiftType::Lsr => Some(u32::from(count) - 1),
+            aarch64_ir::ShiftType::Asr => Some((u32::from(count) - 1).min(bits - 1)),
             aarch64_ir::ShiftType::Ror => {
                 unreachable!("scalar shift flags do not accept rotate")
             }

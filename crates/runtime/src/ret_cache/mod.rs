@@ -18,7 +18,7 @@ const _: () = {
     assert!(RET_CACHE_GUEST_SHIFT <= RET_CACHE_BUCKET_SHIFT);
     // Native entries carry their tags in the low bits of a 4-byte aligned
     // ARM64EC address.
-    assert!((RET_CACHE_NATIVE_TARGET_TAG | RET_CACHE_NATIVE_EXIT_TAG) < 4);
+    assert!(RET_CACHE_NATIVE_TARGET_TAG < 4 && RET_CACHE_NATIVE_EXIT_TAG < 4);
 };
 
 #[derive(Copy, Clone, Default)]

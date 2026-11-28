@@ -88,11 +88,15 @@ pub const IPC_RMID: i32 = 0;
 pub const IPC_SET: i32 = 1;
 pub const IPC_STAT: i32 = 2;
 pub const IPC_INFO: i32 = 3;
+pub const IPC_64: i32 = 0x100;
 pub const SHM_LOCK: i32 = 11;
 pub const SHM_UNLOCK: i32 = 12;
 pub const SHM_STAT: i32 = 13;
 pub const SHM_INFO: i32 = 14;
 pub const SHM_STAT_ANY: i32 = 15;
+pub const SEM_STAT: i32 = 18;
+pub const SEM_STAT_ANY: i32 = 20;
+pub const GUEST_X86_MINSIGSTKSZ: u64 = 2_048;
 
 pub const EIO: i32 = 5;
 pub const EBADF: i32 = 9;
@@ -135,6 +139,58 @@ pub type HostUtsname = libc::utsname;
 pub type GuestStatfs = libc::statfs;
 pub type GuestShmidDs = libc::shmid_ds;
 pub type GuestSchedParam = libc::sched_param;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostSemid64Ds {
+    pub sem_perm: libc::ipc_perm,
+    pub sem_otime: i64,
+    pub sem_ctime: i64,
+    pub sem_nsems: u64,
+    pub __unused3: u64,
+    pub __unused4: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestSemid64Ds {
+    pub sem_perm: libc::ipc_perm,
+    pub sem_otime: i64,
+    pub __unused1: u64,
+    pub sem_ctime: i64,
+    pub __unused2: u64,
+    pub sem_nsems: u64,
+    pub __unused3: u64,
+    pub __unused4: u64,
+}
+
+impl GuestSemid64Ds {
+    #[must_use]
+    pub fn from_host(host: HostSemid64Ds) -> Self {
+        Self {
+            sem_perm: host.sem_perm,
+            sem_otime: host.sem_otime,
+            __unused1: 0,
+            sem_ctime: host.sem_ctime,
+            __unused2: 0,
+            sem_nsems: host.sem_nsems,
+            __unused3: host.__unused3,
+            __unused4: host.__unused4,
+        }
+    }
+
+    #[must_use]
+    pub fn to_host(self) -> HostSemid64Ds {
+        HostSemid64Ds {
+            sem_perm: self.sem_perm,
+            sem_otime: self.sem_otime,
+            sem_ctime: self.sem_ctime,
+            sem_nsems: self.sem_nsems,
+            __unused3: self.__unused3,
+            __unused4: self.__unused4,
+        }
+    }
+}
 
 pub const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
@@ -1010,3 +1066,5 @@ const _: () = assert!(size_of::<GuestStat>() == 144);
 const _: () = assert!(size_of::<GuestUtsname>() == 390);
 const _: () = assert!(size_of::<LinuxTermios>() == 60);
 const _: () = assert!(size_of::<LinuxWinsize>() == 8);
+const _: () = assert!(size_of::<HostSemid64Ds>() == 88);
+const _: () = assert!(size_of::<GuestSemid64Ds>() == 104);

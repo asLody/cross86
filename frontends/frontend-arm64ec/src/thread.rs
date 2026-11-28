@@ -792,10 +792,10 @@ fn record_slow_entry(target: u64, rsp: u64) {
     let count = telemetry
         .dispatch_slow_entries
         .fetch_add(1, Ordering::Relaxed);
-    // Read only bytes on the target's own page, which is mapped.
-    let return_site = target & 0xfff >= 6 && {
-        let bytes = unsafe { core::ptr::read_unaligned((target - 6) as *const [u8; 6]) };
-        follows_call(&bytes)
+    let return_site = target >= 6 && {
+        let mut bytes = [0_u8; 6];
+        crate::memory::read_process_memory(target - 6, &mut bytes).is_ok()
+            && follows_call(&bytes)
     };
     if return_site {
         telemetry
@@ -807,7 +807,12 @@ fn record_slow_entry(target: u64, rsp: u64) {
             .fetch_add(1, Ordering::Relaxed);
     }
     if count % 4096 == 0 {
-        let stack_top = unsafe { core::ptr::read_unaligned(rsp as *const u64) };
+        let mut stack_bytes = [0_u8; 8];
+        let stack_top = if crate::memory::read_process_memory(rsp, &mut stack_bytes).is_ok() {
+            u64::from_le_bytes(stack_bytes)
+        } else {
+            0
+        };
         crate::perf_map::log_transfer_event(
             b"slow_entry",
             &[target, stack_top, u64::from(return_site)],

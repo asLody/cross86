@@ -9,9 +9,7 @@ on:
   issues:
     types: [ opened, closed, reopened ]
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
 
 env:
   FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -31,6 +29,10 @@ jobs:
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           REPO_URL="https://github.com/$GITHUB_REPOSITORY"
 
+          escape_md() {
+            printf '%s' "$1" | jq -Rr 'gsub("<"; "&lt;") | gsub(">"; "&gt;")'
+          }
+
           case "$EVENT_NAME" in
             push)
               commitCount=$(jq -r '.size // (.commits | length)' "$GITHUB_EVENT_PATH")
@@ -42,15 +44,18 @@ jobs:
               actionUrl=$(jq -r '.compare // empty' "$GITHUB_EVENT_PATH")
 
               commitSummary=$(jq -c --arg repo "$GITHUB_REPOSITORY" '
+                def escape_md:
+                  gsub("<"; "&lt;") | gsub(">"; "&gt;");
                 def display_units:
                   explode | map(if . > 127 then 2 else 1 end) | add // 0;
                 def subject:
                   (.message // "Untitled commit")
                   | split("\n")[0]
                   | gsub("[\r\t]"; " ")
+                  | escape_md
                   | if length > 180 then .[0:177] + "..." else . end;
                 def author:
-                  (.author.name // "Unknown author") | gsub("[\r\n\t]"; " ");
+                  (.author.name // "Unknown author") | gsub("[\r\n\t]"; " ") | escape_md;
                 def line:
                   "[" + (.id[0:7]) + "](https://github.com/" + $repo + "/commit/" + .id + ")  "
                   + subject + " · " + author;
@@ -83,26 +88,44 @@ jobs:
 
             pull_request)
               action=$(jq -r '.action' "$GITHUB_EVENT_PATH")
+              merged=$(jq -r '.pull_request.merged // false' "$GITHUB_EVENT_PATH")
+              mergedBy=$(jq -r '.pull_request.merged_by.login // empty' "$GITHUB_EVENT_PATH")
               number=$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")
-              title=$(jq -r '.pull_request.title' "$GITHUB_EVENT_PATH")
-              user=$(jq -r '.pull_request.user.login' "$GITHUB_EVENT_PATH")
+              title=$(escape_md "$(jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH")")
+              user=$(escape_md "$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")")
+              mergedBy=$(escape_md "$mergedBy")
               headRef=$(jq -r '.pull_request.head.ref' "$GITHUB_EVENT_PATH")
               baseRef=$(jq -r '.pull_request.base.ref' "$GITHUB_EVENT_PATH")
               actionUrl=$(jq -r '.pull_request.html_url' "$GITHUB_EVENT_PATH")
 
-              messageTitle="Pull request $action"
+              if [ "$action" = "closed" ] && [ "$merged" = "true" ]; then
+                messageTitle="Pull request merged"
+                messageTheme="purple"
+                if [ -n "$mergedBy" ]; then
+                  prFooter="Opened by $user · Merged by $mergedBy"
+                else
+                  prFooter="Merged by $user"
+                fi
+              elif [ "$action" = "closed" ]; then
+                messageTitle="Pull request closed"
+                messageTheme="grey"
+                prFooter="Opened by $user"
+              else
+                messageTitle="Pull request $action"
+                messageTheme="turquoise"
+                prFooter="Opened by $user"
+              fi
               messageSubTitle="$REPO_NAME · $headRef → $baseRef"
-              message=$(printf '[#%s](%s)  %s\n\nOpened by %s' \
-                "$number" "$actionUrl" "$title" "$user")
-              messageTheme="turquoise"
+              message=$(printf '[#%s](%s)  %s\n\n%s' \
+                "$number" "$actionUrl" "$title" "$prFooter")
               actionText="View pull request"
               ;;
 
             issues)
               action=$(jq -r '.action' "$GITHUB_EVENT_PATH")
               number=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
-              title=$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")
-              user=$(jq -r '.issue.user.login' "$GITHUB_EVENT_PATH")
+              title=$(escape_md "$(jq -r '.issue.title // ""' "$GITHUB_EVENT_PATH")")
+              user=$(escape_md "$(jq -r '.issue.user.login // ""' "$GITHUB_EVENT_PATH")")
               actionUrl=$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")
 
               messageTitle="Issue $action"

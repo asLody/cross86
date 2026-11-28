@@ -8,7 +8,7 @@ use runtime::context::{Gpr, GuestContext, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DI
 
 use crate::{
     LinuxCloneRequest, LinuxProcess, abi::GuestX64Stack, hostcalls,
-    seccomp::SeccompThreadStateHandle,
+    seccomp::SeccompThreadStateHandle, signal::SavedSignalFrame,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -47,6 +47,8 @@ pub struct LinuxThread {
     gdt_entries: BTreeMap<usize, u64>,
     ldt_entries: Vec<u64>,
     seccomp: SeccompThreadStateHandle,
+    signal_frames: Vec<SavedSignalFrame>,
+    next_signal_cookie: u64,
 }
 
 impl LinuxThread {
@@ -168,6 +170,32 @@ impl LinuxThread {
 
     pub fn set_guest_signal_stack_active(&mut self, active: bool) {
         self.guest_signal_stack_active = active;
+    }
+
+    pub(crate) fn push_signal_frame(&mut self, mut frame: SavedSignalFrame) -> u64 {
+        self.next_signal_cookie = self.next_signal_cookie.wrapping_add(1);
+        if self.next_signal_cookie == 0 {
+            self.next_signal_cookie = 1;
+        }
+        let cookie = self.next_signal_cookie ^ 0x51a7_9e37_79b9_7f4a;
+        let cookie = if cookie == 0 { 1 } else { cookie };
+        frame.cookie = cookie;
+        if self.signal_frames.len() >= 256 {
+            self.signal_frames.remove(0);
+        }
+        self.signal_frames.push(frame);
+        cookie
+    }
+
+    pub(crate) fn take_signal_frame(&mut self, cookie: u64) -> Option<SavedSignalFrame> {
+        if cookie == 0 {
+            return None;
+        }
+        let index = self
+            .signal_frames
+            .iter()
+            .rposition(|frame| frame.cookie == cookie)?;
+        Some(self.signal_frames.remove(index))
     }
 
     #[must_use]
@@ -339,6 +367,9 @@ impl LinuxThread {
                 ss_size: 0,
             };
             cloned.guest_signal_stack_active = false;
+        }
+        if request.is_thread() {
+            cloned.signal_frames.clear();
         }
         cloned
     }

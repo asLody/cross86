@@ -266,7 +266,7 @@ impl LowerCtx<'_, '_, '_> {
     }
 
     pub(super) fn carry_invert(&mut self) -> Result<(), CompileError> {
-        emit_carry_invert(self.emitter)
+        emit_carry_invert(self.emitter, &mut self.scratch)
     }
 
     pub(super) fn rmif_nzcv(&mut self, value: ValueId) -> Result<(), CompileError> {
@@ -405,20 +405,22 @@ impl LowerCtx<'_, '_, '_> {
     }
 }
 
-pub(super) fn emit_carry_invert(emitter: &mut Emitter<'_, '_>) -> Result<(), CompileError> {
+pub(super) fn emit_carry_invert(
+    emitter: &mut Emitter<'_, '_>,
+    scratch: &mut Scratch,
+) -> Result<(), CompileError> {
     if emitter.config.features.contains(Aarch64Features::FLAGM) {
         emitter.writer.emit_word(enc::cfinv())?;
         return Ok(());
     }
-    let mut scratch = emitter.config.gprs.scratch;
-    let nzcv = scratch
-        .take_first()
-        .ok_or_else(CompileError::insufficient_scratch)?;
+    let checkpoint = scratch.checkpoint();
+    let nzcv = scratch.take()?;
     jit!(&mut emitter.writer;
         mrs X(nzcv.index()), S3_3_C4_C2_0;
         eor X(nzcv.index()), X(nzcv.index()), #(1_i64 << 29);
         msr S3_3_C4_C2_0, X(nzcv.index())
     )?;
+    scratch.restore(checkpoint);
     Ok(())
 }
 

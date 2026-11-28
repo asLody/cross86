@@ -2,7 +2,8 @@
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${1:-$repo_root/target/aarch64-unknown-linux-gnu/release/loader-linux}"
+source "$repo_root/scripts/lib-loader.sh"
+loader="$(resolve_cross86_loader "$repo_root" "${1:-}")"
 timeout_seconds="${CROSS86_COMPAT_TIMEOUT:-60}"
 run_dir="$(mktemp -d /tmp/cross86-linux-compat.XXXXXX)"
 passed=0
@@ -12,7 +13,9 @@ skipped=0
 cleanup() {
     rm -rf "$run_dir"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 [[ -x "$loader" ]] || { echo "loader is not executable: $loader" >&2; exit 2; }
 

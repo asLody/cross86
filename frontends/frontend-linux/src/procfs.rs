@@ -56,6 +56,9 @@ pub(crate) fn open_special_file(
     }
     if let Some(fd_bytes) = raw_path.strip_prefix(PROC_SELF_FDINFO_PREFIX) {
         let fd = parse_decimal_i32(fd_bytes)?;
+        if crate::internal_fd::is_internal(fd) {
+            return Some(Err(abi::ENOENT));
+        }
         return Some(build_proc_self_fdinfo(fd).and_then(|bytes| {
             open_synthetic_file(c"cross86-proc-self-fdinfo", &bytes, guest_flags)
         }));

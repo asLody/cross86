@@ -102,7 +102,7 @@ impl LowerCtx<'_, '_, '_> {
             } else {
                 self.rmif_register(input, carry_control)?;
                 if control.inverted_carry() {
-                    super::emit_carry_invert(self.emitter)?;
+                    super::emit_carry_invert(self.emitter, &mut self.scratch)?;
                 }
             }
         } else {

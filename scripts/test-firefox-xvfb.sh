@@ -2,7 +2,8 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${1:-$repo_root/target/aarch64-unknown-linux-gnu/release/loader-linux}"
+source "$repo_root/scripts/lib-loader.sh"
+loader="$(resolve_cross86_loader "$repo_root" "${1:-}")"
 firefox="${CROSS86_FIREFOX_BIN:-/usr/lib/firefox/firefox}"
 display="${CROSS86_FIREFOX_DISPLAY:-:177}"
 timeout_seconds="${CROSS86_FIREFOX_TIMEOUT:-30}"
@@ -27,7 +28,9 @@ cleanup() {
     fi
     rm -rf "$profile"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 for command in Xvfb xwininfo setsid; do
     command -v "$command" >/dev/null ||

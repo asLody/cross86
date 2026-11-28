@@ -56,16 +56,33 @@ pub(super) trait PathSyscalls {
     fn handle_restricted_uts_write(&self) -> Result<(), i32>;
 }
 
+fn read_filtered_getdents64(fd: i32, buffer: &mut [u8]) -> Result<usize, i32> {
+    if crate::internal_fd::is_internal(fd) {
+        return Err(ERRNO_EBADF);
+    }
+    let filter_internal = crate::internal_fd::is_proc_self_fd_dir(fd);
+    loop {
+        let count = hostcalls::getdents64(fd, buffer)?;
+        if count == 0 || !filter_internal {
+            return Ok(count);
+        }
+        let filtered = crate::internal_fd::filter_proc_fd_dirents64(buffer, count);
+        if filtered > 0 {
+            return Ok(filtered);
+        }
+    }
+}
+
 impl PathSyscalls for LinuxSyscallDispatcher {
     fn handle_getdents64(&self, fd: i32, guest_addr: u64, guest_len: u64) -> Result<usize, i32> {
         self.fill_guest_output_prefix_buffer(guest_addr, guest_len, |buffer| {
-            hostcalls::getdents64(fd, buffer)
+            read_filtered_getdents64(fd, buffer)
         })
     }
 
     fn handle_getdents(&self, fd: i32, guest_addr: u64, guest_len: u64) -> Result<usize, i32> {
         self.fill_guest_output_prefix_buffer(guest_addr, guest_len, |buffer| {
-            let count = hostcalls::getdents64(fd, buffer)?;
+            let count = read_filtered_getdents64(fd, buffer)?;
             rewrite_linux_dirents(&mut buffer[..count])?;
             Ok(count)
         })
@@ -73,7 +90,7 @@ impl PathSyscalls for LinuxSyscallDispatcher {
 
     fn handle_getdents32(&self, fd: i32, guest_addr: u64, guest_len: u64) -> Result<usize, i32> {
         self.fill_guest_output_prefix_buffer(guest_addr, guest_len, |buffer| {
-            let count = hostcalls::getdents64(fd, buffer)?;
+            let count = read_filtered_getdents64(fd, buffer)?;
             rewrite_linux_dirents32(buffer, count)
         })
     }

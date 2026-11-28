@@ -270,7 +270,9 @@ impl ExceptionTable {
                 .resolve(layout, kind, &self.platform, machine);
         }
         if kind == HostFaultKind::Alignment
-            && let Some(action) = self.lazy_tso.resolve_alignment(host_pc, &self.platform)
+            && let Some(action) =
+                self.lazy_tso
+                    .resolve_alignment(host_pc, &self.platform, machine)
         {
             return action;
         }

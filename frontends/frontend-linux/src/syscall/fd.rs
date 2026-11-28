@@ -22,18 +22,24 @@ impl FdSyscalls for LinuxSyscallDispatcher {
     }
 
     fn handle_dup(&self, fd: i32) -> Result<i32, i32> {
+        if crate::internal_fd::is_internal(fd) {
+            return Err(ERRNO_EBADF);
+        }
         hostcalls::fcntl(fd, X64_F_DUPFD, 0)
     }
 
     fn handle_dup2(&self, oldfd: i32, newfd: i32) -> Result<i32, i32> {
-        hostcalls::dup2(oldfd, newfd)
+        crate::internal_fd::dup2_guest(oldfd, newfd)
     }
 
     fn handle_dup3(&self, oldfd: i32, newfd: i32, flags: i32) -> Result<i32, i32> {
-        hostcalls::dup3(oldfd, newfd, remap_open_flags_from_x86_64(flags))
+        crate::internal_fd::dup3_guest(oldfd, newfd, remap_open_flags_from_x86_64(flags))
     }
 
     fn handle_fcntl(&self, fd: i32, cmd: u64, arg: u64) -> Result<i32, i32> {
+        if crate::internal_fd::is_internal(fd) {
+            return Err(ERRNO_EBADF);
+        }
         let cmd = i32::try_from(cmd).map_err(|_| ERRNO_EINVAL)?;
         let arg_i32 = arg as i32;
         match cmd {
@@ -50,12 +56,25 @@ impl FdSyscalls for LinuxSyscallDispatcher {
                     hostcalls::fcntl(fd, cmd, lock as usize)
                 })
             }
-            X64_F_ADD_SEALS | X64_F_GET_SEALS => hostcalls::fcntl(fd, cmd, arg as usize),
-            _ => Err(ERRNO_EINVAL),
+            X64_F_SETOWN_EX => {
+                self.with_guest_optional_inout_pod::<GuestFOwnerEx, _, _>(arg, |owner| {
+                    hostcalls::fcntl(fd, cmd, owner as usize)
+                })
+            }
+            X64_F_GETOWN_EX => self.with_guest_out_pod::<GuestFOwnerEx, _, _>(arg, |owner| {
+                hostcalls::fcntl(fd, cmd, owner as usize)
+            }),
+            X64_F_SETOWN | X64_F_GETOWN | X64_F_SETSIG | X64_F_GETSIG | X64_F_SETLEASE
+            | X64_F_GETLEASE | X64_F_NOTIFY | X64_F_SETPIPE_SZ | X64_F_GETPIPE_SZ
+            | X64_F_ADD_SEALS | X64_F_GET_SEALS => hostcalls::fcntl(fd, cmd, arg as usize),
+            _ => hostcalls::fcntl(fd, cmd, arg as usize),
         }
     }
 
     fn handle_flock(&self, fd: i32, operation: i32) -> Result<(), i32> {
+        if crate::internal_fd::is_internal(fd) {
+            return Err(ERRNO_EBADF);
+        }
         hostcalls::flock(fd, operation)
     }
 

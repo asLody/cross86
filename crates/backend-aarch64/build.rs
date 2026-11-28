@@ -256,6 +256,9 @@ fn write_generated_file(path: PathBuf, content: String) {
             return;
         }
     }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
 
     fs::write(&path, content)
         .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));

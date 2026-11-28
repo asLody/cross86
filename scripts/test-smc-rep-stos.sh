@@ -2,9 +2,17 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${CROSS86_LOADER:-$repo_root/target/release/loader-linux}"
+source "$repo_root/scripts/lib-loader.sh"
+loader="$(resolve_cross86_loader "$repo_root")"
 source_file="$repo_root/scripts/guests/smc-rep-stos.c"
-guest="${TMPDIR:-/tmp}/cross86-smc-rep-stos-x86_64"
+guest="$(mktemp "${TMPDIR:-/tmp}/cross86-smc-rep-stos-x86_64.XXXXXX")"
+
+cleanup() {
+  rm -f "$guest"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 if [[ ! -x "$loader" ]]; then
   echo "loader not executable: $loader" >&2

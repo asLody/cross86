@@ -76,7 +76,8 @@ pub(crate) fn new(
     let map_fd = if map {
         let path = perf_map_path();
         let _ = hostcalls::unlinkat(crate::abi::AT_FDCWD, &path, 0);
-        hostcalls::open(&path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600).ok()
+        let raw_fd = hostcalls::open(&path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600).ok();
+        raw_fd.and_then(|fd| crate::internal_fd::adopt(fd, true).ok())
     } else {
         None
     };
@@ -611,7 +612,8 @@ fn open_trace(prefix: &[u8]) -> Option<i32> {
     path.extend_from_slice(format!(".{}", hostcalls::getpid()).as_bytes());
     let path = CString::new(path).ok()?;
     let _ = hostcalls::unlinkat(crate::abi::AT_FDCWD, &path, 0);
-    hostcalls::open(&path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600).ok()
+    let raw_fd = hostcalls::open(&path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600).ok()?;
+    crate::internal_fd::adopt(raw_fd, true).ok()
 }
 
 const O_WRONLY: i32 = 0o1;
@@ -625,10 +627,10 @@ impl Drop for CompilerObserver {
             self.write_stats();
         }
         if let Some(fd) = self.map_fd {
-            hostcalls::close_quietly(fd);
+            crate::internal_fd::close_internal(fd);
         }
         if let Some(fd) = self.trace_fd {
-            hostcalls::close_quietly(fd);
+            crate::internal_fd::close_internal(fd);
         }
     }
 }

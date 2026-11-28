@@ -2,11 +2,19 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${CROSS86_LOADER:-$repo_root/target/release/loader-linux}"
+source "$repo_root/scripts/lib-loader.sh"
+loader="$(resolve_cross86_loader "$repo_root")"
 source_file="$repo_root/scripts/guests/async-signal-boundary.c"
 avx_source="$repo_root/scripts/guests/async-signal-avx.S"
-output="${TMPDIR:-/tmp}/cross86-async-signal-boundary-x86_64"
+output="$(mktemp "${TMPDIR:-/tmp}/cross86-async-signal-boundary-x86_64.XXXXXX")"
 runs="${CROSS86_SIGNAL_TEST_RUNS:-10}"
+
+cleanup() {
+  rm -f "$output"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 if [[ ! -x "$loader" ]]; then
   echo "loader not executable: $loader" >&2

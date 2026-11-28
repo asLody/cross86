@@ -2,7 +2,8 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${CROSS86_LOADER:-$repo_root/target/release/loader-linux}"
+source "$repo_root/scripts/lib-loader.sh"
+loader="$(resolve_cross86_loader "$repo_root")"
 guest="${CROSS86_TSO_GUEST:-$repo_root/target/tso-guests/tso-ordering-x86_64}"
 source_file="$repo_root/scripts/guests/tso-ordering.c"
 mode="${1:-Relaxed}"

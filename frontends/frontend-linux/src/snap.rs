@@ -15,8 +15,6 @@ const TRACE_MAGIC: u64 = 0x4352_4f53_5338_3654;
 const TRACE_VERSION: u32 = 3;
 const TRACE_SLOT_COUNT: usize = 64;
 const TRACE_MAP_BYTES: usize = 64 * 1024;
-const TRACE_MIN_INTERNAL_FD: usize = 1024;
-const HOST_F_DUPFD: i32 = 0;
 
 const STOP_NONE: u32 = 0;
 const STOP_SIGNAL: u32 = 1;
@@ -132,24 +130,33 @@ unsafe impl Sync for TraceShared {}
 impl Drop for TraceShared {
     fn drop(&mut self) {
         let _ = hostcalls::munmap(self.table.as_ptr().cast(), self.len);
-        hostcalls::close_quietly(self.fd);
+        crate::internal_fd::close_internal(self.fd);
     }
 }
 
 pub(crate) fn install_env(invocation: &mut LinuxInvocation) -> Option<Arc<TraceShared>> {
     if let Some(fd) = trace_fd_from_env(invocation.envp()) {
         let fd = elevate_trace_fd(fd)?;
-        return unsafe { TraceShared::attach(fd) }.map(Arc::new);
+        match unsafe { TraceShared::attach(fd) } {
+            Some(shared) => return Some(Arc::new(shared)),
+            None => {
+                crate::internal_fd::close_internal(fd);
+                return None;
+            }
+        }
     }
 
     let fd = elevate_trace_fd(hostcalls::memfd_create(c"cross86-trace", 0).ok()?)?;
     let len = size_of::<TraceTable>();
     if hostcalls::ftruncate(fd, len as i64).is_err() {
-        hostcalls::close_quietly(fd);
+        crate::internal_fd::close_internal(fd);
         return None;
     }
 
-    let shared = unsafe { TraceShared::attach(fd) }?;
+    let Some(shared) = (unsafe { TraceShared::attach(fd) }) else {
+        crate::internal_fd::close_internal(fd);
+        return None;
+    };
     shared.initialize_new();
     Some(Arc::new(shared))
 }
@@ -673,12 +680,7 @@ fn trace_fd_from_env(envp: &[Vec<u8>]) -> Option<i32> {
 }
 
 fn elevate_trace_fd(fd: i32) -> Option<i32> {
-    if usize::try_from(fd).ok()? >= TRACE_MIN_INTERNAL_FD {
-        return Some(fd);
-    }
-    let duplicated = hostcalls::fcntl(fd, HOST_F_DUPFD, TRACE_MIN_INTERNAL_FD).ok()?;
-    hostcalls::close_quietly(fd);
-    Some(duplicated)
+    crate::internal_fd::adopt(fd, false).ok()
 }
 
 impl TraceShared {

@@ -146,10 +146,14 @@ impl BnetForceX86 {
 
         if self.force_x86 {
             if self.ids.nt_query_information_process == Some(number)
+                && args[0] == u32::MAX
                 && args[1] == PROCESS_MACHINE_INFORMATION
                 && write_process_machine_tuple(args[2], args[3])
             {
                 if status != 0 {
+                    if args[4] != 0 {
+                        let _ = ntdll::write_memory(u64::from(args[4]), &4_u32.to_le_bytes());
+                    }
                     self.log(&alloc::format!(
                         "FEX_BNET_DETECT: force_x86 NtQueryInformationProcess(class={}) \
                          synthesized_success status=0x{:08x}",
@@ -340,21 +344,26 @@ fn extract_x86_syscall_id(address: u64) -> Option<u32> {
 }
 
 fn extract_x86_syscall_id_at(code: &[u8]) -> Option<u32> {
-    if code.len() < 5 {
-        return None;
-    }
-    let scan_len = code.len().min(32);
     let mut index = 0;
-    while index + 4 < scan_len {
-        if code[index] == 0xb8 {
-            return Some(u32::from_le_bytes([
-                code[index + 1],
-                code[index + 2],
-                code[index + 3],
-                code[index + 4],
-            ]));
+    while index < code.len() {
+        if code[index] == 0x90 {
+            index += 1;
+        } else if index + 1 < code.len()
+            && ((code[index] == 0x8b && code[index + 1] == 0xff)
+                || (code[index] == 0x66 && code[index + 1] == 0x90))
+        {
+            index += 2;
+        } else {
+            break;
         }
-        index += 1;
+    }
+    if index + 4 < code.len() && code[index] == 0xb8 {
+        return Some(u32::from_le_bytes([
+            code[index + 1],
+            code[index + 2],
+            code[index + 3],
+            code[index + 4],
+        ]));
     }
     None
 }
@@ -520,10 +529,20 @@ mod tests {
 
     #[test]
     fn extracts_syscall_id_and_follows_trampolines() {
-        // Wine i386 ntdll syscall stub: mov eax, 0x0019; mov edx, ...; call edx
         let stub = [0xb8, 0x19, 0x00, 0x00, 0x00, 0xba, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(extract_x86_syscall_id_at(&stub), Some(0x19));
-        assert_eq!(extract_x86_syscall_id_at(&[0x90, 0x90, 0xb8, 0x36, 0x00, 0x00, 0x00]), Some(0x36));
+        assert_eq!(
+            extract_x86_syscall_id_at(&[0x90, 0x90, 0xb8, 0x36, 0x00, 0x00, 0x00]),
+            Some(0x36)
+        );
+        assert_eq!(
+            extract_x86_syscall_id_at(&[0x8b, 0xff, 0xb8, 0x42, 0x00, 0x00, 0x00]),
+            Some(0x42)
+        );
+        assert_eq!(
+            extract_x86_syscall_id_at(&[0xe9, 0xb8, 0x12, 0x00, 0x00, 0x00, 0x00]),
+            None
+        );
         assert_eq!(extract_x86_syscall_id_at(&[0x90, 0x90, 0x90]), None);
 
         // jmp rel32 (+0x20)

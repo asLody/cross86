@@ -477,9 +477,10 @@ struct LinuxStream {
 impl LinuxStream {
     fn connect(path: &[u8]) -> Option<Self> {
         let address = UnixAddress::new(path)?;
-        let fd = hostcalls::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0).ok()?;
+        let raw_fd = hostcalls::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0).ok()?;
+        let fd = crate::internal_fd::adopt(raw_fd, true).ok()?;
         if hostcalls::connect(fd, (&raw const address).cast(), address.encoded_len()).is_err() {
-            hostcalls::close_quietly(fd);
+            crate::internal_fd::close_internal(fd);
             return None;
         }
         Some(Self { fd })
@@ -488,7 +489,7 @@ impl LinuxStream {
 
 impl Drop for LinuxStream {
     fn drop(&mut self) {
-        hostcalls::close_quietly(self.fd);
+        crate::internal_fd::close_internal(self.fd);
     }
 }
 

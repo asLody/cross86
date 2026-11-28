@@ -2,7 +2,12 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-loader="${1:-$repo_root/target/aarch64-unknown-linux-gnu/release/loader-linux}"
+source "$repo_root/scripts/lib-loader.sh"
+if [[ "${1:-}" == --launch-client ]]; then
+    loader=""
+else
+    loader="$(resolve_cross86_loader "$repo_root" "${1:-}")"
+fi
 steam_root="${CROSS86_STEAM_ROOT:-$HOME/.steam/steam}"
 display="${CROSS86_STEAM_DISPLAY:-:178}"
 timeout_seconds="${CROSS86_STEAM_TIMEOUT:-60}"
@@ -94,7 +99,9 @@ cleanup() {
         echo "steam-smoke artifacts: $run_dir" >&2
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 for command in Xvfb xwininfo import convert setsid sudo unshare ip mount runuser; do
     command -v "$command" >/dev/null ||

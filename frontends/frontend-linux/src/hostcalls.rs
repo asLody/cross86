@@ -1737,6 +1737,12 @@ pub fn rt_sigsuspend(set: *const u64, sigsetsize: usize) -> Result<(), i32> {
         .map_err(rawsys_errno)
 }
 
+pub fn rt_sigpending(set: *mut u64, sigsetsize: usize) -> Result<(), i32> {
+    unsafe { rawsys_linux::syscall!(rawsys_linux::Sysno::rt_sigpending, set, sigsetsize) }
+        .map(|_| ())
+        .map_err(rawsys_errno)
+}
+
 pub fn timerfd_create(clockid: i32, flags: i32) -> Result<i32, i32> {
     unsafe { rawsys_linux::syscall!(rawsys_linux::Sysno::timerfd_create, clockid, flags) }
         .map(|fd| fd as i32)

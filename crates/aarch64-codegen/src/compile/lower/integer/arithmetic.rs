@@ -813,6 +813,7 @@ impl LowerCtx<'_, '_, '_> {
             Type::I16 => 16_u8,
             _ => return Err(CompileError::UnsupportedType(ty)),
         };
+        let lhs_value = lhs;
         let lhs = self.input(lhs, Width::W32)?;
         let rhs = self.input(rhs, Width::W32)?;
         let result = self.input(result, Width::W32)?;
@@ -820,6 +821,16 @@ impl LowerCtx<'_, '_, '_> {
         let carry = self.scratch.take()?;
         let overflow = self.scratch.take()?;
         let increment_when = if subtract { Cond::Cs } else { Cond::Cc };
+        let lhs_for_carry = if crate::compile::selection::w32_upper_bits_zero(
+            self.emitter.superblock,
+            lhs_value,
+            bits,
+        )? {
+            lhs
+        } else {
+            emit_extract(self.writer(), overflow, lhs, Width::W32, 0, bits, false)?;
+            overflow
+        };
 
         emit_extract(self.writer(), adjusted, rhs, Width::W32, 0, bits, false)?;
         jit!(self.writer();
@@ -827,13 +838,13 @@ impl LowerCtx<'_, '_, '_> {
         )?;
         if subtract {
             jit!(self.writer();
-                cmp W(lhs.index()), W(adjusted.index());
+                cmp W(lhs_for_carry.index()), W(adjusted.index());
                 cset W(carry.index()), hs
             )?;
         } else {
             let carry_bit = i64::from(bits);
             jit!(self.writer();
-                add W(adjusted.index()), W(lhs.index()), W(adjusted.index());
+                add W(adjusted.index()), W(lhs_for_carry.index()), W(adjusted.index());
                 ubfx W(carry.index()), W(adjusted.index()), #carry_bit, #1
             )?;
         }

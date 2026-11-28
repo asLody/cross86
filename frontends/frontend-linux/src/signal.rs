@@ -1,5 +1,5 @@
 use core::fmt;
-use core::mem::{MaybeUninit, align_of, size_of};
+use core::mem::{MaybeUninit, size_of};
 use core::slice;
 
 use runtime::execution::ExecutionResult;
@@ -7,7 +7,9 @@ use runtime::execution::ExecutionResult;
 use runtime::frontend::GuestMode;
 use runtime::memory::FrontendMemoryError;
 
-use runtime::context::{Gpr, GuestContext, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS};
+use runtime::context::{
+    Gpr, GuestContext, GuestState, SEGMENT_BASE_DIRTY_FS, SEGMENT_BASE_DIRTY_GS,
+};
 
 use crate::abi::{
     FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2, GUEST_X64_REG_CR2, GUEST_X64_REG_CSGSFS, GUEST_X64_REG_EFL,
@@ -15,13 +17,14 @@ use crate::abi::{
     GUEST_X64_REG_R10, GUEST_X64_REG_R11, GUEST_X64_REG_R12, GUEST_X64_REG_R13, GUEST_X64_REG_R14,
     GUEST_X64_REG_R15, GUEST_X64_REG_RAX, GUEST_X64_REG_RBP, GUEST_X64_REG_RBX, GUEST_X64_REG_RCX,
     GUEST_X64_REG_RDI, GUEST_X64_REG_RDX, GUEST_X64_REG_RIP, GUEST_X64_REG_RSI, GUEST_X64_REG_RSP,
-    GUEST_X64_REG_TRAPNO, GUEST_X64_XFEATURE_MASK, GUEST_X64_XSTATE_ALIGN, GUEST_X86_REG_CS,
-    GUEST_X86_REG_DS, GUEST_X86_REG_EAX, GUEST_X86_REG_EBP, GUEST_X86_REG_EBX, GUEST_X86_REG_ECX,
-    GUEST_X86_REG_EDI, GUEST_X86_REG_EDX, GUEST_X86_REG_EFL, GUEST_X86_REG_EIP, GUEST_X86_REG_ERR,
-    GUEST_X86_REG_ES, GUEST_X86_REG_ESI, GUEST_X86_REG_ESP, GUEST_X86_REG_FS, GUEST_X86_REG_GS,
-    GUEST_X86_REG_SS, GUEST_X86_REG_TRAPNO, GUEST_X86_REG_UESP, GuestSigInfo, GuestX64SigSet,
-    GuestX64Stack, GuestX64UContext, GuestX64XState, GuestX86SigInfo, GuestX86SigSet,
-    GuestX86Stack, GuestX86UContext, UC_FP_XSTATE, UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS,
+    GUEST_X64_REG_TRAPNO, GUEST_X64_XFEATURE_MASK, GUEST_X64_XFEATURE_YMM, GUEST_X64_XSTATE_ALIGN,
+    GUEST_X86_REG_CS, GUEST_X86_REG_DS, GUEST_X86_REG_EAX, GUEST_X86_REG_EBP, GUEST_X86_REG_EBX,
+    GUEST_X86_REG_ECX, GUEST_X86_REG_EDI, GUEST_X86_REG_EDX, GUEST_X86_REG_EFL, GUEST_X86_REG_EIP,
+    GUEST_X86_REG_ERR, GUEST_X86_REG_ES, GUEST_X86_REG_ESI, GUEST_X86_REG_ESP, GUEST_X86_REG_FS,
+    GUEST_X86_REG_GS, GUEST_X86_REG_SS, GUEST_X86_REG_TRAPNO, GUEST_X86_REG_UESP, GuestSigInfo,
+    GuestX64LibcFpState, GuestX64SigSet, GuestX64Stack, GuestX64UContext, GuestX64XState,
+    GuestX86SigInfo, GuestX86SigSet, GuestX86Stack, GuestX86UContext, UC_FP_XSTATE,
+    UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS,
 };
 use crate::guest_exception;
 use crate::{LinuxProcess, LinuxThread, MemoryOpError, host_abi as libc};
@@ -69,41 +72,37 @@ impl fmt::Display for SignalFrameError {
 }
 
 #[derive(Clone, Debug)]
-#[repr(C)]
-struct SignalPrivateRecord {
-    magic: u64,
-    signal: i32,
-    saved_altstack_active: u8,
-    _pad0: [u8; 3],
-    saved_mask: u64,
-    ucontext_addr: u64,
-    siginfo_addr: u64,
-    host_continuation: u64,
-    saved_guest: GuestContext,
+pub(crate) struct SavedSignalFrame {
+    pub(crate) cookie: u64,
+    pub(crate) saved_altstack_active: bool,
+    pub(crate) ucontext_addr: u64,
+    pub(crate) host_continuation: u64,
+    pub(crate) saved_guest_state: GuestState,
 }
 
-impl SignalPrivateRecord {
+impl SavedSignalFrame {
     fn new(
-        signal: i32,
         saved_altstack_active: bool,
-        saved_mask: u64,
         ucontext_addr: u64,
-        siginfo_addr: u64,
         host_continuation: u64,
-        saved_guest: &GuestContext,
+        saved_guest_state: &GuestState,
     ) -> Self {
         Self {
-            magic: SIGNAL_PRIVATE_RECORD_MAGIC,
-            signal,
-            saved_altstack_active: u8::from(saved_altstack_active),
-            _pad0: [0; 3],
-            saved_mask,
+            cookie: 0,
+            saved_altstack_active,
             ucontext_addr,
-            siginfo_addr,
             host_continuation,
-            saved_guest: saved_guest.clone(),
+            saved_guest_state: saved_guest_state.clone(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+struct SignalFrameCookie32 {
+    magic: u64,
+    cookie: u64,
+    ucontext_addr: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -118,18 +117,13 @@ struct X64SignalFrameLayout {
     ucontext_addr: u64,
     siginfo_addr: u64,
     fpstate_addr: u64,
-    private_addr: u64,
 }
 
 impl X64SignalFrameLayout {
     fn new(handler_rsp: u64) -> Self {
         let stack_top = align_down(handler_rsp.saturating_sub(SIGNAL_REDZONE_BYTES), 16);
-        let private_addr = align_down(
-            stack_top.saturating_sub(size_of::<SignalPrivateRecord>() as u64),
-            align_of::<SignalPrivateRecord>() as u64,
-        );
         let fpstate_addr = align_down(
-            private_addr.saturating_sub(size_of::<GuestX64XState>() as u64),
+            stack_top.saturating_sub(size_of::<GuestX64XState>() as u64),
             GUEST_X64_XSTATE_ALIGN,
         );
         let siginfo_addr = align_down(
@@ -146,7 +140,6 @@ impl X64SignalFrameLayout {
             ucontext_addr,
             siginfo_addr,
             fpstate_addr,
-            private_addr,
         }
     }
 }
@@ -224,24 +217,27 @@ pub(crate) fn restore_from_rt_sigreturn(
 ) -> Result<SignalRestore, SignalFrameError> {
     let ucontext_addr = guest.gpr[Gpr::Rsp.index()];
     let ucontext: GuestX64UContext = read_guest_value(process, ucontext_addr)?;
-    let record_addr = ucontext.uc_mcontext.reserved[X64_PRIVATE_RECORD_SLOT];
-    let record = read_x64_private_record(process, record_addr)?;
-    let mut restored = record.saved_guest.clone();
+    let cookie = ucontext.uc_mcontext.reserved[X64_PRIVATE_RECORD_SLOT];
+    let record = thread
+        .take_signal_frame(cookie)
+        .ok_or(SignalFrameError::InvalidFrame)?;
+    let mut restored = GuestContext::default();
+    restored.guest = record.saved_guest_state.clone();
     apply_ucontext(&mut restored, &ucontext);
     apply_fpstate(process, &mut restored, ucontext.uc_mcontext.fpregs)?;
+    let mut saved_view = GuestContext::default();
+    saved_view.guest = record.saved_guest_state;
     let signal_mask = ucontext.uc_sigmask.val[0];
-    thread.set_guest_signal_stack_active(record.saved_altstack_active != 0);
+    thread.set_guest_signal_stack_active(record.saved_altstack_active);
     let resume_host =
-        record.host_continuation != 0 && same_host_state(&restored, &record.saved_guest);
+        record.host_continuation != 0 && same_host_state(&restored, &saved_view);
     if resume_host {
-        // `resume_host_signal` installs this mask in the copied host signal
-        // frame. Keep SIGALRM blocked until that `rt_sigreturn` is atomic.
         thread.restore_signal_mask(signal_mask, host_signal_mask(signal_mask));
     } else {
         set_thread_signal_mask(thread, signal_mask).map_err(SignalFrameError::HostSigprocmask)?;
     }
 
-    *guest = restored;
+    guest.guest = restored.guest;
     guest.runtime.exit = Default::default();
     guest.runtime.fault = Default::default();
     Ok(SignalRestore {
@@ -255,26 +251,32 @@ pub(crate) fn restore_from_sigreturn32(
     thread: &mut LinuxThread,
     guest: &mut GuestContext,
 ) -> Result<SignalRestore, SignalFrameError> {
-    let frame = read_sigreturn32_frame(process, guest.gpr[Gpr::Rsp.index()])?;
+    let token = read_sigreturn32_cookie(process, guest.gpr[Gpr::Rsp.index()])?;
+    let frame = thread
+        .take_signal_frame(token.cookie)
+        .ok_or(SignalFrameError::InvalidFrame)?;
     let ucontext: GuestX86UContext = read_guest_value(process, frame.ucontext_addr)?;
 
     let signal_mask = x86_sigmask_to_u64(&ucontext.uc_sigmask);
-    thread.set_guest_signal_stack_active(frame.saved_altstack_active != 0);
-    let mut restored = frame.saved_guest.clone();
+    thread.set_guest_signal_stack_active(frame.saved_altstack_active);
+    let mut restored = GuestContext::default();
+    restored.guest = frame.saved_guest_state.clone();
     apply_ucontext32(&mut restored, &ucontext);
     apply_fpstate(
         process,
         &mut restored,
         u64::from(ucontext.uc_mcontext.fpregs),
     )?;
+    let mut saved_view = GuestContext::default();
+    saved_view.guest = frame.saved_guest_state;
     let resume_host =
-        frame.host_continuation != 0 && same_host_state(&restored, &frame.saved_guest);
+        frame.host_continuation != 0 && same_host_state(&restored, &saved_view);
     if resume_host {
         thread.restore_signal_mask(signal_mask, host_signal_mask(signal_mask));
     } else {
         set_thread_signal_mask(thread, signal_mask).map_err(SignalFrameError::HostSigprocmask)?;
     }
-    *guest = restored;
+    guest.guest = restored.guest;
     guest.runtime.exit = Default::default();
     guest.runtime.fault = Default::default();
     Ok(SignalRestore {
@@ -283,30 +285,19 @@ pub(crate) fn restore_from_sigreturn32(
     })
 }
 
-fn read_sigreturn32_frame(
+fn read_sigreturn32_cookie(
     process: &LinuxProcess,
     restorer_sp: u64,
-) -> Result<SignalPrivateRecord, SignalFrameError> {
+) -> Result<SignalFrameCookie32, SignalFrameError> {
     let mut saw_memory_error = None;
     for offset in X86_SIGNAL_FRAME_FROM_RESTORER_SP {
-        match read_guest_value::<SignalPrivateRecord>(process, restorer_sp.saturating_add(offset)) {
-            Ok(frame) if frame.magic == SIGNAL_PRIVATE_RECORD_MAGIC => return Ok(frame),
+        match read_guest_value::<SignalFrameCookie32>(process, restorer_sp.saturating_add(offset)) {
+            Ok(token) if token.magic == SIGNAL_PRIVATE_RECORD_MAGIC => return Ok(token),
             Ok(_) => {}
             Err(err) => saw_memory_error = Some(err),
         }
     }
     Err(saw_memory_error.unwrap_or(SignalFrameError::InvalidFrame))
-}
-
-fn read_x64_private_record(
-    process: &LinuxProcess,
-    record_addr: u64,
-) -> Result<SignalPrivateRecord, SignalFrameError> {
-    let record = read_guest_value::<SignalPrivateRecord>(process, record_addr)?;
-    if record.magic != SIGNAL_PRIVATE_RECORD_MAGIC {
-        return Err(SignalFrameError::InvalidFrame);
-    }
-    Ok(record)
 }
 
 fn build_siginfo(signal: i32, execution: &ExecutionResult) -> GuestSigInfo {
@@ -453,12 +444,18 @@ fn apply_ucontext32(guest: &mut GuestContext, ucontext: &GuestX86UContext) {
     guest.ss = gregs[GUEST_X86_REG_SS] as u16;
 }
 
-fn build_xstate(guest: &GuestContext) -> GuestX64XState {
+fn build_xstate(guest: &mut GuestContext) -> GuestX64XState {
     let mut xstate = GuestX64XState::default();
     xstate.fpstate.fcw = guest.fp_control;
-    xstate.fpstate.fsw = guest.fp_status;
+    xstate.fpstate.fsw = (guest.fp_status & 0xC7FF) | ((u16::from(guest.x87_top) & 7) << 11);
     xstate.fpstate.mxcsr = guest.mxcsr;
     xstate.fpstate.mxcsr_mask = 0x0000_FFFF;
+    unsafe {
+        runtime::helpers::cross86_x87_fxsave_legacy(
+            guest as *mut GuestContext,
+            (&mut xstate.fpstate as *mut GuestX64LibcFpState) as u64,
+        );
+    }
     xstate.fpstate.xmm = guest.xmm;
     xstate.fpstate.sw_reserved.magic1 = FP_XSTATE_MAGIC1;
     xstate.fpstate.sw_reserved.extended_size = size_of::<GuestX64XState>() as u32;
@@ -479,16 +476,42 @@ fn apply_fpstate(
         return Ok(());
     }
 
-    let xstate: GuestX64XState = read_guest_value(process, fpstate_addr)?;
-    guest.fp_control = xstate.fpstate.fcw;
-    guest.fp_status = xstate.fpstate.fsw;
-    guest.set_mxcsr(xstate.fpstate.mxcsr);
-    guest.xmm = xstate.fpstate.xmm;
-    guest.set_ymm_hi_values(xstate.ymmh.ymmh_space);
+    let fpstate: GuestX64LibcFpState = read_guest_value(process, fpstate_addr)?;
+    if (fpstate.mxcsr & !0x0000_FFFF) != 0 {
+        return Err(SignalFrameError::InvalidFrame);
+    }
+    guest.fp_control = fpstate.fcw;
+    guest.fp_status = fpstate.fsw;
+    unsafe {
+        runtime::helpers::cross86_x87_fxrstor_legacy(
+            guest as *mut GuestContext,
+            (&fpstate as *const GuestX64LibcFpState) as u64,
+        );
+    }
+    guest.set_mxcsr(fpstate.mxcsr);
+    guest.xmm = fpstate.xmm;
+    if fpstate.sw_reserved.magic1 == FP_XSTATE_MAGIC1
+        && (fpstate.sw_reserved.xfeatures & GUEST_X64_XFEATURE_YMM) != 0
+    {
+        let xstate: GuestX64XState = read_guest_value(process, fpstate_addr)?;
+        if (xstate.xstate_hdr.xfeatures & GUEST_X64_XFEATURE_YMM) != 0 {
+            guest.set_ymm_hi_values(xstate.ymmh.ymmh_space);
+        } else {
+            guest.set_ymm_hi_values([[0; 16]; 16]);
+        }
+    } else {
+        guest.set_ymm_hi_values([[0; 16]; 16]);
+    }
     Ok(())
 }
 
 fn same_host_state(current: &GuestContext, saved: &GuestContext) -> bool {
+    let x87_same = current.x87_top == saved.x87_top
+        && current.x87_tag_abridged == saved.x87_tag_abridged
+        && (0..8).all(|slot| {
+            ((saved.x87_tag_abridged >> slot) & 1) == 0
+                || current.x87_stack[slot] == saved.x87_stack[slot]
+        });
     current.gpr == saved.gpr
         && current.rip == saved.rip
         && current.reconstruct_rflags() == saved.reconstruct_rflags()
@@ -500,6 +523,7 @@ fn same_host_state(current: &GuestContext, saved: &GuestContext) -> bool {
         && current.gs == saved.gs
         && current.fp_status == saved.fp_status
         && current.fp_control == saved.fp_control
+        && x87_same
         && current.mxcsr == saved.mxcsr
         && current.xmm == saved.xmm
         && current.ymm_hi_values() == saved.ymm_hi_values()
@@ -508,7 +532,13 @@ fn same_host_state(current: &GuestContext, saved: &GuestContext) -> bool {
 fn reset_guest_fp_state_for_signal_handler(guest: &mut GuestContext) {
     guest.fp_control = 0x037F;
     guest.fp_status = 0;
-    guest.mxcsr = 0x1F80;
+    guest.x87_top = 0;
+    guest.x87_tag_abridged = 0;
+    guest.x87_precise_valid = 0;
+    guest.x87_stack = [0; 8];
+    guest.x87_precise_signexp = [0; 8];
+    guest.x87_precise_signif = [0; 8];
+    guest.set_mxcsr(0x1F80);
     guest.xmm = [[0; 16]; 16];
     guest.set_ymm_hi_values([[0; 16]; 16]);
 }
@@ -607,26 +637,24 @@ fn enter_guest_signal_handler(
     if action.restorer == 0 {
         return Err(SignalFrameError::MissingRestorer { signal });
     }
-    let interrupted = guest.clone();
+    let mut interrupted = guest.clone();
     let frame_mode = signal_frame_mode(process, thread, &interrupted);
     let saved_rsp = interrupted.gpr[Gpr::Rsp.index()];
     let saved_altstack_active = thread.guest_signal_stack_in_use(saved_rsp);
     let (handler_rsp, activated_altstack) =
         signal_handler_stack_pointer(thread, &interrupted, action.flags);
-    let xstate = build_xstate(&interrupted);
+    let xstate = build_xstate(&mut interrupted);
 
-    let (return_addr, siginfo_addr, ucontext_addr) = match frame_mode {
+    let (return_addr, siginfo_addr, ucontext_addr, saved_frame) = match frame_mode {
         GuestMode::X86_64 => {
             let layout = X64SignalFrameLayout::new(handler_rsp);
-            let record = SignalPrivateRecord::new(
-                signal,
+            let record = SavedSignalFrame::new(
                 saved_altstack_active,
-                thread.signal_mask(),
                 layout.ucontext_addr,
-                layout.siginfo_addr,
                 host_continuation,
-                &interrupted,
+                &interrupted.guest,
             );
+            let cookie = thread.push_signal_frame(record);
             let ucontext = build_ucontext_from_state(
                 thread,
                 &interrupted,
@@ -634,19 +662,26 @@ fn enter_guest_signal_handler(
                 trap_number,
                 cr2,
                 layout.fpstate_addr,
-                layout.private_addr,
+                cookie,
             );
 
-            write_guest_value(process, layout.return_addr, &action.restorer)?;
-            write_guest_value(process, layout.ucontext_addr, &ucontext)?;
-            write_guest_value(process, layout.siginfo_addr, &siginfo)?;
-            write_guest_value(process, layout.fpstate_addr, &xstate)?;
-            write_guest_value(process, layout.private_addr, &record)?;
+            let write_result = (|| -> Result<(), SignalFrameError> {
+                write_guest_value(process, layout.return_addr, &action.restorer)?;
+                write_guest_value(process, layout.ucontext_addr, &ucontext)?;
+                write_guest_value(process, layout.siginfo_addr, &siginfo)?;
+                write_guest_value(process, layout.fpstate_addr, &xstate)?;
+                Ok(())
+            })();
+            if let Err(err) = write_result {
+                let _ = thread.take_signal_frame(cookie);
+                return Err(err);
+            }
 
             (
                 layout.return_addr,
                 layout.siginfo_addr,
                 layout.ucontext_addr,
+                cookie,
             )
         }
         GuestMode::X86 => {
@@ -664,19 +699,22 @@ fn enter_guest_signal_handler(
                 16,
             );
             let frame_addr = align_down(
-                ucontext_addr.saturating_sub(size_of::<SignalPrivateRecord>() as u64),
+                ucontext_addr.saturating_sub(size_of::<SignalFrameCookie32>() as u64),
                 16,
             );
             let return_addr = frame_addr.saturating_sub(16);
-            let record = SignalPrivateRecord::new(
-                signal,
+            let record = SavedSignalFrame::new(
                 saved_altstack_active,
-                thread.signal_mask(),
                 ucontext_addr,
-                siginfo_addr,
                 host_continuation,
-                &interrupted,
+                &interrupted.guest,
             );
+            let cookie = thread.push_signal_frame(record);
+            let token = SignalFrameCookie32 {
+                magic: SIGNAL_PRIVATE_RECORD_MAGIC,
+                cookie,
+                ucontext_addr,
+            };
             let ucontext = build_ucontext32_from_state(
                 thread,
                 &interrupted,
@@ -686,16 +724,23 @@ fn enter_guest_signal_handler(
                 fpstate_addr,
             );
 
-            write_guest_value(process, return_addr, &(action.restorer as u32))?;
-            write_guest_value(process, return_addr + 4, &(signal as u32))?;
-            write_guest_value(process, return_addr + 8, &(siginfo_addr as u32))?;
-            write_guest_value(process, return_addr + 12, &(ucontext_addr as u32))?;
-            write_guest_value(process, frame_addr, &record)?;
-            write_guest_value(process, ucontext_addr, &ucontext)?;
-            write_guest_value(process, siginfo_addr, &GuestX86SigInfo::from(siginfo))?;
-            write_guest_value(process, fpstate_addr, &xstate)?;
+            let write_result = (|| -> Result<(), SignalFrameError> {
+                write_guest_value(process, return_addr, &(action.restorer as u32))?;
+                write_guest_value(process, return_addr + 4, &(signal as u32))?;
+                write_guest_value(process, return_addr + 8, &(siginfo_addr as u32))?;
+                write_guest_value(process, return_addr + 12, &(ucontext_addr as u32))?;
+                write_guest_value(process, frame_addr, &token)?;
+                write_guest_value(process, ucontext_addr, &ucontext)?;
+                write_guest_value(process, siginfo_addr, &GuestX86SigInfo::from(siginfo))?;
+                write_guest_value(process, fpstate_addr, &xstate)?;
+                Ok(())
+            })();
+            if let Err(err) = write_result {
+                let _ = thread.take_signal_frame(cookie);
+                return Err(err);
+            }
 
-            (return_addr, siginfo_addr, ucontext_addr)
+            (return_addr, siginfo_addr, ucontext_addr, cookie)
         }
     };
 
@@ -703,7 +748,10 @@ fn enter_guest_signal_handler(
     if action.flags & libc::SA_NODEFER as u64 == 0 {
         handler_mask |= 1_u64 << (signal - 1);
     }
-    set_thread_signal_mask(thread, handler_mask).map_err(SignalFrameError::HostSigprocmask)?;
+    if let Err(errno) = set_thread_signal_mask(thread, handler_mask) {
+        let _ = thread.take_signal_frame(saved_frame);
+        return Err(SignalFrameError::HostSigprocmask(errno));
+    }
     if activated_altstack {
         thread.set_guest_signal_stack_active(true);
     }
@@ -798,28 +846,71 @@ mod tests {
     }
 
     #[test]
-    fn x64_frame_identifies_its_private_record() {
-        let older = X64SignalFrameLayout::new(0x7fff_ffff_df98);
+    fn x64_frame_identifies_its_private_cookie() {
+        let mut thread = LinuxThread::default();
+        let guest = GuestContext::default();
         let current = X64SignalFrameLayout::new(0x7fff_ffff_dfc0);
-        assert_ne!(older.private_addr, current.private_addr);
-        assert_eq!(
-            current.private_addr % align_of::<SignalPrivateRecord>() as u64,
-            0
-        );
+        let cookie1 = thread.push_signal_frame(SavedSignalFrame::new(
+            false,
+            current.ucontext_addr,
+            0,
+            &guest.guest,
+        ));
+        let cookie2 = thread.push_signal_frame(SavedSignalFrame::new(
+            false,
+            current.ucontext_addr,
+            0,
+            &guest.guest,
+        ));
+        assert_ne!(cookie1, 0);
+        assert_ne!(cookie1, cookie2);
 
         let ucontext = build_ucontext_from_state(
-            &LinuxThread::default(),
-            &GuestContext::default(),
+            &thread,
+            &guest,
             0,
             0,
             0,
             current.fpstate_addr,
-            current.private_addr,
+            cookie2,
         );
         assert_eq!(
             ucontext.uc_mcontext.reserved[X64_PRIVATE_RECORD_SLOT],
-            current.private_addr
+            cookie2
         );
+        assert!(thread.take_signal_frame(cookie2).is_some());
+        assert!(thread.take_signal_frame(cookie2).is_none());
+        assert!(thread.take_signal_frame(cookie1).is_some());
+    }
+
+    #[test]
+    fn xstate_roundtrip_preserves_x87_stack_and_validates_mxcsr() {
+        let mut guest = GuestContext::default();
+        guest.fp_control = 0x037F;
+        guest.x87_top = 6;
+        guest.x87_tag_abridged = (1 << 6) | (1 << 7);
+        guest.x87_stack[6] = 3.5_f64.to_bits();
+        guest.x87_stack[7] = (-7.25_f64).to_bits();
+        guest.fp_status = (6_u16 << 11) | 0x0001;
+        guest.set_mxcsr(0x3F80);
+
+        let xstate = build_xstate(&mut guest);
+        assert_eq!(xstate.fpstate.ftw as u8, guest.x87_tag_abridged);
+        assert_eq!((xstate.fpstate.fsw >> 11) & 7, 6);
+
+        let mut restored = GuestContext::default();
+        restored.fp_control = xstate.fpstate.fcw;
+        restored.fp_status = xstate.fpstate.fsw;
+        unsafe {
+            runtime::helpers::cross86_x87_fxrstor_legacy(
+                &mut restored as *mut GuestContext,
+                (&xstate.fpstate as *const GuestX64LibcFpState) as u64,
+            );
+        }
+        assert_eq!(restored.x87_top, 6);
+        assert_eq!(restored.x87_tag_abridged, guest.x87_tag_abridged);
+        assert_eq!(f64::from_bits(restored.x87_stack[6]), 3.5);
+        assert_eq!(f64::from_bits(restored.x87_stack[7]), -7.25);
     }
 
     #[test]
@@ -896,19 +987,15 @@ mod tests {
 
     #[test]
     fn x64_signal_layout_keeps_linux_abi_prefix() {
-        let layout = X64SignalFrameLayout::new(0x7fff_ffff_f000);
+        let top = 0x7fff_ffff_f000_u64;
+        let layout = X64SignalFrameLayout::new(top);
 
         assert_eq!(layout.return_addr % 16, 8);
         assert_eq!(layout.ucontext_addr, layout.return_addr + 8);
         assert!(layout.ucontext_addr < layout.siginfo_addr);
         assert!(layout.siginfo_addr < layout.fpstate_addr);
-        assert!(layout.fpstate_addr < layout.private_addr);
         assert_eq!(layout.fpstate_addr % GUEST_X64_XSTATE_ALIGN, 0);
-        assert!(layout.private_addr - layout.fpstate_addr >= size_of::<GuestX64XState>() as u64);
-        assert_eq!(
-            layout.private_addr % align_of::<SignalPrivateRecord>() as u64,
-            0
-        );
+        assert!(top - layout.return_addr <= crate::abi::GUEST_X86_MINSIGSTKSZ);
     }
 
     #[test]

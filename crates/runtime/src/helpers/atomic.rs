@@ -1,5 +1,7 @@
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "aarch64"))]
+use core::sync::atomic::fence;
 
 use crate::context::GuestContext;
 
@@ -198,16 +200,83 @@ fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Opt
 
 fn emulate_split(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
     let end = address.checked_add(size.bytes() as u64 - 1)?;
-    let _locks = SplitLockGuard::acquire(address, end);
-    fence(Ordering::SeqCst);
-    let old = unsafe { read_unaligned(address, size) };
-    if let Some(updated) = update.desired(old, size.mask()) {
-        unsafe { write_unaligned(address, size, updated) };
+    unsafe {
+        let _ = ptr::read_volatile(address as usize as *const u8);
+        let _ = ptr::read_volatile(end as usize as *const u8);
     }
-    fence(Ordering::SeqCst);
-    Some(old)
+    let _locks = SplitLockGuard::acquire(address, end);
+    #[cfg(target_arch = "aarch64")]
+    {
+        emulate_split_caspal(address, size, update)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        fence(Ordering::SeqCst);
+        let old = unsafe { read_unaligned(address, size) };
+        if let Some(updated) = update.desired(old, size.mask()) {
+            unsafe { write_unaligned(address, size, updated) };
+        }
+        fence(Ordering::SeqCst);
+        Some(old)
+    }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn emulate_split_caspal(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    let bytes = size.bytes();
+    let lane = usize::try_from(address & 15).ok()?;
+    let low_base = usize::try_from(address & !15).ok()?;
+    let high_base = low_base.checked_add(16)?;
+    let low_bytes = 16 - lane;
+    let high_bytes = bytes - low_bytes;
+    let low_shift = u32::try_from(lane * 8).ok()?;
+    let low_bits = u32::try_from(low_bytes * 8).ok()?;
+    let high_bits = u32::try_from(high_bytes * 8).ok()?;
+    let low_val_mask = (1_u64 << low_bits) - 1;
+    let low_field_mask = u128::from(low_val_mask) << low_shift;
+    let high_field_mask = (1_u128 << high_bits) - 1;
+
+    loop {
+        let mut low = compare_exchange_128(low_base, 0, 0);
+        let mut high = compare_exchange_128(high_base, 0, 0);
+        let old_low = ((low & low_field_mask) >> low_shift) as u64;
+        let old_high = (high & high_field_mask) as u64;
+        let old = old_low | (old_high << low_bits);
+        let Some(updated) = update.desired(old, size.mask()) else {
+            return Some(old);
+        };
+        let desired_low_bits = u128::from(updated & low_val_mask) << low_shift;
+        let desired_high_bits = u128::from(updated >> low_bits);
+
+        let mut low_changed_field = false;
+        loop {
+            let desired = (low & !low_field_mask) | desired_low_bits;
+            let actual = compare_exchange_128(low_base, low, desired);
+            if actual == low {
+                break;
+            }
+            if (actual & low_field_mask) != (low & low_field_mask) {
+                low_changed_field = true;
+                break;
+            }
+            low = actual;
+        }
+        if low_changed_field {
+            continue;
+        }
+
+        loop {
+            let desired = (high & !high_field_mask) | desired_high_bits;
+            let actual = compare_exchange_128(high_base, high, desired);
+            if actual == high {
+                return Some(old);
+            }
+            high = actual;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 unsafe fn read_unaligned(address: u64, size: AtomicSize) -> u64 {
     let address = address as usize;
     match size {
@@ -218,6 +287,7 @@ unsafe fn read_unaligned(address: u64, size: AtomicSize) -> u64 {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 unsafe fn write_unaligned(address: u64, size: AtomicSize, value: u64) {
     let address = address as usize;
     match size {
@@ -268,5 +338,46 @@ fn acquire_lock(index: usize) {
         .is_err()
     {
         core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(16))]
+    struct AlignedBuf([u8; 32]);
+
+    #[test]
+    fn split_atomic_rmw_and_cmpxchg_preserve_surrounding_bytes() {
+        let mut buf = AlignedBuf([0xaa; 32]);
+        let addr = unsafe { buf.0.as_mut_ptr().add(14) } as u64;
+        unsafe { ptr::write_unaligned(addr as *mut u32, 0x1122_3344) };
+
+        let prev = emulate_memory(
+            addr,
+            AtomicSize::Dword,
+            AtomicUpdate::Rmw {
+                operation: AtomicOp::Add,
+                source: 0x0102_0304,
+            },
+        );
+        assert_eq!(prev, Some(0x1122_3344));
+        assert_eq!(unsafe { ptr::read_unaligned(addr as *const u32) }, 0x1224_3648);
+        assert_eq!(&buf.0[..14], &[0xaa; 14]);
+        assert_eq!(&buf.0[18..], &[0xaa; 14]);
+
+        let cas_ok = emulate_memory(
+            addr,
+            AtomicSize::Dword,
+            AtomicUpdate::CompareExchange {
+                expected: 0x1224_3648,
+                replacement: 0xdead_beef,
+            },
+        );
+        assert_eq!(cas_ok, Some(0x1224_3648));
+        assert_eq!(unsafe { ptr::read_unaligned(addr as *const u32) }, 0xdead_beef);
+        assert_eq!(&buf.0[..14], &[0xaa; 14]);
+        assert_eq!(&buf.0[18..], &[0xaa; 14]);
     }
 }

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "**" ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-unknown-linux-gnu,arm64ec-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Lint shell scripts
+        run: bash -n scripts/*.sh
+
+      - name: Run unit tests
+        run: >
+          cargo test
+          -p translator-config
+          -p windows-aarch64
+          -p aarch64-asm
+          -p aarch64-asm-macro
+          -p runtime
+          -p x86-lifter
+          -p aarch64-ir
+          -p aarch64-codegen
+          -p backend-aarch64
+          -p code-cache
+          --lib
+
+      - name: Run WOW64 unit tests
+        run: cargo test -p frontend-wow64 --lib
+
+      - name: Check clippy lints
+        run: >
+          cargo clippy --no-deps
+          -p translator-config
+          -p windows-aarch64
+          -p aarch64-asm
+          -p aarch64-asm-macro
+          -p runtime
+          -p x86-lifter
+          -p aarch64-ir
+          -p aarch64-codegen
+          -p backend-aarch64
+          -p code-cache
+          --lib
+
+      - name: Cross-check Linux frontend
+        run: cargo check -p frontend-linux --target aarch64-unknown-linux-gnu --lib --tests
+
+      - name: Cross-check ARM64EC frontend
+        run: cargo check -p frontend-arm64ec --target arm64ec-pc-windows-msvc --lib --tests

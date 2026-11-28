@@ -30,6 +30,7 @@ mod host_path;
 mod host_tso;
 mod hostcalls;
 mod image_load;
+mod internal_fd;
 mod jit;
 mod launch;
 mod launch_config;

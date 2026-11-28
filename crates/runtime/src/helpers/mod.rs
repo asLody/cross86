@@ -670,7 +670,9 @@ mod tests {
     use super::*;
 
     fn make_ctx() -> GuestContext {
-        GuestContext::default()
+        let mut ctx = GuestContext::default();
+        ctx.backend.xcr0 = XSTATE_SUPPORTED;
+        ctx
     }
 
     #[test]
@@ -895,8 +897,11 @@ mod tests {
     }
 
     #[test]
-    fn xrstor_helper_defaults_absent_sse_mxcsr() {
-        let area = TestXSaveArea::default();
+    fn xrstor_helper_standard_loads_mxcsr_even_when_sse_init_and_compacted_defaults() {
+        let mut area = TestXSaveArea::default();
+        area.legacy[FXSAVE_MXCSR_OFFSET_USIZE..][..4]
+            .copy_from_slice(&0x0000_5f80_u32.to_le_bytes());
+
         let mut ctx = make_ctx();
         ctx.gpr[Gpr::Rax.index()] = XSTATE_SSE;
         ctx.set_mxcsr(0x0000_3f80);
@@ -904,9 +909,51 @@ mod tests {
 
         unsafe { cross86_xrstor(&mut ctx, (&area as *const TestXSaveArea) as u64) };
 
+        assert_eq!(ctx.mxcsr, 0x0000_5f80);
+        assert_eq!(ctx.xmm[2], [0; 16]);
+        assert!(!ctx.runtime.fault.is_generated());
+
+        area.xcomp_bv = XCOMP_BV_COMPACTION | XSTATE_SSE;
+        ctx.set_mxcsr(0x0000_3f80);
+        unsafe { cross86_xrstor(&mut ctx, (&area as *const TestXSaveArea) as u64) };
+
         assert_eq!(ctx.mxcsr, 0x0000_1f80);
         assert_eq!(ctx.xmm[2], [0; 16]);
         assert!(!ctx.runtime.fault.is_generated());
+    }
+
+    #[test]
+    fn xsave_and_xrstor_mask_request_by_xcr0_and_validate_header() {
+        let mut ctx = make_ctx();
+        ctx.backend.xcr0 = XSTATE_X87 | XSTATE_SSE;
+        ctx.gpr[Gpr::Rax.index()] = 0xffff_ffff_0000_00ee;
+        ctx.ymm_hi[3] = [0x99; 16];
+        ctx.xmm[3] = [0x33; 16];
+
+        assert_eq!(xsave_area_size(&ctx), 0x240);
+
+        let mut area = TestXSaveArea {
+            ymm_hi: [[0xaa; 16]; 16],
+            ..TestXSaveArea::default()
+        };
+        unsafe { cross86_xsave(&mut ctx, (&mut area as *mut TestXSaveArea) as u64) };
+        assert_eq!(area.ymm_hi[3], [0xaa; 16]);
+        assert_eq!(area.xstate_bv & XSTATE_AVX, 0);
+
+        let mut invalid_bv = TestXSaveArea {
+            xstate_bv: XSTATE_AVX,
+            ..TestXSaveArea::default()
+        };
+        unsafe { cross86_xrstor(&mut ctx, (&invalid_bv as *const TestXSaveArea) as u64) };
+        assert!(ctx.runtime.fault.is_generated());
+        assert_eq!(ctx.runtime.fault.trap_number, TrapVector::Gp as u8);
+
+        ctx.runtime.fault = Default::default();
+        invalid_bv.xstate_bv = XSTATE_SSE;
+        invalid_bv.header_reserved[0] = 1;
+        unsafe { cross86_xrstor(&mut ctx, (&invalid_bv as *const TestXSaveArea) as u64) };
+        assert!(ctx.runtime.fault.is_generated());
+        assert_eq!(ctx.runtime.fault.trap_number, TrapVector::Gp as u8);
     }
 
     #[test]

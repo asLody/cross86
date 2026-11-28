@@ -442,7 +442,8 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
             BranchTarget::Exit { reason, target } => {
                 state::write_exit_state(self.emitter, self.bindings, block)?;
                 if terminator.exit_carry_inverted() {
-                    flags::emit_carry_invert(self.emitter)?;
+                    let mut scratch = super::Scratch::new(self.emitter.config.gprs.scratch);
+                    flags::emit_carry_invert(self.emitter, &mut scratch)?;
                 }
                 self.emit_exit(block, terminator, reason, target, None)
             }
@@ -532,7 +533,8 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
                         self.exit_label(block, true, terminator, taken_reason, taken_target, false);
                     self.reserve(branch, taken)?;
                     if terminator.exit_carry_inverted() {
-                        flags::emit_carry_invert(self.emitter)?;
+                        let mut scratch = super::Scratch::new(self.emitter.config.gprs.scratch);
+                        flags::emit_carry_invert(self.emitter, &mut scratch)?;
                     }
                     return self.emit_exit(block, terminator, skipped_reason, skipped_target, None);
                 }
@@ -577,7 +579,8 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
         state::write_branch_flags(self.emitter, block, exit_taken)?;
         state::write_exit_state(self.emitter, self.bindings, block)?;
         if terminator.exit_carry_inverted() {
-            flags::emit_carry_invert(self.emitter)?;
+            let mut scratch = super::Scratch::new(self.emitter.config.gprs.scratch);
+            flags::emit_carry_invert(self.emitter, &mut scratch)?;
         }
         self.emit_exit(block, terminator, reason, target, None)
     }
@@ -838,7 +841,8 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
                 state::write_exit_state(self.emitter, self.bindings, stub.source)?;
             }
             if stub.terminator.exit_carry_inverted() {
-                flags::emit_carry_invert(self.emitter)?;
+                let mut scratch = super::Scratch::new(self.emitter.config.gprs.scratch);
+                flags::emit_carry_invert(self.emitter, &mut scratch)?;
             }
             self.emit_exit(stub.source, stub.terminator, stub.reason, stub.target, None)
                 .map_err(|error| error.at(LoweringSite::Terminator(stub.source)))?;
