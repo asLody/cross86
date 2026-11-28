@@ -36,8 +36,8 @@ mkdir -p "$out"
   /noentry \
   /nodefaultlib \
   "/def:$root/frontends/frontend-wow64/exports.def" \
-  "/out:$out/libwow64fex.dll" \
-  "/map:$out/libwow64fex.map" \
+  "/out:$out/cross86-wow64.dll" \
+  "/map:$out/cross86-wow64.map" \
   "$out/wow64-entry.o" \
   "$out/frontend_wow64.lib" \
   "$out/libwow64.a" \
@@ -45,7 +45,6 @@ mkdir -p "$out"
   "$builtins"
 
 printf 'Wine builtin DLL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' \
-  | dd bs=32 count=1 seek=2 conv=notrunc of="$out/libwow64fex.dll" status=none
-cp "$out/libwow64fex.dll" "$out/xtajitse.dll"
+  | dd bs=32 count=1 seek=2 conv=notrunc of="$out/cross86-wow64.dll" status=none
 
-echo "$out/libwow64fex.dll"
+echo "$out/cross86-wow64.dll"

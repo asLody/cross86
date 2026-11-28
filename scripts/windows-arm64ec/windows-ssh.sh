@@ -41,7 +41,7 @@ commands:
   ps <script...>            execute PowerShell with UTF-16 encoded transport
   process <name>            show matching process details
   modules <name>            show modules loaded by matching processes
-  map <image.exe>           map one x64 image to cross86jit64se.dll
+  map <image.exe>           map one x64 image to cross86-arm64ec.dll
   unmap <image.exe>         restore the system translator for one image
   dumps [count]             list recent cross86 crash dumps
   dump-analyze [path]       run cdb on a dump (defaults to newest non-empty dump)
@@ -188,7 +188,7 @@ case "$command" in
       Write-Output ('USER=' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
       \$service = Get-Service sshd -ErrorAction SilentlyContinue
       if (\$service) { Write-Output ('SSHD=' + \$service.Status + '/' + \$service.StartType) }
-      \$dll = 'C:\Windows\System32\cross86jit64se.dll'
+      \$dll = 'C:\Windows\System32\cross86-arm64ec.dll'
       if (Test-Path \$dll) { Write-Output ('DLL=' + (Get-FileHash \$dll).Hash) }
       \$selector = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Wow64\amd64'
       Get-ItemProperty \$selector -ErrorAction SilentlyContinue |
@@ -251,7 +251,7 @@ case "$command" in
       if (!(Test-Path \$dump)) { throw 'dump not found' }
       \$cdb = 'C:\Program Files\cross86\debugger\cdb.exe'
       if (!(Test-Path \$cdb)) { throw 'cdb not found' }
-      & \$cdb -z \$dump -c '.ecxr; r; kv 30; lm m cross86jit64se; q'
+      & \$cdb -z \$dump -c '.ecxr; r; kv 30; lm m cross86*; q'
     "
     ;;
   telemetry)
@@ -266,7 +266,7 @@ case "$command" in
       echo "invalid duration: $duration" >&2
       exit 2
     }
-    local_dll="${CROSS86_WINDOWS_DLL:-$repo_root/target/arm64ec-pc-windows-msvc/${CROSS86_WINDOWS_PROFILE:-release-dev}/xtajit64se.dll}"
+    local_dll="${CROSS86_WINDOWS_DLL:-$repo_root/target/arm64ec-pc-windows-msvc/${CROSS86_WINDOWS_PROFILE:-release-dev}/cross86-arm64ec.dll}"
     [[ -f "$local_dll" ]] || {
       echo "local ARM64EC DLL not found: $local_dll" >&2
       exit 2
@@ -314,8 +314,8 @@ case "$command" in
         } until (\$gta -or [DateTime]::UtcNow -ge \$deadline)
         if (!\$gta) { throw 'GTA5 did not start before the timeout' }
         \$translator = \$gta.Modules |
-          Where-Object ModuleName -eq 'cross86jit64se.dll' | Select-Object -First 1
-        if (!\$translator) { throw 'GTA5 did not load cross86jit64se.dll' }
+          Where-Object ModuleName -eq 'cross86-arm64ec.dll' | Select-Object -First 1
+        if (!\$translator) { throw 'GTA5 did not load cross86-arm64ec.dll' }
         Write-Output ('PID=' + \$gta.Id)
         Write-Output ('AFFINITY=0x' + \$gta.ProcessorAffinity.ToInt64().ToString('X'))
         Write-Output ('PRIORITY=' + \$gta.PriorityClass)
@@ -336,8 +336,8 @@ case "$command" in
       \$selector = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Wow64\amd64'
       \$mapping = Get-ItemProperty \$selector
       foreach (\$image in 'GTAVLauncher.exe','GTA5.exe') {
-        if (\$mapping.\$image -ne 'cross86jit64se.dll') {
-          throw \"\$image is not mapped to cross86jit64se.dll\"
+        if (\$mapping.\$image -ne 'cross86-arm64ec.dll') {
+          throw \"\$image is not mapped to cross86-arm64ec.dll\"
         }
       }
 
@@ -369,8 +369,8 @@ case "$command" in
         \$gta.PriorityClass = 'BelowNormal'
         \$gta.ProcessorAffinity = \$affinity
         \$translator = \$gta.Modules |
-          Where-Object ModuleName -eq 'cross86jit64se.dll' | Select-Object -First 1
-        if (!\$translator) { throw 'GTA5 did not load cross86jit64se.dll' }
+          Where-Object ModuleName -eq 'cross86-arm64ec.dll' | Select-Object -First 1
+        if (!\$translator) { throw 'GTA5 did not load cross86-arm64ec.dll' }
         Write-Output ('PID=' + \$gta.Id)
         Write-Output ('AFFINITY=0x' + \$affinity.ToInt64().ToString('X'))
         Write-Output ('PRIORITY=' + \$gta.PriorityClass)

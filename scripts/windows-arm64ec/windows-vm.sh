@@ -6,11 +6,11 @@ vm="${CROSS86_WINDOWS_VM:-}"
 toolchain="${LLVM_MINGW_ROOT:-}"
 profile="${CROSS86_WINDOWS_PROFILE:-release-dev}"
 remote_root="${CROSS86_WINDOWS_ROOT:-C:\\cross86}"
-remote_dll="$remote_root\\xtajit64se.dll"
+remote_dll="$remote_root\\cross86-arm64ec.dll"
 remote_service="$remote_root\\cross86-cache-service.exe"
-system_dll='C:\Windows\System32\cross86jit64se.dll'
+system_dll='C:\Windows\System32\cross86-arm64ec.dll'
 system_service='C:\Windows\System32\cross86-cache-service.exe'
-local_dll="$root/target/arm64ec-pc-windows-msvc/$profile/xtajit64se.dll"
+local_dll="$root/target/arm64ec-pc-windows-msvc/$profile/cross86-arm64ec.dll"
 local_service="$root/target/arm64ec-pc-windows-msvc/$profile/cross86-cache-service.exe"
 
 require_vm() {

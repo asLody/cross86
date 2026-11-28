@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs translator-bench under Wine (for example on macOS), one engine per
 # invocation. The caller picks the engine through the Wine prefix and
-# environment: an ARM64EC Wine with FEX or cross86 as libarm64ecfex (WINEDLLPATH
+# environment: an ARM64EC Wine with FEX or cross86 (cross86-arm64ec.dll / WINEDLLPATH
 # and the prefix's system32/unix library links), or an x86_64 Wine under
 # Rosetta with the x64 build of the native helper.
 #

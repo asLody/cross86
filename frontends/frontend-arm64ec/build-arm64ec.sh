@@ -64,8 +64,8 @@ mkdir -p "$out"
   /dll \
   /noentry \
   /nodefaultlib \
-  "/out:$out/xtajit64se.dll" \
-  "/map:$out/xtajit64se.map" \
+  "/out:$out/cross86-arm64ec.dll" \
+  "/map:$out/cross86-arm64ec.map" \
   "$out/arm64-load-config.o" \
   "$out/arm64ec-entry.o" \
   "$out/arm64ec-exports.o" \
@@ -77,15 +77,13 @@ mkdir -p "$out"
   "$builtins"
 
 printf 'Wine builtin DLL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' \
-  | dd bs=32 count=1 seek=2 conv=notrunc of="$out/xtajit64se.dll" status=none
-cp "$out/xtajit64se.dll" "$out/libarm64ecfex.dll"
+  | dd bs=32 count=1 seek=2 conv=notrunc of="$out/cross86-arm64ec.dll" status=none
 cp "$service_out" "$out/cross86-cache-service.exe"
 
-# Wine on Darwin loads aarch64-unix/libarm64ecfex.so next to the builtin DLL.
 if [[ "$(uname -s)" == Darwin ]]; then
-  unixlib="$out/libarm64ecfex.so"
+  unixlib="$out/cross86-arm64ec.so"
   xcrun clang -arch arm64 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET:-12.0}" \
-    -O2 -Wall -Werror -dynamiclib -install_name @rpath/libarm64ecfex.so \
+    -O2 -Wall -Werror -dynamiclib -install_name @rpath/cross86-arm64ec.so \
     -o "$unixlib" "$root/frontends/frontend-arm64ec/unixlib-darwin.c"
   nm -gU "$unixlib" | grep -q '___wine_unix_call_funcs' || {
     echo "Darwin unix library does not export __wine_unix_call_funcs: $unixlib" >&2
@@ -94,4 +92,4 @@ if [[ "$(uname -s)" == Darwin ]]; then
   echo "$unixlib"
 fi
 
-echo "$out/xtajit64se.dll"
+echo "$out/cross86-arm64ec.dll"

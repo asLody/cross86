@@ -139,10 +139,10 @@ $target = Get-Process -Name $ProcessName |
     Sort-Object WorkingSet64 -Descending |
     Select-Object -First 1
 $remoteModule = $target.Modules |
-    Where-Object ModuleName -eq 'cross86jit64se.dll' |
+    Where-Object ModuleName -eq 'cross86-arm64ec.dll' |
     Select-Object -First 1
 if ($null -eq $remoteModule) {
-    throw "cross86jit64se.dll is not loaded in PID $($target.Id)"
+    throw "cross86-arm64ec.dll is not loaded in PID $($target.Id)"
 }
 
 $handle = [IntPtr]::Zero

@@ -1,4 +1,4 @@
-LIBRARY libwow64fex.dll
+LIBRARY cross86-wow64.dll
 
 EXPORTS
   BTCpuFlushInstructionCache2

@@ -29,8 +29,8 @@ if [[ "${CROSS86_ARM64EC_SKIP_BUILD:-0}" != 1 ]]; then
 fi
 
 install -m 0644 \
-  "$root/target/arm64ec-pc-windows-msvc/$profile/libarm64ecfex.dll" \
-  "$prefix/drive_c/windows/system32/libarm64ecfex.dll"
+  "$root/target/arm64ec-pc-windows-msvc/$profile/cross86-arm64ec.dll" \
+  "$prefix/drive_c/windows/system32/cross86-arm64ec.dll"
 
 "$cc" "$guest/hello.c" -O2 -o "$out/hello.exe"
 "$cc" "$guest/hello.c" -O2 -c -o "$out/hybrid-entry-x64.o"

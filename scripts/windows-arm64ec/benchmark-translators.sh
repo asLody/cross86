@@ -18,12 +18,12 @@ native_source="$root/benchmarks/windows-arm64ec/translator-bench-native.c"
 output="$root/target/windows-arm64ec-bench/$image"
 native_output="$root/target/windows-arm64ec-bench/$native_image"
 reference_dll="${XTAJIT64SE_REFERENCE:-/Users/me/Documents/xtajit/xtajit64se.dll}"
-cross86_dll="${CROSS86_WINDOWS_DLL:-$root/target/arm64ec-pc-windows-msvc/release-dev/xtajit64se.dll}"
+cross86_dll="${CROSS86_WINDOWS_DLL:-$root/target/arm64ec-pc-windows-msvc/release-dev/cross86-arm64ec.dll}"
 remote_reference="$remote_root_slash/xtajit64se-reference.dll"
-remote_cross86="$remote_root_slash/cross86jit64se-bench.dll"
+remote_cross86="$remote_root_slash/cross86-arm64ec-bench.dll"
 remote_reference_win="$remote_root\xtajit64se-reference.dll"
-remote_cross86_win="$remote_root\cross86jit64se-bench.dll"
-system_slot='C:\Windows\System32\cross86jit64se.dll'
+remote_cross86_win="$remote_root\cross86-arm64ec-bench.dll"
+system_slot='C:\Windows\System32\cross86-arm64ec.dll'
 duration_ms="${CROSS86_BENCH_DURATION_MS:-1000}"
 samples="${CROSS86_BENCH_SAMPLES:-7}"
 warmups="${CROSS86_BENCH_WARMUPS:-2}"
@@ -124,9 +124,9 @@ write_metadata() {
     \$files = @(
       'C:\Windows\System32\xtajit64.dll',
       'C:\Windows\System32\xtajit64se.dll',
-      'C:\Windows\System32\cross86jit64se.dll',
+      'C:\Windows\System32\cross86-arm64ec.dll',
       'C:\cross86\xtajit64se-reference.dll',
-      'C:\cross86\cross86jit64se-bench.dll'
+      'C:\cross86\cross86-arm64ec-bench.dll'
     )
     [ordered]@{
       schema = 1

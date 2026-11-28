@@ -18,7 +18,7 @@ CROSS86_BENCH_DURATION_MS=250 CROSS86_BENCH_SAMPLES=3 \
   scripts/windows-arm64ec/benchmark-translators.sh run both indirect
 ```
 
-The runner copies each selected DLL into the dedicated `cross86jit64se.dll`
+The runner copies each selected DLL into the dedicated `cross86-arm64ec.dll`
 slot before starting a sample and maps only `translator-bench.exe` to that
 slot. It restores the cross86 candidate and removes the benchmark mapping after
 a full matrix, including failed runs. It does not change mappings for Steam,

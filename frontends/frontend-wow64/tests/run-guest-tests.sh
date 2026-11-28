@@ -4,13 +4,13 @@ set -euo pipefail
 wine="${WINE_LOADER:?set WINE_LOADER to the native AArch64 Wine loader}"
 wineserver="${WINESERVER:?set WINESERVER to the matching wineserver}"
 prefix="${WINEPREFIX:?set WINEPREFIX to an isolated test prefix}"
-dll="${CROSS86_WOW64_DLL:?set CROSS86_WOW64_DLL to libwow64fex.dll}"
+dll="${CROSS86_WOW64_DLL:?set CROSS86_WOW64_DLL to cross86-wow64.dll}"
 bins="${WOW64_TEST_BIN_DIR:?set WOW64_TEST_BIN_DIR to the compiled guest directory}"
 run="$(mktemp -d "${TMPDIR:-/tmp}/cross86-wow64-tests.XXXXXX")"
 
-prefix_dll="$prefix/drive_c/windows/system32/libwow64fex.dll"
+prefix_dll="$prefix/drive_c/windows/system32/cross86-wow64.dll"
 installed=0
-builtin_dll="${CROSS86_WOW64_BUILTIN_DIR:+$CROSS86_WOW64_BUILTIN_DIR/libwow64fex.dll}"
+builtin_dll="${CROSS86_WOW64_BUILTIN_DIR:+$CROSS86_WOW64_BUILTIN_DIR/cross86-wow64.dll}"
 builtin_installed=0
 
 cleanup() {
@@ -30,7 +30,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-install -m 0644 "$dll" "$run/libwow64fex.dll"
+install -m 0644 "$dll" "$run/cross86-wow64.dll"
 export WINEDLLPATH="$run"
 export WINEDEBUG="${WINEDEBUG:--all}"
 

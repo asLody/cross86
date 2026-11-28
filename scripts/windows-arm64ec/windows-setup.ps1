@@ -8,13 +8,13 @@ $ErrorActionPreference = "Stop"
 
 $root = $Root
 if ([string]::IsNullOrEmpty($Translator)) {
-    $Translator = Join-Path $root "xtajit64se.dll"
+    $Translator = Join-Path $root "cross86-arm64ec.dll"
 }
 if ([string]::IsNullOrEmpty($CacheService)) {
     $CacheService = Join-Path $root "cross86-cache-service.exe"
 }
 $log = Join-Path $root "setup.log"
-$target = "C:\Windows\System32\cross86jit64se.dll"
+$target = "C:\Windows\System32\cross86-arm64ec.dll"
 $cacheServiceTarget = "C:\Windows\System32\cross86-cache-service.exe"
 $mapper = "C:\Windows\System32\cross86-translator-map.ps1"
 $debugger = "C:\Program Files\cross86\debugger"
@@ -45,7 +45,7 @@ Copy-Item -Force $CacheService $cacheServiceTarget
 Start-Process -WindowStyle Hidden $cacheServiceTarget
 
 New-Item -Force -Path $selector | Out-Null
-New-ItemProperty -Force -Path $selector -Name "hello-x64.exe" -Value "cross86jit64se.dll" | Out-Null
+New-ItemProperty -Force -Path $selector -Name "hello-x64.exe" -Value "cross86-arm64ec.dll" | Out-Null
 
 Copy-Item -Force (Join-Path $root "windows-map.ps1") $mapper
 $action = New-ScheduledTaskAction `

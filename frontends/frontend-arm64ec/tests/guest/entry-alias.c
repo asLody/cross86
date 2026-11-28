@@ -18,12 +18,9 @@ static void CALLBACK threadpool_callback(
 }
 
 int main(void) {
-    HMODULE translator = GetModuleHandleW(L"xtajit64se.dll");
+    HMODULE translator = GetModuleHandleW(L"cross86-arm64ec.dll");
     if (!translator) {
-        translator = GetModuleHandleW(L"cross86jit64se.dll");
-    }
-    if (!translator) {
-        translator = GetModuleHandleW(L"libarm64ecfex.dll");
+        translator = GetModuleHandleW(L"xtajit64se.dll");
     }
     if (!translator) {
         return 2;

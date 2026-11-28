@@ -35,8 +35,8 @@ try {
         throw "could not open the ARM64X image selector"
     }
     if ($action -eq "map") {
-        $key.SetValue($image, "cross86jit64se.dll", [Microsoft.Win32.RegistryValueKind]::String)
-        $value = "cross86jit64se.dll"
+        $key.SetValue($image, "cross86-arm64ec.dll", [Microsoft.Win32.RegistryValueKind]::String)
+        $value = "cross86-arm64ec.dll"
     } else {
         $key.DeleteValue($image, $false)
         $value = "system"
