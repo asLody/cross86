@@ -36,7 +36,7 @@ fn platform_defaults() -> ProcessConfig {
             runtime_capabilities: backend_aarch64::RuntimeCapabilities {
                 dynamic_unaligned_tso_patches: true,
                 interrupt_polling: true,
-                ..backend_aarch64::RuntimeCapabilities::default()
+                callret_guard_pages: true,
             },
             guest_abi: backend_aarch64::GuestAbiOptions {
                 software_interrupt: SoftwareInterruptAbi::Windows,
@@ -118,7 +118,7 @@ mod tests {
         );
         assert!(options.runtime_capabilities.dynamic_unaligned_tso_patches);
         assert!(options.runtime_capabilities.interrupt_polling);
-        assert!(!options.runtime_capabilities.callret_guard_pages);
+        assert!(options.runtime_capabilities.callret_guard_pages);
         assert_eq!(
             resolved.config.engine.block_budget().instruction_limit,
             5000

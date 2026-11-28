@@ -96,6 +96,21 @@ impl MachineState for NativeMachine<'_> {
     }
 }
 
+fn recover_callret_guard(
+    exception: &ExceptionRecord,
+    native: &mut NativeContext,
+    state: &mut thread::ThreadState,
+) -> bool {
+    exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && exception.number_parameters >= 2
+        && exception.exception_information[0] == EXCEPTION_WRITE_FAULT
+        && crate::callret::recover_guard_fault(
+            &mut state.context,
+            &mut native.x[usize::from(backend_aarch64::CALLRET_SP)],
+            exception.exception_information[1] as u64,
+        )
+}
+
 pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> bool {
     let Some(process) = process::get() else {
         return false;
@@ -103,6 +118,9 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
     let Some(state) = thread::current() else {
         return false;
     };
+    if recover_callret_guard(exception, native, state) {
+        return true;
+    }
     let fault_kind = if exception.exception_code == EXCEPTION_DATATYPE_MISALIGNMENT {
         HostFaultKind::Alignment
     } else {

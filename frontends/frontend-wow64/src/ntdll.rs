@@ -186,6 +186,45 @@ pub fn allocate(size: usize, protection: u32) -> Option<usize> {
     Some(address as usize)
 }
 
+pub fn reserve(size: usize) -> Result<*mut c_void, NtStatus> {
+    let mut address = ptr::null_mut();
+    let mut region_size = size;
+    let status = unsafe {
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut address,
+            0,
+            &mut region_size,
+            MEM_RESERVE | MEM_TOP_DOWN,
+            PAGE_NOACCESS,
+        )
+    };
+    if status < 0 {
+        return Err(status);
+    }
+    if address as usize <= u32::MAX as usize {
+        free(address as usize);
+        return Err(crate::abi::STATUS_UNSUCCESSFUL);
+    }
+    Ok(address)
+}
+
+pub fn commit(address: *mut c_void, size: usize, protection: u32) -> Result<(), NtStatus> {
+    let mut base = address;
+    let mut region_size = size;
+    let status = unsafe {
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut base,
+            0,
+            &mut region_size,
+            MEM_COMMIT,
+            protection,
+        )
+    };
+    if status < 0 { Err(status) } else { Ok(()) }
+}
+
 pub fn allocate_bop() -> Option<usize> {
     let mut address = ptr::null_mut();
     let mut region_size = 4;

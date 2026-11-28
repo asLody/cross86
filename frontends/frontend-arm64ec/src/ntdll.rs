@@ -140,6 +140,11 @@ pub static WineNtProtectVirtualMemorySyscallId: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 pub static WineNtQueryVirtualMemorySyscallId: AtomicU64 = AtomicU64::new(0);
 
+const UNSET_SYSCALL_ID: u64 = u64::MAX;
+static WINE_NT_QUERY_PERFORMANCE_COUNTER_SYSCALL_ID: AtomicU64 =
+    AtomicU64::new(UNSET_SYSCALL_ID);
+static WINE_NT_YIELD_EXECUTION_SYSCALL_ID: AtomicU64 = AtomicU64::new(UNSET_SYSCALL_ID);
+
 #[repr(C)]
 struct ExportDirectory {
     characteristics: u32,
@@ -1236,6 +1241,14 @@ pub fn initialize(module: *mut c_void) -> bool {
     WineNtFreeVirtualMemorySyscallId.store(free_id as u64, Ordering::Relaxed);
     WineNtProtectVirtualMemorySyscallId.store(protect_id as u64, Ordering::Relaxed);
     WineNtQueryVirtualMemorySyscallId.store(query_id as u64, Ordering::Relaxed);
+    if !dispatcher.is_null() {
+        if let Some(id) = syscall_id(module, exports, b"NtQueryPerformanceCounter") {
+            WINE_NT_QUERY_PERFORMANCE_COUNTER_SYSCALL_ID.store(id as u64, Ordering::Relaxed);
+        }
+        if let Some(id) = syscall_id(module, exports, b"NtYieldExecution") {
+            WINE_NT_YIELD_EXECUTION_SYSCALL_ID.store(id as u64, Ordering::Relaxed);
+        }
+    }
     NT_FLUSH_INSTRUCTION_CACHE.store(flush as usize, Ordering::Release);
     WineSyscallDispatcher.store(dispatcher, Ordering::Release);
     if !dispatcher.is_null() {
@@ -1580,7 +1593,28 @@ pub fn query(address: usize) -> Result<MemoryBasicInformation, i32> {
 
 #[inline]
 pub(crate) fn query_virtual_memory_syscall_id() -> u64 {
+    if !uses_wine_synchronous_notifications() {
+        return 0;
+    }
     WineNtQueryVirtualMemorySyscallId.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn query_performance_counter_syscall_id() -> Option<u64> {
+    if !uses_wine_synchronous_notifications() {
+        return None;
+    }
+    let id = WINE_NT_QUERY_PERFORMANCE_COUNTER_SYSCALL_ID.load(Ordering::Acquire);
+    (id != UNSET_SYSCALL_ID).then_some(id)
+}
+
+#[inline]
+pub(crate) fn yield_execution_syscall_id() -> Option<u64> {
+    if !uses_wine_synchronous_notifications() {
+        return None;
+    }
+    let id = WINE_NT_YIELD_EXECUTION_SYSCALL_ID.load(Ordering::Acquire);
+    (id != UNSET_SYSCALL_ID).then_some(id)
 }
 
 #[inline]
@@ -1612,6 +1646,16 @@ pub(crate) fn query_virtual_memory_raw(
             return_size as usize as *mut usize,
         )
     }
+}
+
+#[inline]
+pub(crate) fn query_performance_counter_raw(counter: *mut i64, frequency: *mut i64) -> i32 {
+    unsafe { NtQueryPerformanceCounter(counter, frequency) }
+}
+
+#[inline]
+pub(crate) fn yield_execution_raw() -> i32 {
+    unsafe { NtYieldExecution() }
 }
 
 #[inline]
@@ -1988,6 +2032,8 @@ unsafe extern "system" {
     fn NtReleaseMutant(mutant: *mut c_void, previous_count: *mut i32) -> i32;
     fn NtWaitForSingleObject(handle: *mut c_void, alertable: u8, timeout: *const i64) -> i32;
     fn NtDelayExecution(alertable: u8, delay_interval: *const i64) -> i32;
+    fn NtYieldExecution() -> i32;
+    fn NtQueryPerformanceCounter(counter: *mut i64, frequency: *mut i64) -> i32;
     fn NtWaitForMultipleObjects(
         count: u32,
         handles: *const *mut c_void,

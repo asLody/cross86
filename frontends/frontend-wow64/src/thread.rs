@@ -145,10 +145,13 @@ impl ThreadState {
     pub fn new(process: &'static Process) -> Self {
         let wow_teb = ntdll::wow_teb();
         let control = Arc::new(ThreadControl::new());
-        let runner = process.engine.new_thread(Wow64Thread {
-            wow_teb,
-            control: Arc::clone(&control),
-        });
+        let runner = process.engine.new_thread_with_callret(
+            Wow64Thread {
+                wow_teb,
+                control: Arc::clone(&control),
+            },
+            crate::callret::guarded_callret_stack(),
+        );
         let mut context = Box::new(GuestContext::default());
         context.cs = 0x23;
         context.ss = 0x2b;
@@ -507,16 +510,20 @@ fn derive_float_save_from_fx(
     extended_registers: &[u8; 512],
 ) -> Option<Wow64FloatingSaveArea> {
     let mut register_area = [0_u8; 80];
-    let tag_word = runtime::helpers::x87_full_tag_word(context);
-    for slot in 0..8_u8 {
-        if (context.x87_tag_abridged >> slot) & 1 == 0 {
-            let idx = slot as usize;
-            if ((context.x87_precise_valid >> idx) & 1) != 0 || context.x87_stack[idx] != 0 {
-                return None;
+    let tag_word = if context.x87_tag_abridged == 0 {
+        if context.x87_precise_valid != 0 || context.x87_stack != [0; 8] {
+            return None;
+        }
+        0xffff_u16
+    } else {
+        for slot in 0..8_u8 {
+            if (context.x87_tag_abridged >> slot) & 1 == 0 {
+                let idx = slot as usize;
+                if ((context.x87_precise_valid >> idx) & 1) != 0 || context.x87_stack[idx] != 0 {
+                    return None;
+                }
             }
         }
-    }
-    if context.x87_tag_abridged != 0 {
         for logical in 0..8_usize {
             let slot = context.x87_top.wrapping_add(logical as u8) & 7;
             if ((context.x87_tag_abridged >> slot) & 1) != 0 {
@@ -525,7 +532,8 @@ fn derive_float_save_from_fx(
                 register_area[dst..dst + 10].copy_from_slice(&extended_registers[src..src + 10]);
             }
         }
-    }
+        runtime::helpers::x87_full_tag_word(context)
+    };
     let status_word =
         synthesize_x87_status_word(context.fp_status, context.fp_control, context.x87_top);
     Some(Wow64FloatingSaveArea {
@@ -794,5 +802,19 @@ mod tests {
             };
             assert_eq!(combined_bytes, baseline_bytes);
         }
+    }
+
+    #[test]
+    fn empty_x87_fast_path_bails_out_when_empty_slot_has_residual_payload() {
+        let mut guest = GuestContext::default();
+        guest.x87_stack[2] = 1.0_f64.to_bits();
+        assert!(derive_float_save_from_fx(&guest, &[0; 512]).is_none());
+
+        let mut clean = GuestContext::default();
+        clean.fp_control = 0x037f;
+        let derived = derive_float_save_from_fx(&clean, &[0; 512])
+            .unwrap_or_else(|| panic!("expected fast path hit"));
+        assert_eq!(derived.tag_word, 0xffff_ffff);
+        assert_eq!(derived.register_area, [0; 80]);
     }
 }

@@ -151,26 +151,33 @@ pub(crate) fn query_current(address: usize) -> Result<MemoryBasicInformation, i3
     Ok(info)
 }
 
-pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> bool {
-    let syscall_id = ntdll::query_virtual_memory_syscall_id();
+pub(crate) fn try_handle_syscall(context: &mut GuestContext) -> bool {
     let number = context.gpr[Gpr::Rax.index()];
-    if syscall_id == 0 {
+    let query_id = ntdll::query_virtual_memory_syscall_id();
+    if query_id != 0 && number == query_id {
+        return handle_nt_query_virtual_memory(context);
+    }
+    if ntdll::query_performance_counter_syscall_id() == Some(number) {
+        return handle_nt_query_performance_counter(context);
+    }
+    if ntdll::yield_execution_syscall_id() == Some(number) {
+        return handle_nt_yield_execution(context);
+    }
+    if query_id == 0 {
         log_query_event(b"vq_no_id", context, &[number]);
-        return false;
+    } else if crate::perf_map::transfer_log_enabled()
+        && OTHER_SYSCALL_LOG_BUDGET
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
+                budget.checked_sub(1)
+            })
+            .is_ok()
+    {
+        log_query_event(b"vq_other", context, &[query_id, number]);
     }
-    if number != syscall_id {
-        if crate::perf_map::transfer_log_enabled()
-            && OTHER_SYSCALL_LOG_BUDGET
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
-                    budget.checked_sub(1)
-                })
-                .is_ok()
-        {
-            log_query_event(b"vq_other", context, &[syscall_id, number]);
-        }
-        return false;
-    }
+    false
+}
 
+fn handle_nt_query_virtual_memory(context: &mut GuestContext) -> bool {
     let process = context.gpr[Gpr::R10.index()];
     let address = context.gpr[Gpr::Rdx.index()];
     let information_class = context.gpr[Gpr::R8.index()];
@@ -202,7 +209,7 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
         log_query_event(b"vq_stack_fail", context, &[]);
         return false;
     };
-    if information_size != MEMORY_BASIC_INFORMATION_SIZE as u64 || return_size != 0 {
+    if !accepts_query_information_size(information_size) {
         log_query_event(
             b"vq_bad_stack",
             context,
@@ -217,7 +224,7 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
 
     let (cached, generation) = QUERY_CACHE.read().find(process, address);
     if let Some(info) = cached {
-        if ntdll::write_memory_raw(information, &info).is_ok() {
+        if write_query_result_with(information, return_size, &info, ntdll::write_memory_raw) {
             log_query_event(b"vq_hit", context, &[address, information]);
             finish_syscall(context, STATUS_SUCCESS);
             return true;
@@ -234,24 +241,100 @@ pub(crate) fn try_handle_nt_query_virtual_memory(context: &mut GuestContext) -> 
         information_size as usize,
         return_size,
     );
-    if status >= 0 {
-        if let Some((info, bytes)) = read_info(information) {
-            QUERY_CACHE
-                .write()
-                .insert_if_generation(generation, process, address, &info, bytes);
-            log_query_event(
-                b"vq_insert",
-                context,
-                &[
-                    address,
-                    info.base_address as usize as u64,
-                    info.region_size as u64,
-                ],
-            );
-        }
+    if status >= 0 && let Some((info, bytes)) = read_info(information) {
+        QUERY_CACHE
+            .write()
+            .insert_if_generation(generation, process, address, &info, bytes);
+        log_query_event(
+            b"vq_insert",
+            context,
+            &[
+                address,
+                info.base_address as usize as u64,
+                info.region_size as u64,
+            ],
+        );
     }
     log_query_event(b"vq_slow", context, &[address, status as u32 as u64]);
     finish_syscall(context, status);
+    true
+}
+
+fn handle_nt_query_performance_counter(context: &mut GuestContext) -> bool {
+    let counter_ptr = context.gpr[Gpr::R10.index()];
+    let frequency_ptr = context.gpr[Gpr::Rdx.index()];
+    if counter_ptr == 0 {
+        return false;
+    }
+    let mut counter = 0_i64;
+    let mut frequency = 0_i64;
+    let frequency_out = if frequency_ptr != 0 {
+        ptr::addr_of_mut!(frequency)
+    } else {
+        ptr::null_mut()
+    };
+    let status = ntdll::query_performance_counter_raw(ptr::addr_of_mut!(counter), frequency_out);
+    if !write_qpc_result_with(
+        status,
+        counter_ptr,
+        frequency_ptr,
+        counter,
+        frequency,
+        ntdll::write_memory_raw,
+    ) {
+        return false;
+    }
+    finish_syscall(context, status);
+    true
+}
+
+fn handle_nt_yield_execution(context: &mut GuestContext) -> bool {
+    let status = ntdll::yield_execution_raw();
+    finish_syscall(context, status);
+    true
+}
+
+#[inline]
+const fn accepts_query_information_size(information_size: u64) -> bool {
+    information_size >= MEMORY_BASIC_INFORMATION_SIZE as u64
+        && information_size <= usize::MAX as u64
+}
+
+fn write_query_result_with<E>(
+    information: u64,
+    return_size: u64,
+    info: &[u8; MEMORY_BASIC_INFORMATION_SIZE],
+    mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
+) -> bool {
+    if write(information, info).is_err() {
+        return false;
+    }
+    if return_size != 0 {
+        let written = (MEMORY_BASIC_INFORMATION_SIZE as u64).to_le_bytes();
+        if write(return_size, &written).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_qpc_result_with<E>(
+    status: i32,
+    counter_ptr: u64,
+    frequency_ptr: u64,
+    counter: i64,
+    frequency: i64,
+    mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
+) -> bool {
+    if status < 0 {
+        return true;
+    }
+    if write(counter_ptr, &counter.to_le_bytes()).is_err() {
+        return false;
+    }
+    if frequency_ptr != 0 && write(frequency_ptr, &frequency.to_le_bytes()).is_err() {
+        return false;
+    }
     true
 }
 
@@ -381,5 +464,79 @@ mod tests {
         assert_eq!(cache.find(1, 0x10000).0, None);
         cache.insert_if_generation(generation, 1, 0x10000, &info, bytes);
         assert_eq!(cache.find(1, 0x10000).0, None);
+    }
+
+    #[test]
+    fn query_virtual_memory_writeback_supports_non_null_return_size_and_larger_buffers() {
+        assert!(!accepts_query_information_size(
+            (MEMORY_BASIC_INFORMATION_SIZE - 1) as u64
+        ));
+        assert!(accepts_query_information_size(
+            MEMORY_BASIC_INFORMATION_SIZE as u64
+        ));
+        assert!(accepts_query_information_size(
+            (MEMORY_BASIC_INFORMATION_SIZE + 16) as u64
+        ));
+
+        let payload = [0x5a_u8; MEMORY_BASIC_INFORMATION_SIZE];
+        let mut writes = alloc::vec::Vec::new();
+        assert!(write_query_result_with(0x1000, 0x2000, &payload, |addr, data| {
+            writes.push((addr, data.to_vec()));
+            Ok::<(), i32>(())
+        }));
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, 0x1000);
+        assert_eq!(writes[0].1.as_slice(), &payload);
+        assert_eq!(writes[1].0, 0x2000);
+        assert_eq!(
+            writes[1].1.as_slice(),
+            &(MEMORY_BASIC_INFORMATION_SIZE as u64).to_le_bytes()
+        );
+
+        let mut null_ret_writes = 0_usize;
+        assert!(write_query_result_with(0x1000, 0, &payload, |_, _| {
+            null_ret_writes += 1;
+            Ok::<(), i32>(())
+        }));
+        assert_eq!(null_ret_writes, 1);
+
+        assert!(!write_query_result_with(0x1000, 0x2000, &payload, |addr, _| {
+            if addr == 0x2000 { Err(-1) } else { Ok(()) }
+        }));
+    }
+
+    #[test]
+    fn qpc_writeback_handles_optional_frequency_and_error_status() {
+        let mut writes = alloc::vec::Vec::new();
+        assert!(write_qpc_result_with(
+            STATUS_SUCCESS,
+            0x3000,
+            0x3008,
+            0x1122_3344_5566_7788,
+            10_000_000,
+            |addr, data| {
+                writes.push((addr, data.to_vec()));
+                Ok::<(), i32>(())
+            }
+        ));
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0], (0x3000, 0x1122_3344_5566_7788_i64.to_le_bytes().to_vec()));
+        assert_eq!(writes[1], (0x3008, 10_000_000_i64.to_le_bytes().to_vec()));
+
+        let mut error_writes = 0_usize;
+        assert!(write_qpc_result_with(-1, 0x3000, 0x3008, 1, 2, |_, _| {
+            error_writes += 1;
+            Ok::<(), i32>(())
+        }));
+        assert_eq!(error_writes, 0);
+
+        assert!(!write_qpc_result_with(
+            STATUS_SUCCESS,
+            0x3000,
+            0x3008,
+            1,
+            2,
+            |addr, _| if addr == 0x3008 { Err(-1) } else { Ok(()) }
+        ));
     }
 }

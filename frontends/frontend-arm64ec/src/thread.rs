@@ -579,9 +579,7 @@ impl ThreadState {
                 let target = {
                     let _callbacks = unsafe { CallbackGuard::enter() };
                     process_native_work();
-                    if crate::syscall_fastpath::try_handle_nt_query_virtual_memory(
-                        &mut self.context,
-                    ) {
+                    if crate::syscall_fastpath::try_handle_syscall(&mut self.context) {
                         return if trap_flag_single_step {
                             self.finish_single_step()
                         } else {

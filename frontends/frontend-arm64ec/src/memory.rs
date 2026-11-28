@@ -21,7 +21,9 @@ const PAGE_GUARD: u32 = 0x100;
 const MEM_IMAGE: u32 = 0x0100_0000;
 const CODE_RANGE_CACHE_SIZE: usize = 256;
 const PERMISSION_CACHE_SIZE: usize = 256;
-const NATIVE_FFS_CACHE_SIZE: usize = 256;
+const NATIVE_FFS_CACHE_SIZE: usize = 512;
+const EXPORT_IMAGE_CACHE_SIZE: usize = 16;
+const MAX_PE_EXPORTS: usize = 65_536;
 const FAST_FORWARD_SEQUENCE: [u8; 10] =
     [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9];
 const NATIVE_LEAF_WORDS: usize = 1024;
@@ -268,10 +270,72 @@ impl NativeFfsCache {
     }
 }
 
+#[derive(Clone)]
+struct ExportImageEntry {
+    image_base: u64,
+    exports: alloc::sync::Arc<[(u32, u32)]>,
+}
+
+struct ExportImageCache {
+    sequence: u64,
+    entries: [Option<ExportImageEntry>; EXPORT_IMAGE_CACHE_SIZE],
+    next_victim: usize,
+}
+
+impl ExportImageCache {
+    const fn new() -> Self {
+        Self {
+            sequence: 0,
+            entries: [const { None }; EXPORT_IMAGE_CACHE_SIZE],
+            next_victim: 0,
+        }
+    }
+
+    fn find(&self, sequence: u64, image_base: u64) -> Option<alloc::sync::Arc<[(u32, u32)]>> {
+        if self.sequence != sequence {
+            return None;
+        }
+        for entry in self.entries.iter().flatten() {
+            if entry.image_base == image_base {
+                return Some(alloc::sync::Arc::clone(&entry.exports));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, sequence: u64, image_base: u64, exports: alloc::sync::Arc<[(u32, u32)]>) {
+        if self.sequence != sequence {
+            self.entries = [const { None }; EXPORT_IMAGE_CACHE_SIZE];
+            self.next_victim = 0;
+            self.sequence = sequence;
+        }
+        let new_entry = ExportImageEntry {
+            image_base,
+            exports,
+        };
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|entry| entry.image_base == image_base))
+        {
+            *slot = Some(new_entry);
+            return;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(new_entry);
+            return;
+        }
+        let victim = self.next_victim % EXPORT_IMAGE_CACHE_SIZE;
+        self.next_victim = (victim + 1) % EXPORT_IMAGE_CACHE_SIZE;
+        self.entries[victim] = Some(new_entry);
+    }
+}
+
 static CODE_RANGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static CODE_RANGE_CACHE: RwLock<CodeRangeCache> = RwLock::new(CodeRangeCache::new());
 static PERMISSION_CACHE: RwLock<PermissionCache> = RwLock::new(PermissionCache::new());
 static NATIVE_FFS_CACHE: RwLock<NativeFfsCache> = RwLock::new(NativeFfsCache::new());
+static EXPORT_IMAGE_CACHE: RwLock<ExportImageCache> = RwLock::new(ExportImageCache::new());
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Arm64EcFrontend;
@@ -430,11 +494,13 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"GetCurrentProcess",
     b"GetCurrentProcessId",
     b"GetCurrentProcessorNumber",
+    b"GetCurrentProcessorNumberEx",
     b"GetCurrentThread",
     b"GetCurrentThreadId",
     b"GetLastError",
     b"GetTickCount",
     b"GetTickCount64",
+    b"IsProcessorFeaturePresent",
     b"QueryPerformanceCounter",
     b"QueryPerformanceFrequency",
     b"RtlCompareMemory",
@@ -442,10 +508,13 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"RtlFillMemory",
     b"RtlGetCurrentPeb",
     b"RtlGetCurrentProcessorNumber",
+    b"RtlGetCurrentProcessorNumberEx",
+    b"RtlGetLastNtStatus",
     b"RtlGetLastWin32Error",
     b"RtlMoveMemory",
     b"RtlQueryPerformanceCounter",
     b"RtlQueryPerformanceFrequency",
+    b"RtlSetLastNtStatus",
     b"RtlSetLastWin32Error",
     b"RtlZeroMemory",
     b"SetLastError",
@@ -456,6 +525,10 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"_byteswap_ushort",
     b"_finite",
     b"_isnan",
+    b"_rotl",
+    b"_rotl64",
+    b"_rotr",
+    b"_rotr64",
     b"abs",
     b"isalnum",
     b"isalpha",
@@ -475,6 +548,7 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"memcpy",
     b"memmove",
     b"memset",
+    b"strcat",
     b"strchr",
     b"strcmp",
     b"strcpy",
@@ -487,6 +561,7 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"strstr",
     b"tolower",
     b"toupper",
+    b"wcscat",
     b"wcschr",
     b"wcscmp",
     b"wcscpy",
@@ -497,54 +572,151 @@ const LEAF_EXPORTS: &[&[u8]] = &[
     b"wcsnlen_s",
     b"wcsrchr",
     b"wcsstr",
+    b"wmemchr",
+    b"wmemcmp",
+    b"wmemcpy",
+    b"wmemmove",
+    b"wmemset",
 ];
 
-fn lookup_leaf_export(address: u64) -> Option<(bool, [u8; 16])> {
-    let image = query(address).ok()?.allocation_base as u64;
-    let target = u32::try_from(address.checked_sub(image)?).ok()?;
+const fn bytes_lt(left: &[u8], right: &[u8]) -> bool {
+    let mut i = 0;
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] {
+            return left[i] < right[i];
+        }
+        i += 1;
+    }
+    left.len() < right.len()
+}
+
+const _: () = {
+    let mut i = 1;
+    while i < LEAF_EXPORTS.len() {
+        assert!(bytes_lt(LEAF_EXPORTS[i - 1], LEAF_EXPORTS[i]));
+        i += 1;
+    }
+};
+
+fn is_leaf_export_name(name: &[u8]) -> bool {
+    let Some(nul) = name.iter().position(|&byte| byte == 0) else {
+        return false;
+    };
+    let candidate = &name[..nul];
+    LEAF_EXPORTS.binary_search(&candidate).is_ok()
+}
+
+fn load_image_exports(image: u64) -> Option<alloc::sync::Arc<[(u32, u32)]>> {
     let read_u32 = |rva: u64| {
         let mut bytes = [0; 4];
         read_process_memory(image.checked_add(rva)?, &mut bytes).ok()?;
         Some(u32::from_le_bytes(bytes))
     };
     let headers = u64::from(read_u32(0x3c)?);
-    let directory = u64::from(read_u32(headers + 24 + 112)?);
+    let directory = u64::from(read_u32(headers.checked_add(24 + 112)?)?);
     if directory == 0 {
+        return Some(alloc::sync::Arc::from(alloc::vec::Vec::new()));
+    }
+    let field = |offset: u64| read_u32(directory.checked_add(offset)?).map(u64::from);
+    let functions = usize::try_from(field(20)?).ok()?;
+    let names = usize::try_from(field(24)?).ok()?;
+    if functions == 0 || names == 0 || functions > MAX_PE_EXPORTS || names > MAX_PE_EXPORTS {
+        return Some(alloc::sync::Arc::from(alloc::vec::Vec::new()));
+    }
+    let (function_table, name_table, ordinal_table) = (field(28)?, field(32)?, field(36)?);
+    let mut func_bytes = alloc::vec![0_u8; functions.checked_mul(4)?];
+    read_process_memory(image.checked_add(function_table)?, &mut func_bytes).ok()?;
+    let mut name_bytes = alloc::vec![0_u8; names.checked_mul(4)?];
+    read_process_memory(image.checked_add(name_table)?, &mut name_bytes).ok()?;
+    let mut ord_bytes = alloc::vec![0_u8; names.checked_mul(2)?];
+    read_process_memory(image.checked_add(ordinal_table)?, &mut ord_bytes).ok()?;
+
+    let mut pairs = alloc::vec::Vec::with_capacity(names);
+    for (ord_chunk, name_chunk) in ord_bytes
+        .chunks_exact(2)
+        .zip(name_bytes.chunks_exact(4))
+    {
+        let ordinal = usize::from(u16::from_le_bytes([ord_chunk[0], ord_chunk[1]]));
+        let Some(func_offset) = ordinal.checked_mul(4) else {
+            continue;
+        };
+        let Some(func_chunk) = func_bytes.get(func_offset..func_offset + 4) else {
+            continue;
+        };
+        let func_rva = u32::from_le_bytes([
+            func_chunk[0],
+            func_chunk[1],
+            func_chunk[2],
+            func_chunk[3],
+        ]);
+        let name_rva = u32::from_le_bytes([
+            name_chunk[0],
+            name_chunk[1],
+            name_chunk[2],
+            name_chunk[3],
+        ]);
+        pairs.push((func_rva, name_rva));
+    }
+    pairs.sort_unstable_by_key(|&(func_rva, _)| func_rva);
+    Some(alloc::sync::Arc::from(pairs))
+}
+
+fn cached_image_exports(image: u64) -> Option<alloc::sync::Arc<[(u32, u32)]>> {
+    let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
+    if let Some(cached) = EXPORT_IMAGE_CACHE.read().find(sequence, image)
+        && CODE_RANGE_SEQUENCE.load(Ordering::Acquire) == sequence
+    {
+        return Some(cached);
+    }
+    let loaded = load_image_exports(image)?;
+    if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) == sequence {
+        EXPORT_IMAGE_CACHE
+            .write()
+            .insert(sequence, image, alloc::sync::Arc::clone(&loaded));
+    }
+    Some(loaded)
+}
+
+fn lookup_leaf_export(address: u64) -> Option<(bool, [u8; 16])> {
+    let image = query(address).ok()?.allocation_base as u64;
+    let target = u32::try_from(address.checked_sub(image)?).ok()?;
+    let exports = cached_image_exports(image)?;
+    if exports.is_empty() {
         return Some((false, [0; 16]));
     }
-    let field = |offset: u64| read_u32(directory + offset).map(u64::from);
-    let (functions, names) = (field(20)?, field(24)?);
-    let (function_table, name_table, ordinal_table) = (field(28)?, field(32)?, field(36)?);
-    let mut table = alloc::vec![0_u8; usize::try_from(functions).ok()? * 4];
-    read_process_memory(image + function_table, &mut table).ok()?;
-    let ordinal = table
-        .chunks_exact(4)
-        .position(|rva| rva == target.to_le_bytes())?;
-    let mut table = alloc::vec![0_u8; usize::try_from(names).ok()? * 2];
-    read_process_memory(image + ordinal_table, &mut table).ok()?;
-    let name_index = table
-        .chunks_exact(2)
-        .position(|value| usize::from(u16::from_le_bytes([value[0], value[1]])) == ordinal)?;
-    let name_rva = read_u32(name_table + name_index as u64 * 4)?;
-    let name_addr = image.checked_add(u64::from(name_rva))?;
-    let mut name = [0_u8; 64];
-    let page_avail = (4096 - (name_addr & 4095)) as usize;
-    let read_len = page_avail.min(name.len());
-    read_process_memory(name_addr, &mut name[..read_len]).ok()?;
-    if read_len < name.len() && !name[..read_len].contains(&0) {
-        let _ = read_process_memory(name_addr + read_len as u64, &mut name[read_len..]);
-    }
-    let mut prefix = [0_u8; 16];
-    for (dst, &byte) in prefix.iter_mut().zip(name.iter()) {
-        if byte == 0 {
+    let start = exports.partition_point(|&(rva, _)| rva < target);
+    let mut first_prefix: Option<[u8; 16]> = None;
+    for &(rva, name_rva) in &exports[start..] {
+        if rva != target {
             break;
         }
-        *dst = byte;
+        let Some(name_addr) = image.checked_add(u64::from(name_rva)) else {
+            continue;
+        };
+        let mut name = [0_u8; 64];
+        let page_avail = (4096 - (name_addr & 4095)) as usize;
+        let read_len = page_avail.min(name.len());
+        if read_process_memory(name_addr, &mut name[..read_len]).is_err() {
+            continue;
+        }
+        if read_len < name.len() && !name[..read_len].contains(&0) {
+            let _ = read_process_memory(name_addr + read_len as u64, &mut name[read_len..]);
+        }
+        let mut prefix = [0_u8; 16];
+        for (dst, &byte) in prefix.iter_mut().zip(name.iter()) {
+            if byte == 0 {
+                break;
+            }
+            *dst = byte;
+        }
+        if is_leaf_export_name(&name) {
+            return Some((true, prefix));
+        }
+        if first_prefix.is_none() {
+            first_prefix = Some(prefix);
+        }
     }
-    let matched = LEAF_EXPORTS
-        .iter()
-        .any(|leaf| name.get(..leaf.len()) == Some(*leaf) && name.get(leaf.len()) == Some(&0));
-    Some((matched, prefix))
+    first_prefix.map(|prefix| (false, prefix))
 }
 
 fn log_leaf_accept(address: u64, body: u64, name_prefix: [u8; 16]) {
@@ -1233,9 +1405,10 @@ fn allows_x64_translation(value: u32, _wine_synchronous: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeRangeCache, CodeRangeCacheEntry, LeafStep, MemoryPerms, NativeFfsCache,
-        PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PermissionCache,
-        PermissionCacheEntry, allows_x64_translation, leaf_holds_in, leaf_step, native_leaf_in,
+        CodeRangeCache, CodeRangeCacheEntry, ExportImageCache, LeafStep, MemoryPerms,
+        NativeFfsCache, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PermissionCache, PermissionCacheEntry, allows_x64_translation, is_leaf_export_name,
+        leaf_holds_in, leaf_step, native_leaf_in,
     };
 
     fn entry(start: u64, end: u64, perms: MemoryPerms) -> PermissionCacheEntry {
@@ -1488,5 +1661,25 @@ mod tests {
         cache.insert(1, 0x1000, Some((0x2000, true)));
         assert_eq!(cache.find(1, 0x1000), Some(Some((0x2000, true))));
         assert_eq!(cache.find(2, 0x1000), None);
+    }
+
+    #[test]
+    fn leaf_export_binary_search_and_image_cache_respect_sequence() {
+        assert!(is_leaf_export_name(b"GetCurrentThreadId\0extra"));
+        assert!(is_leaf_export_name(b"RtlGetLastNtStatus\0"));
+        assert!(is_leaf_export_name(b"wmemset\0"));
+        assert!(!is_leaf_export_name(b"VirtualAlloc\0"));
+        assert!(!is_leaf_export_name(b"memcpy"));
+
+        let mut cache = ExportImageCache::new();
+        assert!(cache.find(1, 0x1_0000).is_none());
+        let table: alloc::sync::Arc<[(u32, u32)]> =
+            alloc::sync::Arc::from(alloc::vec![(0x100, 0x200), (0x100, 0x210), (0x300, 0x220)]);
+        cache.insert(1, 0x1_0000, alloc::sync::Arc::clone(&table));
+        let hit = cache
+            .find(1, 0x1_0000)
+            .unwrap_or_else(|| panic!("expected cached export table"));
+        assert_eq!(hit.as_ref(), &[(0x100, 0x200), (0x100, 0x210), (0x300, 0x220)]);
+        assert!(cache.find(2, 0x1_0000).is_none());
     }
 }

@@ -37,23 +37,17 @@ const MXCSR_GUEST_VISIBLE_MASK_VALUE: u32 = 0x0000_ffff;
 
 #[inline]
 unsafe fn clear_bytes(ptr: *mut u8, len: usize) {
-    for idx in 0..len {
-        unsafe { *ptr.add(idx) = 0 };
-    }
+    unsafe { core::ptr::write_bytes(ptr, 0, len) };
 }
 
 #[inline]
 unsafe fn copy_16_from_ptr(dst: &mut [u8; 16], src: *const u8) {
-    for (idx, byte) in dst.iter_mut().enumerate() {
-        *byte = unsafe { *src.add(idx) };
-    }
+    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), 16) };
 }
 
 #[inline]
 unsafe fn copy_16_to_ptr(dst: *mut u8, src: &[u8; 16]) {
-    for (idx, byte) in src.iter().copied().enumerate() {
-        unsafe { *dst.add(idx) = byte };
-    }
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, 16) };
 }
 
 #[inline]
@@ -280,9 +274,11 @@ unsafe fn save_sse_legacy_count(ctx: &GuestContext, area: *mut u8, register_coun
     debug_assert!(matches!(register_count, 8 | 16));
     unsafe {
         save_mxcsr(ctx, area);
-        for slot in 0..register_count {
-            copy_16_to_ptr(area.add(FXSAVE_XMM_OFFSET + slot * 16), &ctx.xmm[slot]);
-        }
+        core::ptr::copy_nonoverlapping(
+            ctx.xmm.as_ptr().cast::<u8>(),
+            area.add(FXSAVE_XMM_OFFSET),
+            register_count * 16,
+        );
     }
 }
 
@@ -339,8 +335,12 @@ unsafe fn restore_sse_state(ctx: &mut GuestContext, area: *const u8) {
 
 unsafe fn restore_sse_state_count(ctx: &mut GuestContext, area: *const u8, register_count: usize) {
     debug_assert!(matches!(register_count, 8 | 16));
-    for slot in 0..register_count {
-        unsafe { copy_16_from_ptr(&mut ctx.xmm[slot], area.add(FXSAVE_XMM_OFFSET + slot * 16)) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            area.add(FXSAVE_XMM_OFFSET),
+            ctx.xmm.as_mut_ptr().cast::<u8>(),
+            register_count * 16,
+        );
     }
 }
 
@@ -352,27 +352,25 @@ unsafe fn restore_avx_state(ctx: &mut GuestContext, area: *const u8) {
     ctx.set_ymm_hi_values(values);
 }
 
-/// Serialize x87 state into the legacy FXSAVE area at `addr`.
-///
-/// Stores the abridged FTW byte and the 8 logical `ST(0)..ST(7)` x87 register
-/// slots as 80-bit temporaries, preserving the trailing 6 bytes in each
-/// 16-byte slot.
-///
-/// # Safety
-///
-/// `ctx` must be valid and `addr` must point to a writable 512-byte FXSAVE area.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_x87_fxsave_legacy(ctx: *mut GuestContext, addr: u64) {
     let c = unsafe { &mut *ctx };
     let area = addr as *mut u8;
+    let ftw = c.x87_tag_abridged;
+
+    if ftw == 0 {
+        unsafe {
+            core::ptr::write_bytes(area.add(0x20), 0, 128);
+            *area.add(0x04) = 0;
+        }
+        return;
+    }
 
     for logical in 0..8usize {
         let physical = c.x87_top.wrapping_add(logical as u8) & 7;
         let dst = unsafe { area.add(0x20 + logical * 16) };
-        for j in 10..16usize {
-            unsafe { *dst.add(j) = 0 };
-        }
-        if ((c.x87_tag_abridged >> physical) & 1) != 0 {
+        if ((ftw >> physical) & 1) != 0 {
+            unsafe { core::ptr::write_bytes(dst.add(10), 0, 6) };
             let physical = physical as usize;
             if ((c.x87_precise_valid >> physical) & 1) != 0 {
                 unsafe {
@@ -387,23 +385,13 @@ pub unsafe extern "C" fn cross86_x87_fxsave_legacy(ctx: *mut GuestContext, addr:
                 unsafe { f64_to_st80(val, dst) };
             }
         } else {
-            for j in 0..10usize {
-                unsafe { *dst.add(j) = 0 };
-            }
+            unsafe { core::ptr::write_bytes(dst, 0, 16) };
         }
     }
 
-    unsafe { *area.add(0x04) = c.x87_tag_abridged };
+    unsafe { *area.add(0x04) = ftw };
 }
 
-/// Restore x87 state from the legacy FXSAVE area at `addr`.
-///
-/// Interprets FTW in physical-slot order and ST/MM payloads in logical
-/// `ST(0)..ST(7)` order, rebuilding the ring-stack metadata in `GuestContext`.
-///
-/// # Safety
-///
-/// `ctx` must be valid and `addr` must point to a readable 512-byte FXSAVE area.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cross86_x87_fxrstor_legacy(ctx: *mut GuestContext, addr: u64) {
     let c = unsafe { &mut *ctx };
@@ -415,20 +403,20 @@ pub unsafe extern "C" fn cross86_x87_fxrstor_legacy(ctx: *mut GuestContext, addr
     c.x87_top = top;
     c.x87_tag_abridged = ftw;
     c.x87_precise_valid = 0;
-    for slot in &mut c.x87_stack {
-        *slot = 0;
-    }
+    c.x87_stack = [0; 8];
 
-    for logical in 0..8usize {
-        let physical = top.wrapping_add(logical as u8) & 7;
-        if ((ftw >> physical) & 1) != 0 {
-            let src = unsafe { area.add(0x20 + logical * 16) };
-            let physical = physical as usize;
-            c.x87_stack[physical] = unsafe { ld80_to_f64_bits(src) };
-            let (signif, signexp) = unsafe { ld80_parts(src) };
-            c.x87_precise_signif[physical] = signif;
-            c.x87_precise_signexp[physical] = signexp;
-            c.x87_precise_valid |= 1 << physical;
+    if ftw != 0 {
+        for logical in 0..8usize {
+            let physical = top.wrapping_add(logical as u8) & 7;
+            if ((ftw >> physical) & 1) != 0 {
+                let src = unsafe { area.add(0x20 + logical * 16) };
+                let physical = physical as usize;
+                c.x87_stack[physical] = unsafe { ld80_to_f64_bits(src) };
+                let (signif, signexp) = unsafe { ld80_parts(src) };
+                c.x87_precise_signif[physical] = signif;
+                c.x87_precise_signexp[physical] = signexp;
+                c.x87_precise_valid |= 1 << physical;
+            }
         }
     }
 
@@ -622,8 +610,12 @@ pub unsafe extern "C" fn cross86_xrstor(ctx: *mut GuestContext, addr: u64) {
     let xstate_bv = unsafe { read_le64(area.add(XSAVE_XSTATE_BV_OFFSET)) };
     let xcomp_bv = unsafe { read_le64(area.add(XSAVE_XCOMP_BV_OFFSET)) };
     let mut header_reserved = [0_u8; 48];
-    for (idx, byte) in header_reserved.iter_mut().enumerate() {
-        *byte = unsafe { *area.add(XSAVE_XCOMP_BV_OFFSET + 8 + idx) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            area.add(XSAVE_XCOMP_BV_OFFSET + 8),
+            header_reserved.as_mut_ptr(),
+            header_reserved.len(),
+        );
     }
     let Some(selection) = xrstor_selection(c, xstate_bv, xcomp_bv, &header_reserved) else {
         set_gp_fault(c);

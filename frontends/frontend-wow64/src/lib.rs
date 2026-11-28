@@ -9,6 +9,7 @@ mod abi;
 #[cfg(not(test))]
 mod allocator;
 mod bnet;
+mod callret;
 mod config;
 mod cpu;
 mod exception;
