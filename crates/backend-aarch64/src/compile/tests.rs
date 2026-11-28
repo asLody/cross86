@@ -6826,3 +6826,34 @@ fn memory_forward_dead_read_state_compiles() {
     );
     assert!(!out.code_words().is_empty());
 }
+
+#[test]
+fn scalar_fp_min_max_preserves_nzcv() {
+    // cmp dword ptr [rcx + 0x158], 0
+    // movss xmm0, dword ptr [rcx + 0x128]
+    // movss xmm6, dword ptr [rbp + 0x67]
+    // maxss xmm0, xmm6
+    // je +0x26
+    let bytes = &[
+        0x83, 0xb9, 0x58, 0x01, 0x00, 0x00, 0x00,
+        0xf3, 0x0f, 0x10, 0x81, 0x28, 0x01, 0x00, 0x00,
+        0xf3, 0x0f, 0x10, 0x75, 0x67,
+        0xf3, 0x0f, 0x5f, 0xc6,
+        0x74, 0x26,
+    ];
+    let out = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE,
+        TranslationOptions::default(),
+    );
+    let words = out.code_words();
+    assert!(
+        words.iter().any(|&w| (w & 0xffff_ffe0) == 0xd53b_4200),
+        "expected mrs x?, nzcv before scalar maxss fcmp/fcsel"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xffff_ffe0) == 0xd51b_4200),
+        "expected msr nzcv, x? after scalar maxss fcmp/fcsel"
+    );
+}
