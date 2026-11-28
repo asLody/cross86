@@ -6804,3 +6804,25 @@ fn hardware_tso_preserves_shared_reload_across_intervening_load() {
         );
     }
 }
+
+#[test]
+fn memory_forward_dead_read_state_compiles() {
+    let bytes = &[
+        0x52,
+        0x48, 0xf7, 0x14, 0x24,
+        0x48, 0x21, 0x14, 0x24,
+        0x48, 0x31, 0xd2,
+        0x48, 0xd1, 0x24, 0x24,
+        0x48, 0x29, 0xc9,
+        0x48, 0x2b, 0x14, 0x24,
+        0x48, 0x8d, 0xa4, 0x24, 0x08, 0x00, 0x00, 0x00,
+        0xc3,
+    ];
+    let out = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+        TranslationOptions::default(),
+    );
+    assert!(!out.code_words().is_empty());
+}

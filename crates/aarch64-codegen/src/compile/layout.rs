@@ -197,6 +197,15 @@ impl Layout {
                                             })
                                 })
                     }
+                    Opcode::ReadState | Opcode::LoadPf | Opcode::LoadAf => {
+                        let result_start = instruction.result_start() as usize;
+                        let idx = if has_alias {
+                            representatives[result_start].index()
+                        } else {
+                            result_start
+                        };
+                        uses[idx] != 0
+                    }
                     _ if props.contains(OpProperties::PURE) => {
                         let result_start = instruction.result_start() as usize;
                         let result_count = usize::from(instruction.result_count());
