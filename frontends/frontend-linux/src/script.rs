@@ -22,7 +22,6 @@ pub(crate) struct ScriptHeader {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ExecPrefix {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) truncated: bool,
 }
 
 pub(crate) fn read_exec_prefix(path: &[u8]) -> Result<ExecPrefix, i32> {
@@ -58,17 +57,63 @@ pub(crate) fn read_exec_image(path: &[u8]) -> Result<Vec<u8>, i32> {
     result
 }
 
-pub(crate) fn parse_header(bytes: &[u8], truncated: bool) -> Result<Option<ScriptHeader>, i32> {
+pub(crate) fn read_exec_image_fd(fd: i32, path: &[u8]) -> Result<Vec<u8>, i32> {
+    let c_path = CString::new(path).map_err(|_| abi::EINVAL)?;
+    hostcalls::faccessat(abi::AT_FDCWD, &c_path, X_OK)?;
+    let stat = hostcalls::fstat(fd)?;
+    if (stat.st_mode & HOST_S_IFMT) == HOST_S_IFDIR {
+        return Err(abi::EACCES);
+    }
+    match crate::read_open_file_at_zero(fd) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if matches!(err.errno, abi::EBADF | ERRNO_ESPIPE | abi::EINVAL) => {
+            let open_fd = open_exec_read_fd(&c_path)?;
+            let result = crate::read_open_file(open_fd).map_err(|io_err| io_err.errno);
+            hostcalls::close_quietly(open_fd);
+            result
+        }
+        Err(err) => Err(err.errno),
+    }
+}
+
+pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<ScriptHeader>, i32> {
     if !bytes.starts_with(b"#!") {
         return Ok(None);
     }
 
-    let terminator = bytes[2..]
-        .iter()
-        .position(|byte| matches!(*byte, b'\n' | 0));
-    let line_end = terminator.map_or(bytes.len(), |offset| offset + 2);
-    let line_truncated = truncated && terminator.is_none();
-    let raw_line = &bytes[2..line_end];
+    let mut buf = [0_u8; EXEC_PREFIX_LIMIT];
+    let copy_len = bytes.len().min(EXEC_PREFIX_LIMIT);
+    buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+
+    let mut line_end = match buf.iter().position(|&byte| byte == b'\n') {
+        Some(nl) => {
+            buf[nl] = 0;
+            nl
+        }
+        None => {
+            let Some(first_non_ws) = buf[2..EXEC_PREFIX_LIMIT - 1]
+                .iter()
+                .position(|&byte| !is_spacetab(byte))
+            else {
+                return Err(ERRNO_ENOEXEC);
+            };
+            let start = 2 + first_non_ws;
+            if !buf[start..EXEC_PREFIX_LIMIT]
+                .iter()
+                .any(|&byte| is_spacetab(byte) || byte == 0)
+            {
+                return Err(ERRNO_ENOEXEC);
+            }
+            buf[EXEC_PREFIX_LIMIT - 1] = 0;
+            EXEC_PREFIX_LIMIT - 1
+        }
+    };
+
+    if let Some(nul) = buf[2..line_end].iter().position(|&byte| byte == 0) {
+        line_end = 2 + nul;
+    }
+
+    let raw_line = &buf[2..line_end];
     let lead_skip = raw_line
         .iter()
         .position(|byte| !is_whitespace(*byte))
@@ -78,12 +123,10 @@ pub(crate) fn parse_header(bytes: &[u8], truncated: bool) -> Result<Option<Scrip
         return Err(ERRNO_ENOEXEC);
     }
 
-    let interp_ws = after_lead.iter().position(|byte| is_whitespace(*byte));
-    if line_truncated && interp_ws.is_none() {
-        return Err(ERRNO_ENOEXEC);
-    }
-
-    let interpreter_end = interp_ws.unwrap_or(after_lead.len());
+    let interpreter_end = after_lead
+        .iter()
+        .position(|byte| is_whitespace(*byte))
+        .unwrap_or(after_lead.len());
     let interpreter_path = after_lead[..interpreter_end].to_vec();
     if interpreter_path.is_empty() {
         return Err(ERRNO_ENOEXEC);
@@ -123,7 +166,7 @@ fn read_open_exec_prefix(fd: i32) -> Result<ExecPrefix, i32> {
         return Err(abi::EACCES);
     }
 
-    let mut prefix = vec![0_u8; EXEC_PREFIX_LIMIT + 1];
+    let mut prefix = vec![0_u8; EXEC_PREFIX_LIMIT];
     let mut read_total = 0_usize;
     while read_total < prefix.len() {
         match hostcalls::read(fd, &mut prefix[read_total..]) {
@@ -133,12 +176,8 @@ fn read_open_exec_prefix(fd: i32) -> Result<ExecPrefix, i32> {
             Err(errno) => return Err(errno),
         }
     }
-    let truncated = read_total > EXEC_PREFIX_LIMIT;
-    prefix.truncate(read_total.min(EXEC_PREFIX_LIMIT));
-    Ok(ExecPrefix {
-        bytes: prefix,
-        truncated,
-    })
+    prefix.truncate(read_total);
+    Ok(ExecPrefix { bytes: prefix })
 }
 
 fn read_open_exec_prefix_at_zero(fd: i32) -> Result<ExecPrefix, i32> {
@@ -147,7 +186,7 @@ fn read_open_exec_prefix_at_zero(fd: i32) -> Result<ExecPrefix, i32> {
         return Err(abi::EACCES);
     }
 
-    let mut prefix = vec![0_u8; EXEC_PREFIX_LIMIT + 1];
+    let mut prefix = vec![0_u8; EXEC_PREFIX_LIMIT];
     let mut read_total = 0_usize;
     while read_total < prefix.len() {
         match hostcalls::pread(fd, &mut prefix[read_total..], read_total as i64) {
@@ -157,12 +196,8 @@ fn read_open_exec_prefix_at_zero(fd: i32) -> Result<ExecPrefix, i32> {
             Err(errno) => return Err(errno),
         }
     }
-    let truncated = read_total > EXEC_PREFIX_LIMIT;
-    prefix.truncate(read_total.min(EXEC_PREFIX_LIMIT));
-    Ok(ExecPrefix {
-        bytes: prefix,
-        truncated,
-    })
+    prefix.truncate(read_total);
+    Ok(ExecPrefix { bytes: prefix })
 }
 
 fn trim_whitespace(bytes: &[u8]) -> &[u8] {
@@ -177,6 +212,10 @@ fn trim_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+fn is_spacetab(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
 fn is_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r')
 }
@@ -188,7 +227,7 @@ mod tests {
 
     #[test]
     fn parses_script_header_with_optional_argument() {
-        let script = parse_header(b"#! /usr/bin/env -S sh -e\n", false)
+        let script = parse_header(b"#! /usr/bin/env -S sh -e\n")
             .unwrap_or_else(|err| panic!("parse failed: {err}"))
             .unwrap_or_else(|| panic!("expected script header"));
 
@@ -198,7 +237,7 @@ mod tests {
 
     #[test]
     fn parses_short_script_without_trailing_newline() {
-        let script = parse_header(b"#!/bin/sh", false)
+        let script = parse_header(b"#!/bin/sh")
             .unwrap_or_else(|err| panic!("parse failed: {err}"))
             .unwrap_or_else(|| panic!("expected script header"));
 
@@ -207,33 +246,35 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_255_and_256_byte_prefix_truncation_cases() {
+    fn matches_linux_256_byte_buffer_boundaries() {
         let mut exact_255 = vec![b'#', b'!'];
         exact_255.resize(255, b'a');
-        let ok_255 = parse_header(&exact_255, false)
+        let ok_255 = parse_header(&exact_255)
             .unwrap_or_else(|err| panic!("255-byte EOF parse failed: {err}"))
             .unwrap_or_else(|| panic!("expected script header"));
         assert_eq!(ok_255.interpreter_path.len(), 253);
+        assert_eq!(ok_255.interpreter_arg, None);
+
+        let mut exact_256_eof = vec![b'#', b'!'];
+        exact_256_eof.resize(256, b'a');
+        assert_eq!(parse_header(&exact_256_eof), Err(ERRNO_ENOEXEC));
 
         let mut newline_at_256 = vec![b'#', b'!'];
         newline_at_256.resize(255, b'a');
         newline_at_256.push(b'\n');
-        let ok_256 = parse_header(&newline_at_256, true)
+        let ok_256 = parse_header(&newline_at_256)
             .unwrap_or_else(|err| panic!("256-byte newline parse failed: {err}"))
             .unwrap_or_else(|| panic!("expected script header"));
         assert_eq!(ok_256.interpreter_path.len(), 253);
-
-        let mut truncated_interp = vec![b'#', b'!'];
-        truncated_interp.resize(256, b'a');
-        assert_eq!(parse_header(&truncated_interp, true), Err(ERRNO_ENOEXEC));
+        assert_eq!(ok_256.interpreter_arg, None);
 
         let mut truncated_arg = b"#! /bin/sh ".to_vec();
         truncated_arg.resize(256, b'x');
-        let ok_arg = parse_header(&truncated_arg, true)
+        let ok_arg = parse_header(&truncated_arg)
             .unwrap_or_else(|err| panic!("truncated arg parse failed: {err}"))
             .unwrap_or_else(|| panic!("expected script header"));
         assert_eq!(ok_arg.interpreter_path, b"/bin/sh".to_vec());
-        assert_eq!(ok_arg.interpreter_arg.as_ref().map(Vec::len), Some(245));
+        assert_eq!(ok_arg.interpreter_arg.as_ref().map(Vec::len), Some(244));
     }
 
     #[test]

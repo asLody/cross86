@@ -6765,3 +6765,42 @@ fn double_x87_fstp_f32_uses_fast_fcvt_without_nzcv_save() {
     assert!(!has_mrs_nzcv);
     assert!(has_fcvt_s_d);
 }
+
+#[test]
+fn hardware_tso_preserves_shared_reload_across_intervening_load() {
+    let bytes = &[
+        0x48, 0xc7, 0x07, 0x01, 0x00, 0x00, 0x00,
+        0x48, 0x8b, 0x5f, 0x08,
+        0x48, 0x8b, 0x07,
+        0xc3,
+    ];
+    for options in [
+        TranslationOptions::default(),
+        TranslationOptions::default().with_hardware_tso_enabled(true),
+        TranslationOptions {
+            tso_mode: TsoMode::Barriered,
+            ..TranslationOptions::default()
+        },
+    ] {
+        let out = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::LSE | HostFeatures::RCPC | HostFeatures::RCPC2,
+            options,
+        );
+        let load64_count = out
+            .code_words()
+            .iter()
+            .filter(|&&w| {
+                (w & 0xffc0_0000) == 0xf940_0000
+                    || (w & 0xffff_fc00) == 0xc8df_fc00
+                    || (w & 0xffef_fc00) == 0xd940_0000
+            })
+            .count();
+        assert!(
+            load64_count >= 2,
+            "expected at least 2 64-bit loads under {:?}, got {load64_count}",
+            options.tso_mode
+        );
+    }
+}

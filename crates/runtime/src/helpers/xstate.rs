@@ -156,6 +156,42 @@ fn xrstor_selection(
     Some(xrstor_components(ctx, xstate_bv))
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct XstateByteRanges {
+    ranges: [(usize, usize); 6],
+    len: usize,
+}
+
+impl XstateByteRanges {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            ranges: [(0, 0); 6],
+            len: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn single(start: usize, end: usize) -> Self {
+        let mut out = Self::empty();
+        out.ranges[0] = (start, end);
+        out.len = 1;
+        out
+    }
+
+    fn push(&mut self, start: usize, end: usize) {
+        if start < end && self.len < self.ranges.len() {
+            self.ranges[self.len] = (start, end);
+            self.len += 1;
+        }
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[(usize, usize)] {
+        &self.ranges[..self.len]
+    }
+}
+
 #[must_use]
 #[inline]
 pub fn xsave_area_size(ctx: &GuestContext) -> u64 {
@@ -163,6 +199,58 @@ pub fn xsave_area_size(ctx: &GuestContext) -> u64 {
         0x340
     } else {
         0x240
+    }
+}
+
+#[must_use]
+pub fn xsave_read_ranges(compact: bool) -> XstateByteRanges {
+    if compact {
+        XstateByteRanges::empty()
+    } else {
+        XstateByteRanges::single(XSAVE_XSTATE_BV_OFFSET, XSAVE_XSTATE_BV_OFFSET + 8)
+    }
+}
+
+#[must_use]
+pub fn xsave_written_ranges(ctx: &GuestContext, compact: bool) -> XstateByteRanges {
+    let requested = request_xstate_mask(ctx);
+    let present = requested & xstate_in_use(ctx);
+    let saved = if compact { present } else { requested };
+    let mut out = XstateByteRanges::empty();
+    if (saved & XSTATE_X87) != 0 {
+        out.push(0x00, FXSAVE_MXCSR_OFFSET_USIZE);
+        out.push(0x20, FXSAVE_XMM_OFFSET);
+    }
+    if (saved & XSTATE_SSE) != 0 {
+        out.push(FXSAVE_MXCSR_OFFSET_USIZE, 0x20);
+        out.push(FXSAVE_XMM_OFFSET, FXSAVE_XMM_OFFSET + 16 * 16);
+    } else if (saved & XSTATE_AVX) != 0 {
+        out.push(FXSAVE_MXCSR_OFFSET_USIZE, 0x20);
+    }
+    if compact {
+        out.push(XSAVE_XSTATE_BV_OFFSET, XSAVE_XSTATE_BV_OFFSET + XSAVE_HEADER_SIZE);
+    } else {
+        out.push(XSAVE_XSTATE_BV_OFFSET, XSAVE_XSTATE_BV_OFFSET + 8);
+    }
+    if (saved & XSTATE_AVX) != 0 {
+        out.push(XSAVE_YMM_HI_OFFSET, XSAVE_YMM_HI_OFFSET + 16 * 16);
+    }
+    out
+}
+
+#[must_use]
+pub fn legacy_state_written_ranges(format: LegacyStateFormat, xmm_count: u64) -> XstateByteRanges {
+    match format {
+        LegacyStateFormat::Fx => {
+            let register_count = usize::try_from(xmm_count)
+                .ok()
+                .filter(|count| matches!(count, 8 | 16))
+                .unwrap_or(16);
+            XstateByteRanges::single(0, FXSAVE_XMM_OFFSET + register_count * 16)
+        }
+        LegacyStateFormat::X87Word | LegacyStateFormat::X87Dword => {
+            XstateByteRanges::single(0, format.size() as usize)
+        }
     }
 }
 

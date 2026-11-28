@@ -375,7 +375,7 @@ mod batch_service_tests {
             .publish_batch(vec![BatchArtifact {
                 key: key_a,
                 artifact_digest: Digest::hash(&art_a),
-                artifact: art_a,
+                artifact: art_a.clone(),
             }])
             .unwrap_or_else(|error| panic!("publish a: {error}"));
         let first_a = match client
@@ -410,6 +410,24 @@ mod batch_service_tests {
             }
             ImageLookup::Missing => {}
         }
+
+        client
+            .publish_batch(vec![BatchArtifact {
+                key: key_a,
+                artifact_digest: Digest::hash(&art_a),
+                artifact: art_a,
+            }])
+            .unwrap_or_else(|error| panic!("republish a after eviction: {error}"));
+        let republished_a = match client
+            .lookup_image(key_a.image, Digest::ZERO, 0)
+            .unwrap_or_else(|error| panic!("lookup republished a: {error}"))
+        {
+            ImageLookup::Archive(archive) => archive,
+            other => panic!("expected republished archive a, got {other:?}"),
+        };
+        let republished_path = PathBuf::from(std::ffi::OsStr::from_bytes(&republished_a.location));
+        assert!(republished_path.is_file());
+        assert!(fs::File::open(&republished_path).is_ok());
 
         client.disconnect();
         drop(client);
@@ -505,7 +523,7 @@ mod batch_service_tests {
                 artifact: Digest::hash(&i.to_le_bytes()),
             };
             cache.insert_in_flight(lease, Digest::hash(&(i + 1).to_le_bytes()), 128, i + 1);
-            cache.mark_persisted(lease, i + 1);
+            cache.mark_persisted(lease, i + 1, 1);
         }
         assert!(cache.entries.len() <= cache.max_entries);
         assert_eq!(cache.entries.len(), cache.ages.len());
@@ -567,7 +585,7 @@ struct ImageArchiveState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DigestState {
     InFlight(u64),
-    Persisted,
+    Persisted(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -639,11 +657,11 @@ impl MemoryCache {
         }
     }
 
-    fn mark_persisted(&mut self, key: LeaseKey, generation: u64) {
+    fn mark_persisted(&mut self, key: LeaseKey, generation: u64, log_generation: u64) {
         if let Some(entry) = self.entries.get_mut(&key)
             && entry.state == DigestState::InFlight(generation)
         {
-            entry.state = DigestState::Persisted;
+            entry.state = DigestState::Persisted(log_generation);
         }
     }
 
@@ -674,6 +692,10 @@ impl MemoryCache {
 
     fn digest(&self, key: LeaseKey) -> Option<Digest> {
         self.entries.get(&key).map(|entry| entry.digest)
+    }
+
+    fn entry_state(&self, key: LeaseKey) -> Option<(Digest, DigestState)> {
+        self.entries.get(&key).map(|entry| (entry.digest, entry.state))
     }
 
     fn allocate_age(&mut self) -> u64 {
@@ -934,8 +956,8 @@ impl StorePersistence<'_> {
         let stored = self
             .store
             .append_image_artifacts(namespace, image, &artifacts);
-        let ok = stored.is_ok();
-        let counter = if ok {
+        let log_generation = stored.ok();
+        let counter = if log_generation.is_some() {
             &self.stats.persisted_artifacts
         } else {
             &self.stats.persistence_failures
@@ -947,8 +969,8 @@ impl StorePersistence<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for job in accepted {
-            if ok {
-                memory.mark_persisted(job.key, job.generation);
+            if let Some(log_gen) = log_generation {
+                memory.mark_persisted(job.key, job.generation, log_gen);
             } else {
                 memory.remove_if_generation(job.key, job.generation);
             }
@@ -1481,8 +1503,22 @@ impl CacheService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut memory = lock_unpoisoned(&self.memory);
-            if memory.digest(key) == Some(request.artifact_digest) {
-                return;
+            if let Some((digest, state)) = memory.entry_state(key)
+                && digest == request.artifact_digest
+            {
+                let still_available = match state {
+                    DigestState::InFlight(_) => true,
+                    DigestState::Persisted(saved_gen) => {
+                        saved_gen != 0
+                            && self
+                                .store
+                                .image_log_generation(namespace, request.key.image)
+                                == Some(saved_gen)
+                    }
+                };
+                if still_available {
+                    return;
+                }
             }
             let generation = self.writer.begin(key);
             memory.insert_in_flight(

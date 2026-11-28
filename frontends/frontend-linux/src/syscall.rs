@@ -2237,7 +2237,7 @@ impl LinuxSyscallDispatcher {
                     CString::new(request.load_path.clone()).map_err(|_| ERRNO_EINVAL)?;
                 let loader_path =
                     CString::new(b"/proc/self/exe".as_slice()).map_err(|_| ERRNO_EINVAL)?;
-                let mut loader_argv = bytes_to_c_strings(request.argv)?;
+                let mut loader_argv = bytes_to_c_strings(request.argv.clone())?;
                 if loader_argv.is_empty() {
                     loader_argv.push(CString::new(Vec::<u8>::new()).map_err(|_| ERRNO_EINVAL)?);
                 }
@@ -2268,12 +2268,7 @@ impl LinuxSyscallDispatcher {
                     0,
                 ) {
                     Ok(()) => hostcalls::exit_group(127),
-                    Err(errno) => {
-                        if let Some(fd) = request.preserved_fd {
-                            hostcalls::close_quietly(fd);
-                        }
-                        Err(errno)
-                    }
+                    Err(errno) => Err(errno),
                 }
             }
             exec::ExecPlan::Native(request) => {

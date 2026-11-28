@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -72,7 +72,6 @@ pub struct ArtifactStore {
     config: StoreConfig,
     index: Mutex<StoreIndex>,
     image_logs: Box<[Mutex<()>]>,
-    repaired_logs: Mutex<HashSet<(Digest, Digest)>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,7 +116,6 @@ impl ArtifactStore {
                 .map(|_| Mutex::new(()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            repaired_logs: Mutex::new(HashSet::new()),
         };
         store.enforce_limit();
         Ok(store)
@@ -245,9 +243,9 @@ impl ArtifactStore {
         namespace: Digest,
         image: Digest,
         artifacts: &[ImageLogArtifact<'_>],
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         if artifacts.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut encoded = Vec::new();
         for artifact in artifacts {
@@ -289,7 +287,8 @@ impl ArtifactStore {
             artifact_digest: *artifact_digest.as_bytes(),
             artifact_len: U32::new(0),
         };
-        self.append_image_log(key.namespace.digest(), key.image, record.as_bytes())
+        let _ = self.append_image_log(key.namespace.digest(), key.image, record.as_bytes())?;
+        Ok(())
     }
 
     fn append_image_log(
@@ -297,53 +296,57 @@ impl ArtifactStore {
         namespace: Digest,
         image: Digest,
         bytes: &[u8],
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         let _lock = self.image_logs[image_log_lock_index(namespace, image)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.image_log_path(namespace, image);
         let parent = path.parent().ok_or(StoreError::Corrupt)?;
         fs::create_dir_all(parent)?;
-        let log_key = (namespace, image);
+        let mut file = open_locked_image_log_rw(&path)?;
+        let current_len = file.metadata()?.len();
         let needs_repair = !self
-            .repaired_logs
+            .index
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&log_key);
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path)?;
+            .is_log_repaired_at_len(&path, current_len);
         if needs_repair {
+            file.seek(SeekFrom::Start(0))?;
             let mut existing = Vec::new();
             file.read_to_end(&mut existing)?;
             let valid_len = crate::image_log::valid_prefix_len(&existing, namespace, image);
             if valid_len < existing.len() {
                 file.set_len(valid_len as u64)?;
             }
-            self.repaired_logs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(log_key);
         }
         let start_len = file.seek(SeekFrom::End(0))?;
         if let Err(error) = file.write_all(bytes) {
             let _ = file.set_len(start_len);
-            self.repaired_logs
+            self.index
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&log_key);
+                .mark_log_unrepaired(&path);
             return Err(StoreError::Io(error));
         }
         let len = start_len.saturating_add(bytes.len() as u64);
+        let log_generation = self
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .touch_repaired_log(path, len);
         drop(file);
-        self.touch(&path, len);
         self.enforce_limit();
-        Ok(())
+        Ok(log_generation)
+    }
+
+    pub(crate) fn image_log_generation(&self, namespace: Digest, image: Digest) -> Option<u64> {
+        let path = self.image_log_path(namespace, image);
+        let generation = self
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .log_generation(&path)?;
+        path.is_file().then_some(generation)
     }
 
     pub(crate) fn publish_image_log(
@@ -355,12 +358,14 @@ impl ArtifactStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.image_log_path(namespace, image);
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
+        let file = match File::open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StoreError::Io(error)),
         };
-        let len = metadata.len();
+        file.lock_shared()?;
+        let len = file.metadata()?.len();
+        drop(file);
         if len < size_of::<ImageLogRecord>() as u64 {
             return Ok(None);
         }
@@ -431,11 +436,7 @@ impl ArtifactStore {
         let _log_lock = self.image_logs[image_log_lock_index(namespace, image)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let log = match fs::read(self.image_log_path(namespace, image)) {
-            Ok(log) => log,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(StoreError::Io(error)),
-        };
+        let log = read_locked_image_log(&self.image_log_path(namespace, image))?.unwrap_or_default();
         let mut offset = 0usize;
         while log.len().saturating_sub(offset) >= size_of::<ImageLogRecord>() {
             let end = offset + size_of::<ImageLogRecord>();
@@ -671,12 +672,15 @@ struct IndexedArtifact {
     path: PathBuf,
     bytes: u64,
     age: u64,
+    log_repaired: bool,
+    log_generation: u64,
 }
 
 #[derive(Debug, Default)]
 struct StoreIndex {
     total_bytes: u64,
     next_age: u64,
+    next_log_generation: u64,
     entries: HashMap<PathBuf, IndexedArtifact>,
     ages: BTreeMap<(u64, PathBuf), ()>,
 }
@@ -718,7 +722,62 @@ impl StoreIndex {
         self.insert_at(path, bytes, age);
     }
 
+    fn touch_repaired_log(&mut self, path: PathBuf, bytes: u64) -> u64 {
+        let age = self.next_age();
+        let generation = self
+            .entries
+            .get(&path)
+            .map(|entry| entry.log_generation)
+            .filter(|&generation| generation != 0)
+            .unwrap_or_else(|| self.allocate_log_generation());
+        self.insert_full(path, bytes, age, true, generation);
+        generation
+    }
+
+    fn is_log_repaired_at_len(&self, path: &Path, len: u64) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|entry| entry.log_repaired && entry.bytes == len)
+    }
+
+    fn mark_log_unrepaired(&mut self, path: &Path) {
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.log_repaired = false;
+        }
+    }
+
+    fn log_generation(&self, path: &Path) -> Option<u64> {
+        self.entries
+            .get(path)
+            .map(|entry| entry.log_generation)
+            .filter(|&generation| generation != 0)
+    }
+
     fn insert_at(&mut self, path: PathBuf, bytes: u64, age: u64) {
+        let (repaired, generation) = self
+            .entries
+            .get(&path)
+            .map(|entry| (entry.log_repaired, entry.log_generation))
+            .unwrap_or_else(|| {
+                let is_log = path.extension().is_some_and(|ext| ext == "c86l");
+                let generation = if is_log {
+                    self.allocate_log_generation()
+                } else {
+                    0
+                };
+                (false, generation)
+            });
+        self.insert_full(path, bytes, age, repaired, generation);
+    }
+
+    fn insert_full(
+        &mut self,
+        path: PathBuf,
+        bytes: u64,
+        age: u64,
+        log_repaired: bool,
+        log_generation: u64,
+    ) {
         if let Some(previous) = self.entries.remove(&path) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
             self.ages.remove(&(previous.age, previous.path));
@@ -729,6 +788,8 @@ impl StoreIndex {
             path: path.clone(),
             bytes,
             age,
+            log_repaired,
+            log_generation,
         };
         self.ages.insert((age, path.clone()), ());
         self.entries.insert(path, artifact);
@@ -753,7 +814,13 @@ impl StoreIndex {
     }
 
     fn restore(&mut self, artifact: IndexedArtifact) {
-        self.insert_at(artifact.path, artifact.bytes, artifact.age);
+        self.insert_full(
+            artifact.path,
+            artifact.bytes,
+            artifact.age,
+            artifact.log_repaired,
+            artifact.log_generation,
+        );
     }
 
     fn next_age(&mut self) -> u64 {
@@ -761,6 +828,64 @@ impl StoreIndex {
         self.next_age = self.next_age.wrapping_add(1).max(1);
         age
     }
+
+    fn allocate_log_generation(&mut self) -> u64 {
+        self.next_log_generation = self.next_log_generation.wrapping_add(1).max(1);
+        self.next_log_generation
+    }
+}
+
+fn open_locked_image_log_rw(path: &Path) -> io::Result<File> {
+    for _ in 0..4 {
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        file.lock()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fd_meta = file.metadata()?;
+            if let Ok(path_meta) = fs::metadata(path)
+                && fd_meta.dev() == path_meta.dev()
+                && fd_meta.ino() == path_meta.ino()
+            {
+                return Ok(file);
+            }
+            drop(file);
+            continue;
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(file);
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn read_locked_image_log(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    file.lock_shared()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 /// Bytes a stored file takes on disk. Shared images are created at their full
@@ -1266,5 +1391,121 @@ mod tests {
             assert!(built.is_some());
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn two_stores_sharing_root_do_not_overwrite_same_image_log() {
+        let root = test_root("shared-root-lock");
+        let store_a = std::sync::Arc::new(
+            ArtifactStore::new(StoreConfig::new(&root))
+                .unwrap_or_else(|error| panic!("create store a: {error}")),
+        );
+        let store_b = std::sync::Arc::new(
+            ArtifactStore::new(StoreConfig::new(&root))
+                .unwrap_or_else(|error| panic!("create store b: {error}")),
+        );
+        let base_key = crate::key::test_artifact_key(b"namespace", b"shared-image");
+        let namespace = base_key.namespace.digest();
+        let image = base_key.image;
+
+        let count_per_store = 12_u64;
+        let a_ref = std::sync::Arc::clone(&store_a);
+        let b_ref = std::sync::Arc::clone(&store_b);
+        let t1 = std::thread::spawn(move || {
+            for idx in 0..count_per_store {
+                let mut k = base_key;
+                k.entry_rva = 0x1000 + idx * 0x10;
+                let bytes = archive_artifact(k.entry_rva, (idx + 1) as u8);
+                a_ref
+                    .append_image_artifacts(
+                        namespace,
+                        image,
+                        &[ImageLogArtifact {
+                            key: k,
+                            digest: Digest::hash(&bytes),
+                            bytes: &bytes,
+                        }],
+                    )
+                    .unwrap_or_else(|error| panic!("store a append {idx}: {error}"));
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for idx in 0..count_per_store {
+                let mut k = base_key;
+                k.entry_rva = 0x2000 + idx * 0x10;
+                let bytes = archive_artifact(k.entry_rva, (idx + 100) as u8);
+                b_ref
+                    .append_image_artifacts(
+                        namespace,
+                        image,
+                        &[ImageLogArtifact {
+                            key: k,
+                            digest: Digest::hash(&bytes),
+                            bytes: &bytes,
+                        }],
+                    )
+                    .unwrap_or_else(|error| panic!("store b append {idx}: {error}"));
+            }
+        });
+        assert!(t1.join().is_ok());
+        assert!(t2.join().is_ok());
+        drop(store_a);
+        drop(store_b);
+
+        let reopened = ArtifactStore::new(StoreConfig::new(&root))
+            .unwrap_or_else(|error| panic!("reopen shared store: {error}"));
+        let log_bytes = fs::read(reopened.image_log_path(namespace, image))
+            .unwrap_or_else(|error| panic!("read shared log: {error}"));
+        let index = crate::ImageLogIndex::parse(&log_bytes, namespace, image)
+            .unwrap_or_else(|error| panic!("parse shared log: {error}"));
+        assert_eq!(index.len(), (count_per_store * 2) as usize);
+        for idx in 0..count_per_store {
+            let mut ka = base_key;
+            ka.entry_rva = 0x1000 + idx * 0x10;
+            let mut kb = base_key;
+            kb.entry_rva = 0x2000 + idx * 0x10;
+            assert!(index.find(ka.digest()).is_some());
+            assert!(index.find(kb.digest()).is_some());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repaired_log_tracking_stays_bounded_across_rotating_images() {
+        let root = test_root("bounded-repaired-logs");
+        let mut config = StoreConfig::new(&root);
+        config.max_total_bytes = 2048;
+        let store = ArtifactStore::new(config)
+            .unwrap_or_else(|error| panic!("create store: {error}"));
+        let base_key = crate::key::test_artifact_key(b"namespace", b"rotate");
+        let namespace = base_key.namespace.digest();
+        let payload = archive_artifact(0x100, 7);
+
+        for idx in 0_u32..32 {
+            let mut k = base_key;
+            k.image = Digest::hash(&idx.to_le_bytes());
+            store
+                .append_image_artifacts(
+                    namespace,
+                    k.image,
+                    &[ImageLogArtifact {
+                        key: k,
+                        digest: Digest::hash(&payload),
+                        bytes: &payload,
+                    }],
+                )
+                .unwrap_or_else(|error| panic!("append image {idx}: {error}"));
+        }
+
+        let tracked = store
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .values()
+            .filter(|entry| entry.log_repaired)
+            .count();
+        assert!(tracked <= 8, "repaired log entries grew unbounded: {tracked}");
+        let _ = fs::remove_dir_all(root);
     }
 }

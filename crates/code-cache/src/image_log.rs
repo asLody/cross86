@@ -117,6 +117,7 @@ impl ImageLogIndex {
     }
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn valid_prefix_len(bytes: &[u8], namespace: Digest, image: Digest) -> usize {
     let mut offset = 0_usize;
     while bytes.len().saturating_sub(offset) >= size_of::<ImageLogRecord>() {

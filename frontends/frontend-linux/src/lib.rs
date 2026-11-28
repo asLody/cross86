@@ -73,7 +73,9 @@ pub use crate::host_features::{
     host_features_from_auxv, host_features_from_env, linux_host_features,
 };
 pub use crate::image_load::LinuxProcessLoadError;
-pub(crate) use crate::image_load::{guest_mode_for_program_path_bytes, read_open_file};
+pub(crate) use crate::image_load::{
+    guest_mode_for_program_path_bytes, read_open_file, read_open_file_at_zero,
+};
 pub use crate::jit::linux_code_heap_platform;
 pub use crate::launch::{
     LinuxLaunchError, LinuxPrepareError, LinuxRunnableProgram, LinuxSharedProgram,

@@ -208,72 +208,314 @@ fn x87_propagate_nan(a: u64, b: u64) -> (u64, bool) {
 }
 
 #[inline]
-fn x87_decompose_f64_pos(v: f64) -> (u64, i32) {
-    let bits = v.to_bits() & 0x7FFF_FFFF_FFFF_FFFF;
-    let exp = ((bits >> 52) & 0x7FF) as i32;
+fn x87_f64_bits_to_ext80(bits: u64) -> (u64, u16, bool) {
+    let sign = ((bits >> 48) as u16) & 0x8000;
+    let exp = ((bits >> 52) & 0x7FF) as u16;
     let frac = bits & 0x000F_FFFF_FFFF_FFFF;
-    if exp == 0 {
-        let shift = frac.leading_zeros() as i32 - 11;
-        (frac << shift, -1022 - 52 - shift)
+    if exp == 0x7FF {
+        if frac == 0 {
+            (0x8000_0000_0000_0000, sign | 0x7FFF, false)
+        } else {
+            let snan = (bits & 0x0008_0000_0000_0000) == 0;
+            (0xC000_0000_0000_0000 | (frac << 11), sign | 0x7FFF, snan)
+        }
+    } else if exp == 0 {
+        if frac == 0 {
+            (0, sign, false)
+        } else {
+            let lz = frac.leading_zeros() as u16;
+            let shift = lz - 11;
+            let ext_exp = 0x3C01 - shift;
+            (frac << (shift + 11), sign | ext_exp, false)
+        }
     } else {
-        (frac | 0x0010_0000_0000_0000, exp - 1023 - 52)
+        (0x8000_0000_0000_0000 | (frac << 11), sign | (exp + 0x3C00), false)
     }
 }
 
-fn x87_fprem_f64(st0: f64, st1: f64, ieee_nearest: bool) -> (f64, Option<u8>, bool) {
-    let b0 = st0.to_bits();
-    let b1 = st1.to_bits();
-    if x87_f64_is_nan(b0) || x87_f64_is_nan(b1) {
-        let (nan, invalid) = x87_propagate_nan(b0, b1);
-        return (f64::from_bits(nan), None, invalid);
+#[inline]
+unsafe fn x87_read_st_ext80(ctx: *const GuestContext, i: u8) -> (u64, u16, bool) {
+    let slot = unsafe { x87_physical_slot(ctx, i) };
+    if let Some((signif, signexp)) = unsafe { x87_precise_slot(ctx, slot) } {
+        return (signif, signexp, false);
     }
-    if st0.is_infinite() || st1 == 0.0 {
-        return (f64::from_bits(X87_F64_INDEFINITE_BITS), None, true);
+    let bits = unsafe { (*ctx).guest.x87_stack[slot as usize] };
+    x87_f64_bits_to_ext80(bits)
+}
+
+#[inline]
+unsafe fn x87_write_st_ext80(ctx: *mut GuestContext, i: u8, signif: u64, signexp: u16) {
+    let slot = unsafe { x87_physical_slot(ctx, i) } as usize;
+    let f64_bits = x87_protocol_f64_from_ext80(signif, signexp);
+    let c = unsafe { &mut *ctx };
+    c.x87_stack[slot] = f64_bits;
+    c.x87_tag_abridged |= 1 << slot;
+    c.x87_precise_signif[slot] = signif;
+    c.x87_precise_signexp[slot] = signexp;
+    c.x87_precise_valid |= 1 << slot;
+}
+
+#[inline]
+fn x87_ext80_is_unsupported(signif: u64, signexp: u16) -> bool {
+    (signexp & 0x7FFF) != 0 && (signif >> 63) == 0
+}
+
+#[inline]
+fn x87_ext80_is_nan(signif: u64, signexp: u16) -> bool {
+    (signexp & 0x7FFF) == 0x7FFF
+        && (signif >> 63) != 0
+        && (signif & 0x7FFF_FFFF_FFFF_FFFF) != 0
+}
+
+#[inline]
+fn x87_ext80_is_inf(signif: u64, signexp: u16) -> bool {
+    (signexp & 0x7FFF) == 0x7FFF && signif == 0x8000_0000_0000_0000
+}
+
+#[inline]
+fn x87_ext80_is_zero(signif: u64, signexp: u16) -> bool {
+    (signexp & 0x7FFF) == 0 && signif == 0
+}
+
+#[inline]
+fn x87_propagate_nan_ext80(
+    sig0: u64,
+    se0: u16,
+    snan0_in: bool,
+    sig1: u64,
+    se1: u16,
+    snan1_in: bool,
+) -> (u64, u16, bool) {
+    let nan0 = x87_ext80_is_nan(sig0, se0);
+    let nan1 = x87_ext80_is_nan(sig1, se1);
+    let mut invalid = snan0_in || snan1_in;
+    if nan0 && (sig0 & 0x4000_0000_0000_0000) == 0 {
+        invalid = true;
     }
-    if st0 == 0.0 || st1.is_infinite() {
-        return (st0, Some(0), false);
+    if nan1 && (sig1 & 0x4000_0000_0000_0000) == 0 {
+        invalid = true;
+    }
+    let (sig, se) = if nan0 && nan1 {
+        let f0 = sig0 & 0x7FFF_FFFF_FFFF_FFFF;
+        let f1 = sig1 & 0x7FFF_FFFF_FFFF_FFFF;
+        if f0 >= f1 { (sig0, se0) } else { (sig1, se1) }
+    } else if nan0 {
+        (sig0, se0)
+    } else {
+        (sig1, se1)
+    };
+    (sig | 0x4000_0000_0000_0000, se, invalid)
+}
+
+#[inline]
+fn x87_decompose_ext80_pos(signif: u64, signexp: u16) -> (u64, i32) {
+    let exp = (signexp & 0x7FFF) as i32;
+    if exp == 0 {
+        let lz = signif.leading_zeros() as i32;
+        (signif << lz, -16382 - lz)
+    } else {
+        (signif, exp - 16383)
+    }
+}
+
+#[inline]
+fn x87_encode_ext80_exact(mag: u64, scale_bit0: i32, neg: bool) -> (u64, u16) {
+    let sign = if neg { 0x8000 } else { 0 };
+    if mag == 0 {
+        return (0, sign);
+    }
+    let lz = mag.leading_zeros() as i32;
+    let norm = mag << lz;
+    let biased = scale_bit0 - lz + 63 + 16383;
+    if biased >= 1 {
+        (norm, sign | (biased as u16))
+    } else {
+        let shift = (1 - biased) as u32;
+        if shift >= 64 {
+            (0, sign)
+        } else {
+            (norm >> shift, sign)
+        }
+    }
+}
+
+enum X87FpremStatus {
+    Complete(u8),
+    Partial,
+    Invalid,
+    QuietNan,
+}
+
+fn x87_fprem_ext80(
+    sig0: u64,
+    se0: u16,
+    snan0: bool,
+    sig1: u64,
+    se1: u16,
+    snan1: bool,
+    ieee_nearest: bool,
+) -> (u64, u16, X87FpremStatus) {
+    if x87_ext80_is_unsupported(sig0, se0) || x87_ext80_is_unsupported(sig1, se1) {
+        return (0xC000_0000_0000_0000, 0xFFFF, X87FpremStatus::Invalid);
+    }
+    if x87_ext80_is_nan(sig0, se0) || x87_ext80_is_nan(sig1, se1) {
+        let (sig, se, invalid) = x87_propagate_nan_ext80(sig0, se0, snan0, sig1, se1, snan1);
+        let status = if invalid {
+            X87FpremStatus::Invalid
+        } else {
+            X87FpremStatus::QuietNan
+        };
+        return (sig, se, status);
+    }
+    if x87_ext80_is_inf(sig0, se0) || x87_ext80_is_zero(sig1, se1) {
+        return (0xC000_0000_0000_0000, 0xFFFF, X87FpremStatus::Invalid);
+    }
+    if x87_ext80_is_zero(sig0, se0) || x87_ext80_is_inf(sig1, se1) {
+        return (sig0, se0, X87FpremStatus::Complete(0));
     }
 
-    let (mx, ex) = x87_decompose_f64_pos(st0);
-    let (my, ey) = x87_decompose_f64_pos(st1);
-    let (rem_mag, q_low, flip) = if ex < ey {
-        if !ieee_nearest || ex < ey - 1 {
-            (st0.abs(), 0_u8, false)
-        } else if mx > my {
-            (libm::ldexp(((my << 1) - mx) as f64, ex), 1_u8, true)
-        } else {
-            (st0.abs(), 0_u8, false)
-        }
-    } else {
+    let neg0 = (se0 & 0x8000) != 0;
+    let (mx_u64, ex) = x87_decompose_ext80_pos(sig0, se0);
+    let (my_u64, ey) = x87_decompose_ext80_pos(sig1, se1);
+    let mx = u128::from(mx_u64);
+    let my = u128::from(my_u64);
+    let exp_diff = ex - ey;
+
+    if exp_diff >= 64 {
+        let n: i32 = 63;
         let mut r = mx;
-        let mut q_low = 0_u8;
-        let mut steps = ex - ey;
-        loop {
-            q_low = (q_low << 1) & 7;
+        for step in 0..=n {
             if r >= my {
                 r -= my;
-                q_low |= 1;
             }
-            if steps == 0 {
-                break;
+            if step < n {
+                r <<= 1;
             }
+        }
+        let (rsig, rse) = x87_encode_ext80_exact(r as u64, ex - n - 63, neg0);
+        return (rsig, rse, X87FpremStatus::Partial);
+    }
+
+    if exp_diff < 0 {
+        if !ieee_nearest || exp_diff < -1 {
+            return (sig0, se0, X87FpremStatus::Complete(0));
+        }
+        if mx > my {
+            let rem_m = ((my << 1) - mx) as u64;
+            let (rsig, rse) = x87_encode_ext80_exact(rem_m, ex - 63, !neg0);
+            return (rsig, rse, X87FpremStatus::Complete(1));
+        }
+        return (sig0, se0, X87FpremStatus::Complete(0));
+    }
+
+    let mut r = mx;
+    let mut q_low = 0_u8;
+    for step in 0..=exp_diff {
+        q_low = (q_low << 1) & 7;
+        if r >= my {
+            r -= my;
+            q_low |= 1;
+        }
+        if step < exp_diff {
             r <<= 1;
-            steps -= 1;
         }
-        let mut flip = false;
-        if ieee_nearest {
-            let twice_r = r << 1;
-            if twice_r > my || (twice_r == my && (q_low & 1) != 0) {
-                q_low = (q_low + 1) & 7;
-                r = my - r;
-                flip = true;
-            }
+    }
+    let mut flip = false;
+    if ieee_nearest {
+        let twice_r = r << 1;
+        if twice_r > my || (twice_r == my && (q_low & 1) != 0) {
+            q_low = (q_low + 1) & 7;
+            r = my - r;
+            flip = true;
         }
-        (libm::ldexp(r as f64, ey), q_low, flip)
+    }
+    let rem_neg = if r == 0 { neg0 } else { neg0 ^ flip };
+    let (rsig, rse) = x87_encode_ext80_exact(r as u64, ey - 63, rem_neg);
+    (rsig, rse, X87FpremStatus::Complete(q_low))
+}
+
+fn x87_fscale_ext80(
+    sig0: u64,
+    se0: u16,
+    snan0: bool,
+    sig1: u64,
+    se1: u16,
+    snan1: bool,
+) -> Option<(u64, u16, bool)> {
+    if x87_ext80_is_unsupported(sig0, se0) || x87_ext80_is_unsupported(sig1, se1) {
+        return Some((0xC000_0000_0000_0000, 0xFFFF, true));
+    }
+    if x87_ext80_is_nan(sig0, se0) || x87_ext80_is_nan(sig1, se1) {
+        let (sig, se, invalid) = x87_propagate_nan_ext80(sig0, se0, snan0, sig1, se1, snan1);
+        return Some((sig, se, invalid));
+    }
+    let exp0 = se0 & 0x7FFF;
+    let sign0 = se0 & 0x8000;
+    let exp1 = se1 & 0x7FFF;
+    let sign1 = se1 & 0x8000;
+    if exp0 == 0 && sig0 == 0 {
+        if exp1 == 0x7FFF && sign1 == 0 {
+            return Some((0xC000_0000_0000_0000, 0xFFFF, true));
+        }
+        return None;
+    }
+    if exp0 == 0x7FFF {
+        if exp1 == 0x7FFF && sign1 != 0 {
+            return Some((0xC000_0000_0000_0000, 0xFFFF, true));
+        }
+        return None;
+    }
+    if exp1 == 0x7FFF {
+        return if sign1 != 0 {
+            Some((0, sign0, false))
+        } else {
+            Some((0x8000_0000_0000_0000, sign0 | 0x7FFF, false))
+        };
+    }
+    if exp1 < 0x3FFF {
+        return None;
+    }
+    let shift = u32::from(exp1 - 0x3FFF);
+    if shift >= 16 {
+        return if sign1 != 0 {
+            Some((0, sign0, false))
+        } else {
+            Some((0x8000_0000_0000_0000, sign0 | 0x7FFF, false))
+        };
+    }
+    let mag = (sig1 >> (63 - shift)) as i64;
+    let scale = if sign1 != 0 { -mag } else { mag };
+    let (norm_sig, start_exp) = if exp0 == 0 {
+        let lz = sig0.leading_zeros() as i64;
+        (sig0 << lz, 1 - lz)
+    } else {
+        (sig0, i64::from(exp0))
     };
-    let neg = st0.is_sign_negative() ^ flip;
-    let rem = if neg { -rem_mag } else { rem_mag };
-    (rem, Some(q_low), false)
+    let new_exp = start_exp + scale;
+    if new_exp >= 0x7FFF {
+        return Some((0x8000_0000_0000_0000, sign0 | 0x7FFF, false));
+    }
+    if new_exp >= 1 {
+        return Some((norm_sig, sign0 | (new_exp as u16), false));
+    }
+    let rshift = (1 - new_exp) as u32;
+    if rshift > 64 {
+        return Some((0, sign0, false));
+    }
+    if rshift == 64 {
+        let rounded = u64::from(norm_sig > 0x8000_0000_0000_0000);
+        return Some((rounded, sign0, false));
+    }
+    let mut q = norm_sig >> rshift;
+    let rem = norm_sig << (64 - rshift);
+    if rem > 0x8000_0000_0000_0000 || (rem == 0x8000_0000_0000_0000 && (q & 1) != 0) {
+        q += 1;
+    }
+    if (q >> 63) != 0 {
+        Some((q, sign0 | 1, false))
+    } else {
+        Some((q, sign0, false))
+    }
 }
 
 #[inline]
@@ -853,32 +1095,56 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
                 unsafe { x87_invalid_result(ctx, 0, 0) };
                 return;
             }
-            let st0 = unsafe { x87_read_st(ctx, 0) };
-            let st1 = unsafe { x87_read_st(ctx, 1) };
-            let (rem, q_mod8, invalid) = x87_fprem_f64(st0, st1, sub == x87_sub::FPREM1);
-            unsafe { x87_write_st(ctx, 0, rem) };
-            if invalid {
-                unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
-            }
-            if let Some(q) = q_mod8 {
-                let c = unsafe { &mut *ctx };
-                c.fp_status &= !(X87_SW_C0 | X87_SW_C1 | X87_SW_C2 | X87_SW_C3);
-                if (q & 1) != 0 {
-                    c.fp_status |= X87_SW_C1;
+            let (sig0, se0, snan0) = unsafe { x87_read_st_ext80(ctx, 0) };
+            let (sig1, se1, snan1) = unsafe { x87_read_st_ext80(ctx, 1) };
+            let (rsig, rse, status) =
+                x87_fprem_ext80(sig0, se0, snan0, sig1, se1, snan1, sub == x87_sub::FPREM1);
+            unsafe { x87_write_st_ext80(ctx, 0, rsig, rse) };
+            match status {
+                X87FpremStatus::Complete(q) => {
+                    let c = unsafe { &mut *ctx };
+                    c.fp_status &= !(X87_SW_C0 | X87_SW_C1 | X87_SW_C2 | X87_SW_C3);
+                    if (q & 1) != 0 {
+                        c.fp_status |= X87_SW_C1;
+                    }
+                    if (q & 2) != 0 {
+                        c.fp_status |= X87_SW_C3;
+                    }
+                    if (q & 4) != 0 {
+                        c.fp_status |= X87_SW_C0;
+                    }
                 }
-                if (q & 2) != 0 {
-                    c.fp_status |= X87_SW_C3;
+                X87FpremStatus::Partial => {
+                    unsafe { x87_set_c2(ctx) };
                 }
-                if (q & 4) != 0 {
-                    c.fp_status |= X87_SW_C0;
+                X87FpremStatus::Invalid => {
+                    unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                    unsafe { x87_clear_c2(ctx) };
                 }
-            } else {
-                unsafe { x87_clear_c2(ctx) };
+                X87FpremStatus::QuietNan => {
+                    unsafe { x87_clear_c2(ctx) };
+                }
             }
         }
         x87_sub::FSCALE => {
             if !unsafe { x87_tag_present(ctx, 0) } || !unsafe { x87_tag_present(ctx, 1) } {
                 unsafe { x87_invalid_result(ctx, 0, 0) };
+                return;
+            }
+            let slot0 = unsafe { x87_physical_slot(ctx, 0) };
+            let slot1 = unsafe { x87_physical_slot(ctx, 1) };
+            let pv = unsafe { (*ctx).guest.x87_precise_valid };
+            if ((pv >> slot0) & 1) != 0 || ((pv >> slot1) & 1) != 0 {
+                let (sig0, se0, snan0) = unsafe { x87_read_st_ext80(ctx, 0) };
+                let (sig1, se1, snan1) = unsafe { x87_read_st_ext80(ctx, 1) };
+                if let Some((rsig, rse, invalid)) =
+                    x87_fscale_ext80(sig0, se0, snan0, sig1, se1, snan1)
+                {
+                    unsafe { x87_write_st_ext80(ctx, 0, rsig, rse) };
+                    if invalid {
+                        unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                    }
+                }
                 return;
             }
             let b0 = unsafe { x87_read_st_bits(ctx, 0) };
@@ -926,8 +1192,10 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
             let exp64 = (bits >> 52) & 0x7FF;
             let frac = bits & 0x000F_FFFF_FFFF_FFFF;
             if exp64 == 0 && frac == 0 {
-                unsafe { x87_write_st_bits(ctx, 0, 0xFFF0_0000_0000_0000) };
-                unsafe { x87_push(ctx, f64::from_bits(bits)) };
+                if (unsafe { (*ctx).guest.fp_control } & X87_SW_ZE) != 0 {
+                    unsafe { x87_write_st_bits(ctx, 0, 0xFFF0_0000_0000_0000) };
+                    unsafe { x87_push(ctx, f64::from_bits(bits)) };
+                }
                 unsafe { x87_raise_exception_flags(ctx, X87_SW_ZE) };
             } else if exp64 == 0x7FF {
                 if frac == 0 {
@@ -935,11 +1203,15 @@ pub unsafe extern "C" fn cross86_x87_op_slow(ctx: *mut GuestContext, sub: u64) {
                     unsafe { x87_push(ctx, f64::from_bits(bits)) };
                 } else {
                     let is_snan = (bits & 0x0008_0000_0000_0000) == 0;
-                    let qnan = bits | 0x0008_0000_0000_0000;
-                    unsafe { x87_write_st_bits(ctx, 0, qnan) };
-                    unsafe { x87_push(ctx, f64::from_bits(qnan)) };
-                    if is_snan {
+                    if is_snan && (unsafe { (*ctx).guest.fp_control } & X87_SW_IE) == 0 {
                         unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                    } else {
+                        let qnan = bits | 0x0008_0000_0000_0000;
+                        unsafe { x87_write_st_bits(ctx, 0, qnan) };
+                        unsafe { x87_push(ctx, f64::from_bits(qnan)) };
+                        if is_snan {
+                            unsafe { x87_raise_exception_flags(ctx, X87_SW_IE) };
+                        }
                     }
                 }
             } else {

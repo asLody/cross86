@@ -6338,3 +6338,383 @@ fn x86_execve_argv_uses_32_bit_pointer_array() {
         Err(ERRNO_EFAULT)
     );
 }
+
+#[test]
+fn x64_fcntl_rejects_i386_lock64_commands_and_x86_handles_flock_bounds() {
+    const F_WRLCK: i16 = 1;
+    const F_UNLCK: i16 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GuestFlock32X86Test {
+        l_type: i16,
+        l_whence: i16,
+        l_start: i32,
+        l_len: i32,
+        l_pid: i32,
+    }
+
+    let path = temp_path("fcntl-recheck-r10-r11");
+    let f1 = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|err| panic!("open f1 failed: {err}"));
+    let f2 = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|err| panic!("open f2 failed: {err}"));
+    let fd1 = f1.into_raw_fd();
+    let fd2 = f2.into_raw_fd();
+
+    let proc64 = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+        .unwrap_or_else(|err| panic!("proc64 failed: {err}"));
+    let disp64 = LinuxSyscallDispatcher::new(proc64.clone());
+    let mut thread64 = proc64.new_thread();
+    let mut guest64 = GuestContext::default();
+    let lock64_addr = 0x4830_0000;
+    map_bytes(&proc64, lock64_addr, &[0_u8; size_of::<GuestFlock64>()]);
+
+    for cmd in [X64_F_GETLK64, X64_F_SETLK64, X64_F_SETLKW64] {
+        guest64.gpr[Gpr::Rax.index()] = X64Sysno::fcntl.nr();
+        guest64.gpr[Gpr::Rdi.index()] = fd1 as u64;
+        guest64.gpr[Gpr::Rsi.index()] = cmd as u64;
+        guest64.gpr[Gpr::Rdx.index()] = lock64_addr;
+        assert_eq!(
+            disp64.dispatch_x86_64(&mut thread64, &mut guest64),
+            LinuxSyscallOutcome::Continue
+        );
+        assert_eq!(decode_guest_result(guest64.gpr[Gpr::Rax.index()]), Err(ERRNO_EINVAL));
+    }
+
+    let mut ofd_long = GuestFlock64 {
+        l_type: F_WRLCK,
+        l_whence: libc::SEEK_SET as i16,
+        l_start: 0,
+        l_len: 3_i64 * 1024 * 1024 * 1024,
+        l_pid: 0,
+        _pad: 0,
+    };
+    hostcalls::fcntl(
+        fd2,
+        X64_F_OFD_SETLK,
+        (&mut ofd_long as *mut GuestFlock64) as usize,
+    )
+    .unwrap_or_else(|err| panic!("ofd long lock failed: {err}"));
+
+    let proc32 = LinuxProcess::with_default_address_space(GuestMode::X86)
+        .unwrap_or_else(|err| panic!("proc32 failed: {err}"));
+    let disp32 = LinuxSyscallDispatcher::new(proc32.clone());
+    let mut thread32 = proc32.new_thread();
+    let mut guest32 = GuestContext::default();
+    let lock32_addr = 0x4831_0000;
+    map_bytes(&proc32, lock32_addr, &[0_u8; size_of::<GuestFlock32X86Test>()]);
+
+    let query_long = GuestFlock32X86Test {
+        l_type: F_WRLCK,
+        l_whence: libc::SEEK_SET as i16,
+        l_start: 0,
+        l_len: 16,
+        l_pid: 0,
+    };
+    write_guest_pod(&proc32, lock32_addr, &query_long)
+        .unwrap_or_else(|err| panic!("write query failed: {err}"));
+    guest32.gpr.fill(0);
+    guest32.gpr[Gpr::Rax.index()] = X86Sysno::fcntl64.nr();
+    guest32.gpr[Gpr::Rbx.index()] = fd1 as u32 as u64;
+    guest32.gpr[Gpr::Rcx.index()] = X64_F_GETLK as u64;
+    guest32.gpr[Gpr::Rdx.index()] = lock32_addr;
+    assert_eq!(
+        disp32.dispatch_x86(&mut thread32, &mut guest32),
+        LinuxSyscallOutcome::Continue
+    );
+    assert_eq!(guest32.gpr[Gpr::Rax.index()] as u32 as i32, 0);
+    let out_long = read_guest_pod::<GuestFlock32X86Test>(&proc32, lock32_addr)
+        .unwrap_or_else(|err| panic!("read out_long failed: {err}"));
+    assert_eq!(out_long.l_type, F_WRLCK);
+    assert_eq!(out_long.l_start, 0);
+    assert_eq!(out_long.l_len, i32::MAX);
+
+    ofd_long.l_type = F_UNLCK;
+    hostcalls::fcntl(
+        fd2,
+        X64_F_OFD_SETLK,
+        (&mut ofd_long as *mut GuestFlock64) as usize,
+    )
+    .unwrap_or_else(|err| panic!("ofd unlock failed: {err}"));
+
+    let mut ofd_high_start = GuestFlock64 {
+        l_type: F_WRLCK,
+        l_whence: libc::SEEK_SET as i16,
+        l_start: 3_i64 * 1024 * 1024 * 1024,
+        l_len: 16,
+        l_pid: 0,
+        _pad: 0,
+    };
+    hostcalls::fcntl(
+        fd2,
+        X64_F_OFD_SETLK,
+        (&mut ofd_high_start as *mut GuestFlock64) as usize,
+    )
+    .unwrap_or_else(|err| panic!("ofd high start lock failed: {err}"));
+
+    let query_whole = GuestFlock32X86Test {
+        l_type: F_WRLCK,
+        l_whence: libc::SEEK_SET as i16,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    write_guest_pod(&proc32, lock32_addr, &query_whole)
+        .unwrap_or_else(|err| panic!("write query_whole failed: {err}"));
+    guest32.gpr.fill(0);
+    guest32.gpr[Gpr::Rax.index()] = X86Sysno::fcntl64.nr();
+    guest32.gpr[Gpr::Rbx.index()] = fd1 as u32 as u64;
+    guest32.gpr[Gpr::Rcx.index()] = X64_F_GETLK as u64;
+    guest32.gpr[Gpr::Rdx.index()] = lock32_addr;
+    assert_eq!(
+        disp32.dispatch_x86(&mut thread32, &mut guest32),
+        LinuxSyscallOutcome::Continue
+    );
+    assert_eq!(guest32.gpr[Gpr::Rax.index()] as u32 as i32, -abi::EOVERFLOW);
+
+    hostcalls::close_quietly(fd2);
+    hostcalls::close_quietly(fd1);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn x86_getdents_shared_dup_ofd_small_buffer_delivers_each_entry_once() {
+    let dir = temp_path("getdents32-shared-ofd");
+    fs::create_dir(&dir).unwrap_or_else(|err| panic!("mkdir failed: {err}"));
+    for idx in 0..12 {
+        fs::write(dir.join(format!("f{idx}")), b"x")
+            .unwrap_or_else(|err| panic!("create file {idx} failed: {err}"));
+    }
+
+    let c_dir = alloc::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+        .unwrap_or_else(|err| panic!("cstring failed: {err}"));
+    let fd1 = hostcalls::open(
+        &c_dir,
+        abi::O_RDONLY | AARCH64_O_DIRECTORY | abi::O_CLOEXEC,
+        0,
+    )
+        .unwrap_or_else(|err| panic!("open dir failed: {err}"));
+    let fd2 = hostcalls::fcntl(fd1, X64_F_DUPFD_CLOEXEC, 0)
+        .unwrap_or_else(|err| panic!("dup dir failed: {err}"));
+
+    let process = LinuxProcess::with_default_address_space(GuestMode::X86)
+        .unwrap_or_else(|err| panic!("process failed: {err}"));
+    let buf1 = 0x4840_0000;
+    let buf2 = 0x4841_0000;
+    map_bytes(&process, buf1, &[0_u8; 64]);
+    map_bytes(&process, buf2, &[0_u8; 64]);
+
+    let drain = |proc: LinuxProcess, fd: i32, buf_addr: u64| -> Vec<Vec<u8>> {
+        let disp = LinuxSyscallDispatcher::new(proc.clone());
+        let mut thread = proc.new_thread();
+        let mut guest = GuestContext::default();
+        let mut names = Vec::new();
+        loop {
+            guest.gpr.fill(0);
+            guest.gpr[Gpr::Rax.index()] = X86Sysno::getdents.nr();
+            guest.gpr[Gpr::Rbx.index()] = fd as u32 as u64;
+            guest.gpr[Gpr::Rcx.index()] = buf_addr;
+            guest.gpr[Gpr::Rdx.index()] = 24;
+            assert_eq!(
+                disp.dispatch_x86(&mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            let count = guest.gpr[Gpr::Rax.index()] as u32 as i32;
+            assert!(count >= 0, "unexpected getdents32 error: {count}");
+            if count == 0 {
+                break;
+            }
+            let mut raw = vec![0_u8; count as usize];
+            proc.read_memory(buf_addr, &mut raw)
+                .unwrap_or_else(|err| panic!("read dirents failed: {err:?}"));
+            let mut pos = 0usize;
+            while pos < raw.len() {
+                let reclen = u16::from_le_bytes([raw[pos + 8], raw[pos + 9]]) as usize;
+                let name_bytes = &raw[pos + 10..pos + reclen - 1];
+                let end = name_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_bytes.len());
+                names.push(name_bytes[..end].to_vec());
+                pos += reclen;
+            }
+        }
+        names
+    };
+
+    let p1 = process.clone();
+    let p2 = process;
+    let t1 = std::thread::spawn(move || drain(p1, fd1, buf1));
+    let t2 = std::thread::spawn(move || drain(p2, fd2, buf2));
+    let mut all = t1.join().unwrap_or_else(|_| panic!("t1 panicked"));
+    all.extend(t2.join().unwrap_or_else(|_| panic!("t2 panicked")));
+
+    hostcalls::close_quietly(fd2);
+    hostcalls::close_quietly(fd1);
+    let _ = fs::remove_dir_all(&dir);
+
+    all.sort();
+    let mut expected: Vec<Vec<u8>> = (0..12).map(|i| format!("f{i}").into_bytes()).collect();
+    expected.push(b".".to_vec());
+    expected.push(b"..".to_vec());
+    expected.sort();
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn x86_recvmmsg_readonly_msgvec_closes_subsequent_scm_rights_fds() {
+    use std::os::unix::net::UnixDatagram;
+
+    let (sender, receiver) =
+        UnixDatagram::pair().unwrap_or_else(|err| panic!("dgram pair failed: {err}"));
+    let tx_fd = sender.into_raw_fd();
+    let rx_fd = receiver.into_raw_fd();
+
+    let mut payload0 = [b'a'];
+    let mut iov0 = libc::iovec {
+        iov_base: payload0.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let msg0 = libc::msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov0,
+        msg_iovlen: 1,
+        msg_control: core::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    hostcalls::sendmsg(tx_fd, &msg0, 0).unwrap_or_else(|err| panic!("send msg0 failed: {err}"));
+
+    let mut payload1 = [b'b'];
+    let mut iov1 = libc::iovec {
+        iov_base: payload1.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut cmsg_buf = [0_u8; 24];
+    cmsg_buf[0..8].copy_from_slice(&20_u64.to_le_bytes());
+    cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+    cmsg_buf[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+    cmsg_buf[16..20].copy_from_slice(&tx_fd.to_ne_bytes());
+    let msg1 = libc::msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov1,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.as_mut_ptr().cast(),
+        msg_controllen: 24,
+        msg_flags: 0,
+    };
+    hostcalls::sendmsg(tx_fd, &msg1, 0).unwrap_or_else(|err| panic!("send msg1 failed: {err}"));
+
+    let process = LinuxProcess::with_default_address_space(GuestMode::X86)
+        .unwrap_or_else(|err| panic!("process failed: {err}"));
+    let page_size = process.host_page_size();
+    let msgvec_page = process
+        .map_anonymous(
+            Some(0x4850_0000),
+            page_size,
+            MappingPerms::READ | MappingPerms::WRITE,
+            None,
+        )
+        .unwrap_or_else(|err| panic!("map msgvec failed: {err}"));
+    let data_page = process
+        .map_anonymous(
+            Some(0x4851_0000),
+            page_size,
+            MappingPerms::READ | MappingPerms::WRITE,
+            None,
+        )
+        .unwrap_or_else(|err| panic!("map data failed: {err}"));
+
+    let iov0_addr = data_page;
+    let iov1_addr = data_page + 16;
+    let buf0_addr = data_page + 64;
+    let buf1_addr = data_page + 80;
+    let ctrl1_addr = data_page + 128;
+
+    write_guest_pod(
+        &process,
+        iov0_addr,
+        &GuestIovec32 {
+            iov_base: buf0_addr as u32,
+            iov_len: 16,
+        },
+    )
+    .unwrap_or_else(|err| panic!("write iov0 failed: {err}"));
+    write_guest_pod(
+        &process,
+        iov1_addr,
+        &GuestIovec32 {
+            iov_base: buf1_addr as u32,
+            iov_len: 16,
+        },
+    )
+    .unwrap_or_else(|err| panic!("write iov1 failed: {err}"));
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GuestMMsgHdr32Test {
+        msg_hdr: GuestMsgHdr32,
+        msg_len: u32,
+    }
+
+    let entries = [
+        GuestMMsgHdr32Test {
+            msg_hdr: GuestMsgHdr32 {
+                msg_name: 0,
+                msg_namelen: 0,
+                msg_iov: iov0_addr as u32,
+                msg_iovlen: 1,
+                msg_control: 0,
+                msg_controllen: 0,
+                msg_flags: 0,
+            },
+            msg_len: 0,
+        },
+        GuestMMsgHdr32Test {
+            msg_hdr: GuestMsgHdr32 {
+                msg_name: 0,
+                msg_namelen: 0,
+                msg_iov: iov1_addr as u32,
+                msg_iovlen: 1,
+                msg_control: ctrl1_addr as u32,
+                msg_controllen: 32,
+                msg_flags: 0,
+            },
+            msg_len: 0,
+        },
+    ];
+    write_guest_pod(&process, msgvec_page, &entries)
+        .unwrap_or_else(|err| panic!("write msgvec failed: {err}"));
+    process
+        .protect(msgvec_page, page_size, MappingPerms::READ)
+        .unwrap_or_else(|err| panic!("protect msgvec ro failed: {err}"));
+
+    let fds_before = fs::read_dir("/proc/self/fd")
+        .unwrap_or_else(|err| panic!("read /proc/self/fd before failed: {err}"))
+        .count();
+
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    assert_eq!(
+        net::NetworkSyscalls::handle_recvmmsg32(&dispatcher, rx_fd, msgvec_page, 2, 0, 0),
+        Err(ERRNO_EFAULT)
+    );
+
+    let fds_after = fs::read_dir("/proc/self/fd")
+        .unwrap_or_else(|err| panic!("read /proc/self/fd after failed: {err}"))
+        .count();
+
+    hostcalls::close_quietly(rx_fd);
+    hostcalls::close_quietly(tx_fd);
+    assert_eq!(fds_before, fds_after);
+}

@@ -218,8 +218,7 @@ fn resolve_initial_program(
                 let prefix = script::read_exec_prefix(invocation.program_path())
                     .map_err(LinuxPrepareError::Script)?;
                 let Some(script_header) =
-                    script::parse_header(&prefix.bytes, prefix.truncated)
-                        .map_err(LinuxPrepareError::Script)?
+                    script::parse_header(&prefix.bytes).map_err(LinuxPrepareError::Script)?
                 else {
                     return Err(LinuxPrepareError::Load(load_err));
                 };

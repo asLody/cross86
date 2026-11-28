@@ -2849,11 +2849,17 @@ impl LinuxSyscallDispatcher {
                         l_pid: guest.l_pid,
                     }
                 } else {
+                    let l_start = i32::try_from(host.l_start).map_err(|_| abi::EOVERFLOW)?;
+                    let l_len = if host.l_len > i64::from(i32::MAX) {
+                        i32::MAX
+                    } else {
+                        i32::try_from(host.l_len).map_err(|_| abi::EOVERFLOW)?
+                    };
                     GuestFlock32X86 {
                         l_type: host.l_type,
                         l_whence: host.l_whence,
-                        l_start: i32::try_from(host.l_start).map_err(|_| abi::EOVERFLOW)?,
-                        l_len: i32::try_from(host.l_len).map_err(|_| abi::EOVERFLOW)?,
+                        l_start,
+                        l_len,
                         l_pid: host.l_pid,
                     }
                 };

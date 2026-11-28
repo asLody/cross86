@@ -51,13 +51,45 @@ pub(super) fn child_debug_env(loader_env: &[Vec<u8>], request: &LoaderExecPlan) 
     Some(env)
 }
 
+enum ExecTargetFd {
+    Owned(i32),
+    Borrowed(i32),
+}
+
 struct OpenExecTarget {
-    fd: i32,
-    close_after: bool,
+    fd: ExecTargetFd,
     fd_exec: bool,
     fd_cloexec: bool,
     proc_path: Vec<u8>,
     exec_path: Vec<u8>,
+}
+
+impl OpenExecTarget {
+    fn raw_fd(&self) -> i32 {
+        match self.fd {
+            ExecTargetFd::Owned(fd) | ExecTargetFd::Borrowed(fd) => fd,
+        }
+    }
+}
+
+impl Drop for OpenExecTarget {
+    fn drop(&mut self) {
+        if let ExecTargetFd::Owned(fd) = self.fd
+            && fd >= 0
+        {
+            hostcalls::close_quietly(fd);
+        }
+    }
+}
+
+impl Drop for LoaderExecPlan {
+    fn drop(&mut self) {
+        if let Some(fd) = self.preserved_fd.take()
+            && fd >= 0
+        {
+            hostcalls::close_quietly(fd);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -109,14 +141,14 @@ fn resolve_open_exec_request(
     seed: &ExecResolveSeed,
 ) -> Result<ExecPlan, i32> {
     let prefix_result = if target.fd_exec {
-        script::read_exec_prefix_fd(target.fd, &target.proc_path)
+        script::read_exec_prefix_fd(target.raw_fd(), &target.proc_path)
     } else {
         script::read_exec_prefix(&target.proc_path)
     };
     let prefix = match prefix_result {
         Ok(probe) => probe,
         Err(crate::abi::EACCES) => {
-            close_open_exec_target(&target);
+            drop(target);
             return build_native_exec_request(
                 seed.native_dirfd,
                 seed.native_path.clone(),
@@ -127,7 +159,7 @@ fn resolve_open_exec_request(
         Err(errno) => return Err(errno),
     };
 
-    if let Some(script_header) = script::parse_header(&prefix.bytes, prefix.truncated)? {
+    if let Some(script_header) = script::parse_header(&prefix.bytes)? {
         return resolve_script_exec_request(
             process,
             guest_envp,
@@ -150,7 +182,7 @@ fn resolve_open_exec_request(
             seed.exec_path.clone(),
         )?)),
         ExecTargetKind::Native => {
-            close_open_exec_target(&target);
+            drop(target);
             build_native_exec_request(
                 seed.native_dirfd,
                 seed.native_path.clone(),
@@ -158,10 +190,7 @@ fn resolve_open_exec_request(
                 seed.native_argv.clone(),
             )
         }
-        ExecTargetKind::Unknown => {
-            close_open_exec_target(&target);
-            Err(ERRNO_ENOEXEC)
-        }
+        ExecTargetKind::Unknown => Err(ERRNO_ENOEXEC),
     }
 }
 
@@ -174,11 +203,9 @@ fn resolve_script_exec_request(
     script_header: script::ScriptHeader,
 ) -> Result<ExecPlan, i32> {
     if seed.script_depth >= script::SCRIPT_RECURSION_LIMIT {
-        close_open_exec_target(&target);
         return Err(crate::abi::ELOOP);
     }
     if target.fd_exec && target.fd_cloexec {
-        close_open_exec_target(&target);
         return Err(crate::abi::ENOENT);
     }
 
@@ -191,7 +218,7 @@ fn resolve_script_exec_request(
         ..seed.clone()
     };
 
-    close_open_exec_target(&target);
+    drop(target);
     resolve_open_exec_request(process, guest_envp, next_target, next_argv, &next_seed)
 }
 
@@ -201,11 +228,15 @@ fn resolve_elf_exec_request(
     guest_argv: Vec<Vec<u8>>,
     seed: &ExecResolveSeed,
 ) -> Result<ExecPlan, i32> {
-    let image_bytes = script::read_exec_image(&target.proc_path)?;
+    let image_bytes = if target.fd_exec {
+        script::read_exec_image_fd(target.raw_fd(), &target.proc_path)?
+    } else {
+        script::read_exec_image(&target.proc_path)?
+    };
     let main_guest_mode = match classify_exec_bytes(&image_bytes) {
         ExecTargetKind::Emulated => parse_supported_guest_mode(&image_bytes)?,
         ExecTargetKind::Native => {
-            close_open_exec_target(&target);
+            drop(target);
             return build_native_exec_request(
                 seed.native_dirfd,
                 seed.native_path.clone(),
@@ -213,10 +244,7 @@ fn resolve_elf_exec_request(
                 seed.native_argv.clone(),
             );
         }
-        ExecTargetKind::Unknown => {
-            close_open_exec_target(&target);
-            return Err(ERRNO_ENOEXEC);
-        }
+        ExecTargetKind::Unknown => return Err(ERRNO_ENOEXEC),
     };
 
     if let Some(interpreter_path) = parse_elf_interpreter_path(&image_bytes)? {
@@ -257,7 +285,7 @@ fn build_loader_exec_plan_with_path(
     } else {
         stable_loader_load_path(&target)?
     };
-    close_open_exec_target(&target);
+    drop(target);
     Ok(LoaderExecPlan {
         load_path,
         exec_path,
@@ -269,8 +297,15 @@ fn build_loader_exec_plan_with_path(
 fn stable_loader_load_path(target: &OpenExecTarget) -> Result<(Vec<u8>, Option<i32>), i32> {
     if target.fd_exec {
         if target.fd_cloexec {
-            let duplicated_fd = hostcalls::fcntl(target.fd, X64_F_DUPFD, 0)?;
-            return Ok((proc_self_fd_path(duplicated_fd)?, Some(duplicated_fd)));
+            let duplicated_fd = hostcalls::fcntl(target.raw_fd(), X64_F_DUPFD, 0)?;
+            let path = match proc_self_fd_path(duplicated_fd) {
+                Ok(path) => path,
+                Err(errno) => {
+                    hostcalls::close_quietly(duplicated_fd);
+                    return Err(errno);
+                }
+            };
+            return Ok((path, Some(duplicated_fd)));
         }
         return Ok((target.proc_path.clone(), None));
     }
@@ -318,8 +353,7 @@ fn open_exec_target(dirfd: i32, guest_path: &[u8], flags: i32) -> Result<OpenExe
         }
         let fd_flags = hostcalls::fcntl(dirfd, X64_F_GETFD, 0)?;
         return Ok(OpenExecTarget {
-            fd: dirfd,
-            close_after: false,
+            fd: ExecTargetFd::Borrowed(dirfd),
             fd_exec: true,
             fd_cloexec: (fd_flags & X64_FD_CLOEXEC) != 0,
             proc_path: proc_self_fd_path(dirfd)?,
@@ -338,20 +372,20 @@ fn open_exec_target(dirfd: i32, guest_path: &[u8], flags: i32) -> Result<OpenExe
         open_flags |= AARCH64_O_NOFOLLOW;
     }
     let fd = hostcalls::openat(open_dirfd, &c_path, open_flags, 0)?;
+    let proc_path = match proc_self_fd_path(fd) {
+        Ok(path) => path,
+        Err(errno) => {
+            hostcalls::close_quietly(fd);
+            return Err(errno);
+        }
+    };
     Ok(OpenExecTarget {
-        fd,
-        close_after: true,
+        fd: ExecTargetFd::Owned(fd),
         fd_exec: false,
         fd_cloexec: false,
-        proc_path: proc_self_fd_path(fd)?,
+        proc_path,
         exec_path: guest_path.to_vec(),
     })
-}
-
-fn close_open_exec_target(target: &OpenExecTarget) {
-    if target.close_after {
-        hostcalls::close_quietly(target.fd);
-    }
 }
 
 fn resolve_script_interpreter_path(process: &LinuxProcess, path: &[u8]) -> Result<Vec<u8>, i32> {
@@ -623,5 +657,116 @@ mod tests {
             child_debug_env(&env, &request),
             Some(b"CROSS86_GDB_ONCE=127.0.0.1:31370".to_vec())
         );
+    }
+
+    fn count_open_proc_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap_or_else(|err| panic!("read /proc/self/fd failed: {err}"))
+            .count()
+    }
+
+    #[test]
+    fn script_parse_error_does_not_leak_opened_opath_fd() {
+        let path = std::env::temp_dir().join(format!(
+            "cross86-exec-leak-test-{}.sh",
+            hostcalls::getpid()
+        ));
+        let mut content = vec![b'#', b'!'];
+        content.resize(256, b'a');
+        std::fs::write(&path, &content)
+            .unwrap_or_else(|err| panic!("write script failed: {err}"));
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|err| panic!("chmod script failed: {err}"));
+
+        let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+            .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+        let path_bytes = path.as_os_str().as_encoded_bytes().to_vec();
+        let before = count_open_proc_fds();
+        let res = resolve_guest_exec_request(
+            &process,
+            crate::abi::AT_FDCWD,
+            path_bytes.clone(),
+            0,
+            vec![path_bytes],
+            &[],
+        );
+        let after = count_open_proc_fds();
+
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(res, Err(ERRNO_ENOEXEC)));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn execveat_fd_reuses_readable_fd_after_exec_only_chmod_and_preserves_offset() {
+        let mut elf = vec![0_u8; 0x100];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62_u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x401000_u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1_u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5_u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0_u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x400000_u64.to_le_bytes());
+        elf[88..96].copy_from_slice(&0x400000_u64.to_le_bytes());
+        let elf_len = elf.len() as u64;
+        elf[96..104].copy_from_slice(&elf_len.to_le_bytes());
+        elf[104..112].copy_from_slice(&elf_len.to_le_bytes());
+        elf[112..120].copy_from_slice(&0x1000_u64.to_le_bytes());
+
+        let path = std::env::temp_dir().join(format!(
+            "cross86-exec-fd-test-{}.elf",
+            hostcalls::getpid()
+        ));
+        std::fs::write(&path, &elf).unwrap_or_else(|err| panic!("write elf failed: {err}"));
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|err| panic!("chmod 0755 failed: {err}"));
+
+        let file = std::fs::File::open(&path).unwrap_or_else(|err| panic!("open elf failed: {err}"));
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        hostcalls::lseek(fd, 17, 0).unwrap_or_else(|err| panic!("lseek failed: {err}"));
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o111))
+            .unwrap_or_else(|err| panic!("chmod 0111 failed: {err}"));
+
+        let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+            .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+        let plan = resolve_guest_exec_request(
+            &process,
+            fd,
+            Vec::new(),
+            AT_EMPTY_PATH,
+            vec![b"prog".to_vec()],
+            &[],
+        );
+        let offset_after_resolve = hostcalls::lseek(fd, 0, 1);
+
+        let mode_and_bytes = match &plan {
+            Ok(ExecPlan::ReenterLoader(loader)) => {
+                let mode = crate::guest_mode_for_program_path_bytes(&loader.load_path);
+                let bytes = crate::image_load::read_image_bytes(&loader.load_path);
+                Some((mode, bytes))
+            }
+            _ => None,
+        };
+        let offset_after_reload = hostcalls::lseek(fd, 0, 1);
+
+        let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(plan, Ok(ExecPlan::ReenterLoader(_))));
+        assert_eq!(offset_after_resolve, Ok(17));
+        assert_eq!(offset_after_reload, Ok(17));
+        let (mode, bytes) = mode_and_bytes.unwrap_or_else(|| panic!("expected loader plan"));
+        assert!(matches!(mode, Ok(GuestMode::X86_64)));
+        assert_eq!(bytes.unwrap_or_else(|err| panic!("read bytes failed: {err}")), elf);
     }
 }

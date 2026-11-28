@@ -79,6 +79,40 @@ impl From<MemoryOpError> for LinuxProcessLoadError {
     }
 }
 
+const HOST_F_DUPFD_CLOEXEC: i32 = 1030;
+const ERRNO_ESPIPE: i32 = 29;
+const PROC_SELF_FD_PREFIX: &[u8] = b"/proc/self/fd/";
+
+fn parse_proc_self_fd(path: &[u8]) -> Option<i32> {
+    let suffix = path.strip_prefix(PROC_SELF_FD_PREFIX)?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let mut value: i32 = 0;
+    for &byte in suffix {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(i32::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+fn dup_readable_existing_fd(existing_fd: i32) -> Option<i32> {
+    let dup_fd = hostcalls::fcntl(existing_fd, HOST_F_DUPFD_CLOEXEC, 0).ok()?;
+    let mut probe = [0_u8; 1];
+    loop {
+        match hostcalls::pread(dup_fd, &mut probe, 0) {
+            Ok(_) => return Some(dup_fd),
+            Err(abi::EINTR) => {}
+            Err(_) => {
+                hostcalls::close_quietly(dup_fd);
+                return None;
+            }
+        }
+    }
+}
+
 pub(crate) fn guest_mode_for_program_path_bytes(
     program_path: &[u8],
 ) -> Result<GuestMode, LinuxProcessLoadError> {
@@ -86,12 +120,22 @@ pub(crate) fn guest_mode_for_program_path_bytes(
         .map_err(|_| LinuxProcessLoadError::InvalidPath("path contains interior NUL"))?;
     let display_path = String::from_utf8_lossy(program_path).into_owned();
 
+    if let Some(existing_fd) = parse_proc_self_fd(program_path) {
+        let mut header = [0_u8; 64];
+        match read_exact_prefix_at(existing_fd, &mut header, 0, &display_path) {
+            Ok(()) => return guest_mode_from_elf_header(&header).map_err(Into::into),
+            Err(LinuxProcessLoadError::HostIo { source, .. })
+                if matches!(source.errno, abi::EBADF | ERRNO_ESPIPE | abi::EINVAL) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
     let fd = open_image_read_fd(&c_path).map_err(|errno| LinuxProcessLoadError::HostIo {
         path: display_path.clone(),
         source: host_error("open linux image", errno),
     })?;
     let mut header = [0_u8; 64];
-    let result = read_exact_prefix(fd, &mut header, &display_path)
+    let result = read_exact_prefix_at(fd, &mut header, 0, &display_path)
         .and_then(|()| guest_mode_from_elf_header(&header).map_err(Into::into));
     hostcalls::close_quietly(fd);
     result
@@ -102,12 +146,25 @@ pub(crate) fn read_image_bytes(path: &[u8]) -> Result<Vec<u8>, LinuxProcessLoadE
         .map_err(|_| LinuxProcessLoadError::InvalidPath("path contains interior NUL"))?;
     let display_path = String::from_utf8_lossy(path).into_owned();
 
+    if let Some(existing_fd) = parse_proc_self_fd(path) {
+        match read_open_file_at_zero(existing_fd) {
+            Ok(bytes) => return Ok(bytes),
+            Err(source) if matches!(source.errno, abi::EBADF | ERRNO_ESPIPE | abi::EINVAL) => {}
+            Err(source) => {
+                return Err(LinuxProcessLoadError::HostIo {
+                    path: display_path,
+                    source,
+                });
+            }
+        }
+    }
+
     let fd = open_image_read_fd(&c_path).map_err(|errno| LinuxProcessLoadError::HostIo {
         path: display_path.clone(),
         source: host_error("open linux image", errno),
     })?;
 
-    let result = read_open_file(fd).map_err(|source| LinuxProcessLoadError::HostIo {
+    let result = read_open_file_at_zero(fd).map_err(|source| LinuxProcessLoadError::HostIo {
         path: display_path,
         source,
     });
@@ -117,6 +174,11 @@ pub(crate) fn read_image_bytes(path: &[u8]) -> Result<Vec<u8>, LinuxProcessLoadE
 }
 
 pub(crate) fn open_image_read_fd(path: &CString) -> Result<i32, i32> {
+    if let Some(existing_fd) = parse_proc_self_fd(path.as_bytes())
+        && let Some(dup_fd) = dup_readable_existing_fd(existing_fd)
+    {
+        return Ok(dup_fd);
+    }
     match hostcalls::open(path, abi::O_RDONLY | abi::O_CLOEXEC, 0) {
         Ok(fd) => Ok(fd),
         Err(abi::EACCES) => open_image_read_fd_via_temporary_mode(path),
@@ -172,17 +234,40 @@ pub(crate) fn read_open_file(fd: i32) -> Result<Vec<u8>, HostError> {
     Ok(bytes)
 }
 
+pub(crate) fn read_open_file_at_zero(fd: i32) -> Result<Vec<u8>, HostError> {
+    let stat = hostcalls::fstat(fd).map_err(|errno| host_error("fstat linux image", errno))?;
+    if stat.st_size < 0 {
+        return Err(host_error("linux image size is negative", abi::EINVAL));
+    }
+
+    let file_len = usize::try_from(stat.st_size)
+        .map_err(|_| host_error("linux image size does not fit in usize", abi::EOVERFLOW))?;
+    let mut bytes = vec![0_u8; file_len];
+    let mut read_total = 0_usize;
+    while read_total < bytes.len() {
+        match hostcalls::pread(fd, &mut bytes[read_total..], read_total as i64) {
+            Ok(0) => break,
+            Ok(count) => read_total += count,
+            Err(errno) if errno == abi::EINTR => {}
+            Err(errno) => return Err(host_error("pread linux image", errno)),
+        }
+    }
+    bytes.truncate(read_total);
+    Ok(bytes)
+}
+
 fn host_error(context: &'static str, errno: i32) -> HostError {
     HostError { errno, context }
 }
 
-fn read_exact_prefix(
+fn read_exact_prefix_at(
     fd: i32,
     mut dst: &mut [u8],
+    mut offset: i64,
     display_path: &str,
 ) -> Result<(), LinuxProcessLoadError> {
     while !dst.is_empty() {
-        match hostcalls::read(fd, dst) {
+        match hostcalls::pread(fd, dst, offset) {
             Ok(0) => {
                 return Err(LinuxProcessLoadError::HostIo {
                     path: String::from(display_path),
@@ -192,12 +277,18 @@ fn read_exact_prefix(
             Ok(count) => {
                 let (_, rest) = dst.split_at_mut(count);
                 dst = rest;
+                offset = offset.checked_add(count as i64).ok_or_else(|| {
+                    LinuxProcessLoadError::HostIo {
+                        path: String::from(display_path),
+                        source: host_error("pread offset overflow", abi::EOVERFLOW),
+                    }
+                })?;
             }
             Err(errno) if errno == abi::EINTR => {}
             Err(errno) => {
                 return Err(LinuxProcessLoadError::HostIo {
                     path: String::from(display_path),
-                    source: host_error("read linux image", errno),
+                    source: host_error("pread linux image", errno),
                 });
             }
         }

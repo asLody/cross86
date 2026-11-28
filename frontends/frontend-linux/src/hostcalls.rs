@@ -2103,6 +2103,22 @@ pub unsafe fn spawn_host_process(
     }
 }
 
+pub fn futex_wake_one(addr: *mut u32) -> Result<(), i32> {
+    unsafe {
+        rawsys_linux::syscall!(
+            rawsys_linux::Sysno::futex,
+            addr,
+            FUTEX_WAKE,
+            1_i32,
+            0,
+            0,
+            0
+        )
+    }
+    .map(|_| ())
+    .map_err(rawsys_errno)
+}
+
 pub fn futex_wake_all(addr: *mut u32) -> Result<(), i32> {
     unsafe {
         rawsys_linux::syscall!(

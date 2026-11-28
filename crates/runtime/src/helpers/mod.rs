@@ -1611,4 +1611,144 @@ mod tests {
             assert!(((got_e - expected_e) / expected_e).abs() < 1e-12);
         }
     }
+
+    #[test]
+    fn x87_recheck_regressions_r4_r5_r6() {
+        for zero_bits in [0x0000_0000_0000_0000u64, 0x8000_0000_0000_0000u64] {
+            let mut masked = make_ctx();
+            masked.fp_control = 0x037f;
+            masked.x87_top = 7;
+            masked.x87_tag_abridged = 1 << 7;
+            masked.x87_stack[7] = zero_bits;
+            masked.x87_stack[6] = 0x1234_5678_9abc_def0;
+            unsafe { cross86_x87_op(&mut masked, x87_sub::FXTRACT) };
+            assert_eq!(masked.x87_top, 6);
+            assert_eq!(masked.x87_tag_abridged, 0xc0);
+            assert_eq!(masked.x87_stack[7], f64::NEG_INFINITY.to_bits());
+            assert_eq!(masked.x87_stack[6], zero_bits);
+            assert_ne!(masked.fp_status & 0x0004, 0);
+            assert_eq!(masked.fp_status & 0x8080, 0);
+
+            let mut unmasked = make_ctx();
+            unmasked.fp_control = 0x037b;
+            unmasked.x87_top = 7;
+            unmasked.x87_tag_abridged = 1 << 7;
+            unmasked.x87_stack[7] = zero_bits;
+            unmasked.x87_stack[6] = 0x1234_5678_9abc_def0;
+            unsafe { cross86_x87_op(&mut unmasked, x87_sub::FXTRACT) };
+            assert_eq!(unmasked.x87_top, 7);
+            assert_eq!(unmasked.x87_tag_abridged, 1 << 7);
+            assert_eq!(unmasked.x87_stack[7], zero_bits);
+            assert_eq!(unmasked.x87_stack[6], 0x1234_5678_9abc_def0);
+            assert_ne!(unmasked.fp_status & 0x0004, 0);
+            assert_eq!(unmasked.fp_status & 0x8080, 0x8080);
+
+            let mut unmasked_slow = make_ctx();
+            unmasked_slow.fp_control = 0x037b;
+            unmasked_slow.x87_top = 7;
+            unmasked_slow.x87_tag_abridged = 1 << 7;
+            unmasked_slow.x87_stack[7] = zero_bits;
+            unmasked_slow.x87_stack[6] = 0x1234_5678_9abc_def0;
+            unsafe { cross86_x87_op_slow(&mut unmasked_slow, x87_sub::FXTRACT) };
+            assert_eq!(unmasked.x87_top, unmasked_slow.x87_top);
+            assert_eq!(unmasked.x87_tag_abridged, unmasked_slow.x87_tag_abridged);
+            assert_eq!(unmasked.x87_stack[7], unmasked_slow.x87_stack[7]);
+            assert_eq!(unmasked.x87_stack[6], unmasked_slow.x87_stack[6]);
+            assert_eq!(unmasked.fp_status, unmasked_slow.fp_status);
+        }
+
+        let two_pow_53_plus_3 = [
+            0x00u8, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x34, 0x40,
+        ];
+        for &(sub, expected_rem, expected_cc) in &[
+            (x87_sub::FPREM, 1.0_f64, 0x0200u16),
+            (x87_sub::FPREM1, -1.0_f64, 0x4000u16),
+        ] {
+            let mut pr = make_ctx();
+            pr.x87_top = 7;
+            pr.x87_tag_abridged = 1 << 7;
+            pr.x87_stack[7] = 2.0_f64.to_bits();
+            pr.runtime.exit.arg0 = two_pow_53_plus_3.as_ptr() as u64;
+            unsafe { cross86_x87_op(&mut pr, x87_sub::FLD_M80) };
+            unsafe { cross86_x87_op(&mut pr, sub) };
+            assert_eq!(f64::from_bits(pr.x87_stack[pr.x87_top as usize]), expected_rem);
+            assert_eq!(pr.fp_status & 0x4700, expected_cc);
+        }
+
+        let one_plus_2m63 = [
+            0x01u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x3f,
+        ];
+        for use_slow in [false, true] {
+            let mut sc = make_ctx();
+            sc.x87_top = 7;
+            sc.x87_tag_abridged = 1 << 7;
+            sc.x87_stack[7] = 0.0_f64.to_bits();
+            sc.runtime.exit.arg0 = one_plus_2m63.as_ptr() as u64;
+            unsafe { cross86_x87_op(&mut sc, x87_sub::FLD_M80) };
+            unsafe {
+                if use_slow {
+                    cross86_x87_op_slow(&mut sc, x87_sub::FSCALE);
+                } else {
+                    cross86_x87_op(&mut sc, x87_sub::FSCALE);
+                }
+            }
+            let mut out = [0u8; 10];
+            sc.runtime.exit.arg0 = out.as_mut_ptr() as u64;
+            unsafe { cross86_x87_op(&mut sc, x87_sub::FSTP_M80) };
+            assert_eq!(out, one_plus_2m63);
+
+            let mut sc_pos = make_ctx();
+            sc_pos.x87_top = 7;
+            sc_pos.x87_tag_abridged = 1 << 7;
+            sc_pos.x87_stack[7] = 2.0_f64.to_bits();
+            sc_pos.runtime.exit.arg0 = one_plus_2m63.as_ptr() as u64;
+            unsafe { cross86_x87_op(&mut sc_pos, x87_sub::FLD_M80) };
+            unsafe {
+                if use_slow {
+                    cross86_x87_op_slow(&mut sc_pos, x87_sub::FSCALE);
+                } else {
+                    cross86_x87_op(&mut sc_pos, x87_sub::FSCALE);
+                }
+            }
+            let mut out_pos = [0u8; 10];
+            sc_pos.runtime.exit.arg0 = out_pos.as_mut_ptr() as u64;
+            unsafe { cross86_x87_op(&mut sc_pos, x87_sub::FSTP_M80) };
+            assert_eq!(
+                out_pos,
+                [0x01u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x40]
+            );
+        }
+
+        let mut d63 = make_ctx();
+        d63.x87_top = 0;
+        d63.x87_tag_abridged = 0b11;
+        d63.x87_stack[0] = (2.0_f64.powi(64)).to_bits();
+        d63.x87_stack[1] = 3.0_f64.to_bits();
+        unsafe { cross86_x87_op(&mut d63, x87_sub::FPREM) };
+        assert_eq!(d63.fp_status & X87_SW_C2, 0);
+        assert_eq!(f64::from_bits(d63.x87_stack[0]), 1.0);
+
+        let mut d64 = make_ctx();
+        d64.x87_top = 0;
+        d64.x87_tag_abridged = 0b11;
+        d64.x87_stack[0] = (2.0_f64.powi(65)).to_bits();
+        d64.x87_stack[1] = 3.0_f64.to_bits();
+        unsafe { cross86_x87_op(&mut d64, x87_sub::FPREM) };
+        assert_ne!(d64.fp_status & X87_SW_C2, 0);
+        unsafe { cross86_x87_op(&mut d64, x87_sub::FPREM) };
+        assert_eq!(d64.fp_status & X87_SW_C2, 0);
+        assert_eq!(f64::from_bits(d64.x87_stack[0]), 2.0);
+
+        let mut d69 = make_ctx();
+        d69.x87_top = 0;
+        d69.x87_tag_abridged = 0b11;
+        d69.x87_stack[0] = (2.0_f64.powi(70)).to_bits();
+        d69.x87_stack[1] = 3.0_f64.to_bits();
+        unsafe { cross86_x87_op(&mut d69, x87_sub::FPREM) };
+        assert_ne!(d69.fp_status & X87_SW_C2, 0);
+        while (d69.fp_status & X87_SW_C2) != 0 {
+            unsafe { cross86_x87_op(&mut d69, x87_sub::FPREM) };
+        }
+        assert_eq!(f64::from_bits(d69.x87_stack[0]), 1.0);
+    }
 }

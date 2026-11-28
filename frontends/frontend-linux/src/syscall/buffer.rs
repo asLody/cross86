@@ -9,7 +9,7 @@ use super::{ERRNO_EFAULT, guest_len_usize, map_frontend_memory_error, map_memory
 
 pub(super) enum GuestOutputBuffer {
     Empty,
-    Direct { ptr: *mut u8 },
+    Direct { ptr: *mut u8, len: usize },
     Copied { guest_addr: u64, buffer: Vec<u8> },
 }
 
@@ -64,6 +64,7 @@ impl GuestOutputBuffer {
         {
             return Ok(Self::Direct {
                 ptr: host_addr as *mut u8,
+                len,
             });
         }
 
@@ -81,6 +82,17 @@ impl GuestOutputBuffer {
             Self::Empty => ptr::null_mut(),
             Self::Direct { ptr, .. } => ptr.cast(),
             Self::Copied { buffer, .. } => buffer.as_mut_ptr().cast(),
+        }
+    }
+
+    pub(super) fn as_slice(&self, written_len: usize) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Direct { ptr, len } => {
+                let slice_len = written_len.min(*len);
+                unsafe { core::slice::from_raw_parts(ptr.cast_const(), slice_len) }
+            }
+            Self::Copied { buffer, .. } => &buffer[..buffer.len().min(written_len)],
         }
     }
 

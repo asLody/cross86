@@ -55,23 +55,13 @@ impl FdSyscalls for LinuxSyscallDispatcher {
                     hostcalls::fcntl(fd, cmd, lock as usize)
                 })
             }
-            X64_F_GETLK64 => {
-                self.with_guest_optional_inout_pod::<GuestFlock64, _, _>(arg, |lock| {
-                    hostcalls::fcntl(fd, X64_F_GETLK, lock as usize)
-                })
-            }
-            X64_F_SETLK | X64_F_SETLKW | X64_F_SETLK64 | X64_F_SETLKW64 | X64_F_OFD_SETLK
-            | X64_F_OFD_SETLKW => {
-                let host_cmd = match cmd {
-                    X64_F_SETLK64 => X64_F_SETLK,
-                    X64_F_SETLKW64 => X64_F_SETLKW,
-                    other => other,
-                };
+            X64_F_GETLK64 | X64_F_SETLK64 | X64_F_SETLKW64 => Err(ERRNO_EINVAL),
+            X64_F_SETLK | X64_F_SETLKW | X64_F_OFD_SETLK | X64_F_OFD_SETLKW => {
                 if arg == 0 {
-                    hostcalls::fcntl(fd, host_cmd, 0)
+                    hostcalls::fcntl(fd, cmd, 0)
                 } else {
                     let mut lock = read_guest_pod::<GuestFlock64>(&self.process, arg)?;
-                    hostcalls::fcntl(fd, host_cmd, (&mut lock as *mut GuestFlock64) as usize)
+                    hostcalls::fcntl(fd, cmd, (&mut lock as *mut GuestFlock64) as usize)
                 }
             }
             X64_F_SETOWN_EX => {

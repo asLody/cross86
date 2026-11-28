@@ -18,8 +18,9 @@ use runtime::execution::{
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, GuestMode};
 use runtime::helpers::{
-    XSAVE_AREA_ALIGNMENT, cross86_xrstor, cross86_xsave, cross86_xsavec, integer_divide,
-    restore_legacy_state, save_legacy_state, xsave_area_size,
+    XSAVE_AREA_ALIGNMENT, XstateByteRanges, cross86_xrstor, cross86_xsave, cross86_xsavec,
+    integer_divide, legacy_state_written_ranges, restore_legacy_state, save_legacy_state,
+    xsave_area_size, xsave_read_ranges, xsave_written_ranges,
 };
 
 use crate::{
@@ -805,8 +806,9 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 ExitTag::Xsave | ExitTag::Xrstor => {
                     let address = execution.exit_record.arg1;
                     let write = exit_tag == ExitTag::Xsave;
+                    let compact = write && execution.exit_record.reserved != 0;
                     let helper = if write {
-                        if execution.exit_record.reserved != 0 {
+                        if compact {
                             cross86_xsavec
                         } else {
                             cross86_xsave
@@ -814,9 +816,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                     } else {
                         cross86_xrstor
                     };
-                    if let Some(fault) =
-                        execute_xstate(&self.process, guest_context, address, write, helper)
-                    {
+                    if let Some(fault) = execute_xstate(
+                        &self.process,
+                        guest_context,
+                        address,
+                        write,
+                        compact,
+                        helper,
+                    ) {
                         guest_context.rip = execution.exit_record.rip;
                         execution.exit_record =
                             ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
@@ -1139,6 +1146,7 @@ fn execute_xstate(
     guest_context: &mut GuestContext,
     guest_addr: u64,
     write: bool,
+    compact: bool,
     helper: unsafe extern "C" fn(*mut GuestContext, u64),
 ) -> Option<SynchronousFault> {
     if guest_addr & (XSAVE_AREA_ALIGNMENT - 1) != 0 {
@@ -1146,15 +1154,32 @@ fn execute_xstate(
     }
 
     let area_size = xsave_area_size(guest_context);
-    let access = process.with_guest_state_range(guest_addr, area_size, write, |host_addr| {
-        unsafe {
-            helper(guest_context, host_addr);
-        }
-        ((), !guest_context.runtime.fault.is_generated())
-    });
-    if let Err(error) = access {
+    let read_ranges = if write {
+        xsave_read_ranges(compact)
+    } else {
+        XstateByteRanges::single(0, area_size as usize)
+    };
+    let write_ranges = if write {
+        xsave_written_ranges(guest_context, compact)
+    } else {
+        XstateByteRanges::empty()
+    };
+    let access = process.with_guest_state_range(
+        guest_addr,
+        area_size,
+        write,
+        read_ranges.as_slice(),
+        write_ranges.as_slice(),
+        |host_addr| {
+            unsafe {
+                helper(guest_context, host_addr);
+            }
+            ((), !guest_context.runtime.fault.is_generated())
+        },
+    );
+    if let Err((error, fault_write)) = access {
         let present = error == GuestMemoryAccessError::Protection;
-        let error_code = u16::from(present) | (u16::from(write) << 1) | (1 << 2);
+        let error_code = u16::from(present) | (u16::from(fault_write) << 1) | (1 << 2);
         let cause = if present {
             ExceptionCause::MemoryProtection
         } else {
@@ -1183,23 +1208,40 @@ fn execute_legacy_state(
         return Some(SynchronousFault::exception(TrapVector::Gp));
     }
 
-    let access = process.with_guest_state_range(guest_addr, format.size(), write, |host_addr| {
-        let xmm_count = match guest_mode {
-            GuestMode::X86 => 8,
-            GuestMode::X86_64 => 16,
-        };
-        unsafe {
-            if write {
-                save_legacy_state(guest_context, host_addr, format, xmm_count);
-            } else {
-                restore_legacy_state(guest_context, host_addr, format, xmm_count);
+    let xmm_count = match guest_mode {
+        GuestMode::X86 => 8,
+        GuestMode::X86_64 => 16,
+    };
+    let read_ranges = if write {
+        XstateByteRanges::empty()
+    } else {
+        XstateByteRanges::single(0, format.size() as usize)
+    };
+    let write_ranges = if write {
+        legacy_state_written_ranges(format, xmm_count)
+    } else {
+        XstateByteRanges::empty()
+    };
+    let access = process.with_guest_state_range(
+        guest_addr,
+        format.size(),
+        write,
+        read_ranges.as_slice(),
+        write_ranges.as_slice(),
+        |host_addr| {
+            unsafe {
+                if write {
+                    save_legacy_state(guest_context, host_addr, format, xmm_count);
+                } else {
+                    restore_legacy_state(guest_context, host_addr, format, xmm_count);
+                }
             }
-        }
-        ((), !guest_context.runtime.fault.is_generated())
-    });
-    if let Err(error) = access {
+            ((), !guest_context.runtime.fault.is_generated())
+        },
+    );
+    if let Err((error, fault_write)) = access {
         let present = error == GuestMemoryAccessError::Protection;
-        let error_code = u16::from(present) | (u16::from(write) << 1) | (1 << 2);
+        let error_code = u16::from(present) | (u16::from(fault_write) << 1) | (1 << 2);
         let cause = if present {
             ExceptionCause::MemoryProtection
         } else {
@@ -1706,5 +1748,133 @@ mod tests {
             .unwrap_or_else(|err| panic!("spawn test thread failed: {err}"))
             .join()
             .unwrap_or_else(|payload| panic!("tls test thread panicked: {payload:?}"));
+    }
+
+    #[test]
+    fn cross_mapping_fxsave_and_xsave_preserve_unwritten_regions() {
+        let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+            .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+        let page_size = process.host_page_size();
+        let page1 = process
+            .map_anonymous(
+                Some(0x4800_0000),
+                page_size,
+                MappingPerms::READ | MappingPerms::WRITE,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map page1 failed: {err}"));
+        let page2 = process
+            .map_anonymous(
+                Some(page1 + page_size),
+                page_size,
+                MappingPerms::READ | MappingPerms::WRITE,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map page2 failed: {err}"));
+        assert_eq!(page2, page1 + page_size);
+
+        let guest_addr = page2 - 0x100;
+        let sentinel = [0x5a_u8; 512];
+        process
+            .write_memory(guest_addr, &sentinel)
+            .unwrap_or_else(|err| panic!("sentinel write failed: {err}"));
+        process
+            .protect(page2, page_size, MappingPerms::WRITE)
+            .unwrap_or_else(|err| panic!("protect page2 write-only failed: {err}"));
+
+        let mut ctx = GuestContext::default();
+        ctx.fp_control = 0x037f;
+        ctx.xmm[0] = [0x11_u8; 16];
+        ctx.xmm[15] = [0xee_u8; 16];
+
+        let fault = execute_legacy_state(
+            &process,
+            &mut ctx,
+            GuestMode::X86_64,
+            guest_addr,
+            true,
+            LegacyStateFormat::Fx,
+        );
+        assert!(fault.is_none());
+
+        process
+            .protect(page2, page_size, MappingPerms::READ | MappingPerms::WRITE)
+            .unwrap_or_else(|err| panic!("restore page2 rw failed: {err}"));
+        let mut saved = [0_u8; 512];
+        process
+            .read_memory(guest_addr, &mut saved)
+            .unwrap_or_else(|err| panic!("read saved fxsave failed: {err:?}"));
+        assert_eq!(&saved[0xa0..0xb0], &[0x11_u8; 16]);
+        assert_eq!(&saved[0x190..0x1a0], &[0xee_u8; 16]);
+        assert!(saved[464..512].iter().all(|&b| b == 0x5a));
+
+        let xsave_addr = page2 - 0x180;
+        let xsave_sentinel = [0x6b_u8; 0x340];
+        process
+            .write_memory(xsave_addr, &xsave_sentinel)
+            .unwrap_or_else(|err| panic!("xsave sentinel write failed: {err}"));
+        process
+            .write_memory(xsave_addr + 0x200, &0x6_u64.to_le_bytes())
+            .unwrap_or_else(|err| panic!("xstate_bv write failed: {err}"));
+
+        ctx.backend.xcr0 = 0x7;
+        ctx.gpr[Gpr::Rax.index()] = 0x1;
+        ctx.gpr[Gpr::Rdx.index()] = 0;
+        ctx.x87_tag_abridged = 1;
+        let xsave_fault = execute_xstate(
+            &process,
+            &mut ctx,
+            xsave_addr,
+            true,
+            false,
+            cross86_xsave,
+        );
+        assert!(xsave_fault.is_none());
+
+        let mut xsave_out = [0_u8; 0x340];
+        process
+            .read_memory(xsave_addr, &mut xsave_out)
+            .unwrap_or_else(|err| panic!("read xsave failed: {err:?}"));
+        assert_eq!(
+            u64::from_le_bytes(
+                xsave_out[0x200..0x208]
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!())
+            ),
+            0x7
+        );
+        assert!(xsave_out[0xa0..0x1a0].iter().all(|&b| b == 0x6b));
+        assert!(xsave_out[0x1a0..0x200].iter().all(|&b| b == 0x6b));
+        assert!(xsave_out[0x208..0x240].iter().all(|&b| b == 0x6b));
+
+        process
+            .protect(page2, page_size, MappingPerms::READ)
+            .unwrap_or_else(|err| panic!("protect page2 ro failed: {err}"));
+        let ro_fault = execute_legacy_state(
+            &process,
+            &mut ctx,
+            GuestMode::X86_64,
+            guest_addr,
+            true,
+            LegacyStateFormat::Fx,
+        );
+        let ro_fault = ro_fault.unwrap_or_else(|| panic!("expected write protection fault"));
+        assert_eq!(ro_fault.trap_vector(), Some(TrapVector::Pf));
+        assert_eq!(ro_fault.error_code, 0b111);
+
+        process
+            .protect(page2, page_size, MappingPerms::WRITE)
+            .unwrap_or_else(|err| panic!("protect page2 wo failed: {err}"));
+        let wo_fault = execute_legacy_state(
+            &process,
+            &mut ctx,
+            GuestMode::X86_64,
+            guest_addr,
+            false,
+            LegacyStateFormat::Fx,
+        );
+        let wo_fault = wo_fault.unwrap_or_else(|| panic!("expected read protection fault"));
+        assert_eq!(wo_fault.trap_vector(), Some(TrapVector::Pf));
+        assert_eq!(wo_fault.error_code, 0b101);
     }
 }

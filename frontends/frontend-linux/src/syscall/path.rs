@@ -73,6 +73,36 @@ fn read_filtered_getdents64(fd: i32, buffer: &mut [u8]) -> Result<usize, i32> {
     }
 }
 
+const DIRENT32_LOCK_STRIPES: usize = 64;
+
+static DIRENT32_LOCKS: [runtime::sync::ParkingMutex<()>; DIRENT32_LOCK_STRIPES] =
+    [const { runtime::sync::ParkingMutex::new(()) }; DIRENT32_LOCK_STRIPES];
+
+fn lock_dirent32_stripe(fd: i32) -> runtime::sync::ParkingMutexGuard<'static, ()> {
+    let stripe = match hostcalls::fstat(fd) {
+        Ok(stat) => {
+            let mixed = stat
+                .st_dev
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ stat.st_ino.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            (mixed ^ (mixed >> 32)) as usize & (DIRENT32_LOCK_STRIPES - 1)
+        }
+        Err(_) => (fd as usize) & (DIRENT32_LOCK_STRIPES - 1),
+    };
+    DIRENT32_LOCKS[stripe].lock()
+}
+
+fn host_dirent64_cap_for_guest32(guest_cap: usize) -> usize {
+    const MAX_HOST_DIRENT_BUF: usize = 32768;
+    if guest_cap < 16 {
+        return guest_cap;
+    }
+    let aligned_guest = guest_cap & !3;
+    let needed = aligned_guest.saturating_add(8);
+    let aligned_host = needed.saturating_add(7) & !7;
+    aligned_host.min(MAX_HOST_DIRENT_BUF)
+}
+
 impl PathSyscalls for LinuxSyscallDispatcher {
     fn handle_getdents64(&self, fd: i32, guest_addr: u64, guest_len: u64) -> Result<usize, i32> {
         self.fill_guest_output_prefix_buffer(guest_addr, guest_len, |buffer| {
@@ -91,17 +121,23 @@ impl PathSyscalls for LinuxSyscallDispatcher {
     fn handle_getdents32(&self, fd: i32, guest_addr: u64, guest_len: u64) -> Result<usize, i32> {
         const SEEK_SET: i32 = 0;
         const SEEK_CUR: i32 = 1;
-        const MIN_HOST_DIRENT_BUF: usize = 512;
-        const MAX_HOST_DIRENT_BUF: usize = 32768;
 
         let guest_cap = self.guest_writable_prefix_len(guest_addr, guest_len)?;
         if guest_len == 0 {
             return Err(ERRNO_EINVAL);
         }
+        let host_cap = host_dirent64_cap_for_guest32(guest_cap);
+        if guest_cap < 16 {
+            let mut host_buf = vec![0_u8; host_cap];
+            let host_count = read_filtered_getdents64(fd, &mut host_buf)?;
+            if host_count == 0 {
+                return Ok(0);
+            }
+            return Err(ERRNO_EINVAL);
+        }
+
+        let _dir_guard = lock_dirent32_stripe(fd);
         let start_off = hostcalls::lseek(fd, 0, SEEK_CUR).ok();
-        let host_cap = guest_cap
-            .saturating_add(guest_cap / 2)
-            .clamp(MIN_HOST_DIRENT_BUF, MAX_HOST_DIRENT_BUF);
         let mut host_buf = vec![0_u8; host_cap];
         let host_count = read_filtered_getdents64(fd, &mut host_buf)?;
         if host_count == 0 {
@@ -133,7 +169,7 @@ impl PathSyscalls for LinuxSyscallDispatcher {
         if !conversion.consumed_all
             && let Some(resume_off) = conversion.resume_offset
         {
-            let _ = hostcalls::lseek(fd, resume_off, SEEK_SET);
+            hostcalls::lseek(fd, resume_off, SEEK_SET)?;
         }
         Ok(conversion.bytes.len())
     }

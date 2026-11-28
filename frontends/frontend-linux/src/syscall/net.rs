@@ -268,15 +268,18 @@ impl LinuxSyscallDispatcher {
             msg_flags: 0,
         };
         let count = hostcalls::recvmsg(fd, &mut host_msg, flags)?;
-        if let Err(errno) = name.commit(&self.process, host_msg.msg_namelen as usize) {
-            control.close_received_rights(host_msg.msg_controllen);
-            return Err(errno);
-        }
-        let (controllen, msg_flags) =
+        let controls = core::slice::from_ref(&control);
+        let controllens = [host_msg.msg_controllen];
+        let mut pending = PendingReceivedRights::new(controls, &controllens);
+        name.commit(&self.process, host_msg.msg_namelen as usize)?;
+        pending.mark_control_taken();
+        let (controllen, msg_flags, delivered_fds) =
             control.commit(&self.process, host_msg.msg_controllen, host_msg.msg_flags)?;
+        pending.track_delivered(delivered_fds);
         guest_msg.set_recv_results(host_msg.msg_namelen, controllen, msg_flags)?;
         iovecs.commit(&self.process, count)?;
         write_guest_pod(&self.process, msg_addr, &guest_msg)?;
+        pending.disarm();
         Ok(count)
     }
 
@@ -400,28 +403,22 @@ impl LinuxSyscallDispatcher {
             }),
         )?;
 
+        let controllens: Vec<usize> = host_msgs[..count]
+            .iter()
+            .map(|msg| msg.msg_hdr.msg_controllen)
+            .collect();
+        let mut pending = PendingReceivedRights::new(&controls[..count], &controllens);
         for index in 0..count {
             let host_msg = &host_msgs[index];
             guest_msgs[index].set_msg_len(host_msg.msg_len);
-            if let Err(errno) = names[index].commit(&self.process, host_msg.msg_hdr.msg_namelen as usize) {
-                for rem in index..count {
-                    controls[rem].close_received_rights(host_msgs[rem].msg_hdr.msg_controllen);
-                }
-                return Err(errno);
-            }
-            let (controllen, msg_flags) = match controls[index].commit(
+            names[index].commit(&self.process, host_msg.msg_hdr.msg_namelen as usize)?;
+            pending.mark_control_taken();
+            let (controllen, msg_flags, delivered_fds) = controls[index].commit(
                 &self.process,
                 host_msg.msg_hdr.msg_controllen,
                 host_msg.msg_hdr.msg_flags,
-            ) {
-                Ok(res) => res,
-                Err(errno) => {
-                    for rem in (index + 1)..count {
-                        controls[rem].close_received_rights(host_msgs[rem].msg_hdr.msg_controllen);
-                    }
-                    return Err(errno);
-                }
-            };
+            )?;
+            pending.track_delivered(delivered_fds);
             guest_msgs[index].msg_hdr_mut().set_recv_results(
                 host_msg.msg_hdr.msg_namelen,
                 controllen,
@@ -436,6 +433,7 @@ impl LinuxSyscallDispatcher {
             write_recvmmsg_timeout(&self.process, timeout_addr, timeout, compat_timeout)?;
         }
 
+        pending.disarm();
         Ok(count)
     }
 }
@@ -506,9 +504,14 @@ impl GuestControlOutput {
     }
 
     fn close_received_rights(&self, host_written_len: usize) {
-        if let Self::I386 { buffer, .. } = self {
-            let host_len = host_written_len.min(buffer.len());
-            close_host_control_rights(&buffer[..host_len]);
+        match self {
+            Self::Native { buffer, .. } => {
+                close_host_control_rights(buffer.as_slice(host_written_len));
+            }
+            Self::I386 { buffer, .. } => {
+                let host_len = host_written_len.min(buffer.len());
+                close_host_control_rights(&buffer[..host_len]);
+            }
         }
     }
 
@@ -517,11 +520,18 @@ impl GuestControlOutput {
         process: &LinuxProcess,
         host_written_len: usize,
         host_flags: i32,
-    ) -> Result<(usize, i32), i32> {
+    ) -> Result<(usize, i32, Vec<i32>), i32> {
         match self {
             Self::Native { buffer, .. } => {
-                buffer.commit(process, host_written_len)?;
-                Ok((host_written_len, host_flags))
+                let mut delivered_fds = Vec::new();
+                collect_host_control_rights(buffer.as_slice(host_written_len), &mut delivered_fds);
+                if let Err(errno) = buffer.commit(process, host_written_len) {
+                    for fd in delivered_fds {
+                        hostcalls::close_quietly(fd);
+                    }
+                    return Err(errno);
+                }
+                Ok((host_written_len, host_flags, delivered_fds))
             }
             Self::I386 {
                 guest_addr,
@@ -529,7 +539,14 @@ impl GuestControlOutput {
                 buffer,
             } => {
                 let host_len = host_written_len.min(buffer.len());
-                let converted = host_control_to_guest32(&buffer[..host_len], *guest_capacity)?;
+                let converted = match host_control_to_guest32(&buffer[..host_len], *guest_capacity)
+                {
+                    Ok(converted) => converted,
+                    Err(errno) => {
+                        close_host_control_rights(&buffer[..host_len]);
+                        return Err(errno);
+                    }
+                };
                 for fd in converted.dropped_fds {
                     hostcalls::close_quietly(fd);
                 }
@@ -549,8 +566,50 @@ impl GuestControlOutput {
                 } else {
                     host_flags
                 };
-                Ok((converted.written_len, flags))
+                Ok((converted.written_len, flags, converted.delivered_fds))
             }
+        }
+    }
+}
+
+struct PendingReceivedRights<'a> {
+    controls: &'a [GuestControlOutput],
+    host_controllens: &'a [usize],
+    next_unclaimed: usize,
+    delivered_fds: Vec<i32>,
+}
+
+impl<'a> PendingReceivedRights<'a> {
+    fn new(controls: &'a [GuestControlOutput], host_controllens: &'a [usize]) -> Self {
+        Self {
+            controls,
+            host_controllens,
+            next_unclaimed: 0,
+            delivered_fds: Vec::new(),
+        }
+    }
+
+    fn mark_control_taken(&mut self) {
+        self.next_unclaimed = self.next_unclaimed.saturating_add(1);
+    }
+
+    fn track_delivered(&mut self, mut fds: Vec<i32>) {
+        self.delivered_fds.append(&mut fds);
+    }
+
+    fn disarm(&mut self) {
+        self.next_unclaimed = self.controls.len();
+        self.delivered_fds.clear();
+    }
+}
+
+impl Drop for PendingReceivedRights<'_> {
+    fn drop(&mut self) {
+        for fd in self.delivered_fds.drain(..) {
+            hostcalls::close_quietly(fd);
+        }
+        for index in self.next_unclaimed..self.controls.len() {
+            self.controls[index].close_received_rights(self.host_controllens[index]);
         }
     }
 }
@@ -601,9 +660,8 @@ fn extract_scm_rights_fds(data: &[u8], start_index: usize, out: &mut Vec<i32>) {
     }
 }
 
-fn close_host_control_rights(input: &[u8]) {
+fn collect_host_control_rights(input: &[u8], out: &mut Vec<i32>) {
     let mut offset = 0;
-    let mut fds = Vec::new();
     while input.len().saturating_sub(offset) >= HOST_CMSG_HEADER_LEN {
         let Ok(cmsg_len) = read_u64(input, offset) else {
             break;
@@ -620,13 +678,18 @@ fn close_host_control_rights(input: &[u8]) {
         }
         if level == SOL_SOCKET && kind == SCM_RIGHTS {
             let data = &input[offset + HOST_CMSG_HEADER_LEN..offset + cmsg_len];
-            extract_scm_rights_fds(data, 0, &mut fds);
+            extract_scm_rights_fds(data, 0, out);
         }
         let Ok(next) = align_up(offset + cmsg_len, HOST_CMSG_ALIGN) else {
             break;
         };
         offset = next;
     }
+}
+
+fn close_host_control_rights(input: &[u8]) {
+    let mut fds = Vec::new();
+    collect_host_control_rights(input, &mut fds);
     for fd in fds {
         hostcalls::close_quietly(fd);
     }
