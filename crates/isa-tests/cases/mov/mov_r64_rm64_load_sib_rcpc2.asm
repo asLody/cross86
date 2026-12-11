@@ -1,5 +1,6 @@
 [profile]
 tso_mode = acqrel
+precise_faults = true
 has rcpc2
 
 [init.reg]

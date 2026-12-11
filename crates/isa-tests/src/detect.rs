@@ -90,6 +90,13 @@ fn detect_aarch64() -> HostFeatures {
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 fn detect_aarch64() -> HostFeatures {
+    let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
+    let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+    linux_features(hwcap, hwcap2)
+}
+
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "linux")))]
+fn linux_features(hwcap: u64, hwcap2: u64) -> HostFeatures {
     // cross86's supported AArch64 baseline requires FEAT_CRC32.
     //
     // Current AVX/VEX lowering is implemented using baseline AdvSIMD plus
@@ -101,9 +108,6 @@ fn detect_aarch64() -> HostFeatures {
         | HostFeatures::AVX
         | HostFeatures::FMA3;
 
-    let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
-    let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
-
     // HWCAP flags (from Linux asm/hwcap.h)
     const HWCAP_ATOMICS: u64 = 1 << 8; // FEAT_LSE
     const HWCAP_AES: u64 = 1 << 3;
@@ -113,11 +117,13 @@ fn detect_aarch64() -> HostFeatures {
     const HWCAP_FCMA: u64 = 1 << 14;
     const HWCAP_LRCPC: u64 = 1 << 15;
     const HWCAP_ASIMDHP: u64 = 1 << 10;
+    const HWCAP_USCAT: u64 = 1 << 25;
+    const HWCAP_ILRCPC: u64 = 1 << 26;
+    const HWCAP_FLAGM: u64 = 1 << 27;
 
     // HWCAP2 flags
-    const HWCAP2_FLAGM: u64 = 1 << 1;
-    const HWCAP2_FRINT: u64 = 1 << 2;
-    const HWCAP2_LRCPC2: u64 = 1 << 3; // FEAT_LRCPC2 (ILRCPC)
+    const HWCAP2_FLAGM2: u64 = 1 << 7;
+    const HWCAP2_FRINT: u64 = 1 << 8;
     const HWCAP2_AFP: u64 = 1 << 20;
     const HWCAP2_RPRES: u64 = 1 << 21;
     const HWCAP2_CSSC: u64 = 1 << 34;
@@ -128,8 +134,11 @@ fn detect_aarch64() -> HostFeatures {
     if hwcap & HWCAP_LRCPC != 0 {
         f |= HostFeatures::RCPC;
     }
-    if hwcap2 & HWCAP2_LRCPC2 != 0 {
+    if hwcap & HWCAP_ILRCPC != 0 {
         f |= HostFeatures::RCPC2;
+    }
+    if hwcap & HWCAP_USCAT != 0 {
+        f |= HostFeatures::USCAT;
     }
     if hwcap & HWCAP_ATOMICS != 0 {
         f |= HostFeatures::LSE;
@@ -146,8 +155,11 @@ fn detect_aarch64() -> HostFeatures {
     if hwcap & HWCAP_ASIMDHP != 0 {
         f |= HostFeatures::FP16;
     }
-    if hwcap2 & HWCAP2_FLAGM != 0 {
+    if hwcap & HWCAP_FLAGM != 0 {
         f |= HostFeatures::FLAGM;
+    }
+    if hwcap2 & HWCAP2_FLAGM2 != 0 {
+        f |= HostFeatures::FLAGM2;
     }
     if hwcap2 & HWCAP2_AFP != 0 {
         f |= HostFeatures::AFP;
@@ -174,10 +186,6 @@ fn detect_aarch64() -> HostFeatures {
     if hwcap2 & HWCAP2_RNG != 0 {
         f |= HostFeatures::RDRAND;
     }
-
-    // LSE2 detection requires reading ID_AA64MMFR2_EL1 which isn't in hwcap;
-    // on Linux ≥5.19, HWCAP2_USCAT bit signals it but it's not universally available.
-    // Conservative: only set if LSE is present (most LSE2 hardware has LSE).
 
     f
 }
@@ -218,6 +226,21 @@ fn sysctl_bool(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_hwcap_flags_are_independent_of_sve_extensions() {
+        let sve = linux_features(0, (1 << 1) | (1 << 2) | (1 << 3));
+        let scalar = HostFeatures::FLAGM | HostFeatures::FRINTTS | HostFeatures::RCPC2;
+        assert!(!sve.intersects(scalar));
+
+        let primary = linux_features((1 << 25) | (1 << 26) | (1 << 27), 0);
+        assert!(primary.contains(HostFeatures::USCAT | HostFeatures::RCPC2 | HostFeatures::FLAGM));
+        assert!(!primary.intersects(HostFeatures::FLAGM2 | HostFeatures::FRINTTS));
+
+        let secondary = linux_features(0, (1 << 7) | (1 << 8));
+        assert!(secondary.contains(HostFeatures::FLAGM2 | HostFeatures::FRINTTS));
+        assert!(!secondary.intersects(HostFeatures::FLAGM | HostFeatures::RCPC2));
+    }
 
     #[test]
     fn detect_returns_nonempty_on_aarch64() {
