@@ -294,6 +294,7 @@ impl ExceptionTable {
         let Some(entry) = self.lookup(host_pc) else {
             return Ok(None);
         };
+        runtime::helpers::atomic::release_atomic_lock(context);
         entry
             .block()
             .recover(entry.fault, entry.statepoint, machine, context)
@@ -311,6 +312,11 @@ impl ExceptionTable {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<crate::recovery::SignalSite>, RecoveryError> {
+        // Resume the short critical section before running guest signal code.
+        // A handler could otherwise re-enter the same lock on this thread.
+        if context.backend.active_atomic_lock != 0 {
+            return Ok(None);
+        }
         finish_interrupted_reads();
         let Some(block) = self.block(host_pc) else {
             return Ok(None);

@@ -2823,6 +2823,41 @@ fn byte_lock_needs_no_alignment_fallback() {
 }
 
 #[test]
+fn hardware_atomics_participate_in_split_lock_exclusion() {
+    for bytes in [
+        &[0xf0, 0x00, 0x07][..],         // lock add [rdi], al
+        &[0xf0, 0x66, 0x01, 0x07],       // lock add [rdi], ax
+        &[0xf0, 0x01, 0x07],             // lock add [rdi], eax
+        &[0x48, 0x87, 0x07],             // xchg [rdi], rax
+        &[0xf0, 0x48, 0xf7, 0x1f],       // lock neg qword [rdi]
+        &[0xf0, 0x48, 0x0f, 0xb1, 0x0f], // lock cmpxchg [rdi], rcx
+        &[0xf0, 0x48, 0x0f, 0xc7, 0x0f], // lock cmpxchg16b [rdi]
+    ] {
+        let output = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::LSE,
+            TranslationOptions::default(),
+        );
+        let words = output.code_words();
+        let state = u32::from(JIT_ABI.context);
+        let claim = words
+            .iter()
+            .position(|word| word & !((31 << 16) | (31 << 5)) == enc::casal(3, 0, state, 0))
+            .expect("claim a slot with the current context");
+        let release = words
+            .iter()
+            .position(|word| word & !(31 << 5) == enc::stlr(3, 31, 0))
+            .expect("release the slot");
+        assert!(claim < release, "{bytes:x?}");
+        if let Some(hot) = output.atomic_slow_paths.first() {
+            let fault = hot.fault_offset as usize / 4;
+            assert!(claim < fault && fault < release, "{bytes:x?}");
+        }
+    }
+}
+
+#[test]
 fn production_entry_compiles_locked_compare_exchange() {
     let output = compile_with(
         &[

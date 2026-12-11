@@ -274,6 +274,7 @@ pub(crate) struct LinuxHostFaultThread {
 pub(crate) fn reset_after_process_clone() {
     unsafe {
         SIGNAL_INSTALL_LOCK.force_unlock_after_fork();
+        runtime::helpers::atomic::reset_atomic_locks_after_fork();
     }
 }
 

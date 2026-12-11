@@ -485,6 +485,13 @@ pub trait StateBindings {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct AtomicLockLayout {
+    table: StateOffset,
+    active: StateOffset,
+    mask: u64,
+}
+
 /// Register assignment, state layout, and AArch64 ISA features for one compilation.
 #[derive(Copy, Clone, Debug)]
 pub struct CompileConfig {
@@ -513,6 +520,7 @@ pub struct CompileConfig {
     x87_precision: X87Precision,
     track_x87_exception_status: bool,
     fuse_memory_across_instructions: bool,
+    atomic_locks: Option<AtomicLockLayout>,
     dynamic_unaligned_tso_patches: bool,
     eager_tso_fallbacks: bool,
     precise_fault_flags: bool,
@@ -697,6 +705,7 @@ impl CompileConfig {
                 x87_precision: X87Precision::Extended,
                 track_x87_exception_status: true,
                 fuse_memory_across_instructions: false,
+                atomic_locks: None,
                 dynamic_unaligned_tso_patches: true,
                 eager_tso_fallbacks: false,
                 precise_fault_flags: true,
@@ -736,6 +745,23 @@ impl CompileConfig {
     #[must_use]
     pub const fn with_cross_instruction_memory_fusion(mut self, enabled: bool) -> Self {
         self.fuse_memory_across_instructions = enabled;
+        self
+    }
+
+    /// The table uses the masked operand address as a byte offset. The active
+    /// slot lets fault recovery release the lock if control leaves the block.
+    #[must_use]
+    pub const fn with_atomic_locks(
+        mut self,
+        table: StateOffset,
+        active: StateOffset,
+        mask: u64,
+    ) -> Self {
+        self.atomic_locks = Some(AtomicLockLayout {
+            table,
+            active,
+            mask,
+        });
         self
     }
 

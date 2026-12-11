@@ -1529,6 +1529,11 @@ impl RuntimeAbi {
         let state_base = gpr(STATE_BASE);
         let config = CompileConfig::new(gprs, vectors, result, state_base)
             .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"))
+            .with_atomic_locks(
+                aarch64_codegen::StateOffset::new(GuestContextLayout::ATOMIC_LOCK_TABLE as u32),
+                aarch64_codegen::StateOffset::new(GuestContextLayout::ACTIVE_ATOMIC_LOCK as u32),
+                runtime::helpers::atomic::ATOMIC_LOCK_MASK,
+            )
             .with_string_fault_semantics(string_fault_semantics)
             .with_call_clobbers(CallClobbers::new(
                 register_set::<GprClass>(1 << CALLRET_SP),

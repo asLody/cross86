@@ -213,6 +213,7 @@ pub(super) fn word_overhead(instruction: Instruction, call_clobbers: CallClobber
         | Opcode::AtomicNegMem
         | Opcode::AtomicExchangeMem
         | Opcode::AtomicCompareExchangeMem
+        | Opcode::AtomicCompareExchangePairMem
         | Opcode::LoadSegmentLimit => word_overhead_slow(instruction, call_clobbers),
         _ => 0,
     }
@@ -280,6 +281,7 @@ fn word_overhead_slow(instruction: Instruction, call_clobbers: CallClobbers) -> 
         | Opcode::AtomicNegMem
         | Opcode::AtomicExchangeMem
         | Opcode::AtomicCompareExchangeMem => (80, 1, 0),
+        Opcode::AtomicCompareExchangePairMem => (16, 0, 0),
         Opcode::LoadSegmentLimit => (0, 1, 2),
         _ => (0, 0, 0),
     };

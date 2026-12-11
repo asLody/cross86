@@ -56,6 +56,8 @@ impl Emitter<'_, '_> {
                 fallback.base,
                 fallback.work,
             )?;
+            // The permission checks used the register holding the lock address.
+            ctx.reload_atomic_lock(fallback.work)?;
             let retry_word_offset = ctx.position()?;
             jit!(ctx.writer(); nop)?;
             ctx.record_memory(retry_word_offset, MemoryAccessKind::Store, fallback.access)?;
@@ -81,6 +83,59 @@ impl Emitter<'_, '_> {
 }
 
 impl LowerCtx<'_, '_, '_> {
+    // Aligned LSE operations can overlap either side of a split operand. Claim
+    // the same slot as the handler, even for byte operations and CMPXCHG16B.
+    // The result register is free until the guest operation starts.
+    fn acquire_atomic_lock(&mut self, base: Gpr, lock: Gpr, tmp: Gpr) -> Result<(), CompileError> {
+        let Some(layout) = self.emitter.config.atomic_locks else {
+            return Ok(());
+        };
+        let state = self.emitter.config.state_base.index();
+        let lock = lock.index();
+        let tmp = tmp.index();
+        let table = i64::from(layout.table.get());
+        let active = i64::from(layout.active.get());
+        let mask = layout.mask as i64;
+        jit!(self.writer();
+            ldr X(lock), [X(state), #table];
+            and X(tmp), X(base.index()), mask;
+            add X(lock), X(lock), X(tmp);
+            str X(lock), [X(state), #active]
+        )?;
+        self.emit_word(enc::movz(0, u32::from(tmp), 0, 0))?;
+        self.emit_word(enc::casal(
+            3,
+            u32::from(tmp),
+            u32::from(state),
+            u32::from(lock),
+        ))?;
+        self.emit_word(enc::cbnz(1, u32::from(tmp), -2))?;
+        Ok(())
+    }
+
+    fn reload_atomic_lock(&mut self, lock: Gpr) -> Result<(), CompileError> {
+        if let Some(layout) = self.emitter.config.atomic_locks {
+            let state = self.emitter.config.state_base.index();
+            let active = i64::from(layout.active.get());
+            jit!(self.writer(); ldr X(lock.index()), [X(state), #active])?;
+        }
+        Ok(())
+    }
+
+    fn release_atomic_lock(&mut self, lock: Gpr) -> Result<(), CompileError> {
+        if let Some(layout) = self.emitter.config.atomic_locks {
+            let state = self.emitter.config.state_base.index();
+            self.emit_word(enc::stlr(3, 31, u32::from(lock.index())))?;
+            self.emit_word(enc::str_uoff(
+                1,
+                31,
+                u32::from(state),
+                layout.active.get() / 8,
+            ))?;
+        }
+        Ok(())
+    }
+
     fn use_atomic_helper(&self, access: MemoryAccess) -> bool {
         !self.emitter.config.dynamic_unaligned_tso_patches && needs_alignment_patch(access)
     }
@@ -112,11 +167,11 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
-    fn defer_atomic(&mut self, spec: AtomicFallbackSpec) -> Result<(), CompileError> {
+    fn finish_atomic(&mut self, spec: AtomicFallbackSpec) -> Result<(), CompileError> {
         // Byte atomics cannot be misaligned. Their ordinary memory metadata
         // already handles access faults, so they need no alignment fallback.
         if matches!(spec.size, ScalarSize::Byte) {
-            return Ok(());
+            return self.release_atomic_lock(spec.work);
         }
         let recovery_origin = self
             .emitter
@@ -132,6 +187,7 @@ impl LowerCtx<'_, '_, '_> {
             })
             .map(|point| point.word_offset())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        // The hardware path and the handler both resume at the same unlock.
         let resume_word_offset = self.position()?;
         self.emitter.atomic_fallbacks.push(AtomicFallback {
             position: self.position,
@@ -147,7 +203,7 @@ impl LowerCtx<'_, '_, '_> {
             resume_word_offset,
             recovery_origin,
         });
-        Ok(())
+        self.release_atomic_lock(spec.work)
     }
 
     fn probe_lse_atomic_pages(
@@ -260,8 +316,9 @@ impl LowerCtx<'_, '_, '_> {
             return self.finish(old, spill);
         }
         let source = self.lse_atomic_source(operation, input, size)?;
+        self.acquire_atomic_lock(base, work, old)?;
         let fault = self.atomic_lse(operation, access, size, base, source, old)?;
-        self.defer_atomic(AtomicFallbackSpec {
+        self.finish_atomic(AtomicFallbackSpec {
             access,
             size,
             base,
@@ -316,14 +373,7 @@ impl LowerCtx<'_, '_, '_> {
             )?;
             return self.finish(old, spill);
         }
-        let fault = self.atomic_neg_lse(access, size, base, old)?;
-        self.defer_atomic(AtomicFallbackSpec {
-            access,
-            size,
-            base,
-            work,
-            fault_word_offset: fault,
-        })?;
+        self.atomic_neg_lse(access, size, base, old, work)?;
         self.finish(old, spill)
     }
 
@@ -393,7 +443,8 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<[Gpr; 2], CompileError> {
         let direct_previous = self
             .direct_pair_results(results)
-            .filter(|pair| is_atomic_pair(*pair) && !pair.contains(&base));
+            .filter(|pair| is_atomic_pair(*pair) && !pair.contains(&base))
+            .filter(|pair| !pair.iter().any(|register| expected.contains(register)));
         let direct_replacement = is_atomic_pair(replacement)
             .then_some(replacement)
             .filter(|pair| !pair.contains(&base))
@@ -421,6 +472,7 @@ impl LowerCtx<'_, '_, '_> {
             emit_move(self.writer(), Width::X64, pair[1], replacement[1])?;
             pair
         };
+        self.acquire_atomic_lock(base, previous[0], previous[1])?;
         emit_move(self.writer(), Width::X64, previous[0], expected[0])?;
         emit_move(self.writer(), Width::X64, previous[1], expected[1])?;
         let fault = self.position()?;
@@ -433,6 +485,18 @@ impl LowerCtx<'_, '_, '_> {
                 [X(base.index())]
         )?;
         self.record_memory(fault, MemoryAccessKind::Store, access)?;
+        if self.emitter.config.atomic_locks.is_some() {
+            // A copied replacement pair is dead after CASP.
+            let work = if direct_replacement.is_none() {
+                replacement[0]
+            } else if temporary_base {
+                base
+            } else {
+                self.scratch.take()?
+            };
+            self.reload_atomic_lock(work)?;
+            self.release_atomic_lock(work)?;
+        }
         Ok(previous)
     }
 
@@ -523,11 +587,12 @@ impl LowerCtx<'_, '_, '_> {
             )?;
             return self.finish(old, spill);
         }
+        self.acquire_atomic_lock(base, work, old)?;
         size.move_gpr(&mut self.emitter.writer, old, expected)?;
         let fault = self.position()?;
         size.compare_exchange(&mut self.emitter.writer, old, replacement, base)?;
         self.record_memory(fault, MemoryAccessKind::Store, access)?;
-        self.defer_atomic(AtomicFallbackSpec {
+        self.finish_atomic(AtomicFallbackSpec {
             access,
             size,
             base,
@@ -589,10 +654,11 @@ impl LowerCtx<'_, '_, '_> {
             )?;
             return self.finish(old, spill);
         }
+        self.acquire_atomic_lock(base, work, old)?;
         let fault = self.position()?;
         size.exchange(&mut self.emitter.writer, input, old, base)?;
         self.record_memory(fault, MemoryAccessKind::Store, access)?;
-        self.defer_atomic(AtomicFallbackSpec {
+        self.finish_atomic(AtomicFallbackSpec {
             access,
             size,
             base,
@@ -658,7 +724,8 @@ impl LowerCtx<'_, '_, '_> {
         size: ScalarSize,
         base: Gpr,
         old: Gpr,
-    ) -> Result<u32, CompileError> {
+        work: Gpr,
+    ) -> Result<(), CompileError> {
         let expected = self.scratch.take()?;
         let replacement = self.scratch.take()?;
         let load = self.position()?;
@@ -667,15 +734,23 @@ impl LowerCtx<'_, '_, '_> {
 
         let retry = self.emitter.writer.pos();
         size.negate(self.writer(), replacement, old)?;
+        self.acquire_atomic_lock(base, work, expected)?;
         size.move_gpr(self.writer(), expected, old)?;
         let compare_exchange = self.position()?;
         size.compare_exchange(self.writer(), expected, replacement, base)?;
         self.record_memory(compare_exchange, MemoryAccessKind::Store, access)?;
+        self.finish_atomic(AtomicFallbackSpec {
+            access,
+            size,
+            base,
+            work,
+            fault_word_offset: compare_exchange,
+        })?;
         size.compare(self.writer(), expected, old)?;
         size.move_gpr(self.writer(), old, expected)?;
         let retry_branch = self.emitter.writer.pos();
         jit!(self.writer(); b.ne 0_i64)?;
         patch_relocation(self.writer(), retry_branch, retry, BranchRelocKind::BCond19)?;
-        Ok(compare_exchange)
+        Ok(())
     }
 }

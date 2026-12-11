@@ -8,7 +8,7 @@ use crate::{block::IntegerDivide, context::Gpr, fault::TrapVector};
 use core::mem::offset_of;
 
 mod abi;
-mod atomic;
+pub mod atomic;
 mod bytes;
 mod divide;
 mod ext80;

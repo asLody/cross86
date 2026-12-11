@@ -1,12 +1,14 @@
-use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::code::{CodeHeapPlatform, HostAddr, PublishedCodeLayout, patch_code_word};
+use runtime::helpers::atomic::{AtomicSize, AtomicUpdate, emulate_atomic};
 
 use crate::compile::atomic::{AtomicFallback, AtomicSlowPath};
 use crate::recovery::MachineState;
+use crate::shared::abi::JIT_ABI;
 
-use super::{FaultAction, HostFaultKind, UNALIGNED_ATOMIC_LOCKS};
+use super::{FaultAction, HostFaultKind};
 
 const ACTIVE: u32 = 0;
 const PATCHING: u32 = 1;
@@ -110,7 +112,10 @@ impl AtomicSite {
             let Some(instruction) = AtomicInstruction::decode(self.payload) else {
                 return FaultAction::Unhandled;
             };
-            let Some((register, value)) = instruction.emulate(machine) else {
+            let Some(owner) = machine.gpr(JIT_ABI.context).and_then(NonZeroU64::new) else {
+                return FaultAction::Unhandled;
+            };
+            let Some((register, value)) = instruction.emulate(machine, Some(owner)) else {
                 return FaultAction::Unhandled;
             };
             return FaultAction::Emulated {
@@ -205,7 +210,7 @@ impl AtomicInstruction {
     const RMW: u32 = 0x3820_0000;
 
     fn decode(instruction: u32) -> Option<Self> {
-        let size = AtomicSize::decode(instruction >> 30)?;
+        let size = AtomicSize::decode(u64::from(instruction >> 30))?;
         let address = ((instruction >> 5) & 0x1f) as u8;
         if instruction & Self::CAS_MASK == Self::CAS {
             return Some(Self::CompareExchange {
@@ -235,7 +240,7 @@ impl AtomicInstruction {
         })
     }
 
-    fn emulate(self, machine: &dyn MachineState) -> Option<(u8, u64)> {
+    fn emulate(self, machine: &dyn MachineState, owner: Option<NonZeroU64>) -> Option<(u8, u64)> {
         let (size, address, result, update) = match self {
             Self::Rmw {
                 size,
@@ -243,15 +248,16 @@ impl AtomicInstruction {
                 source,
                 result,
                 address,
-            } => (
-                size,
-                machine_gpr(machine, address)?,
-                result,
-                AtomicUpdate::Rmw {
-                    operation,
-                    source: machine_gpr(machine, source)? & size.mask(),
-                },
-            ),
+            } => (size, machine_gpr(machine, address)?, result, {
+                let value = machine_gpr(machine, source)?;
+                match operation {
+                    AtomicOperation::Add => AtomicUpdate::Add(value),
+                    AtomicOperation::Clear => AtomicUpdate::And(!value),
+                    AtomicOperation::Xor => AtomicUpdate::Xor(value),
+                    AtomicOperation::Set => AtomicUpdate::Or(value),
+                    AtomicOperation::Swap => AtomicUpdate::Swap(value),
+                }
+            }),
             Self::CompareExchange {
                 size,
                 expected,
@@ -267,7 +273,7 @@ impl AtomicInstruction {
                 },
             ),
         };
-        let value = emulate_memory(address, size, update)?;
+        let value = unsafe { emulate_atomic(address, size, update, owner)? };
         Some((result, value))
     }
 }
@@ -288,44 +294,6 @@ fn machine_address(machine: &dyn MachineState, index: u8) -> Option<u64> {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum AtomicSize {
-    Byte,
-    Word,
-    Dword,
-    Qword,
-}
-
-impl AtomicSize {
-    const fn decode(encoded: u32) -> Option<Self> {
-        match encoded & 3 {
-            0 => Some(Self::Byte),
-            1 => Some(Self::Word),
-            2 => Some(Self::Dword),
-            3 => Some(Self::Qword),
-            _ => None,
-        }
-    }
-
-    const fn bytes(self) -> usize {
-        match self {
-            Self::Byte => 1,
-            Self::Word => 2,
-            Self::Dword => 4,
-            Self::Qword => 8,
-        }
-    }
-
-    const fn mask(self) -> u64 {
-        match self {
-            Self::Byte => u8::MAX as u64,
-            Self::Word => u16::MAX as u64,
-            Self::Dword => u32::MAX as u64,
-            Self::Qword => u64::MAX,
-        }
-    }
-}
-
 #[derive(Copy, Clone, Debug)]
 enum AtomicOperation {
     Add,
@@ -333,36 +301,6 @@ enum AtomicOperation {
     Xor,
     Set,
     Swap,
-}
-
-#[derive(Copy, Clone, Debug)]
-enum AtomicUpdate {
-    Rmw {
-        operation: AtomicOperation,
-        source: u64,
-    },
-    CompareExchange {
-        expected: u64,
-        replacement: u64,
-    },
-}
-
-impl AtomicUpdate {
-    fn desired(self, old: u64, mask: u64) -> Option<u64> {
-        match self {
-            Self::Rmw { operation, source } => Some(match operation {
-                AtomicOperation::Add => old.wrapping_add(source) & mask,
-                AtomicOperation::Clear => old & !source,
-                AtomicOperation::Xor => old ^ source,
-                AtomicOperation::Set => old | source,
-                AtomicOperation::Swap => source,
-            }),
-            Self::CompareExchange {
-                expected,
-                replacement,
-            } => (old == expected).then_some(replacement),
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -385,15 +323,14 @@ pub fn resolve_native_alignment(
     exclusive: &mut NativeExclusiveState,
 ) -> FaultAction {
     if let Some(instruction) = AtomicInstruction::decode(instruction) {
-        return instruction
-            .emulate(machine)
-            .map_or(FaultAction::Unhandled, |(register, value)| {
-                FaultAction::Emulated {
-                    host_pc: host_pc.wrapping_add(4),
-                    register,
-                    value,
-                }
-            });
+        return instruction.emulate(machine, None).map_or(
+            FaultAction::Unhandled,
+            |(register, value)| FaultAction::Emulated {
+                host_pc: host_pc.wrapping_add(4),
+                register,
+                value,
+            },
+        );
     }
 
     const EXCLUSIVE_LOAD_MASK: u32 = 0x3fff_fc00;
@@ -403,7 +340,7 @@ pub fn resolve_native_alignment(
     const EXCLUSIVE_STORE: u32 = 0x0800_fc00;
     const RELEASE_STORE: u32 = 0x089f_fc00;
 
-    let Some(size) = AtomicSize::decode(instruction >> 30) else {
+    let Some(size) = AtomicSize::decode(u64::from(instruction >> 30)) else {
         return FaultAction::Unhandled;
     };
     let address_register = ((instruction >> 5) & 0x1f) as u8;
@@ -443,16 +380,7 @@ pub fn resolve_native_alignment(
         let Some(value) = machine_gpr(machine, source) else {
             return FaultAction::Unhandled;
         };
-        if emulate_memory(
-            address,
-            size,
-            AtomicUpdate::Rmw {
-                operation: AtomicOperation::Swap,
-                source: value & size.mask(),
-            },
-        )
-        .is_none()
-        {
+        if emulate_memory(address, size, AtomicUpdate::Swap(value)).is_none() {
             return FaultAction::Unhandled;
         }
         return FaultAction::Emulated {
@@ -493,148 +421,13 @@ pub fn resolve_native_alignment(
 }
 
 fn emulate_memory(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
-    let bytes = size.bytes();
-    let lane = usize::try_from(address & 15).ok()?;
-    if lane + bytes <= 16 {
-        return emulate_covering(address, size, update);
-    }
-    emulate_split(address, size, update)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
-    let end = address.checked_add(size.bytes() as u64 - 1)?;
-    let _locks = SplitLockGuard::acquire(address, end);
-    let base = usize::try_from(address & !15).ok()?;
-    let shift = u32::try_from((address & 15) * 8).ok()?;
-    let value_mask = u128::from(size.mask());
-    let field_mask = value_mask << shift;
-    let mut container = compare_exchange_128(base, 0, 0);
-    loop {
-        let old = ((container & field_mask) >> shift) as u64;
-        let Some(updated) = update.desired(old, size.mask()) else {
-            return Some(old);
-        };
-        let desired = (container & !field_mask) | (u128::from(updated) << shift);
-        let actual = compare_exchange_128(base, container, desired);
-        if actual == container {
-            return Some(old);
-        }
-        container = actual;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn compare_exchange_128(address: usize, expected: u128, desired: u128) -> u128 {
-    let mut expected_low = expected as u64;
-    let mut expected_high = (expected >> 64) as u64;
-    let desired_low = desired as u64;
-    let desired_high = (desired >> 64) as u64;
-    unsafe {
-        // SAFETY: callers provide a 16-byte aligned mapped address. CASPAL is
-        // available because handler emulation is registered only for LSE code.
-        core::arch::asm!(
-            ".arch armv8.1-a+lse",
-            "caspal x0, x1, x2, x3, [x4]",
-            inout("x0") expected_low,
-            inout("x1") expected_high,
-            in("x2") desired_low,
-            in("x3") desired_high,
-            in("x4") address,
-            options(nostack),
-        );
-    }
-    u128::from(expected_low) | (u128::from(expected_high) << 64)
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
-    // Host-only tests cannot execute AArch64 CASP. The lock path preserves the
-    // same value semantics; production AArch64 always uses the covering CAS.
-    emulate_split(address, size, update)
-}
-
-fn emulate_split(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
-    let end = address.checked_add(size.bytes() as u64 - 1)?;
-    let _locks = SplitLockGuard::acquire(address, end);
-    // Unlike the covering CASPAL path, the split operation uses ordinary
-    // loads and stores under software locks. Preserve x86 LOCK's full barrier
-    // on both sides of that memory transaction.
-    fence(Ordering::SeqCst);
-    let old = unsafe { read_unaligned(address, size) };
-    if let Some(updated) = update.desired(old, size.mask()) {
-        unsafe { write_unaligned(address, size, updated) };
-    }
-    fence(Ordering::SeqCst);
-    Some(old)
-}
-
-unsafe fn read_unaligned(address: u64, size: AtomicSize) -> u64 {
-    let address = address as usize;
-    match size {
-        AtomicSize::Byte => unsafe { ptr::read(address as *const u8).into() },
-        AtomicSize::Word => unsafe { ptr::read_unaligned(address as *const u16).into() },
-        AtomicSize::Dword => unsafe { ptr::read_unaligned(address as *const u32).into() },
-        AtomicSize::Qword => unsafe { ptr::read_unaligned(address as *const u64) },
-    }
-}
-
-unsafe fn write_unaligned(address: u64, size: AtomicSize, value: u64) {
-    let address = address as usize;
-    match size {
-        AtomicSize::Byte => unsafe { ptr::write(address as *mut u8, value as u8) },
-        AtomicSize::Word => unsafe { ptr::write_unaligned(address as *mut u16, value as u16) },
-        AtomicSize::Dword => unsafe { ptr::write_unaligned(address as *mut u32, value as u32) },
-        AtomicSize::Qword => unsafe { ptr::write_unaligned(address as *mut u64, value) },
-    }
-}
-
-struct SplitLockGuard {
-    first: usize,
-    second: Option<usize>,
-}
-
-impl SplitLockGuard {
-    fn acquire(start: u64, end: u64) -> Self {
-        let mut first = lock_index(start);
-        let mut second = lock_index(end);
-        if second < first {
-            core::mem::swap(&mut first, &mut second);
-        }
-        acquire_lock(first);
-        let second = (second != first).then(|| {
-            acquire_lock(second);
-            second
-        });
-        Self { first, second }
-    }
-}
-
-impl Drop for SplitLockGuard {
-    fn drop(&mut self) {
-        if let Some(second) = self.second {
-            UNALIGNED_ATOMIC_LOCKS[second].store(0, Ordering::Release);
-        }
-        UNALIGNED_ATOMIC_LOCKS[self.first].store(0, Ordering::Release);
-    }
-}
-
-fn lock_index(address: u64) -> usize {
-    ((address >> 6) as usize) & (UNALIGNED_ATOMIC_LOCKS.len() - 1)
-}
-
-fn acquire_lock(index: usize) {
-    while UNALIGNED_ATOMIC_LOCKS[index]
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    unsafe { emulate_atomic(address, size, update, None) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ptr;
 
     struct Registers([u64; 31]);
 
@@ -709,7 +502,7 @@ mod tests {
             .expect("canonical SWPAL");
 
         assert_eq!(
-            instruction.emulate(&Registers(registers)),
+            instruction.emulate(&Registers(registers), None),
             Some((2, 0x1122_3344_5566_7788)),
         );
         assert_eq!(
@@ -731,7 +524,7 @@ mod tests {
         registers[6] = address;
 
         assert_eq!(
-            instruction.emulate(&Registers(registers)),
+            instruction.emulate(&Registers(registers), None),
             Some((4, 0x1234_5678)),
         );
         assert_eq!(
@@ -741,7 +534,7 @@ mod tests {
 
         registers[4] = 0;
         assert_eq!(
-            instruction.emulate(&Registers(registers)),
+            instruction.emulate(&Registers(registers), None),
             Some((4, 0xfeed_beef)),
         );
         assert_eq!(
@@ -800,11 +593,5 @@ mod tests {
             },
         );
         assert_eq!(unsafe { ptr::read_unaligned(address as *const u32) }, 7);
-    }
-
-    #[test]
-    fn overlapping_covering_and_split_accesses_share_a_lock() {
-        let line = 0x1000_u64;
-        assert_eq!(lock_index(line + 15), lock_index(line + 16));
     }
 }
