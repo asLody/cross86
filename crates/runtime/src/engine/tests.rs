@@ -3441,8 +3441,13 @@ fn run_block_single_step_executes_one_instruction() {
 
 // --- SMC integration tests ---
 
-static SMC_PROTECT_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SMC_UNPROTECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+// These hooks run synchronously on the test thread. Keep other engines'
+// protection changes out of both counts and ordering assertions.
+std::thread_local! {
+    static SMC_PROTECT_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static SMC_UNPROTECT_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static SMC_ORDER_EVENTS: core::cell::RefCell<Vec<SmcOrderEvent>> = const { core::cell::RefCell::new(Vec::new()) };
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum SmcOrderEvent {
@@ -3451,21 +3456,12 @@ enum SmcOrderEvent {
     Protect,
 }
 
-static SMC_ORDER_EVENTS: Mutex<Vec<SmcOrderEvent>> = Mutex::new(Vec::new());
-
 fn push_smc_order_event(event: SmcOrderEvent) {
-    SMC_ORDER_EVENTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(event);
+    SMC_ORDER_EVENTS.with_borrow_mut(|events| events.push(event));
 }
 
 fn take_smc_order_events() -> Vec<SmcOrderEvent> {
-    core::mem::take(
-        &mut *SMC_ORDER_EVENTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    )
+    SMC_ORDER_EVENTS.take()
 }
 
 #[derive(Debug, Default)]
@@ -3496,11 +3492,11 @@ fn smc_page_size() -> usize {
     4096
 }
 fn smc_protect(_addr: usize, _len: usize, _perms: MemoryPerms) -> Option<SmcPageProtection> {
-    SMC_PROTECT_COUNT.fetch_add(1, Ordering::Relaxed);
+    SMC_PROTECT_COUNT.set(SMC_PROTECT_COUNT.get() + 1);
     Some(SmcPageProtection::default())
 }
 fn smc_restore(_addr: usize, _len: usize, _perms: SmcPageProtection) -> bool {
-    SMC_UNPROTECT_COUNT.fetch_add(1, Ordering::Relaxed);
+    SMC_UNPROTECT_COUNT.set(SMC_UNPROTECT_COUNT.get() + 1);
     true
 }
 
@@ -3514,10 +3510,6 @@ fn smc_order_restore(_addr: usize, _len: usize, _perms: SmcPageProtection) -> bo
     true
 }
 
-// The SMC counters are process-wide because the platform hooks are plain
-// function pointers with nowhere to hang per-test state. Every observation of
-// them is a lower bound, so they are left to accumulate: zeroing them here made
-// one test's setup race another's assertions whenever the two ran at once.
 fn smc_platform() -> SmcPlatform {
     SmcPlatform {
         page_size: smc_page_size,
@@ -3557,7 +3549,7 @@ fn smc_registers_on_compile() {
         Err(err) => panic!("resolve_block failed: {err:?}"),
     };
     assert!(matches!(result, BlockOrigin::Compiled(_)));
-    assert!(SMC_PROTECT_COUNT.load(Ordering::Relaxed) >= 1);
+    assert!(SMC_PROTECT_COUNT.get() >= 1);
 }
 
 #[test]
@@ -3614,14 +3606,14 @@ fn smc_fault_invalidates_block() {
         Ok(value) => value,
         Err(err) => panic!("resolve_block failed: {err:?}"),
     };
-    assert!(SMC_PROTECT_COUNT.load(Ordering::Relaxed) >= 1);
+    assert!(SMC_PROTECT_COUNT.get() >= 1);
 
     let invalidated = engine
         .handle_smc_fault(guest_rip)
         .expect("tracked SMC fault should be handled");
     assert!(invalidated.invalidated() >= 1);
     assert!(
-        SMC_UNPROTECT_COUNT.load(Ordering::Relaxed) >= 1,
+        SMC_UNPROTECT_COUNT.get() >= 1,
         "SMC fault must unprotect while tracker metadata is still registered"
     );
 
@@ -3828,7 +3820,7 @@ fn entry_validated_unit_compile_does_not_reprotect_write_open_page() {
         .handle_smc_fault(request.guest_rip)
         .expect("tracked SMC fault should be handled");
 
-    let protects_before = SMC_PROTECT_COUNT.load(Ordering::Relaxed);
+    let protects_before = SMC_PROTECT_COUNT.get();
     let generation = engine.cache.generation();
     let _ = engine
         .compile_and_publish_unit(
@@ -3840,7 +3832,7 @@ fn entry_validated_unit_compile_does_not_reprotect_write_open_page() {
             generation,
         )
         .unwrap_or_else(|err| panic!("entry-validated compile failed: {err:?}"));
-    assert_eq!(SMC_PROTECT_COUNT.load(Ordering::Relaxed), protects_before);
+    assert_eq!(SMC_PROTECT_COUNT.get(), protects_before);
 }
 
 #[test]
@@ -3969,7 +3961,7 @@ fn smc_invalidate_all_unregisters_blocks() {
     };
 
     engine.invalidate_all();
-    assert!(SMC_UNPROTECT_COUNT.load(Ordering::Relaxed) >= 1);
+    assert!(SMC_UNPROTECT_COUNT.get() >= 1);
 
     // After unregistration, fault on that address should be NotTracked
     assert!(engine.handle_smc_fault(request.guest_rip).is_none());
