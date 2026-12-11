@@ -6701,9 +6701,8 @@ fn x86_recvmmsg_readonly_msgvec_closes_subsequent_scm_rights_fds() {
         .protect(msgvec_page, page_size, MappingPerms::READ)
         .unwrap_or_else(|err| panic!("protect msgvec ro failed: {err}"));
 
-    let fds_before = fs::read_dir("/proc/self/fd")
-        .unwrap_or_else(|err| panic!("read /proc/self/fd before failed: {err}"))
-        .count();
+    let socket = fs::metadata(format!("/proc/self/fd/{tx_fd}"))
+        .unwrap_or_else(|err| panic!("socket metadata: {err}"));
 
     let dispatcher = LinuxSyscallDispatcher::new(process.clone());
     assert_eq!(
@@ -6711,11 +6710,16 @@ fn x86_recvmmsg_readonly_msgvec_closes_subsequent_scm_rights_fds() {
         Err(ERRNO_EFAULT)
     );
 
-    let fds_after = fs::read_dir("/proc/self/fd")
-        .unwrap_or_else(|err| panic!("read /proc/self/fd after failed: {err}"))
-        .count();
-
+    let copies = open_fd_count_for(&socket);
     hostcalls::close_quietly(rx_fd);
     hostcalls::close_quietly(tx_fd);
-    assert_eq!(fds_before, fds_after);
+    assert_eq!(copies, 1, "only the original socket should remain open");
+}
+
+pub(super) fn open_fd_count_for(target: &fs::Metadata) -> usize {
+    fs::read_dir("/proc/self/fd")
+        .unwrap_or_else(|err| panic!("read open descriptors: {err}"))
+        .filter_map(|entry| fs::metadata(entry.ok()?.path()).ok())
+        .filter(|file| (file.dev(), file.ino()) == (target.dev(), target.ino()))
+        .count()
 }

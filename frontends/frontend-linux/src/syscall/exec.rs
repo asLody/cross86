@@ -659,12 +659,6 @@ mod tests {
         );
     }
 
-    fn count_open_proc_fds() -> usize {
-        std::fs::read_dir("/proc/self/fd")
-            .unwrap_or_else(|err| panic!("read /proc/self/fd failed: {err}"))
-            .count()
-    }
-
     #[test]
     fn script_parse_error_does_not_leak_opened_opath_fd() {
         let path = std::env::temp_dir().join(format!(
@@ -681,7 +675,8 @@ mod tests {
         let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
             .unwrap_or_else(|err| panic!("process creation failed: {err}"));
         let path_bytes = path.as_os_str().as_encoded_bytes().to_vec();
-        let before = count_open_proc_fds();
+        let script =
+            std::fs::metadata(&path).unwrap_or_else(|err| panic!("script metadata: {err}"));
         let res = resolve_guest_exec_request(
             &process,
             crate::abi::AT_FDCWD,
@@ -690,11 +685,11 @@ mod tests {
             vec![path_bytes],
             &[],
         );
-        let after = count_open_proc_fds();
+        let leaked = crate::syscall::tests::open_fd_count_for(&script);
 
         let _ = std::fs::remove_file(&path);
         assert!(matches!(res, Err(ERRNO_ENOEXEC)));
-        assert_eq!(before, after);
+        assert_eq!(leaked, 0);
     }
 
     #[test]
