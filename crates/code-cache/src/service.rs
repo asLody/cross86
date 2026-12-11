@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -335,14 +336,15 @@ mod batch_service_tests {
             .is_none());
         assert_eq!(pending.used_bytes, 48);
 
-        let popped = overflow
-            .pop()
-            .unwrap_or_else(|| panic!("expected overflow entry"));
-        assert!(pending.insert(popped).is_none());
+        for job in overflow.drain() {
+            assert!(pending.insert(job).is_none());
+        }
+        assert_eq!(overflow.used_bytes, 0);
         assert_eq!(pending.used_bytes, 48);
 
         let kept = pending
-            .pop()
+            .drain()
+            .next()
             .unwrap_or_else(|| panic!("expected newer pending entry"));
         assert_eq!(kept.generation, 2);
         assert_eq!(kept.bytes.len(), 48);
@@ -755,14 +757,13 @@ struct StoreOverflow {
 
 impl StoreOverflow {
     fn insert(&mut self, artifact: StoreArtifact) -> Option<StoreArtifact> {
-        let key = artifact.key;
-        if let Some(existing) = self.jobs.get(&key)
-            && existing.generation >= artifact.generation
-        {
-            return None;
-        }
+        let slot = self.jobs.entry(artifact.key);
+        let replaced_bytes = match &slot {
+            Entry::Occupied(entry) if entry.get().generation >= artifact.generation => return None,
+            Entry::Occupied(entry) => entry.get().bytes.len(),
+            Entry::Vacant(_) => 0,
+        };
         let byte_len = artifact.bytes.len();
-        let replaced_bytes = self.jobs.get(&key).map_or(0, |entry| entry.bytes.len());
         let Some(projected) = self
             .used_bytes
             .checked_sub(replaced_bytes)
@@ -774,15 +775,27 @@ impl StoreOverflow {
             return Some(artifact);
         }
         self.used_bytes = projected;
-        self.jobs.insert(key, artifact);
+        slot.insert_entry(artifact);
         None
     }
 
-    fn pop(&mut self) -> Option<StoreArtifact> {
-        let key = *self.jobs.keys().next()?;
-        let artifact = self.jobs.remove(&key)?;
-        self.used_bytes = self.used_bytes.saturating_sub(artifact.bytes.len());
-        Some(artifact)
+    fn drain(&mut self) -> impl Iterator<Item = StoreArtifact> + '_ {
+        self.used_bytes = 0;
+        self.jobs.drain().map(|(_, job)| job)
+    }
+
+    fn group_by_image(&mut self) -> HashMap<ImageArchiveKey, Vec<StoreArtifact>> {
+        let mut images = HashMap::<_, Vec<_>>::new();
+        for job in self.drain() {
+            images
+                .entry(ImageArchiveKey {
+                    namespace: job.key.namespace,
+                    image: job.artifact_key.image,
+                })
+                .or_default()
+                .push(job);
+        }
+        images
     }
 }
 
@@ -1008,30 +1021,25 @@ fn move_store_jobs(
     overflow: &Mutex<StoreOverflow>,
     pending: &mut StoreOverflow,
 ) {
-    loop {
-        let job = overflow
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop();
-        let Some(job) = job else {
+    let batch = {
+        let mut overflow = lock_unpoisoned(overflow);
+        if overflow.jobs.is_empty() {
             return;
-        };
+        }
+        if pending.jobs.is_empty() {
+            std::mem::swap(&mut *overflow, pending);
+            return;
+        }
+        std::mem::take(&mut *overflow)
+    };
+    // Merging a full batch can trigger I/O. Let publishers refill the queue meanwhile.
+    for job in batch.jobs.into_values() {
         queue_store_job(persistence, pending, job);
     }
 }
 
 fn persist_store_jobs(persistence: &StorePersistence<'_>, pending: &mut StoreOverflow) {
-    let mut images: HashMap<ImageArchiveKey, Vec<StoreArtifact>> = HashMap::new();
-    while let Some(artifact) = pending.pop() {
-        images
-            .entry(ImageArchiveKey {
-                namespace: artifact.key.namespace,
-                image: artifact.artifact_key.image,
-            })
-            .or_default()
-            .push(artifact);
-    }
-    for jobs in images.into_values() {
+    for jobs in pending.group_by_image().into_values() {
         persistence.persist_group(jobs);
     }
 }
