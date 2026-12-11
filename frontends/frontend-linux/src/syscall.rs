@@ -306,7 +306,7 @@ const ERRNO_ENOMEM: i32 = 12;
 const ERRNO_ENOSYS: i32 = 38;
 const ERRNO_EOPNOTSUPP: i32 = 95;
 const ERRNO_EPERM: i32 = crate::abi::EPERM;
-const ERRNO_ESRCH: i32 = 3;
+const ERRNO_ESRCH: i32 = abi::ESRCH;
 const GUEST_CAPABILITY_DATA_MAX: usize = 2;
 
 #[derive(Clone, Copy)]
@@ -1693,7 +1693,7 @@ impl LinuxSyscallDispatcher {
             sa_flags,
             sa_restorer: 0,
             sa_mask: HostKernelSigSet {
-                sig: [guest_action.mask.value],
+                sig: [signal::host_signal_mask(guest_action.mask.value)],
             },
         };
         hostcalls::rt_sigaction(signal, Some(&host_action), None)

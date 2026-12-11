@@ -40,6 +40,7 @@ impl ConfigPreset {
     }
 
     pub fn apply(self, options: &mut TranslationOptions) {
+        options.sync_split_locks = self != Self::Performance;
         match self {
             Self::Default => {
                 options.tso_mode = TsoMode::AcqRel;
@@ -401,6 +402,7 @@ pub struct TranslationOptionsPatch {
     pub x87_precision: Option<X87Precision>,
     pub strict_simd_alignment: Option<bool>,
     pub simd_denormal_exceptions: Option<bool>,
+    pub sync_split_locks: Option<bool>,
     pub semantics: SemanticPolicyPatch,
     pub experimental: ExperimentalCodegenPatch,
 }
@@ -414,6 +416,7 @@ impl TranslationOptionsPatch {
             && self.x87_precision.is_none()
             && self.strict_simd_alignment.is_none()
             && self.simd_denormal_exceptions.is_none()
+            && self.sync_split_locks.is_none()
             && self.semantics.is_empty()
             && self.experimental.is_empty()
     }
@@ -431,6 +434,7 @@ impl TranslationOptionsPatch {
             &mut options.simd_denormal_exceptions,
             self.simd_denormal_exceptions,
         );
+        assign(&mut options.sync_split_locks, self.sync_split_locks);
         self.semantics.apply(options);
         self.experimental.apply(options);
     }
@@ -476,6 +480,9 @@ impl TranslationOptionsPatch {
                         X87Precision::from_name,
                         "Extended or Double",
                     )?);
+                }
+                "sync_split_locks" => {
+                    patch.sync_split_locks = Some(expect_bool(path, key, value)?);
                 }
                 "simd_denormal_exceptions" => {
                     patch.simd_denormal_exceptions = Some(expect_bool(path, key, value)?);

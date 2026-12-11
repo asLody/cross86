@@ -2842,7 +2842,7 @@ fn byte_lock_needs_no_alignment_fallback() {
 }
 
 #[test]
-fn hardware_atomics_participate_in_split_lock_exclusion() {
+fn aligned_atomics_do_not_acquire_a_software_lock() {
     for bytes in [
         &[0xf0, 0x00, 0x07][..],         // lock add [rdi], al
         &[0xf0, 0x66, 0x01, 0x07],       // lock add [rdi], ax
@@ -2860,19 +2860,13 @@ fn hardware_atomics_participate_in_split_lock_exclusion() {
         );
         let words = output.code_words();
         let state = u32::from(JIT_ABI.context);
-        let claim = words
-            .iter()
-            .position(|word| word & !((31 << 16) | (31 << 5)) == enc::casal(3, 0, state, 0))
-            .expect("claim a slot with the current context");
-        let release = words
-            .iter()
-            .position(|word| word & !(31 << 5) == enc::stlr(3, 31, 0))
-            .expect("release the slot");
-        assert!(claim < release, "{bytes:x?}");
-        if let Some(hot) = output.atomic_slow_paths.first() {
-            let fault = hot.fault_offset as usize / 4;
-            assert!(claim < fault && fault < release, "{bytes:x?}");
-        }
+        assert!(
+            !words.iter().any(|word| {
+                word & !((31 << 16) | (31 << 5)) == enc::casal(3, 0, state, 0)
+                    || word & !(31 << 5) == enc::stlr(3, 31, 0)
+            }),
+            "{bytes:x?}"
+        );
     }
 }
 

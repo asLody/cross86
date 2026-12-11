@@ -99,6 +99,7 @@ pub const GUEST_X86_MINSIGSTKSZ: u64 = 2_048;
 pub const EIO: i32 = 5;
 pub const EBADF: i32 = 9;
 pub const EPERM: i32 = 1;
+pub const ESRCH: i32 = 3;
 pub const EINTR: i32 = 4;
 pub const ENOENT: i32 = 2;
 pub const EACCES: i32 = 13;

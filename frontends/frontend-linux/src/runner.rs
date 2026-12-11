@@ -618,12 +618,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
     }
 
     pub(crate) fn bind_async_driver(
-        &self,
+        &mut self,
         driver: *mut c_void,
         entry: unsafe extern "C" fn(*mut c_void, *mut GuestContext) -> !,
+        group: Option<&alloc::sync::Arc<crate::fault::SplitLocks>>,
     ) {
+        let id = self.thread().identity();
         self.host_fault_thread
-            .bind_async_driver(driver, entry as usize as u64);
+            .bind_async_driver(driver, entry as usize as u64, group, id);
     }
 
     fn run_guest_block(

@@ -34,6 +34,7 @@ pub struct LinuxRuntime {
     backend: LinuxBackend,
     cpuid_table: Box<CpuidTable>,
     engine: LinuxEngine,
+    pub(crate) split_locks: Option<Arc<crate::fault::SplitLocks>>,
 }
 
 #[derive(Debug)]
@@ -143,6 +144,7 @@ impl LinuxRuntime {
             backend,
             cpuid_table,
             engine,
+            split_locks: translation_options.sync_split_locks.then(Arc::default),
         }
     }
 

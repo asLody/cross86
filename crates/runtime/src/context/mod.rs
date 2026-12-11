@@ -61,8 +61,7 @@ pub struct BackendState {
     /// OSXSAVE and makes XGETBV raise #UD.
     pub xcr0: u64,
     pub native_leaf_return_entry: u64,
-    pub atomic_lock_table: u64,
-    pub active_atomic_lock: u64,
+    _reserved: [u64; 2],
     pub atomic_helper_arg2: u64,
     pub jit_return_cache_entry: u64,
     pub jit_return_lookup_entry: u64,
@@ -391,8 +390,6 @@ impl GuestContext {
         self.runtime.jit_return_entry = 0;
         self.runtime.jit_recovery_entry = 0;
         self.runtime.jit_miss_link_site = 0;
-        self.backend.atomic_lock_table = 0;
-        self.backend.active_atomic_lock = 0;
         self.backend.atomic_helper_arg2 = 0;
         self.backend.jit_return_cache_entry = 0;
         self.backend.jit_return_lookup_entry = 0;
@@ -549,10 +546,6 @@ impl GuestContextLayout {
         Self::BACKEND + offset_of!(BackendState, jit_return_lookup_entry);
     pub const JIT_LINK_MISS_ENTRY: usize =
         Self::BACKEND + offset_of!(BackendState, jit_link_miss_entry);
-    pub const ATOMIC_LOCK_TABLE: usize =
-        Self::BACKEND + offset_of!(BackendState, atomic_lock_table);
-    pub const ACTIVE_ATOMIC_LOCK: usize =
-        Self::BACKEND + offset_of!(BackendState, active_atomic_lock);
     pub const ATOMIC_HELPER_ARG2: usize =
         Self::BACKEND + offset_of!(BackendState, atomic_helper_arg2);
     pub const JIT_MISS_LINK_SITE: usize =

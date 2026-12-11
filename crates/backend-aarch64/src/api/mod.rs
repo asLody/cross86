@@ -105,7 +105,7 @@ impl CacheNamespaces {
         key[48..52].copy_from_slice(&registers.scratch_gpr_mask().to_le_bytes());
         key[52..56].copy_from_slice(&registers.scratch_vector_mask().to_le_bytes());
         let engine_build = Digest::hash(build.as_bytes());
-        let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v4");
+        let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v5");
         let config_profile = Digest::hash(&key);
         let required_host_features = ctx.host_features().bits();
         let translation_profile = cache_profile(config_profile, TranslationContext::BASELINE);

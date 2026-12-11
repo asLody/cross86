@@ -107,6 +107,10 @@ define_env_schema! {
         overrides.patch.guest_features = Some(CpuidFeatureOverrides::parse(value.as_bytes())?);
         Ok(())
     },
+    "CROSS86_SYNC_SPLIT_LOCKS" => |overrides, value| {
+        overrides.patch.translation.sync_split_locks = Some(parse_bool(value)?);
+        Ok(())
+    },
     "CROSS86_SIMD_DENORMAL_EXCEPTIONS" => |overrides, value| {
         overrides.patch.translation.simd_denormal_exceptions = Some(parse_bool(value)?);
         Ok(())
@@ -281,6 +285,20 @@ fn parse_usize(value: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_preset_can_restore_split_lock_exclusion_independently() {
+        let mut options = backend_aarch64::TranslationOptions::default();
+        assert!(options.sync_split_locks);
+        ConfigPreset::Performance.apply(&mut options);
+        assert!(!options.sync_split_locks);
+        assert!(!options.simd_denormal_exceptions);
+        let parsed = parse_env_pairs([(b"CROSS86_SYNC_SPLIT_LOCKS".as_slice(), b"1".as_slice())])
+            .unwrap_or_else(|err| panic!("split lock setting: {err:?}"));
+        assert_eq!(parsed.patch.translation.sync_split_locks, Some(true));
+        ConfigPreset::Compat.apply(&mut options);
+        assert!(options.sync_split_locks && options.simd_denormal_exceptions);
+    }
 
     #[test]
     fn parses_all_key_env_overrides_and_reports_variable_name_on_error() {

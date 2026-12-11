@@ -1,4 +1,3 @@
-use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::code::{CodeHeapPlatform, HostAddr, PublishedCodeLayout, patch_code_word};
@@ -6,7 +5,6 @@ use runtime::helpers::atomic::{AtomicSize, AtomicUpdate, emulate_atomic};
 
 use crate::compile::atomic::{AtomicFallback, AtomicSlowPath};
 use crate::recovery::MachineState;
-use crate::shared::abi::JIT_ABI;
 
 use super::{FaultAction, HostFaultKind};
 
@@ -112,10 +110,7 @@ impl AtomicSite {
             let Some(instruction) = AtomicInstruction::decode(self.payload) else {
                 return FaultAction::Unhandled;
             };
-            let Some(owner) = machine.gpr(JIT_ABI.context).and_then(NonZeroU64::new) else {
-                return FaultAction::Unhandled;
-            };
-            let Some((register, value)) = instruction.emulate(machine, Some(owner)) else {
+            let Some((register, value)) = instruction.emulate(machine) else {
                 return FaultAction::Unhandled;
             };
             return FaultAction::Emulated {
@@ -240,7 +235,7 @@ impl AtomicInstruction {
         })
     }
 
-    fn emulate(self, machine: &dyn MachineState, owner: Option<NonZeroU64>) -> Option<(u8, u64)> {
+    fn emulate(self, machine: &dyn MachineState) -> Option<(u8, u64)> {
         let (size, address, result, update) = match self {
             Self::Rmw {
                 size,
@@ -273,7 +268,11 @@ impl AtomicInstruction {
                 },
             ),
         };
-        let value = unsafe { emulate_atomic(address, size, update, owner)? };
+        let value = unsafe {
+            runtime::helpers::atomic::emulate_atomic_with(address, size, update, |commit| {
+                machine.with_split_lock(commit)
+            })?
+        };
         Some((result, value))
     }
 }
@@ -323,14 +322,15 @@ pub fn resolve_native_alignment(
     exclusive: &mut NativeExclusiveState,
 ) -> FaultAction {
     if let Some(instruction) = AtomicInstruction::decode(instruction) {
-        return instruction.emulate(machine, None).map_or(
-            FaultAction::Unhandled,
-            |(register, value)| FaultAction::Emulated {
-                host_pc: host_pc.wrapping_add(4),
-                register,
-                value,
-            },
-        );
+        return instruction
+            .emulate(machine)
+            .map_or(FaultAction::Unhandled, |(register, value)| {
+                FaultAction::Emulated {
+                    host_pc: host_pc.wrapping_add(4),
+                    register,
+                    value,
+                }
+            });
     }
 
     const EXCLUSIVE_LOAD_MASK: u32 = 0x3fff_fc00;
@@ -421,7 +421,7 @@ pub fn resolve_native_alignment(
 }
 
 fn emulate_memory(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
-    unsafe { emulate_atomic(address, size, update, None) }
+    unsafe { emulate_atomic(address, size, update) }
 }
 
 #[cfg(test)]
@@ -502,7 +502,7 @@ mod tests {
             .expect("canonical SWPAL");
 
         assert_eq!(
-            instruction.emulate(&Registers(registers), None),
+            instruction.emulate(&Registers(registers)),
             Some((2, 0x1122_3344_5566_7788)),
         );
         assert_eq!(
@@ -524,7 +524,7 @@ mod tests {
         registers[6] = address;
 
         assert_eq!(
-            instruction.emulate(&Registers(registers), None),
+            instruction.emulate(&Registers(registers)),
             Some((4, 0x1234_5678)),
         );
         assert_eq!(
@@ -534,7 +534,7 @@ mod tests {
 
         registers[4] = 0;
         assert_eq!(
-            instruction.emulate(&Registers(registers), None),
+            instruction.emulate(&Registers(registers)),
             Some((4, 0xfeed_beef)),
         );
         assert_eq!(

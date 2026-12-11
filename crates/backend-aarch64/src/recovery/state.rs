@@ -14,6 +14,11 @@ pub trait MachineState {
         None
     }
 
+    /// Coordinate split stores with other threads executing translated code.
+    fn with_split_lock(&self, commit: &mut dyn FnMut() -> Option<u64>) -> Option<u64> {
+        commit()
+    }
+
     fn fpsr(&self) -> Option<u32> {
         None
     }

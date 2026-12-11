@@ -1,51 +1,16 @@
-use core::num::NonZeroU64;
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "arm64ec"))))]
 use core::ptr;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::context::GuestContext;
+use crate::sync::SpinMutex;
 
-// A hardware atomic needs one slot. A split operation takes every slot for
-// each of the cache lines it touches. Separate tables let independent JIT
-// threads use the hardware concurrently, including on the same address.
-const TABLE_COUNT: usize = 8;
-const LOCK_COUNT: usize = 64;
-#[repr(align(64))]
-struct AtomicLock(AtomicU64);
-
-type LockTable = [AtomicLock; LOCK_COUNT];
-static TABLES: [LockTable; TABLE_COUNT] =
-    [const { [const { AtomicLock(AtomicU64::new(0)) }; LOCK_COUNT] }; TABLE_COUNT];
-pub const ATOMIC_LOCK_MASK: u64 = ((LOCK_COUNT - 1) * size_of::<AtomicLock>()) as u64;
-
-pub fn assign_atomic_lock_table() -> u64 {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    TABLES[NEXT.fetch_add(1, Ordering::Relaxed) % TABLE_COUNT].as_ptr() as u64
-}
-
-/// Abandon a faulting JIT operation when control leaves the generated code.
-pub fn release_atomic_lock(context: &mut GuestContext) {
-    let active = core::mem::take(&mut context.backend.active_atomic_lock);
-    if let Some(offset) = active.checked_sub(TABLES.as_ptr() as u64)
-        && offset < size_of_val(&TABLES) as u64
-        && offset.is_multiple_of(size_of::<AtomicLock>() as u64)
-    {
-        let owner = ptr::from_mut(context) as u64;
-        let table = &TABLES[offset as usize / size_of::<LockTable>()];
-        let _ = table[lock_index(offset)].0.compare_exchange(
-            owner,
-            0,
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
-    }
-}
+static SPLIT_LOCK: SpinMutex<()> = SpinMutex::new(());
 
 /// # Safety
 /// Only call in a new process with a private address space, before starting threads.
 pub unsafe fn reset_atomic_locks_after_fork() {
-    for lock in TABLES.iter().flatten() {
-        lock.0.store(0, Ordering::Relaxed);
-    }
+    unsafe { SPLIT_LOCK.force_unlock_after_fork() };
 }
 
 const SIZE_MASK: u64 = 0x3;
@@ -158,7 +123,7 @@ pub unsafe extern "C" fn cross86_atomic_op(ctx: *mut GuestContext, operation: u6
         },
         _ => return,
     };
-    if let Some(old) = unsafe { emulate_atomic(address, size, update, None) } {
+    if let Some(old) = unsafe { emulate_atomic(address, size, update) } {
         context.runtime.exit.arg0 = old;
     }
 }
@@ -166,27 +131,34 @@ pub unsafe extern "C" fn cross86_atomic_op(ctx: *mut GuestContext, operation: u6
 /// Execute a memory operation from the helper or the host alignment handler.
 ///
 /// # Safety
-/// The operand must be in writable guest memory. For an interrupted JIT
-/// operation, `owner` is the context that owns the first lock and will release
-/// it when the generated code resumes.
-pub unsafe fn emulate_atomic(
+/// The operand must be in writable guest memory.
+pub unsafe fn emulate_atomic(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    unsafe { emulate_atomic_with(address, size, update, |commit| commit()) }
+}
+
+/// Run the platform's exclusion protocol only for an operand spanning two
+/// 16-byte granules. Split writers serialize before asking peers to stop.
+///
+/// # Safety
+/// The operand must be writable, and `exclusive` must call `commit` once
+/// while peers cannot access the operand, or return None without calling it.
+pub unsafe fn emulate_atomic_with(
     address: u64,
     size: AtomicSize,
     update: AtomicUpdate,
-    owner: Option<NonZeroU64>,
+    exclusive: impl FnOnce(&mut dyn FnMut() -> Option<u64>) -> Option<u64>,
 ) -> Option<u64> {
     let end = address.checked_add(size.bytes() as u64 - 1)?;
     if address & !15 == end & !15 {
-        let _lock = owner
-            .is_none()
-            .then(|| AtomicGuard::acquire(address, end, None, 1));
         return emulate_covering(address, size, update);
     }
-    let _locks = AtomicGuard::acquire(address, end, owner, TABLE_COUNT);
-    fence(Ordering::SeqCst);
-    let old = emulate_split(address, size, update);
-    fence(Ordering::SeqCst);
-    old
+    let _lock = SPLIT_LOCK.lock();
+    exclusive(&mut || {
+        fence(Ordering::SeqCst);
+        let old = emulate_split(address, size, update);
+        fence(Ordering::SeqCst);
+        old
+    })
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
@@ -235,6 +207,7 @@ fn compare_exchange_128(address: usize, expected: u128, desired: u128) -> u128 {
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
 fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+    let _lock = SPLIT_LOCK.lock();
     fence(Ordering::SeqCst);
     let old = unsafe { read_unaligned(address, size) };
     if let Some(updated) = update.desired(old, size.mask()) {
@@ -316,74 +289,6 @@ unsafe fn write_unaligned(address: u64, size: AtomicSize, value: u64) {
     }
 }
 
-fn lock_index(address: u64) -> usize {
-    (address & ATOMIC_LOCK_MASK) as usize / size_of::<AtomicLock>()
-}
-
-struct AtomicGuard {
-    first: usize,
-    second: Option<usize>,
-    tables: usize,
-    retained: Option<&'static AtomicU64>,
-}
-
-impl AtomicGuard {
-    fn locks(&self) -> impl Iterator<Item = &'static AtomicU64> {
-        TABLES[..self.tables].iter().flat_map(|table| {
-            core::iter::once(&table[self.first].0).chain(self.second.map(|index| &table[index].0))
-        })
-    }
-
-    fn acquire(start: u64, end: u64, owner: Option<NonZeroU64>, tables: usize) -> Self {
-        let first = lock_index(start);
-        let last = lock_index(end);
-        // Drop the JIT's slot before acquiring the whole set in table order.
-        // Restore its ownership so the normal JIT exit can release it.
-        let retained = owner.and_then(|owner| {
-            TABLES
-                .iter()
-                .map(|table| &table[first].0)
-                .find(|slot| slot.load(Ordering::Relaxed) == owner.get())
-        });
-        debug_assert_eq!(owner.is_some(), retained.is_some());
-        if let Some(lock) = retained {
-            lock.store(0, Ordering::Release);
-        }
-        let guard = Self {
-            first: first.min(last),
-            second: (first != last).then_some(first.max(last)),
-            tables,
-            retained,
-        };
-        for lock in guard.locks() {
-            while lock
-                .compare_exchange_weak(
-                    0,
-                    owner.map_or(1, NonZeroU64::get),
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-            {
-                while lock.load(Ordering::Relaxed) != 0 {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-        guard
-    }
-}
-
-impl Drop for AtomicGuard {
-    fn drop(&mut self) {
-        for lock in self.locks() {
-            if !self.retained.is_some_and(|held| ptr::eq(held, lock)) {
-                lock.store(0, Ordering::Release);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -394,7 +299,7 @@ mod tests {
     use std::vec::Vec;
 
     fn emulate_memory(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
-        unsafe { emulate_atomic(address, size, update, None) }
+        unsafe { emulate_atomic(address, size, update) }
     }
 
     #[repr(C, align(16))]
@@ -434,35 +339,6 @@ mod tests {
         assert_eq!(words.0[2].load(Ordering::Relaxed), 2 * N);
         seen.sort_unstable();
         assert!(seen.into_iter().eq(0..2 * N));
-    }
-
-    #[test]
-    fn split_guard_covers_both_lines_and_restores_the_jit_slot() {
-        let mut context = GuestContext::default();
-        let owner = ptr::from_mut(&mut context) as u64;
-        for start in [12, 60, 4092] {
-            let slot = &TABLES[TABLE_COUNT - 1][lock_index(start)].0;
-            while slot
-                .compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                core::hint::spin_loop();
-            }
-            context.backend.active_atomic_lock = ptr::from_ref(slot) as u64;
-            {
-                let _guard =
-                    AtomicGuard::acquire(start, start + 7, NonZeroU64::new(owner), TABLE_COUNT);
-                for table in &TABLES {
-                    for address in [start, start + 7] {
-                        assert_eq!(table[lock_index(address)].0.load(Ordering::Relaxed), owner);
-                    }
-                }
-            }
-            assert_eq!(slot.load(Ordering::Relaxed), owner);
-            release_atomic_lock(&mut context);
-            assert_eq!(context.backend.active_atomic_lock, 0);
-            assert_ne!(slot.load(Ordering::Relaxed), owner);
-        }
     }
 
     #[test]

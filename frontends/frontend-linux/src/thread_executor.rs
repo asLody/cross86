@@ -103,7 +103,11 @@ impl<'a> LinuxThreadExecutor<'a> {
         executor.init_thread();
         let resume = executor.debugger_stop(DebuggerStop::Entry);
         executor.apply_debugger_resume(DebuggerStop::Entry, resume);
-        executor.runner.bind_async_driver(driver, async_signal_driver);
+        executor.runner.bind_async_driver(
+            driver,
+            async_signal_driver,
+            executor.runtime.runtime().split_locks.as_ref(),
+        );
         Self::drive_to_exit(slot)
     }
 
@@ -216,7 +220,16 @@ impl<'a> LinuxThreadExecutor<'a> {
 
     fn init_thread(&mut self) {
         let process = self.runner.process().clone();
+        let mask = self.runner.thread().signal_mask();
         self.runner.thread_mut().refresh_identity_from_host();
+        if self
+            .runner
+            .thread_mut()
+            .set_signal_mask_with_host_sync(mask, signal::host_signal_mask(mask))
+            .is_err()
+        {
+            hostcalls::exit_group(EXIT_RUNTIME_FAILURE);
+        }
         process.register_thread(self.runner.thread());
         self.runner.thread().write_child_tid_on_start(&process);
         let identity = self.runner.thread().identity();

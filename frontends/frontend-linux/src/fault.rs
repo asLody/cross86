@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -17,6 +18,9 @@ use runtime::frontend::GuestMode;
 use runtime::sync::SpinMutex;
 
 use crate::{LinuxProcess, abi, host_abi as libc, hostcalls};
+
+mod split;
+pub(crate) use split::SplitLocks;
 
 const HOST_SIGNAL_STACK_MULTIPLIER: usize = 16;
 const HOST_SIGNAL_STACK_COOKIE_BYTES: usize = size_of::<*const LinuxHostFaultThreadState>();
@@ -166,16 +170,24 @@ unsafe extern "C" {
     fn cross86_host_rt_sigreturn(frame: *const HostSigreturnFrame) -> !;
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct GuestActivity {
+    context: AtomicPtr<GuestContext>,
+    requested: AtomicBool,
+    paused: AtomicBool,
+    pending_async_mask: AtomicU64,
+}
+
 #[derive(Debug)]
 struct LinuxHostFaultThreadState {
     active_backend: AtomicPtr<Aarch64Backend>,
-    active_guest_context: AtomicPtr<GuestContext>,
+    execution: Arc<GuestActivity>,
+    split_locks: Option<Arc<SplitLocks>>,
     active_process: AtomicPtr<LinuxProcess>,
     active_guest_mode: AtomicU64,
     async_driver: AtomicPtr<c_void>,
     async_driver_entry: AtomicU64,
     host_continuation: AtomicPtr<HostContinuation>,
-    pending_async_mask: AtomicU64,
     async_signals: [AsyncSignalSlot; 64],
 }
 
@@ -185,13 +197,13 @@ impl Default for LinuxHostFaultThreadState {
     fn default() -> Self {
         Self {
             active_backend: AtomicPtr::default(),
-            active_guest_context: AtomicPtr::default(),
+            execution: Arc::default(),
+            split_locks: None,
             active_process: AtomicPtr::default(),
             active_guest_mode: AtomicU64::new(0),
             async_driver: AtomicPtr::default(),
             async_driver_entry: AtomicU64::new(0),
             host_continuation: AtomicPtr::default(),
-            pending_async_mask: AtomicU64::new(0),
             async_signals: core::array::from_fn(|_| AsyncSignalSlot::default()),
         }
     }
@@ -260,7 +272,7 @@ pub(crate) struct LinuxHostFaultThread {
     thread_state: Box<LinuxHostFaultThreadState>,
     signal_stack: Option<LinuxHostSignalStack>,
     /// The engine/backend/process/mode pointers are process invariants and
-    /// stay published once bound; only `active_guest_context` marks the
+    /// stay published once bound; only `execution.context` marks the
     /// per-block guest-execution window. Reset on fork-child reset.
     scope_bound: bool,
 }
@@ -294,12 +306,13 @@ impl LinuxHostFaultThread {
 
     pub(crate) fn after_process_clone_child(&mut self) {
         self.scope_bound = false;
+        // The child has its own address space and a fresh registry. Never
+        // acquire a registry lock copied from another thread during fork.
+        self.thread_state.split_locks = None;
+        self.thread_state.execution = Arc::default();
         let thread_state = self.thread_state.as_ref();
         thread_state
             .active_backend
-            .store(ptr::null_mut(), Ordering::Relaxed);
-        thread_state
-            .active_guest_context
             .store(ptr::null_mut(), Ordering::Relaxed);
         thread_state
             .active_process
@@ -331,7 +344,7 @@ impl LinuxHostFaultThread {
         if !self.scope_bound {
             // Process invariants: publish once per thread instead of every
             // block. The per-block guest-execution window is marked solely by
-            // active_guest_context, and fault recovery gates on it.
+            // execution.context, and fault recovery gates on it.
             thread_state
                 .active_backend
                 .store(backend as *const _ as *mut _, Ordering::Release);
@@ -347,9 +360,7 @@ impl LinuxHostFaultThread {
             );
             self.scope_bound = true;
         }
-        thread_state
-            .active_guest_context
-            .store(guest_context, Ordering::Release);
+        thread_state.enter(guest_context);
         Ok(LinuxHostFaultScope {
             thread_state: self.thread_state.as_ref() as *const LinuxHostFaultThreadState,
         })
@@ -373,17 +384,33 @@ impl Drop for LinuxHostFaultScope {
             // SAFETY: the scope never outlives the owning LinuxHostFaultThread.
             &*self.thread_state
         };
-        // The guest-execution window closes; the process invariants stay
-        // published for the lifetime of the thread.
-        thread_state
-            .active_guest_context
-            .store(ptr::null_mut(), Ordering::Release);
+        thread_state.execution.leave();
+    }
+}
+
+impl Drop for LinuxHostFaultThreadState {
+    fn drop(&mut self) {
+        if let Some(group) = &self.split_locks {
+            self.execution.leave();
+            group.unregister(&self.execution);
+        }
     }
 }
 
 impl LinuxHostFaultThreadState {
+    #[inline]
+    fn enter(&self, context: *mut GuestContext) {
+        if self.split_locks.is_some() {
+            self.execution.enter(context);
+        } else {
+            self.execution.context.store(context, Ordering::Release);
+        }
+    }
+
     fn clear_async_signals(&self) {
-        self.pending_async_mask.store(0, Ordering::Relaxed);
+        self.execution
+            .pending_async_mask
+            .store(0, Ordering::Relaxed);
         for slot in &self.async_signals {
             slot.continuation.store(0, Ordering::Relaxed);
             slot.state.store(ASYNC_SLOT_EMPTY, Ordering::Relaxed);
@@ -423,7 +450,9 @@ impl LinuxHostFaultThreadState {
                 }
                 slot.continuation.store(continuation, Ordering::Relaxed);
                 slot.state.store(ASYNC_SLOT_READY, Ordering::Release);
-                self.pending_async_mask.fetch_or(bit, Ordering::Release);
+                self.execution
+                    .pending_async_mask
+                    .fetch_or(bit, Ordering::Release);
             }
             Err(ASYNC_SLOT_READY) => {
                 if slot.continuation.load(Ordering::Acquire) != 0
@@ -450,7 +479,7 @@ impl LinuxHostFaultThreadState {
     }
 
     fn take_pending_async_signal(&self) -> Option<PendingAsyncSignal> {
-        let mut current = self.pending_async_mask.load(Ordering::Acquire);
+        let mut current = self.execution.pending_async_mask.load(Ordering::Acquire);
         loop {
             if current == 0 {
                 return None;
@@ -470,7 +499,9 @@ impl LinuxHostFaultThreadState {
                         (*slot.siginfo.get()).assume_init()
                     };
                     let host_continuation = slot.continuation.load(Ordering::Acquire);
-                    self.pending_async_mask.fetch_and(!bit, Ordering::AcqRel);
+                    self.execution
+                        .pending_async_mask
+                        .fetch_and(!bit, Ordering::AcqRel);
                     slot.continuation.store(0, Ordering::Relaxed);
                     slot.state.store(ASYNC_SLOT_EMPTY, Ordering::Release);
                     return Some(PendingAsyncSignal {
@@ -481,7 +512,7 @@ impl LinuxHostFaultThreadState {
                 }
                 Err(_) => {
                     core::hint::spin_loop();
-                    current = self.pending_async_mask.load(Ordering::Acquire);
+                    current = self.execution.pending_async_mask.load(Ordering::Acquire);
                 }
             }
         }
@@ -489,7 +520,17 @@ impl LinuxHostFaultThreadState {
 }
 
 impl LinuxHostFaultThread {
-    pub(crate) fn bind_async_driver(&self, driver: *mut c_void, entry: u64) {
+    pub(crate) fn bind_async_driver(
+        &mut self,
+        driver: *mut c_void,
+        entry: u64,
+        group: Option<&Arc<SplitLocks>>,
+        id: crate::thread::LinuxThreadIdentity,
+    ) {
+        if let Some(group) = group {
+            group.register(id, &self.thread_state.execution);
+            self.thread_state.split_locks = Some(Arc::clone(group));
+        }
         self.thread_state
             .async_driver
             .store(driver, Ordering::Release);
@@ -528,6 +569,9 @@ impl LinuxHostFaultThread {
         self.thread_state
             .host_continuation
             .store(continuation.previous, Ordering::Release);
+        // The signal handler's syscall closed its own execution scope.
+        // The suspended outer scope is about to run translated code again.
+        self.thread_state.enter(guest);
         unsafe {
             // SAFETY: frame matches Linux/aarch64 rt_sigframe's siginfo and
             // ucontext prefix and remains live on the suspended host stack.
@@ -536,7 +580,10 @@ impl LinuxHostFaultThread {
     }
 
     pub(crate) fn pending_async_signal_mask(&self) -> u64 {
-        self.thread_state.pending_async_mask.load(Ordering::Acquire)
+        self.thread_state
+            .execution
+            .pending_async_mask
+            .load(Ordering::Acquire)
     }
 
     pub(crate) fn take_pending_async_signal(&self) -> Option<PendingAsyncSignal> {
@@ -595,7 +642,11 @@ fn ensure_signal_handlers_installed() -> Result<(), LinuxHostFaultError> {
         sa_sigaction: unified_fault_handler as *const () as usize,
         sa_flags: libc::SA_SIGINFO as u64 | abi::SA_ONSTACK,
         sa_restorer: 0,
-        sa_mask: abi::HostKernelSigSet::default(),
+        // Deliver asynchronous signals at the interrupted JIT PC instead
+        // of queuing them at a host PC inside alignment emulation.
+        sa_mask: abi::HostKernelSigSet {
+            sig: [crate::signal::host_signal_mask(u64::MAX)],
+        },
     };
 
     let mut previous_sigill = abi::HostKernelSigAction::default();
@@ -663,6 +714,14 @@ unsafe extern "C" fn unified_fault_handler(
         forward_unhandled_signal(signum);
     };
 
+    if signum == libc::SIGSEGV
+        && read_si_code_from_siginfo(info) == split::STOP
+        && read_si_addr_from_siginfo(info) == Arc::as_ptr(&thread_state.execution) as u64
+    {
+        thread_state.execution.pause_if_requested();
+        return;
+    }
+
     if signum == libc::SIGBUS
         && read_si_code_from_siginfo(info) <= 0
         && debug_interrupt_pending(thread_state)
@@ -710,7 +769,8 @@ unsafe extern "C" fn unified_fault_handler(
 
 fn debug_interrupt_pending(thread_state: &LinuxHostFaultThreadState) -> bool {
     if thread_state
-        .active_guest_context
+        .execution
+        .context
         .load(Ordering::Acquire)
         .is_null()
     {
@@ -736,13 +796,13 @@ fn try_callret_stack_recovery(
         return false;
     }
 
-    let ctx_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let ctx_ptr = thread_state.execution.context.load(Ordering::Acquire);
     if ctx_ptr.is_null() {
         return false;
     }
 
     let (guard_start, stack_base, stack_end) = unsafe {
-        // SAFETY: active_guest_context is published by LinuxHostFaultScope.
+        // SAFETY: execution.context is published by LinuxHostFaultScope.
         let context = &*ctx_ptr;
         (
             context.runtime.callret_stack_guard_start,
@@ -826,7 +886,8 @@ fn try_write_fault_recovery(
     // Only faults inside the guest-execution window can be translated stores.
     // Native faults forward untouched.
     if thread_state
-        .active_guest_context
+        .execution
+        .context
         .load(Ordering::Acquire)
         .is_null()
     {
@@ -856,12 +917,12 @@ fn clear_current_callret_ucontext(
     thread_state: &LinuxHostFaultThreadState,
     ucontext: *mut libc::ucontext_t,
 ) {
-    let ctx_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let ctx_ptr = thread_state.execution.context.load(Ordering::Acquire);
     if ctx_ptr.is_null() {
         return;
     }
     let stack_end = unsafe {
-        // SAFETY: active_guest_context is published by LinuxHostFaultScope.
+        // SAFETY: execution.context is published by LinuxHostFaultScope.
         (*ctx_ptr).runtime.callret_stack_end
     };
     reset_callret_sp(ucontext, stack_end);
@@ -894,7 +955,7 @@ fn recover_active_guest(
     ucontext: *mut libc::ucontext_t,
 ) -> Option<FaultSite> {
     let backend_ptr = thread_state.active_backend.load(Ordering::Acquire);
-    let context_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let context_ptr = thread_state.execution.context.load(Ordering::Acquire);
     let host_pc = read_pc_from_ucontext(ucontext)?;
     if backend_ptr.is_null() || context_ptr.is_null() {
         return None;
@@ -920,7 +981,7 @@ fn capture_jit_continuation(
 ) -> Option<u64> {
     let host_pc = read_pc_from_ucontext(ucontext)?;
     let backend_ptr = thread_state.active_backend.load(Ordering::Acquire);
-    let context_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let context_ptr = thread_state.execution.context.load(Ordering::Acquire);
     let driver = thread_state.async_driver.load(Ordering::Acquire);
     let driver_entry = thread_state.async_driver_entry.load(Ordering::Acquire);
     if backend_ptr.is_null() || context_ptr.is_null() || driver.is_null() || driver_entry == 0 {
@@ -932,7 +993,7 @@ fn capture_jit_continuation(
     let continuation = continuation_addr as *mut HostContinuation;
     let previous = thread_state.host_continuation.load(Ordering::Acquire);
     let context = unsafe {
-        // SAFETY: active_guest_context is owned by this interrupted host thread.
+        // SAFETY: execution.context is owned by this interrupted host thread.
         &mut *context_ptr
     };
     let saved_context = context.clone();
@@ -1024,6 +1085,14 @@ impl SignalMachineState {
 }
 
 impl MachineState for SignalMachineState {
+    fn with_split_lock(&self, commit: &mut dyn FnMut() -> Option<u64>) -> Option<u64> {
+        let state = thread_state_from_ucontext(self.ucontext)?;
+        match &state.split_locks {
+            Some(group) => group.exclusive(&state.execution, commit),
+            None => commit(),
+        }
+    }
+
     fn gpr(&self, index: u8) -> Option<u64> {
         read_reg_from_ucontext(self.ucontext, usize::from(index))
     }
@@ -1060,7 +1129,7 @@ fn redirect_debug_interrupt(
     let Some(site) = recover_active_guest(thread_state, ucontext) else {
         return false;
     };
-    let ctx_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let ctx_ptr = thread_state.execution.context.load(Ordering::Acquire);
     if ctx_ptr.is_null() {
         return false;
     }
@@ -1084,7 +1153,7 @@ fn redirect_write_fault(
     if recovered != site {
         return false;
     }
-    let ctx_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let ctx_ptr = thread_state.execution.context.load(Ordering::Acquire);
     if ctx_ptr.is_null() {
         return false;
     }
@@ -1106,7 +1175,7 @@ fn try_jit_fault_recovery(
     thread_state: &LinuxHostFaultThreadState,
     ucontext: *mut libc::ucontext_t,
 ) -> bool {
-    let ctx_ptr = thread_state.active_guest_context.load(Ordering::Acquire);
+    let ctx_ptr = thread_state.execution.context.load(Ordering::Acquire);
     if ctx_ptr.is_null() {
         return false;
     }
@@ -1536,9 +1605,7 @@ mod tests {
         let state = LinuxHostFaultThreadState::default();
         let mut guest = GuestContext::default();
         guest.runtime.callret_stack_end = 0x1234_5678_9abc_def0;
-        state
-            .active_guest_context
-            .store(&mut guest, Ordering::Release);
+        state.execution.context.store(&mut guest, Ordering::Release);
 
         let mut host: HostUContextLayout = unsafe {
             // SAFETY: zero is a valid inert value for this private signal-frame mirror.

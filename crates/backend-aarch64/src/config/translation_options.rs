@@ -363,6 +363,9 @@ pub struct TranslationOptions {
     pub strict_simd_alignment: bool,
     /// Check SIMD operands in software for MXCSR.DE on hosts without AFP.
     pub simd_denormal_exceptions: bool,
+    /// Stop peer Linux guest threads while committing a split LOCK.
+    /// This changes fault handling only, so compiled code can be shared.
+    pub sync_split_locks: bool,
     pub guest_abi: GuestAbiOptions,
     pub runtime_capabilities: RuntimeCapabilities,
     pub experimental_codegen: ExperimentalCodegenOptions,
@@ -387,6 +390,7 @@ impl TranslationOptions {
             "simd_denormal_exceptions",
             bool_name(self.simd_denormal_exceptions),
         );
+        visit("sync_split_locks", bool_name(self.sync_split_locks));
         visit("precise_faults", bool_name(self.semantics.precise_faults));
         visit(
             "reproduce_imul_parity",
@@ -445,6 +449,7 @@ impl TranslationOptions {
             tsc: TscClock::raw(),
             strict_simd_alignment: false,
             simd_denormal_exceptions: false,
+            sync_split_locks: true,
             guest_abi: GuestAbiOptions::default(),
             runtime_capabilities: RuntimeCapabilities::default(),
             experimental_codegen: ExperimentalCodegenOptions::default(),

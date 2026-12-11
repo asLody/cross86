@@ -133,10 +133,6 @@ impl Backend for Aarch64Backend {
         runtime.jit_return_miss_entry = self.stubs.return_miss_entry(shared_code_entry);
         runtime.jit_return_entry = self.stubs.return_entry(shared_code_entry);
         runtime.jit_recovery_entry = self.stubs.recovery_entry(shared_code_entry);
-        if guest_context.backend.atomic_lock_table == 0 {
-            guest_context.backend.atomic_lock_table =
-                runtime::helpers::atomic::assign_atomic_lock_table();
-        }
         guest_context.backend.helper_call_entry = self.stubs.helper_call_entry(shared_code_entry);
         guest_context.backend.gpr_helper_call_entry =
             self.stubs.gpr_helper_call_entry(shared_code_entry);
