@@ -754,49 +754,7 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                     .complete_instruction_retry();
             }
 
-            if trap_flag_single_step
-                && !matches!(
-                    exit_tag,
-                    ExitTag::Trap
-                        | ExitTag::Syscall
-                        | ExitTag::Cpuid
-                        | ExitTag::Xsave
-                        | ExitTag::Xrstor
-                        | ExitTag::StateSave
-                        | ExitTag::StateRestore
-                        | ExitTag::EnvironmentCall
-                        | ExitTag::IntegerDivide
-                )
-            {
-                execution.exit_record =
-                    runtime::execution::ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
-                execution.synchronous_fault = Some(SynchronousFault::with_cause(
-                    TrapVector::Db,
-                    ExceptionCause::DebugSingleStep,
-                    0,
-                ));
-                exit_tag = ExitTag::Trap;
-            }
             if self.process.take_debug_interrupt() {
-                return Ok(LinuxRunState::Stopped(debug_step_execution(
-                    execution,
-                    guest_context.rip,
-                )));
-            }
-            if debug_single_step
-                && !matches!(
-                    exit_tag,
-                    ExitTag::Trap
-                        | ExitTag::Syscall
-                        | ExitTag::Cpuid
-                        | ExitTag::Xsave
-                        | ExitTag::Xrstor
-                        | ExitTag::StateSave
-                        | ExitTag::StateRestore
-                        | ExitTag::EnvironmentCall
-                        | ExitTag::IntegerDivide
-                )
-            {
                 return Ok(LinuxRunState::Stopped(debug_step_execution(
                     execution,
                     guest_context.rip,
@@ -809,7 +767,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         // process CPUID table before every translated entry.
                         cross86_cpuid_helper(guest_context, 0);
                     }
-                    continue;
                 }
                 ExitTag::Xsave | ExitTag::Xrstor | ExitTag::StateSave | ExitTag::StateRestore => {
                     let address = execution.exit_record.arg1;
@@ -849,7 +806,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         execution.synchronous_fault = Some(fault);
                         return Ok(LinuxRunState::Fault(execution));
                     }
-                    continue;
                 }
                 ExitTag::EnvironmentCall => {
                     unsafe {
@@ -860,7 +816,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                             u64::from(execution.exit_record.reserved),
                         );
                     }
-                    continue;
                 }
                 ExitTag::IntegerDivide => {
                     let operation = IntegerDivide::decode(execution.exit_record.reserved)
@@ -877,7 +832,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         execution.synchronous_fault = Some(fault);
                         return Ok(LinuxRunState::Fault(execution));
                     }
-                    continue;
                 }
                 ExitTag::Syscall => {
                     // x86-64 SYSCALL stores the resume RIP in RCX. INT 0x80
@@ -1037,8 +991,28 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 ExitTag::WriteFault => {
                     unreachable!("write faults are classified before guest events")
                 }
-                ExitTag::StateChange => continue,
-                _ => return Ok(LinuxRunState::Stopped(execution)),
+                ExitTag::StateChange => {}
+                _ if !trap_flag_single_step && !debug_single_step => {
+                    return Ok(LinuxRunState::Stopped(execution));
+                }
+                _ => {}
+            }
+            // Helpers above finish the current instruction. Deliver a step
+            // only after they have committed state and ruled out a fault.
+            if trap_flag_single_step {
+                execution.exit_record = ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
+                execution.synchronous_fault = Some(SynchronousFault::with_cause(
+                    TrapVector::Db,
+                    ExceptionCause::DebugSingleStep,
+                    0,
+                ));
+                return Ok(LinuxRunState::Fault(execution));
+            }
+            if debug_single_step {
+                return Ok(LinuxRunState::Stopped(debug_step_execution(
+                    execution,
+                    guest_context.rip,
+                )));
             }
         }
     }
@@ -1299,6 +1273,77 @@ mod tests {
         process: LinuxProcess,
     ) -> LinuxProcessRunner<'a, LinuxBackend> {
         LinuxProcessRunner::new(runtime.engine(), runtime.backend().as_ref(), process)
+    }
+
+    #[test]
+    fn single_step_completes_helpers_and_preserves_faults() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let process = LinuxProcess::new(GuestMode::X86_64);
+                let rip = process
+                    .map_anonymous(
+                        None,
+                        process.host_page_size(),
+                        MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                        None,
+                    )
+                    .unwrap_or_else(|err| panic!("map code: {err}"));
+                // CPUID, FXSAVE [RDI], NOP, HLT.
+                process
+                    .write_memory(rip, &[0x0f, 0xa2, 0x0f, 0xae, 0x07, 0x90, 0xf4])
+                    .unwrap_or_else(|err| panic!("write code: {err}"));
+                let data = process
+                    .map_anonymous(
+                        None,
+                        process.host_page_size(),
+                        MappingPerms::READ | MappingPerms::WRITE,
+                        None,
+                    )
+                    .unwrap_or_else(|err| panic!("map data: {err}"));
+                let runtime = test_runtime(process.clone());
+                let mut runner = test_runner(&runtime, process);
+                for tf in [false, true] {
+                    let mut guest = GuestContext::default();
+                    guest.rip = rip;
+                    guest.gpr[Gpr::Rdi.index()] = data;
+                    if tf {
+                        guest.set_rflags(0x302);
+                    }
+                    for expected in [rip + 2, rip + 5] {
+                        let state = runner
+                            .run_until_event_inner(&mut guest, !tf)
+                            .unwrap_or_else(|err| panic!("single step: {err:?}"));
+                        match state {
+                            LinuxRunState::Fault(result) if tf => assert_eq!(
+                                result.synchronous_fault.and_then(|f| f.trap_vector()),
+                                Some(TrapVector::Db)
+                            ),
+                            LinuxRunState::Stopped(result) if !tf => {
+                                assert_eq!(result.exit_record.exit_tag(), Some(ExitTag::Debug))
+                            }
+                            other => panic!("unexpected step: {other:?}"),
+                        }
+                        assert_eq!(guest.rip, expected);
+                    }
+                    guest.rip = rip + 2;
+                    guest.gpr[Gpr::Rdi.index()] = data + 1;
+                    let state = runner
+                        .run_until_event_inner(&mut guest, !tf)
+                        .unwrap_or_else(|err| panic!("step fault: {err:?}"));
+                    let LinuxRunState::Fault(result) = state else {
+                        panic!("expected #GP")
+                    };
+                    assert_eq!(
+                        result.synchronous_fault.and_then(|f| f.trap_vector()),
+                        Some(TrapVector::Gp)
+                    );
+                    assert_eq!(guest.rip, rip + 2);
+                }
+            })
+            .unwrap_or_else(|err| panic!("spawn: {err}"))
+            .join()
+            .unwrap_or_else(|err| std::panic::resume_unwind(err));
     }
 
     #[test]
