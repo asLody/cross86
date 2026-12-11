@@ -13,7 +13,11 @@ use runtime::sync::ParkingMutex;
 use runtime::compile::{CodeImage, CodeSource};
 use runtime::memory::{ExecutableRange, GuestRange, MemoryPerms};
 
+use runtime::context::GuestContext;
 use runtime::frontend::{Frontend, GuestMode};
+use runtime::helpers::{
+    XSAVE_HEADER_SIZE, XSAVE_XSTATE_BV_OFFSET, XstateByteRanges, xrstor_read_ranges,
+};
 use runtime::memory::FrontendMemoryError;
 
 use crate::abi::{self, GuestSigAction};
@@ -49,6 +53,11 @@ pub struct LinuxProcess {
 pub(crate) enum GuestMemoryAccessError {
     Unmapped,
     Protection,
+}
+
+pub(crate) enum StateReads {
+    Fixed(XstateByteRanges),
+    Xrstor(GuestMode),
 }
 
 #[derive(Debug)]
@@ -997,115 +1006,96 @@ impl LinuxProcess {
         Ok(result)
     }
 
-    pub(crate) fn with_guest_state_range<R>(
+    pub(crate) fn with_guest_state_range(
         &self,
         guest_addr: u64,
         guest_len: u64,
-        write: bool,
-        read_ranges: &[(usize, usize)],
-        write_ranges: &[(usize, usize)],
-        access: impl FnOnce(u64) -> (R, bool),
-    ) -> Result<R, (GuestMemoryAccessError, bool)> {
+        ctx: &mut GuestContext,
+        reads: StateReads,
+        writes: XstateByteRanges,
+        access: impl FnOnce(&mut GuestContext, u64),
+    ) -> Result<(), (GuestMemoryAccessError, bool, u64)> {
         let inner = self.inner.lock();
-        inner
-            .memory
-            .ensure_mapped_range(guest_addr, guest_len)
-            .map_err(|_| (GuestMemoryAccessError::Unmapped, write))?;
-        if write
-            && !inner
-                .memory
-                .range_has_perms(guest_addr, guest_len, MappingPerms::WRITE)
+        let memory = &inner.memory;
+        let write_ranges = writes.as_slice();
+        let write = !write_ranges.is_empty();
+        if let Some(host_addr) = memory.host_address_for_guest_range(guest_addr, guest_len)
+            && let Some(perms) = memory.perms_at(guest_addr)
+            && (!write || perms.contains(MappingPerms::WRITE))
+            && (perms.contains(MappingPerms::READ)
+                || matches!(&reads, StateReads::Fixed(ranges) if ranges.as_slice().is_empty()))
         {
-            return Err((GuestMemoryAccessError::Protection, true));
+            // One uniform mapping covers the complete image.
+            access(ctx, host_addr);
+            return Ok(());
         }
-        for &(start, end) in read_ranges {
-            let Some(range_addr) = guest_addr.checked_add(start as u64) else {
-                return Err((GuestMemoryAccessError::Unmapped, false));
-            };
-            let range_len = end.saturating_sub(start) as u64;
-            if range_len != 0
-                && !inner
-                    .memory
-                    .range_has_perms(range_addr, range_len, MappingPerms::READ)
-            {
-                return Err((GuestMemoryAccessError::Protection, false));
-            }
-        }
-        if let Some(host_addr) = inner
-            .memory
-            .host_address_for_guest_range(guest_addr, guest_len)
-        {
-            let (result, _) = access(host_addr);
-            drop(inner);
-            return Ok(result);
-        }
-
-        let guest_end = guest_addr
-            .checked_add(guest_len)
-            .ok_or((GuestMemoryAccessError::Unmapped, write))?;
-        let segments = inner
-            .memory
-            .guest_host_segments(guest_addr, guest_end)
-            .ok_or((GuestMemoryAccessError::Unmapped, write))?;
-        let len =
-            usize::try_from(guest_len).map_err(|_| (GuestMemoryAccessError::Unmapped, write))?;
 
         #[repr(C, align(64))]
         struct AlignedScratch([u8; 1024]);
 
-        if len > 1024 {
-            return Err((GuestMemoryAccessError::Unmapped, write));
+        if guest_len > 1024 {
+            return Err((GuestMemoryAccessError::Unmapped, write, guest_addr));
         }
-        let mut scratch = AlignedScratch([0_u8; 1024]);
-        for &(r_start, r_end) in read_ranges {
-            let r_end = r_end.min(len);
-            let mut offset = 0usize;
-            for seg in &segments {
-                let seg_len = seg.len as usize;
-                let seg_end = offset + seg_len;
-                let copy_start = r_start.max(offset);
-                let copy_end = r_end.min(seg_end);
-                if copy_start < copy_end {
-                    let seg_off = copy_start - offset;
-                    let copy_len = copy_end - copy_start;
-                    let src = unsafe {
-                        core::slice::from_raw_parts(
-                            (seg.host_addr as usize as *const u8).add(seg_off),
-                            copy_len,
-                        )
-                    };
-                    scratch.0[copy_start..copy_end].copy_from_slice(src);
+        let check = |start: usize, end: usize, writing: bool| {
+            let required = if writing {
+                MappingPerms::WRITE
+            } else {
+                MappingPerms::READ
+            };
+            let unmapped = (GuestMemoryAccessError::Unmapped, writing, guest_addr);
+            let mut addr = guest_addr.checked_add(start as u64).ok_or(unmapped)?;
+            let end = guest_addr.checked_add(end as u64).ok_or(unmapped)?;
+            while addr < end {
+                let perms = memory.perms_at(addr).ok_or((
+                    GuestMemoryAccessError::Unmapped,
+                    writing,
+                    addr,
+                ))?;
+                if !perms.contains(required) {
+                    return Err((GuestMemoryAccessError::Protection, writing, addr));
                 }
-                offset = seg_end;
+                addr = (addr | (self.host_page_size - 1)).saturating_add(1);
+            }
+            Ok(())
+        };
+        for &(start, end) in write_ranges {
+            check(start, end, true)?;
+        }
+        let mut scratch = AlignedScratch([0; 1024]);
+        let read = |start, end, buf: &mut [u8]| {
+            check(start, end, false)?;
+            let addr = guest_addr + start as u64;
+            memory
+                .read_memory(addr, buf)
+                .map_err(|_| (GuestMemoryAccessError::Unmapped, false, addr))
+        };
+        let ranges = match reads {
+            StateReads::Fixed(ranges) => ranges,
+            StateReads::Xrstor(mode) => {
+                // Keep the exact header used for selecting the components.
+                // A missing component resets its registers without reading data.
+                let start = XSAVE_XSTATE_BV_OFFSET;
+                let end = start + XSAVE_HEADER_SIZE;
+                let header = &mut scratch.0[start..end];
+                read(start, end, header)?;
+                let header = (&*header).try_into().unwrap_or_else(|_| unreachable!());
+                // The restore helper reports #GP for invalid headers.
+                xrstor_read_ranges(ctx, header, mode).unwrap_or_else(XstateByteRanges::empty)
+            }
+        };
+        for &(start, end) in ranges.as_slice() {
+            read(start, end, &mut scratch.0[start..end])?;
+        }
+        access(ctx, scratch.0.as_mut_ptr() as u64);
+        if !ctx.runtime.fault.is_generated() {
+            for &(start, end) in write_ranges {
+                let addr = guest_addr + start as u64;
+                memory
+                    .write_memory(addr, &scratch.0[start..end])
+                    .map_err(|_| (GuestMemoryAccessError::Unmapped, true, addr))?;
             }
         }
-        let (result, commit) = access(scratch.0.as_mut_ptr() as u64);
-        if write && commit {
-            for &(w_start, w_end) in write_ranges {
-                let w_end = w_end.min(len);
-                let mut offset = 0usize;
-                for seg in &segments {
-                    let seg_len = seg.len as usize;
-                    let seg_end = offset + seg_len;
-                    let copy_start = w_start.max(offset);
-                    let copy_end = w_end.min(seg_end);
-                    if copy_start < copy_end {
-                        let seg_off = copy_start - offset;
-                        let copy_len = copy_end - copy_start;
-                        let dst = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                (seg.host_addr as usize as *mut u8).add(seg_off),
-                                copy_len,
-                            )
-                        };
-                        dst.copy_from_slice(&scratch.0[copy_start..copy_end]);
-                    }
-                    offset = seg_end;
-                }
-            }
-        }
-        drop(inner);
-        Ok(result)
+        Ok(())
     }
 
     /// Perms check plus host address translation under a single lock
