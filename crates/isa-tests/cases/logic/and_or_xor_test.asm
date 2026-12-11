@@ -1,0 +1,29 @@
+[init.reg]
+rax = 0xFF00FF00FF00FF00
+rbx = 0x0F0F0F0F0F0F0F0F
+rcx = 0xFF00FF00FF00FF00
+rdx = 0x0F0F0F0F0F0F0F0F
+rsi = 0xAAAAAAAAAAAAAAAA
+r8 = 0x5555555555555555
+r9 = 0xFFFFFFFFFFFFFFFF
+rdi = 0x10000000
+
+[init.map]
+0x10000000 = rw, 256
+
+[expect.reg]
+rax = 0x0F000F000F000F00
+rbx = 0x0F0F0F0F0F0F0F0F
+rcx = 0xF00FF00FF00FF00F
+rdx = 0x0F0F0F0F0F0F0F0F
+rsi = 0xFFFFFFFFFFFFFFFF
+r8 = 0x5555555555555555
+r9 = 0
+--------
+and rax, rbx
+or rsi, r8
+xor rcx, rdx
+xor r9, r9
+test rax, rax
+test rbx, rbx
+hlt

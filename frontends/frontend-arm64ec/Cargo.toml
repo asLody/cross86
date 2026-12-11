@@ -1,0 +1,31 @@
+[package]
+name = "frontend-arm64ec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+backend-aarch64 = { path = "../../crates/backend-aarch64" }
+blake3 = { version = "1.8.2", default-features = false }
+translator-config = { path = "../../crates/translator-config" }
+code-cache = { path = "../../crates/code-cache", default-features = false }
+code-cache-client = { path = "../../crates/code-cache-client", default-features = false }
+runtime = { path = "../../crates/runtime" }
+windows-aarch64 = { path = "../../crates/windows-aarch64" }
+crossbeam-queue = { version = "0.3.13", default-features = false, features = ["alloc"] }
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "no_std"] }
+spin = { version = "0.10.0", default-features = false, features = [
+    "mutex",
+    "once",
+    "rwlock",
+    "spin_mutex",
+] }
+
+[lints]
+workspace = true

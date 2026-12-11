@@ -1,0 +1,38 @@
+[package]
+name = "backend-aarch64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Offline codegen tools can select the constrained ARM64EC JIT ABI while
+# running on another host. Generated code must not be executed in this mode.
+arm64ec-abi-test = []
+
+[dependencies]
+aarch64-asm.workspace = true
+aarch64-ir.workspace = true
+aarch64-codegen = { path = "../aarch64-codegen" }
+bitflags.workspace = true
+code-cache = { path = "../code-cache", default-features = false }
+hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
+iced-x86 = { workspace = true, default-features = false, features = ["decoder", "instr_info", "no_std"] }
+lz4_flex = { version = "0.11.5", default-features = false, features = ["safe-decode", "safe-encode"] }
+runtime = { path = "../runtime" }
+serde = { workspace = true, features = ["alloc", "derive"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+x86-lifter.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
+
+[dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

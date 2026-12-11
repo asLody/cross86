@@ -1,0 +1,18 @@
+[package]
+name = "aarch64-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aarch64-asm.workspace = true
+aarch64-ir.workspace = true
+serde = { workspace = true, features = ["alloc", "derive"] }
+
+[lints]
+workspace = true

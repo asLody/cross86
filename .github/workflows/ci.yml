@@ -1,0 +1,300 @@
+name: CI
+
+on:
+  push:
+    branches: [ "**" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "**" ]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Build profile for packaged artifacts
+        required: false
+        default: release
+        type: choice
+        options:
+          - release
+          - release-dev
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LLVM_MINGW_TAG: "20261117"
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Lint shell scripts
+        run: find scripts frontends -name '*.sh' -type f -print0 | xargs -0 -n1 bash -n
+
+      - name: Run unit tests
+        run: >
+          cargo test
+          -p translator-config
+          -p windows-aarch64
+          -p aarch64-asm
+          -p aarch64-asm-macro
+          -p runtime
+          -p x86-lifter
+          -p aarch64-ir
+          -p aarch64-codegen
+          -p backend-aarch64
+          -p code-cache
+          --lib
+
+      - name: Run WOW64 unit tests
+        run: cargo test -p frontend-wow64 --lib
+
+      - name: Check clippy lints
+        run: >
+          cargo clippy --no-deps
+          -p translator-config
+          -p windows-aarch64
+          -p aarch64-asm
+          -p aarch64-asm-macro
+          -p runtime
+          -p x86-lifter
+          -p aarch64-ir
+          -p aarch64-codegen
+          -p backend-aarch64
+          -p code-cache
+          --lib
+
+  arm64-tests:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install NASM
+        run: |
+          if ! command -v nasm >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends nasm
+          fi
+
+      - name: Check Linux frontend
+        run: cargo check -p frontend-linux --lib --tests
+
+      - name: Run ARM64 runtime and ISA tests
+        run: >
+          cargo test -p runtime --lib &&
+          cargo test -p isa-tests --test isa_cases --test feature_cases --test fallback_cases --test x87_abi_canary
+
+  package-winemu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve package metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            profile="${{ inputs.profile }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* || "${{ github.ref }}" == "refs/heads/main" ]]; then
+            profile="release"
+          else
+            profile="release-dev"
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="${GITHUB_SHA:0:8}"
+          fi
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: arm64ec-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-pc-windows-gnullvm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: winemu-${{ steps.meta.outputs.profile }}
+
+      - name: Install zstd
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd
+          fi
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dir="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${dir}.tar.xz"
+          mkdir -p "${RUNNER_TEMP}/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/llvm-mingw"
+
+      - name: Cross-check Windows frontends
+        env:
+          LLVM_MINGW_ROOT: ${{ runner.temp }}/llvm-mingw
+        run: |
+          set -euo pipefail
+          export PATH="$LLVM_MINGW_ROOT/bin:$PATH"
+          export CC_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/arm64ec-w64-mingw32-clang"
+          export AR_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+          export ARFLAGS_arm64ec_pc_windows_msvc="/machine:arm64ec"
+          export CC_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/aarch64-w64-mingw32-clang"
+          export AR_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+          export ARFLAGS_aarch64_pc_windows_msvc="/machine:arm64"
+          cargo check -p frontend-arm64ec --target arm64ec-pc-windows-msvc --lib --tests
+          cargo check -p frontend-wow64 --target aarch64-pc-windows-msvc --lib --tests
+
+      - name: Build and package WinEmu archive
+        env:
+          LLVM_MINGW_ROOT: ${{ runner.temp }}/llvm-mingw
+          PROFILE: ${{ steps.meta.outputs.profile }}
+          CROSS86_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          export PATH="$LLVM_MINGW_ROOT/bin:$PATH"
+          bash scripts/package-winemu-tzst.sh
+          archive="target/packages/cross86-${CROSS86_PACKAGE_VERSION}.tzst"
+          listing="$(tar --zstd -tf "$archive")"
+          printf '%s\n' "$listing"
+          grep -qx 'cross86-arm64ec.dll' <<<"$listing"
+          grep -qx 'cross86-wow64.dll' <<<"$listing"
+          grep -qx 'cross86-cache-service.exe' <<<"$listing"
+          (cd target/packages && sha256sum "cross86-${CROSS86_PACKAGE_VERSION}.tzst" > "cross86-${CROSS86_PACKAGE_VERSION}.tzst.sha256")
+          cat "target/packages/cross86-${CROSS86_PACKAGE_VERSION}.tzst.sha256"
+
+      - name: Upload WinEmu package
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross86-winemu
+          path: |
+            target/packages/cross86-*.tzst
+            target/packages/cross86-*.tzst.sha256
+          if-no-files-found: error
+
+  package-linux:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve package metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            profile="${{ inputs.profile }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* || "${{ github.ref }}" == "refs/heads/main" ]]; then
+            profile="release"
+          else
+            profile="release-dev"
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="${GITHUB_SHA:0:8}"
+          fi
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64-${{ steps.meta.outputs.profile }}
+
+      - name: Install zstd
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd
+          fi
+
+      - name: Build and package ARM64 Linux loader
+        env:
+          PROFILE: ${{ steps.meta.outputs.profile }}
+          CROSS86_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --profile "$PROFILE" -p frontend-linux --bin loader-linux
+          case "$PROFILE" in
+            dev) output_profile=debug ;;
+            *) output_profile="$PROFILE" ;;
+          esac
+          bin="target/${output_profile}/loader-linux"
+          file "$bin"
+          mkdir -p target/packages
+          archive="target/packages/cross86-linux-arm64-${CROSS86_PACKAGE_VERSION}.tar.zst"
+          tar --zstd -cf "$archive" -C "target/${output_profile}" loader-linux
+          listing="$(tar --zstd -tf "$archive")"
+          printf '%s\n' "$listing"
+          grep -qx 'loader-linux' <<<"$listing"
+          (cd target/packages && sha256sum "cross86-linux-arm64-${CROSS86_PACKAGE_VERSION}.tar.zst" > "cross86-linux-arm64-${CROSS86_PACKAGE_VERSION}.tar.zst.sha256")
+          cat "target/packages/cross86-linux-arm64-${CROSS86_PACKAGE_VERSION}.tar.zst.sha256"
+
+      - name: Upload Linux ARM64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross86-linux-arm64
+          path: |
+            target/packages/cross86-linux-arm64-*.tar.zst
+            target/packages/cross86-linux-arm64-*.tar.zst.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [check-and-test, arm64-tests, package-winemu, package-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify and combine checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets=(dist/*.tzst dist/*.tar.zst dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            flags=(--generate-notes)
+            if [[ "$TAG" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "${assets[@]}" "${flags[@]}"
+          fi

@@ -1,0 +1,16 @@
+[package]
+name = "windows-aarch64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+backend-aarch64 = { path = "../backend-aarch64" }
+runtime = { path = "../runtime" }
+
+translator-config = { path = "../translator-config" }
+
+[lints]
+workspace = true

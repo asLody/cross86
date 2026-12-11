@@ -1,0 +1,33 @@
+[package]
+name = "frontend-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+autolib = false
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "loader-linux"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+backend-aarch64 = { path = "../../crates/backend-aarch64" }
+code-cache = { path = "../../crates/code-cache", default-features = false }
+code-cache-client = { path = "../../crates/code-cache-client", default-features = false }
+translator-config = { path = "../../crates/translator-config" }
+bitflags.workspace = true
+runtime = { path = "../../crates/runtime" }
+object = { version = "0.38.1", default-features = false, features = ["read_core", "elf"] }
+lock_api = { version = "0.4", default-features = false }
+rawsys-linux = { version = "1.0.1", default-features = false, features = ["aarch64"] }
+talc = { version = "4.4.3", default-features = false, features = ["lock_api"] }
+
+[lints]
+workspace = true
