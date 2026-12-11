@@ -758,6 +758,14 @@ impl ArtifactConnector for NamedPipeConnector {
             .get(&map_key)
             .and_then(|owners| u32::try_from(owners.len()).ok())
             .unwrap_or(0);
+        // The service sizes each shared image by generation. A failed
+        // preflight must be retried locally once another mapping is dropped.
+        let used = self.mapped_bytes.load(Ordering::Acquire);
+        if code_cache::shared_image_bytes_for_generation(generation)
+            > MAX_MAPPED_CACHE_BYTES.saturating_sub(used)
+        {
+            return Some(ConnectorArtifact::Unavailable);
+        }
         let query_key = SharedQueryKey {
             image: map_key,
             generation,
