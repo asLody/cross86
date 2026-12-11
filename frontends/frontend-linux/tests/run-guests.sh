@@ -20,6 +20,10 @@ run_guest split
 run_guest alarm -DOFFSET=0
 run_guest alarm -DOFFSET=12
 run_guest clone3
+(
+    ulimit -Sn 64
+    run_guest dup_low 3>&- 4>&-
+)
 
 # Replacing either timer must not force a translation on every iteration.
 CROSS86_DUMP_COMPILES=1 run_guest rearm 2>"$work/rearm"

@@ -32,7 +32,7 @@ pub(crate) fn adopt(fd: i32, cloexec: bool) -> Result<i32, i32> {
         } else {
             HOST_F_DUPFD
         };
-        match hostcalls::fcntl(fd, cmd, INTERNAL_FD_BASE) {
+        match duplicate_internal(fd, cmd) {
             Ok(duplicated) => {
                 hostcalls::close_quietly(fd);
                 duplicated
@@ -47,6 +47,21 @@ pub(crate) fn adopt(fd: i32, cloexec: bool) -> Result<i32, i32> {
     };
     register(final_fd);
     Ok(final_fd)
+}
+
+fn duplicate_internal(fd: i32, cmd: i32) -> Result<i32, i32> {
+    // The soft descriptor limit can be 1024 or lower. Try progressively
+    // smaller ranges before keeping a low slot needed by guest dup2.
+    let floor = (fd as usize + 1).max(3);
+    let mut minimum = INTERNAL_FD_BASE;
+    loop {
+        match hostcalls::fcntl(fd, cmd, minimum) {
+            Err(abi::EINVAL | abi::EMFILE) if minimum > floor => {
+                minimum = (minimum / 2).max(floor);
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) fn register(fd: i32) {

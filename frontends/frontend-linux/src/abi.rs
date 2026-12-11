@@ -108,6 +108,7 @@ pub const ENOMEM: i32 = 12;
 pub const EEXIST: i32 = 17;
 pub const ENOTDIR: i32 = 20;
 pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
 pub const ENAMETOOLONG: i32 = 36;
 pub const ELOOP: i32 = 40;
 pub const ENOSYS: i32 = 38;
