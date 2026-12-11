@@ -3,10 +3,6 @@ use core::ptr;
 
 use super::*;
 
-fn itimerval_arms_signal(value: &crate::abi::HostItimerval) -> bool {
-    value.it_value.tv_sec != 0 || value.it_value.tv_usec != 0
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct GuestUtimbuf {
@@ -237,9 +233,6 @@ impl TimeSyscalls for LinuxSyscallDispatcher {
             .map(GuestItimerval::to_host);
         let mut old_value = (old_addr != 0).then_some(crate::abi::HostItimerval::default());
         hostcalls::setitimer(which, new_value.as_ref(), old_value.as_mut())?;
-        if new_value.as_ref().is_some_and(itimerval_arms_signal) {
-            self.note_cache_all();
-        }
         if let Some(old_value) = old_value {
             let guest_old = GuestItimerval::from_host(old_value);
             write_guest_pod(&self.process, old_addr, &guest_old)?;
@@ -269,9 +262,6 @@ impl TimeSyscalls for LinuxSyscallDispatcher {
             },
         };
         hostcalls::setitimer(libc::ITIMER_REAL, Some(&new_value), None)?;
-        if seconds != 0 {
-            self.note_cache_all();
-        }
 
         let remaining = if old_value.it_value.tv_usec > 0 {
             old_value.it_value.tv_sec.saturating_add(1)

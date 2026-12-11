@@ -21,6 +21,14 @@ run_guest alarm -DOFFSET=0
 run_guest alarm -DOFFSET=12
 run_guest clone3
 
+# Replacing either timer must not force a translation on every iteration.
+CROSS86_DUMP_COMPILES=1 run_guest rearm 2>"$work/rearm"
+if ! awk '/^@@ cross86-compile / { n++ } END { exit !(n > 0 && n < 32) }' "$work/rearm"; then
+    echo "unexpected compile count while rearming timers" >&2
+    grep "^@@ cross86-compile " "$work/rearm" >&2
+    exit 1
+fi
+
 # Compile the loop and its exit separately to observe the context after sigreturn.
 for adaptive in 0 1; do
     CROSS86_USE_HARDWARE_TSO=0 CROSS86_TSO_MODE=AcqRel CROSS86_ADAPTIVE_TSO=$adaptive \

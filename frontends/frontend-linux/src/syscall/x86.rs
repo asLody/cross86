@@ -3167,11 +3167,6 @@ impl LinuxSyscallDispatcher {
         };
         let mut old_value = (old_addr != 0).then_some(crate::abi::HostItimerval::default());
         hostcalls::setitimer(which, new_value.as_ref(), old_value.as_mut())?;
-        if let Some(ref value) = new_value {
-            if value.it_value.tv_sec != 0 || value.it_value.tv_usec != 0 {
-                self.note_cache_all();
-            }
-        }
         if let Some(old) = old_value {
             let guest_old = GuestItimerval32X86 {
                 it_interval: GuestTimeval32X86 {
